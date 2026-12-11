@@ -202,3 +202,37 @@ func TestAntigravityAGYToolProfileMapsForcedToolChoiceAcrossSpellings(t *testing
 		})
 	}
 }
+
+// The streamed tool-argument flag must be removed whatever spelling the tool
+// controls use, and whether or not the request pins an allowlist. A flag left
+// in a snake_case container makes upstream stream partial arguments, which the
+// response mapper cannot project, so the caller would see call_mcp_tool.
+func TestAntigravityAGYToolProfileDisablesStreamingArgsAcrossSpellings(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{name: "camel_with_allowlist", config: `"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"],"streamFunctionCallArguments":true}}`},
+		{name: "snake_no_allowlist", config: `"tool_config":{"function_calling_config":{"stream_function_call_arguments":true}}`},
+		{name: "snake_outer_only", config: `"tool_config":{"functionCallingConfig":{"streamFunctionCallArguments":true}}`},
+		{name: "snake_inner_only", config: `"toolConfig":{"function_calling_config":{"stream_function_call_arguments":true}}`},
+		{name: "camel_flag_snake_key", config: `"toolConfig":{"functionCallingConfig":{"stream_function_call_arguments":true}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[
+				{"name":"read","description":"Read a file.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}}
+			]}],` + tc.config + `}}`)
+			_, _ = ApplyAntigravityAGYToolProfileDoc(doc, AntigravityAGYToolProfileOptions{ServerName: "tools", CatalogMode: "compact"})
+			for _, path := range []string{
+				"request.toolConfig.functionCallingConfig.streamFunctionCallArguments",
+				"request.toolConfig.functionCallingConfig.stream_function_call_arguments",
+				"request.toolConfig.function_calling_config",
+				"request.tool_config",
+			} {
+				if doc.Get(path).Exists() {
+					t.Fatalf("streaming flag or its snake_case container survived at %s: %s", path, doc.String())
+				}
+			}
+			if got := doc.Get("request.tools.0.functionDeclarations.0.name").String(); got != "call_mcp_tool" {
+				t.Fatalf("declaration = %q, want call_mcp_tool", got)
+			}
+		})
+	}
+}

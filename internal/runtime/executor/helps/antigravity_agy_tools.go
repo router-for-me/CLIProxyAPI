@@ -66,6 +66,16 @@ func AntigravityAGYToolProfileFromDoc(doc *ojson.Doc, opts AntigravityAGYToolPro
 	}
 	sort.Strings(profile.Tools)
 
+	// A request may spell the tool controls in camelCase, snake_case or a
+	// mix. Canonicalize them first and unconditionally, so the allowlist
+	// remap and the streaming-argument disable below both read and write one
+	// block. Skipping this without an allowlist would leave the streaming
+	// flag in a snake_case container, and upstream would then stream partial
+	// arguments that the response mapper cannot project.
+	for _, container := range []string{"request", ""} {
+		antigravityAGYCanonicalizeToolConfig(doc, container)
+	}
+
 	// Forced tool choice: map the downstream names to call_mcp_tool and keep
 	// only the allowed downstream tools visible in the catalog/server list.
 	allowedDownstream := make([]string, 0)
@@ -173,7 +183,6 @@ func antigravityAGYAllowedFunctionNames(doc *ojson.Doc) ([]string, string) {
 					if len(names) == 0 {
 						continue
 					}
-					antigravityAGYCanonicalizeToolConfig(doc, container)
 					return names, antigravityAGYJoinPath(container, "toolConfig", "functionCallingConfig")
 				}
 			}
@@ -251,6 +260,9 @@ func antigravityAGYSetAllowedFunctionNames(doc *ojson.Doc, configPath string, na
 	return doc.SetRawBytes(configPath+".allowedFunctionNames", []byte(array.Get("names").Raw)) == nil
 }
 
+// antigravityAGYDisableStreamingArgs removes the streamed tool-argument flag.
+// It runs after antigravityAGYCanonicalizeToolConfig, so only the canonical
+// containers exist; the inner key is still accepted in both spellings.
 func antigravityAGYDisableStreamingArgs(doc *ojson.Doc) {
 	for _, path := range []string{
 		"request.toolConfig.functionCallingConfig.streamFunctionCallArguments",

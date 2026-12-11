@@ -92,25 +92,39 @@ func AntigravityAGYCapturePromptText() string { return antigravityAGYCaptureProm
 // AntigravitySystemPromptTextDoc returns the current system prompt text from
 // either the canonical request.systemInstruction or a top-level alias,
 // concatenating all text parts. Empty means no system prompt was sent.
+// antigravitySystemInstructionPaths lists the accepted spellings of the system
+// instruction in precedence order: the nested request form before the flat
+// top-level form, and within each the camelCase key before its snake_case
+// alias, which the request path also preserves.
+var antigravitySystemInstructionPaths = []string{
+	"request.systemInstruction",
+	"request.system_instruction",
+	"systemInstruction",
+	"system_instruction",
+}
+
+// AntigravitySystemPromptTextDoc returns the caller's system text joined with
+// newlines, reading the first instruction spelling that carries text.
 func AntigravitySystemPromptTextDoc(doc *ojson.Doc) string {
 	if doc == nil {
 		return ""
 	}
 	texts := make([]string, 0, 2)
-	collect := func(instruction ojson.Result) {
+	for _, path := range antigravitySystemInstructionPaths {
+		instruction := doc.Get(path)
 		if !instruction.Exists() {
-			return
+			continue
 		}
+		before := len(texts)
 		instruction.Get("parts").ForEach(func(_, part ojson.Result) bool {
 			if text := part.Get("text"); text.Type == ojson.String {
 				texts = append(texts, text.String())
 			}
 			return true
 		})
-	}
-	collect(doc.Get("request.systemInstruction"))
-	if len(texts) == 0 {
-		collect(doc.Get("systemInstruction"))
+		if len(texts) > before {
+			break
+		}
 	}
 	return strings.Join(texts, "\n")
 }
@@ -147,17 +161,28 @@ func ApplyAntigravityAGYSystemPromptDocWithSuffix(doc *ojson.Doc, servers []Anti
 	}
 	currentRole := doc.Get("request.systemInstruction.role").String()
 	currentParts := doc.Get("request.systemInstruction.parts")
+	supersededLeft := false
+	for _, path := range antigravitySystemInstructionPaths[1:] {
+		if doc.Get(path).Exists() {
+			supersededLeft = true
+			break
+		}
+	}
 	alreadyRendered := currentRole == "user" && currentParts.IsArray() &&
 		len(currentParts.Array()) == 1 &&
 		doc.Get("request.systemInstruction.parts.0.text").String() == rendered &&
-		!doc.Get("systemInstruction").Exists()
+		!supersededLeft
 	if alreadyRendered {
 		return false
 	}
 	_ = doc.Set("request.systemInstruction.role", "user")
 	_ = doc.Set("request.systemInstruction.parts", []any{map[string]any{"text": rendered}})
-	if doc.Get("systemInstruction").Exists() {
-		_ = doc.Delete("systemInstruction")
+	// The rendered instruction is the only one left: a second spelling of
+	// the same field would conflict with it on the wire.
+	for _, path := range antigravitySystemInstructionPaths[1:] {
+		if doc.Get(path).Exists() {
+			_ = doc.Delete(path)
+		}
 	}
 	return true
 }

@@ -430,3 +430,101 @@ func TestAGYScopedReplayDetachedMarkerStaysUnassignedAfterAdjacentProjectGroup(t
 		}
 	}
 }
+
+// A parameterless Claude tool is advertised upstream with a synthetic
+// "reason" parameter. The response translator strips it from the arguments
+// the caller sees, so the next turn carries {} while the strict ledger holds
+// the raw Arguments. The strict match has to apply the same schema-normalized
+// projection the translator used, or it rejects an unchanged follow-up and
+// loses the native ID and the cached signature. The restored pair still
+// carries the original signed wrapper arguments.
+func TestAGYAggregateReplayMatchesSchemaCleanedToolArguments(t *testing.T) {
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+	const id = "native-reason"
+	const name = "ping"
+	sig := strings.Repeat("r", 128)
+	rawArgs := `{"reason":"call the tool"}`
+	stable := util.GeminiClaudeToolUseID(id, name, rawArgs)
+	const callPath = "request.contents.1.parts.0.functionCall"
+	const resultPath = "request.contents.2.parts.0.functionResponse"
+	// The caller sends the cleaned arguments ({}); its tool id was derived
+	// from the raw wrapper arguments the model produced.
+	doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"ping"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"functionCall":{"name":"ping","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"ping","response":{"result":"pong"}}}]}]}}`)
+	_ = doc.Set(callPath+".id", stable)
+	_ = doc.Set(resultPath+".id", stable)
+	raw := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(`{"name":"call_mcp_tool","id":"native-reason","args":{"ServerName":"tools","ToolName":"ping","Arguments":{"reason":"call the tool"}}}`), sig))
+	_ = raw.Set("type", antigravityAGYAggregateCall)
+	index := newAntigravityReplayRequestIndex(doc.Bytes())
+	_ = raw.Set("contextHash", index.contextFingerprint(1))
+	_ = raw.Set("agyLayoutAnchor", antigravityAGYReplayLayoutAnchors(index, 1)[0])
+	ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "reason-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+	internalcache.RecordAntigravityCredentialSignatureContext(ctx, "reason-owner", sig)
+
+	// Claude request: the original declares no parameters, so the placeholder
+	// is synthetic; the translated schema carries it.
+	original := []byte(`{"tools":[{"name":"ping","description":"Ping.","input_schema":{"type":"object","properties":{},"additionalProperties":false}}],"messages":[{"role":"user","content":"first"}]}`)
+	translated := []byte(`{"tools":[{"functionDeclarations":[{"name":"ping","description":"Ping.","parameters":{"type":"OBJECT","properties":{"reason":{"type":"STRING","description":"reason"}},"required":["reason"]}}]}]}`)
+	schemas := antigravityAGYReplaySchemas{originalRequest: original, translatedRequest: translated}
+
+	kept, _ := applyAntigravityAGYAggregateReplayWithSchemas(ctx, doc, [][]byte{raw.Bytes()}, schemas)
+	if len(kept) != 1 {
+		t.Fatalf("the schema-cleaned follow-up was rejected: retained=%d doc=%s", len(kept), doc.String())
+	}
+	if got := doc.Get(callPath + ".id").String(); got != id {
+		t.Fatalf("native call id = %q, want %q", got, id)
+	}
+	// The signature sits on the model part that carries the call.
+	if got := doc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != sig {
+		t.Fatalf("restored signature = %q, want the original", got)
+	}
+	if got := doc.Get(callPath + ".args").String(); got != rawArgs {
+		t.Fatalf("restored wrapper arguments = %s, want the original signed wrapper %s", got, rawArgs)
+	}
+}
+
+// An ordinary follow-up whose arguments differ from the ledger only in key
+// order or spacing is matched, and the caller's exact argument bytes are kept.
+// Rewriting them would change the request from one turn to the next for no
+// reason and disturb the upstream prefix cache. Only the native ID and the
+// signature are restored.
+func TestAGYAggregateReplayKeepsCallerArgumentBytesWhenSemanticallyEqual(t *testing.T) {
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+	const id = "native-order"
+	const name = "note"
+	sig := strings.Repeat("o", 128)
+	const callPath = "request.contents.1.parts.0.functionCall"
+	const resultPath = "request.contents.2.parts.0.functionResponse"
+	for _, tc := range []struct{ name, ledger, caller string }{
+		{name: "key order differs", ledger: `{"priority":1,"tag":"x"}`, caller: `{"tag":"x","priority":1}`},
+		{name: "spacing differs", ledger: `{"priority":1}`, caller: `{ "priority" : 1 }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stable := util.GeminiClaudeToolUseID(id, name, tc.ledger)
+			doc := ojson.NewDocString(`{"request":{"tools":[{"functionDeclarations":[{"name":"note"}]}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"functionCall":{"name":"note","args":` + tc.caller + `}}]},{"role":"user","parts":[{"functionResponse":{"name":"note","response":{"result":"ok"}}}]}]}}`)
+			_ = doc.Set(callPath+".id", stable)
+			_ = doc.Set(resultPath+".id", stable)
+			raw := ojson.NewDoc(buildAntigravityFunctionCallPartItem(1, 0, 0, ojson.Parse(`{"name":"call_mcp_tool","id":"native-order","args":{"ServerName":"tools","ToolName":"note","Arguments":`+tc.ledger+`}}`), sig))
+			_ = raw.Set("type", antigravityAGYAggregateCall)
+			index := newAntigravityReplayRequestIndex(doc.Bytes())
+			_ = raw.Set("contextHash", index.contextFingerprint(1))
+			_ = raw.Set("agyLayoutAnchor", antigravityAGYReplayLayoutAnchors(index, 1)[0])
+			ctx := context.WithValue(internalcache.WithSignatureCacheScope(context.Background(), "order-owner"), antigravityAGYAggregateReplayKey{}, "tools")
+			internalcache.RecordAntigravityCredentialSignatureContext(ctx, "order-owner", sig)
+			kept, _ := applyAntigravityAGYAggregateReplay(ctx, doc, [][]byte{raw.Bytes()})
+			if len(kept) != 1 {
+				t.Fatalf("a semantically identical follow-up was rejected: %s", doc.String())
+			}
+			if got := doc.Get(callPath + ".args").Raw; got != tc.caller {
+				t.Fatalf("the caller's argument bytes were rewritten: got %s, want %s", got, tc.caller)
+			}
+			if got := doc.Get(callPath + ".id").String(); got != id {
+				t.Fatalf("native call id = %q, want %q", got, id)
+			}
+			if got := doc.Get("request.contents.1.parts.0.thoughtSignature").String(); got != sig {
+				t.Fatalf("signature was not restored")
+			}
+		})
+	}
+}
