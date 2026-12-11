@@ -181,3 +181,55 @@ func TestRoutingQuotaCompactedCorrectionCrossesLiveFullFrame(t *testing.T) {
 		}
 	})
 }
+
+func TestRoutingQuotaProofAcrossUsageUpdates(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, full := range []bool{false, true} {
+			for first := range 4 {
+				for second := range 4 {
+					for third := range 4 {
+						if first == second || first == third || second == third {
+							continue
+						}
+						order := []int{first, second, third, 6 - first - second - third}
+						t.Run(fmt.Sprintf("%s/full=%v/order=%v", provider, full, order), func(t *testing.T) {
+							synctest.Test(t, func(t *testing.T) {
+								base := time.Now().Truncate(time.Second).Add(-time.Minute)
+								usedKey, resetKey := "X-Codex-Primary-Used-Percent", "X-Codex-Primary-Reset-At"
+								healthy, exhausted := "20", "100"
+								if provider == "claude" {
+									usedKey, resetKey = "Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset"
+									healthy, exhausted = "0.2", "1"
+								}
+								reset := func(seconds int) string { return fmt.Sprint(base.Add(time.Duration(seconds) * time.Second).Unix()) }
+								frames := []http.Header{{usedKey: {healthy}, resetKey: {reset(30)}}, {resetKey: {reset(60)}}, {usedKey: {exhausted}}, {resetKey: {reset(120)}}}
+								deadline := 120
+								if full {
+									frames = []http.Header{{usedKey: {healthy}, resetKey: {reset(60)}}, {resetKey: {reset(30)}}, {usedKey: {exhausted}, resetKey: {reset(60)}}, {resetKey: {reset(60)}}}
+									deadline = 60
+								}
+								m := NewManager(nil, &EarliestResetSelector{}, nil)
+								a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: provider, Status: StatusActive})
+								if err != nil {
+									t.Fatal(err)
+								}
+								for _, i := range order {
+									ctx := internallogging.WithResponseHeadersHolder(context.Background())
+									internallogging.SetResponseHeadersAt(ctx, frames[i], base.Add(time.Duration([]int{0, 10, 20, 40}[i])*time.Second))
+									m.MarkResult(ctx, Result{AuthID: a.ID, Provider: provider, Model: "model", Success: true})
+								}
+								current, _ := m.GetByID(a.ID)
+								if !routingQuotaExhausted(current, base.Add(45*time.Second), "model") {
+									t.Fatal("publication order lost fresh exhaustion")
+								}
+								if routingQuotaExhausted(current, base.Add(time.Duration(deadline)*time.Second), "model") {
+									t.Fatal("exhaustion survived the confirmed deadline")
+								}
+							})
+						})
+					}
+				}
+			}
+		}
+	}
+}

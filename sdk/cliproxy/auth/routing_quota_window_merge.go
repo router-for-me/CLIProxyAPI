@@ -62,11 +62,24 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 		choice.clearReset = true
 		choice.resetObservedAt = boundaryReceipt
 	}
+	// An earlier correction may arrive after the latest metadata. Fold its
+	// continuity without replacing the latest deadline or a full usage proof.
+	if winnerBase.After(metadataBase) && !winner.ResetAt.IsZero() && !metadata.ResetAt.IsZero() && !winner.ResetAt.Equal(metadata.ResetAt) &&
+		metadataBase.After(boundaryReceipt) && !routingWindowHasUsageResetProof(winner) {
+		proof := routingResetCorrectionProof(metadata, winner)
+		if proof.Before(routingWindowResetProof(winner)) {
+			choice.resetAt, choice.resetObservedAt, choice.resetProofAt = winner.ResetAt, winnerBase, proof
+		}
+	}
 	// Late confirmations can add an earlier correction proof without moving
 	// the latest metadata receipt backwards or replacing the usage.
 	if incoming.ResetAt.Equal(previous.ResetAt) && !incoming.ResetAt.IsZero() {
 		proof := routingWindowResetProof(incoming)
-		if routingWindowResetProof(previous).Before(proof) {
+		if routingWindowHasUsageResetProof(winner) {
+			// A full usage frame certifies this deadline anew; metadata-only
+			// confirmations must not replace that proof with an older one.
+			proof = routingWindowResetProof(winner)
+		} else if routingWindowResetProof(previous).Before(proof) {
 			proof = routingWindowResetProof(previous)
 		}
 		if proof.Before(routingWindowResetProof(winner)) || incomingBase.After(previousBase) && !choice.replace || previousBase.After(incomingBase) && choice.replace {
@@ -80,6 +93,10 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	}
 	choice.windowStartedAt, choice.boundaryObservedAt = boundary, boundaryReceipt
 	return choice
+}
+
+func routingWindowHasUsageResetProof(w RoutingQuotaWindow) bool {
+	return (w.RemainingFraction != nil || w.healthyStatus) && routingWindowResetProof(w).Equal(w.observedAt)
 }
 
 func routingWindowCorrectsBoundary(w RoutingQuotaWindow, boundary, boundaryReceipt time.Time) bool {
@@ -256,11 +273,16 @@ func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
 // A correction before the existing deadline keeps the same usage window alive.
 func routingResetCorrectionProof(usage, metadata RoutingQuotaWindow) time.Time {
 	usageProof, metadataProof := routingWindowResetProof(usage), routingWindowResetProof(metadata)
+	// A confirmation received by the later usage receipt is independent proof
+	// of the inherited deadline, even when its original full frame is older.
+	if receipt := routingWindowResetReceipt(usage); !receipt.After(usage.observedAt) && receipt.After(usageProof) {
+		usageProof = receipt
+	}
 	// A correction received before the full frame's deadline can continue it,
 	// including a compacted chain that began earlier. After that deadline, an
 	// older proof cannot undo the intervening full-frame contraction.
 	continuous := routingWindowResetReceipt(metadata).Before(usage.ResetAt) || !metadataProof.Before(usageProof)
-	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(metadataProof) && !usageProof.Before(usage.observedAt) && continuous {
+	if usage.ResetAt.Equal(metadata.ResetAt) || usage.ResetAt.After(metadataProof) && continuous {
 		return usageProof
 	}
 	return metadataProof
