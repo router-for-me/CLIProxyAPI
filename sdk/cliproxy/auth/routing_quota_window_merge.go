@@ -22,13 +22,13 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	// Retain the boundary even when the previous window itself is replaced.
 	for _, pair := range [][2]RoutingQuotaWindow{{previous, incoming}, {incoming, previous}} {
 		old, next := pair[0], pair[1]
-		nextAt := routingWindowResetReceipt(next)
-		if next.observedAt.After(nextAt) {
-			nextAt = next.observedAt
-		}
-		if !old.ResetAt.IsZero() && !old.ResetAt.After(nextAt) && next.ResetAt.After(old.ResetAt) && old.ResetAt.After(boundary) {
+		nextAt := routingWindowMetadataAt(next)
+		if !old.ResetAt.IsZero() && !old.ResetAt.After(nextAt) && (next.ResetAt.IsZero() || next.ResetAt.After(old.ResetAt)) && old.ResetAt.After(boundary) {
 			boundary = old.ResetAt
 		}
+	}
+	if routingWindowCorrectsBoundary(incoming, boundary) || routingWindowCorrectsBoundary(previous, boundary) {
+		boundary = time.Time{}
 	}
 	choice := routingWindowChoice{windowStartedAt: boundary}
 	if !boundary.IsZero() && incoming.observedAt.Before(boundary) && previous.observedAt.Before(boundary) {
@@ -48,6 +48,22 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	return choice
 }
 
+func routingWindowCorrectsBoundary(w RoutingQuotaWindow, boundary time.Time) bool {
+	// An explicit corrected deadline is stronger than an inferred period start.
+	return !boundary.IsZero() && w.observedAt.Before(boundary) && w.ResetAt.After(boundary) &&
+		routingWindowResetReceipt(w).Equal(w.observedAt)
+}
+
+func routingWindowMetadataAt(w RoutingQuotaWindow) time.Time {
+	at := routingWindowResetReceipt(w)
+	for _, candidate := range []time.Time{w.observedAt, w.durationObservedAt} {
+		if candidate.After(at) {
+			at = candidate
+		}
+	}
+	return at
+}
+
 func chooseRoutingWindowEvidence(incoming, previous RoutingQuotaWindow, incomingBase, previousBase time.Time, exists bool) routingWindowChoice {
 	if !exists {
 		return routingWindowChoice{replace: true}
@@ -55,10 +71,10 @@ func chooseRoutingWindowEvidence(incoming, previous RoutingQuotaWindow, incoming
 	exhausted := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil && *w.RemainingFraction == 0 }
 	known := func(w RoutingQuotaWindow) bool { return w.RemainingFraction != nil || w.healthyStatus }
 	if !known(incoming) && known(previous) && routingEvidenceWithinWindow(previous.observedAt, previous.ResetAt, incoming.observedAt) && incoming.ResetAt.After(previous.observedAt) && routingEvidenceWithinAge(incomingBase, previous.observedAt) &&
-		(previous.ResetAt.IsZero() || incomingBase.After(previousBase)) {
+		(previous.ResetAt.IsZero() || !incoming.ResetAt.Equal(previous.ResetAt) && incomingBase.After(previousBase)) {
 		return routingWindowChoice{resetAt: incoming.ResetAt, resetObservedAt: incomingBase}
 	}
-	if known(incoming) && !known(previous) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt) && (incoming.ResetAt.IsZero() || previousBase.After(incomingBase)) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
+	if known(incoming) && !known(previous) && routingEvidenceWithinWindow(incoming.observedAt, incoming.ResetAt, previous.observedAt) && (incoming.ResetAt.IsZero() || !incoming.ResetAt.Equal(previous.ResetAt) && previousBase.After(incomingBase)) && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
 		return routingWindowChoice{replace: true, resetAt: previous.ResetAt, resetObservedAt: previousBase}
 	}
 	if exhausted(incoming) && incoming.ResetAt.IsZero() && previous.ResetAt.After(incoming.observedAt) && routingEvidenceWithinAge(previousBase, incoming.observedAt) {
@@ -108,9 +124,12 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 		winner, loser = incoming, previous
 	}
 	winner.windowStartedAt = choice.windowStartedAt
+	if loser.durationObservedAt.After(winner.durationObservedAt) {
+		winner.durationObservedAt = loser.durationObservedAt
+	}
 	if winner.observedAt.Before(winner.windowStartedAt) {
 		winner.RemainingFraction, winner.healthyStatus = nil, false
-		winner.observedAt = routingWindowResetReceipt(winner)
+		winner.observedAt = routingWindowMetadataAt(winner)
 	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
@@ -214,7 +233,7 @@ func retainRoutingWindowBoundary(dst *QuotaState, src *QuotaState, component str
 	if choice.replace {
 		target = src
 	}
-	if choice.windowStartedAt.IsZero() || choice.windowStartedAt.Equal(target.poolObservedAt[component+"Window-Boundary"]) {
+	if choice.windowStartedAt.Equal(target.poolObservedAt[component+"Window-Boundary"]) {
 		return false
 	}
 	if target == src {

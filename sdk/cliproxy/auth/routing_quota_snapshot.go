@@ -25,17 +25,18 @@ type RoutingQuotaSnapshot struct {
 }
 
 type RoutingQuotaWindow struct {
-	Name              string    `json:"name,omitempty"`
-	PeriodSeconds     int64     `json:"period_seconds,omitempty"`
-	ResetAt           time.Time `json:"reset_at,omitempty"`
-	RemainingFraction *float64  `json:"remaining_fraction,omitempty"`
-	Models            []string  `json:"models,omitempty"`
-	observedAt        time.Time
-	deniedAt          time.Time
-	resetObservedAt   time.Time
-	windowStartedAt   time.Time
-	nativeWindow      bool
-	healthyStatus     bool
+	Name               string    `json:"name,omitempty"`
+	PeriodSeconds      int64     `json:"period_seconds,omitempty"`
+	ResetAt            time.Time `json:"reset_at,omitempty"`
+	RemainingFraction  *float64  `json:"remaining_fraction,omitempty"`
+	Models             []string  `json:"models,omitempty"`
+	observedAt         time.Time
+	deniedAt           time.Time
+	resetObservedAt    time.Time
+	durationObservedAt time.Time
+	windowStartedAt    time.Time
+	nativeWindow       bool
+	healthyStatus      bool
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -422,7 +423,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
 	}
 	return snapshot
 }
