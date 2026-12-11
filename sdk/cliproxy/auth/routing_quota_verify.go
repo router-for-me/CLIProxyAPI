@@ -35,6 +35,9 @@ func newerRoutingQuotaBlocksVerify(auth *Auth, model string, started, now time.T
 		}
 	}
 	for _, w := range routingBlockingWindows(snapshot, model) {
+		if !w.ResetAt.IsZero() && !w.ResetAt.After(now) {
+			continue
+		}
 		at := routingWindowEvidenceAt(w, snapshot.ObservedAt)
 		if at.After(started) {
 			return true

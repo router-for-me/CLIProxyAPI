@@ -2099,6 +2099,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
+			execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
 			syncActiveAuth := func() {
@@ -2453,6 +2454,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
+			execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
 			syncActiveAuth := func() {
@@ -5087,6 +5089,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, errCtx
 	}
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
+	baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
 

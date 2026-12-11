@@ -50,7 +50,24 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			continue
 		}
 		previous := out.Windows[match]
-		if !routingWindowEvidenceAt(w, b.ObservedAt).Before(routingWindowEvidenceAt(previous, a.ObservedAt)) && !(w.RemainingFraction == nil && w.deniedAt.IsZero() && previous.RemainingFraction != nil) {
+		if w.RemainingFraction == nil && previous.RemainingFraction != nil {
+			// A partial denial has its own freshness deadline. Retain the known
+			// usage and its original reset/receipt rather than replacing it or
+			// refreshing its age with the partial observation.
+			if !w.deniedAt.IsZero() && !w.deniedAt.Before(routingWindowEvidenceAt(previous, a.ObservedAt)) {
+				out.Windows = append(out.Windows, w)
+			}
+			continue
+		}
+		if w.RemainingFraction != nil && previous.RemainingFraction == nil {
+			// The same completeness rule applies regardless of source order.
+			out.Windows[match] = w
+			if !previous.deniedAt.IsZero() && !previous.deniedAt.Before(routingWindowEvidenceAt(w, b.ObservedAt)) {
+				out.Windows = append(out.Windows, previous)
+			}
+			continue
+		}
+		if !routingWindowEvidenceAt(w, b.ObservedAt).Before(routingWindowEvidenceAt(previous, a.ObservedAt)) {
 			out.Windows[match] = w
 		}
 	}

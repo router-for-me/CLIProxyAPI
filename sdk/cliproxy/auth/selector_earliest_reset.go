@@ -439,9 +439,12 @@ func (m *Manager) routingQuotaModelForResolvedAuth(auth *Auth, model string) str
 	return m.applyAPIKeyModelAlias(auth, model)
 }
 
-// API-key results retain public routing keys rather than OAuth-resolved model
-// IDs. Their exact route (including suffix/prefix) must survive cooldown canonicalization.
-func (m *Manager) routingQuotaModelForResult(auth *Auth, model string, result Result) string {
+// Prefer the upstream captured at dispatch. Direct MarkResult callers without
+// a dispatch context retain the legacy exact-route resolution fallback.
+func (m *Manager) routingQuotaModelForResult(ctx context.Context, auth *Auth, model string, result Result) string {
+	if dispatched, ok := ctx.Value(routingQuotaDispatchKey{}).(routingQuotaDispatch); ok && auth != nil && dispatched.authID == auth.ID {
+		return dispatched.model
+	}
 	if auth.AuthKind() == AuthKindAPIKey && !m.usesPublishedModelRoutes(auth) {
 		route := strings.TrimSpace(result.RouteModel)
 		if route == "" {

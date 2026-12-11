@@ -412,6 +412,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				execOpts.Metadata = setCrossAccountFailoverMetadata(execOpts.Metadata)
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, preparedAuth, routeModel, upstreamModel, restoreModel)
+			execCtx = withDispatchedRoutingQuotaModel(execCtx, preparedAuth, upstreamModel)
 			if !restoreModel {
 				execReq = attachResolvedHomeModelInfo(execReq, preparedAuth, routeModel, selection.modelInfo, selection.configurationUpdateSupport)
 			}

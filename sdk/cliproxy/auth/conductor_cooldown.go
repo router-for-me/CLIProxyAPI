@@ -2323,7 +2323,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		verificationStarted := now
 		retainRoutingQuota := false
 		if routingQuotaVerification {
-			verifiedQuotaModel = m.routingQuotaModelForResult(auth, modelKey, result)
+			verifiedQuotaModel = m.routingQuotaModelForResult(ctx, auth, modelKey, result)
 			verificationStarted = routingQuotaVerifyStartedAt(ctx, now)
 			retainRoutingQuota = usesEarliestReset(m.selector) && newerRoutingQuotaBlocksVerify(auth, verifiedQuotaModel, verificationStarted, now)
 		}
@@ -3070,7 +3070,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			scope, route := "", ""
 			cfg := m.runtimeConfigSnapshot()
 			if cfg != nil && (codex && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
-				scope = canonicalModelKey(m.routingQuotaModelForResult(auth, modelKey, result))
+				scope = canonicalModelKey(m.routingQuotaModelForResult(ctx, auth, modelKey, result))
 				route = canonicalModelKey(result.RouteModel)
 			}
 			if codex {
