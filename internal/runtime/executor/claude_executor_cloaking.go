@@ -5254,6 +5254,43 @@ func normalizeCacheControlTTLDoc(doc *ojson.Doc) bool {
 	return modified
 }
 
+// normalizeCacheControlScopeDoc enforces Anthropic's global cache scope rule:
+// cache_control.scope "global" is valid only when every earlier breakpoint in
+// evaluation order (tools → system → messages) is also global. Cloaking puts
+// its own unscoped breakpoint on the Claude Code identity block and then moves
+// the caller's system blocks after it, so a caller's global scope would be
+// rejected with a 400. Once a non-global breakpoint is seen, later global
+// blocks drop the scope and fall back to the default (organization) scope.
+func normalizeCacheControlScopeDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+
+	seenNarrower := false
+	modified := false
+	forEachClaudeCacheControlPathDoc(doc, func(path string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		if cc.Get("scope").String() != "global" {
+			seenNarrower = true
+			return true
+		}
+		if !seenNarrower {
+			return true
+		}
+		scopePath := "cache_control.scope"
+		if path != "" {
+			scopePath = path + "." + scopePath
+		}
+		if errDel := doc.Delete(scopePath); errDel == nil {
+			modified = true
+		}
+		return true
+	})
+	return modified
+}
+
 // enforceCacheControlLimit removes excess cache_control blocks from a payload
 // so the total does not exceed the Anthropic API limit (currently 4).
 //
