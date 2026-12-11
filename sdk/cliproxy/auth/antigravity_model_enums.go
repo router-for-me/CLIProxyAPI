@@ -1019,9 +1019,12 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 		ua = authMetadataString(auth, "user_agent")
 	}
 	if ua == "" {
-		if cfg != nil {
+		switch {
+		case cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Antigravity.ClientProfile), "cli"):
+			ua = misc.AntigravityCLIUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
+		case cfg != nil:
 			ua = misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
-		} else {
+		default:
 			ua = misc.AntigravityUserAgent()
 		}
 	} else {

@@ -153,6 +153,7 @@ func (e *HTTPStatusError) ResponseBody() []byte {
 // AntigravityAuth handles Antigravity OAuth authentication
 type AntigravityAuth struct {
 	platform               string
+	clientProfile          string
 	httpClient             *http.Client
 	endpointMu             sync.RWMutex
 	endpointURL            string
@@ -160,6 +161,18 @@ type AntigravityAuth struct {
 	onboardPollIntervalSet bool
 	onboardPollInterval    time.Duration
 	onboardMaxPollAttempts int
+}
+
+// SetClientProfile records the effective client family ("cli" or "hub") for
+// project-discovery requests, so the per-credential profile overrides the
+// global setting in both directions.
+func (o *AntigravityAuth) SetClientProfile(profile string) {
+	if o == nil {
+		return
+	}
+	o.endpointMu.Lock()
+	o.clientProfile = strings.ToLower(strings.TrimSpace(profile))
+	o.endpointMu.Unlock()
 }
 
 // SetAuthMode records the effective Antigravity auth_mode (for example
@@ -987,11 +1000,12 @@ func NewAntigravityAuth(cfg *config.Config, httpClient *http.Client) *Antigravit
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
+	profile := cfg.Antigravity.ClientProfile
 	if httpClient != nil {
-		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform}
+		return &AntigravityAuth{httpClient: httpClient, platform: cfg.Antigravity.UserAgentPlatform, clientProfile: profile}
 	}
 	return &AntigravityAuth{
-		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform,
+		httpClient: newAntigravityAuthHTTPClient(cfg), platform: cfg.Antigravity.UserAgentPlatform, clientProfile: profile,
 	}
 }
 
@@ -1038,6 +1052,9 @@ func newAntigravityAuthHTTPClient(cfg *config.Config) *http.Client {
 }
 
 func (o *AntigravityAuth) shortUserAgent() string {
+	if strings.EqualFold(strings.TrimSpace(o.clientProfile), "cli") {
+		return misc.AntigravityCLIUserAgentForPlatform(o.platform)
+	}
 	return misc.AntigravityUserAgentForPlatform(o.platform)
 }
 
@@ -1459,14 +1476,30 @@ func extractAntigravityPaidTierID(loadResp map[string]any) string {
 	return ""
 }
 
-func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string) (map[string]any, error) {
-	userAgent := o.shortUserAgent()
+// loadCodeAssistRequestDoc builds the loadCodeAssist body for the effective
+// client family. The official CLI sends only the IDE metadata; Hub identities
+// keep the eligibility mode they always sent.
+func (o *AntigravityAuth) loadCodeAssistRequestDoc(cloudaicompanionProject string) *ojson.Doc {
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
+	profile := ""
+	if o != nil {
+		o.endpointMu.RLock()
+		profile = o.clientProfile
+		o.endpointMu.RUnlock()
+	}
+	if !strings.EqualFold(strings.TrimSpace(profile), "cli") {
+		_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
+	}
 	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {
 		_ = doc.Set("cloudaicompanionProject", trimmedProject)
 	}
+	return doc
+}
+
+func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string) (map[string]any, error) {
+	userAgent := o.shortUserAgent()
+	doc := o.loadCodeAssistRequestDoc(cloudaicompanionProject)
 
 	// Always discover against the fixed endpoint so a broken dynamic endpoint cannot wedge future discovery.
 	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", DailyAPIEndpoint, APIVersion)

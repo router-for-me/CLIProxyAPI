@@ -1716,7 +1716,17 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
+	authHelper := antigravity.NewAntigravityAuth(e.cfg, tracedClient)
+	// Always set the effective profile: "cli" only when the credential does not
+	// override it with a Hub identity, otherwise explicitly "hub", so a
+	// credential-level Hub user_agent keeps its request shape under a global CLI
+	// profile.
+	profile := "hub"
+	if antigravityCLIProfileActive(auth, e.cfg) {
+		profile = "cli"
+	}
+	authHelper.SetClientProfile(profile)
+	projectID, paidTierID, errFetch := authHelper.FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch
