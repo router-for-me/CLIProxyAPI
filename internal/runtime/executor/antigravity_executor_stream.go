@@ -788,7 +788,15 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 				return false
 			}
-			emitTranslatedPayload := func(p []byte) bool {
+			// emitTranslatedPayload sends one frame to the client. agyProjected
+			// says the scan loop already projected the AGY wrapper into the
+			// caller's tool; projecting again would unwrap a downstream tool that
+			// is itself named call_mcp_tool a second time.
+			// Same predicate the scan loop uses to project the AGY wrapper, so
+			// the client exit and the scan loop agree on whether a frame was
+			// projected.
+			agyMapping := antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
+			emitTranslatedPayload := func(p []byte, agyProjected bool) bool {
 				// Filter usage metadata for normal requests so only the terminal chunk retains
 				// client-visible usage statistics; 270s prompt-cache keepalives require early
 				// usageMetadata unmodified so the client can cancel immediately.
@@ -802,7 +810,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				reporter.ObserveResponseModel(p)
 
 				p = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, p)
-				if antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
+				if !agyProjected && antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated) {
 					p = helps.RewriteAntigravityAGYToolResponse(p)
 				}
 				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(p), &param, claudeInputTokens)
@@ -845,9 +853,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				return true
 			}
-			processPayload := func(p []byte) bool {
+			processPayload := func(p []byte, agyProjected bool) bool {
 				if isKeepalive {
-					return emitTranslatedPayload(p)
+					return emitTranslatedPayload(p, agyProjected)
 				}
 				shells, action, finishReason := zeroOutputGuard.ObserveWithEarlyUsage(p, e.cfg != nil && e.cfg.Antigravity.PreserveStreamUsageMetadata)
 				switch action {
@@ -860,17 +868,17 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if len(errFrame) == 0 {
 						errFrame = p
 					}
-					if !emitTranslatedPayload(errFrame) {
+					if !emitTranslatedPayload(errFrame, agyProjected) {
 						return false
 					}
 					return failZeroOutput(finishReason)
 				default:
 					for _, shell := range shells {
-						if !emitTranslatedPayload(shell) {
+						if !emitTranslatedPayload(shell, agyProjected) {
 							return false
 						}
 					}
-					return emitTranslatedPayload(p)
+					return emitTranslatedPayload(p, agyProjected)
 				}
 			}
 			failZeroOutputFromGuard := func() {
@@ -878,7 +886,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if action == helps.GeminiZeroOutputEmitErrorThenFail {
 					errFrame := zeroOutputGuard.AbnormalFrame()
 					if len(errFrame) > 0 {
-						if !emitTranslatedPayload(errFrame) {
+						if !emitTranslatedPayload(errFrame, false) {
 							return
 						}
 					} else {
@@ -906,7 +914,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if replayAccumulator != nil {
 					replayAccumulator.ObserveSSELine(synthFrame)
 				}
-				if !processPayload(synthFrame) {
+				// The synthetic frame derives from lastValidPayload, taken before
+				// the scan loop projected the frame, so the client exit still
+				// projects it.
+				if !processPayload(synthFrame, false) {
 					return
 				}
 				publishHeaders(activeHeaders)
@@ -1185,7 +1196,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						flushed := pendingFilterPayload
 						pendingFilterPayload = nil
 						pendingFilterMsg = ""
-						if !processPayload(flushed) {
+						if !processPayload(flushed, agyMapping) {
 							return
 						}
 					}
@@ -1194,7 +1205,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						pendingFilterMsg = filterMsg
 						continue
 					}
-					if !processPayload(forwardPayload) {
+					// forwardPayload derives from workingPayload, which the scan loop
+					// already projected.
+					if !processPayload(forwardPayload, agyMapping) {
 						return
 					}
 				}
@@ -1296,7 +1309,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if replayAccumulator != nil {
 					replayAccumulator.ObserveSSELine(synthFrame)
 				}
-				if !processPayload(synthFrame) {
+				// The synthetic frame derives from lastValidPayload, taken before
+				// the scan loop projected the frame, so the client exit still
+				// projects it.
+				if !processPayload(synthFrame, false) {
 					return
 				}
 			}
@@ -1352,7 +1368,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					return
 				default:
 					for _, shell := range shells {
-						if !emitTranslatedPayload(shell) {
+						if !emitTranslatedPayload(shell, false) {
 							return
 						}
 					}

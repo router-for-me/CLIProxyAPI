@@ -5,12 +5,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -307,4 +310,122 @@ func TestAntigravityAGYProfileCountTokensCountsTheGenerationEnvelope(t *testing.
 	if temp := ojson.GetBytes(countBody, "request.generationConfig.temperature"); temp.Type != ojson.Number || temp.Float() != 0.25 {
 		t.Fatalf("the configured temperature did not reach the count request: %s", countBody)
 	}
+}
+
+// The client-facing stream projects the AGY wrapper exactly once. The scan
+// loop already projects the frame before it reaches the client exit, so a
+// second projection there would unwrap a downstream tool that is itself named
+// call_mcp_tool (an MCP router) one level too far and emit its inner tool. An
+// ordinary downstream tool must still come out projected.
+func TestAntigravityAGYStreamProjectsTheWrapperExactlyOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		upstream   string
+		wantName   string
+		wantArgs   string
+		forbidName string
+	}{
+		{
+			name:       "downstream router named call_mcp_tool",
+			upstream:   `{"id":"c1","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"call_mcp_tool","Arguments":{"ToolName":"read","Arguments":{"path":"notes.txt"}}}}`,
+			wantName:   "call_mcp_tool",
+			wantArgs:   `{"ToolName":"read","Arguments":{"path":"notes.txt"}}`,
+			forbidName: `"name":"read"`,
+		},
+		{
+			name:       "ordinary downstream tool",
+			upstream:   `{"id":"c2","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"read","Arguments":{"path":"notes.txt"}}}`,
+			wantName:   "read",
+			wantArgs:   `{"path":"notes.txt"}`,
+			forbidName: `"name":"call_mcp_tool"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callFrame := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":` + tc.upstream + `}]},"finishReason":"STOP"}],"responseId":"fixture"}}` + "\n\n"
+			if !json.Valid([]byte(strings.TrimSpace(strings.TrimPrefix(callFrame, "data:")))) {
+				t.Fatalf("the test fixture is not valid JSON: %s", callFrame)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(callFrame))
+			}))
+			defer server.Close()
+
+			exec := NewAntigravityExecutor(&config.Config{Antigravity: agyBarrierConfig()})
+			// Each case owns a fresh credential and a clean replay and signature
+			// registry: the first case's tool call otherwise leaves replay
+			// state that the second case's single frame is judged against.
+			internalcache.ClearAntigravityReasoningReplayCache()
+			t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+			internalcache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+			auth := newIssue7753AntigravityAuth(tc.name, server.URL)
+			t.Cleanup(func() { closeAntigravityAuthIdleTransports(auth) })
+			result, errExecute := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+				Model: "gemini-3-flash",
+				// Declare the caller's tool: the router case declares a tool that
+				// is itself named call_mcp_tool, the ordinary case declares read.
+				Payload: zzAGYStreamRequest(tc.wantName),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, Stream: true})
+			if errExecute != nil {
+				t.Fatalf("ExecuteStream() error = %v", errExecute)
+			}
+			var streamed strings.Builder
+			for chunk := range result.Chunks {
+				streamed.Write(chunk.Payload)
+				if chunk.Err != nil {
+					t.Fatalf("stream chunk error = %v", chunk.Err)
+				}
+			}
+			out := streamed.String()
+			if !strings.Contains(out, `"functionCall":{"id":`) && !strings.Contains(out, `"functionCall":{`) {
+				t.Fatalf("the tool call never reached the client: %q", out)
+			}
+			// The antigravity-native stream relays the candidate frame as the
+			// response envelope, optionally behind an SSE data prefix.
+			body := out
+			if start := strings.Index(out, "{"); start >= 0 {
+				body = strings.TrimSpace(out[start:])
+			}
+			if end := strings.Index(body, "[DONE]"); end >= 0 {
+				body = strings.TrimSpace(body[:end])
+			}
+			frame := ojson.NewDocString(body)
+			var gotName, gotArgs string
+			for _, prefix := range []string{"response.candidates", "candidates"} {
+				call := frame.Get(prefix + ".0.content.parts.0.functionCall")
+				if call.Exists() {
+					gotName, gotArgs = call.Get("name").Str, call.Get("args").Raw
+					break
+				}
+				for i := 0; i < 8; i++ {
+					call = frame.Get(prefix + ".0.content.parts." + strconv.Itoa(i) + ".functionCall")
+					if call.Exists() {
+						gotName, gotArgs = call.Get("name").Str, call.Get("args").Raw
+						break
+					}
+				}
+				if gotName != "" {
+					break
+				}
+			}
+			if gotName != tc.wantName || gotArgs != tc.wantArgs {
+				t.Fatalf("client saw name=%q args=%s, want name=%q args=%s\nstream: %q", gotName, gotArgs, tc.wantName, tc.wantArgs, out)
+			}
+			if strings.Contains(out, tc.forbidName) {
+				t.Fatalf("the stream contains %s, which must not be there:\n%q", tc.forbidName, out)
+			}
+		})
+	}
+}
+
+// zzAGYStreamRequest is an antigravity-native request that declares one tool.
+func zzAGYStreamRequest(toolName string) []byte {
+	doc := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"read the notes"}]}],"tools":[{"functionDeclarations":[{"name":"read","description":"Read a file.","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"}},"required":["path"]}}]}]}}`)
+	if toolName == "call_mcp_tool" {
+		_ = doc.Set("request.tools.0.functionDeclarations.0.name", "call_mcp_tool")
+		_ = doc.SetRaw("request.tools.0.functionDeclarations.0.parameters", `{"type":"OBJECT","properties":{"ToolName":{"type":"STRING"},"Arguments":{"type":"STRING"}},"required":["ToolName","Arguments"]}`)
+	}
+	return doc.Bytes()
 }
