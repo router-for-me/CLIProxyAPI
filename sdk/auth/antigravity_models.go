@@ -323,7 +323,7 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 		borrowed.CheckRedirect = client.CheckRedirect
 		client = &borrowed
 	} else {
-		transport, errProxy := newAntigravityProbeTransport(req.ProxyURL)
+		transport, errProxy := newAntigravityProbeTransportForUserAgent(req.ProxyURL, antigravityProbeUserAgent(req.UserAgent))
 		if errProxy != nil {
 			return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
 		}
@@ -341,10 +341,7 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 	if errReq != nil {
 		return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
 	}
-	userAgent := strings.TrimSpace(req.UserAgent)
-	if userAgent == "" {
-		userAgent = AntigravityUserAgent()
-	}
+	userAgent := antigravityProbeUserAgent(req.UserAgent)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 	httpReq.Header.Set("User-Agent", userAgent)
@@ -401,7 +398,21 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 	return hints, AntigravityProbeStatusSuccess
 }
 
+// antigravityProbeUserAgent returns the User-Agent a probe sends: the caller's, or the Hub default.
+func antigravityProbeUserAgent(userAgent string) string {
+	if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
+		return userAgent
+	}
+	return AntigravityUserAgent()
+}
+
 func newAntigravityProbeTransport(proxyURL string) (*http.Transport, error) {
+	return newAntigravityProbeTransportForUserAgent(proxyURL, "")
+}
+
+// newAntigravityProbeTransportForUserAgent builds the probe transport with the ALPN
+// protocols of the platform userAgent names (the configured default when empty).
+func newAntigravityProbeTransportForUserAgent(proxyURL, userAgent string) (*http.Transport, error) {
 	transport, mode, errProxy := proxyutil.BuildHTTPTransport(strings.TrimSpace(proxyURL))
 	if errProxy != nil {
 		return nil, errProxy
@@ -421,10 +432,10 @@ func newAntigravityProbeTransport(proxyURL string) (*http.Transport, error) {
 			return nil, nil
 		}
 	}
-	return configureAntigravityHTTP11Transport(transport), nil
+	return configureAntigravityHTTP11Transport(transport, misc.AntigravityALPNProtocolsForUserAgent(userAgent)), nil
 }
 
-func configureAntigravityHTTP11Transport(transport *http.Transport) *http.Transport {
+func configureAntigravityHTTP11Transport(transport *http.Transport, alpn []string) *http.Transport {
 	if transport == nil {
 		return nil
 	}
@@ -438,8 +449,8 @@ func configureAntigravityHTTP11Transport(transport *http.Transport) *http.Transp
 		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
 	}
 	// HTTP/2 is disabled above; offer the ALPN protocols of the official client
-	// for the configured platform (none, or http/1.1 for Linux x64).
-	transport.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
+	// for the request's platform (none, or http/1.1 for Linux x64).
+	transport.TLSClientConfig.NextProtos = alpn
 	return transport
 }
 
@@ -1725,7 +1736,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 
 	client := req.HTTPClient
 	if client == nil {
-		transport, errProxy := newAntigravityProbeTransport(req.ProxyURL)
+		transport, errProxy := newAntigravityProbeTransportForUserAgent(req.ProxyURL, antigravityProbeUserAgent(req.UserAgent))
 		if errProxy != nil {
 			return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: build transport: %w", path, errProxy)
 		}
@@ -1753,10 +1764,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 	if errReq != nil {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: create request: %w", path, errReq)
 	}
-	userAgent := strings.TrimSpace(req.UserAgent)
-	if userAgent == "" {
-		userAgent = AntigravityUserAgent()
-	}
+	userAgent := antigravityProbeUserAgent(req.UserAgent)
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 	httpReq.Header.Set("User-Agent", userAgent)
 	if method == http.MethodPost {

@@ -622,3 +622,25 @@ func TestAntigravityALPNProtocolsFollowConfiguredPlatform(t *testing.T) {
 		t.Fatalf("AntigravityALPNProtocols() on darwin/arm64 = %v, want none", got)
 	}
 }
+
+func TestAntigravityALPNProtocolsForPlatformAndUserAgent(t *testing.T) {
+	setAntigravityDefaultPlatformForTest(t, "")
+
+	if got := AntigravityALPNProtocolsForPlatform("linux/amd64"); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ForPlatform(linux/amd64) = %v, want [http/1.1]", got)
+	}
+	if got := AntigravityALPNProtocolsForPlatform(""); got != nil {
+		t.Fatalf("ForPlatform(\"\") with no default = %v, want none", got)
+	}
+	linuxUA := "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)"
+	if got := AntigravityALPNProtocolsForUserAgent(linuxUA); len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ForUserAgent(linux) = %v, want [http/1.1]", got)
+	}
+	if got := AntigravityALPNProtocolsForUserAgent("antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64)"); got != nil {
+		t.Fatalf("ForUserAgent(darwin) = %v, want none", got)
+	}
+	setAntigravityDefaultPlatformForTest(t, "linux/amd64")
+	if got := AntigravityALPNProtocolsForUserAgent("custom-client/1.0"); len(got) != 1 {
+		t.Fatalf("ForUserAgent(no platform) = %v, want the configured default", got)
+	}
+}

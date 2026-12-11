@@ -1371,3 +1371,22 @@ func TestAntigravityTransportsFollowPlatformReload(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityTransportALPNFollowsSuppliedConfigWithoutProcessDefault(t *testing.T) {
+	ResetAntigravityTransports()
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(ResetAntigravityTransports)
+
+	cfg := &config.Config{}
+	cfg.Antigravity.UserAgentPlatform = "linux/amd64"
+	auth := antigravityAuthWithIDAndProxy("supplied-config-alpn", "")
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	for name, got := range map[string]*http.Transport{
+		"direct":  antigravityHTTP11Transport(auth, base, cfg),
+		"proxied": antigravityProxiedHTTP11Transport(auth, "http://127.0.0.1:9", cfg),
+	} {
+		if protos := got.TLSClientConfig.NextProtos; len(protos) != 1 || protos[0] != "http/1.1" {
+			t.Fatalf("%s transport ALPN = %v, want [http/1.1]", name, protos)
+		}
+	}
+}

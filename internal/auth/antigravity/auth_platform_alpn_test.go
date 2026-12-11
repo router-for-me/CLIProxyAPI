@@ -1,0 +1,31 @@
+package antigravity
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+)
+
+// A standalone SDK login builds the auth service straight from its config, without
+// server startup or a runtime config apply: the ALPN must follow that config.
+func TestNewAntigravityAuthALPNFollowsSuppliedPlatformWithoutProcessDefault(t *testing.T) {
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(func() { misc.SetAntigravityDefaultPlatform("") })
+
+	cfg := &config.Config{}
+	cfg.Antigravity.UserAgentPlatform = "linux/amd64"
+	transport, ok := NewAntigravityAuth(cfg, nil).httpClient.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil {
+		t.Fatalf("transport = %T, want *http.Transport with a TLS config", NewAntigravityAuth(cfg, nil).httpClient.Transport)
+	}
+	if got := transport.TLSClientConfig.NextProtos; len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("ALPN = %v, want [http/1.1]", got)
+	}
+
+	transport = NewAntigravityAuth(&config.Config{}, nil).httpClient.Transport.(*http.Transport)
+	if got := transport.TLSClientConfig.NextProtos; got != nil {
+		t.Fatalf("default platform ALPN = %v, want none", got)
+	}
+}

@@ -93,7 +93,11 @@ func newAntigravityGroundingHTTP11Client(ctx context.Context, cfg *config.Config
 		} else {
 			cloned.TLSClientConfig = cloned.TLSClientConfig.Clone()
 		}
-		cloned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
+		platform := ""
+		if cfg != nil {
+			platform = cfg.Antigravity.UserAgentPlatform
+		}
+		cloned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(platform)
 		if cloned.MaxIdleConnsPerHost >= 0 && cloned.MaxIdleConnsPerHost < antigravityGroundingMaxConcurrency {
 			cloned.MaxIdleConnsPerHost = antigravityGroundingMaxConcurrency
 		}

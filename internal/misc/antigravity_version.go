@@ -268,13 +268,40 @@ func antigravityConfiguredPlatform() string {
 	return platform
 }
 
-// AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the configured
-// platform: http/1.1 for the Linux x64 client (2.39.0), none otherwise.
-func AntigravityALPNProtocols() []string {
-	if antigravityConfiguredPlatform() == "linux/amd64" {
+// AntigravityALPNProtocols returns the ALPN protocols the official Antigravity client offers on the process-wide
+// configured platform.
+func AntigravityALPNProtocols() []string { return AntigravityALPNProtocolsForPlatform("") }
+
+// AntigravityALPNProtocolsForPlatform returns the ALPN protocols the official Antigravity client offers on the given
+// platform (a Go OS/architecture pair or "host"; empty means the configured default): http/1.1 for the Linux x64
+// client (2.39.0), none otherwise. Callers pass the platform their User-Agent names.
+func AntigravityALPNProtocolsForPlatform(platform string) []string {
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		platform = antigravityConfiguredPlatform()
+	}
+	if platform == "host" {
+		platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if platform == "linux/amd64" {
 		return []string{"http/1.1"}
 	}
 	return nil
+}
+
+// AntigravityALPNProtocolsForUserAgent returns the ALPN protocols for the platform a Hub User-Agent names
+// ("os_type=<os>; arch=<arch>"), or for the configured default when it names none.
+func AntigravityALPNProtocolsForUserAgent(userAgent string) []string {
+	_, rest, okOS := strings.Cut(userAgent, "os_type=")
+	osName, rest, okSep := strings.Cut(rest, "; arch=")
+	if !okOS || !okSep {
+		return AntigravityALPNProtocolsForPlatform("")
+	}
+	arch := rest
+	if end := strings.IndexAny(arch, ";) "); end >= 0 {
+		arch = arch[:end]
+	}
+	return AntigravityALPNProtocolsForPlatform(strings.TrimSpace(osName) + "/" + strings.TrimSpace(arch))
 }
 
 // antigravityManifestURLForPlatform points the macOS arm64 update feed at the Linux x64 one for a Linux x64 client,

@@ -17,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 )
@@ -798,5 +799,22 @@ func TestResolveAntigravityGroundingURLsHeadFallbackSetsUserAgentAndUsesCache(t 
 		if ua != wantUA || strings.Contains(ua, "Go-http-client") {
 			t.Fatalf("HEAD request %d User-Agent = %q, want %q", i, ua, wantUA)
 		}
+	}
+}
+
+func TestAntigravityGroundingClientALPNFollowsSuppliedConfig(t *testing.T) {
+	misc.SetAntigravityDefaultPlatform("")
+	t.Cleanup(func() { misc.SetAntigravityDefaultPlatform("") })
+
+	cfg := &config.Config{}
+	cfg.Antigravity.UserAgentPlatform = "linux/amd64"
+	client, cleanup := newAntigravityGroundingHTTP11Client(context.Background(), cfg, nil)
+	defer cleanup()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", client.Transport)
+	}
+	if got := transport.TLSClientConfig.NextProtos; len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("grounding ALPN = %v, want [http/1.1]", got)
 	}
 }

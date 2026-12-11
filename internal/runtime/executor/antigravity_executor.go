@@ -290,6 +290,15 @@ type antigravityTransportKey struct {
 	alpn                        string
 }
 
+// antigravityALPNProtocols returns the ALPN protocols for the platform the request
+// User-Agent derives from cfg (its user-agent-platform, or the configured default).
+func antigravityALPNProtocols(cfg *config.Config) []string {
+	if cfg == nil {
+		return misc.AntigravityALPNProtocols()
+	}
+	return misc.AntigravityALPNProtocolsForPlatform(cfg.Antigravity.UserAgentPlatform)
+}
+
 func defaultAntigravityBaseTransport() *http.Transport {
 	if transport, ok := http.DefaultTransport.(*http.Transport); ok && transport != nil {
 		return transport
@@ -316,7 +325,11 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	}
 	// HTTP/2 is disabled above; offer the ALPN protocols of the official client
 	// for the configured platform (none, or http/1.1 for Linux x64).
-	clone.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocols()
+	var cfg *config.Config
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+	clone.TLSClientConfig.NextProtos = antigravityALPNProtocols(cfg)
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }
@@ -400,7 +413,7 @@ func antigravityHTTP11Transport(auth *cliproxyauth.Auth, base *http.Transport, c
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
-		alpn:                        strings.Join(misc.AntigravityALPNProtocols(), ","),
+		alpn:                        strings.Join(antigravityALPNProtocols(cfg), ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
 		return cloneTransportWithHTTP11(base, cfgs...), nil
@@ -436,7 +449,7 @@ func antigravityProxiedHTTP11Transport(auth *cliproxyauth.Auth, proxyURL string,
 		idleConnTimeout:             settings.idleConnTimeout,
 		maxIdleConnsPerHost:         settings.maxIdleConnsPerHost,
 		maxIdleConnsPerHostExplicit: settings.maxIdleConnsPerHostExplicit,
-		alpn:                        strings.Join(misc.AntigravityALPNProtocols(), ","),
+		alpn:                        strings.Join(antigravityALPNProtocols(cfg), ","),
 	}
 	transport, errGet := antigravityTransports.Get(key, func() (*http.Transport, error) {
 		base, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
