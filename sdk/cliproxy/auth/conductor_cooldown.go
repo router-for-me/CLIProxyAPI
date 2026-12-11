@@ -3269,6 +3269,12 @@ func existingModelState(auth *Auth, model string) *ModelState {
 	if auth == nil || model == "" || len(auth.ModelStates) == 0 {
 		return nil
 	}
+	if UsesPublishedCredentialModels(auth.Provider) {
+		keys := ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState)
+		if keys.Legacy != "" && auth.ModelStates[keys.Current] != nil {
+			return auth.ModelStates[keys.Current]
+		}
+	}
 	if state, ok := auth.ModelStates[model]; ok && state != nil {
 		return state
 	}
@@ -3294,6 +3300,10 @@ func ensureModelState(auth *Auth, model string) *ModelState {
 	model = modelStateKey(auth, model)
 	if auth == nil || model == "" {
 		return nil
+	}
+	if UsesPublishedCredentialModels(auth.Provider) {
+		keys := ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState)
+		ConsolidateCredentialModelState(keys, auth.ModelStates, nil, modelQuotaResetAt)
 	}
 	normalizeModelStates(auth)
 	if auth.ModelStates == nil {

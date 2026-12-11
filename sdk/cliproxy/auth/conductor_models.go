@@ -182,12 +182,7 @@ func (m *Manager) usesPublishedModelRoutes(auth *Auth) bool {
 	if auth == nil || strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) != "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
-	case "copilot", "devin":
-		return !m.HomeEnabled()
-	default:
-		return false
-	}
+	return UsesPublishedCredentialModels(auth.Provider) && !m.HomeEnabled()
 }
 
 func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeModel string) registry.ClientModelRouteInfo {
