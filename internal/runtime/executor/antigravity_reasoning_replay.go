@@ -3600,6 +3600,11 @@ type antigravityReplayPartRange struct {
 	valid       bool
 }
 
+// contains reports whether a part index lies inside the range.
+func (r antigravityReplayPartRange) contains(part int) bool {
+	return r.valid && part >= r.first && part <= r.last
+}
+
 func (r *antigravityReplayPartRange) add(part int) {
 	if !r.valid || r.last+1 != part {
 		r.first = part
@@ -3841,19 +3846,6 @@ func (a *antigravityReasoningReplayAccumulator) appendItem(item []byte) {
 	a.itemBytes += len(item)
 }
 
-func (a *antigravityReasoningReplayAccumulator) hasAGYAggregateItem() bool {
-	if a == nil {
-		return false
-	}
-	for _, raw := range a.items {
-		item := util.ParseGJSONBytesNoCopy(raw)
-		if item.Get("type").String() == antigravityAGYAggregateCall && item.Get("contentIndex").Int() == int64(a.contentIndex) {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFunctionCall(signature string, carrierPartIndex int) bool {
 	if a == nil || signature == "" {
 		return false
@@ -3862,9 +3854,13 @@ func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFun
 		if a.attachAGYDetachedSignatureToLeadingCall(signature, carrierPartIndex) {
 			return true
 		}
-		// Native built-ins stay ordinary function_call_part records, but a
-		// projected MCP group that fails its strict boundary must not fall back.
-		if a.hasAGYAggregateItem() {
+		// A projected MCP group that fails its strict boundary must not fall
+		// back onto an older call. The fallback is suppressed only when the call
+		// the carrier directly follows belongs to the projected group. An earlier
+		// MCP group separated from this carrier by text or a native built-in does
+		// not suppress it, so a native built-in later in the same turn keeps its
+		// detached signature.
+		if a.agyCallGroup.valid && a.agyCallGroup.contains(carrierPartIndex-1) {
 			return false
 		}
 	}

@@ -973,6 +973,22 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 }
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
+// observeNonStreamReplayFrame feeds one SSE frame to the legacy replay
+// accumulator. Under the AGY response mapping the strict ledger keeps the
+// original wrapped call and the client-facing history carries the projected
+// downstream call, so the legacy path must observe the projected frame the
+// same way the streaming path does; otherwise it records call_mcp_tool and
+// cannot match the next turn.
+func (e *AntigravityExecutor) observeNonStreamReplayFrame(replayAccumulator *antigravityReasoningReplayAccumulator, mappingEnabled bool, frame []byte) {
+	if replayAccumulator == nil {
+		return
+	}
+	if mappingEnabled && !replayAccumulator.agyProjectedCalls {
+		frame = helps.RewriteAntigravityAGYToolResponse(frame)
+	}
+	replayAccumulator.ObserveSSELine(frame)
+}
+
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
@@ -1098,6 +1114,9 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		replayScope.agyCapture = replayScope.agyCapture && antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
 		replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
 	}
+	// Same predicate the response rewrite uses, so the legacy replay path and the
+	// client-facing history observe the same projected call.
+	agyMapping := antigravityAGYResponseMappingEnabled(e.cfg, selection.ID, translated)
 	var (
 		httpResp          *http.Response
 		lastOKHeaders     http.Header
@@ -1333,9 +1352,7 @@ claudeLegLoop:
 				if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, httpResp.StatusCode, bodyBytes) && helps.IsAntigravityContinuationBudgetExhaustedError(httpResp.StatusCode, bodyBytes) {
 					log.Debugf("antigravity executor: non-stream continuation leg %d hit budget exhaustion (status=%d), converting to synthetic MAX_TOKENS", leg, httpResp.StatusCode)
 					synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastValidPayload, accumulatedUsage)
-					if replayAccumulator != nil {
-						replayAccumulator.ObserveSSELine(synthFrame)
-					}
+					e.observeNonStreamReplayFrame(replayAccumulator, agyMapping, synthFrame)
 					rawPayloads = append(rawPayloads, synthFrame)
 					break claudeLegLoop
 				}
@@ -1434,17 +1451,13 @@ claudeLegLoop:
 						}
 						if isContinuationLeg && !e.matchesRequestScopedStopRule(ctx, auth, statusCode, unwrappedPayload) && helps.IsAntigravityContinuationBudgetExhaustedError(statusCode, unwrappedPayload) {
 							for _, p := range legRawPayloads {
-								if replayAccumulator != nil {
-									replayAccumulator.ObserveSSELine(p)
-								}
+								e.observeNonStreamReplayFrame(replayAccumulator, agyMapping, p)
 								rawPayloads = append(rawPayloads, helps.StripAntigravityIntermediateContinuationPayload(p))
 							}
 							accumulatedUsage = helps.AccumulateAntigravityUsageMetadata(accumulatedUsage, legUsageRaw)
 							log.Debugf("antigravity executor: non-stream continuation leg %d hit in-band budget exhaustion (status=%d), converting to synthetic MAX_TOKENS", leg, statusCode)
 							synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastValidPayload, accumulatedUsage)
-							if replayAccumulator != nil {
-								replayAccumulator.ObserveSSELine(synthFrame)
-							}
+							e.observeNonStreamReplayFrame(replayAccumulator, agyMapping, synthFrame)
 							rawPayloads = append(rawPayloads, synthFrame)
 							break claudeLegLoop
 						}
@@ -1560,9 +1573,7 @@ claudeLegLoop:
 			return cliproxyexecutor.Response{}, err
 		}
 		for _, p := range legRawPayloads {
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(p)
-			}
+			e.observeNonStreamReplayFrame(replayAccumulator, agyMapping, p)
 			if !isNativePassthrough && (legSawContinuation || legContinuationToken != "") {
 				p = helps.StripAntigravityIntermediateContinuationPayload(p)
 			}
@@ -1589,9 +1600,7 @@ claudeLegLoop:
 				continue claudeLegLoop
 			}
 			synthFrame := helps.SynthesizeAntigravityTerminalMaxTokensFrame(lastValidPayload, accumulatedUsage)
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(synthFrame)
-			}
+			e.observeNonStreamReplayFrame(replayAccumulator, agyMapping, synthFrame)
 			rawPayloads = append(rawPayloads, synthFrame)
 		}
 		break claudeLegLoop

@@ -265,3 +265,73 @@ func TestAGYScopedReplayAcrossTurnsAndModes(t *testing.T) {
 		})
 	}
 }
+
+// The non-stream legacy replay path must observe the projected downstream
+// call, because the next tool-result request carries that projected name.
+// Recording the raw wrapper leaves the legacy ledger with call_mcp_tool, which
+// the ordinary matcher cannot pair with the caller's history.
+func TestNonStreamReplayFrameIsProjectedForLegacyAccumulator(t *testing.T) {
+	const sig = "fixture-nonstream-projected-signature"
+	frame := []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"` + sig + `","functionCall":{"id":"call_1","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"read","Arguments":{"path":"notes.txt"}}}}]}}]}}` + "\n\n")
+	// A legacy (non-strict) accumulator: no AGY capture scope.
+	request := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"read the notes"}]}]}}`)
+	legacy := newAntigravityReasoningReplayAccumulator(antigravityReasoningReplayScope{modelName: "gemini-3-pro", sessionKey: "nonstream-legacy"}, request)
+	if legacy == nil {
+		t.Fatal("legacy accumulator was not created")
+	}
+	exec := &AntigravityExecutor{}
+	exec.observeNonStreamReplayFrame(legacy, true, frame)
+	var sawWrapper, sawProjected bool
+	for _, item := range legacy.items {
+		name := ojson.GetBytes(item, "name").String()
+		switch name {
+		case "call_mcp_tool":
+			sawWrapper = true
+		case "read":
+			sawProjected = true
+		}
+	}
+	if sawWrapper || !sawProjected {
+		t.Fatalf("legacy ledger saw wrapper=%t projected=%t, want the projected downstream call only", sawWrapper, sawProjected)
+	}
+
+	// A strict accumulator keeps the original wrapped call for the AGY ledger.
+	strict := newAntigravityReasoningReplayAccumulator(antigravityReasoningReplayScope{modelName: "gemini-3-pro", sessionKey: "nonstream-strict", agyCapture: true}, request)
+	if strict == nil {
+		t.Fatal("strict accumulator was not created")
+	}
+	strict.agyProjectedCalls = true
+	exec.observeNonStreamReplayFrame(strict, true, frame)
+	sawWrapper, sawProjected = false, false
+	for _, item := range strict.items {
+		switch ojson.GetBytes(item, "name").String() {
+		case "call_mcp_tool":
+			sawWrapper = true
+		case "read":
+			sawProjected = true
+		}
+	}
+	if !sawWrapper {
+		t.Fatalf("strict ledger lost the original wrapped call: %v", strict.items)
+	}
+}
+
+// Without the response mapping the frame reaches the accumulator untouched.
+func TestNonStreamReplayFrameIsUntouchedWithoutMapping(t *testing.T) {
+	frame := []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"call_mcp_tool","args":{"ServerName":"tools","ToolName":"read","Arguments":{"path":"notes.txt"}}}}]}}]}}` + "\n\n")
+	request := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"read the notes"}]}]}}`)
+	acc := newAntigravityReasoningReplayAccumulator(antigravityReasoningReplayScope{modelName: "gemini-3-pro", sessionKey: "nonstream-unmapped"}, request)
+	if acc == nil {
+		t.Fatal("accumulator was not created")
+	}
+	(&AntigravityExecutor{}).observeNonStreamReplayFrame(acc, false, frame)
+	sawWrapper := false
+	for _, item := range acc.items {
+		if ojson.GetBytes(item, "name").String() == "call_mcp_tool" {
+			sawWrapper = true
+		}
+	}
+	if !sawWrapper {
+		t.Fatalf("an unmapped frame was rewritten: %v", acc.items)
+	}
+}

@@ -382,3 +382,51 @@ func TestAGYAggregateReplayFixpointSeesRestoredOrdinaryPrefix(t *testing.T) {
 		t.Fatalf("fixpoint did not restore the mixed prefix/call: retained=%d changed=%t %s", len(retained), changed, doc.String())
 	}
 }
+
+// A native built-in later in the same turn keeps its detached signature. Only
+// the projected group the carrier directly follows suppresses the ordinary
+// fallback; an earlier MCP group separated from the carrier must not.
+func TestAGYScopedReplayDetachedMarkerReachesNativeAfterEarlierMCPGroup(t *testing.T) {
+	const marker = "fixture-detached-native-marker"
+	mcp := []byte(fmt.Sprintf(`{"type":%q,"contentIndex":3,"partIndex":0,"thoughtSignature":"mcp-owned-marker"}`, antigravityAGYAggregateCall))
+	// A native built-in is an ordinary function_call_part; the group no longer
+	// reaches the carrier because the built-in sits between them.
+	native := buildAntigravityFunctionCallPartItem(3, 1, 0, ojson.Parse(`{"name":"manage_task","args":{"Action":"list"}}`), "")
+	a := &antigravityReasoningReplayAccumulator{items: [][]byte{mcp, native}, contentIndex: 3, agyProjectedCalls: true}
+	a.agyCallGroup.add(0)
+	const carrierPartIndex = 2
+	if attached := a.attachDetachedSignatureToLastFunctionCall(marker, carrierPartIndex); !attached {
+		t.Fatal("a native built-in after an earlier MCP group lost its detached signature")
+	}
+	if got := ojson.GetBytes(a.items[0], "thoughtSignature").String(); got != "mcp-owned-marker" {
+		t.Fatalf("the earlier MCP group's signature was changed to %q", got)
+	}
+	if got := ojson.GetBytes(a.items[1], "thoughtSignature").String(); got != marker {
+		t.Fatalf("native built-in signature = %q, want the detached marker", got)
+	}
+}
+
+// When the strict matcher declines the projected group the carrier directly
+// follows, the fallback must not move the marker onto that group or onto an
+// older call. Here the adjacent group's leading call is already signed, so the
+// strict matcher returns false and the marker stays unassigned.
+func TestAGYScopedReplayDetachedMarkerStaysUnassignedAfterAdjacentProjectGroup(t *testing.T) {
+	const marker = "fixture-detached-unassigned"
+	item := func(part int, signature string) []byte {
+		return []byte(fmt.Sprintf(`{"type":%q,"contentIndex":3,"partIndex":%d,"thoughtSignature":%q}`, antigravityAGYAggregateCall, part, signature))
+	}
+	older := item(0, "older-owned-marker")
+	leading := item(1, "already-signed-marker")
+	trailing := item(2, "")
+	a := &antigravityReasoningReplayAccumulator{items: [][]byte{older, leading, trailing}, contentIndex: 3, agyProjectedCalls: true}
+	a.agyCallGroup.add(1)
+	a.agyCallGroup.add(2)
+	if attached := a.attachDetachedSignatureToLastFunctionCall(marker, 3); attached {
+		t.Fatal("a detached marker after a declined projected group was attached")
+	}
+	for i, row := range a.items {
+		if ojson.GetBytes(row, "thoughtSignature").String() == marker {
+			t.Fatalf("detached marker leaked onto item %d", i)
+		}
+	}
+}
