@@ -429,6 +429,23 @@ func (e responsesRequestEcho) applyDoc(doc *ojson.Doc, prefix string) {
 	}
 }
 
+// resolveToolWinner resolves a Claude tool name to its winning Responses
+// tool descriptor, falling back to a unique namespace child match when the
+// upstream model emits an unqualified child name (e.g. "exec" for
+// "functions__exec").
+func (st *claudeToResponsesState) resolveToolWinner(name string) (responsesToolDescriptor, bool) {
+	identity := st.ToolNames.identity(name)
+	if d, ok := st.ToolWinners[identity]; ok {
+		return d, true
+	}
+	if identity != "" {
+		if d, ok := uniqueNamespaceChildWinner(st.ToolWinners, identity); ok {
+			return d, true
+		}
+	}
+	return responsesToolDescriptor{}, false
+}
+
 // applyFunctionCallNamespaceFieldsDoc resolves a function call's (name,
 // namespace) from the winners and tool names built once for this stream,
 // matching splitResponsesQualifiedFunctionCallFromRequest without
@@ -439,7 +456,7 @@ func (st *claudeToResponsesState) applyFunctionCallNamespaceFieldsDoc(doc *ojson
 	if qualifiedName != "" {
 		identity := st.ToolNames.identity(qualifiedName)
 		name = identity
-		if descriptor, ok := st.ToolWinners[identity]; ok && !descriptor.direct {
+		if descriptor, ok := st.resolveToolWinner(qualifiedName); ok && !descriptor.direct {
 			name, namespace = descriptor.childName, descriptor.namespace
 		}
 	}
@@ -514,14 +531,15 @@ func (st *claudeToResponsesState) finalizeWebSearchWithStatus(item *claudeRespon
 // isApplyPatch consults the original request's winning declaration, not the
 // sanitized upstream name or a discarded declaration with the same name.
 func (st *claudeToResponsesState) isApplyPatch(name string) bool {
-	d, ok := st.ToolWinners[st.ToolNames.identity(name)]
+	d, ok := st.resolveToolWinner(name)
 	return ok && d.toolType == "custom" && applypatch.IsCustomTool(d.tool)
 }
 
 // isToolSearch reports whether a Claude tool name maps to the client
 // tool_search declaration.
 func (st *claudeToResponsesState) isToolSearch(name string) bool {
-	return st.ToolWinners[st.ToolNames.identity(name)].clientSearch
+	d, _ := st.resolveToolWinner(name)
+	return d.clientSearch
 }
 
 // validateApplyPatchSnapshots permits equivalent JSON spellings but never
@@ -588,7 +606,7 @@ func (st *claudeToResponsesState) emitFuncItem(idx int, force bool, nextSeq func
 		callID = fmt.Sprintf("call_%s_%d", st.ResponseID, idx)
 		st.FuncCallIDs[idx] = callID
 	}
-	d := st.ToolWinners[st.ToolNames.identity(name)]
+	d, _ := st.resolveToolWinner(name)
 	st.FuncCustom[idx] = d.toolType == "custom"
 	outputIndex := st.functionOutputIndex(idx)
 	if st.isToolSearch(name) {
@@ -1762,7 +1780,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 				itemType := "function_call"
 				if st.isToolSearch(cb.Get("name").String()) {
 					itemType = "tool_search_call"
-				} else if st.ToolWinners[st.ToolNames.identity(cb.Get("name").String())].toolType == "custom" {
+				} else if d, ok := st.resolveToolWinner(cb.Get("name").String()); ok && d.toolType == "custom" {
 					itemType = "custom_tool_call"
 				}
 				item := blockToItem[idx]
