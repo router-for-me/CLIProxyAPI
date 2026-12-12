@@ -1565,6 +1565,20 @@ func sessionAffinityTransientAuthIDsFromContext(ctx context.Context) map[string]
 	return authIDs
 }
 
+type sessionAffinityNewSessionAuthsKey struct{}
+
+// withSessionAffinityNewSessionAuths limits picks that create a new binding to auths. Bound
+// sessions keep their auth, because Pick applies the limit only after it finds no binding.
+func withSessionAffinityNewSessionAuths(ctx context.Context, auths []*Auth) context.Context {
+	if len(auths) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sessionAffinityNewSessionAuthsKey{}, auths)
+}
+
 func shouldRebindSessionAffinityOnError(err *Error) bool {
 	if err == nil || shouldSkipCredentialCooldown(err) {
 		return false

@@ -523,6 +523,26 @@ func TestSchedulerPickResponseUnmarshalJSONCompatibility(t *testing.T) {
 	}
 }
 
+func TestSchedulerPickResponseUnmarshalJSONAvoidCandidates(t *testing.T) {
+	for _, payload := range []string{
+		`{"Handled":false,"AvoidCandidates":["busy-1","busy-2"]}`,
+		`{"handled":false,"avoid_candidates":["busy-1","busy-2"]}`,
+	} {
+		var resp SchedulerPickResponse
+		if errUnmarshal := json.Unmarshal([]byte(payload), &resp); errUnmarshal != nil {
+			t.Fatalf("json.Unmarshal(%s) error = %v", payload, errUnmarshal)
+		}
+		if !slices.Equal(resp.AvoidCandidates, []string{"busy-1", "busy-2"}) {
+			t.Fatalf("json.Unmarshal(%s) AvoidCandidates = %v, want [busy-1 busy-2]", payload, resp.AvoidCandidates)
+		}
+	}
+
+	var resp SchedulerPickResponse
+	if errUnmarshal := json.Unmarshal([]byte(`{"avoid_candidates":[1]}`), &resp); errUnmarshal == nil {
+		t.Fatal("json.Unmarshal() with non-string avoid_candidates error = nil, want error")
+	}
+}
+
 func TestSchedulerPickResponseUnmarshalJSONOverwritesExistingFields(t *testing.T) {
 	// Verify that explicit false, empty string, or empty slice in incoming JSON correctly overwrites pre-existing values.
 	resp := SchedulerPickResponse{

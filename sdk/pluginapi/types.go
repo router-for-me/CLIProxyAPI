@@ -691,6 +691,11 @@ type SchedulerPickResponse struct {
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
+	// AvoidCandidates optionally lists auth IDs that new selections should skip when the
+	// scheduler declines handling (Handled: false). Unlike ExcludeCandidates, a request whose
+	// session is already bound to an avoided auth keeps that auth, and the list is ignored
+	// when no other auth is available.
+	AvoidCandidates []string
 }
 
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
@@ -716,6 +721,8 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		AltRejectBody              json.RawMessage `json:"reject_body"`
 		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
 		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
+		AvoidCandidates            json.RawMessage `json:"AvoidCandidates"`
+		AltAvoidCandidates         json.RawMessage `json:"avoid_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -767,17 +774,30 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
 	}
 	if len(raw.ExcludeCandidates) > 0 {
-		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
+		excluded, errExclude := parseCandidateIDsJSON("exclude_candidates", raw.ExcludeCandidates)
 		if errExclude != nil {
 			return errExclude
 		}
 		r.ExcludeCandidates = excluded
 	} else if len(raw.AltExcludeCandidates) > 0 {
-		excluded, errExclude := parseExcludeCandidatesJSON(raw.AltExcludeCandidates)
+		excluded, errExclude := parseCandidateIDsJSON("exclude_candidates", raw.AltExcludeCandidates)
 		if errExclude != nil {
 			return errExclude
 		}
 		r.ExcludeCandidates = excluded
+	}
+	if len(raw.AvoidCandidates) > 0 {
+		avoided, errAvoid := parseCandidateIDsJSON("avoid_candidates", raw.AvoidCandidates)
+		if errAvoid != nil {
+			return errAvoid
+		}
+		r.AvoidCandidates = avoided
+	} else if len(raw.AltAvoidCandidates) > 0 {
+		avoided, errAvoid := parseCandidateIDsJSON("avoid_candidates", raw.AltAvoidCandidates)
+		if errAvoid != nil {
+			return errAvoid
+		}
+		r.AvoidCandidates = avoided
 	}
 	return nil
 }
@@ -798,22 +818,22 @@ func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
 	return json.RawMessage(bytes.Clone(trimmed))
 }
 
-func parseExcludeCandidatesJSON(raw []byte) ([]string, error) {
+func parseCandidateIDsJSON(field string, raw []byte) ([]string, error) {
 	if !ojson.ValidBytes(raw) {
-		return nil, fmt.Errorf("exclude_candidates contains invalid JSON")
+		return nil, fmt.Errorf("%s contains invalid JSON", field)
 	}
 	parsed := ojson.ParseBytes(raw)
 	if parsed.Type == ojson.Null {
 		return nil, nil
 	}
 	if !parsed.IsArray() {
-		return nil, fmt.Errorf("exclude_candidates must be a JSON array")
+		return nil, fmt.Errorf("%s must be a JSON array", field)
 	}
 	items := parsed.Array()
 	out := make([]string, 0, len(items))
 	for _, item := range items {
 		if item.Type != ojson.String {
-			return nil, fmt.Errorf("exclude_candidates entries must be strings")
+			return nil, fmt.Errorf("%s entries must be strings", field)
 		}
 		out = append(out, item.String())
 	}
