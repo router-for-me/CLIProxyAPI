@@ -92,6 +92,9 @@ type VertexCompatModel struct {
 	// DisplayName is the optional human-readable name shown in model catalogs.
 	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
 
+	// MaxContextLength overrides the context window advertised to Codex clients.
+	MaxContextLength int `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+
 	// ForceMapping rewrites upstream response model fields back to Alias.
 	ForceMapping bool `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
 
@@ -104,10 +107,11 @@ type VertexCompatModel struct {
 
 func (m VertexCompatModel) GetOpenAPI() *bool { return m.OpenAPI }
 
-func (m VertexCompatModel) GetName() string        { return m.Name }
-func (m VertexCompatModel) GetAlias() string       { return m.Alias }
-func (m VertexCompatModel) GetDisplayName() string { return m.DisplayName }
-func (m VertexCompatModel) GetForceMapping() bool  { return m.ForceMapping }
+func (m VertexCompatModel) GetName() string          { return m.Name }
+func (m VertexCompatModel) GetAlias() string         { return m.Alias }
+func (m VertexCompatModel) GetDisplayName() string   { return m.DisplayName }
+func (m VertexCompatModel) GetMaxContextLength() int { return m.MaxContextLength }
+func (m VertexCompatModel) GetForceMapping() bool    { return m.ForceMapping }
 func (m VertexCompatModel) GetThinking() *registry.ThinkingSupport {
 	return m.Thinking
 }
