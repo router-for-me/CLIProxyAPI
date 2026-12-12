@@ -57,13 +57,14 @@ func ParseOAuthCallback(input string) (*OAuthCallback, error) {
 	}
 
 	candidate := trimmed
-	if !strings.Contains(candidate, "://") {
+	queryKey, _, hasQueryKey := strings.Cut(candidate, "=")
+	if hasQueryKey && !strings.ContainsAny(queryKey, ":/?#") {
+		candidate = "http://localhost/?" + candidate
+	} else if !strings.Contains(candidate, "://") {
 		if strings.HasPrefix(candidate, "?") {
 			candidate = "http://localhost" + candidate
 		} else if strings.ContainsAny(candidate, "/?#") || strings.Contains(candidate, ":") {
 			candidate = "http://" + candidate
-		} else if strings.Contains(candidate, "=") {
-			candidate = "http://localhost/?" + candidate
 		} else {
 			return nil, fmt.Errorf("invalid callback URL")
 		}
