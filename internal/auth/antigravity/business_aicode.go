@@ -62,3 +62,49 @@ func AICodeMethodPath(business bool, method, projectID, location string) string 
 	return "/" + BusinessAICodeAPIVersion + "/projects/" + url.PathEscape(project) +
 		"/locations/" + NormalizeBusinessLicenseLocation(location) + ":" + method
 }
+
+// BusinessAICodeParentResource returns the project and location named by a
+// Business AICode parent of the form projects/<id> or
+// projects/<id>/locations/<location>. Location is empty when the parent names
+// none, and both are empty when the parent is not such a resource name.
+func BusinessAICodeParentResource(parent string) (project, location string) {
+	parts := strings.Split(strings.TrimSpace(parent), "/")
+	if len(parts) != 2 && len(parts) != 4 {
+		return "", ""
+	}
+	if !strings.EqualFold(parts[0], "projects") {
+		return "", ""
+	}
+	project = NormalizeQuotaProjectID(parts[1])
+	if project == "" || strings.ContainsAny(project, " \t") {
+		return "", ""
+	}
+	if len(parts) == 2 {
+		return project, ""
+	}
+	if !strings.EqualFold(parts[2], "locations") || !businessLicenseLocationPattern.MatchString(strings.ToLower(parts[3])) {
+		return "", ""
+	}
+	return project, strings.ToLower(parts[3])
+}
+
+// AICodeTokenScopeMatches reports whether a cached token minted for cachedScope
+// serves a route that requires wantScope. An empty scope means AICodeScope.
+func AICodeTokenScopeMatches(cachedScope, wantScope string) bool {
+	normalize := func(scope string) string {
+		if scope = strings.TrimSpace(scope); scope != "" {
+			return scope
+		}
+		return AICodeScope
+	}
+	return normalize(cachedScope) == normalize(wantScope)
+}
+
+// AICodeTokenFlightKey keys a token mint by credential and scope, so a mint for
+// one route never answers a caller that needs the scope of another.
+func AICodeTokenFlightKey(cacheKey, scope string) string {
+	if AICodeTokenScopeMatches(scope, AICodeScope) {
+		return cacheKey
+	}
+	return cacheKey + "|scope:" + strings.TrimSpace(scope)
+}

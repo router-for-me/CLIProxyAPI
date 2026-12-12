@@ -680,7 +680,9 @@ func antigravityFailureNextRetryLocked(cacheKey, tokenFailureKey string) time.Ti
 
 type antigravityAICodeProbeTokenEntry struct {
 	accessToken string
-	expiresAt   time.Time
+	// scope is the OAuth scope the token was minted for; empty means AICodeScope.
+	scope     string
+	expiresAt time.Time
 }
 
 type antigravityAICodeProbeOutcome int
@@ -2065,13 +2067,20 @@ func (s *Service) warnAntigravitySignOutMissingAICodeScope(ctx context.Context, 
 }
 
 func getFreshAntigravityAICodeToken(credKey string, now time.Time) (string, bool) {
+	return getFreshAntigravityAICodeTokenForScope(credKey, antigravity.AICodeScope, now)
+}
+
+// getFreshAntigravityAICodeTokenForScope returns the cached token only when it
+// was minted for tokenScope. A credential whose route changed keeps its cache
+// key, so a token minted for the previous route must read as a miss.
+func getFreshAntigravityAICodeTokenForScope(credKey, tokenScope string, now time.Time) (string, bool) {
 	if credKey == "" {
 		return "", false
 	}
 	antigravityAICodeTokenCacheMu.Lock()
 	defer antigravityAICodeTokenCacheMu.Unlock()
 	entry, ok := antigravityAICodeTokenCache.Get(credKey)
-	if !ok || entry.accessToken == "" {
+	if !ok || entry.accessToken == "" || !antigravity.AICodeTokenScopeMatches(entry.scope, tokenScope) {
 		return "", false
 	}
 	if entry.expiresAt.After(now.Add(antigravityAICodeTokenRefreshBuffer)) {
@@ -2173,7 +2182,7 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
 	}
-	if cached, ok := getFreshAntigravityAICodeToken(credKey, now); ok {
+	if cached, ok := getFreshAntigravityAICodeTokenForScope(credKey, tokenScope, now); ok {
 		return cached, sdkauth.AntigravityProbeStatusSuccess, nil
 	}
 	if ctx == nil {
@@ -2187,14 +2196,16 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 		token  string
 		status sdkauth.AntigravityProbeStatus
 	}
-	flightCh := antigravityAICodeTokenGroup.Load().DoChan(credKey, func() (any, error) {
+	// The flight is partitioned by scope so a mint for one route never answers a
+	// caller that needs the token of another.
+	flightCh := antigravityAICodeTokenGroup.Load().DoChan(antigravity.AICodeTokenFlightKey(credKey, tokenScope), func() (any, error) {
 		flightNow := antigravityNowFunc()
 		exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(credKey, flightNow)
 		if cooldownActive {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode scope cooldown active")
 		}
 		defer exchangeGuard.Finish()
-		if cached, ok := getFreshAntigravityAICodeToken(credKey, flightNow); ok {
+		if cached, ok := getFreshAntigravityAICodeTokenForScope(credKey, tokenScope, flightNow); ok {
 			return tokenFlightResult{token: cached, status: sdkauth.AntigravityProbeStatusSuccess}, nil
 		}
 
@@ -2284,6 +2295,7 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 			antigravityAICodeTokenCacheMu.Lock()
 			antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
 				accessToken: accessToken,
+				scope:       tokenScope,
 				expiresAt:   expiresAt,
 			})
 			antigravityAICodeTokenCacheMu.Unlock()

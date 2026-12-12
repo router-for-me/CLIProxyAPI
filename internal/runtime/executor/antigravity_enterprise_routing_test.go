@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -116,6 +117,19 @@ func TestAntigravityEnterpriseLoginCredentialRoutesToBusinessAICode(t *testing.T
 		}
 		if got := ojson.GetBytesNoCopy(gotBody, "parent").String(); got != "projects/acme-gemini-prod" {
 			t.Fatalf("parent = %q, want projects/acme-gemini-prod (body=%s)", got, string(gotBody))
+		}
+	})
+
+	// A credential switched from the consumer route keeps its cache key, so the
+	// token cached for the consumer scope must not be replayed to Business AICode.
+	t.Run("a token cached for the consumer scope is not reused", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
+		t.Setenv("AICODE_ENDPOINT_URL", "")
+		_, _, gotScope, _ := run(t, "enterprise-warm-consumer", func(auth *cliproxyauth.Auth) {
+			setAICodeCachedToken(antigravityAICodeCacheKey(auth), "consumer-scope-tok", antigravityNow().Add(time.Hour))
+		})
+		if gotScope != antigravity.BusinessAICodeScope {
+			t.Fatalf("route token scope = %q, want a fresh %q mint", gotScope, antigravity.BusinessAICodeScope)
 		}
 	})
 

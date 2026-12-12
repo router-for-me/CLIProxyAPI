@@ -983,8 +983,20 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if stream {
 		aicodeMethod = antigravityAICodeStreamMethod
 	}
-	// Business AICode binds the licence project and location in the path.
-	aicodePath := antigravity.AICodeMethodPath(businessMode, aicodeMethod, quotaProject, cliproxyauth.AntigravityLicenseLocation(auth))
+	// Business AICode binds the licence project and location in the path. The
+	// finalized parent is authoritative: a payload rule that rewrites it moves the
+	// path with the body, so the two never name different projects. A filtered or
+	// malformed parent leaves the credential's own project and location.
+	pathProject, pathLocation := quotaProject, cliproxyauth.AntigravityLicenseLocation(auth)
+	if businessMode {
+		if parentProject, parentLocation := antigravity.BusinessAICodeParentResource(aicodeDoc.Get("parent").String()); parentProject != "" {
+			pathProject = parentProject
+			if parentLocation != "" {
+				pathLocation = parentLocation
+			}
+		}
+	}
+	aicodePath := antigravity.AICodeMethodPath(businessMode, aicodeMethod, pathProject, pathLocation)
 	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
 		ctx, auth, aicodeBaseURL, aicodePath, stream, alt, aicodeToken, aicodePayload, reqOpts, quotaProject, extraHeaders,
 	)

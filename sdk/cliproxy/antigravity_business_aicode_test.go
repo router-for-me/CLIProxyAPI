@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -53,5 +54,52 @@ func TestAcquireAntigravityAICodeAccessTokenForBusinessScope(t *testing.T) {
 				t.Fatalf("acquire = (%q, %v), want (%q, %v)", token, status, tc.wantToken, tc.wantStatus)
 			}
 		})
+	}
+}
+
+// A credential switched from the consumer route keeps its probe cache key, so
+// the token cached for the consumer scope must not be replayed to Business
+// AICode, which rejects it and would start the shared scope cooldown.
+func TestAcquireAntigravityAICodeAccessTokenIgnoresTokenCachedForAnotherScope(t *testing.T) {
+	resetAntigravityAICodeProbeCaches()
+	t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+	var requestedScopes []string
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scope := r.PostFormValue("scope")
+		requestedScopes = append(requestedScopes, scope)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"minted-for-route","expires_in":3600,"scope":"`+scope+`"}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+	origTokenEP := antigravityAICodeTokenEndpoint
+	antigravityAICodeTokenEndpoint = tokenSrv.URL
+	t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+	const credKey = "route-switch-cred"
+	antigravityAICodeTokenCacheMu.Lock()
+	antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
+		accessToken: "consumer-scope-tok",
+		expiresAt:   antigravityNowFunc().Add(time.Hour),
+	})
+	antigravityAICodeTokenCacheMu.Unlock()
+
+	// The consumer route still reads its own cached token.
+	if token, status, _ := acquireAntigravityAICodeAccessToken(t.Context(), credKey, "rt-switch", "direct"); token != "consumer-scope-tok" || status != sdkauth.AntigravityProbeStatusSuccess {
+		t.Fatalf("consumer acquire = (%q, %v), want the cached consumer token", token, status)
+	}
+	token, status, errAcquire := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", antigravity.BusinessAICodeScope)
+	if errAcquire != nil || status != sdkauth.AntigravityProbeStatusSuccess || token != "minted-for-route" {
+		t.Fatalf("business acquire = (%q, %v, %v), want a fresh token", token, status, errAcquire)
+	}
+	if len(requestedScopes) != 1 || requestedScopes[0] != antigravity.BusinessAICodeScope {
+		t.Fatalf("requested scopes = %q, want one %q mint", requestedScopes, antigravity.BusinessAICodeScope)
+	}
+	if isAntigravityAICodeScopeCooldown(credKey, antigravityNowFunc()) {
+		t.Fatal("route switch must not start the scope cooldown")
+	}
+	// The business token is reused for the business route.
+	if cached, _, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", antigravity.BusinessAICodeScope); cached != "minted-for-route" || len(requestedScopes) != 1 {
+		t.Fatalf("second business acquire = %q after %d mints, want the cached business token", cached, len(requestedScopes))
 	}
 }

@@ -1219,7 +1219,7 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 
 		var mu sync.Mutex
 		var seenBizBody, seenFallbackBody []byte
-		var seenQuotaHdr string
+		var seenQuotaHdr, seenBizURL string
 		force403 := false
 		rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			body, _ := io.ReadAll(req.Body)
@@ -1230,9 +1230,11 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)),
 				}, nil
-			case "https://businessaicode.googleapis.com/v1beta/projects/biz-proj-42/locations/global:generateContent":
+			case "https://businessaicode.googleapis.com/v1beta/projects/biz-proj-42/locations/global:generateContent",
+				"https://businessaicode.googleapis.com/v1beta/projects/override-biz-99/locations/global:generateContent":
 				mu.Lock()
 				seenBizBody = append([]byte(nil), body...)
+				seenBizURL = req.URL.String()
 				seenQuotaHdr = req.Header.Get("X-Goog-User-Project")
 				do403 := force403
 				mu.Unlock()
@@ -1282,6 +1284,10 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 			mu.Unlock()
 			t.Fatalf("X-Goog-User-Project = %q, want biz-proj-42", seenQuotaHdr)
 		}
+		if want := "https://businessaicode.googleapis.com/v1beta/projects/biz-proj-42/locations/global:generateContent"; seenBizURL != want {
+			mu.Unlock()
+			t.Fatalf("default URL = %q, want %q", seenBizURL, want)
+		}
 		mu.Unlock()
 
 		// 1b) Payload.Override overrides parent, entitlement.userTier, and aicode.experience as final semantic barrier.
@@ -1312,6 +1318,16 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 		if got := ojson.GetBytesNoCopy(seenBizBody, "parent").String(); got != "projects/override-biz-99" {
 			mu.Unlock()
 			t.Fatalf("override parent = %q, want projects/override-biz-99 (body=%s)", got, string(seenBizBody))
+		}
+		// The path is built after the payload barrier, so it names the same
+		// project as the overridden parent. The quota header stays on the credential.
+		if want := "https://businessaicode.googleapis.com/v1beta/projects/override-biz-99/locations/global:generateContent"; seenBizURL != want {
+			mu.Unlock()
+			t.Fatalf("override URL = %q, want %q", seenBizURL, want)
+		}
+		if seenQuotaHdr != "biz-proj-42" {
+			mu.Unlock()
+			t.Fatalf("override X-Goog-User-Project = %q, want biz-proj-42", seenQuotaHdr)
 		}
 		if got := ojson.GetBytesNoCopy(seenBizBody, "entitlement.userTier").String(); got != "override-biz-tier" {
 			mu.Unlock()
@@ -1378,6 +1394,11 @@ func TestAntigravityAICodeBusinessParentFinalizeBarrierAndFallbackIsolation(t *t
 		if got := ojson.GetBytesNoCopy(seenBizBody, "model").String(); got != "gemini-2.5-flash" {
 			mu.Unlock()
 			t.Fatalf("model after aicode filter = %q, want gemini-2.5-flash", got)
+		}
+		// A filtered parent leaves the credential's own project in the path.
+		if want := "https://businessaicode.googleapis.com/v1beta/projects/biz-proj-42/locations/global:generateContent"; seenBizURL != want {
+			mu.Unlock()
+			t.Fatalf("filtered-parent URL = %q, want %q", seenBizURL, want)
 		}
 		mu.Unlock()
 

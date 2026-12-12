@@ -1398,6 +1398,9 @@ type AICodeUpgradeSubscription struct {
 
 // AICodeLicense represents one license entry returned by GET /v1alpha:fetchLicenses.
 type AICodeLicense struct {
+	// ProjectID is the bare project the licence is bound to; empty when the
+	// response names none.
+	ProjectID           string
 	UserTier            string
 	TierDisplayName     string
 	UpgradeSubscription *AICodeUpgradeSubscription
@@ -1408,6 +1411,31 @@ type AICodeLicensesResponse struct {
 	UserTier string
 	Licenses []AICodeLicense
 	RawBody  []byte
+}
+
+// PreferProject moves the first licence bound to projectID that carries a tier
+// to the front, so PrimaryUserTier reports the tier of that project. It leaves
+// the response untouched when projectID is empty or no licence is bound to it.
+func (r *AICodeLicensesResponse) PreferProject(projectID string) {
+	if r == nil {
+		return
+	}
+	want := antigravity.NormalizeQuotaProjectID(projectID)
+	if want == "" {
+		return
+	}
+	for i, lic := range r.Licenses {
+		if lic.ProjectID != want || strings.TrimSpace(lic.UserTier) == "" {
+			continue
+		}
+		reordered := make([]AICodeLicense, 0, len(r.Licenses))
+		reordered = append(reordered, lic)
+		reordered = append(reordered, r.Licenses[:i]...)
+		reordered = append(reordered, r.Licenses[i+1:]...)
+		r.Licenses = reordered
+		r.UserTier = strings.TrimSpace(lic.UserTier)
+		return
+	}
 }
 
 // PrimaryUserTier returns the first non-empty userTier across Licenses,
@@ -1850,6 +1878,11 @@ func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLi
 	if !ok {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode fetchLicenses: invalid JSON response")
 	}
+	if isBusinessAICodeBaseURL(req.BaseURL) {
+		// An account can hold licences for several projects; the credential's own
+		// project decides which tier it is entitled to, as it does at login.
+		parsed.PreferProject(req.QuotaProject)
+	}
 	if parsed.PrimaryUserTier() == "" {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AI Code FetchLicenses response is missing userTier")
 	}
@@ -1885,6 +1918,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 				return nil, false
 			}
 			lic := AICodeLicense{
+				ProjectID:       antigravity.NormalizeQuotaProjectID(firstOJSONString(item, "projectId", "project_id")),
 				UserTier:        userTier,
 				TierDisplayName: tierDisplayName,
 			}

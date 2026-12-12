@@ -150,3 +150,55 @@ func TestAICodeProbesUseBusinessPaths(t *testing.T) {
 		t.Fatalf("probe URLs = %q, want %q", seenURLs, want)
 	}
 }
+
+// An account can hold licences for several projects. The catalog refresh must
+// report the tier of the credential's own project, as the login does, instead
+// of the first licence in the response.
+func TestFetchAICodeLicensesPrefersCredentialProject(t *testing.T) {
+	const body = `{"licenses":[` +
+		`{"userTier":"tier-a","projectId":"project-a","location":"global"},` +
+		`{"userTier":"tier-b","projectId":"projects/project-b","location":"global"}]}`
+	fetch := func(t *testing.T, baseURL, quotaProject string) *AICodeLicensesResponse {
+		t.Helper()
+		client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+		parsed, status, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+			BaseURL:      baseURL,
+			AuthMode:     antigravity.AuthModeBusinessLicensedEnterprise,
+			AccessToken:  "business-tok",
+			QuotaProject: quotaProject,
+			HTTPClient:   client,
+		})
+		if errFetch != nil || status != AntigravityProbeStatusSuccess {
+			t.Fatalf("FetchAICodeLicenses = (%v, %v)", status, errFetch)
+		}
+		return parsed
+	}
+
+	for _, tc := range []struct {
+		name, quotaProject, wantTier string
+	}{
+		{"credential on the second project", "projects/project-b", "tier-b"},
+		{"credential on the first project", "project-a", "tier-a"},
+		{"credential on a project without a licence", "project-c", "tier-a"},
+		{"credential without a project", "", "tier-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := fetch(t, antigravity.BusinessAICodeAPIEndpoint, tc.quotaProject)
+			if got := parsed.PrimaryUserTier(); got != tc.wantTier {
+				t.Fatalf("PrimaryUserTier() = %q, want %q", got, tc.wantTier)
+			}
+			if parsed.UserTier != tc.wantTier {
+				t.Fatalf("UserTier = %q, want %q", parsed.UserTier, tc.wantTier)
+			}
+			if len(parsed.Licenses) != 2 {
+				t.Fatalf("licences = %d, want both kept", len(parsed.Licenses))
+			}
+		})
+	}
+}
