@@ -167,6 +167,8 @@ CLIProxyAPI Guides: [https://help.router-for.me/](https://help.router-for.me/)
 
 [Claude Code with a Codex backend](examples/claude-code-codex/README.md): optional visible progress, classifier routing, image-tool pass-through, and latency diagnostics.
 
+To use native `POST /v1/decisions` with `gpt-6-luna`, add the JSON boolean `"decisions_enabled": true` to an existing Codex OAuth auth record. The selected credential must already have access to the public OpenAI Decisions API. The flag is off by default and does not grant upstream access. With CLIProxyAPIHome, set the flag on the Home-managed credential and use versions of both components that support this route.
+
 ## Management API
 
 see [MANAGEMENT_API.md](https://help.router-for.me/management/api)

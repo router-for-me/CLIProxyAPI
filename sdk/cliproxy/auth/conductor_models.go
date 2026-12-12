@@ -215,6 +215,15 @@ func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
 	return !decisions || publishedModelRouteForAuth(reg, a, model).SupportsDecisions
 }
 
+// AllowsCodexDecisions reports whether this Codex OAuth credential has opted in for the upstream model.
+func (a *Auth) AllowsCodexDecisions(model string) bool {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || a.AuthKind() != AuthKindOAuth || authAttribute(a, AttributeAPIKey) != "" || model != "gpt-6-luna" {
+		return false
+	}
+	enabled, _ := a.Metadata["decisions_enabled"].(bool)
+	return enabled
+}
+
 func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) string {
 	// Older Copilot registrations stored the source in the metadata field.
 	if sourceID == "" && legacyCopilot {
