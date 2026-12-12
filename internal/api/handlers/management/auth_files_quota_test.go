@@ -4,8 +4,44 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+func TestQuotaObservationPayloadExposesNormalizedPluginWindows(t *testing.T) {
+	quota := coreauth.QuotaState{Routing: &coreauth.RoutingQuotaSnapshot{ObservedAt: time.Now(), Windows: []coreauth.RoutingQuotaWindow{{Name: "Weekly", PeriodSeconds: 604800, ResetAt: time.Now().Add(time.Hour)}}}}
+	payload := quotaObservationPayloadForProvider("zcode", quota, true)
+	snapshot, ok := payload["routing"].(*coreauth.RoutingQuotaSnapshot)
+	if !ok || len(snapshot.Windows) != 1 {
+		t.Fatalf("missing plugin routing quota: %v", payload)
+	}
+	snapshot.Windows[0].Name = "changed"
+	if quota.Routing.Windows[0].Name != "Weekly" {
+		t.Fatal("management response shares mutable quota state")
+	}
+}
+
+func TestAuthFileRoutingQuotaIsV8Only(t *testing.T) {
+	h := &Handler{}
+	for _, provider := range []string{"codex", "zcode"} {
+		a := &coreauth.Auth{ID: "routing-surface", Provider: provider, Attributes: map[string]string{"runtime_only": "true"}, Quota: coreauth.QuotaState{
+			Routing: &coreauth.RoutingQuotaSnapshot{ObservedAt: time.Now()},
+		}}
+		for _, v8 := range []bool{false, true} {
+			entry := h.buildAuthFileEntry(a, authFileQuotaContext{v8: v8})
+			if entry == nil {
+				t.Fatal("missing auth entry")
+			}
+			_, hasRouting := entry["quota"].(gin.H)["routing"]
+			if hasRouting != v8 {
+				t.Fatalf("provider=%s v8=%v routing=%v", provider, v8, hasRouting)
+			}
+		}
+		if a.Quota.Routing == nil {
+			t.Fatal("serializer mutated routing state")
+		}
+	}
+}
 
 func TestModelQuotaObservationPayloadOmitsUnsupportedProviders(t *testing.T) {
 	states := map[string]*coreauth.ModelState{
@@ -16,11 +52,11 @@ func TestModelQuotaObservationPayloadOmitsUnsupportedProviders(t *testing.T) {
 			},
 		},
 	}
-	if got := modelQuotaObservationPayload("grok", states); len(got) != 0 {
+	if got := modelQuotaObservationPayload("grok", states, false); len(got) != 0 {
 		t.Fatalf("unsupported provider returned model observations: %#v", got)
 	}
 	for _, provider := range []string{"gemini", "gemini-interactions", "openai", "openai-compatibility", "plugin-provider"} {
-		if got := modelQuotaObservationPayload(provider, states); len(got) != 0 {
+		if got := modelQuotaObservationPayload(provider, states, false); len(got) != 0 {
 			t.Fatalf("provider %q returned model observations: %#v", provider, got)
 		}
 	}
@@ -35,7 +71,7 @@ func TestModelQuotaObservationPayloadSkipsNilAndEmptyStates(t *testing.T) {
 			Signals:    map[string]string{"X-Codex-Plan-Type": "pro"},
 		}},
 	}
-	got := modelQuotaObservationPayload("codex", states)
+	got := modelQuotaObservationPayload("codex", states, false)
 	if len(got) != 1 {
 		t.Fatalf("model observations = %#v, want only observed state", got)
 	}

@@ -2099,6 +2099,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
+			execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
 			syncActiveAuth := func() {
@@ -2147,6 +2148,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
@@ -2453,6 +2455,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
+			execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
 			syncActiveAuth := func() {
@@ -2500,6 +2503,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					didRefreshOnUnauthorized = true
 					execCtx = refreshExecCtx(m.newUpstreamAttemptContext(execCtx))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+					execCtx = withDispatchedRoutingQuotaModel(execCtx, auth, upstreamModel)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
@@ -5087,6 +5091,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, errCtx
 	}
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
+	baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
 
@@ -5135,6 +5140,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 			if okRefresh {
 				auth = refreshed
 				didRefreshOnUnauthorized = true
+				baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 				execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 				executionSeq = m.nextExecutionSeq()
 				accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
@@ -5177,6 +5183,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 
 	for {
 		activeVerifyAuth.Store(auth)
+		execCtx = withRoutingQuotaVerifyStart(execCtx)
 		streamRes, errStream := executor.ExecuteStream(verifyRefreshCtx(execCtx), auth, req, opts)
 		syncVerifyAuth()
 		if errStream != nil {
@@ -5196,6 +5203,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				opts.Stream = false
 				for {
 					activeVerifyAuth.Store(auth)
+					execCtx = withRoutingQuotaVerifyStart(execCtx)
 					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)
 					syncVerifyAuth()
 					if errExec != nil {
@@ -5218,6 +5226,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 							auth = refreshed
 							executor = executorForAuth(baseExecutor, auth)
 							didRefreshOnUnauthorized = true
+							baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 							execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 							executionSeq = m.nextExecutionSeq()
 							accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
@@ -5253,6 +5262,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				auth = refreshed
 				executor = executorForAuth(baseExecutor, auth)
 				didRefreshOnUnauthorized = true
+				baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 				execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 				executionSeq = m.nextExecutionSeq()
 				accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
@@ -5325,6 +5335,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 					auth = refreshed
 					executor = executorForAuth(baseExecutor, auth)
 					didRefreshOnUnauthorized = true
+					baseCtx = withDispatchedRoutingQuotaModel(baseCtx, auth, verifyModel)
 					execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)

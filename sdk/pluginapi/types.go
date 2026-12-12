@@ -2302,7 +2302,8 @@ func (b *QuotaBucket) UnmarshalJSON(data []byte) error {
 }
 
 // QuotaMetric is a provider-defined, bounded numeric account summary for management UI rendering.
-// Format is "number" or "currency"; Currency is an ISO 4217 code when Format is "currency".
+// Format is "number", "currency", or "date" (UTC calendar date encoded as Unix seconds).
+// Currency is an ISO 4217 code when Format is "currency".
 type QuotaMetric struct {
 	Key      string  `json:"key"`
 	Label    string  `json:"label"`

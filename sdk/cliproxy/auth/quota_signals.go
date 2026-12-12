@@ -33,7 +33,7 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 // indefinitely. Responses that carry no quota signal at all (transport
 // failures, 5xx, unrelated endpoints) leave the previous snapshot untouched.
 //
-// This function only ever touches ObservedAt and Signals. Cooldown and
+// This function only touches observation data and clears its model scope. Cooldown and
 // scheduling fields are never read or written here.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
 	if q == nil {
@@ -49,8 +49,16 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	if observedAt.IsZero() {
 		observedAt = time.Now()
 	}
+	if observedAt.Before(q.ObservedAt) {
+		return false
+	}
+	q.poolObservedAt = nil
+	q.windowHistory = nil
+	q.codexDenialBasis = nil
 	q.Signals = next
 	q.ObservedAt = observedAt
+	q.observationModel = ""
+	q.observationRouteModel = ""
 	return true
 }
 
@@ -60,8 +68,13 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	if q == nil || (len(q.Signals) == 0 && q.ObservedAt.IsZero()) {
 		return false
 	}
+	q.poolObservedAt = nil
+	q.windowHistory = nil
+	q.codexDenialBasis = nil
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
+	q.observationModel = ""
+	q.observationRouteModel = ""
 	return true
 }
 
@@ -245,10 +258,40 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 // unioning signals captured at different times, so merging an older snapshot
 // can never resurrect a stale watermark.
 func mergeQuotaObservation(target, source QuotaState) QuotaState {
+	target = mergeNativeQuotaVerifications(target, source)
+	target = mergeRoutingPools(target, source)
+	target = mergeRoutingScopes(target, source)
+	target.Routing = mergeRoutingQuotaSnapshot(target.Routing, source.Routing)
 	if source.ObservedAt.IsZero() || source.ObservedAt.Before(target.ObservedAt) {
 		return target
 	}
 	target.ObservedAt = source.ObservedAt
 	target.Signals = source.Clone().Signals
+	target.poolObservedAt = maps.Clone(source.poolObservedAt)
+	target.windowHistory = cloneRoutingWindowHistory(source.windowHistory)
+	target.codexDenialBasis = source.codexDenialBasis.Clone()
+	target.observationModel = source.observationModel
+	target.observationRouteModel = source.observationRouteModel
 	return target
+}
+
+func quotaHeaderObservationTime(provider string, headers http.Header, received map[string]time.Time, fallback time.Time) time.Time {
+	var newest time.Time
+	for key := range collectQuotaSignals(provider, headers) {
+		if at := received[http.CanonicalHeaderKey(key)]; at.After(newest) {
+			newest = at
+		}
+	}
+	if newest.IsZero() {
+		return fallback
+	}
+	return newest
+}
+
+// Keep cooldown fields without enumerating every observation field at callers.
+func preserveQuotaCooldown(observation, cooldown QuotaState) QuotaState {
+	applyCooldownFields(&observation, cooldown)
+	observation.cooldownSignals = maps.Clone(cooldown.cooldownSignals)
+	observation.cooldownEvaluated = cooldown.cooldownEvaluated
+	return observation
 }

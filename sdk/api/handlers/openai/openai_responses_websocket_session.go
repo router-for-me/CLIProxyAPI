@@ -153,7 +153,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(aut
 	if homeRuntime {
 		modelKey := responsesWebsocketBaseModelKey(modelName)
 		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
-			responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
+			coreauth.IsAuthAvailableForModel(auth, modelKey, now)
 	}
 	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
 	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
@@ -200,16 +200,16 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	}
 	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
 		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
-		return source != "" && responsesWebsocketAuthAvailableForModel(auth, source, now)
+		return source != "" && h.responsesWebsocketAuthAvailableForModel(auth, resolvedModelName, now)
 	}
 	exactModel := strings.TrimSpace(resolvedModelName)
 	if exactModel != "" && exactModel != modelKey && registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, exactModel) {
-		return responsesWebsocketAuthAvailableForModel(auth, exactModel, now)
+		return h.responsesWebsocketAuthAvailableForModel(auth, exactModel, now)
 	}
 	if modelKey != "" && !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
 		return false
 	}
-	return responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
+	return h.responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 }
 
 func responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
@@ -219,6 +219,9 @@ func responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
 	return strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
 }
 
-func responsesWebsocketAuthAvailableForModel(auth *coreauth.Auth, modelName string, now time.Time) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthAvailableForModel(auth *coreauth.Auth, modelName string, now time.Time) bool {
+	if h != nil && h.BaseAPIHandler != nil && h.AuthManager != nil {
+		return h.AuthManager.IsAuthAvailableForModel(auth, modelName, now)
+	}
 	return coreauth.IsAuthAvailableForModel(auth, modelName, now)
 }

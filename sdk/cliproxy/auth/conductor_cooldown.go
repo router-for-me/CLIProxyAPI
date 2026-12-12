@@ -1690,8 +1690,10 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		models = append(models, modelKey)
 		if state != nil {
 			resetModelState(state, now)
+			invalidateResetQuotaObservation(&state.Quota, now)
 		}
 	}
+	invalidateResetQuotaObservation(&auth.Quota, now)
 	if clearCooldownStateForAuth(auth, now) {
 		if len(models) == 0 {
 			models = append(models, registeredModels...)
@@ -2230,6 +2232,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	scheduleUnauthorizedRefresh := false
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
+	supersededRoutingQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
@@ -2240,9 +2243,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldQuotaOwner := routingQuotaFromOldOwner(ctx, result, auth)
+		if oldQuotaOwner || isStaleExecutionResult(result, auth) {
 			staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < auth.RegistrationEpoch
-			if !staleEpoch && rejectsToken && result.AccessToken != "" {
+			if !staleEpoch && !oldQuotaOwner && rejectsToken && result.AccessToken != "" {
 				if recordRejectedTokenOnAuth(auth, result.AccessToken) {
 					auth.Generation++
 					auth.UpdatedAt = now
@@ -2265,7 +2269,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		responseHeaders, headerReceipt := internallogging.GetResponseHeaderObservations(ctx)
+		if strings.EqualFold(result.Provider, "codex") {
+			responseHeaders = routingAbsoluteResetHeaders(responseHeaders, headerReceipt)
+		}
+		quotaObservedAt := quotaHeaderObservationTime(result.Provider, responseHeaders, headerReceipt, now)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2311,18 +2319,69 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
 			auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
+		var observeQuota func(*QuotaState)
+		if !result.SkipQuotaObservation {
+			codex := strings.EqualFold(result.Provider, "codex")
+			scope, route := "", ""
+			cfg := m.runtimeConfigSnapshot()
+			if cfg != nil && (codex && cfg.Codex.ModelLevelCooling || strings.EqualFold(result.Provider, "claude") && cfg.Claude.ModelLevelCooling) && !result.CredentialScope && modelKey != "" {
+				scope = canonicalModelKey(m.routingQuotaModelForResult(ctx, auth, modelKey, result))
+				route = canonicalModelKey(result.RouteModel)
+			}
+			if codex {
+				// Reconcile one turn before publishing it: a newer live observation
+				// must not erase the anchor needed by a later frame from this turn.
+				turn := QuotaState{routingResetAt: auth.Quota.routingResetAt}
+				for _, frame := range internallogging.GetQuotaWindowObservations(ctx) {
+					receipts := make(map[string]time.Time, len(frame.Headers))
+					for key := range frame.Headers {
+						receipts[key] = frame.ObservedAt
+					}
+					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
+					turn.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, codexQuotaObservation{successful: result.Success, evidenceHistory: frame.EvidenceHistory})
+				}
+				turn.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, codexQuotaObservation{successful: result.Success})
+				auth.Quota = mergeRoutingPools(auth.Quota, turn)
+			} else if strings.EqualFold(result.Provider, "claude") {
+				auth.Quota.retainRoutingScope(result.Provider, responseHeaders, quotaObservedAt, scope, route)
+			}
+			observeQuota = func(quota *QuotaState) {
+				if quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, quotaObservedAt) {
+					quota.observationModel, quota.observationRouteModel = scope, route
+					if codex {
+						quota.recordCodexPoolReceipts(headerReceipt)
+						if result.Success {
+							quota.recordCodexSuccessfulWindows()
+						}
+					}
+				}
+			}
+			observeQuota(&auth.Quota)
+		}
+
+		routingQuotaVerification := result.OperatorVerify && !m.HomeEnabled()
+		var verificationQuotaContext context.Context
+		verifiedQuotaModel := ""
+		verificationStarted := now
+		retainRoutingQuota := false
+		if routingQuotaVerification {
+			verificationQuotaContext = m.withRoutingQuotaResolver(ctx)
+			verifiedQuotaModel = m.routingQuotaModelForResult(ctx, auth, modelKey, result)
+			verificationStarted = routingQuotaVerifyStartedAt(ctx, now)
+			retainRoutingQuota = usesEarliestReset(m.selector) && newerRoutingQuotaBlocksVerify(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
+		}
 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
 		if result.Success {
 			if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
 				!isDisabled && !wasTerminalUnauthorized &&
-				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
+				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota && !retainRoutingQuota &&
 				auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 				// A completed, operator-triggered account-pinned verify dispatched after the
 				// credential_quota cooldown was recorded proves the quota is available again.
 				releaseCredentialQuota(auth, auth.Clone(), now, false)
 				releasedCredentialQuota = true
 			}
-			if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
+			if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota && !retainRoutingQuota {
 				auth.InferenceVerified = true
 				auth.LastInferenceVerifiedAt = now
 				appliedVerification = true
@@ -2913,10 +2972,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							authOwnRetry = activeAuthForce
 						}
 						auth.NextRetryAfter = authOwnRetry
-						auth.Quota = QuotaState{
-							ObservedAt: savedModelAggQuota.ObservedAt,
-							Signals:    maps.Clone(savedModelAggQuota.Signals),
-						}
+						// Isolate only cooldown fields; quota observations, scope
+						// caches and verification/reset watermarks remain live.
+						applyCooldownFields(&auth.Quota, QuotaState{})
 					}
 					prevAuthQuotaActive := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
 					prevAuthRecoverAt := auth.Quota.NextRecoverAt
@@ -2994,7 +3052,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 							}
 						}
 						if isolatedModelAgg && !isCloudflareChallengeResultError(result.Error) && !isTOSViolationResultError(result.Error) {
-							savedModelAggQuota.Signals = mergeQuotaObservation(auth.Quota, savedModelAggQuota).Signals
+							auth.Quota = mergeQuotaObservation(auth.Quota, savedModelAggQuota)
 							applyCooldownFields(&auth.Quota, savedModelAggQuota)
 							updateAggregatedAvailability(auth, now)
 						}
@@ -3049,11 +3107,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		auth.Generation++
 		auth.UpdatedAt = now
 
-		if !result.SkipQuotaObservation {
-			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
-			if modelState != nil {
-				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
-			}
+		if observeQuota != nil && modelState != nil {
+			observeQuota(&modelState.Quota)
+		}
+
+		if appliedVerification && routingQuotaVerification {
+			supersededRoutingQuota = supersedeVerifiedRoutingQuota(verificationQuotaContext, auth, verifiedQuotaModel, verificationStarted, now)
 		}
 
 		_ = m.persistLocked(ctx, auth)
@@ -3066,7 +3125,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	m.mu.Unlock()
 	releaseMutation()
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || supersededRoutingQuota || terminalAntigravityGrant
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)

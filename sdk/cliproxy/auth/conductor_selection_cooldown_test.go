@@ -36,6 +36,7 @@ func TestBuiltInSelectorCooldownErrorPreservesRouteModel(t *testing.T) {
 		"round-robin":          &RoundRobinSelector{},
 		"weighted-round-robin": &WeightedRoundRobinSelector{},
 		"fill-first":           &FillFirstSelector{},
+		"earliest-reset":       &EarliestResetSelector{},
 	}
 	for name, selector := range selectors {
 		t.Run(name, func(t *testing.T) {

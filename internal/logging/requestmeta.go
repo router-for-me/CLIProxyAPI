@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type endpointKey struct{}
@@ -30,8 +31,11 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu            sync.RWMutex
+	headers       http.Header
+	observed      map[string]time.Time
+	quotaWindows  map[string]quotaWindowHistory
+	quotaStatuses map[string]*QuotaWindowObservation
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -113,6 +117,11 @@ func SetResponseStatus(ctx context.Context, status int) {
 }
 
 func SetResponseHeaders(ctx context.Context, headers http.Header) {
+	SetResponseHeadersAt(ctx, headers, time.Now())
+}
+
+// SetResponseHeadersAt records an already received response with its receipt time.
+func SetResponseHeadersAt(ctx context.Context, headers http.Header, observedAt time.Time) {
 	if ctx == nil {
 		return
 	}
@@ -123,6 +132,16 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
+	holder.observed = make(map[string]time.Time, len(headers))
+	if observedAt.IsZero() {
+		observedAt = time.Now()
+	}
+	for key := range headers {
+		holder.observed[http.CanonicalHeaderKey(key)] = observedAt
+	}
+	holder.quotaWindows = nil
+	holder.quotaStatuses = nil
+	holder.recordQuotaWindows(headers, observedAt)
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
@@ -140,13 +159,19 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
 	}
+	if holder.observed == nil {
+		holder.observed = make(map[string]time.Time)
+	}
+	now := time.Now()
 	for key, values := range headers {
 		canonicalKey := http.CanonicalHeaderKey(key)
 		if canonicalKey == "" {
 			continue
 		}
 		holder.headers[canonicalKey] = append([]string(nil), values...)
+		holder.observed[canonicalKey] = now
 	}
+	holder.recordQuotaWindows(headers, now)
 }
 
 func GetResponseStatus(ctx context.Context) int {
@@ -182,4 +207,23 @@ func cloneHTTPHeader(src http.Header) http.Header {
 		dst[key] = append([]string(nil), values...)
 	}
 	return dst
+}
+
+// GetResponseHeaderObservations returns an atomic snapshot of values and their
+// receipt times. Merge events update timestamps only for the headers they carry.
+func GetResponseHeaderObservations(ctx context.Context) (http.Header, map[string]time.Time) {
+	if ctx == nil {
+		return nil, nil
+	}
+	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
+	if !ok || holder == nil {
+		return nil, nil
+	}
+	holder.mu.RLock()
+	defer holder.mu.RUnlock()
+	observed := make(map[string]time.Time, len(holder.observed))
+	for key, at := range holder.observed {
+		observed[key] = at
+	}
+	return cloneHTTPHeader(holder.headers), observed
 }

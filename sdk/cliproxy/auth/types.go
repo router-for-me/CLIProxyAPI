@@ -23,6 +23,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -60,6 +61,8 @@ type Auth struct {
 	RegistrationEpoch uint64 `json:"registration_epoch,omitempty"`
 	// CredentialVersion tracks monotonic credential replacements for secret material.
 	CredentialVersion uint64 `json:"credential_version,omitempty"`
+	// quotaOwnerVersion fences responses dispatched before the last owner change.
+	quotaOwnerVersion uint64
 	// Generation tracks monotonic mutations to resolve scheduler/reconcile snapshot races.
 	Generation uint64 `json:"generation,omitempty"`
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).
@@ -374,6 +377,25 @@ type QuotaState struct {
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
 	Signals map[string]string `json:"signals,omitempty"`
+	// Routing contains provider-neutral windows supplied by quota plugins or executors.
+	Routing *RoutingQuotaSnapshot `json:"routing,omitempty"`
+	// Observation scope is runtime-only; model-scoped watermarks cannot block siblings.
+	observationModel      string
+	observationRouteModel string
+	// routingPools retains bounded independent Codex pools across partial responses.
+	routingPools map[string]QuotaState
+	// routingScopes retains independent upstream scopes despite shared cooldown keys.
+	routingScopes map[string]QuotaState
+	// routingResetAt rejects pool observations captured before a manual reset.
+	routingResetAt time.Time
+	// routingVerifiedAt retires pre-verification native observations by pool/scope.
+	routingVerifiedAt map[string]time.Time
+	// poolObservedAt timestamps each window/status component of the raw response.
+	poolObservedAt map[string]time.Time
+	// windowHistory retains original window evidence independently of scalar slots.
+	windowHistory map[string][]util.QuotaWindowEvidence
+	// codexDenialBasis preserves the original windows of a retained denial.
+	codexDenialBasis *RoutingQuotaSnapshot
 	// cooldownSignals retains rejected quota headers captured when the active
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
@@ -383,7 +405,24 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
+	if q.routingPools != nil {
+		copyQuota.routingPools = make(map[string]QuotaState, len(q.routingPools))
+	}
+	for key, pool := range q.routingPools {
+		copyQuota.routingPools[key] = pool.Clone()
+	}
+	if q.routingScopes != nil {
+		copyQuota.routingScopes = make(map[string]QuotaState, len(q.routingScopes))
+	}
+	for key, scope := range q.routingScopes {
+		copyQuota.routingScopes[key] = scope.Clone()
+	}
+	copyQuota.Routing = q.Routing.Clone()
+	copyQuota.codexDenialBasis = q.codexDenialBasis.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.poolObservedAt = maps.Clone(q.poolObservedAt)
+	copyQuota.windowHistory = cloneRoutingWindowHistory(q.windowHistory)
+	copyQuota.routingVerifiedAt = maps.Clone(q.routingVerifiedAt)
 	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }

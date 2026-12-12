@@ -488,6 +488,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, false, nil
 	}
+	incomingQuota := auth.Quota.Clone()
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, false, false, false, fmt.Errorf("update auth: %w", errWeight)
@@ -608,11 +609,23 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
-	credChanged := CredentialsChanged(existing, auth)
+	quotaOwnerChanged := routingQuotaOwnerChanged(existing, auth, mode)
+	credChanged := CredentialsChanged(existing, auth) || quotaOwnerChanged
+	if !quotaOwnerChanged {
+		// Same-owner updates and token renewals preserve quota observations,
+		// while keeping incoming cooldown fields and equal-time incoming snapshots.
+		incomingQuota := auth.Quota
+		auth.Quota = mergeQuotaObservation(auth.Quota, existing.Quota)
+		auth.Quota = mergeQuotaObservation(auth.Quota, incomingQuota)
+	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
 		auth.CredentialVersion = existingVersion
+	}
+	auth.quotaOwnerVersion = existing.quotaOwnerVersion
+	if quotaOwnerChanged {
+		auth.quotaOwnerVersion = auth.CredentialVersion
 	}
 	cooldownStateChanged := false
 	now := time.Now()
@@ -639,10 +652,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			if auth.LastError == nil && existing.LastError != nil {
 				auth.LastError = cloneError(existing.LastError)
 			}
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			auth.Quota = preserveQuotaCooldown(mergeQuotaObservation(auth.Quota, existing.Quota), existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -751,10 +761,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				}
 			}
 			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			auth.Quota = preserveQuotaCooldown(mergeQuotaObservation(auth.Quota, existing.Quota), existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -818,6 +825,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		if (existing.Disabled || existing.Status == StatusDisabled) && !auth.Disabled && auth.Status != StatusDisabled {
 			if reconcileReenabledAuthState(auth, existing, now) {
 				cooldownStateChanged = true
+			}
+		}
+	}
+	if quotaOwnerChanged {
+		resetRoutingQuotaOwner(&auth.Quota, incomingQuota, existing.Quota, now)
+		for _, state := range auth.ModelStates {
+			if state != nil {
+				invalidateResetQuotaObservation(&state.Quota, now)
 			}
 		}
 	}

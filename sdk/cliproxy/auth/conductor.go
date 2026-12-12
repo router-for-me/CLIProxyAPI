@@ -219,6 +219,7 @@ type Manager struct {
 	pendingCooldownStateStore CooldownStateStore
 	executors                 map[string]ProviderExecutor
 	executorRevisions         map[string]uint64
+	routingQuotaProvider      RoutingQuotaProvider
 	selector                  Selector
 	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
