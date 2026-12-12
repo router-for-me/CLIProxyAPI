@@ -297,6 +297,12 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+    # Upper bound (seconds) applied to provider Retry-After hints on transient
+    # capacity cooldowns. 0 (default) honors provider hints verbatim. Useful when
+    # a provider streams sustained 300s+ Retry-After values that would otherwise
+    # pin credentials far longer than the transient cooldown configured above.
+    transient-hint-cap-seconds: 0
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
