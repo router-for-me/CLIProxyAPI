@@ -389,7 +389,7 @@ func (e *OpenAICompatExecutor) executeMedia(ctx context.Context, auth *cliproxya
 
 	reporter.ObserveResponseModel(body)
 	if opts.SourceFormat == transcription.Format {
-		reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+		reporter.Publish(ctx, helps.ParseOpenAITranscriptionUsage(body))
 	} else {
 		reporter.Publish(ctx, helps.ParseOpenAIImageUsage(payload, body, contentType))
 	}
