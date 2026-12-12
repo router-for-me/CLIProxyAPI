@@ -220,7 +220,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		return resp, errSession
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
-	httpReq, upstreamBody, err := e.cacheHelperDoc(ctx, from, url, req, doc, auth, opts.Headers)
+	httpReq, upstreamBody, err := e.cacheHelperDocWithCompat(ctx, from, url, req, doc, auth, isCompat, opts.Headers)
 	if err != nil {
 		return resp, err
 	}
@@ -526,7 +526,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 
 	helps.StripCodexSessionInstructionMarker(doc, from)
 	url := strings.TrimSuffix(baseURL, "/") + "/responses/compact"
-	httpReq, upstreamBody, err := e.cacheHelperDoc(ctx, from, url, req, doc, auth, opts.Headers)
+	httpReq, upstreamBody, err := e.cacheHelperDocWithCompat(ctx, from, url, req, doc, auth, isCompat, opts.Headers)
 	if err != nil {
 		return resp, err
 	}

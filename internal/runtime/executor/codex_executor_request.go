@@ -156,6 +156,12 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 }
 
 func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
+	return e.cacheHelperDocWithCompat(ctx, from, url, req, doc, auth, false, headerSets...)
+}
+
+// cacheHelperDocWithCompat applies the Codex input-ID rules for the resolved model's
+// compatibility mode before finalizing the request.
+func (e *CodexExecutor) cacheHelperDocWithCompat(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, auth *cliproxyauth.Auth, isCompat bool, headerSets ...http.Header) (*http.Request, []byte, error) {
 	var headers http.Header
 	if len(headerSets) > 0 {
 		headers = headerSets[0]
@@ -201,7 +207,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if cache.ID != "" {
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
 	}
-	helps.SanitizeCodexInputItemIDsDoc(doc)
+	helps.SanitizeCodexInputItemIDsWithCompatDoc(doc, isCompat)
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
