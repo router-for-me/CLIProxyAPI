@@ -683,13 +683,14 @@ func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, 
 		return nil
 	}
 	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
-	if req.Model != grant.Model {
+	grantModel := normalizeHomeLocalExecutorModel(grant.Model)
+	if normalizeHomeLocalExecutorModel(req.Model) != grantModel {
 		return modelChanged
 	}
 	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
 		doc := ojson.NewDoc(body)
 		for _, path := range []string{"model", "request.model"} {
-			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+			if value := doc.Get(path).String(); value != "" && normalizeHomeLocalExecutorModel(value) != grantModel {
 				return modelChanged
 			}
 		}
@@ -716,6 +717,12 @@ func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error)
 		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
 	}
 	return err
+}
+
+// normalizeHomeLocalExecutorModel reduces a model identifier to its bare catalog form so a
+// Google resource-form name (models/<id>) compares equal to the bare id Home authorized.
+func normalizeHomeLocalExecutorModel(model string) string {
+	return strings.TrimSpace(helps.NormalizeGeminiModelResourceName(model))
 }
 
 func setLocalExecutorBodyModel(doc *ojson.Doc, model string) {
@@ -763,6 +770,15 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 		}
 	}
 
+	// Native actions (embeddings, Decisions) carry non-chat payloads. Chat request and
+	// response transformers would flatten them into chat payloads and drop their native
+	// fields (embedding data, decision answers), so detect them before translation and only
+	// forward them to executors that accept and return the Gemini format as-is.
+	nativeAction := helps.GeminiNativeAction(req)
+	if nativeAction != "" && (inputFormat != sdktranslator.FormatGemini || outputFormat != sdktranslator.FormatGemini) {
+		return preparedExecutorCall{}, fmt.Errorf("plugin executor %s does not support native action %q without the %s input and output formats", a.Identifier(), nativeAction, sdktranslator.FormatGemini)
+	}
+
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	baseModel := strings.TrimSpace(req.Model)
 	if local {
@@ -780,7 +796,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	nativeReq := req
 	nativeOpts := opts
 	var updatesChanged bool
-	if inputRequested != "" && inputRequested != inputFormat {
+	if nativeAction == "" && inputRequested != "" && inputRequested != inputFormat {
 		if local {
 			doc := ojson.NewDoc(req.Payload)
 			if inner := doc.Get("request"); inputRequested == sdktranslator.FormatGemini && inner.IsObject() && !doc.Get("contents").Exists() {
@@ -810,12 +826,21 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	if local {
+	// Native payloads must not be normalized as chat requests; preparing them the way the
+	// built-in Gemini executor does keeps the upstream model form intact, so the chat model
+	// rewrite below can never replace a valid resource name such as
+	// models/gemini-embedding-001 with the bare request model.
+	switch {
+	case nativeAction != "":
+		if nativeDoc, errNative := helps.PrepareGeminiNativeActionDoc(nativeReq.Payload, baseModel, nativeAction); errNative == nil {
+			doc = nativeDoc
+		}
+	case local:
 		setLocalExecutorBodyModel(doc, baseModel)
 		original := ojson.NewDoc(opts.OriginalRequest)
 		setLocalExecutorBodyModel(original, baseModel)
 		nativeOpts.OriginalRequest = original.Bytes()
-	} else if (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists() {
+	case (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists():
 		_ = helps.SetStringIfDifferentDoc(doc, "model", nativeReq.Model)
 	}
 	innerRequest := doc.Get("request")
@@ -824,7 +849,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	if local && wrappedGemini {
 		thinkingDoc = ojson.NewDocString(innerRequest.Raw)
 	}
-	if thinkingDoc.Len() > 0 {
+	if nativeAction == "" && thinkingDoc.Len() > 0 {
 		if errThinking := helps.ApplyRequestThinkingWithModelInfoDoc(
 			thinkingDoc,
 			req,
@@ -1268,7 +1293,10 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
-		detail = helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		// Native actions publish usage in their own shape, which the protocol-only
+		// parser cannot read.
+		action, _ := prepared.req.Metadata[coreexecutor.RequestActionMetadataKey].(string)
+		detail = helps.ParsePluginExecutorActionResponseUsage(prepared.outputFormat.String(), action, pluginResp.Payload)
 		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
 			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
 		}

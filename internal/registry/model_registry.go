@@ -2341,12 +2341,50 @@ func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, erro
 		if model.ID == "" {
 			continue
 		}
+		// Native-only entries (embeddings, decisions) cannot serve chat requests,
+		// so auto resolution must skip them even when they are the newest model.
+		if !supportsChatGeneration(model.SupportedGenerationMethods) {
+			continue
+		}
 		if count := r.GetModelCount(model.ID); count > 0 {
 			return model.ID, nil
 		}
 	}
 
 	return "", fmt.Errorf("no available clients for any model in handler type: %s", handlerType)
+}
+
+// supportsChatGeneration reports whether the declared generation methods allow chat
+// requests. Only models whose declared methods are exclusively native, non-chat actions are
+// excluded, so non-Gemini chat methods (for example a plugin's "chat") stay eligible. An
+// empty list keeps the legacy behavior of assuming chat support.
+func supportsChatGeneration(methods []string) bool {
+	if len(methods) == 0 {
+		return true
+	}
+	declared := 0
+	for _, method := range methods {
+		method = strings.TrimSpace(method)
+		if method == "" {
+			continue
+		}
+		declared++
+		if !isNativeGenerationMethod(method) {
+			return true
+		}
+	}
+	return declared == 0
+}
+
+// isNativeGenerationMethod reports whether method belongs to the native, non-chat Gemini
+// action set (embeddings and Decisions).
+func isNativeGenerationMethod(method string) bool {
+	switch strings.TrimSpace(method) {
+	case "embedContent", "batchEmbedContents", "decisions":
+		return true
+	default:
+		return false
+	}
 }
 
 // GetModelsAndEpochForClient atomically returns the models registered for clientID along with the client's current registration epoch.

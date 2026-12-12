@@ -1073,13 +1073,36 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		if resolved := modelconfig.ResolveModelInfo(name, modelType, model.GetThinking()); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
-		if staticInfo := registry.LookupStaticModelInfoByChannel(name, metadataChannel); staticInfo != nil {
+		// Google channels may configure the resource-form upstream name (models/<id>),
+		// so strip that prefix before consulting the bare-ID static catalog.
+		if staticInfo := registry.LookupStaticModelInfoByChannel(normalizeConfiguredModelResourceName(name, metadataChannel), metadataChannel); staticInfo != nil {
 			info.SupportsDecisions = staticInfo.SupportsDecisions
-			info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
+			if staticInfo.NativeCapabilities != nil {
+				info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
+			}
+			// Configured entries start with no generation methods and are advertised as
+			// generateContent only. Native catalog entries (embeddings, decisions) must keep
+			// declaring their real actions, otherwise the catalog misreports them.
+			if methods := registry.NativeModelGenerationMethods(staticInfo.SupportedGenerationMethods); len(methods) > 0 {
+				info.SupportedGenerationMethods = methods
+			}
 		}
 		out = append(out, info)
 	}
 	return out
+}
+
+// normalizeConfiguredModelResourceName converts a configured upstream model name into the
+// bare catalog ID used by the static model definitions. Google channels accept the
+// resource form ("models/<id>"), which the static catalog does not index.
+func normalizeConfiguredModelResourceName(name, channel string) string {
+	name = strings.TrimSpace(name)
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "gemini", "vertex", "aistudio":
+		return strings.TrimPrefix(name, "models/")
+	default:
+		return name
+	}
 }
 
 func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
