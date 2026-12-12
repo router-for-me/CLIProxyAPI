@@ -17,7 +17,7 @@ type QuotaWindowObservation struct {
 	Headers            http.Header
 	ObservedAt         time.Time
 	ResetProofAt       time.Time
-	ResetConfirmations []time.Time
+	ResetHistory       []util.QuotaResetObservation
 	WindowStartedAt    time.Time
 	BoundaryObservedAt time.Time
 }
@@ -112,17 +112,12 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix string, hasUsage bool) {
 	at := frame.ObservedAt
 	frame.ResetProofAt = at
-	frame.ResetConfirmations = nil
-	if !hasUsage {
-		frame.ResetConfirmations = []time.Time{at}
-	}
+	frame.ResetHistory = []util.QuotaResetObservation{{ObservedAt: at, ResetAt: quotaFrameResetAt(frame, prefix)}}
 	frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
 	if old != nil {
 		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
 		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-		if !hasUsage && (oldReset.Equal(nextReset) || oldReset.After(at)) {
-			frame.ResetConfirmations = util.MergeQuotaConfirmationTimes(at, 45*time.Minute, old.ResetConfirmations, frame.ResetConfirmations)
-		}
+		frame.ResetHistory = util.MergeQuotaResetHistory(at, 90*time.Minute, old.ResetHistory, frame.ResetHistory)
 		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || !old.ResetProofAt.Before(usage.ObservedAt)) {
 			frame.ResetProofAt = old.ResetProofAt
 			if frame.ResetProofAt.IsZero() {
@@ -227,7 +222,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 			seen[frame] = true
 			copy := *frame
 			copy.Headers = cloneHTTPHeader(frame.Headers)
-			copy.ResetConfirmations = append([]time.Time(nil), frame.ResetConfirmations...)
+			copy.ResetHistory = append([]util.QuotaResetObservation(nil), frame.ResetHistory...)
 			out = append(out, copy)
 		}
 	}

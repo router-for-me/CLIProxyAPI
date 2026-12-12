@@ -65,12 +65,22 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	}
 	q.Signals = maps.Clone(q.Signals)
 	q.poolObservedAt = maps.Clone(q.poolObservedAt)
+	retireHistory := func(component string) {
+		history := routingQuotaResetHistory(q, component)
+		for len(history) > 0 && !history[0].ObservedAt.After(at) {
+			history = history[1:]
+		}
+		q.recordRoutingResetHistory(component, history)
+	}
 	if strings.EqualFold(auth.Provider, "codex") {
 		for field := range q.Signals {
 			component := codexQuotaComponentPrefix(field)
 			if component != "" && codexQuotaPoolPrefix(field) == prefix && !routingQuotaFieldReceipt(q, component, field).After(at) {
 				delete(q.Signals, field)
 			}
+		}
+		for _, name := range []string{"Primary-", "Secondary-"} {
+			retireHistory(prefix + name)
 		}
 	} else if strings.EqualFold(auth.Provider, "devin") {
 		if !q.ObservedAt.After(at) {
@@ -83,6 +93,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	} else {
 		for _, window := range claudeRoutingWindows {
 			component := "Anthropic-Ratelimit-Unified-" + window.name + "-"
+			retireHistory(component)
 			for field := range q.Signals {
 				if strings.HasPrefix(field, component) && !routingQuotaFieldReceipt(q, component, field).After(at) {
 					delete(q.Signals, field)

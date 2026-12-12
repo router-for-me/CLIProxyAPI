@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -66,8 +67,8 @@ func quotaSignal(auth *Auth, key string) string {
 }
 
 func codexWindowReset(auth *Auth, prefix string) time.Time {
-	if seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset-At"), 10, 64); err == nil && seconds > 0 {
-		return time.Unix(seconds, 0)
+	if reset, ok := util.ParseQuotaResetTimestamp(quotaSignal(auth, prefix+"Reset-At")); ok {
+		return reset
 	}
 	if seconds, err := strconv.ParseInt(quotaSignal(auth, prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
 		return routingQuotaComponentAt(auth.Quota, prefix).Add(time.Duration(seconds) * time.Second)

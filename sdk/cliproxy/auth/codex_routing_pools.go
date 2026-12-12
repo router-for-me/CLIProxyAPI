@@ -7,12 +7,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 type codexQuotaObservation struct {
 	successful                                        bool
 	resetProofAt, windowStartedAt, boundaryObservedAt time.Time
-	resetConfirmations                                []time.Time
+	resetHistory                                      []util.QuotaResetObservation
 }
 
 // retainCodexRoutingPools keeps independent pools across partial responses. The
@@ -43,7 +45,7 @@ func (q *QuotaState) retainCodexRoutingPools(headers http.Header, received map[s
 				if strings.HasSuffix(key, "Reset-At") || strings.HasSuffix(key, "Reset-After-Seconds") {
 					component := codexQuotaComponentPrefix(key)
 					incoming.recordRoutingMetadataReceipt(component, "Reset-Proof", observations[0].resetProofAt)
-					incoming.recordRoutingConfirmations(component, observations[0].resetConfirmations)
+					incoming.recordRoutingResetHistory(component, observations[0].resetHistory)
 					incoming.poolObservedAt[component+"Window-Boundary"] = observations[0].windowStartedAt
 					incoming.poolObservedAt[component+"Window-Boundary-Receipt"] = observations[0].boundaryObservedAt
 				}
@@ -237,7 +239,7 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			exhaustionAt := src.poolObservedAt[component+"Exhaustion-Receipt"]
 			_, exists := dst.poolObservedAt[component]
 			choice := chooseRoutingWindow(codexWindowEvidence(src, component), codexWindowEvidence(dst, component), routingQuotaMetadataReceipt(src, component, "Reset"), routingQuotaMetadataReceipt(dst, component, "Reset"), exists)
-			changed = retainRoutingWindowBoundary(&dst, &src, component, choice) || changed
+			changed = retainRoutingWindowState(&dst, &src, component, choice) || changed
 			changed = clearRoutingWindowReset(&dst, &src, component, choice) || changed
 			if !choice.resetAt.IsZero() {
 				target := &dst
@@ -246,9 +248,11 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 					target = &src
 				}
 				target.Signals[component+"Reset-At"] = strconv.FormatInt(choice.resetAt.Unix(), 10)
+				if choice.resetAt.Nanosecond() != 0 {
+					target.Signals[component+"Reset-At"] = choice.resetAt.Format(time.RFC3339Nano)
+				}
 				target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
 				target.recordRoutingMetadataReceipt(component, "Reset-Proof", choice.resetProofAt)
-				target.recordRoutingConfirmations(component, choice.resetConfirmations)
 				changed = true
 			}
 			if !choice.replace {
@@ -441,7 +445,7 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
-	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, component, "Reset-Proof"), resetConfirmations: routingQuotaConfirmations(q, component), durationObservedAt: routingQuotaMetadataReceipt(q, component, "Duration"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[component+"Window-Boundary-Receipt"]}
+	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, component, "Reset-Proof"), resetHistory: routingQuotaResetHistory(q, component), durationObservedAt: routingQuotaMetadataReceipt(q, component, "Duration"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[component+"Window-Boundary-Receipt"]}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

@@ -3,6 +3,8 @@ package auth
 import (
 	"slices"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 func sameCodexDenialBasis(a, b *RoutingQuotaSnapshot) bool {
@@ -14,7 +16,7 @@ func sameCodexDenialBasis(a, b *RoutingQuotaSnapshot) bool {
 	}
 	for i, w := range a.Windows {
 		v := b.Windows[i]
-		if !slices.EqualFunc(w.resetConfirmations, v.resetConfirmations, time.Time.Equal) || !w.resetObservedAt.Equal(v.resetObservedAt) || !w.resetProofAt.Equal(v.resetProofAt) || !w.windowStartedAt.Equal(v.windowStartedAt) || !w.boundaryObservedAt.Equal(v.boundaryObservedAt) {
+		if !slices.EqualFunc(w.resetHistory, v.resetHistory, util.QuotaResetObservation.Equal) || !w.resetObservedAt.Equal(v.resetObservedAt) || !w.resetProofAt.Equal(v.resetProofAt) || !w.windowStartedAt.Equal(v.windowStartedAt) || !w.boundaryObservedAt.Equal(v.boundaryObservedAt) {
 			return false
 		}
 		if w.Name != v.Name || w.PeriodSeconds != v.PeriodSeconds || !w.ResetAt.Equal(v.ResetAt) || !w.observedAt.Equal(v.observedAt) ||
@@ -60,7 +62,7 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 					existing.ResetAt = w.ResetAt
 					existing.resetObservedAt = w.resetObservedAt
 					existing.resetProofAt = w.resetProofAt
-					existing.resetConfirmations = w.resetConfirmations
+					existing.resetHistory = w.resetHistory
 				}
 				if existing.PeriodSeconds == 0 {
 					existing.PeriodSeconds = w.PeriodSeconds

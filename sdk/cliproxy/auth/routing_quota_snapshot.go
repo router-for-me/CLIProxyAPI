@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -34,7 +35,7 @@ type RoutingQuotaWindow struct {
 	deniedAt           time.Time
 	resetObservedAt    time.Time
 	resetProofAt       time.Time
-	resetConfirmations []time.Time
+	resetHistory       []util.QuotaResetObservation
 	durationObservedAt time.Time
 	windowStartedAt    time.Time
 	boundaryObservedAt time.Time
@@ -63,7 +64,7 @@ func (s *RoutingQuotaSnapshot) Clone() *RoutingQuotaSnapshot {
 	for i, w := range s.Windows {
 		out.Windows[i] = w
 		out.Windows[i].Models = append([]string(nil), w.Models...)
-		out.Windows[i].resetConfirmations = append([]time.Time(nil), w.resetConfirmations...)
+		out.Windows[i].resetHistory = append([]util.QuotaResetObservation(nil), w.resetHistory...)
 		if w.RemainingFraction != nil {
 			value := *w.RemainingFraction
 			out.Windows[i].RemainingFraction = &value
@@ -433,7 +434,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset-Proof"), resetConfirmations: routingQuotaConfirmations(auth.Quota, prefix), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary-Receipt"]})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset-Proof"), resetHistory: routingQuotaResetHistory(auth.Quota, prefix), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary-Receipt"]})
 	}
 	return snapshot
 }

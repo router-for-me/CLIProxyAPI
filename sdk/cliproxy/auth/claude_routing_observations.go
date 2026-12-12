@@ -16,7 +16,7 @@ var claudeRoutingWindows = []struct {
 
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
-	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, prefix, "Reset-Proof"), resetConfirmations: routingQuotaConfirmations(q, prefix), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[prefix+"Window-Boundary-Receipt"]}
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, prefix, "Reset-Proof"), resetHistory: routingQuotaResetHistory(q, prefix), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[prefix+"Window-Boundary-Receipt"]}
 	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
 		w.ResetAt = reset
 	}
@@ -47,7 +47,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
 		choice := chooseRoutingWindow(incoming, previous, routingQuotaMetadataReceipt(src, prefix, "Reset"), routingQuotaMetadataReceipt(dst, prefix, "Reset"), exists)
-		changed = retainRoutingWindowBoundary(&dst, &src, prefix, choice) || changed
+		changed = retainRoutingWindowState(&dst, &src, prefix, choice) || changed
 		changed = clearRoutingWindowReset(&dst, &src, prefix, choice) || changed
 		if !choice.resetAt.IsZero() {
 			target := &dst
@@ -58,7 +58,6 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			target.Signals[prefix+"Reset"] = choice.resetAt.Format(time.RFC3339Nano)
 			target.recordRoutingMetadataReceipt(prefix, "Reset", choice.resetObservedAt)
 			target.recordRoutingMetadataReceipt(prefix, "Reset-Proof", choice.resetProofAt)
-			target.recordRoutingConfirmations(prefix, choice.resetConfirmations)
 			changed = true
 		}
 		if !choice.replace {
