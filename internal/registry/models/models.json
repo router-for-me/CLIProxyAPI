@@ -4047,41 +4047,6 @@
       ]
     },
     {
-      "id": "gpt-6.3-astra",
-      "object": "model",
-      "created": 1796983200,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 6.3 Astra",
-      "version": "gpt-6.3",
-      "description": "GPT-6.3 Astra is our most capable model for your hardest projects, from start to finish.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      },
-      "support_configuration_update": true
-    },
-    {
       "id": "gpt-6.2-astra",
       "object": "model",
       "created": 1794942000,
@@ -4537,41 +4502,6 @@
       ]
     },
     {
-      "id": "gpt-6.3-astra",
-      "object": "model",
-      "created": 1796983200,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 6.3 Astra",
-      "version": "gpt-6.3",
-      "description": "GPT-6.3 Astra is our most capable model for your hardest projects, from start to finish.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      },
-      "support_configuration_update": true
-    },
-    {
       "id": "gpt-6.2-astra",
       "object": "model",
       "created": 1794942000,
@@ -5025,41 +4955,6 @@
       "supportedOutputModalities": [
         "text"
       ]
-    },
-    {
-      "id": "gpt-6.3-astra",
-      "object": "model",
-      "created": 1796983200,
-      "owned_by": "openai",
-      "type": "openai",
-      "display_name": "GPT 6.3 Astra",
-      "version": "gpt-6.3",
-      "description": "GPT-6.3 Astra is our most capable model for your hardest projects, from start to finish.",
-      "context_length": 272000,
-      "max_completion_tokens": 128000,
-      "supported_parameters": [
-        "tools"
-      ],
-      "thinking": {
-        "levels": [
-          "low",
-          "medium",
-          "high",
-          "xhigh",
-          "max"
-        ]
-      },
-      "supportedInputModalities": [
-        "text",
-        "image"
-      ],
-      "supportedOutputModalities": [
-        "text"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      },
-      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
