@@ -113,6 +113,16 @@ type claudeResponsesUsageTokens struct {
 	CacheCreationInputTokens int64
 	CacheReadInputTokens     int64
 	HasUsage                 bool
+	HasCacheCreation         bool
+	// CacheCreation5mTokens and CacheCreation1hTokens mirror Anthropic's
+	// usage.cache_creation.ephemeral_{5m,1h}_input_tokens breakdown. Both are a
+	// subset of CacheCreationInputTokens.
+	CacheCreation5mTokens int64
+	CacheCreation1hTokens int64
+	HasCacheCreation5m    bool
+	HasCacheCreation1h    bool
+	ThinkingTokens        int64
+	HasThinkingTokens     bool
 }
 
 var dataTag = []byte("data:")
@@ -157,9 +167,24 @@ func (u *claudeResponsesUsageTokens) Merge(usage ojson.Result) {
 	}
 	if cacheCreationInputTokens := usage.Get("cache_creation_input_tokens"); cacheCreationInputTokens.Exists() {
 		u.CacheCreationInputTokens = cacheCreationInputTokens.Int()
+		u.HasCacheCreation = true
 	}
 	if cacheReadInputTokens := usage.Get("cache_read_input_tokens"); cacheReadInputTokens.Exists() {
 		u.CacheReadInputTokens = cacheReadInputTokens.Int()
+	}
+	if cacheCreation := usage.Get("cache_creation"); cacheCreation.IsObject() {
+		if tokens := cacheCreation.Get("ephemeral_5m_input_tokens"); tokens.Type == ojson.Number {
+			u.CacheCreation5mTokens = tokens.Int()
+			u.HasCacheCreation5m = true
+		}
+		if tokens := cacheCreation.Get("ephemeral_1h_input_tokens"); tokens.Type == ojson.Number {
+			u.CacheCreation1hTokens = tokens.Int()
+			u.HasCacheCreation1h = true
+		}
+	}
+	if thinkingTokens := usage.Get("output_tokens_details.thinking_tokens"); thinkingTokens.Type == ojson.Number {
+		u.ThinkingTokens = thinkingTokens.Int()
+		u.HasThinkingTokens = true
 	}
 }
 
@@ -169,6 +194,41 @@ func (u claudeResponsesUsageTokens) OpenAIResponsesUsage() (inputTokens, outputT
 	outputTokens = u.OutputTokens
 	totalTokens = inputTokens + outputTokens
 	return inputTokens, outputTokens, totalTokens, cachedTokens
+}
+
+// applyCacheWriteDoc exposes Claude's cache creation count as
+// <usagePath>.input_tokens_details.cache_write_tokens, the same field name the
+// Codex Responses translator and the Chat Completions translator use. Cache
+// writes are already part of input_tokens, but callers pricing a request need
+// them split out because Anthropic bills them above the base input rate. When
+// upstream reports the per-TTL breakdown it is exposed as
+// cache_write_tokens_details.ttl_{5m,1h}_tokens, following the ttl_<duration>_tokens
+// bucket naming already parsed for OpenAI prompt cache retention. Fields are left
+// out when upstream did not report them, so clients never see a false 0.
+func (u claudeResponsesUsageTokens) applyCacheWriteDoc(doc *ojson.Doc, usagePath string) {
+	if !u.HasCacheCreation {
+		return
+	}
+	details := usagePath + ".input_tokens_details."
+	_ = doc.Set(details+"cache_write_tokens", u.CacheCreationInputTokens)
+	if u.HasCacheCreation5m {
+		_ = doc.Set(details+"cache_write_tokens_details.ttl_5m_tokens", u.CacheCreation5mTokens)
+	}
+	if u.HasCacheCreation1h {
+		_ = doc.Set(details+"cache_write_tokens_details.ttl_1h_tokens", u.CacheCreation1hTokens)
+	}
+}
+
+// reasoningTokens prefers Claude's reported output_tokens_details.thinking_tokens.
+// Without it the count is estimated from the visible reasoning text, which is
+// zero whenever upstream omits or summarizes thinking content even though
+// thinking tokens were billed. The bool reports whether the value came from
+// upstream.
+func (u claudeResponsesUsageTokens) reasoningTokens(reasoningTextLength int) (int64, bool) {
+	if u.HasThinkingTokens {
+		return u.ThinkingTokens, true
+	}
+	return int64(reasoningTextLength / 4), false
 }
 
 func claudeResponsesIncompleteDetails(stopReason string) ([]byte, bool) {
@@ -1604,12 +1664,13 @@ func (st *claudeToResponsesState) applyTerminalOutputsAndUsageDoc(terminalDoc *o
 	for _, reasoning := range st.ReasoningItems {
 		reasoningLength += len(reasoning.Text)
 	}
-	reasoningTokens := int64(reasoningLength / 4)
+	reasoningTokens, _ := st.Usage.reasoningTokens(reasoningLength)
 	usagePresent := st.Usage.HasUsage || reasoningTokens > 0
 	if usagePresent {
 		inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
 		_ = terminalDoc.Set("response.usage.input_tokens", inputTokens)
 		_ = terminalDoc.Set("response.usage.input_tokens_details.cached_tokens", cachedTokens)
+		st.Usage.applyCacheWriteDoc(terminalDoc, "response.usage")
 		_ = terminalDoc.Set("response.usage.output_tokens", outputTokens)
 		_ = terminalDoc.Set("response.usage.output_tokens_details.reasoning_tokens", reasoningTokens)
 		if totalTokens > 0 || st.Usage.HasUsage {
@@ -2095,6 +2156,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 	if cachedTokens != 0 {
 		_ = outDoc.Set("usage.input_tokens_details.cached_tokens", cachedTokens)
 	}
+	usageTokens.applyCacheWriteDoc(outDoc, "usage")
 	if outputTokens != 0 {
 		_ = outDoc.Set("usage.output_tokens", outputTokens)
 	}
@@ -2107,12 +2169,8 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 			reasoningLength += outputItem.text.Len()
 		}
 	}
-	if reasoningLength > 0 {
-		// Rough estimate similar to chat completions
-		reasoningTokens := int64(reasoningLength / 4)
-		if reasoningTokens > 0 {
-			_ = outDoc.Set("usage.output_tokens_details.reasoning_tokens", reasoningTokens)
-		}
+	if reasoningTokens, reported := usageTokens.reasoningTokens(reasoningLength); reported || reasoningTokens > 0 {
+		_ = outDoc.Set("usage.output_tokens_details.reasoning_tokens", reasoningTokens)
 	}
 
 	return outDoc.Bytes()
