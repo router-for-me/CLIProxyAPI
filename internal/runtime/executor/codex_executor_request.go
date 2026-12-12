@@ -47,6 +47,9 @@ func translateCodexRequestPairWithUpdateIntent(from, to sdktranslator.Format, mo
 }
 
 func translateCodexRequestPairWithUpdateIntentContext(ctx context.Context, from, to sdktranslator.Format, model string, originalPayload, payload []byte, stream bool, preserveEmptyThinkingBlocks ...bool) ([]byte, []byte, bool, error) {
+	if err := helps.ValidateCodexChatVideo(payload, from); err != nil {
+		return nil, nil, false, err
+	}
 	isCompat := len(preserveEmptyThinkingBlocks) > 0 && preserveEmptyThinkingBlocks[0]
 	if ctx == nil {
 		ctx = context.Background()
