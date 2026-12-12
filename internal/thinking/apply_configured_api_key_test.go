@@ -208,6 +208,48 @@ func TestApplyThinkingWithModelInfoUsesOpenRouterVisibility(t *testing.T) {
 	}
 }
 
+func TestCodexPersistentWireEffort(t *testing.T) {
+	const baseline = `{"reasoning":{"effort":"disabled","context":"all_turns"}}`
+	const update = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`
+	for _, tc := range []struct {
+		name, model, source, body string
+		updates, wantErr          bool
+		want                      string
+	}{
+		{"baseline", "gpt-6.3-astra", "openai-response", baseline, false, false, "disabled"},
+		{"native baseline", "gpt-6.3-astra", "codex", baseline, true, false, "disabled"},
+		{"preserve update", "gpt-6.3-astra", "openai-response", update, true, false, "high"},
+		{"collapse update", "gpt-6.3-astra", "openai-response", update, false, false, "disabled"},
+		{"suffix wins", "gpt-6.3-astra(high)", "openai-response", baseline, false, false, "high"},
+		{"not a suffix", "gpt-6.3-astra(disabled)", "openai-response", baseline, false, true, ""},
+		{"unsupported model", "gpt-6.2-astra", "openai-response", baseline, false, true, ""},
+		{"unsupported update", "gpt-6.2-astra", "openai-response", update, true, true, ""},
+		{"not a chat level", "gpt-6.3-astra", "openai", baseline, false, true, ""},
+		{"not a wire level", "gpt-6.3-astra", "openai-response", `{"reasoning":{"effort":"persistent"}}`, false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := registry.LookupStaticModelInfo(thinking.ParseSuffix(tc.model).ModelName)
+			info.SupportConfigurationUpdate = tc.updates
+			out, err := thinking.ApplyThinkingWithModelInfo([]byte(tc.body), []byte(tc.body), tc.model, tc.source, "codex", "codex", info)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected validation result: err=%v, body=%s", err, out)
+			}
+			if tc.wantErr {
+				return
+			}
+			if got := ojson.GetBytes(out, "reasoning.effort").String(); got != tc.want {
+				t.Fatalf("got %q, want %q: %s", got, tc.want, out)
+			}
+			if tc.updates && string(out) != tc.body {
+				t.Fatalf("native timeline changed: %s", out)
+			}
+			if !tc.updates && ojson.GetBytes(out, "input.0").Exists() {
+				t.Fatalf("unsupported update retained: %s", out)
+			}
+		})
+	}
+}
+
 func TestApplyConfigurationUpdateCrossProtocol(t *testing.T) {
 	const source = `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`
 	tests := []struct {
