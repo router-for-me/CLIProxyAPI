@@ -793,7 +793,8 @@ func TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsCondu
 			}
 			var cancelOnce sync.Once
 			for chunk := range streamRes.Chunks {
-				if strings.Contains(string(chunk.Payload), "event: error") {
+				// The conductor records the failure before it forwards the error chunk.
+				if chunk.Err != nil {
 					cancelOnce.Do(func() {
 						cancel()
 						close(canceled)
