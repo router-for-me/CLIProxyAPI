@@ -44,6 +44,11 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	if opts == nil {
 		opts = &LoginOptions{}
 	}
+	// Reject an unusable account type before the browser flow starts.
+	selection, errSelection := resolveAntigravityLoginSelection(opts)
+	if errSelection != nil {
+		return nil, errSelection
+	}
 
 	callbackPort := antigravity.CallbackPort
 	if opts.CallbackPort > 0 {
@@ -161,7 +166,44 @@ waitForCallback:
 	}
 
 	closeAntigravityCallbackServer(srv)
-	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
+	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier, selection)
+}
+
+// AntigravityAuthModeMetadataKey is the LoginOptions.Metadata key that selects
+// the account type of an Antigravity login. An enterprise login also needs
+// LoginOptions.ProjectID, the Google Cloud project that holds the licence.
+const AntigravityAuthModeMetadataKey = "auth_mode"
+
+// antigravityLoginSelection is the account type chosen for a login.
+type antigravityLoginSelection struct {
+	authMode  string
+	projectID string
+}
+
+// resolveAntigravityLoginSelection validates the account type requested through
+// LoginOptions. The project is read only for an enterprise login, so callers
+// that set ProjectID for other providers keep the consumer flow.
+func resolveAntigravityLoginSelection(opts *LoginOptions) (antigravityLoginSelection, error) {
+	if opts == nil {
+		return antigravityLoginSelection{}, nil
+	}
+	mode, okMode := antigravity.NormalizeLoginAuthMode(opts.Metadata[AntigravityAuthModeMetadataKey])
+	if !okMode {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: invalid auth mode, want %s or %s",
+			antigravity.AuthModePersonalConsumer, antigravity.AuthModeBusinessLicensedEnterprise)
+	}
+	selection := antigravityLoginSelection{authMode: mode}
+	if mode != antigravity.AuthModeBusinessLicensedEnterprise {
+		return selection, nil
+	}
+	if strings.TrimSpace(opts.ProjectID) == "" {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: a project ID is required for enterprise login")
+	}
+	selection.projectID = antigravity.NormalizeQuotaProjectID(opts.ProjectID)
+	if !antigravity.ValidLoginProjectID(selection.projectID) {
+		return antigravityLoginSelection{}, fmt.Errorf("antigravity: invalid enterprise project ID")
+	}
+	return selection, nil
 }
 
 func closeAntigravityCallbackServer(srv *http.Server) {
@@ -406,10 +448,10 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier)
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, antigravityLoginSelection{})
 }
 
-func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
+func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, selection antigravityLoginSelection) (*coreauth.Auth, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -427,12 +469,28 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)
 	}
-	project, errProject := authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
-	if errProject != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, errCtx
+	var project antigravity.LoginProject
+	if selection.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
+		// Enterprise accounts are not onboarded through loadCodeAssist: the
+		// licence is verified against the project the administrator supplied.
+		var errLicence error
+		project, errLicence = authSvc.FetchEnterpriseLoginProject(ctx, token.RefreshToken, selection.projectID)
+		if errLicence != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return nil, errCtx
+			}
+			return nil, fmt.Errorf("antigravity: enterprise licence verification failed for project %s: %w", selection.projectID, errLicence)
 		}
-		return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
+	} else {
+		var errProject error
+		project, errProject = authSvc.FetchLoginProject(ctx, strings.TrimSpace(token.AccessToken))
+		if errProject != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return nil, errCtx
+			}
+			return nil, fmt.Errorf("antigravity: project or account eligibility verification failed")
+		}
+		project.AuthMode = selection.authMode
 	}
 	record := BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil {

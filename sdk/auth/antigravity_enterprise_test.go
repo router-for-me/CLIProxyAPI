@@ -4,11 +4,13 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -201,4 +203,114 @@ func TestFetchAICodeLicensesPrefersCredentialProject(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveAntigravityLoginSelection(t *testing.T) {
+	enterprise := antigravity.AuthModeBusinessLicensedEnterprise
+	for _, tc := range []struct {
+		name, mode, projectID string
+		want                  antigravityLoginSelection
+		wantErr               bool
+	}{
+		{name: "no mode keeps the consumer flow"},
+		{name: "project without a mode is not read", projectID: "acme-gemini-prod"},
+		{name: "consumer", mode: " Personal_Consumer ", want: antigravityLoginSelection{authMode: antigravity.AuthModePersonalConsumer}},
+		{name: "enterprise", mode: enterprise, projectID: "projects/acme-gemini-prod", want: antigravityLoginSelection{authMode: enterprise, projectID: "acme-gemini-prod"}},
+		{name: "enterprise without a project", mode: enterprise, wantErr: true},
+		{name: "enterprise with an invalid project", mode: enterprise, projectID: "Acme_Project", wantErr: true},
+		{name: "unknown mode", mode: "business_agent_platform_paygo", projectID: "acme-gemini-prod", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &LoginOptions{ProjectID: tc.projectID, Metadata: map[string]string{}}
+			if tc.mode != "" {
+				opts.Metadata[AntigravityAuthModeMetadataKey] = tc.mode
+			}
+			got, errResolve := resolveAntigravityLoginSelection(opts)
+			if (errResolve != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("resolveAntigravityLoginSelection() = (%+v, %v), want (%+v, error=%v)", got, errResolve, tc.want, tc.wantErr)
+			}
+		})
+	}
+	if got, errResolve := resolveAntigravityLoginSelection(nil); errResolve != nil || got != (antigravityLoginSelection{}) {
+		t.Fatalf("resolveAntigravityLoginSelection(nil) = (%+v, %v), want the consumer flow", got, errResolve)
+	}
+}
+
+// An unusable account type must fail before the callback server or browser starts.
+func TestAntigravityLoginRejectsInvalidEnterpriseOptionsBeforeOAuth(t *testing.T) {
+	_, errLogin := AntigravityAuthenticator{}.Login(t.Context(), &config.Config{}, &LoginOptions{
+		NoBrowser: true,
+		Metadata:  map[string]string{AntigravityAuthModeMetadataKey: antigravity.AuthModeBusinessLicensedEnterprise},
+	})
+	if errLogin == nil || !strings.Contains(errLogin.Error(), "project ID is required") {
+		t.Fatalf("Login error = %v, want the missing project error", errLogin)
+	}
+}
+
+// The command-line enterprise login verifies the licence instead of running
+// consumer onboarding, and saves the same record as the management login.
+func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
+	newClient := func(t *testing.T, licences string, seen *[]string) *http.Client {
+		t.Helper()
+		return &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body := ""
+			switch {
+			case req.URL.String() == antigravity.TokenEndpoint:
+				raw, _ := io.ReadAll(req.Body)
+				form, _ := url.ParseQuery(string(raw))
+				*seen = append(*seen, "token:"+form.Get("grant_type"))
+				body = `{"access_token":"login-token","refresh_token":"login-refresh","expires_in":3600,"token_type":"Bearer"}`
+				if form.Get("grant_type") == "refresh_token" {
+					body = `{"access_token":"business-token","expires_in":3600,"scope":"` + form.Get("scope") + `"}`
+				}
+			case strings.HasPrefix(req.URL.String(), antigravity.UserInfoEndpoint):
+				*seen = append(*seen, "userinfo")
+				body = `{"email":"admin@acme.example","id":"10001","verified_email":true}`
+			case req.URL.String() == antigravity.BusinessAICodeAPIEndpoint+antigravity.BusinessAICodeFetchLicensesPath:
+				*seen = append(*seen, "licences")
+				body = licences
+			default:
+				t.Fatalf("unexpected request to %s", req.URL)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+	}
+	selection := antigravityLoginSelection{authMode: antigravity.AuthModeBusinessLicensedEnterprise, projectID: "acme-gemini-prod"}
+
+	t.Run("licensed project", func(t *testing.T) {
+		var seen []string
+		client := newClient(t, `{"licenses":[{"userTier":"enterprise-tier","projectId":"acme-gemini-prod","location":"europe"}]}`, &seen)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		if errLogin != nil {
+			t.Fatalf("completeAntigravityLogin error: %v", errLogin)
+		}
+		if want := []string{"token:authorization_code", "userinfo", "token:refresh_token", "licences"}; !slices.Equal(seen, want) {
+			t.Fatalf("requests = %q, want %q without consumer onboarding", seen, want)
+		}
+		for key, want := range map[string]any{
+			"auth_mode":            antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id":           "acme-gemini-prod",
+			"paid_tier":            "enterprise-tier",
+			"license_location":     "europe",
+			"quota_project":        "",
+			"aicode_scope_granted": true,
+		} {
+			if got := record.Metadata[key]; got != want {
+				t.Errorf("Metadata[%s] = %v, want %v", key, got, want)
+			}
+		}
+	})
+
+	t.Run("no licence saves nothing", func(t *testing.T) {
+		var seen []string
+		client := newClient(t, `{"licenses":[]}`, &seen)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
+			t.Fatalf("completeAntigravityLogin = (%v, %v), want a licence verification error", record, errLogin)
+		}
+	})
 }
