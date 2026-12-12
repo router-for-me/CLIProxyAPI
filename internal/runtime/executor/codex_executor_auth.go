@@ -261,33 +261,35 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		if v, okStr := existingSIWC["refresh_token"].(string); okStr {
 			siwcRefreshToken = strings.TrimSpace(v)
 		}
-
 	}
 
 	plan := cliproxyauth.CodexGrantRefreshPlan(auth, now, cliproxyauth.CodexGrantRefreshOptions{
 		ManagedByHome: homeEnabled, Force: cliproxyauth.IsForceRefreshContext(ctx), Explicit: explicitUnscheduled,
 		RotatedOuter: diskRotatedOuter, RotatedSIWC: diskRotatedSIWC,
 	})
+	// A legacy refreshToken can make the scheduler request a check, but local
+	// acquisition only uses refresh_token from the authoritative post-lock read.
+	if !homeEnabled && outerRefreshToken == "" {
+		plan.Outer, plan.RejectedOuter = false, false
+	}
 	needOuter, needSIWC := plan.Outer, plan.SIWC
 	forwardSIWC := homeEnabled && needSIWC && siwcRefreshToken == ""
 
 	if !needOuter && !needSIWC {
-		if diskRotatedOuter || diskRotatedSIWC {
-			patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, diskRotatedOuter, diskRotatedSIWC)
-			patch.SetUpstreamRefreshed(false)
-			auth.CodexRefreshPatch = patch
-			if storage, ok := auth.Storage.(*codexauth.CodexTokenStorage); ok && storage != nil {
-				clonedStorage := *storage
-				clonedStorage.RefreshPatch = patch
-				auth.Storage = &clonedStorage
-			}
-			return auth, nil
-		}
-		if plan.RejectedOuter || plan.RejectedSIWC {
+		if !diskRotatedOuter && !diskRotatedSIWC && (plan.RejectedOuter || plan.RejectedSIWC) {
 			if auth.RefreshError != nil {
 				return nil, auth.RefreshError
 			}
 			return nil, statusErr{code: http.StatusUnauthorized, msg: "codex executor: refresh token is invalid; sign-in required"}
+		}
+		// A skipped refresh must not verify renewal or clear access-token rejection.
+		patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, diskRotatedOuter, diskRotatedSIWC)
+		patch.SetUpstreamRefreshed(false)
+		auth.CodexRefreshPatch = patch
+		if storage, ok := auth.Storage.(*codexauth.CodexTokenStorage); ok && storage != nil {
+			clonedStorage := *storage
+			clonedStorage.RefreshPatch = patch
+			auth.Storage = &clonedStorage
 		}
 		return auth, nil
 	}

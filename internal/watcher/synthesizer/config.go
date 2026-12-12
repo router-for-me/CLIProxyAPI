@@ -481,7 +481,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		if hash := diff.ComputeVertexCompatModelsHash(compat.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
-		credentials.ApplyVertexOptions(*compat, attrs)
+		credentials.ApplyVertexAttributes(*compat, attrs)
 		addConfigHeadersToAttrs(compat.Headers, attrs)
 		metadata := map[string]any{}
 		if compat.DisableCooling != nil {

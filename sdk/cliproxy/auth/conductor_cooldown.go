@@ -572,6 +572,38 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			}
 		}
 	}
+	// Resolve legacy account-force provenance while the original model keys,
+	// deadlines, and failure origins are still available for aggregate detection.
+	for i := range authLevelRecords {
+		record := &authLevelRecords[i]
+		auth := m.auths[strings.TrimSpace(record.AuthID)]
+		if record.ForceCooldownEvaluated || auth == nil {
+			continue
+		}
+		authForce := recordAuthLevelForceUntil(*record)
+		if isLegacyAggregatedAuthRecord(*record, auth.ModelStates, now) {
+			authForce = time.Time{}
+		}
+		record.ForceCooldownUntil = authForce
+		record.CredQuotaForceCooldownUntil = recordCredQuotaForceUntil(*record)
+		record.ForceCooldownEvaluated = true
+	}
+	// Join equivalent stored model rows before restoring account layers or publishing
+	// scheduler snapshots. Catalog evidence preserves independent route aliases.
+	for authID := range snapshotsByID {
+		auth := m.auths[authID]
+		if m.usesPublishedModelRoutes(auth) {
+			models := registry.GetGlobalRegistry().GetModelsForClient(authID)
+			if len(models) > 0 {
+				changed := m.discardSupersededRestoredModelCooldowns(auth, models, now)
+				changed = m.migrateAuthAliasModelStatesLocked(auth, models, now, false) || changed
+				if changed {
+					reconcileAggregatedAuthState(auth, now)
+					snapshotsByID[authID] = auth.Clone()
+				}
+			}
+		}
+	}
 	for _, record := range authLevelRecords {
 		authID := strings.TrimSpace(record.AuthID)
 		if m.restoreCooldownRecordWithOptionsLocked(record, now, authRefreshedOrReplacedDuringLoad(authID)) {
@@ -611,6 +643,61 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		return errors.Join(projectionErrs...)
 	}
 	return nil
+}
+
+// discardSupersededRestoredModelCooldowns applies the live target's observation
+// fences before the legacy migration merge preserves overlapping deadlines.
+func (m *Manager) discardSupersededRestoredModelCooldowns(auth *Auth, models []*registry.ModelInfo, now time.Time) bool {
+	targets, routes := m.buildAliasMigrationMapsLocked(auth, models, false)
+	changed := false
+	for key, state := range auth.ModelStates {
+		lookup := modelStateLookupKey(auth, key)
+		if state == nil || targets[lookup] != "" || routes[lookup] == "" {
+			continue
+		}
+		target := auth.ModelStates[StoredCredentialModelKey(auth.ModelStates, routes[lookup])]
+		if target == nil || target == state {
+			continue
+		}
+		own := state
+		if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
+			own = state.credentialQuotaShadow
+		}
+		if own == nil {
+			continue
+		}
+		targetOwn := target
+		if target.credentialQuotaPropagated || target.Quota.Reason == "credential_quota" {
+			targetOwn = target.credentialQuotaShadow
+		}
+		// A healthy model has no shadow when an account cooldown covers its success.
+		success := targetOwn == nil && target.LastError == nil
+		if targetOwn != nil {
+			success = targetOwn.Status == StatusActive && !targetOwn.Unavailable && !targetOwn.Quota.Exceeded && targetOwn.LastError == nil
+		}
+		successAt := target.UpdatedAt
+		if targetOwn != nil {
+			successAt = targetOwn.UpdatedAt
+		}
+		if success && !successAt.IsZero() && successAt.After(target.QuotaResetAt) && !own.UpdatedAt.After(successAt) {
+			// A later success supersedes all older model failures, not account wraps.
+			if own == state {
+				target.QuotaResetAt = laterTime(target.QuotaResetAt, state.QuotaResetAt)
+				delete(auth.ModelStates, key)
+			} else {
+				state.credentialQuotaShadow = nil
+				state.NextRetryAfter = state.Quota.NextRecoverAt
+			}
+			changed = true
+		} else if !target.QuotaResetAt.IsZero() && !own.UpdatedAt.After(target.QuotaResetAt) && stripModelQuota(own, now) {
+			// A quota reset must retain independent non-quota and force provenance.
+			if own != state {
+				state.NextRetryAfter = laterTime(state.Quota.NextRecoverAt, own.NextRetryAfter)
+			}
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now time.Time) bool {
@@ -1030,7 +1117,14 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if isWrappedRecord && outerForceUntil.After(now) && outerForceUntil.After(auth.credQuotaForceUntil) {
 		auth.credQuotaForceUntil = outerForceUntil
 	}
-	state := ensureModelState(auth, model)
+	var state *ModelState
+	if projected {
+		state = ensureModelState(auth, model)
+	} else {
+		// Restore standalone rows under their stored IDs. Only catalog reconciliation
+		// can distinguish a historical source spelling from a published route alias.
+		state = ensureStoredModelState(auth, model)
+	}
 	// Candidate independent layers for a wrapped record: the live shadow, or
 	// — when the live state is still unwrapped — the live state itself (a
 	// delayed store load must never erase a newer independent cooldown that
@@ -3270,7 +3364,7 @@ func existingModelState(auth *Auth, model string) *ModelState {
 		return nil
 	}
 	if UsesPublishedCredentialModels(auth.Provider) {
-		keys := ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState)
+		keys := resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState)
 		if keys.Legacy != "" && auth.ModelStates[keys.Current] != nil {
 			return auth.ModelStates[keys.Current]
 		}
@@ -3297,13 +3391,17 @@ func existingModelState(auth *Auth, model string) *ModelState {
 }
 
 func ensureModelState(auth *Auth, model string) *ModelState {
+	if auth != nil && UsesPublishedCredentialModels(auth.Provider) {
+		keys := resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState)
+		ConsolidateCredentialModelState(keys, auth.ModelStates, nil, modelQuotaResetAt)
+	}
+	return ensureStoredModelState(auth, model)
+}
+
+func ensureStoredModelState(auth *Auth, model string) *ModelState {
 	model = modelStateKey(auth, model)
 	if auth == nil || model == "" {
 		return nil
-	}
-	if UsesPublishedCredentialModels(auth.Provider) {
-		keys := ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState)
-		ConsolidateCredentialModelState(keys, auth.ModelStates, nil, modelQuotaResetAt)
 	}
 	normalizeModelStates(auth)
 	if auth.ModelStates == nil {
@@ -3478,20 +3576,60 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	} else if merged.Unavailable || merged.Quota.Exceeded {
 		merged.Status = StatusError
 	}
-	// Keep the independent layer and wrap provenance from either side
-	// (newer wins) while the merged state is wrapped. The reporting model
-	// carries outer reason "quota", so wrap detection must include the
-	// marker and shadow presence, not only the propagated label.
-	if merged.Quota.Reason == "credential_quota" || merged.Quota.Reason == "quota" ||
-		target.credentialQuotaPropagated || source.credentialQuotaPropagated ||
-		target.credentialQuotaShadow != nil || source.credentialQuotaShadow != nil {
-		if target.credentialQuotaShadow != nil && source.credentialQuotaShadow != nil {
-			merged.credentialQuotaShadow = mergeModelState(target.credentialQuotaShadow.cloneShallow(), source.credentialQuotaShadow.cloneShallow())
-		} else if preferred.credentialQuotaShadow != nil {
-			merged.credentialQuotaShadow = preferred.credentialQuotaShadow.cloneShallow()
-		} else if fallback.credentialQuotaShadow != nil {
-			merged.credentialQuotaShadow = fallback.credentialQuotaShadow.cloneShallow()
+	// Reconcile the independent outcomes, not their account-covered deadlines.
+	// An unwrapped execution competes with the other side's shadow. Success
+	// follows observation order; overlapping failures retain the longer cooldown.
+	targetWrapped := target.credentialQuotaPropagated || target.Quota.Reason == "credential_quota" || target.credentialQuotaShadow != nil
+	sourceWrapped := source.credentialQuotaPropagated || source.Quota.Reason == "credential_quota" || source.credentialQuotaShadow != nil
+	if targetWrapped || sourceWrapped {
+		targetOwn, sourceOwn := target, source
+		if targetWrapped {
+			targetOwn = target.credentialQuotaShadow
 		}
+		if sourceWrapped {
+			sourceOwn = source.credentialQuotaShadow
+		}
+		// LastObservedAt also includes diagnostics recorded beneath an account wrap.
+		// Only a successful execution, ordered by UpdatedAt, can prove recovery.
+		targetAt, sourceAt := target.UpdatedAt, source.UpdatedAt
+		targetSuccess := targetOwn == nil && target.LastError == nil
+		sourceSuccess := sourceOwn == nil && source.LastError == nil
+		if targetOwn != nil {
+			targetAt = targetOwn.UpdatedAt
+			targetSuccess = targetOwn.Status == StatusActive && !targetOwn.Unavailable && !targetOwn.Quota.Exceeded && targetOwn.LastError == nil
+		}
+		if sourceOwn != nil {
+			sourceAt = sourceOwn.UpdatedAt
+			sourceSuccess = sourceOwn.Status == StatusActive && !sourceOwn.Unavailable && !sourceOwn.Quota.Exceeded && sourceOwn.LastError == nil
+		}
+		targetSuccess = targetSuccess && targetAt.After(target.QuotaResetAt)
+		sourceSuccess = sourceSuccess && sourceAt.After(source.QuotaResetAt)
+		independent := targetOwn
+		if sourceAt.After(targetAt) {
+			independent = sourceOwn
+		}
+		if sourceOwn != nil && sourceOwn.Unavailable && !targetSuccess {
+			independent = sourceOwn
+		}
+		if targetOwn != nil && targetOwn.Unavailable && !sourceSuccess {
+			independent = targetOwn
+		}
+		if targetOwn != nil && sourceOwn != nil && targetOwn.Unavailable && sourceOwn.Unavailable {
+			targetUntil := laterTime(targetOwn.NextRetryAfter, effectiveModelForceUntil(targetOwn))
+			sourceUntil := laterTime(sourceOwn.NextRetryAfter, effectiveModelForceUntil(sourceOwn))
+			if targetUntil.After(sourceUntil) {
+				independent = targetOwn
+			} else if sourceUntil.After(targetUntil) {
+				independent = sourceOwn
+			}
+			// Keep both model quota and non-quota layers beneath the account wrap.
+			// The longest deadline chooses the displayed error, not the only layer.
+			failure := independent
+			independent = mergeModelState(targetOwn.cloneShallow(), sourceOwn.cloneShallow())
+			independent.LastError = cloneError(failure.LastError)
+			independent.StatusMessage = failure.StatusMessage
+		}
+		merged.credentialQuotaShadow = independent.cloneShallow()
 		merged.credentialQuotaPropagated = target.credentialQuotaPropagated || source.credentialQuotaPropagated
 	}
 	*target = merged

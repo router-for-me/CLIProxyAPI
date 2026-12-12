@@ -3,6 +3,9 @@ package auth
 import (
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestMixedNodeModelFeedbackUsesSharedExecutionAndResetClocks(t *testing.T) {
@@ -40,6 +43,73 @@ func TestMixedNodeModelFeedbackUsesSharedExecutionAndResetClocks(t *testing.T) {
 				t.Fatal("legacy private cooldown and its state did not move together")
 			}
 		})
+	}
+}
+
+func TestDevinIndependentRegisteredModelKeys(t *testing.T) {
+	const bare, qualified = "widget", "devin/widget"
+	for _, failed := range []string{bare, qualified} {
+		t.Run(failed, func(t *testing.T) {
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			manager.RegisterExecutor(schedulerProviderTestExecutor{provider: "devin"})
+			id := t.Name()
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(id, "devin", []*registry.ModelInfo{{ID: bare}, {ID: qualified}})
+			t.Cleanup(func() { reg.UnregisterClient(id) })
+			auth, err := manager.Register(t.Context(), &Auth{ID: id, Provider: "devin", Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, model := range []string{bare, qualified} {
+				if got := manager.ResolveExecutionModel(auth, model); got != model {
+					t.Fatalf("execution model for %q = %q", model, got)
+				}
+			}
+			manager.MarkResult(t.Context(), Result{AuthID: id, Provider: "devin", Model: failed, RouteModel: failed, Error: &Error{HTTPStatus: 403, Message: "forbidden"}})
+			for _, model := range []string{bare, qualified} {
+				picked, _, _, errPick := manager.pickNextMixed(t.Context(), []string{"devin"}, model, cliproxyexecutor.Options{}, nil)
+				if ready := errPick == nil && picked != nil; ready != (model != failed) {
+					t.Errorf("pick %q after %q failed: ready=%t, err=%v", model, failed, ready, errPick)
+				}
+			}
+			other := bare
+			if failed == bare {
+				other = qualified
+			}
+			manager.MarkResult(t.Context(), Result{AuthID: id, Provider: "devin", Model: other, RouteModel: other, Success: true})
+			current, _ := manager.GetByID(id)
+			if state := current.ModelStates[failed]; state == nil || !state.Unavailable || current.ModelStates[other] == nil || current.ModelStates[other].Unavailable {
+				t.Errorf("success on %q affected failure on %q: states=%v", other, failed, current.ModelStates)
+			}
+		})
+	}
+}
+
+func TestPublishedLegacyLookupUsesOnlyTheOwningCatalog(t *testing.T) {
+	const bare, qualified = "widget", "devin/widget"
+	id := t.Name()
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	states := map[string]*ModelState{bare: {Status: StatusError, Unavailable: true, NextRetryAfter: deadline, LastError: &Error{HTTPStatus: 403}}}
+	manager := NewManager(nil, nil, nil)
+	auth, err := manager.Register(t.Context(), &Auth{ID: id, Provider: "devin", Status: StatusActive, ModelStates: states})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+	for _, target := range []string{"devin/other", qualified} {
+		reg.RegisterClient(id, "devin", []*registry.ModelInfo{{ID: bare, SourceModelID: target}, {ID: qualified, SourceModelID: qualified}})
+		blocked, _, next := ModelAvailability(auth, qualified, now)
+		if blocked != (target == qualified) || (blocked && !next.Equal(deadline)) {
+			t.Errorf("bare route to %s: blocked=%t, retry=%s", target, blocked, next)
+		}
+		// A host-owned projection with the same ID does not belong to the local registry.
+		header := &Auth{ID: id, Provider: "devin", Status: StatusActive}
+		blocked, _, next = ProjectedModelAvailability(header, states, nil, (*ModelState).Clone, qualified, now)
+		if !blocked || !next.Equal(deadline) {
+			t.Errorf("local route to %s changed host projection: blocked=%t, retry=%s", target, blocked, next)
+		}
 	}
 }
 

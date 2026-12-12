@@ -717,7 +717,12 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if mode == updateModeRefresh {
+	patch := updated.CodexRefreshPatch
+	unchangedRefresh := existing != nil && patch != nil && !patch.UpstreamRefreshed() &&
+		!patch.RefreshedOuter() && !patch.RefreshedSIWC() && patch.OuterError() == nil && patch.SIWCError() == nil &&
+		!secretGrantChanged(existing, updated)
+	// Unchanged refreshes follow the existing-grant path below, not disk adoption.
+	if mode == updateModeRefresh && !unchangedRefresh {
 		var outerErr, siwcErr error
 		var failedOuterRT, failedSIWCRT string
 		if updated.CodexRefreshPatch != nil {

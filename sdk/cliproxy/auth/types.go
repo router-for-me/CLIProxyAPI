@@ -117,6 +117,9 @@ type Auth struct {
 	NextRetryAfter time.Time `json:"next_retry_after"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
+	// Local registrations may publish a bare route independently of the qualified model.
+	// Host projections have their own catalogs and must not consult this process's registry.
+	localModelManager *Manager
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`

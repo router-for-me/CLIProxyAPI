@@ -126,7 +126,7 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 	if len(models) > 0 {
 		var resolved []string
 		for _, model := range models {
-			keys := ResolveCredentialModelKeys(a.Provider, model, "", a.ModelStates, identityModelState)
+			keys := resolveAuthModelKeys(a, model, a.ModelStates, identityModelState)
 			resolved = append(resolved, keys.ResetKeys()...)
 		}
 		models = resolved

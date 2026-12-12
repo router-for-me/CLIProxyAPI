@@ -1129,6 +1129,106 @@ func TestCodexExecutorUseSIWCImageRequestsBypassSIWCAndUseDirectImagesEndpoint(t
 	}
 }
 
+func TestReviewOverlayNoGrantPreservesRejectedAccessToken(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusError,
+		Unavailable: true, RejectedAccessToken: "revoked",
+		LastError: &cliproxyauth.Error{Code: "unauthorized", HTTPStatus: 401},
+		Metadata:  map[string]any{"access_token": "revoked", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID)
+	current, _ := manager.GetByID(auth.ID)
+	if current.RejectedAccessToken != "revoked" || !current.Unavailable || current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatalf("no-op admitted rejected token: rejected=%q unavailable=%t renewed=%t err=%v", current.RejectedAccessToken, current.Unavailable, current.RenewalVerified, errRefresh)
+	}
+	if current.Status != cliproxyauth.StatusError || current.LastError == nil || current.LastError.Code != "unauthorized" || current.LastError.HTTPStatus != http.StatusUnauthorized {
+		t.Fatal("no-op refresh cleared the original unauthorized failure")
+	}
+}
+
+func TestReviewNoOpRefreshPreservesExistingInferenceVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		legacy  bool
+		renewed bool
+	}{
+		{name: "no grant"},
+		{name: "legacy grant", legacy: true},
+		{name: "previous renewal", renewed: true},
+		{name: "legacy grant with previous renewal", legacy: true, renewed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(NewCodexExecutor(cfg))
+			verifiedAt := time.Now().UTC().Add(-time.Hour)
+			renewedAt := time.Time{}
+			if tc.renewed {
+				renewedAt = verifiedAt.Add(-time.Minute)
+			}
+			metadata := map[string]any{"access_token": "still-valid", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339)}
+			if tc.legacy {
+				metadata["refreshToken"] = "legacy"
+			}
+			auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+				ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+				InferenceVerified: true, LastInferenceVerifiedAt: verifiedAt, AdoptedAt: verifiedAt,
+				RenewalVerified: tc.renewed, LastRenewalVerifiedAt: renewedAt, Metadata: metadata,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+					t.Fatal(errRefresh)
+				}
+				got, _ := manager.GetByID(auth.ID)
+				if !got.InferenceVerified || !got.LastInferenceVerifiedAt.Equal(verifiedAt) || !got.AdoptedAt.Equal(verifiedAt) || got.AdoptedGrantHash != auth.AdoptedGrantHash {
+					t.Fatalf("no-op erased inference verification: verified=%t verifiedAt=%s adoptedAt=%s", got.InferenceVerified, got.LastInferenceVerifiedAt, got.AdoptedAt)
+				}
+				if got.RenewalVerified != tc.renewed || !got.LastRenewalVerifiedAt.Equal(renewedAt) {
+					t.Fatal("no-op changed existing renewal verification")
+				}
+				if got.Unavailable || got.Metadata["access_token"] != "still-valid" {
+					t.Fatal("no-op changed the valid access token or its availability")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexForceRefreshWithoutLocalOuterGrant(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+		Metadata: map[string]any{"access_token": "unchanged", "expired": time.Now().Add(30 * 24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	current, _ := manager.GetByID(auth.ID)
+	if current.Metadata["access_token"] != "unchanged" || current.RefreshError != nil || current.RefreshFailures != 0 || current.Unavailable {
+		t.Fatal("an explicit refresh without a usable outer grant must be a no-op")
+	}
+	if current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatal("a skipped refresh must not verify renewal")
+	}
+}
+
 func TestCodexExecutorRefreshHomeModeRefreshesSIWCWhenOnlySIWCDue(t *testing.T) {
 	idToken := makeTestCodexRefreshJWT("plus", "acc-home-1")
 	failSIWC := false

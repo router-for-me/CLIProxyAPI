@@ -43,6 +43,27 @@ func TestSynthesizeVertexOpenAPICredentialSettings(t *testing.T) {
 	}
 }
 
+func TestSynthesizeVertexKeyAliasInheritsCredentialOpenAPI(t *testing.T) {
+	const model = "gemini-2.5-pro"
+	for _, fallback := range []bool{false, true} {
+		enabled := !fallback
+		cfg := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{
+			APIKey: "test-key", OpenAPI: &fallback,
+			Models: []config.VertexCompatModel{{Name: model, OpenAPI: &enabled}, {Name: model, Alias: "automatic"}},
+		}}}
+		auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, IDGenerator: NewStableIDGenerator()})
+		if err != nil || len(auths) != 1 {
+			t.Fatalf("Synthesize: got %d credentials, err=%v", len(auths), err)
+		}
+		for request, want := range map[string]bool{model: enabled, "automatic": fallback, "automatic(high)": fallback} {
+			opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: request}}
+			if got := helps.ShouldExecuteVertexOpenAPIForRequest(cfg, auths[0], model, opts); got != want {
+				t.Errorf("request %s: OpenAPI=%t, want %t", request, got, want)
+			}
+		}
+	}
+}
+
 func TestSynthesizeVertexOpenAPIModelSettingsPreservedWithoutMetadata(t *testing.T) {
 	for _, key := range []string{"models", "model_aliases", "model-aliases"} {
 		for _, withAlias := range []bool{true, false} {

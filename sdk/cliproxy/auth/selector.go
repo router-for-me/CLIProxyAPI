@@ -1254,7 +1254,7 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 		return true, blockReasonOther, time.Time{}
 	}
 	if UsesPublishedCredentialModels(auth.Provider) {
-		model = ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState).Current
+		model = resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState).Current
 	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
@@ -1616,7 +1616,7 @@ func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now
 
 func sessionHasRebindState(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) bool {
 	if UsesPublishedCredentialModels(auth.Provider) {
-		model = ResolveCredentialModelKeys(auth.Provider, model, "", auth.ModelStates, identityModelState).Current
+		model = resolveAuthModelKeys(auth, model, auth.ModelStates, identityModelState).Current
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
 		return true

@@ -70,8 +70,9 @@ func ApplyWeight(weight *int, attrs map[string]string) {
 	}
 }
 
-// ApplyVertexOptions adds the executor options for a configured Vertex key.
-func ApplyVertexOptions(compat config.VertexCompatKey, attrs map[string]string) {
+// ApplyVertexAttributes sets credential-wide routing options. Standalone model
+// routing reads the full config, including aliases that inherit these defaults.
+func ApplyVertexAttributes(compat config.VertexCompatKey, attrs map[string]string) {
 	if compat.OpenAPI != nil {
 		attrs["openapi"] = strconv.FormatBool(*compat.OpenAPI)
 	}
@@ -84,6 +85,11 @@ func ApplyVertexOptions(compat config.VertexCompatKey, attrs map[string]string) 
 	if compat.Interactions != nil && *compat.Interactions {
 		attrs["interactions"] = "true"
 	}
+}
+
+// ApplyVertexOptions also projects model overrides for hosts without the local config.
+func ApplyVertexOptions(compat config.VertexCompatKey, attrs map[string]string) {
+	ApplyVertexAttributes(compat, attrs)
 	if compat.Models != nil {
 		var rules []VertexExecutionRule
 		for _, m := range compat.Models {

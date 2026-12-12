@@ -158,8 +158,13 @@ func ProjectedModelAvailability[T any](base *Auth, states map[string]*T, records
 			break
 		}
 	}
-	base.ModelStates = make(map[string]*ModelState)
 	lookup := canonicalModelLookupKey(model)
+	if UsesPublishedCredentialModels(base.Provider) {
+		// Resolve against the complete snapshot before filtering out historical keys.
+		// Keep the winning state and its cooldown records under the same lookup key.
+		lookup = canonicalModelLookupKey(resolveAuthModelKeys(base, model, states, project).Current)
+	}
+	base.ModelStates = make(map[string]*ModelState)
 	matches := func(key string) bool { return modelStateLookupKey(base, key) == lookup }
 	var otherKey string
 	hasOther := false

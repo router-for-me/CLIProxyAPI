@@ -3,6 +3,8 @@ package auth
 import (
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 // CredentialModelID identifies execution state without changing the public or billing model.
@@ -80,6 +82,26 @@ func ResolveCredentialModelKeys[T any](provider, execution, route string, states
 	old, current := states[keys.Legacy], states[key]
 	if old != nil && (current == nil || newerCredentialModelState(project(old), project(current))) {
 		keys.Current = keys.Legacy
+	}
+	return keys
+}
+
+// A registered bare key may be an independent SDK route or a published alias
+// for another source. Such a row is not a historical spelling of execution.
+func resolveAuthModelKeys[T any](a *Auth, execution string, states map[string]*T, project func(*T) *ModelState) CredentialModelKeys {
+	keys := ResolveCredentialModelKeys(a.Provider, execution, "", states, project)
+	if manager := a.localModelManager; manager != nil && manager.usesPublishedModelRoutes(a) && keys.Legacy != "" && states[keys.Legacy] != nil {
+		route := publishedModelRouteForAuth(registry.GetGlobalRegistry(), a, keys.Legacy)
+		source := route.SourceModelID
+		if route.ID != "" && source == "" {
+			// Source-less Devin registrations still execute through the manager's
+			// credential prefix and OAuth alias mapping, just like request selection.
+			source = manager.selectionModelKeyForAuth(a, keys.Legacy)
+		}
+		if route.ID != "" && !sameCanonicalModelKey(source, execution) {
+			keys.Legacy = ""
+			keys.Current = keys.Canonical
+		}
 	}
 	return keys
 }

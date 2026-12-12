@@ -236,6 +236,10 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 }
 
 func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func()) (*Auth, error) {
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
+	}
 	now := time.Now()
 	if auth.Generation == 0 {
 		auth.Generation = 1
@@ -556,6 +560,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth = merged
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
+	}
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
 	}
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
@@ -1269,6 +1277,10 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		auth.EnsureIndex()
+		auth.localModelManager = nil
+		if m.usesPublishedModelRoutes(auth) {
+			auth.localModelManager = m
+		}
 		_ = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false)
 		seedInitialForceCooldownDeadlines(auth)
 		if len(auth.ModelStates) > 0 {
