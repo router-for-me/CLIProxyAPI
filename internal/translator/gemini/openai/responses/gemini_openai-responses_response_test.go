@@ -2,9 +2,11 @@ package responses
 
 import (
 	"context"
-	"github.com/MoeForge/moego/base64"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/base64"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -24,6 +26,119 @@ func parseSSEEvent(t *testing.T, chunk []byte) (string, ojson.Result) {
 		t.Fatalf("invalid SSE data JSON: %q", dataLine)
 	}
 	return event, ojson.Parse(dataLine)
+}
+
+func TestVertexStreamFunctionCallArgumentsResponse(t *testing.T) {
+	var param any
+	var deltas strings.Builder
+	var done, item, output string
+	parts := []string{
+		`{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"reply","id":"reply_1","willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"下雨","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"天","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":""}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[]"}]}}`,
+		`{"text":""}`,
+	}
+	for i, part := range parts {
+		finish := ""
+		if i == len(parts)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[` + part + `]}` + finish + `}]}`
+		before := deltas.Len()
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			switch event {
+			case "response.function_call_arguments.delta":
+				deltas.WriteString(data.Get("delta").String())
+			case "response.function_call_arguments.done":
+				if i != 4 || done != "" {
+					t.Fatalf("unexpected done at frame %d", i)
+				}
+				done = data.Get("arguments").String()
+			case "response.output_item.done":
+				if data.Get("item.type").String() == "function_call" {
+					item = data.Get("item.arguments").String()
+				}
+			case "response.completed":
+				output = data.Get("response.output").Raw
+			}
+		}
+		if (i == 1 || i == 2) && deltas.Len() == before {
+			t.Fatalf("missing incremental text at frame %d", i)
+		}
+	}
+	// As in the executor, flush the stream when STOP carries no usage metadata.
+	for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte("[DONE]"), &param) {
+		if event, data := parseSSEEvent(t, chunk); event == "response.completed" {
+			output = data.Get("response.output").Raw
+		}
+	}
+	const want = `{"paragraphs":["下雨天"]}`
+	if deltas.String() != want || done != want || item != want || output == "" {
+		t.Fatalf("deltas=%s done=%s item=%s output=%s", deltas.String(), done, item, output)
+	}
+	replay := ojson.NewDocString(`{"input":[]}`)
+	_ = replay.SetRaw("input", output)
+	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.1-pro-preview", replay.Bytes(), false)
+	if !strings.Contains(string(translated), testResponsesGeminiThoughtSignature) {
+		t.Fatalf("missing first-frame signature: %s", translated)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallelParts(t *testing.T) {
+	frames := []string{
+		`{"partIndex":7,"functionCall":{"name":"reply","id":"a","willContinue":true}},{"partIndex":9,"functionCall":{"name":"reply","id":"b","willContinue":true}}`,
+		`{"partIndex":9,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"B","willContinue":true}],"willContinue":true}},{"partIndex":7,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"A","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"1"}],"willContinue":true}},{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"2"}],"willContinue":true}}`,
+		`{"functionCall":{}},{"functionCall":{}}`,
+	}
+	var param any
+	got := map[string]string{}
+	for _, parts := range frames {
+		line := `data: {"candidates":[{"content":{"parts":[` + parts + `]}}]}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			if event, data := parseSSEEvent(t, chunk); event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+		}
+	}
+	if len(got) != 2 || got["a"] != `{"x":"A1"}` || got["b"] != `{"x":"B2"}` {
+		t.Fatalf("mixed parallel arguments: %v", got)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallel(t *testing.T) {
+	var param any
+	var completed bool
+	calls := []string{
+		`{"name":"reply","id":"a","willContinue":true}`,
+		`{"name":"reply","id":"b","willContinue":true}`,
+		`{"id":"b","partialArgs":[{"jsonPath":"$.text","stringValue":"B","willContinue":true}],"willContinue":true}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"A"}]}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"2"}]}`,
+	}
+	got := map[string]string{}
+	for i, fc := range calls {
+		finish := ""
+		if i == len(calls)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[{"functionCall":` + fc + `}]}` + finish + `}],"usageMetadata":{"totalTokenCount":10}}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			if event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+			if event == "response.completed" {
+				completed = true
+			}
+		}
+	}
+	if !completed || len(got) != 2 || got["a"] != `{"text":"A"}` || got["b"] != `{"text":"B2"}` {
+		t.Fatalf("completed=%v calls=%v", completed, got)
+	}
 }
 
 func TestConvertGeminiResponseToOpenAIResponses_VertexStreamingPartialArgs(t *testing.T) {
@@ -1946,6 +2061,451 @@ func TestConvertGeminiResponseToOpenAIResponses_InputBufferReuse(t *testing.T) {
 	if !sawSearchText {
 		t.Fatalf("buffered web search text corrupted after buffer reuse: %s", completed.Raw)
 	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_MissingAndNullFunctionCallArgs(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "missing args",
+			raw:  `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ping"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6},"modelVersion":"gemini-2.5-flash","responseId":"resp_missing_args"}`,
+		},
+		{
+			name: "null args",
+			raw:  `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ping","args":null}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6},"modelVersion":"gemini-2.5-flash","responseId":"resp_null_args"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("nonstream_"+tc.name, func(t *testing.T) {
+			out := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", nil, nil, []byte(tc.raw), nil)
+			root := ojson.ParseBytes(out)
+			item := root.Get("output.0")
+			if item.Get("type").String() != "function_call" {
+				t.Fatalf("output.0 type = %q, want function_call (raw=%s)", item.Get("type").String(), out)
+			}
+			if got := item.Get("arguments").String(); got != "{}" {
+				t.Fatalf("non-stream output.0.arguments = %q, want {}", got)
+			}
+		})
+
+		t.Run("stream_"+tc.name, func(t *testing.T) {
+			var param any
+			events := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", nil, nil, []byte("data: "+tc.raw), &param)
+			var deltaArgs, doneArgs, itemDoneArgs, completedArgs string
+			for _, ev := range events {
+				evName, data := parseSSEEvent(t, ev)
+				switch evName {
+				case "response.function_call_arguments.delta":
+					deltaArgs = data.Get("delta").String()
+				case "response.function_call_arguments.done":
+					doneArgs = data.Get("arguments").String()
+				case "response.output_item.done":
+					if data.Get("item.type").String() == "function_call" {
+						itemDoneArgs = data.Get("item.arguments").String()
+					}
+				case "response.completed":
+					completedArgs = data.Get("response.output.0.arguments").String()
+				}
+			}
+			if deltaArgs != "{}" || doneArgs != "{}" || itemDoneArgs != "{}" || completedArgs != "{}" {
+				t.Fatalf("stream args mismatch: delta=%q done=%q itemDone=%q completed=%q, want all {}", deltaArgs, doneArgs, itemDoneArgs, completedArgs)
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_NullEchoedRequestFieldsNotCoerced(t *testing.T) {
+	ctx := context.Background()
+	nullReq := []byte(`{
+		"model": null,
+		"instructions": null,
+		"max_output_tokens": null,
+		"max_tool_calls": null,
+		"parallel_tool_calls": null,
+		"previous_response_id": null,
+		"prompt_cache_key": null,
+		"reasoning": null,
+		"safety_identifier": null,
+		"service_tier": null,
+		"store": null,
+		"temperature": null,
+		"text": null,
+		"tool_choice": null,
+		"tools": null,
+		"top_logprobs": null,
+		"top_p": null,
+		"truncation": null,
+		"user": null,
+		"metadata": null,
+		"input": "hello"
+	}`)
+	rawResp := `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-2.5-flash","responseId":"resp_null_echo"}`
+
+	omittedWhenNull := []string{
+		"instructions",
+		"max_output_tokens",
+		"max_tool_calls",
+		"parallel_tool_calls",
+		"previous_response_id",
+		"prompt_cache_key",
+		"reasoning",
+		"safety_identifier",
+		"service_tier",
+		"store",
+		"temperature",
+		"text",
+		"tool_choice",
+		"tools",
+		"top_logprobs",
+		"top_p",
+		"truncation",
+		"user",
+		"metadata",
+	}
+
+	t.Run("nonstream_null_fields", func(t *testing.T) {
+		out := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", nullReq, nil, []byte(rawResp), nil)
+		root := ojson.ParseBytes(out)
+		for _, field := range omittedWhenNull {
+			if v := root.Get(field); v.Exists() {
+				t.Fatalf("non-stream field %q unexpectedly present with value %s", field, v.Raw)
+			}
+		}
+		if got := root.Get("model").String(); got != "gemini-2.5-flash" {
+			t.Fatalf("non-stream model = %q, want fallback gemini-2.5-flash", got)
+		}
+	})
+
+	t.Run("stream_null_fields", func(t *testing.T) {
+		var param any
+		events := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", nullReq, nil, []byte("data: "+rawResp), &param)
+		var completed ojson.Result
+		for _, ev := range events {
+			evName, data := parseSSEEvent(t, ev)
+			if evName == "response.completed" {
+				completed = data.Get("response")
+			}
+		}
+		if !completed.Exists() {
+			t.Fatalf("missing response.completed event")
+		}
+		for _, field := range append(append([]string{}, omittedWhenNull...), "model") {
+			if v := completed.Get(field); v.Exists() {
+				t.Fatalf("stream response.completed field %q unexpectedly present with value %s", field, v.Raw)
+			}
+		}
+	})
+
+	t.Run("explicit_zero_typed_values_preserved", func(t *testing.T) {
+		typedReq := []byte(`{
+			"model": "gpt-5",
+			"instructions": "",
+			"max_output_tokens": 0,
+			"max_tool_calls": 0,
+			"parallel_tool_calls": false,
+			"store": false,
+			"temperature": 0,
+			"top_logprobs": 0,
+			"top_p": 0
+		}`)
+
+		nonStreamOut := ojson.ParseBytes(ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-2.5-flash", typedReq, nil, []byte(rawResp), nil))
+		var param any
+		var streamCompleted ojson.Result
+		for _, ev := range ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-2.5-flash", typedReq, nil, []byte("data: "+rawResp), &param) {
+			evName, data := parseSSEEvent(t, ev)
+			if evName == "response.completed" {
+				streamCompleted = data.Get("response")
+			}
+		}
+
+		for label, doc := range map[string]ojson.Result{"nonstream": nonStreamOut, "stream": streamCompleted} {
+			if v := doc.Get("model"); !v.Exists() || v.String() != "gpt-5" {
+				t.Fatalf("%s model = %s, want gpt-5", label, v.Raw)
+			}
+			if v := doc.Get("instructions"); !v.Exists() || v.Type != ojson.String || v.String() != "" {
+				t.Fatalf("%s instructions = %s, want empty string", label, v.Raw)
+			}
+			if v := doc.Get("max_output_tokens"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s max_output_tokens = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("max_tool_calls"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s max_tool_calls = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("parallel_tool_calls"); !v.Exists() || v.Type != ojson.False {
+				t.Fatalf("%s parallel_tool_calls = %s, want false", label, v.Raw)
+			}
+			if v := doc.Get("store"); !v.Exists() || v.Type != ojson.False {
+				t.Fatalf("%s store = %s, want false", label, v.Raw)
+			}
+			if v := doc.Get("temperature"); !v.Exists() || v.Type != ojson.Number || v.Float() != 0 {
+				t.Fatalf("%s temperature = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("top_logprobs"); !v.Exists() || v.Type != ojson.Number || v.Int() != 0 {
+				t.Fatalf("%s top_logprobs = %s, want 0", label, v.Raw)
+			}
+			if v := doc.Get("top_p"); !v.Exists() || v.Type != ojson.Number || v.Float() != 0 {
+				t.Fatalf("%s top_p = %s, want 0", label, v.Raw)
+			}
+		}
+	})
+}
+
+func TestConvertGeminiResponseToOpenAIResponses_PreservesUpstreamFunctionCallID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("regular parallel function calls preserve upstream IDs and roundtrip", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"read"}]}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_upstream_abc123", "name": "read", "args": {"path": "README.md"}}},
+						{"functionCall": {"id": "  call_upstream_def456  ", "name": "read", "args": {"path": "AGENTS.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"modelVersion": "gemini-3-pro",
+			"responseId": "resp_fc_ids"
+		}`)
+
+		wantIDs := []string{"call_upstream_abc123", "call_upstream_def456"}
+
+		// Non-streaming
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		nonStreamRoot := util.ParseGJSONBytesNoCopy(nonStream)
+		outputs := nonStreamRoot.Get("output").Array()
+		if len(outputs) != 2 {
+			t.Fatalf("non-stream output count = %d, want 2; raw=%s", len(outputs), nonStream)
+		}
+		for i, wantID := range wantIDs {
+			if got := outputs[i].Get("call_id").String(); got != wantID {
+				t.Fatalf("non-stream output[%d].call_id = %q, want %q; raw=%s", i, got, wantID, nonStream)
+			}
+			if got := outputs[i].Get("id").String(); got != "fc_"+wantID {
+				t.Fatalf("non-stream output[%d].id = %q, want %q; raw=%s", i, got, "fc_"+wantID, nonStream)
+			}
+		}
+
+		// Streaming
+		var param any
+		var streamEvents [][]byte
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)...)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+
+		var addedIDs, deltaItemIDs, argsDoneItemIDs, itemDoneIDs []string
+		var completed ojson.Result
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			switch evName {
+			case "response.output_item.added":
+				if data.Get("item.type").String() == "function_call" {
+					addedIDs = append(addedIDs, data.Get("item.call_id").String())
+					if got, want := data.Get("item.id").String(), "fc_"+data.Get("item.call_id").String(); got != want {
+						t.Fatalf("added item.id = %q, want %q", got, want)
+					}
+				}
+			case "response.function_call_arguments.delta":
+				deltaItemIDs = append(deltaItemIDs, data.Get("item_id").String())
+			case "response.function_call_arguments.done":
+				argsDoneItemIDs = append(argsDoneItemIDs, data.Get("item_id").String())
+			case "response.output_item.done":
+				if data.Get("item.type").String() == "function_call" {
+					itemDoneIDs = append(itemDoneIDs, data.Get("item.call_id").String())
+					if got, want := data.Get("item.id").String(), "fc_"+data.Get("item.call_id").String(); got != want {
+						t.Fatalf("done item.id = %q, want %q", got, want)
+					}
+				}
+			case "response.completed":
+				completed = data.Get("response")
+			}
+		}
+		for i, wantID := range wantIDs {
+			if len(addedIDs) != 2 || addedIDs[i] != wantID {
+				t.Fatalf("stream added call_ids = %v, want %v", addedIDs, wantIDs)
+			}
+			if len(itemDoneIDs) != 2 || itemDoneIDs[i] != wantID {
+				t.Fatalf("stream done call_ids = %v, want %v", itemDoneIDs, wantIDs)
+			}
+			if len(deltaItemIDs) != 2 || deltaItemIDs[i] != "fc_"+wantID {
+				t.Fatalf("stream delta item_ids = %v, want fc_ prefixed %v", deltaItemIDs, wantIDs)
+			}
+			if len(argsDoneItemIDs) != 2 || argsDoneItemIDs[i] != "fc_"+wantID {
+				t.Fatalf("stream args.done item_ids = %v, want fc_ prefixed %v", argsDoneItemIDs, wantIDs)
+			}
+			if got := completed.Get(fmt.Sprintf("output.%d.call_id", i)).String(); got != wantID {
+				t.Fatalf("completed output[%d].call_id = %q, want %q", i, got, wantID)
+			}
+		}
+
+		// Round-trip turn 2 request back to Gemini
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","input":[{"type":"message","role":"user","content":"read files"}]}`)
+		_ = turn2Doc.SetRaw("input.-1", outputs[0].Raw)
+		_ = turn2Doc.SetRaw("input.-1", outputs[1].Raw)
+		_ = turn2Doc.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_upstream_def456","output":"agents"}`)
+		_ = turn2Doc.SetRaw("input.-1", `{"type":"function_call_output","call_id":"call_upstream_abc123","output":"readme"}`)
+		geminiTurn2, errTurn2 := ConvertOpenAIResponsesRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToGemini error: %v", errTurn2)
+		}
+		for i, wantID := range wantIDs {
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionCall[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+			if got := ojson.GetBytesNoCopy(geminiTurn2, fmt.Sprintf("contents.2.parts.%d.functionResponse.id", i)).String(); got != wantID {
+				t.Fatalf("turn2 functionResponse[%d].id = %q, want %q; raw=%s", i, got, wantID, geminiTurn2)
+			}
+		}
+	})
+
+	t.Run("custom non-patch tool call preserves upstream ID", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"custom","name":"sql_runner"}]}`)
+		rawResponse := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_custom_789","name":"sql_runner","args":{"input":"SELECT 1"}}}]},"finishReason":"STOP"}],"responseId":"resp_custom_id"}`)
+
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		if got := ojson.GetBytesNoCopy(nonStream, "output.0.call_id").String(); got != "call_custom_789" {
+			t.Fatalf("non-stream custom call_id = %q, want call_custom_789; raw=%s", got, nonStream)
+		}
+		if got := ojson.GetBytesNoCopy(nonStream, "output.0.id").String(); got != "ctc_call_custom_789" {
+			t.Fatalf("non-stream custom id = %q, want ctc_call_custom_789; raw=%s", got, nonStream)
+		}
+
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+		var sawCompleted bool
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			switch evName {
+			case "response.output_item.added", "response.output_item.done":
+				if data.Get("item.type").String() == "custom_tool_call" {
+					if got := data.Get("item.call_id").String(); got != "call_custom_789" {
+						t.Fatalf("%s call_id = %q, want call_custom_789", evName, got)
+					}
+					if got := data.Get("item.id").String(); got != "ctc_call_custom_789" {
+						t.Fatalf("%s id = %q, want ctc_call_custom_789", evName, got)
+					}
+				}
+			case "response.custom_tool_call_input.done":
+				if got := data.Get("item_id").String(); got != "ctc_call_custom_789" {
+					t.Fatalf("custom_tool_call_input.done item_id = %q, want ctc_call_custom_789", got)
+				}
+			case "response.completed":
+				sawCompleted = true
+				if got := data.Get("response.output.0.call_id").String(); got != "call_custom_789" {
+					t.Fatalf("completed custom call_id = %q, want call_custom_789", got)
+				}
+			}
+		}
+		if !sawCompleted {
+			t.Fatal("expected response.completed")
+		}
+	})
+
+	t.Run("synthesizes fallback call_id when upstream omits or blanks id", func(t *testing.T) {
+		rawResponse := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"id":"   ","name":"read","args":{"path":"b"}}}]},"finishReason":"STOP"}],"responseId":"resp_fallback_id"}`)
+
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", nil, nil, rawResponse, nil)
+		ns0 := ojson.GetBytesNoCopy(nonStream, "output.0.call_id").String()
+		ns1 := ojson.GetBytesNoCopy(nonStream, "output.1.call_id").String()
+		if !strings.HasPrefix(ns0, "call_") || !strings.HasPrefix(ns1, "call_") || ns0 == ns1 {
+			t.Fatalf("non-stream fallback call_ids = (%q, %q), want distinct call_ IDs", ns0, ns1)
+		}
+
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", nil, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", nil, nil, []byte("[DONE]"), &param)...)
+		var streamIDs []string
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			if evName == "response.output_item.done" && data.Get("item.type").String() == "function_call" {
+				streamIDs = append(streamIDs, data.Get("item.call_id").String())
+			}
+		}
+		if len(streamIDs) != 2 || !strings.HasPrefix(streamIDs[0], "call_") || !strings.HasPrefix(streamIDs[1], "call_") || streamIDs[0] == streamIDs[1] {
+			t.Fatalf("stream fallback call_ids = %v, want 2 distinct call_ IDs", streamIDs)
+		}
+	})
+
+	t.Run("disambiguates duplicate upstream IDs across parallel calls without losing turn 2 results", func(t *testing.T) {
+		requestJSON := []byte(`{"model":"gemini-3-pro","tools":[{"type":"function","name":"read"},{"type":"function","name":"write"}]}`)
+		rawResponse := []byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [
+						{"functionCall": {"id": "call_dup", "name": "read", "args": {"path": "a.md"}}},
+						{"functionCall": {"id": "  call_dup  ", "name": "write", "args": {"path": "b.md"}}}
+					]
+				},
+				"finishReason": "STOP"
+			}],
+			"responseId": "resp_dup_ids"
+		}`)
+
+		// Non-stream
+		nonStream := ConvertGeminiResponseToOpenAIResponsesNonStream(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, nil)
+		nsOutputs := ojson.GetBytesNoCopy(nonStream, "output").Array()
+		if len(nsOutputs) != 2 {
+			t.Fatalf("non-stream output count = %d, want 2; raw=%s", len(nsOutputs), nonStream)
+		}
+		nsID0, nsID1 := nsOutputs[0].Get("call_id").String(), nsOutputs[1].Get("call_id").String()
+		if nsID0 != "call_dup" || !strings.HasPrefix(nsID1, "call_") || nsID1 == nsID0 {
+			t.Fatalf("non-stream duplicate call_ids = (%q, %q), want (call_dup, distinct call_*)", nsID0, nsID1)
+		}
+		if nsOutputs[0].Get("id").String() == nsOutputs[1].Get("id").String() {
+			t.Fatalf("non-stream item IDs collided: %q", nsOutputs[0].Get("id").String())
+		}
+
+		// Turn 2 round-trip must preserve both distinct tool names and both tool outputs
+		turn2Doc := ojson.NewDocString(`{"model":"gemini-3-pro","input":[{"type":"message","role":"user","content":"go"}]}`)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[0].Raw)
+		_ = turn2Doc.SetRaw("input.-1", nsOutputs[1].Raw)
+		out0Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"read_ok"}`)
+		_ = out0Doc.Set("call_id", nsID0)
+		out1Doc := ojson.NewDocString(`{"type":"function_call_output","call_id":"","output":"write_ok"}`)
+		_ = out1Doc.Set("call_id", nsID1)
+		_ = turn2Doc.SetRawBytes("input.-1", out0Doc.Bytes())
+		_ = turn2Doc.SetRawBytes("input.-1", out1Doc.Bytes())
+
+		geminiTurn2, errTurn2 := ConvertOpenAIResponsesRequestToGemini("gemini-3-pro", turn2Doc.Bytes(), false)
+		if errTurn2 != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToGemini error: %v", errTurn2)
+		}
+		respParts := ojson.GetBytesNoCopy(geminiTurn2, "contents.2.parts").Array()
+		if len(respParts) != 2 {
+			t.Fatalf("turn2 functionResponse count = %d, want 2; raw=%s", len(respParts), geminiTurn2)
+		}
+		if respParts[0].Get("functionResponse.name").String() != "read" || respParts[0].Get("functionResponse.response.result").String() != "read_ok" {
+			t.Fatalf("turn2 functionResponse[0] = %s, want read/read_ok", respParts[0].Raw)
+		}
+		if respParts[1].Get("functionResponse.name").String() != "write" || respParts[1].Get("functionResponse.response.result").String() != "write_ok" {
+			t.Fatalf("turn2 functionResponse[1] = %s, want write/write_ok", respParts[1].Raw)
+		}
+
+		// Stream
+		var param any
+		streamEvents := ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, rawResponse, &param)
+		streamEvents = append(streamEvents, ConvertGeminiResponseToOpenAIResponses(ctx, "gemini-3-pro", requestJSON, nil, []byte("[DONE]"), &param)...)
+		var sCallIDs, sItemIDs []string
+		for _, chunk := range streamEvents {
+			evName, data := parseSSEEvent(t, chunk)
+			if evName == "response.output_item.done" && data.Get("item.type").String() == "function_call" {
+				sCallIDs = append(sCallIDs, data.Get("item.call_id").String())
+				sItemIDs = append(sItemIDs, data.Get("item.id").String())
+			}
+		}
+		if len(sCallIDs) != 2 || sCallIDs[0] != "call_dup" || !strings.HasPrefix(sCallIDs[1], "call_") || sCallIDs[0] == sCallIDs[1] || sItemIDs[0] == sItemIDs[1] {
+			t.Fatalf("stream duplicate call_ids=%v item_ids=%v, want distinct second IDs", sCallIDs, sItemIDs)
+		}
+	})
 }
 
 func BenchmarkConvertGeminiResponseToOpenAIResponses_TextDelta(b *testing.B) {

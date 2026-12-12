@@ -3,6 +3,7 @@ package models
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -312,6 +313,53 @@ func TestCodexClientModelsResponse_ClaudeSearchToolNeedsCapability(t *testing.T)
 	})
 }
 
+func TestCodexClientModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, version string
+		thinking          *registry.ThinkingSupport
+		want              []string
+	}{
+		{"Astra", "gpt-6.3-astra", "0.177.1", nil, []string{"ultra", "persistent"}},
+		{"before persistent budgets", "gpt-6.3-astra", "0.176.0", nil, []string{"ultra"}},
+		{"legacy", "gpt-6.3-astra", "0.143.9", nil, nil},
+		{"ultra only", "gpt-6.2-astra", "0.177.1", nil, []string{"ultra"}},
+		{"fallback template", "no-declared-modes", "0.177.1", nil, nil},
+		{"explicit levels", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}}, nil},
+		{"explicit modes", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}, Modes: []string{"persistent", "unknown", "persistent"}}, []string{"persistent"}},
+		{"compact fallback", "custom-mode-test", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra", "persistent"}}, []string{"ultra"}},
+		{"missing persistent metadata", "gpt-6.2-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+		{"instructions without budget", "gpt-6.1-sol", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := map[string]any{"id": tc.id}
+			if tc.thinking != nil {
+				model["thinking"] = tc.thinking
+			}
+			resp := BuildResponseForClient([]map[string]any{model}, nil, false, tc.version)
+			entry := resp["models"].([]map[string]any)[0]
+			var modes []string
+			for _, value := range entry["supported_reasoning_levels"].([]any) {
+				effort := value.(map[string]any)["effort"].(string)
+				switch effort {
+				case "ultra", "persistent":
+					modes = append(modes, effort)
+				case "unknown", "disabled":
+					t.Fatalf("unexpected picker effort %q", effort)
+				}
+			}
+			if !slices.Equal(modes, tc.want) || slices.Contains(modes, stringModelValue(entry, "default_reasoning_level")) {
+				t.Fatalf("modes = %v, want %v, default = %v", modes, tc.want, entry["default_reasoning_level"])
+			}
+			if slices.Contains(modes, "persistent") {
+				messages := entry["model_messages"].(map[string]any)
+				if stringModelValue(messages, "persistent_instructions") == "" || messages["persistent_turn_budget"] == nil {
+					t.Fatal("missing persistent template metadata")
+				}
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_PreservesUltraReasoningEffort(t *testing.T) {
 	resp := BuildResponse([]map[string]any{{"id": "gpt-5.6-sol"}}, nil, false)
 	models, ok := resp["models"].([]map[string]any)
@@ -435,7 +483,7 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 		t.Fatalf("first default display_name = %q, want First", got)
 	}
 
-	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second"}]}`)
+	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second","supports_decisions":true}]}`)
 	templates, defaultTemplate, err = loadCodexClientModelTemplatesSnapshot(second, 101)
 	if err != nil {
 		t.Fatalf("load second snapshot: %v", err)
@@ -445,6 +493,11 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 	}
 	if got := stringModelValue(defaultTemplate, "display_name"); got != "Second" {
 		t.Fatalf("second default display_name = %q, want Second", got)
+	}
+	for _, template := range []map[string]any{templates["gpt-5.5"], defaultTemplate} {
+		if _, exists := template["supports_decisions"]; exists {
+			t.Fatal("template supplied route-dependent supports_decisions")
+		}
 	}
 
 	templates, _, err = loadCodexClientModelTemplatesSnapshot(first, 101)

@@ -41,6 +41,7 @@ type testSymbolLookup struct {
 	reconfigureOverride func([]byte) pluginapi.Plugin
 	schemaVersion       uint32
 	lastLifecycle       rpcLifecycleRequest
+	onCall              func(method string, request []byte)
 }
 
 func newTestSymbolLookup(plugin *testPlugin) *testSymbolLookup {
@@ -51,6 +52,9 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if l.onCall != nil {
+		l.onCall(method, request)
+	}
 	switch method {
 	case pluginabi.MethodPluginRegister:
 		return l.callLifecycle(request, false)
@@ -58,6 +62,11 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 		return marshalRPCError("unknown_method", "unknown method "+method), nil
 	case pluginabi.MethodPluginReconfigure:
 		return l.callLifecycle(request, true)
+	case pluginabi.MethodExecutorIdentifier:
+		if l.active.Capabilities.Executor == nil {
+			return nil, fmt.Errorf("missing executor")
+		}
+		return marshalRPCResult(rpcIdentifierResponse{Identifier: l.active.Capabilities.Executor.Identifier()})
 	case pluginabi.MethodThinkingIdentifier:
 		if l.active.Capabilities.ThinkingApplier == nil {
 			return nil, fmt.Errorf("missing thinking applier")
@@ -329,6 +338,45 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 		resp, errReset := l.active.Capabilities.QuotaProvider.ResetQuota(ctx, req.QuotaResetRequest)
 		if errReset != nil {
 			return nil, errReset
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionCompact:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errCompact := l.active.Capabilities.CompactionProvider.Compact(ctx, req.CompactionRequest)
+		if errCompact != nil {
+			return nil, errCompact
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionSeal:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionSealRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errSeal := l.active.Capabilities.CompactionProvider.SealCompaction(ctx, req.CompactionSealRequest)
+		if errSeal != nil {
+			return nil, errSeal
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodCompactionExpand:
+		if l.active.Capabilities.CompactionProvider == nil {
+			return nil, fmt.Errorf("missing compaction provider")
+		}
+		var req rpcCompactionExpandRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errExpand := l.active.Capabilities.CompactionProvider.ExpandCompaction(ctx, req.CompactionExpandRequest)
+		if errExpand != nil {
+			return nil, errExpand
 		}
 		return marshalRPCResult(resp)
 	default:

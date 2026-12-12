@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	translatorgeminigemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -3108,4 +3109,540 @@ func TestAntigravityReasoningReplayScopeReviewFindingsRegressions(t *testing.T) 
 			t.Fatalf("identified child forks should stay valid and isolated: A=%+v B=%+v", scopeChildA, scopeChildB)
 		}
 	})
+}
+
+func TestAntigravityReasoningReplay_PrunesEmptyExtraContentShell(t *testing.T) {
+	t.Run("sequential_remove_other_parts_prunes_empty_and_preserves_siblings", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"thought":true,"text":"plan","thoughtSignature":"sig-dup"},{"text":"dup-empty","extra_content":{"google":{"thought_signature":"sig-dup"}}},{"text":"dup-google-sibling","extra_content":{"google":{"thought_signature":"sig-dup","keep":"yes"}}},{"text":"dup-extra-sibling","extra_content":{"google":{"thought_signature":"sig-dup"},"keep":"yes"}}]}]}}`)
+		out := antigravityRemoveThoughtSignatureFromOtherParts(payload, 0, "sig-dup", "request.contents.0.parts.0")
+
+		p1 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.1")
+		if p1.Get("extra_content").Exists() {
+			t.Fatalf("parts.1 left empty extra_content shell: %s", p1.Raw)
+		}
+		p2 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.2")
+		if p2.Get("extra_content.google.thought_signature").Exists() || p2.Get("extra_content.google.keep").String() != "yes" {
+			t.Fatalf("parts.2 should keep non-empty extra_content.google sibling: %s", p2.Raw)
+		}
+		p3 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.3")
+		if p3.Get("extra_content.google").Exists() || p3.Get("extra_content.keep").String() != "yes" {
+			t.Fatalf("parts.3 should prune empty google but keep extra_content sibling: %s", p3.Raw)
+		}
+	})
+
+	t.Run("batch_remove_other_parts_prunes_empty_extra_content", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"thought":true,"text":"plan"},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-dup"}}}]}]}}`)
+		batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+		keep := antigravityReplayPartKey{contentIndex: 0, partIndex: 0}
+		if !batch.removeThoughtSignatureFromOtherParts(0, "sig-dup", keep) {
+			t.Fatal("expected removeThoughtSignatureFromOtherParts to report change")
+		}
+		out, ok := batch.build(payload)
+		if !ok {
+			t.Fatal("expected batch.build to succeed")
+		}
+		p1 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.1")
+		if p1.Get("extra_content").Exists() {
+			t.Fatalf("batch parts.1 left empty extra_content shell: %s", p1.Raw)
+		}
+	})
+
+	t.Run("batch_apply_function_call_signature_prunes_empty_extra_content", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{"q":"go"}},"extra_content":{"google":{"thought_signature":"sig-fc"}}},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-fc"}}}]}]}}`)
+		item := ojson.Parse(`{"type":"function_call_part","call_id":"call-1","name":"lookup","args":{"q":"go"},"thoughtSignature":"sig-fc"}`)
+		batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+		if !batch.applyFunctionCallSignature(item, nil) {
+			t.Fatal("expected batch.applyFunctionCallSignature to succeed")
+		}
+		out, ok := batch.build(payload)
+		if !ok {
+			t.Fatal("expected batch.build to succeed")
+		}
+		p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+		if p0.Get("thoughtSignature").String() != "sig-fc" || p0.Get("extra_content").Exists() {
+			t.Fatalf("batch parts.0 expected canonical thoughtSignature without empty extra_content: %s", p0.Raw)
+		}
+		p1 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.1")
+		if p1.Get("extra_content").Exists() {
+			t.Fatalf("batch parts.1 left empty extra_content shell: %s", p1.Raw)
+		}
+	})
+
+	t.Run("sequential_restore_function_call_prunes_empty_extra_content", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{"q":"go"}},"extra_content":{"google":{"thought_signature":"sig-fc"}}},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-fc"}}}]}]}}`)
+		item := ojson.Parse(`{"type":"function_call_part","call_id":"call-1","name":"lookup","args":{"q":"go"},"thoughtSignature":"sig-fc"}`)
+		out, changed := restoreAntigravityNativeFunctionCallReplay(payload, 0, 0, item, false, true)
+		if !changed {
+			t.Fatal("expected restoreAntigravityNativeFunctionCallReplay to report change")
+		}
+		p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+		if p0.Get("thoughtSignature").String() != "sig-fc" || p0.Get("extra_content").Exists() {
+			t.Fatalf("sequential parts.0 expected canonical thoughtSignature without empty extra_content: %s", p0.Raw)
+		}
+		p1 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.1")
+		if p1.Get("extra_content").Exists() {
+			t.Fatalf("sequential parts.1 left empty extra_content shell: %s", p1.Raw)
+		}
+	})
+
+	t.Run("merge_function_call_fallback_prunes_empty_extra_content", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"text":"slot"},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-merge"}}}]}]}}`)
+		item := ojson.Parse(`{"type":"function_call_part","call_id":"call-2","name":"lookup","args":{"q":"go"},"thoughtSignature":"sig-merge","contentIndex":0,"partIndex":0}`)
+		index := newAntigravityReplayRequestIndex(payload)
+		out, changed := mergeAntigravityFunctionCallPartReplayWithSchemas(index, payload, item, nil)
+		if !changed {
+			t.Fatal("expected mergeAntigravityFunctionCallPartReplayWithSchemas to report change")
+		}
+		p1 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.1")
+		if p1.Get("extra_content").Exists() {
+			t.Fatalf("merge fallback parts.1 left empty extra_content shell: %s", p1.Raw)
+		}
+	})
+
+	t.Run("duplicate_google_and_extra_content_wrappers_pruned_and_siblings_preserved", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"thought":true,"text":"plan","thoughtSignature":"sig-dup"},{"text":"dup-google-empty","extra_content":{"google":{"thought_signature":"sig-dup"},"google":{}}},{"text":"dup-google-two-sigs","extra_content":{"google":{"thought_signature":"sig-dup"},"google":{"thought_signature":"sig-dup"}}},{"text":"dup-google-keep","extra_content":{"google":{"keep":"yes"},"google":{"thought_signature":"sig-dup"}}},{"text":"dup-extra-two-sigs","extra_content":{"google":{"thought_signature":"sig-dup"}},"extra_content":{"google":{"thought_signature":"sig-dup"}}},{"text":"dup-extra-keep","extra_content":{"google":{"thought_signature":"sig-dup"},"keep":"yes"},"extra_content":{"google":{"thought_signature":"sig-dup"}}}]}]}}`)
+		out := antigravityRemoveThoughtSignatureFromOtherParts(payload, 0, "sig-dup", "request.contents.0.parts.0")
+
+		for _, idx := range []int{1, 2, 4} {
+			p := ojson.GetBytesNoCopy(out, fmt.Sprintf("request.contents.0.parts.%d", idx))
+			if p.Get("extra_content").Exists() || strings.Contains(p.Raw, "thought_signature") {
+				t.Fatalf("sequential parts.%d left extra_content or thought_signature: %s", idx, p.Raw)
+			}
+		}
+		p3 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.3")
+		if strings.Contains(p3.Raw, "thought_signature") || p3.Get("extra_content.google.keep").String() != "yes" || strings.Count(p3.Raw, `"google"`) != 1 {
+			t.Fatalf("sequential parts.3 should strip duplicate google sig and keep non-empty google sibling: %s", p3.Raw)
+		}
+		p5 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.5")
+		if strings.Contains(p5.Raw, "thought_signature") || strings.Contains(p5.Raw, `"google"`) || p5.Get("extra_content.keep").String() != "yes" || strings.Count(p5.Raw, `"extra_content"`) != 1 {
+			t.Fatalf("sequential parts.5 should prune empty duplicate extra_content and keep sibling: %s", p5.Raw)
+		}
+
+		// Also verify the batch single-part path on duplicate wrappers.
+		batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+		keep := antigravityReplayPartKey{contentIndex: 0, partIndex: 0}
+		if !batch.removeThoughtSignatureFromOtherParts(0, "sig-dup", keep) {
+			t.Fatal("expected batch.removeThoughtSignatureFromOtherParts to report change")
+		}
+		batchOut, ok := batch.build(payload)
+		if !ok {
+			t.Fatal("expected batch.build to succeed")
+		}
+		for _, idx := range []int{1, 2, 4} {
+			p := ojson.GetBytesNoCopy(batchOut, fmt.Sprintf("request.contents.0.parts.%d", idx))
+			if p.Get("extra_content").Exists() || strings.Contains(p.Raw, "thought_signature") {
+				t.Fatalf("batch parts.%d left extra_content or thought_signature: %s", idx, p.Raw)
+			}
+		}
+		bp3 := ojson.GetBytesNoCopy(batchOut, "request.contents.0.parts.3")
+		if strings.Contains(bp3.Raw, "thought_signature") || bp3.Get("extra_content.google.keep").String() != "yes" || strings.Count(bp3.Raw, `"google"`) != 1 {
+			t.Fatalf("batch parts.3 should strip duplicate google sig and keep non-empty google sibling: %s", bp3.Raw)
+		}
+		bp5 := ojson.GetBytesNoCopy(batchOut, "request.contents.0.parts.5")
+		if strings.Contains(bp5.Raw, "thought_signature") || strings.Contains(bp5.Raw, `"google"`) || bp5.Get("extra_content.keep").String() != "yes" || strings.Count(bp5.Raw, `"extra_content"`) != 1 {
+			t.Fatalf("batch parts.5 should prune empty duplicate extra_content and keep sibling: %s", bp5.Raw)
+		}
+	})
+}
+
+func TestPrepareGeminiTopLevelReasoningReplayPayloadDoc_AcceptsGroupedSplitFunctionResponses(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	rawGemini := []byte(`{
+		"contents": [
+			{"role": "user", "parts": [{"text": "call echo 3 times"}]},
+			{"role": "model", "parts": [
+				{"functionCall": {"id": "call_1", "name": "echo", "args": {"x": "a"}}},
+				{"functionCall": {"id": "call_2", "name": "echo", "args": {"x": "b"}}},
+				{"functionCall": {"id": "call_3", "name": "echo", "args": {"x": "c"}}}
+			]},
+			{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "echo", "response": {"result": "res_a"}}}]},
+			{"role": "user", "parts": [{"functionResponse": {"id": "call_2", "name": "echo", "response": {"result": "res_b"}}}]},
+			{"role": "user", "parts": [{"functionResponse": {"id": "call_3", "name": "echo", "response": {"result": "res_c"}}}]}
+		]
+	}`)
+
+	translated, errTranslate := translatorgeminigemini.ConvertGeminiRequestToGemini("gemini-4-hydrogen", rawGemini, false)
+	if errTranslate != nil {
+		t.Fatalf("ConvertGeminiRequestToGemini failed: %v", errTranslate)
+	}
+	doc := ojson.NewDoc(translated)
+	req := cliproxyexecutor.Request{Model: "gemini-4-hydrogen", Payload: rawGemini}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+
+	if _, _, _, errPrepare := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), "gemini-4-hydrogen", req, opts, doc); errPrepare != nil {
+		t.Fatalf("expected split parallel functionResponses to pass top-level Gemini replay validation after translation, got: %v", errPrepare)
+	}
+	if got := doc.Get("contents.2.parts.#").Int(); got != 3 {
+		t.Fatalf("expected 3 merged functionResponse parts at contents[2], got %d", got)
+	}
+
+	t.Run("snake_case_empty_names_and_duplicate_id_reordering", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "snake_case_split_with_empty_names",
+				raw: `{
+					"contents": [
+						{"role": "user", "parts": [{"text": "run tools"}]},
+						{"role": "model", "parts": [
+							{"function_call": {"id": "call_1", "name": "read", "args": {"path": "a"}}},
+							{"function_call": {"id": "call_2", "name": "grep", "args": {"pattern": "b"}}}
+						]},
+						{"role": "user", "parts": [{"function_response": {"id": "call_2", "name": "", "response": {"result": "r2"}}}]},
+						{"role": "user", "parts": [{"function_response": {"id": "call_1", "name": "  ", "response": {"result": "r1"}}}]}
+					]
+				}`,
+			},
+			{
+				name: "duplicate_placeholder_id_reordered_by_name",
+				raw: `{
+					"contents": [
+						{"role": "user", "parts": [{"text": "run tools"}]},
+						{"role": "model", "parts": [
+							{"functionCall": {"id": "1", "name": "read", "args": {"path": "a"}}},
+							{"functionCall": {"id": "1", "name": "grep", "args": {"pattern": "b"}}}
+						]},
+						{"role": "user", "parts": [
+							{"functionResponse": {"id": "1", "name": "grep", "response": {"result": "r2"}}},
+							{"functionResponse": {"id": "1", "name": "read", "response": {"result": "r1"}}}
+						]}
+					]
+				}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.raw)
+				tr, errTr := translatorgeminigemini.ConvertGeminiRequestToGemini("gemini-4-hydrogen", raw, false)
+				if errTr != nil {
+					t.Fatalf("ConvertGeminiRequestToGemini failed: %v", errTr)
+				}
+				d := ojson.NewDoc(tr)
+				r := cliproxyexecutor.Request{Model: "gemini-4-hydrogen", Payload: raw}
+				o := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+				if _, _, _, errPrep := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), "gemini-4-hydrogen", r, o, d); errPrep != nil {
+					t.Fatalf("expected top-level Gemini replay validation to succeed, got: %v", errPrep)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_empty_boundary_and_excess_split_turns", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			raw     string
+			wantErr string
+		}{
+			{
+				name: "empty_parts_boundary",
+				raw: `{
+					"contents": [
+						{"role": "user", "parts": [{"text": "call echo"}]},
+						{"role": "model", "parts": [{"functionCall": {"id": "call_1", "name": "echo", "args": {}}}]},
+						{"role": "user", "parts": []},
+						{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "echo", "response": {"ok": true}}}]}
+					]
+				}`,
+				wantErr: "content appears before 1 pending functionResponse part(s)",
+			},
+			{
+				name: "excess_split_turns",
+				raw: `{
+					"contents": [
+						{"role": "user", "parts": [{"text": "call echo twice"}]},
+						{"role": "model", "parts": [
+							{"functionCall": {"id": "call_1", "name": "echo", "args": {}}},
+							{"functionCall": {"id": "call_2", "name": "echo", "args": {}}}
+						]},
+						{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "echo", "response": {"ok": 1}}}]},
+						{"role": "user", "parts": [{"functionResponse": {"id": "call_2", "name": "echo", "response": {"ok": 2}}}]},
+						{"role": "user", "parts": [{"functionResponse": {"id": "call_3", "name": "echo", "response": {"ok": 3}}}]}
+					]
+				}`,
+				wantErr: "functionResponse count 3 does not match pending functionCall count 2",
+			},
+			{
+				name: "interleaved_user_function_call_and_response",
+				raw: `{
+					"contents": [
+						{"role": "user", "parts": [{"text": "call echo"}]},
+						{"role": "model", "parts": [{"functionCall": {"id": "call_1", "name": "echo", "args": {}}}]},
+						{"role": "user", "parts": [
+							{"functionResponse": {"id": "call_1", "name": "echo", "response": {"ok": true}}},
+							{"functionCall": {"id": "call_2", "name": "echo", "args": {}}}
+						]}
+					]
+				}`,
+				wantErr: "functionCall and functionResponse parts must not be interleaved in the same content",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.raw)
+				tr, errTr := translatorgeminigemini.ConvertGeminiRequestToGemini("gemini-4-hydrogen", raw, false)
+				if errTr != nil {
+					t.Fatalf("ConvertGeminiRequestToGemini failed: %v", errTr)
+				}
+				d := ojson.NewDoc(tr)
+				r := cliproxyexecutor.Request{Model: "gemini-4-hydrogen", Payload: raw}
+				o := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+				_, _, _, errPrep := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), "gemini-4-hydrogen", r, o, d)
+				if errPrep == nil || !strings.Contains(errPrep.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantErr, errPrep)
+				}
+			})
+		}
+	})
+}
+
+func TestCountTokensAllowsUnpairedSingleFunctionResponseTurn(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	const model = "gemini-4-neon"
+	topLevelPayload := []byte(`{
+		"contents": [
+			{
+				"role": "user",
+				"parts": [
+					{"functionResponse": {"name": "read_file", "id": "read_file__call_1", "response": {"result": "hello"}}},
+					{"inlineData": {"mimeType": "image/png", "data": "AA=="}}
+				]
+			}
+		]
+	}`)
+
+	t.Run("top_level_count_tokens_helper_passes_through", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: topLevelPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		changed, err := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil {
+			t.Fatalf("prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc returned error: %v", err)
+		}
+		if changed {
+			t.Fatalf("expected unchanged payload for unpaired countTokens fragment")
+		}
+		out := doc.Bytes()
+		if got := ojson.GetBytesNoCopy(out, "contents.0.role").String(); got != "user" {
+			t.Fatalf("contents[0].role = %q, want user", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.0.parts.0.functionResponse.id").String(); got != "read_file__call_1" {
+			t.Fatalf("functionResponse.id = %q, want read_file__call_1", got)
+		}
+		if !ojson.GetBytesNoCopy(out, "contents.0.parts.1.inlineData").Exists() {
+			t.Fatalf("expected inlineData part to be preserved: %s", out)
+		}
+	})
+
+	t.Run("top_level_action_metadata_count_tokens_passes_through", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{
+			Model:    model,
+			Payload:  topLevelPayload,
+			Metadata: map[string]any{"action": "countTokens"},
+		}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, replayReq, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil || changed || len(replayReq) != 0 {
+			t.Fatalf("prepareGeminiTopLevelReasoningReplayPayloadDoc(countTokens) = len(replayReq):%d changed:%v err:%v", len(replayReq), changed, err)
+		}
+	})
+
+	t.Run("antigravity_count_tokens_helper_passes_through_without_mutating_role", func(t *testing.T) {
+		wrappedPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"read_file__call_1","response":{"result":"hello"}}}]}]}}`)
+		doc := ojson.NewDoc(wrappedPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: wrappedPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		changed, err := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil {
+			t.Fatalf("prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc returned error: %v", err)
+		}
+		if changed {
+			t.Fatalf("expected unchanged payload for unpaired antigravity countTokens fragment")
+		}
+		if got := doc.Get("request.contents.0.role").String(); got != "user" {
+			t.Fatalf("request.contents[0].role = %q, want user", got)
+		}
+	})
+
+	t.Run("generate_content_still_rejects_unpaired_function_response", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: topLevelPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, _, _, err := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err == nil || !strings.Contains(err.Error(), "functionResponse without preceding functionCall") {
+			t.Fatalf("generateContent expected pairing rejection, got: %v", err)
+		}
+	})
+}
+
+func TestPrepareGeminiTopLevelReasoningReplay_SanitizeReplayPairingWithNullToolFields(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	model := "gemini-3-flash"
+
+	t.Run("camel_case_sanitize_replay_pairing_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"functionResponse":null},{"text":"checking","functionCall":null},{"functionCall":{"id":"call-1","name":"get_weather","args":{}},"functionResponse":null}]},{"role":"user","parts":[{"functionCall":null,"functionResponse":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}`)
+		doc := ojson.NewDoc(payload)
+
+		internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+
+		req := cliproxyexecutor.Request{Model: model, Payload: doc.Bytes()}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, _, _, errReplay := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if errReplay != nil {
+			t.Fatalf("prepareGeminiTopLevelReasoningReplayPayloadDoc returned error: %v", errReplay)
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("leading text part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.2.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first functionCall thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+		if errSig := internalsignature.ValidateGeminiThoughtSignatures(out, internalsignature.GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); errSig != nil {
+			t.Fatalf("ValidateGeminiThoughtSignatures failed: %v; out=%s", errSig, out)
+		}
+	})
+
+	t.Run("snake_case_replay_repair_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"function_call":null},{"function_call":{"id":"call-1","name":"get_weather","args":{}}}]},{"role":"user","parts":[{"function_response":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}}`)
+		doc := ojson.NewDoc(payload)
+
+		if !antigravityRepairUnsignedFirstFunctionCallsDoc(doc) {
+			t.Fatalf("expected antigravityRepairUnsignedFirstFunctionCallsDoc to repair unsigned snake_case function_call")
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall/function_call must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "request.contents.1.parts.1.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first snake_case function_call thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+	})
+}
+
+func TestAntigravityFormatCarriesNativeThoughtSignaturesIncludesAntigravity(t *testing.T) {
+	if !antigravityFormatCarriesNativeThoughtSignatures(sdktranslator.FormatAntigravity) {
+		t.Fatal("antigravityFormatCarriesNativeThoughtSignatures(FormatAntigravity) = false, want true")
+	}
+	payload := []byte(`{"sessionId":"sess-ag-sym","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+	req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: payload}
+	symOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, symOpts, payload); scope.valid() {
+		t.Fatalf("symmetric FormatAntigravity must skip replay scope, got %+v", scope)
+	}
+	asymOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, asymOpts, payload); !scope.valid() {
+		t.Fatal("asymmetric FormatOpenAI -> FormatAntigravity must retain replay scope")
+	}
+}
+
+func TestAntigravityReplayContextEngineeringBypassNotTreatedAsNativeSignature(t *testing.T) {
+	for _, sig := range []string{
+		internalsignature.GeminiContextEngineeringBypass,
+		"google#" + internalsignature.GeminiContextEngineeringBypass,
+	} {
+		if antigravityHasNativeThoughtSignature(sig) {
+			t.Fatalf("antigravityHasNativeThoughtSignature(%q) = true, want false", sig)
+		}
+	}
+}
+
+func TestAntigravityApplyThoughtSignatureClearsExtraContentVariants(t *testing.T) {
+	const replaySig = "replayed-native-signature-8819-123456"
+	cases := []struct {
+		name       string
+		partJSON   string
+		wrapperKey string
+		keepPath   string
+	}{
+		{
+			name:       "snake_case_extra_content_pruned",
+			partJSON:   `{"text":"answer","extra_content":{"google":{"thought_signature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extra_content",
+		},
+		{
+			name:       "camel_case_extraContent_pruned",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extraContent",
+		},
+		{
+			name:       "camel_case_extraContent_preserves_sibling",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"skip_thought_signature_validator","keep":"yes"}}}`,
+			wrapperKey: "extraContent",
+			keepPath:   "extraContent.google.keep",
+		},
+	}
+
+	item := []byte(`{"type":"thought_signature","thoughtSignature":"` + replaySig + `","contentIndex":0,"partIndex":0}`)
+	for _, tc := range cases {
+		t.Run("batch_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+			if !batch.applyThoughtSignature(ojson.ParseBytes(item)) {
+				t.Fatal("batch.applyThoughtSignature() = false, want true")
+			}
+			out, ok := batch.build(payload)
+			if !ok {
+				t.Fatal("batch.build() = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+
+		t.Run("sequential_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			index := newAntigravityReplayRequestIndex(payload)
+			out, changed := insertAntigravityReasoningReplayItemsWithSchemas(index, payload, [][]byte{item}, nil)
+			if !changed {
+				t.Fatal("insertAntigravityReasoningReplayItemsWithSchemas() changed = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+	}
 }

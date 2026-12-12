@@ -55,9 +55,10 @@ func newIssue7888TestAuth(id string) *cliproxyauth.Auth {
 	}
 }
 
-func issue7888ReplayItems(t *testing.T, model string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([][]byte, bool) {
+func issue7888ReplayItems(t *testing.T, auth *cliproxyauth.Auth, model string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([][]byte, bool) {
 	t.Helper()
-	scope := antigravityReasoningReplayScopeFromRequestDoc(context.Background(), model, req, opts, ojson.NewDocString("{}"))
+	ctx := internalcache.WithSignatureCacheScope(context.Background(), antigravitySignatureCacheScope(auth))
+	scope := antigravityReasoningReplayScopeFromRequestDoc(ctx, model, req, opts, ojson.NewDocString("{}"))
 	if !scope.valid() {
 		t.Fatalf("expected valid replay scope for model=%q format=%s", model, opts.SourceFormat)
 	}
@@ -123,7 +124,7 @@ func TestAntigravityIssue7888_ExecuteClaudeNonStreamDoesNotCommitReplayOnApplyPa
 				t.Fatalf("Execute() error = %q, want %q", errExec.Error(), helps.ApplyPatchUpstreamErrorMessage)
 			}
 
-			items, found := issue7888ReplayItems(t, model, req, opts)
+			items, found := issue7888ReplayItems(t, auth, model, req, opts)
 			if found || len(items) > 0 {
 				t.Fatalf("failed apply_patch turn committed reasoning replay to KV: found=%v items=%d", found, len(items))
 			}
@@ -169,7 +170,7 @@ func TestAntigravityIssue7888_ExecuteClaudeNonStreamDoesNotCommitReplayOnApplyPa
 			if _, errTurn1 := exec.Execute(ctx, auth, req, opts); errTurn1 != nil {
 				t.Fatalf("Turn 1 Execute() error = %v", errTurn1)
 			}
-			itemsBefore, foundBefore := issue7888ReplayItems(t, model, req, opts)
+			itemsBefore, foundBefore := issue7888ReplayItems(t, auth, model, req, opts)
 			if !foundBefore || !issue7888ItemsContain(itemsBefore, validSig) {
 				t.Fatalf("Turn 1 did not persist expected thoughtSignature: found=%v items=%q", foundBefore, itemsBefore)
 			}
@@ -179,7 +180,7 @@ func TestAntigravityIssue7888_ExecuteClaudeNonStreamDoesNotCommitReplayOnApplyPa
 				t.Fatal("Turn 2 Execute() error = nil, want 502 apply_patch translation error")
 			}
 
-			itemsAfter, foundAfter := issue7888ReplayItems(t, model, req, opts)
+			itemsAfter, foundAfter := issue7888ReplayItems(t, auth, model, req, opts)
 			if !foundAfter || !issue7888ItemsContain(itemsAfter, validSig) {
 				t.Fatalf("Turn 2 failure corrupted prior Turn 1 KV replay state: found=%v items=%q", foundAfter, itemsAfter)
 			}
@@ -239,7 +240,7 @@ func TestAntigravityIssue7888_ExecuteClaudeNonStreamDoesNotCommitReplayOnTransla
 		t.Fatalf("Execute() error.type = %q, want api_error; err=%s", gotType, errExec.Error())
 	}
 
-	items, found := issue7888ReplayItems(t, model, req, opts)
+	items, found := issue7888ReplayItems(t, auth, model, req, opts)
 	if found || len(items) > 0 {
 		t.Fatalf("translated Claude error turn committed reasoning replay to KV: found=%v items=%d", found, len(items))
 	}
@@ -289,7 +290,7 @@ func TestAntigravityIssue7888_ExecuteNonStreamDoesNotCommitReplayOnTranslationEr
 			t.Fatalf("Execute() error = %T (%v), want HTTP 502", errExec, errExec)
 		}
 
-		items, found := issue7888ReplayItems(t, model, req, opts)
+		items, found := issue7888ReplayItems(t, auth, model, req, opts)
 		if found || len(items) > 0 {
 			t.Fatalf("Execute() apply_patch failure committed reasoning replay to KV: found=%v items=%d", found, len(items))
 		}
@@ -337,7 +338,7 @@ func TestAntigravityIssue7888_ExecuteNonStreamDoesNotCommitReplayOnTranslationEr
 			t.Fatalf("Execute() error = %T (%v), want HTTP 502", errExec, errExec)
 		}
 
-		items, found := issue7888ReplayItems(t, model, req, opts)
+		items, found := issue7888ReplayItems(t, auth, model, req, opts)
 		if found || len(items) > 0 {
 			t.Fatalf("Execute() translated Claude error committed reasoning replay to KV: found=%v items=%d", found, len(items))
 		}
@@ -403,7 +404,7 @@ func TestAntigravityIssue7888_NonStreamCommitsReplayAfterSuccessfulTranslation(t
 			}
 			assertExecutorPatchOutput(t, resp.Payload)
 
-			items, found := issue7888ReplayItems(t, tc.model, req, opts)
+			items, found := issue7888ReplayItems(t, auth, tc.model, req, opts)
 			if !found || !issue7888ItemsContain(items, validSig) {
 				t.Fatalf("successful turn did not persist thoughtSignature to KV: found=%v items=%q", found, items)
 			}

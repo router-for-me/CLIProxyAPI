@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -27,7 +30,9 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	var drops translatorcommon.UserTurnDrops
 
 	// Note: stream parameter is part of the fixed method signature
-	useGeminiNativeReasoningLayout := sigcompat.SignatureProviderFromModelName(modelName) == sigcompat.SignatureProviderGemini
+	targetProvider := sigcompat.SignatureProviderFromModelName(modelName)
+	isClaudeTarget := targetProvider == sigcompat.SignatureProviderClaude
+	useGeminiNativeReasoningLayout := targetProvider == sigcompat.SignatureProviderGemini
 	_ = stream // Unused but required by interface
 
 	// Base Gemini API template (do not include thinkingConfig by default)
@@ -36,7 +41,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 
 	// Extract tools and forward map early so request contents and toolDeclarations use the exact same forward map
-	functionDeclarations, forwardMap, _ := util.BuildGeminiFunctionDeclarations(root)
+	functionDeclarations, forwardMap, reverseMap := util.BuildGeminiFunctionDeclarations(root)
 	var toolBlocks [][]byte
 	hasGoogleSearch := false
 	if HasResponsesWebSearchTool(root) && ModelSupportsWebSearch(modelName) && AllowsResponsesWebSearchToolChoice(root) {
@@ -49,6 +54,42 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		toolBlocks = append(toolBlocks, googleSearchBlock)
 		hasGoogleSearch = true
 	}
+
+	// Extract Responses image_generation tool config only when the target model
+	// supports Gemini image output and tool_choice permits image_generation.
+	var imageGenTool ojson.Result
+	var imageGenMaskPart []byte
+	if ModelSupportsImageGeneration(modelName) && AllowsResponsesImageGenerationToolChoice(root) {
+		if toolsArr := root.Get("tools"); toolsArr.Exists() && toolsArr.IsArray() {
+			toolsArr.ForEach(func(_, tool ojson.Result) bool {
+				if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+					imageGenTool = tool
+					return false
+				}
+				return true
+			})
+		}
+		if imageGenTool.Exists() {
+			var errMask error
+			imageGenMaskPart, errMask = openAIResponsesImageMaskPart(imageGenTool)
+			if errMask != nil {
+				return nil, errMask
+			}
+		}
+	}
+
+	toolChoice := root.Get("tool_choice")
+	var allowedToolsConfig []byte
+	handledAllowedTools := false
+	if len(functionDeclarations) > 0 && toolChoice.Exists() {
+		functionDeclarations, allowedToolsConfig, handledAllowedTools = util.FilterGeminiFunctionDeclarationsByResponsesToolChoice(
+			toolChoice,
+			functionDeclarations,
+			forwardMap,
+			reverseMap,
+		)
+	}
+
 	if len(functionDeclarations) > 0 {
 		fnBlock := []byte(`{"functionDeclarations":[]}`)
 		fnBlock, _ = ojson.SetRawBytes(fnBlock, "functionDeclarations", translatorcommon.JoinRawArray(functionDeclarations))
@@ -58,12 +99,15 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		_ = outDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(toolBlocks))
 	}
 
-	// Handle tool_choice if present (only configure function calling when function declarations exist)
-	if len(functionDeclarations) > 0 {
-		if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-			if toolConfig, ok := util.ConvertResponsesToolChoiceToGemini(toolChoice, forwardMap); ok {
-				_ = outDoc.SetRawBytes("toolConfig.functionCallingConfig", toolConfig)
-			}
+	// Handle tool_choice if present (only configure function calling when function declarations exist,
+	// or when allowed_tools filtered out all functions without leaving a built-in search tool).
+	if handledAllowedTools {
+		if len(functionDeclarations) > 0 || !hasGoogleSearch {
+			_ = outDoc.SetRawBytes("toolConfig.functionCallingConfig", allowedToolsConfig)
+		}
+	} else if len(functionDeclarations) > 0 && toolChoice.Exists() {
+		if toolConfig, ok := util.ConvertResponsesToolChoiceToGemini(toolChoice, forwardMap); ok {
+			_ = outDoc.SetRawBytes("toolConfig.functionCallingConfig", toolConfig)
 		}
 	}
 	// Gemini rejects built-in googleSearch combined with functionDeclarations
@@ -74,7 +118,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 
 	// Extract system instruction from OpenAI "instructions" field.
 	systemParts := make([][]byte, 0, 2)
-	if instructions := root.Get("instructions"); instructions.Exists() {
+	if instructions := root.Get("instructions"); instructions.Exists() && instructions.Type == ojson.String && instructions.String() != "" {
 		part := []byte(`{"text":""}`)
 		part, _ = ojson.SetBytes(part, "text", instructions.String())
 		systemParts = append(systemParts, part)
@@ -83,7 +127,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	// Convert input messages to Gemini contents format
 	if input := root.Get("input"); input.Exists() && input.IsArray() {
 		inputItems, hasGeminiCarrier := normalizeGeminiResponsesCarriers(restoreGeminiResponsesTextSignatures(modelName, normalizeOpenAIResponsesToolSearchItems(input.Array(), forwardMap)))
-		if hasGeminiCarrier {
+		if hasGeminiCarrier && !isClaudeTarget {
 			useGeminiNativeReasoningLayout = true
 		}
 		inputItems = translatorcommon.NormalizeResponsesToolCallOutputs(inputItems)
@@ -332,14 +376,23 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 
 			case "function_call", "custom_tool_call":
 				hasEncounteredConversation = true
+				rawSignature := strings.TrimSpace(item.Get("_cpa_reasoning_signature").String())
 				signature := geminiResponsesThoughtSignature
-				if rawSignature := strings.TrimSpace(item.Get("_cpa_reasoning_signature").String()); rawSignature != "" {
+				if rawSignature != "" {
 					signature = sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
 				}
+				thoughtSignature := ""
+				if isClaudeTarget {
+					thoughtSignature = rawSignature
+				}
 				if thoughtText := item.Get("_cpa_reasoning_summary").String(); thoughtText != "" {
-					contentItems = append(contentItems, buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText, item, signature, forwardMap))
-				} else if !useGeminiNativeReasoningLayout && strings.TrimSpace(item.Get("_cpa_reasoning_signature").String()) != "" {
-					contentItems = append(contentItems, buildOpenAIResponsesEmptyReasoningFunctionCallModelContent(item, signature, forwardMap))
+					contentItems = append(contentItems, buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText, item, signature, thoughtSignature, forwardMap))
+				} else if !useGeminiNativeReasoningLayout && rawSignature != "" {
+					emptyThoughtSignature := signature
+					if isClaudeTarget {
+						emptyThoughtSignature = rawSignature
+					}
+					contentItems = append(contentItems, buildOpenAIResponsesEmptyReasoningFunctionCallModelContent(item, signature, emptyThoughtSignature, forwardMap))
 				} else {
 					contentItems = append(contentItems, buildOpenAIResponsesFunctionCallModelContent(item, signature, forwardMap))
 				}
@@ -429,14 +482,18 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 				carrierTarget := geminiResponsesCarrierTarget(item)
 				if strings.TrimSpace(rawSignature) == "" && i+1 < len(normalized) {
 					nextReasoning := normalized[i+1]
-					if nextReasoning.Get("type").String() == "reasoning" && strings.Contains(nextReasoning.Get("id").String(), "_detached_after_") && strings.TrimSpace(nextReasoning.Get("summary.0.text").String()) == "" && strings.TrimSpace(nextReasoning.Get("encrypted_content").String()) != "" {
+					if nextReasoning.Get("type").String() == "reasoning" && openAIResponsesDetachedAfterOriginMatches(item.Get("id").String(), nextReasoning.Get("id").String()) && strings.TrimSpace(nextReasoning.Get("summary.0.text").String()) == "" && strings.TrimSpace(nextReasoning.Get("encrypted_content").String()) != "" {
 						rawSignature = nextReasoning.Get("encrypted_content").String()
 						i++
 					}
 				}
 				signature := ""
-				if strings.TrimSpace(rawSignature) != "" {
-					signature = openAIResponsesGeminiThoughtSignature(rawSignature)
+				if trimmedRawSignature := strings.TrimSpace(rawSignature); trimmedRawSignature != "" {
+					if isClaudeTarget {
+						signature = trimmedRawSignature
+					} else {
+						signature = openAIResponsesGeminiThoughtSignature(trimmedRawSignature)
+					}
 				}
 
 				visibleText := ""
@@ -452,7 +509,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 						if funcSig == "" {
 							funcSig = geminiResponsesThoughtSignature
 						}
-						contentItems = append(contentItems, buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText, next, funcSig, forwardMap))
+						contentItems = append(contentItems, buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText, next, funcSig, "", forwardMap))
 						if callID := extractOpenAIResponsesCallID(next); callID != "" {
 							pendingFunctionCallIDs = append(pendingFunctionCallIDs, callID)
 						}
@@ -472,31 +529,40 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		}
 		contentItems = coalesceAdjacentOpenAIResponsesModelContents(contentItems)
 		contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
+		maskBound := false
+		if len(imageGenMaskPart) > 0 {
+			contentItems, maskBound = appendMaskPartToGeminiUserContents(contentItems, imageGenMaskPart)
+			if !maskBound {
+				return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+			}
+		}
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", contentItems)
 	} else if input.Exists() && input.Type == ojson.String {
-		// Simple string input conversion to user message.
-		part := []byte(`{"text":""}`)
-		part, _ = ojson.SetBytes(part, "text", input.String())
-		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", [][]byte{geminiContent("user", [][]byte{part})})
+		if len(imageGenMaskPart) > 0 {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+		partDoc := ojson.NewDocString(`{"text":""}`)
+		_ = partDoc.Set("text", input.String())
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", [][]byte{geminiContent("user", [][]byte{partDoc.Bytes()})})
+	} else if len(imageGenMaskPart) > 0 {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
 	}
 	if len(systemParts) > 0 {
 		_ = outDoc.SetRawBytes("systemInstruction", geminiSystemInstruction(systemParts))
 	}
 
 	// Handle generation config from OpenAI format
-	if maxOutputTokens := root.Get("max_output_tokens"); maxOutputTokens.Exists() {
-		genConfig := []byte(`{"maxOutputTokens":0}`)
-		genConfig, _ = ojson.SetBytes(genConfig, "maxOutputTokens", maxOutputTokens.Int())
-		_ = outDoc.SetRawBytes("generationConfig", genConfig)
+	if maxOutputTokens := root.Get("max_output_tokens"); maxOutputTokens.Exists() && maxOutputTokens.Type == ojson.Number && maxOutputTokens.Int() > 0 {
+		_ = outDoc.Set("generationConfig.maxOutputTokens", maxOutputTokens.Int())
 	}
 
 	// Handle temperature if present
-	if temperature := root.Get("temperature"); temperature.Exists() {
+	if temperature := root.Get("temperature"); temperature.Exists() && temperature.Type == ojson.Number {
 		_ = outDoc.Set("generationConfig.temperature", temperature.Float())
 	}
 
 	// Handle top_p if present
-	if topP := root.Get("top_p"); topP.Exists() {
+	if topP := root.Get("top_p"); topP.Exists() && topP.Type == ojson.Number {
 		_ = outDoc.Set("generationConfig.topP", topP.Float())
 	}
 
@@ -504,13 +570,38 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	if stopSequences := root.Get("stop_sequences"); stopSequences.Exists() && stopSequences.IsArray() {
 		var sequences []string
 		stopSequences.ForEach(func(_, seq ojson.Result) bool {
-			sequences = append(sequences, seq.String())
+			if seq.Type == ojson.String && seq.String() != "" {
+				sequences = append(sequences, seq.String())
+			}
 			return true
 		})
-		_ = outDoc.Set("generationConfig.stopSequences", sequences)
+		if len(sequences) > 0 {
+			_ = outDoc.Set("generationConfig.stopSequences", sequences)
+		}
 	}
 
 	applyOpenAIResponsesTextFormatToGeminiDoc(outDoc, root)
+
+	// Map OpenAI modalities and image generation configuration onto Gemini generationConfig.
+	common.ApplyOpenAIModalitiesToGeminiDoc(outDoc, "generationConfig.responseModalities", root.Get("modalities"))
+	if imageGenTool.Exists() {
+		common.ApplyOpenAIImageGenerationToolToGeminiDoc(outDoc, "generationConfig.imageConfig", imageGenTool, modelName)
+		if n := imageGenTool.Get("n"); n.Exists() && n.Type == ojson.Number && n.Int() > 1 {
+			_ = outDoc.Set("generationConfig.candidateCount", n.Int())
+		}
+		if !outDoc.Get("generationConfig.responseModalities").Exists() {
+			if strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").String()), "image_generation") {
+				_ = outDoc.Set("generationConfig.responseModalities", []string{"IMAGE"})
+			} else {
+				_ = outDoc.Set("generationConfig.responseModalities", []string{"TEXT", "IMAGE"})
+			}
+		}
+	}
+	if imgCfg := root.Get("image_config"); imgCfg.Exists() && imgCfg.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := root.Get("imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfgCamel, modelName)
+	}
 
 	// Apply thinking configuration: convert OpenAI Responses API reasoning.effort to Gemini thinkingConfig.
 	// Inline translation-only mapping; capability checks happen later in ApplyThinking.
@@ -533,6 +624,238 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 		result = sigcompat.SanitizeGeminiRequestThoughtSignatures(result, "contents")
 	}
 	return stripTrailingOpenAIResponsesModelPrefill(result), drops.Err()
+}
+
+// ModelSupportsImageGeneration reports whether modelID supports native Gemini
+// generateContent image output according to the registry/static catalog.
+func ModelSupportsImageGeneration(modelID string) bool {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	base := thinking.ParseSuffix(trimmed).ModelName
+	plain := base
+	if idx := strings.LastIndex(plain, "/"); idx >= 0 {
+		plain = plain[idx+1:]
+	}
+	plain = strings.TrimPrefix(strings.TrimSpace(plain), "models/")
+	candidates := []string{trimmed, base, plain}
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		info := registry.LookupModelInfo(cand)
+		if info == nil {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "imagen-") {
+			return false
+		}
+		hasImageOut := false
+		for _, mod := range info.SupportedOutputModalities {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				hasImageOut = true
+				break
+			}
+		}
+		if !hasImageOut {
+			return false
+		}
+		if len(info.SupportedGenerationMethods) > 0 {
+			supportsGC := false
+			for _, m := range info.SupportedGenerationMethods {
+				if strings.EqualFold(strings.TrimSpace(m), "generateContent") {
+					supportsGC = true
+					break
+				}
+			}
+			if !supportsGC {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// AllowsResponsesImageGenerationToolChoice reports whether tool_choice permits
+// executing an image_generation tool declared in tools[].
+func AllowsResponsesImageGenerationToolChoice(root ojson.Result) bool {
+	toolChoice := root.Get("tool_choice")
+	if !toolChoice.Exists() || toolChoice.Type == ojson.Null {
+		return true
+	}
+	if toolChoice.Type == ojson.String {
+		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
+		case "", "auto", "required":
+			return true
+		default:
+			return false
+		}
+	}
+	if toolChoice.IsObject() {
+		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
+		case "", "auto", "required", "image_generation":
+			return true
+		case "allowed_tools":
+			tools := toolChoice.Get("tools")
+			if tools.IsArray() {
+				for _, t := range tools.Array() {
+					if strings.EqualFold(strings.TrimSpace(t.Get("type").String()), "image_generation") {
+						return true
+					}
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func extractExplicitMaskURL(maskObj ojson.Result) (string, bool) {
+	if maskObj.Type == ojson.String {
+		urlStr := strings.TrimSpace(maskObj.String())
+		return urlStr, urlStr != ""
+	}
+	if !maskObj.IsObject() {
+		return "", false
+	}
+	imgURL := maskObj.Get("image_url")
+	if !imgURL.Exists() {
+		return "", false
+	}
+	if imgURL.Type == ojson.String {
+		urlStr := strings.TrimSpace(imgURL.String())
+		return urlStr, urlStr != ""
+	}
+	if imgURL.IsObject() {
+		nested := imgURL.Get("url")
+		if nested.Exists() && nested.Type == ojson.String {
+			urlStr := strings.TrimSpace(nested.String())
+			return urlStr, urlStr != ""
+		}
+	}
+	return "", false
+}
+
+func isValidBase64MaskData(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if _, errDec := base64.StdEncoding.DecodeString(s); errDec == nil {
+		return true
+	}
+	if _, errDec := base64.RawStdEncoding.DecodeString(s); errDec == nil {
+		return true
+	}
+	return false
+}
+
+func openAIResponsesImageMaskPart(tool ojson.Result) ([]byte, error) {
+	maskObj := tool.Get("input_image_mask")
+	if !maskObj.Exists() || maskObj.Type == ojson.Null {
+		return nil, nil
+	}
+	if maskObj.IsObject() && maskObj.Get("file_id").Exists() {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask.file_id"}
+	}
+	maskURL, okURL := extractExplicitMaskURL(maskObj)
+	if !okURL {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	if isRemoteURL(maskURL) {
+		parsed, errParse := url.Parse(maskURL)
+		if errParse != nil || parsed.Host == "" {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+	} else if isDataURL(maskURL) {
+		_, data := parseOpenAIResponsesDataURL(maskURL)
+		if !isValidBase64MaskData(data) {
+			return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+		}
+	} else if !isValidBase64MaskData(maskURL) {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	blockDoc := ojson.NewDocString(`{"type":"input_image","image_url":""}`)
+	_ = blockDoc.Set("image_url", maskURL)
+	if maskObj.IsObject() {
+		if mt := maskObj.Get("mime_type"); mt.Exists() && mt.Type == ojson.String && strings.TrimSpace(mt.String()) != "" {
+			_ = blockDoc.Set("mime_type", strings.TrimSpace(mt.String()))
+		}
+	}
+	partBytes, ok := openAIResponsesPartFromBlock(util.ParseGJSONBytesNoCopy(blockDoc.Bytes()))
+	if !ok || len(partBytes) == 0 {
+		return nil, &translatorcommon.UnsupportedPartError{Type: "input_image_mask"}
+	}
+	partDoc := ojson.NewDoc(partBytes)
+	_ = partDoc.Set("imageMetadata.referenceType", "MASK")
+	return partDoc.Bytes(), nil
+}
+
+func isGeminiImageMediaPart(part ojson.Result) bool {
+	for _, path := range []string{"inline_data", "inlineData", "file_data", "fileData"} {
+		media := part.Get(path)
+		if !media.Exists() || !media.IsObject() {
+			continue
+		}
+		mt := strings.ToLower(strings.TrimSpace(firstNonEmpty(media.Get("mime_type").String(), media.Get("mimeType").String())))
+		if mt == "" || strings.HasPrefix(mt, "image/") {
+			return true
+		}
+	}
+	return false
+}
+
+func appendMaskPartToGeminiUserContents(contentItems [][]byte, maskPart []byte) ([][]byte, bool) {
+	lastUserIdx := -1
+	baseContentIdx := -1
+	basePartIdx := -1
+	var basePartRaw []byte
+	for i := len(contentItems) - 1; i >= 0; i-- {
+		item := util.ParseGJSONBytesNoCopy(contentItems[i])
+		if !strings.EqualFold(strings.TrimSpace(item.Get("role").String()), "user") {
+			continue
+		}
+		if lastUserIdx < 0 {
+			lastUserIdx = i
+		}
+		parts := item.Get("parts").Array()
+		// Select the first input image in the most recent user turn containing images.
+		for idx, p := range parts {
+			if isGeminiImageMediaPart(p) && !p.Get("imageMetadata.referenceType").Exists() {
+				baseContentIdx = i
+				basePartIdx = idx
+				basePartRaw = []byte(p.Raw)
+				break
+			}
+		}
+		if baseContentIdx >= 0 {
+			break
+		}
+	}
+	if baseContentIdx < 0 || lastUserIdx < 0 {
+		return contentItems, false
+	}
+	if baseContentIdx == lastUserIdx {
+		baseDoc := ojson.NewDoc(contentItems[baseContentIdx])
+		_ = baseDoc.Set(fmt.Sprintf("parts.%d.imageMetadata.referenceType", basePartIdx), "BASE_IMAGE")
+		_ = baseDoc.SetRawBytes("parts.-1", maskPart)
+		contentItems[baseContentIdx] = baseDoc.Bytes()
+		return contentItems, true
+	}
+	// Keep historical turn untouched and copy the selected base image into the
+	// active edit turn alongside the binary mask so BASE_IMAGE and MASK stay paired.
+	clonedBaseDoc := ojson.NewDoc(basePartRaw)
+	_ = clonedBaseDoc.Set("imageMetadata.referenceType", "BASE_IMAGE")
+	lastDoc := ojson.NewDoc(contentItems[lastUserIdx])
+	_ = lastDoc.SetRawBytes("parts.-1", clonedBaseDoc.Bytes())
+	_ = lastDoc.SetRawBytes("parts.-1", maskPart)
+	contentItems[lastUserIdx] = lastDoc.Bytes()
+	return contentItems, true
 }
 
 func geminiContent(role string, parts [][]byte) []byte {
@@ -882,11 +1205,10 @@ func buildOpenAIResponsesFunctionCallPart(item ojson.Result, signature string, f
 			_ = fcDoc.Set("functionCall.args.input", "")
 		}
 	} else {
-		arguments := item.Get("arguments").String()
+		arguments := strings.TrimSpace(item.Get("arguments").String())
 		if arguments != "" {
-			argsResult := ojson.Parse(arguments)
-			if argsResult.IsObject() || argsResult.IsArray() {
-				_ = fcDoc.SetRaw("functionCall.args", argsResult.Raw)
+			if ojson.Valid(arguments) && ojson.Parse(arguments).IsObject() {
+				_ = fcDoc.SetRaw("functionCall.args", arguments)
 			} else {
 				_ = fcDoc.Set("functionCall.args.arguments", arguments)
 			}
@@ -1842,21 +2164,24 @@ func buildOpenAIResponsesFunctionCallModelContent(item ojson.Result, signature s
 	return modelContent
 }
 
-func buildOpenAIResponsesEmptyReasoningFunctionCallModelContent(item ojson.Result, signature string, forwardMap map[string]string) []byte {
-	thought := []byte(`{"text":"","thought":true,"thoughtSignature":""}`)
-	thought, _ = ojson.SetBytes(thought, "thoughtSignature", signature)
-	parts := [][]byte{thought, buildOpenAIResponsesFunctionCallPart(item, signature, forwardMap)}
+func buildOpenAIResponsesEmptyReasoningFunctionCallModelContent(item ojson.Result, signature, thoughtSignature string, forwardMap map[string]string) []byte {
+	thoughtDoc := ojson.NewDocString(`{"text":"","thought":true,"thoughtSignature":""}`)
+	_ = thoughtDoc.Set("thoughtSignature", thoughtSignature)
+	parts := [][]byte{thoughtDoc.Bytes(), buildOpenAIResponsesFunctionCallPart(item, signature, forwardMap)}
 	modelContent := []byte(`{"role":"model","parts":[]}`)
 	modelContent, _ = ojson.SetRawBytes(modelContent, "parts", translatorcommon.JoinRawArray(parts))
 	return modelContent
 }
 
-func buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText string, item ojson.Result, signature string, forwardMap map[string]string) []byte {
+func buildOpenAIResponsesReasoningFunctionCallModelContent(thoughtText string, item ojson.Result, signature, thoughtSignature string, forwardMap map[string]string) []byte {
 	parts := make([][]byte, 0, 2)
 	if thoughtText != "" {
-		thought := []byte(`{"text":"","thought":true}`)
-		thought, _ = ojson.SetBytes(thought, "text", thoughtText)
-		parts = append(parts, thought)
+		thoughtDoc := ojson.NewDocString(`{"text":"","thought":true}`)
+		_ = thoughtDoc.Set("text", thoughtText)
+		if thoughtSignature != "" && thoughtSignature != geminiResponsesThoughtSignature {
+			_ = thoughtDoc.Set("thoughtSignature", thoughtSignature)
+		}
+		parts = append(parts, thoughtDoc.Bytes())
 	}
 	parts = append(parts, buildOpenAIResponsesFunctionCallPart(item, signature, forwardMap))
 	modelContent := []byte(`{"role":"model","parts":[]}`)
@@ -1902,6 +2227,34 @@ func buildOpenAIResponsesReasoningModelContent(thoughtText, visibleText, signatu
 		_ = thoughtDoc.Set("thoughtSignature", signature)
 	}
 	return translatorcommon.SetRawArrayItems(modelContent, "parts", [][]byte{thoughtDoc.Bytes()})
+}
+
+func openAIResponsesDetachedAfterOriginMatches(reasoningID, detachedID string) bool {
+	detachedPrefix, _, hasMarker := strings.Cut(strings.TrimSpace(detachedID), "_detached_after_")
+	if !hasMarker {
+		return false
+	}
+	reasoningID = strings.TrimSpace(reasoningID)
+	if !strings.HasPrefix(reasoningID, "rs_") || len(reasoningID) <= len("rs_") ||
+		!strings.HasPrefix(detachedPrefix, "rs_") || len(detachedPrefix) <= len("rs_") {
+		return true
+	}
+	if reasoningID == detachedPrefix {
+		return true
+	}
+	if !strings.HasPrefix(reasoningID, detachedPrefix+"_") {
+		return false
+	}
+	suffix := reasoningID[len(detachedPrefix)+1:]
+	if suffix == "" {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func openAIResponsesGeminiThoughtSignature(rawSignature string) string {

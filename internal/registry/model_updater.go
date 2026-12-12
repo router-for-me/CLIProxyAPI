@@ -106,6 +106,7 @@ func detectChangedProviders(oldData, newData *staticModelsJSON) []string {
 		{"xai", oldData.XAI, newData.XAI},
 		{"devin", oldData.Devin, newData.Devin},
 		{"meta", oldData.Meta, newData.Meta},
+		{"google-ultra", oldData.GoogleUltra, newData.GoogleUltra},
 	}
 
 	seen := make(map[string]bool, len(sections))
@@ -133,7 +134,7 @@ func modelSectionChanged(a, b []*ModelInfo) bool {
 	}
 	for i := range a {
 		if a[i] != nil && b[i] != nil {
-			if !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate {
+			if a[i].SupportsDecisions != b[i].SupportsDecisions || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate || !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) {
 				return true
 			}
 		}
@@ -236,6 +237,7 @@ func validateModelsCatalog(data *staticModelsJSON) error {
 		{name: "antigravity", models: data.Antigravity},
 		{name: "xai", models: data.XAI},
 		{name: "meta", models: data.Meta},
+		{name: "google-ultra", models: data.GoogleUltra},
 	}
 
 	for _, section := range requiredSections {

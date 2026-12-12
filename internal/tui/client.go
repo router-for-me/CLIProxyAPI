@@ -1051,14 +1051,15 @@ func (c *Client) GetDebug() (bool, error) {
 // oauthV8Provider maps a legacy provider auth-url path segment to its v8
 // provider identifier.
 var oauthV8Provider = map[string]string{
-	"anthropic-auth-url":   "claude",
-	"codex-auth-url":       "codex",
-	"antigravity-auth-url": "antigravity",
-	"kimi-auth-url":        "kimi",
-	"kimi-ai-auth-url":     "kimi-ai",
-	"xai-auth-url":         "xai",
-	"devin-auth-url":       "devin",
-	"meta-auth-url":        "meta",
+	"anthropic-auth-url":    "claude",
+	"codex-auth-url":        "codex",
+	"antigravity-auth-url":  "antigravity",
+	"kimi-auth-url":         "kimi",
+	"kimi-ai-auth-url":      "kimi-ai",
+	"xai-auth-url":          "xai",
+	"devin-auth-url":        "devin",
+	"meta-auth-url":         "meta",
+	"google-ultra-auth-url": "google-ultra",
 }
 
 // StartOAuthFlow begins an OAuth login for the given provider. It prefers the

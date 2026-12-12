@@ -112,9 +112,9 @@ func cacheClaudeThinkingReplayResponse(ctx context.Context, scope claudeThinking
 		cacheClaudeThinkingReplayContent(ctx, scope, []byte(content.Raw))
 		return
 	}
-	accumulator := newKimiThinkingReplayStreamAccumulator()
-	accumulator.observe(response)
-	if content, completed := accumulator.content(); completed {
+	var accumulator helps.ClaudeContentStream
+	accumulator.ObserveSSE(response)
+	if content, completed := accumulator.Content(); completed {
 		cacheClaudeThinkingReplayContent(ctx, scope, content)
 	}
 }

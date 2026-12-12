@@ -3,6 +3,8 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,13 +15,19 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 type executorManager interface {
@@ -575,6 +583,8 @@ type executorAdapter struct {
 	path              string
 	version           string
 	provider          string
+	homeAuthProvider  string
+	homePlugin        *loadedPlugin
 	usageExecutorType string
 	executor          pluginapi.ProviderExecutor
 	inputFormats      []sdktranslator.Format
@@ -584,6 +594,9 @@ type executorAdapter struct {
 func (a *executorAdapter) Identifier() string {
 	if a == nil {
 		return ""
+	}
+	if a.homeAuthProvider != "" {
+		return a.homeAuthProvider
 	}
 	return a.provider
 }
@@ -598,6 +611,132 @@ func (a *executorAdapter) UsageExecutorType() string {
 	return helps.PluginExecutorType(a.pluginID)
 }
 
+func (a *executorAdapter) executionAvailabilityError(auth *coreauth.Auth) error {
+	if a != nil && a.homeAuthProvider != "" {
+		if a.executor != nil && strings.EqualFold(strings.TrimSpace(authProvider(auth)), a.homeAuthProvider) &&
+			a.host.homeExecutorAvailable(a.pluginID, a.homePlugin, a.homeAuthProvider) {
+			return nil
+		}
+		return a.homeExecutorUnavailableError()
+	}
+	if a != nil && a.executor != nil && !a.host.isPluginFused(a.pluginID) && a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
+		return nil
+	}
+	return fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+}
+
+func (a *executorAdapter) homeExecutorLifecycleError(err error) error {
+	if err == nil || a.homeAuthProvider == "" {
+		return nil
+	}
+	if localErr, ok := errors.AsType[*coreauth.Error](err); ok && localErr != nil && localErr.Code == coreauth.ErrorCodeHomeExecutorPluginUnavailable {
+		return err
+	}
+	// Unload or quiesce can race with the last availability check before RPC.
+	var pluginErr rpcError
+	if errors.Is(err, errPluginClientClosed) || (errors.As(err, &pluginErr) && pluginErr.Code == "plugin_quiesced") {
+		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+	}
+	return nil
+}
+
+func (a *executorAdapter) homeExecutorUnavailableError() *coreauth.Error {
+	message := fmt.Sprintf("plugin executor %q is unavailable", a.pluginID)
+	if a.homeAuthProvider != "" {
+		message = fmt.Sprintf("%s for Home credential provider %q", message, a.homeAuthProvider)
+	}
+	return &coreauth.Error{
+		Code:       coreauth.ErrorCodeHomeExecutorPluginUnavailable,
+		Message:    message,
+		HTTPStatus: http.StatusServiceUnavailable,
+	}
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorGrant(ctx context.Context) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	a.host.mu.Lock()
+	loaded := a.homePlugin
+	matches := loaded != nil && a.host.loaded[a.pluginID] == loaded && !loaded.homeSuspended
+	_, fused := a.host.fused[a.pluginID]
+	var configYAML []byte
+	if matches {
+		configYAML = loaded.configYAML
+	}
+	a.host.mu.Unlock()
+
+	var values map[string]any
+	errDecode := yaml.Unmarshal(configYAML, &values)
+	raw, errMarshal := yaml.Marshal(values)
+	if !grant.Valid() || !matches || fused || errDecode != nil || errMarshal != nil ||
+		fmt.Sprintf("%x", sha256.Sum256(raw)) != grant.ConfigDigest {
+		return a.homeExecutorUnavailableError()
+	}
+	return nil
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
+	if req.Model != grant.Model {
+		return modelChanged
+	}
+	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
+		doc := ojson.NewDoc(body)
+		for _, path := range []string{"model", "request.model"} {
+			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+				return modelChanged
+			}
+		}
+	}
+	return a.validateHomeLocalExecutorGrant(ctx)
+}
+
+func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error) error {
+	if _, local := homeplugins.ExecutorGrant(ctx); !local || err == nil {
+		return err
+	}
+	var coded interface{ ErrorCode() string }
+	if errors.As(err, &coded) {
+		switch coded.ErrorCode() {
+		case "authentication_required":
+			return coreauth.WithCause(&coreauth.Error{
+				Code: coded.ErrorCode(), Message: err.Error(), HTTPStatus: http.StatusServiceUnavailable,
+			}, err)
+		case "plugin_quiesced":
+			return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+		}
+	}
+	if errors.Is(err, errPluginClientClosed) {
+		return coreauth.WithCause(a.homeExecutorUnavailableError(), err)
+	}
+	return err
+}
+
+func setLocalExecutorBodyModel(doc *ojson.Doc, model string) {
+	for _, path := range []string{"model", "request.model"} {
+		if doc.Get(path).Exists() {
+			_ = helps.SetStringIfDifferentDoc(doc, path, model)
+		}
+	}
+}
+
+func (a *executorAdapter) newUsageReporter(ctx context.Context, auth *coreauth.Auth, model string) *helps.UsageReporter {
+	if auth == nil {
+		return nil
+	}
+	modelName := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if modelName == "" {
+		modelName = model
+	}
+	return helps.NewExecutorUsageReporter(ctx, a, modelName, auth)
+}
+
 type preparedExecutorCall struct {
 	req             coreexecutor.Request
 	opts            coreexecutor.Options
@@ -607,7 +746,7 @@ type preparedExecutorCall struct {
 	outputFormat    sdktranslator.Format
 }
 
-func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
+func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
 	inputRequested := executorInputFormat(req, opts)
 	requestedFormat := executorRequestedFormat(req, opts)
 	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
@@ -618,10 +757,19 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 	if errOutput != nil {
 		return preparedExecutorCall{}, errOutput
 	}
+	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
+			return preparedExecutorCall{}, errExpand
+		}
+	}
 
+	grant, local := homeplugins.ExecutorGrant(ctx)
 	baseModel := strings.TrimSpace(req.Model)
+	if local {
+		baseModel = grant.Model
+	}
 	modelInfo := a.lookupPluginModelInfo(baseModel)
-	if parsed := thinking.ParseSuffix(req.Model); parsed.HasSuffix && modelInfo == nil {
+	if parsed := thinking.ParseSuffix(req.Model); !local && parsed.HasSuffix && modelInfo == nil {
 		baseModel = strings.TrimSpace(parsed.ModelName)
 		modelInfo = a.lookupPluginModelInfo(baseModel)
 	}
@@ -633,6 +781,14 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 	nativeOpts := opts
 	var updatesChanged bool
 	if inputRequested != "" && inputRequested != inputFormat {
+		if local {
+			doc := ojson.NewDoc(req.Payload)
+			if inner := doc.Get("request"); inputRequested == sdktranslator.FormatGemini && inner.IsObject() && !doc.Get("contents").Exists() {
+				doc = ojson.NewDocString(inner.Raw)
+			}
+			setLocalExecutorBodyModel(doc, baseModel)
+			req.Payload = doc.Bytes()
+		}
 		translated := sdktranslator.TranslateRequestEnvelope(context.Background(), inputRequested, inputFormat, sdktranslator.RequestEnvelope{
 			Format: inputRequested,
 			Model:  baseModel,
@@ -645,17 +801,32 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 		nativeReq.Payload = translated.Body
 		updatesChanged = translated.ConfigurationUpdatesChanged
 	}
-	hasPluginThinkingTarget := modelInfo != nil ||
+	_, hasResolvedModelInfo := coreauth.ResolvedModelInfo(req)
+	hasPluginThinkingTarget := hasResolvedModelInfo || modelInfo != nil ||
 		registry.LookupModelInfo(baseModel, a.provider) != nil ||
 		thinking.GetProviderApplier(a.provider) != nil
+	if local || hasPluginThinkingTarget {
+		nativeReq.Model = baseModel
+	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	if hasPluginThinkingTarget && baseModel != "" && doc.Get("model").Exists() {
-		_ = helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	if local {
+		setLocalExecutorBodyModel(doc, baseModel)
+		original := ojson.NewDoc(opts.OriginalRequest)
+		setLocalExecutorBodyModel(original, baseModel)
+		nativeOpts.OriginalRequest = original.Bytes()
+	} else if (hasPluginThinkingTarget || a.homeAuthProvider != "") && nativeReq.Model != "" && doc.Get("model").Exists() {
+		_ = helps.SetStringIfDifferentDoc(doc, "model", nativeReq.Model)
 	}
-	if doc.Len() > 0 {
+	innerRequest := doc.Get("request")
+	wrappedGemini := inputFormat == sdktranslator.FormatGemini && innerRequest.IsObject() && !doc.Get("contents").Exists()
+	thinkingDoc := doc
+	if local && wrappedGemini {
+		thinkingDoc = ojson.NewDocString(innerRequest.Raw)
+	}
+	if thinkingDoc.Len() > 0 {
 		if errThinking := helps.ApplyRequestThinkingWithModelInfoDoc(
-			doc,
+			thinkingDoc,
 			req,
 			opts,
 			inputRequested.String(),
@@ -665,6 +836,11 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 			updatesChanged,
 		); errThinking != nil {
 			return preparedExecutorCall{}, errThinking
+		}
+	}
+	if thinkingDoc != doc {
+		if errSet := doc.SetRaw("request", thinkingDoc.String()); errSet != nil {
+			return preparedExecutorCall{}, errSet
 		}
 	}
 	// User payload rules are the last host-side mutation before the plugin sees
@@ -680,7 +856,7 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 				finalizeOpts.Metadata = mergeExecutorMetadata(req.Metadata, opts.Metadata)
 			}
 			root := ""
-			if inputFormat == sdktranslator.FormatAntigravity {
+			if inputFormat == sdktranslator.FormatAntigravity || wrappedGemini {
 				root = "request"
 			}
 			finalize := helps.NewPayloadFinalizer(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts)
@@ -689,9 +865,6 @@ func (a *executorAdapter) prepareExecutorCall(req coreexecutor.Request, opts cor
 	}
 	if doc.Len() > 0 {
 		nativeReq.Payload = doc.Bytes()
-	}
-	if hasPluginThinkingTarget {
-		nativeReq.Model = baseModel
 	}
 	nativeReq.Format = outputFormat
 	nativeOpts.SourceFormat = inputFormat
@@ -994,34 +1167,69 @@ func sendExecutorPluginStreamChunk(ctx context.Context, out chan<- pluginapi.Exe
 	}
 }
 
+// debugLogStaticSelection covers plugin routes that bypass credential selection.
+func (a *executorAdapter) debugLogStaticSelection(ctx context.Context, auth *coreauth.Auth, model string) {
+	if auth != nil || !log.IsLevelEnabled(log.DebugLevel) {
+		return
+	}
+	entry := log.NewEntry(log.StandardLogger())
+	if ctx != nil {
+		if requestID := logging.GetRequestID(ctx); requestID != "" {
+			entry = entry.WithField("request_id", requestID)
+		}
+	}
+	entry.Debugf("Use plugin executor plugin=%s provider=%s for model %s", a.pluginID, a.Identifier(), model)
+}
+
 func (a *executorAdapter) Execute(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	resp, _, err := a.executeWithAttribution(ctx, auth, req, opts)
 	return resp, err
 }
 
 func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return coreexecutor.Response{}, nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
-	}
-
-	var reporter *helps.UsageReporter
-	if auth != nil {
-		modelName := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
-		if modelName == "" {
-			modelName = req.Model
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
 		}
-		reporter = helps.NewExecutorUsageReporter(ctx, a, modelName, auth)
+		return coreexecutor.Response{}, nil, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return coreexecutor.Response{}, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			return a.executeHostResponsesCompaction(ctx, auth, req, opts)
+		}
+	}
+	return a.executePreparedWithAttribution(ctx, auth, req, opts, nil)
+}
+
+func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, finalize func(coreexecutor.Response) (coreexecutor.Response, error)) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
+	reporter := a.newUsageReporter(ctx, auth, req.Model)
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.Execute", recovered)
 			resp = coreexecutor.Response{}
 			attribution = nil
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
+			}
 			err = fmt.Errorf("plugin executor %s panic: %v", a.Identifier(), recovered)
 			if reporter != nil {
 				reporter.PublishFailure(ctx, err)
 			}
+			return
+		}
+		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
+			err = errLifecycle
 			return
 		}
 		if err != nil && reporter != nil {
@@ -1029,7 +1237,8 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCall(req, opts)
+	a.debugLogStaticSelection(ctx, auth, req.Model)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
@@ -1039,24 +1248,56 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		reporter.StartResponseTTFT()
 	}
 
-	pluginResp, errExecute := a.executor.Execute(ctx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts))
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return coreexecutor.Response{}, nil, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return coreexecutor.Response{}, nil, errAvailable
+		}
+	}
+	pluginResp, errExecute := a.executor.Execute(ctx, pluginReq)
 	if errExecute != nil {
-		return coreexecutor.Response{}, nil, errExecute
+		return coreexecutor.Response{}, nil, a.homeLocalExecutorError(ctx, errExecute)
 	}
 
+	var detail usage.Detail
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
-		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		detail = helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
+			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
+		}
+	} else {
+		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
+	}
+
+	translatedResp := coreexecutor.Response{
+		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
+		Metadata: cloneAnyMap(pluginResp.Metadata),
+		Headers:  cloneHeader(pluginResp.Headers),
+	}
+	if finalize != nil {
+		finalResp, errFinalize := finalize(translatedResp)
+		if errFinalize != nil {
+			if reporter != nil {
+				reporter.PublishFailureWithDetail(ctx, detail, errFinalize)
+			}
+			return coreexecutor.Response{}, pluginResp.Attribution, errFinalize
+		}
+		translatedResp = finalResp
+	}
+
+	if reporter != nil {
 		reporter.Publish(ctx, detail)
 		reporter.EnsurePublished(ctx)
 	}
 
-	return coreexecutor.Response{
-		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
-		Metadata: cloneAnyMap(pluginResp.Metadata),
-		Headers:  cloneHeader(pluginResp.Headers),
-	}, pluginResp.Attribution, nil
+	return translatedResp, pluginResp.Attribution, nil
 }
 
 func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -1065,17 +1306,52 @@ func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth
 }
 
 func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (result *coreexecutor.StreamResult, attribution *pluginapi.UsageAttribution, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return nil, nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
+		}
+		return nil, nil, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return nil, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return nil, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			if opts.Alt == "responses/compact" {
+				return nil, nil, &pluginCompactionStatusError{
+					code: http.StatusBadRequest,
+					msg:  "streaming not supported for /responses/compact",
+				}
+			}
+			return a.executeHostResponsesCompactionStream(ctx, auth, req, opts)
+		}
 	}
 
-	var reporter *helps.UsageReporter
-	if auth != nil {
-		modelName := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
-		if modelName == "" {
-			modelName = req.Model
+	reporter := a.newUsageReporter(ctx, auth, req.Model)
+	streamCtx := ctx
+	var streamCollector *helps.PluginUsageMeasurementCollector
+	if reporter != nil {
+		// Isolate per-stream measurements so async streamBridge callbacks record
+		// accepted emit/close measurements before any failure or post-terminal abort.
+		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(ctx)
+	}
+
+	publishStreamSetupFailure := func(failureErr error) {
+		measurements := streamCollector.Finalize()
+		if reporter == nil {
+			return
 		}
-		reporter = helps.NewExecutorUsageReporter(ctx, a, modelName, auth)
+		if len(measurements) > 0 {
+			reporter.PublishFailureWithDetail(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)}, failureErr)
+			return
+		}
+		reporter.PublishFailure(ctx, failureErr)
 	}
 
 	defer func() {
@@ -1083,18 +1359,25 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			a.host.fusePlugin(a.pluginID, "Executor.ExecuteStream", recovered)
 			result = nil
 			attribution = nil
-			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
-			if reporter != nil {
-				reporter.PublishFailure(ctx, err)
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
 			}
+			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
+			publishStreamSetupFailure(err)
 			return
 		}
-		if err != nil && reporter != nil {
-			reporter.PublishFailure(ctx, err)
+		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
+			err = errLifecycle
+			return
+		}
+		if err != nil {
+			publishStreamSetupFailure(err)
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCall(req, opts)
+	a.debugLogStaticSelection(ctx, auth, req.Model)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
@@ -1104,22 +1387,38 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.StartResponseTTFT()
 	}
 
-	pluginResp, errExecuteStream := a.executor.ExecuteStream(ctx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts))
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return nil, nil, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return nil, nil, errAvailable
+		}
+	}
+	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
 	if errExecuteStream != nil {
-		return nil, nil, errExecuteStream
+		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
 	}
 
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
+		// Apply start-of-stream response measurements as defaults so any async
+		// emit/close callbacks that already ran before ExecuteStream returned win.
+		streamCollector.ObserveDefaults(a.pluginID, pluginResp.UsageMeasurements)
+	} else {
+		helps.ObservePluginUsageMeasurementDefaults(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
-	chunks := a.observeAndTranslateExecutorStream(ctx, prepared, pluginResp.Chunks, reporter)
+	chunks := a.observeAndTranslateExecutorStream(streamCtx, prepared, pluginResp.Chunks, reporter, streamCollector)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		Chunks:  chunks,
 	}, pluginResp.Attribution, nil
 }
 
-func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter, streamCollector *helps.PluginUsageMeasurementCollector) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1127,49 +1426,103 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		out := make(chan coreexecutor.StreamChunk)
 		close(out)
 		if reporter != nil {
+			if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+				reporter.Publish(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)})
+			}
 			reporter.EnsurePublished(ctx)
 		}
 		return out
 	}
 	if reporter == nil {
-		return mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, in))
+		tappedIn := a.tapExecutorStreamMeasurements(ctx, in)
+		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, tappedIn))
 	}
 
 	observedIn := make(chan pluginapi.ExecutorStreamChunk)
-	var streamUsage helps.StreamUsageBuffer
-	var streamErr error
-	var publishOnce sync.Once
-	var lineBuffer []byte
+	observeDone := make(chan struct{})
+	var (
+		mu          sync.Mutex
+		streamUsage helps.StreamUsageBuffer
+		streamErr   error
+		lineBuffer  []byte
+		publishOnce sync.Once
+	)
 
-	publishResult := func() {
+	attachCollectedMeasurements := func() {
+		if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+			streamUsage.ObserveMeasurements(measurements)
+		}
+	}
+
+	publishFailure := func(err error) {
 		publishOnce.Do(func() {
+			mu.Lock()
 			if len(lineBuffer) > 0 {
 				helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
 				lineBuffer = nil
 			}
-			if streamErr != nil {
-				if !streamUsage.PublishFailure(ctx, reporter, streamErr) {
-					reporter.PublishFailure(ctx, streamErr)
+			attachCollectedMeasurements()
+			published := streamUsage.PublishFailure(ctx, reporter, err)
+			mu.Unlock()
+			if !published {
+				reporter.PublishFailure(ctx, err)
+			}
+			reporter.EnsurePublished(ctx)
+		})
+	}
+
+	publishFinal := func(exitCtxErr error, terminalDelivered bool) {
+		publishOnce.Do(func() {
+			mu.Lock()
+			if len(lineBuffer) > 0 {
+				helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
+				lineBuffer = nil
+			}
+			finalErr := streamErr
+			mu.Unlock()
+
+			if finalErr == nil {
+				finalErr = exitCtxErr
+			}
+			if deliveryErr, tracked := usage.WaitStreamDelivery(ctx); tracked {
+				if finalErr == nil || errors.Is(finalErr, context.Canceled) {
+					finalErr = deliveryErr
+				}
+			}
+			if finalErr != nil {
+				if terminalDelivered && errors.Is(finalErr, context.Canceled) {
+					mu.Lock()
+					attachCollectedMeasurements()
+					published := streamUsage.Publish(ctx, reporter)
+					mu.Unlock()
+					if !published {
+						reporter.EnsurePublished(ctx)
+					}
+					return
+				}
+				mu.Lock()
+				attachCollectedMeasurements()
+				published := streamUsage.PublishFailure(ctx, reporter, finalErr)
+				mu.Unlock()
+				if !published {
+					reporter.PublishFailure(ctx, finalErr)
 				}
 				reporter.EnsurePublished(ctx)
 				return
 			}
-			if ctx.Err() != nil {
-				if !streamUsage.PublishFailure(ctx, reporter, ctx.Err()) {
-					reporter.PublishFailure(ctx, ctx.Err())
-				}
-				reporter.EnsurePublished(ctx)
-				return
-			}
-			if !streamUsage.Publish(ctx, reporter) {
+			mu.Lock()
+			attachCollectedMeasurements()
+			published := streamUsage.Publish(ctx, reporter)
+			mu.Unlock()
+			if !published {
 				reporter.EnsurePublished(ctx)
 			}
 		})
 	}
 
 	go func() {
+		defer close(observeDone)
 		defer close(observedIn)
-		defer publishResult()
 
 		for {
 			select {
@@ -1179,11 +1532,17 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				if !ok {
 					return
 				}
+				if len(chunk.UsageMeasurements) > 0 {
+					streamCollector.Observe(a.pluginID, chunk.UsageMeasurements)
+				}
 				if chunk.Err != nil {
+					mu.Lock()
 					if streamErr == nil {
 						streamErr = chunk.Err
 					}
-					publishResult()
+					errToPublish := streamErr
+					mu.Unlock()
+					publishFailure(errToPublish)
 					select {
 					case observedIn <- chunk:
 					case <-ctx.Done():
@@ -1191,10 +1550,14 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					}
 					continue
 				}
+				if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
 
 				if len(chunk.Payload) > 0 {
 					helps.ObservePluginExecutorStreamTTFT(prepared.outputFormat.String(), reporter, chunk.Payload)
 
+					mu.Lock()
 					lineBuffer = append(lineBuffer, chunk.Payload...)
 					for {
 						idx := bytes.IndexByte(lineBuffer, '\n')
@@ -1211,6 +1574,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 							lineBuffer = nil
 						}
 					}
+					mu.Unlock()
 				}
 
 				select {
@@ -1223,7 +1587,60 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 	}()
 
 	translatedOut := a.translateExecutorStreamChunks(ctx, prepared, observedIn)
-	return mapExecutorStreamChunks(ctx, translatedOut)
+	out := make(chan coreexecutor.StreamChunk)
+	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
+	go func() {
+		var terminalDelivered bool
+		var terminalBuf []byte
+		defer func() {
+			defer stopDeliverySupport()
+			exitCtxErr := ctx.Err()
+			if !terminalDelivered {
+				// Release delivery support before closing out so a subsequent
+				// AuthManager retry onto an executor without early cancellation
+				// does not inherit StreamDeliverySupported from an abandoned attempt.
+				stopDeliverySupport()
+			}
+			// Close out before WaitStreamDelivery so downstream consumers observe EOF
+			// and can acknowledge delivery without deadlocking.
+			close(out)
+			<-observeDone
+			publishFinal(exitCtxErr, terminalDelivered)
+		}()
+		for {
+			var mapped coreexecutor.StreamChunk
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-translatedOut:
+				if !ok {
+					return
+				}
+				mapped = coreexecutor.StreamChunk{
+					Payload: bytes.Clone(chunk.Payload),
+					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
+				}
+			}
+			if mapped.Err != nil {
+				// Release delivery support before sending the error chunk so an immediate
+				// AuthManager retry onto an executor without early cancellation cannot
+				// transiently observe StreamDeliverySupported == true.
+				stopDeliverySupport()
+			}
+			chunkIsTerminal := mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered &&
+				helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
+			select {
+			case <-ctx.Done():
+				return
+			case out <- mapped:
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
+				}
+			}
+		}
+	}()
+	return out
 }
 
 func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (refreshed *coreauth.Auth, err error) {
@@ -1318,24 +1735,58 @@ func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (ref
 }
 
 func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (resp coreexecutor.Response, err error) {
-	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
-		return coreexecutor.Response{}, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
+	if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+		if _, local := homeplugins.ExecutorGrant(ctx); local {
+			errAvailable = a.homeExecutorUnavailableError()
+		}
+		return coreexecutor.Response{}, errAvailable
+	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, errGrant
+		}
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.CountTokens", recovered)
 			resp = coreexecutor.Response{}
+			if a.homeAuthProvider != "" {
+				err = a.homeExecutorUnavailableError()
+				return
+			}
 			err = fmt.Errorf("plugin executor %s count tokens panic: %v", a.Identifier(), recovered)
 		}
 	}()
 
-	prepared, errPrepare := a.prepareExecutorCall(req, opts)
+	a.debugLogStaticSelection(ctx, auth, req.Model)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginResp, errCountTokens := a.executor.CountTokens(ctx, buildExecutorRequest(a.host, a.provider, auth, prepared.req, prepared.opts))
+	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	if auth == nil {
+		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
+			return coreexecutor.Response{}, errLocal
+		}
+	}
+	if a.homeAuthProvider != "" {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return coreexecutor.Response{}, errAvailable
+		}
+	}
+	pluginResp, errCountTokens := a.executor.CountTokens(ctx, pluginReq)
 	if errCountTokens != nil {
-		return coreexecutor.Response{}, errCountTokens
+		if errLifecycle := a.homeExecutorLifecycleError(errCountTokens); errLifecycle != nil {
+			return coreexecutor.Response{}, errLifecycle
+		}
+		if a.homeAuthProvider != "" {
+			switch clienterror.HTTPStatusFromError(errCountTokens) {
+			case http.StatusUnauthorized, http.StatusTooManyRequests:
+				usageCtx := usage.WithGenerate(ctx, false)
+				a.newUsageReporter(usageCtx, auth, req.Model).PublishFailure(usageCtx, errCountTokens)
+			}
+		}
+		return coreexecutor.Response{}, a.homeLocalExecutorError(ctx, errCountTokens)
 	}
 	var payload []byte
 	translatedTokenCount := false
@@ -1489,7 +1940,39 @@ func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]
 	return merged
 }
 
-func mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) tapExecutorStreamMeasurements(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
+	if in == nil {
+		return nil
+	}
+	out := make(chan pluginapi.ExecutorStreamChunk)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-in:
+				if !ok {
+					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					helps.ObservePluginUsageMeasurements(ctx, a.pluginID, chunk.UsageMeasurements)
+				}
+				if chunk.Err == nil && len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
+				select {
+				case out <- chunk:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1511,7 +1994,7 @@ func mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorSt
 				}
 				mapped = coreexecutor.StreamChunk{
 					Payload: bytes.Clone(chunk.Payload),
-					Err:     chunk.Err,
+					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
 			select {

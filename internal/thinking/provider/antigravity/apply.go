@@ -57,7 +57,7 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 		return nil
 	}
 
-	isClaude := strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+	isClaude := isAntigravityAnthropicModel(modelInfo.ID)
 	if config.Mode == thinking.ModeAuto || config.Mode == thinking.ModeBudget {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
 	}
@@ -74,7 +74,7 @@ func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingCon
 	}
 	isClaude := false
 	if modelInfo != nil {
-		isClaude = strings.Contains(strings.ToLower(modelInfo.ID), "claude")
+		isClaude = isAntigravityAnthropicModel(modelInfo.ID)
 	}
 	if config.Mode == thinking.ModeAuto {
 		return a.applyBudgetFormatDoc(doc, config, modelInfo, isClaude)
@@ -87,12 +87,16 @@ func (a *Applier) applyCompatibleDoc(doc *ojson.Doc, config thinking.ThinkingCon
 
 func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig) error {
 	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
-	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
+	stripAntigravityNonCanonicalThinkingDoc(doc)
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingBudget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	if config.Mode == thinking.ModeNone {
 		level := formatAntigravityThinkingLevel(config.Level)
@@ -106,6 +110,12 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 		if hasIncludeThoughts {
 			_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 		}
+		if hasIncludeRawThoughts {
+			_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+		}
+		if hasEnableThinking {
+			_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+		}
 		return nil
 	}
 
@@ -117,7 +127,33 @@ func (a *Applier) applyLevelFormatDoc(doc *ojson.Doc, config thinking.ThinkingCo
 	if hasIncludeThoughts {
 		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+	}
 	return nil
+}
+
+func isAntigravityAnthropicModel(modelID string) bool {
+	base := strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(modelID)).ModelName))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
 }
 
 func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {
@@ -126,12 +162,16 @@ func formatAntigravityThinkingLevel(level thinking.ThinkingLevel) string {
 
 func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, isClaude bool) error {
 	includeThoughts, hasIncludeThoughts := extractAntigravityIncludeThoughtsDoc(doc)
-	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	includeRawThoughts, hasIncludeRawThoughts := extractAntigravityThinkingBoolFieldDoc(doc, "includeRawThoughts", "include_raw_thoughts")
+	enableThinking, hasEnableThinking := extractAntigravityThinkingBoolFieldDoc(doc, "enableThinking", "enable_thinking")
+	stripAntigravityNonCanonicalThinkingDoc(doc)
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinkingLevel")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_level")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.thinking_budget")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.includeThoughts")
 	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.include_raw_thoughts")
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig.enable_thinking")
 
 	budget := config.Budget
 	if isClaude && modelInfo != nil {
@@ -145,21 +185,120 @@ func (a *Applier) applyBudgetFormatDoc(doc *ojson.Doc, config thinking.ThinkingC
 	if hasIncludeThoughts {
 		_ = doc.Set("request.generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 	}
+	if hasIncludeRawThoughts {
+		_ = doc.Set("request.generationConfig.thinkingConfig.includeRawThoughts", includeRawThoughts)
+	}
+	if hasEnableThinking {
+		_ = doc.Set("request.generationConfig.thinkingConfig.enableThinking", enableThinking)
+	}
 	return nil
 }
 
+func stripAntigravityNonCanonicalThinkingDoc(doc *ojson.Doc) {
+	_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	const canonical = "request.generationConfig"
+	const alias = "request.generation_config"
+	if current := doc.Get(canonical); current.Exists() && !current.IsObject() {
+		_ = doc.SetRaw(canonical, "{}")
+	}
+	const maxOutputTokens = canonical + ".maxOutputTokens"
+	const snakeMaxOutputTokens = canonical + ".max_output_tokens"
+	if current, alternate := doc.Get(maxOutputTokens), doc.Get(snakeMaxOutputTokens); current.Exists() && alternate.Exists() {
+		if stricterAntigravityMaxTokens(alternate, current) {
+			_ = doc.SetRaw(maxOutputTokens, alternate.Raw)
+		}
+		_ = util.DeleteJSONDocIfExists(doc, snakeMaxOutputTokens)
+	}
+	snake := doc.Get(alias)
+	if !snake.Exists() {
+		return
+	}
+	mergeFailed := false
+	if snake.IsObject() {
+		// Keep non-thinking siblings and prefer the canonical container when
+		// both spellings supply the same proto field.
+		protoKey := func(key string) string {
+			return strings.ReplaceAll(strings.ToLower(key), "_", "")
+		}
+		seen := make(map[string]string)
+		canonicalReady := false
+		if current := doc.Get(canonical); current.IsObject() {
+			canonicalReady = true
+			current.ForEach(func(key, _ ojson.Result) bool {
+				seen[protoKey(key.String())] = key.String()
+				return true
+			})
+		}
+		ensureCanonicalObject := func() bool {
+			if canonicalReady {
+				return true
+			}
+			if errSet := doc.SetRaw(canonical, "{}"); errSet != nil {
+				return false
+			}
+			canonicalReady = true
+			return true
+		}
+		snake.ForEach(func(key, value ojson.Result) bool {
+			normalized := protoKey(key.String())
+			if normalized == "thinkingconfig" {
+				return true
+			}
+			existing, duplicate := seen[normalized]
+			if !duplicate {
+				if !ensureCanonicalObject() {
+					mergeFailed = true
+					return true
+				}
+				if errSet := doc.SetRaw(canonical+"."+ojson.Escape(key.String()), value.Raw); errSet != nil {
+					mergeFailed = true
+					return true
+				}
+				seen[normalized] = key.String()
+			} else if normalized == "maxoutputtokens" {
+				path := canonical + "." + ojson.Escape(existing)
+				if stricterAntigravityMaxTokens(value, doc.Get(path)) {
+					if errSet := doc.SetRaw(path, value.Raw); errSet != nil {
+						mergeFailed = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !mergeFailed {
+		_ = util.DeleteJSONDocIfExists(doc, alias)
+	}
+}
+
+// stricterAntigravityMaxTokens prefers the lower positive caller limit.
+func stricterAntigravityMaxTokens(candidate, current ojson.Result) bool {
+	return candidate.Type == ojson.Number && candidate.Int() > 0 &&
+		(current.Type != ojson.Number || current.Int() <= 0 || candidate.Int() < current.Int())
+}
+
 func extractAntigravityIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {
-	for _, path := range []string{
-		"request.generationConfig.thinkingConfig.includeThoughts",
-		"request.generationConfig.thinkingConfig.include_thoughts",
-		"request.generationConfig.thinking_config.includeThoughts",
-		"request.generationConfig.thinking_config.include_thoughts",
-	} {
-		switch value := doc.Get(path); value.Type {
-		case ojson.True:
-			return true, true
-		case ojson.False:
-			return false, true
+	return extractAntigravityThinkingBoolFieldDoc(doc, "includeThoughts", "include_thoughts")
+}
+
+func extractAntigravityThinkingBoolFieldDoc(doc *ojson.Doc, camelKey, snakeKey string) (bool, bool) {
+	containers := []string{
+		"request.generationConfig.thinkingConfig",
+		"request.generationConfig.thinking_config",
+		"request.generation_config.thinkingConfig",
+		"request.generation_config.thinking_config",
+	}
+	for _, container := range containers {
+		for _, key := range []string{camelKey, snakeKey} {
+			if key == "" {
+				continue
+			}
+			switch value := doc.Get(container + "." + key); value.Type {
+			case ojson.True:
+				return true, true
+			case ojson.False:
+				return false, true
+			}
 		}
 	}
 	return false, false
@@ -181,7 +320,7 @@ func (a *Applier) normalizeClaudeBudgetDoc(budget int, doc *ojson.Doc, modelInfo
 	}
 	if minBudget > 0 && budget >= 0 && budget < minBudget {
 		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinkingConfig")
-		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+		stripAntigravityNonCanonicalThinkingDoc(doc)
 		return -2
 	}
 
@@ -193,8 +332,26 @@ func (a *Applier) normalizeClaudeBudgetDoc(budget int, doc *ojson.Doc, modelInfo
 }
 
 func (a *Applier) effectiveMaxTokensDoc(doc *ojson.Doc, modelInfo *registry.ModelInfo) (max int, fromModel bool) {
-	if maxTok := doc.Get("request.generationConfig.maxOutputTokens"); maxTok.Exists() && maxTok.Int() > 0 {
-		return int(maxTok.Int()), false
+	callerMax := 0
+	for _, path := range []string{
+		"request.generationConfig.maxOutputTokens",
+		"request.generationConfig.max_output_tokens",
+		"request.generation_config.maxOutputTokens",
+		"request.generation_config.max_output_tokens",
+	} {
+		maxTok := doc.Get(path)
+		if maxTok.Exists() && maxTok.Type == ojson.Number && maxTok.Int() > 0 {
+			val := int(maxTok.Int())
+			if callerMax == 0 || val < callerMax {
+				callerMax = val
+			}
+		}
+	}
+	if callerMax > 0 {
+		if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 && callerMax > modelInfo.MaxCompletionTokens {
+			return modelInfo.MaxCompletionTokens, false
+		}
+		return callerMax, false
 	}
 	if modelInfo != nil && modelInfo.MaxCompletionTokens > 0 {
 		return modelInfo.MaxCompletionTokens, true

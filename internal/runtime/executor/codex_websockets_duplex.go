@@ -40,7 +40,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead,
 	input <-chan cliproxyexecutor.WebsocketInput, initial *codexWebsocketPrepared,
-	initialReporter *helps.UsageReporter, headers http.Header, unlock func(),
+	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancel := context.WithCancel(ctx)
 	// Duplex successors bypass dispatch, including automatic steering responses.
@@ -457,8 +457,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextOpts.Headers = turnHeaders
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
 			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
-				if _, errExpand := e.expandCodexResponsesCompaction(auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
-					return emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "", errExpand.Error(), eventID)
+				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
+					expandStatus := http.StatusBadRequest
+					var statusHolder interface{ StatusCode() int }
+					if errors.As(errExpand, &statusHolder) && statusHolder.StatusCode() > 0 {
+						expandStatus = statusHolder.StatusCode()
+					}
+					return emitDuplexError(expandStatus, "invalid_request_error", "", "", errExpand.Error(), eventID)
 				}
 				if prevID != "" || isAppend {
 					return rejectPreviousResponseNotFound(eventID)
@@ -512,7 +517,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if errors.As(errCompact, &statusHolder) && statusHolder.StatusCode() > 0 {
 						status = statusHolder.StatusCode()
 					}
-					if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests {
+					var requestScoped interface{ IsRequestScoped() bool }
+					isRequestScoped := errors.As(errCompact, &requestScoped) && requestScoped.IsRequestScoped()
+					if !isRequestScoped && (status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests) {
 						failWithClassification(errCompact, true)
 						return false
 					}
@@ -557,6 +564,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						localCompactionOrder = localCompactionOrder[1:]
 					}
 					metadataMu.Unlock()
+					sess.clearDuplexWaitingParent(conn)
 				}
 				for idx, chunk := range chunks {
 					select {
@@ -580,6 +588,15 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if errPrepare != nil {
 				if cliproxyexecutor.IsUpstreamWebsocketTurnError(errPrepare) {
 					return rejectPreviousResponseNotFound(eventID)
+				}
+				var compactionErr *helps.CompactionHookError
+				if errors.As(errPrepare, &compactionErr) {
+					status := compactionErr.StatusCode()
+					errType := "invalid_request_error"
+					if status >= 500 {
+						errType = "server_error"
+					}
+					return emitDuplexError(status, errType, "", "", compactionErr.Error(), eventID)
 				}
 				if status := helps.CodexSessionInstructionErrorStatus(errPrepare); status != 0 {
 					errType := "invalid_request_error"
@@ -619,6 +636,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
 				URL: initial.wsURL, Method: "WEBSOCKET", Body: prepared.sessionInstructions.LogBody(payload), Provider: e.Identifier(), AuthID: auth.ID,
 			})
+			if !sess.beginDuplexCreate(conn) {
+				extendCodexWebsocketReadDeadline(conn)
+			}
 			if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
 				fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
 				return false
@@ -701,9 +721,22 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					steerOpts.OriginalRequest = payload
 					steerOpts.Headers = steerHeaders
 					steerBaseModel := thinking.ParseSuffix(req.Model).ModelName
-					steerIsCompat, errExpand := e.expandCodexResponsesCompaction(auth, &steerReq, &steerOpts, steerBaseModel)
+					steerIsCompat, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &steerReq, &steerOpts, steerBaseModel)
 					if errExpand != nil {
-						fail(statusErr{code: http.StatusBadRequest, msg: errExpand.Error()})
+						var compactionErr *helps.CompactionHookError
+						if errors.As(errExpand, &compactionErr) {
+							steerEventID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(steerReq.Payload, "event_id").String()))
+							status := compactionErr.StatusCode()
+							errType := "invalid_request_error"
+							if status >= 500 {
+								errType = "server_error"
+							}
+							if !emitDuplexError(status, errType, "", "", compactionErr.Error(), steerEventID) {
+								return
+							}
+							continue
+						}
+						fail(compactionExpandError(errExpand))
 						return
 					}
 					if steerIsCompat && helps.HasResponsesCompactionTrigger(steerReq.Payload) {
@@ -718,7 +751,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 					}
-					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts))
+					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())
@@ -764,6 +797,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
 						URL: initial.wsURL, Method: "WEBSOCKET", Body: payload, Provider: e.Identifier(), AuthID: auth.ID,
 					})
+					if !sess.beginDuplexSteer(conn) {
+						extendCodexWebsocketReadDeadline(conn)
+					}
 					if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
 						fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
 						return
@@ -946,7 +982,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					currentSessionReceipt = pending[0].sessionReceipt
 					currentSessionReceipt.Observe(payload)
 				}
-				automaticActive = !firstResponse && len(pending) == 0
+				automatic := !firstResponse && len(pending) == 0
+				automaticActive = automatic
 				if len(pending) > 0 {
 					current, pending = pending[0], pending[1:]
 				}
@@ -969,15 +1006,19 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				snapshot.clientBody = snapshotDoc.Bytes()
 				storeResponseSettingsLocked(responseID, &snapshot)
-				wasFirstResponse := firstResponse
 				firstResponse = false
 				responseActive = true
 				releaseSteeringSettings(parent)
 				metadataMu.Unlock()
 				wakeWriter()
-				if !wasFirstResponse {
+				if !establishing {
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
+					reporter.SetCodexWebsocketMetadata(current.clientBody)
+					if automatic {
+						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
+					} else {
+						effortUpdate = sess.inheritEffort(reporter, current.clientBody)
+					}
 					reporter.StartResponseTTFT()
 				}
 				outputItems = make(map[int64][]byte)
@@ -1063,7 +1104,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
+					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 					terminalDeliveryPending = true
 				} else if !ambiguous {
 					responseActive = false
@@ -1144,6 +1186,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automaticActive = false
 				terminalDeliveryPending = true
 				metadataMu.Unlock()
+				sess.rememberEffort(payload, effortUpdate)
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if !current.preserveNativeOutput {
 					payload = patchCodexCompletedOutput(payload, outputItems, outputFallback)

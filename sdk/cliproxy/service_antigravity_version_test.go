@@ -24,7 +24,7 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	defer restoreCache()
 
 	var published atomic.Value
-	published.Store("2.35.0")
+	published.Store("2.35.2")
 	manifestServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
 		version, _ := published.Load().(string)
@@ -110,8 +110,9 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	if manifestProxied.Load() {
 		t.Fatal("expected initial direct startup to bypass proxy server")
 	}
-	if got := misc.AntigravityLatestVersion(); got != "2.35.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q", got, "2.35.0")
+	// Stale manifests below 2.39.0 must clamp to the 2.39.0 minimum floor.
+	if got := misc.AntigravityLatestVersion(); got != "2.39.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q", got, "2.39.0")
 	}
 
 	// Hot-reload ProxyURL from "direct" to proxyServer without restarting the service.
@@ -122,15 +123,15 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	}); commit.cfg == nil {
 		t.Fatal("config update rejected")
 	}
-	published.Store("2.36.0")
+	published.Store("2.39.0")
 	trigger <- struct{}{}
 	waitRefresh("after hot-reload to proxy")
 
 	if !manifestProxied.Load() {
 		t.Fatal("expected hot-reloaded ProxyURL to route periodic antigravity refresh through proxy")
 	}
-	if got := misc.AntigravityLatestVersion(); got != "2.36.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q after hot-reload", got, "2.36.0")
+	if got := misc.AntigravityLatestVersion(); got != "2.39.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q after hot-reload", got, "2.39.0")
 	}
 
 	// Calling the legacy 1-arg sdk/auth.StartAntigravityVersionUpdater while the service updater
@@ -140,15 +141,15 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	legacyActiveCancel()
 
 	manifestProxied.Store(false)
-	published.Store("2.37.0")
+	published.Store("2.40.0")
 	trigger <- struct{}{}
 	waitRefresh("after legacy call while active")
 
 	if !manifestProxied.Load() {
 		t.Fatal("legacy StartAntigravityVersionUpdater cleared the active service proxy")
 	}
-	if got := misc.AntigravityLatestVersion(); got != "2.37.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q after legacy no-op", got, "2.37.0")
+	if got := misc.AntigravityLatestVersion(); got != "2.40.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q after legacy no-op", got, "2.40.0")
 	}
 
 	// Hot-reload ProxyURL back to "direct" without restarting the service.
@@ -160,27 +161,27 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 		t.Fatal("config update back to direct rejected")
 	}
 	manifestProxied.Store(false)
-	published.Store("2.38.0")
+	published.Store("2.41.0")
 	trigger <- struct{}{}
 	waitRefresh("after hot-reload back to direct")
 
 	if manifestProxied.Load() {
 		t.Fatal("expected hot-reloaded direct ProxyURL to bypass proxy")
 	}
-	if got := misc.AntigravityLatestVersion(); got != "2.38.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q after reload to direct", got, "2.38.0")
+	if got := misc.AntigravityLatestVersion(); got != "2.41.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q after reload to direct", got, "2.41.0")
 	}
 
 	// After service shutdown cancels the active updater, the legacy 1-arg wrapper can start cleanly.
 	cancel()
-	published.Store("2.39.0")
+	published.Store("2.42.0")
 	legacyRestartCtx, legacyRestartCancel := context.WithCancel(context.Background())
 	defer legacyRestartCancel()
 
 	sdkAuth.StartAntigravityVersionUpdater(legacyRestartCtx)
 	waitRefresh("legacy startup after service shutdown")
 
-	if got := misc.AntigravityLatestVersion(); got != "2.39.0" {
-		t.Fatalf("AntigravityLatestVersion() = %q, want %q via legacy wrapper after shutdown", got, "2.39.0")
+	if got := misc.AntigravityLatestVersion(); got != "2.42.0" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want %q via legacy wrapper after shutdown", got, "2.42.0")
 	}
 }

@@ -3,6 +3,7 @@ package claude
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -3537,23 +3539,17 @@ func TestConvertClaudeRequestToAntigravity_ToolResultImageMissingData(t *testing
 		t.Fatal("functionResponse should exist")
 	}
 
-	// The image is still classified as base64 image (type check passes),
-	// but data field is missing => inlineData has mimeType but no data
-	imgParts := funcResp.Get("parts").Array()
-	if len(imgParts) != 1 {
-		t.Fatalf("Expected 1 image part, got %d", len(imgParts))
+	// Incomplete base64 image (missing data) must be skipped instead of emitting malformed inlineData.
+	if funcResp.Get("parts").Exists() {
+		t.Fatalf("Expected functionResponse.parts to be omitted for image missing data, got %s", funcResp.Get("parts").Raw)
 	}
-	if imgParts[0].Get("inlineData.mimeType").String() != "image/png" {
-		t.Error("mimeType should still be set")
-	}
-	if imgParts[0].Get("inlineData.data").Exists() {
-		t.Error("data should not exist when source.data is missing")
+	if got := funcResp.Get("response.result.text").String(); got != "output" {
+		t.Fatalf("Expected response.result.text = 'output', got %q (raw=%s)", got, funcResp.Get("response").Raw)
 	}
 }
 
 func TestConvertClaudeRequestToAntigravity_ToolResultImageMissingMediaType(t *testing.T) {
-	// image with source.type=base64 but missing media_type field
-	inputJSON := []byte(`{
+	const input = `{
 		"model": "claude-3-5-sonnet-20240620",
 		"messages": [
 			{
@@ -3573,31 +3569,32 @@ func TestConvertClaudeRequestToAntigravity_ToolResultImageMissingMediaType(t *te
 				]
 			}
 		]
-	}`)
+	}`
 
-	output, _ := ConvertClaudeRequestToAntigravity("claude-sonnet-4-5", inputJSON, false)
-	outputStr := string(output)
+	output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-5", []byte(input), false)
+	assertAntigravityClaudeMissingMIME(t, output, errConvert)
 
-	if !ojson.Valid(outputStr) {
-		t.Fatalf("Result is not valid JSON:\n%s", outputStr)
+	const png = "iVBORw0KGgo="
+	valid := strings.Replace(input, `"data": "AAAA"`, `"media_type": "image/png", "data": "`+png+`"`, 1)
+	output, errConvert = ConvertClaudeRequestToAntigravity("claude-sonnet-4-5", []byte(valid), false)
+	if errConvert != nil || !ojson.ValidBytes(output) {
+		t.Fatalf("valid image was rejected: %v; body=%s", errConvert, output)
 	}
+	funcResp := ojson.GetBytesNoCopy(output, "request.contents.0.parts.0.functionResponse")
+	if funcResp.Get("response.result.text").String() != "output" || strings.Contains(funcResp.Get("response").Raw, png) {
+		t.Fatalf("tool text or separation from inline data was lost: %s", output)
+	}
+	if media := funcResp.Get("parts.0.inlineData"); media.Get("mimeType").String() != "image/png" || media.Get("data").String() != png {
+		t.Fatalf("tool image was not preserved: %s", output)
+	}
+}
 
-	funcResp := ojson.Get(outputStr, "request.contents.0.parts.0.functionResponse")
-	if !funcResp.Exists() {
-		t.Fatal("functionResponse should exist")
-	}
-
-	// The image is still classified as base64 image,
-	// but media_type is missing => inlineData has data but no mimeType
-	imgParts := funcResp.Get("parts").Array()
-	if len(imgParts) != 1 {
-		t.Fatalf("Expected 1 image part, got %d", len(imgParts))
-	}
-	if imgParts[0].Get("inlineData.mimeType").Exists() {
-		t.Error("mimeType should not exist when media_type is missing")
-	}
-	if imgParts[0].Get("inlineData.data").String() != "AAAA" {
-		t.Error("data should still be set")
+func assertAntigravityClaudeMissingMIME(t *testing.T, output []byte, err error) {
+	t.Helper()
+	var unsupported *translatorcommon.UnsupportedPartError
+	if !errors.As(err, &unsupported) || unsupported.StatusCode() != 400 || !unsupported.IsRequestScoped() ||
+		!strings.Contains(unsupported.Error(), "requires a valid MIME type") || len(output) != 0 {
+		t.Fatalf("expected request-scoped HTTP 400 with a missing MIME diagnostic and no payload, got %v; body=%s", err, output)
 	}
 }
 
@@ -4269,6 +4266,325 @@ func TestConvertClaudeRequestToAntigravity_SanitizesGenerationConstraints(t *tes
 					}
 				}
 			})
+		}
+	})
+}
+
+func TestConvertClaudeRequestToAntigravity_SkipsEmptyPartsAndMalformedInlineData(t *testing.T) {
+	t.Run("skips empty string message content without emitting empty part objects", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"messages": [
+				{"role": "user", "content": ""},
+				{"role": "assistant", "content": ""},
+				{"role": "user", "content": "hello"}
+			]
+		}`)
+
+		output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errConvert)
+		}
+
+		contents := ojson.GetBytesNoCopy(output, "request.contents").Array()
+		if len(contents) != 1 {
+			t.Fatalf("expected 1 non-empty content turn, got %d: %s", len(contents), ojson.GetBytesNoCopy(output, "request.contents").Raw)
+		}
+		parts := contents[0].Get("parts").Array()
+		if len(parts) != 1 || parts[0].Get("text").String() != "hello" {
+			t.Fatalf("unexpected parts = %s", contents[0].Get("parts").Raw)
+		}
+	})
+
+	t.Run("skips empty array-form system text blocks", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"system": [
+				{"type": "text", "text": ""},
+				{"type": "text", "text": "Keep this system prompt"}
+			],
+			"messages": [
+				{"role": "user", "content": "hello"}
+			]
+		}`)
+
+		output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errConvert)
+		}
+
+		parts := ojson.GetBytesNoCopy(output, "request.systemInstruction.parts").Array()
+		if len(parts) != 1 || parts[0].Get("text").String() != "Keep this system prompt" {
+			t.Fatalf("unexpected systemInstruction.parts = %s", ojson.GetBytesNoCopy(output, "request.systemInstruction.parts").Raw)
+		}
+
+		emptyOnlyInput := []byte(`{
+			"model": "claude-sonnet-4-6",
+			"system": [
+				{"type": "text", "text": ""}
+			],
+			"messages": [
+				{"role": "user", "content": "hello"}
+			]
+		}`)
+		emptyOnlyOutput, errEmptyOnly := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", emptyOnlyInput, false)
+		if errEmptyOnly != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errEmptyOnly)
+		}
+		if ojson.GetBytesNoCopy(emptyOnlyOutput, "request.systemInstruction").Exists() {
+			t.Fatalf("expected request.systemInstruction to be omitted, got %s", ojson.GetBytesNoCopy(emptyOnlyOutput, "request.systemInstruction").Raw)
+		}
+	})
+
+	t.Run("omits empty attachments and rejects unlabelled tool-result bytes", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			content     string
+			missingMIME bool
+		}{
+			{name: "array empty source", content: `[{"type":"image","source":{"type":"base64"}}]`},
+			{name: "object empty source", content: `{"type":"image","source":{"type":"base64"}}`},
+			{name: "object missing data", content: `{"type":"image","source":{"type":"base64","media_type":"image/png"}}`},
+			{name: "object missing media_type", content: `{"type":"image","source":{"type":"base64","data":"AAAA"}}`, missingMIME: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				inputJSON := []byte(fmt.Sprintf(`{
+					"model": "claude-sonnet-4-6",
+					"messages": [
+						{"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "read_img", "input": {}}]},
+						{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": %s}]}
+					]
+				}`, tc.content))
+
+				output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+				if tc.missingMIME {
+					assertAntigravityClaudeMissingMIME(t, output, errConvert)
+					return
+				}
+				if errConvert != nil {
+					t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errConvert)
+				}
+				fr := ojson.GetBytesNoCopy(output, "request.contents.1.parts.0.functionResponse")
+				if !fr.Exists() {
+					t.Fatalf("functionResponse missing: %s", output)
+				}
+				if fr.Get("parts").Exists() {
+					t.Fatalf("expected malformed base64 image not to emit functionResponse.parts, got %s", fr.Get("parts").Raw)
+				}
+				if strings.Contains(fr.Get("response").Raw, "AAAA") {
+					t.Fatalf("expected malformed base64 image data not to leak into response, got %s", fr.Get("response").Raw)
+				}
+			})
+		}
+	})
+
+	t.Run("omits empty images and rejects unlabelled bytes in message turns", func(t *testing.T) {
+		incompleteSources := []struct {
+			name        string
+			source      string
+			missingMIME bool
+		}{
+			{name: "empty base64 source", source: `{"type":"base64"}`},
+			{name: "missing data", source: `{"type":"base64","media_type":"image/png"}`},
+			{name: "missing media_type", source: `{"type":"base64","data":"AAAA"}`, missingMIME: true},
+		}
+
+		for _, tc := range incompleteSources {
+			t.Run(tc.name+" alone in user turn", func(t *testing.T) {
+				inputJSON := []byte(fmt.Sprintf(`{
+					"model": "claude-sonnet-4-6",
+					"messages": [
+						{"role": "user", "content": [{"type": "image", "source": %s}]}
+					]
+				}`, tc.source))
+
+				output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+				if tc.missingMIME {
+					assertAntigravityClaudeMissingMIME(t, output, errConvert)
+					return
+				}
+				var unsupported *translatorcommon.UnsupportedPartError
+				if !errors.As(errConvert, &unsupported) || unsupported.Type != "image" || unsupported.StatusCode() != 400 {
+					t.Fatalf("err = %v, want unsupported content part: image (400); output = %s", errConvert, output)
+				}
+				if strings.Contains(string(output), "inlineData") {
+					t.Fatalf("expected no inlineData in output, got %s", output)
+				}
+			})
+
+			t.Run(tc.name+" beside text in user turn", func(t *testing.T) {
+				inputJSON := []byte(fmt.Sprintf(`{
+					"model": "claude-sonnet-4-6",
+					"messages": [
+						{"role": "user", "content": [{"type": "text", "text": "keep me"}, {"type": "image", "source": %s}]}
+					]
+				}`, tc.source))
+
+				output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+				if tc.missingMIME {
+					assertAntigravityClaudeMissingMIME(t, output, errConvert)
+					return
+				}
+				if errConvert != nil {
+					t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errConvert)
+				}
+				parts := ojson.GetBytesNoCopy(output, "request.contents.0.parts").Array()
+				if len(parts) != 1 || parts[0].Get("text").String() != "keep me" {
+					t.Fatalf("expected only text part to remain, got %s", ojson.GetBytesNoCopy(output, "request.contents.0.parts").Raw)
+				}
+			})
+
+			t.Run(tc.name+" in assistant turn", func(t *testing.T) {
+				inputJSON := []byte(fmt.Sprintf(`{
+					"model": "claude-sonnet-4-6",
+					"messages": [
+						{"role": "user", "content": "hi"},
+						{"role": "assistant", "content": [{"type": "text", "text": "reply"}, {"type": "image", "source": %s}]}
+					]
+				}`, tc.source))
+
+				output, errConvert := ConvertClaudeRequestToAntigravity("claude-sonnet-4-6", inputJSON, false)
+				if tc.missingMIME {
+					assertAntigravityClaudeMissingMIME(t, output, errConvert)
+					return
+				}
+				if errConvert != nil {
+					t.Fatalf("ConvertClaudeRequestToAntigravity() error = %v", errConvert)
+				}
+				parts := ojson.GetBytesNoCopy(output, "request.contents.1.parts").Array()
+				if len(parts) != 1 || parts[0].Get("text").String() != "reply" {
+					t.Fatalf("expected only assistant text part to remain, got %s", ojson.GetBytesNoCopy(output, "request.contents.1.parts").Raw)
+				}
+			})
+		}
+	})
+}
+
+func TestConvertClaudeRequestToAntigravity_AlignsSplitOutOfOrderParallelToolResults(t *testing.T) {
+	inputJSON := []byte(`{
+		"model": "gemini-4-neon",
+		"messages": [
+			{"role": "user", "content": "Run bash and read"},
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "call_bash_19", "name": "Bash", "input": {"cmd": "pwd"}},
+				{"type": "tool_use", "id": "call_read_20", "name": "Read", "input": {"file_path": "main.go"}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "call_read_20", "content": "package main"}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "call_bash_19", "content": "/workspace"}
+			]}
+		]
+	}`)
+
+	for _, model := range []string{"gemini-4-neon", "claude-sonnet-4-6"} {
+		t.Run(model, func(t *testing.T) {
+			output, err := ConvertClaudeRequestToAntigravity(model, inputJSON, false)
+			if err != nil {
+				t.Fatalf("ConvertClaudeRequestToAntigravity(%s) error = %v", model, err)
+			}
+			respParts := ojson.GetBytesNoCopy(output, "request.contents.2.parts").Array()
+			if len(respParts) != 2 {
+				t.Fatalf("response parts length = %d, want 2; output=%s", len(respParts), output)
+			}
+			if got := respParts[0].Get("functionResponse.id").String(); got != "call_bash_19" {
+				t.Fatalf("parts[0].functionResponse.id = %q, want call_bash_19; output=%s", got, output)
+			}
+			if got := respParts[1].Get("functionResponse.id").String(); got != "call_read_20" {
+				t.Fatalf("parts[1].functionResponse.id = %q, want call_read_20; output=%s", got, output)
+			}
+			if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(output); errPairing != nil {
+				t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; output=%s", errPairing, output)
+			}
+		})
+	}
+}
+
+func TestConvertClaudeRequestToAntigravity_AnthropicAliasesInterleavedHintAndTurnSplit(t *testing.T) {
+	inputJSON := []byte(`{
+		"thinking": {"type": "adaptive"},
+		"tools": [
+			{
+				"name": "lookup",
+				"description": "Lookup info",
+				"input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+			}
+		],
+		"messages": [
+			{"role": "user", "content": [{"type": "text", "text": "find x"}]},
+			{
+				"role": "assistant",
+				"content": [
+					{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}}
+				]
+			},
+			{
+				"role": "user",
+				"content": [
+					{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result_x"},
+					{"type": "text", "text": "now summarize"}
+				]
+			}
+		]
+	}`)
+
+	models := []string{
+		"claude-opus-4-6-thinking",
+		"fable-5-thinking",
+		"opus-4-6-thinking",
+		"sonnet-4-6-thinking",
+		"haiku-4-5-thinking",
+		"anthropic/custom-thinking",
+		"anthropic/custom-gpt-thinking",
+	}
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			out, errConvert := ConvertClaudeRequestToAntigravity(model, inputJSON, true)
+			if errConvert != nil {
+				t.Fatalf("ConvertClaudeRequestToAntigravity(%q) error = %v", model, errConvert)
+			}
+			sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String()
+			if !strings.Contains(sysText, "Interleaved thinking is enabled.") {
+				t.Fatalf("model %q: expected interleavedHint in systemInstruction, got: %s", model, ojson.GetBytesNoCopy(out, "request.systemInstruction").Raw)
+			}
+			contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+			if len(contents) != 4 {
+				t.Fatalf("model %q: expected split user turns (4 contents), got %d: %s", model, len(contents), string(out))
+			}
+			if !contents[2].Get("parts.0.functionResponse").Exists() || contents[3].Get("parts.0.text").String() != "now summarize" {
+				t.Fatalf("model %q: expected contents[2]=functionResponse and contents[3]=text, got: %s", model, string(out))
+			}
+		})
+	}
+
+	t.Run("fable-5_non_thinking_splits_turns_without_interleaved_hint", func(t *testing.T) {
+		out, errConvert := ConvertClaudeRequestToAntigravity("fable-5", inputJSON, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity(fable-5) error = %v", errConvert)
+		}
+		if sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String(); strings.Contains(sysText, "Interleaved thinking is enabled.") {
+			t.Fatalf("expected non-thinking fable-5 not to inject interleavedHint, got: %s", sysText)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 4 {
+			t.Fatalf("expected fable-5 to split user turns (4 contents), got %d: %s", len(contents), string(out))
+		}
+	})
+
+	t.Run("provider:opus-4-6_matches_executor_non_anthropic_branch", func(t *testing.T) {
+		out, errConvert := ConvertClaudeRequestToAntigravity("provider:opus-4-6-thinking", inputJSON, true)
+		if errConvert != nil {
+			t.Fatalf("ConvertClaudeRequestToAntigravity(provider:opus-4-6-thinking) error = %v", errConvert)
+		}
+		if sysText := ojson.GetBytesNoCopy(out, "request.systemInstruction.parts.0.text").String(); strings.Contains(sysText, "Interleaved thinking is enabled.") {
+			t.Fatalf("expected provider:opus-4-6-thinking not to inject interleavedHint, got: %s", sysText)
+		}
+		contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+		if len(contents) != 3 {
+			t.Fatalf("expected provider:opus-4-6-thinking to follow non-Claude branch (3 contents), got %d: %s", len(contents), string(out))
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -62,6 +63,20 @@ func TestClaudeAgentSessionUUIDIgnoresUnconfirmedClaudeSignals(t *testing.T) {
 	}
 }
 
+func assertClaudeSessionUUIDv4(t *testing.T, label, value string) {
+	t.Helper()
+	parsed, errParse := uuid.Parse(value)
+	if errParse != nil {
+		t.Fatalf("%s = %q: invalid UUID: %v", label, value, errParse)
+	}
+	if parsed.Version() != 4 {
+		t.Fatalf("%s = %q: UUID version = %d, want 4", label, value, parsed.Version())
+	}
+	if parsed.Variant() != uuid.RFC4122 {
+		t.Fatalf("%s = %q: UUID variant = %v, want RFC4122", label, value, parsed.Variant())
+	}
+}
+
 func TestClaudeAgentSessionUUIDUsesExecutionAndDerivedIdentity(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -83,7 +98,95 @@ func TestClaudeAgentSessionUUIDUsesExecutionAndDerivedIdentity(t *testing.T) {
 			if first == "" || first != second {
 				t.Fatalf("session UUIDs = %q and %q, want equal non-empty values", first, second)
 			}
+			assertClaudeSessionUUIDv4(t, test.name, first)
 		})
+	}
+}
+
+func TestClaudeAgentSessionUUIDForRequestWithCredential(t *testing.T) {
+	metadata := map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:shared-conversation"}
+	authA := &cliproxyauth.Auth{
+		ID: "cred-a",
+		Metadata: map[string]any{
+			"account_uuid": "11111111-1111-4111-8111-111111111111",
+		},
+	}
+	authB := &cliproxyauth.Auth{
+		ID: "cred-b",
+		Metadata: map[string]any{
+			"account_uuid": "22222222-2222-4222-8222-222222222222",
+		},
+	}
+
+	sidA1 := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, authA, "token-a-1", metadata)
+	sidA2 := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, authA, "token-a-refreshed", metadata)
+	sidB1 := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, authB, "token-b-1", metadata)
+	assertClaudeSessionUUIDv4(t, "authA", sidA1)
+	assertClaudeSessionUUIDv4(t, "authB", sidB1)
+	if sidA1 != sidA2 {
+		t.Fatalf("authA session drifted after token refresh: before=%q after=%q", sidA1, sidA2)
+	}
+	if sidA1 == sidB1 {
+		t.Fatalf("different credentials produced identical session_id %q", sidA1)
+	}
+
+	// Account UUID fallback separates credentials when auth.ID and auth.Index are empty.
+	accountOnlyA := &cliproxyauth.Auth{Metadata: map[string]any{"account_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}
+	accountOnlyB := &cliproxyauth.Auth{Metadata: map[string]any{"account_uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}}
+	sidAcctA := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, accountOnlyA, "", metadata)
+	sidAcctB := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, accountOnlyB, "", metadata)
+	assertClaudeSessionUUIDv4(t, "accountOnlyA", sidAcctA)
+	assertClaudeSessionUUIDv4(t, "accountOnlyB", sidAcctB)
+	if sidAcctA == sidAcctB {
+		t.Fatalf("different account_uuid credentials produced identical session_id %q", sidAcctA)
+	}
+
+	// API key fallback separates anonymous credentials when auth metadata is empty.
+	sidKeyA := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, &cliproxyauth.Auth{}, "sk-ant-api-a", metadata)
+	sidKeyB := ClaudeAgentSessionUUIDForRequestWithCredential(nil, nil, nil, false, &cliproxyauth.Auth{}, "sk-ant-api-b", metadata)
+	assertClaudeSessionUUIDv4(t, "keyA", sidKeyA)
+	assertClaudeSessionUUIDv4(t, "keyB", sidKeyB)
+	if sidKeyA == sidKeyB {
+		t.Fatalf("different API keys produced identical session_id %q", sidKeyA)
+	}
+
+	// Confirmed native Claude Code callers keep their native session ID verbatim.
+	const nativeSession = "33333333-4444-4555-8666-777777777777"
+	gotNativeA := ClaudeAgentSessionUUIDForRequestWithCredential(http.Header{"X-Claude-Code-Session-Id": {nativeSession}}, nil, nil, true, authA, "token-a-1", metadata)
+	gotNativeB := ClaudeAgentSessionUUIDForRequestWithCredential(http.Header{"X-Claude-Code-Session-Id": {nativeSession}}, nil, nil, true, authB, "token-b-1", metadata)
+	if gotNativeA != nativeSession || gotNativeB != nativeSession {
+		t.Fatalf("confirmed native session = (%q, %q), want %q", gotNativeA, gotNativeB, nativeSession)
+	}
+
+	// Without explicit or derived session metadata, turn 1 and turn 2 must still
+	// share the same per-credential UUIDv4 anchored on the initial conversation root.
+	turn1 := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"turn one prompt"}]}`)
+	turn2 := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"turn one prompt"},{"role":"assistant","content":"assistant reply"},{"role":"user","content":"turn two prompt"}]}`)
+	sidTurn1A := ClaudeAgentSessionUUIDForRequestWithCredential(nil, turn1, turn1, false, authA, "token-a-1")
+	sidTurn2A := ClaudeAgentSessionUUIDForRequestWithCredential(nil, turn2, turn2, false, authA, "token-a-1")
+	sidTurn1B := ClaudeAgentSessionUUIDForRequestWithCredential(nil, turn1, turn1, false, authB, "token-b-1")
+	assertClaudeSessionUUIDv4(t, "turn1A", sidTurn1A)
+	assertClaudeSessionUUIDv4(t, "turn1B", sidTurn1B)
+	if sidTurn1A != sidTurn2A {
+		t.Fatalf("unconfirmed session drifted between turn 1 and turn 2: turn1=%q turn2=%q", sidTurn1A, sidTurn2A)
+	}
+	if sidTurn1A == sidTurn1B {
+		t.Fatalf("unconfirmed turn 1 session collided across credentials: %q", sidTurn1A)
+	}
+
+	// Date-pin session key preserves legacy primary identity + SHA-1 derivation
+	// for upgrade compatibility (both explicit headers and multi-turn fullHash keys).
+	const headerSess = "legacy-upgrade-session"
+	wantLegacyKey := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00header:"+headerSess)).String()
+	gotDatePinKey := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-ID": {headerSess}}, turn1, turn1, false)
+	if gotDatePinKey != wantLegacyKey {
+		t.Fatalf("ClaudeDatePinSessionIDForRequest() = %q, want legacy key %q", gotDatePinKey, wantLegacyKey)
+	}
+	legacyTurn2Identity := cliproxyauth.ExtractSessionID(nil, turn2, nil)
+	wantLegacyTurn2Key := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api\x00claude\x00agent-conversation\x00"+legacyTurn2Identity)).String()
+	gotTurn2DatePinKey := ClaudeDatePinSessionIDForRequest(nil, turn2, turn2, false)
+	if gotTurn2DatePinKey != wantLegacyTurn2Key {
+		t.Fatalf("ClaudeDatePinSessionIDForRequest(turn2) = %q, want legacy fullHash key %q", gotTurn2DatePinKey, wantLegacyTurn2Key)
 	}
 }
 
@@ -336,4 +439,119 @@ func TestApplyClaudeCredentialMetadataDocMutatesInPlace(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestClaudeDatePinSessionIDIsolatesOpenCodeChildSessions(t *testing.T) {
+	payload := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"hello"}]}`)
+	auth := &cliproxyauth.Auth{ID: "cred-opencode-test"}
+
+	parentHeaders := http.Header{
+		"X-Session-Id": {"ses_parent_001"},
+	}
+	parentWithMatchingHeader := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_parent_001"},
+	}
+	child1Headers := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_child_001"},
+	}
+	child1CanonicalHeaders := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"X-Opencode-Session-Id": {"ses_child_001"},
+	}
+	child2Headers := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_child_002"},
+	}
+
+	parentPinID := ClaudeDatePinSessionIDForRequest(parentHeaders, payload, payload, false)
+	parentMatchingPinID := ClaudeDatePinSessionIDForRequest(parentWithMatchingHeader, payload, payload, false)
+	child1PinID := ClaudeDatePinSessionIDForRequest(child1Headers, payload, payload, false)
+	child1CanonicalPinID := ClaudeDatePinSessionIDForRequest(child1CanonicalHeaders, payload, payload, false)
+	child2PinID := ClaudeDatePinSessionIDForRequest(child2Headers, payload, payload, false)
+
+	if parentPinID == "" {
+		t.Fatal("parent date-pin session ID is empty")
+	}
+	if parentMatchingPinID != parentPinID {
+		t.Fatalf("matching x-opencode-session-id changed parent key: got %q, want %q", parentMatchingPinID, parentPinID)
+	}
+	if child1PinID == "" || child1PinID == parentPinID {
+		t.Fatalf("child 1 date-pin session ID = %q, must differ from parent %q", child1PinID, parentPinID)
+	}
+	if child1CanonicalPinID != child1PinID {
+		t.Fatalf("canonical header key produced %q, want %q", child1CanonicalPinID, child1PinID)
+	}
+	if child2PinID == "" || child2PinID == parentPinID || child2PinID == child1PinID {
+		t.Fatalf("child 2 date-pin session ID = %q, must differ from parent %q and child 1 %q", child2PinID, parentPinID, child1PinID)
+	}
+
+	// Resuming a child session directly as a root session keeps the same date-pin key.
+	resumedChild1PinID := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-Id": {"ses_child_001"}}, payload, payload, false)
+	if resumedChild1PinID != child1PinID {
+		t.Fatalf("resumed child 1 date-pin key = %q, want %q", resumedChild1PinID, child1PinID)
+	}
+
+	// Routing affinity and outbound session UUID must stay anchored to X-Session-Id.
+	if gotAffinity := cliproxyauth.ExtractSessionID(child1Headers, payload, nil); gotAffinity != "header:ses_parent_001" {
+		t.Fatalf("ExtractSessionID(child1) = %q, want parent affinity header:ses_parent_001", gotAffinity)
+	}
+	parentOutbound := ClaudeAgentSessionUUIDForRequestWithCredential(parentHeaders, payload, payload, false, auth, "token-1")
+	child1Outbound := ClaudeAgentSessionUUIDForRequestWithCredential(child1Headers, payload, payload, false, auth, "token-1")
+	if child1Outbound != parentOutbound {
+		t.Fatalf("child 1 outbound session UUID = %q, want unchanged parent UUID %q", child1Outbound, parentOutbound)
+	}
+
+	// Invalid x-opencode-session-id values must fall back to the legacy X-Session-Id key.
+	for _, bad := range []string{"", "   ", "bad\nvalue", strings.Repeat("a", 257)} {
+		badHeaders := http.Header{
+			"X-Session-Id":          {"ses_parent_001"},
+			"x-opencode-session-id": {bad},
+		}
+		if got := ClaudeDatePinSessionIDForRequest(badHeaders, payload, payload, false); got != parentPinID {
+			t.Fatalf("invalid x-opencode-session-id (%q) = %q, want fallback parent key %q", bad, got, parentPinID)
+		}
+	}
+
+	// Confirmed native Claude Code callers ignore x-opencode-session-id.
+	const nativeUUID = "11111111-2222-4333-8444-555555555555"
+	nativeHeaders := http.Header{
+		"X-Claude-Code-Session-Id": {nativeUUID},
+		"x-opencode-session-id":    {"ses_child_001"},
+	}
+	if got := ClaudeDatePinSessionIDForRequest(nativeHeaders, payload, payload, true); got != nativeUUID {
+		t.Fatalf("confirmed native caller date-pin key = %q, want native UUID %q", got, nativeUUID)
+	}
+
+	// X-Session-Affinity matching preserves legacy affinity key; distinct child gets its own key.
+	affinityParentPin := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-Affinity": {"ses_aff_parent"}}, payload, payload, false)
+	affinitySamePin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_parent"},
+		"x-opencode-session-id": {"ses_aff_parent"},
+	}, payload, payload, false)
+	affinityChildPin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_parent"},
+		"x-opencode-session-id": {"ses_aff_child"},
+	}, payload, payload, false)
+	if affinitySamePin != affinityParentPin {
+		t.Fatalf("matching X-Session-Affinity key = %q, want legacy %q", affinitySamePin, affinityParentPin)
+	}
+	if affinityChildPin == "" || affinityChildPin == affinityParentPin {
+		t.Fatalf("distinct x-opencode-session-id with X-Session-Affinity = %q, must differ from %q", affinityChildPin, affinityParentPin)
+	}
+	// Resuming an X-Session-Affinity child directly as a root session keeps the same affinity-prefixed date-pin key.
+	affinityResumedChildPin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_child"},
+		"x-opencode-session-id": {"ses_aff_child"},
+	}, payload, payload, false)
+	if affinityResumedChildPin != affinityChildPin {
+		t.Fatalf("resumed X-Session-Affinity child date-pin key = %q, want %q", affinityResumedChildPin, affinityChildPin)
+	}
+
+	// Standalone x-opencode-session-id without X-Session-Id produces a stable key.
+	soloPin := ClaudeDatePinSessionIDForRequest(http.Header{"x-opencode-session-id": {"ses_solo_001"}}, payload, payload, false)
+	if soloPin == "" || soloPin == parentPinID {
+		t.Fatalf("standalone x-opencode-session-id key = %q, want distinct non-empty key", soloPin)
+	}
 }

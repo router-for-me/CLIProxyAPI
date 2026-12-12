@@ -25,6 +25,22 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 			wantEffort string
 		}{
 			{
+				name:       "persistent baseline retains wire effort",
+				body:       `{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`,
+				wantEffort: "disabled",
+			},
+			{
+				name:       "persistent update becomes wire effort",
+				body:       `{"model":"gpt-6.3-astra","reasoning":{"effort":"high","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"role":"user","content":"hi"}]}`,
+				wantEffort: "disabled",
+			},
+			{
+				name:       "payload override wins over persistent",
+				body:       `{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`,
+				override:   true,
+				wantEffort: "none",
+			},
+			{
 				name:       "baseline none uses minimum effort",
 				body:       `{"model":"gpt-6.1-sol","reasoning":{"effort":"none","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`,
 				wantEffort: "low",
@@ -83,6 +99,7 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 				}))
 				defer server.Close()
 
+				model := ojson.Get(tc.body, "model").String()
 				cfg := &config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}}
 				if tc.override {
 					protocol := "codex"
@@ -90,12 +107,12 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 						protocol = "openai-response"
 					}
 					cfg.Payload.Override = []config.PayloadRule{{
-						Models: []config.PayloadModelRule{{Name: "gpt-6.1-sol", Protocol: protocol}},
+						Models: []config.PayloadModelRule{{Name: model, Protocol: protocol}},
 						Params: map[string]any{"reasoning.effort": "none"},
 					}}
 				}
 				auth := codexSIWCAuthForUpdateTest(server.URL)
-				req := cliproxyexecutor.Request{Model: "gpt-6.1-sol", Payload: []byte(tc.body)}
+				req := cliproxyexecutor.Request{Model: model, Payload: []byte(tc.body)}
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")}
 				executor := NewCodexExecutor(cfg)
 				var err error

@@ -12,8 +12,10 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -31,7 +33,7 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 	}`
 	const overrideContents = `[
 		{"parts":[{"text":"first  line\nsecond\tline"},{"text":"second"}],"role":"user"},
-		{"parts":[{"x-part-z":1,"thoughtSignature":"signature","x-part-a":2,
+		{"parts":[{"x-part-z":1,"thoughtSignature":"skip_thought_signature_validator","x-part-a":2,
 			"functionCall":{"args":{"z":900719925474099312345,"a":[{"y":-0,"x":"\u003c\/\\\""},1.200e+03]},"name":"tool","id":"call"}}],"role":"model"},
 		{"parts":[{"functionResponse":{"response":{"z":0,"a":{"z":2,"a":1}},"name":"tool","id":"call"}}],"role":"user"}
 	]`
@@ -91,21 +93,29 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 			}))
 			defer server.Close()
 
+			auth := &cliproxyauth.Auth{
+				ID: t.Name(), Provider: "antigravity", Attributes: map[string]string{"base_url": server.URL},
+				Metadata: map[string]any{"project_id": "example-project", "access_token": "token", "expired": time.Now().Add(time.Hour).Format(time.RFC3339)},
+			}
+			contentsOverride := overrideContents
+			if helps.IsAntigravityAnthropicModel(tc.model) {
+				const ownedClaudeSig = "owned-claude-key-order-signature"
+				cache.ClearAntigravityCredentialSignatures()
+				t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+				cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), ownedClaudeSig)
+				contentsOverride = strings.Replace(overrideContents, "skip_thought_signature_validator", ownedClaudeSig, 1)
+			}
 			models := []config.PayloadModelRule{{Name: "*"}}
 			executor := NewAntigravityExecutor(&config.Config{Payload: config.PayloadConfig{
 				Override: []config.PayloadRule{{Models: models, Params: map[string]any{"labels.used_claude": "configured"}}},
 				OverrideRaw: []config.PayloadRule{{Models: models, Params: map[string]any{
-					"contents": overrideContents,
+					"contents": contentsOverride,
 					"tools":    overrideTools,
 					"generationConfig": `{"thinkingConfig":{"thinkingLevel":"configured","includeThoughts":false},` +
 						`"x-a":{},"topP":0.8,"temperature":0.5,"maxOutputTokens":2500,"candidateCount":2}`,
 				}}},
 				Filter: []config.PayloadFilterRule{{Models: models, Params: []string{"generationConfig.candidateCount"}}},
 			}})
-			auth := &cliproxyauth.Auth{
-				ID: t.Name(), Provider: "antigravity", Attributes: map[string]string{"base_url": server.URL},
-				Metadata: map[string]any{"project_id": "example-project", "access_token": "token", "expired": time.Now().Add(time.Hour).Format(time.RFC3339)},
-			}
 			modelEnums := map[string]string{tc.model: "MODEL_ORDER_TEST"}
 			if !tc.retry {
 				cliproxyauth.StoreAntigravityModelEnums(t.Context(), auth, modelEnums)
@@ -192,11 +202,12 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 
 func assertAntigravityOrderedAgentBody(t *testing.T, body ojson.Result, expectsToolConfig bool) {
 	t.Helper()
-	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "x-root-z", "enabledCreditTypes", "x-root-a")
-	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId", "x-request-z", "x-request-a"}
+	assertAntigravityKeyOrder(t, body, "", "project", "requestId", "request", "model", "userAgent", "requestType", "enabledCreditTypes", "x-root-z", "x-root-a")
+	requestKeys := []string{"contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"}
 	if expectsToolConfig {
 		requestKeys = append(requestKeys, "toolConfig")
 	}
+	requestKeys = append(requestKeys, "x-request-z", "x-request-a")
 	assertAntigravityKeyOrder(t, body, "request", requestKeys...)
 	assertAntigravityKeyOrder(t, body, "request.labels", "cascade_id", "last_step_index", "model_enum", "request_id", "root_cascade_id", "trajectory_id", "used_claude", "used_claude_conservative", "used_non_gemini_model", "x-label-z", "x-label-a")
 	assertAntigravityKeyOrder(t, body, "request.systemInstruction", "role", "parts")

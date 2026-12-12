@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -23,6 +24,10 @@ import (
 type delegatedInterceptorHost struct {
 	primary    handlers.PluginInterceptorHost
 	pluginHost *pluginhost.Host
+}
+
+func (h *delegatedInterceptorHost) HomeLocalExecutorFence() func() bool {
+	return h.pluginHost.HomeLocalExecutorFence()
 }
 
 var (
@@ -140,14 +145,144 @@ func (h *delegatedInterceptorHost) HasRequestInterceptors() bool {
 	return true
 }
 
-// HasStreamInterceptors reports whether the embedder's host has stream
-// interceptors, with the same optional-detector default-true semantics.
-func (h *delegatedInterceptorHost) HasStreamInterceptors() bool {
+// IsolatesInterceptorRequestBodies reports whether the embedder's primary host
+// guarantees read-only treatment and single-snapshot isolation of request-body
+// slices passed into response and stream-chunk interceptors. Unknown primary
+// hosts conservatively default to false.
+func (h *delegatedInterceptorHost) IsolatesInterceptorRequestBodies() bool {
 	if h.primary == nil {
 		return false
 	}
+	if isolator, ok := h.primary.(interface{ IsolatesInterceptorRequestBodies() bool }); ok {
+		return isolator.IsolatesInterceptorRequestBodies()
+	}
+	return false
+}
+
+// HasResponseInterceptors reports whether the embedder's host has response
+// interceptors, with the same optional-detector default-true semantics.
+func (h *delegatedInterceptorHost) HasResponseInterceptors() bool {
+	return h.HasResponseInterceptorsExcept("")
+}
+
+func (h *delegatedInterceptorHost) primarySupportsResponseSkip() bool {
+	if h.primary == nil {
+		return false
+	}
+	_, ok := h.primary.(interface {
+		InterceptResponseExcept(context.Context, pluginapi.ResponseInterceptRequest, string) pluginapi.ResponseInterceptResponse
+	})
+	return ok
+}
+
+func (h *delegatedInterceptorHost) primarySupportsStreamSkip() bool {
+	if h.primary == nil {
+		return false
+	}
+	_, ok := h.primary.(interface {
+		InterceptStreamChunkExcept(context.Context, pluginapi.StreamChunkInterceptRequest, string) pluginapi.StreamChunkInterceptResponse
+	})
+	return ok
+}
+
+// HasResponseInterceptorsExcept delegates skip-aware response-interceptor
+// detection to the embedder's host when it also supports InterceptResponseExcept;
+// otherwise it evaluates without excluding skipPluginID.
+func (h *delegatedInterceptorHost) HasResponseInterceptorsExcept(skipPluginID string) bool {
+	if h.primary == nil {
+		return false
+	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsResponseSkip() {
+		if detector, ok := h.primary.(interface{ HasResponseInterceptorsExcept(string) bool }); ok {
+			return detector.HasResponseInterceptorsExcept(skipID)
+		}
+	}
+	if detector, ok := h.primary.(interface{ HasResponseInterceptors() bool }); ok {
+		return detector.HasResponseInterceptors()
+	}
+	if detector, ok := h.primary.(interface{ HasResponseInterceptorsExcept(string) bool }); ok {
+		return detector.HasResponseInterceptorsExcept("")
+	}
+	return true
+}
+
+// ResponseInterceptorIncludesRequestBody delegates response request-body policy
+// to the embedder's host, preserving default-true semantics when unimplemented.
+func (h *delegatedInterceptorHost) ResponseInterceptorIncludesRequestBody() bool {
+	return h.ResponseInterceptorIncludesRequestBodyExcept("")
+}
+
+// ResponseInterceptorIncludesRequestBodyExcept delegates skip-aware response
+// request-body policy when the primary host supports InterceptResponseExcept;
+// otherwise it evaluates without excluding skipPluginID.
+func (h *delegatedInterceptorHost) ResponseInterceptorIncludesRequestBodyExcept(skipPluginID string) bool {
+	if h.primary == nil {
+		return false
+	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsResponseSkip() {
+		if policy, ok := h.primary.(interface{ ResponseInterceptorIncludesRequestBodyExcept(string) bool }); ok {
+			return policy.ResponseInterceptorIncludesRequestBodyExcept(skipID)
+		}
+	}
+	if policy, ok := h.primary.(interface{ ResponseInterceptorIncludesRequestBody() bool }); ok {
+		return policy.ResponseInterceptorIncludesRequestBody()
+	}
+	if policy, ok := h.primary.(interface{ ResponseInterceptorIncludesRequestBodyExcept(string) bool }); ok {
+		return policy.ResponseInterceptorIncludesRequestBodyExcept("")
+	}
+	return true
+}
+
+// HasStreamInterceptors reports whether the embedder's host has stream
+// interceptors, with the same optional-detector default-true semantics.
+func (h *delegatedInterceptorHost) HasStreamInterceptors() bool {
+	return h.HasStreamInterceptorsExcept("")
+}
+
+// HasStreamInterceptorsExcept delegates skip-aware stream-interceptor detection
+// when the primary host supports InterceptStreamChunkExcept; otherwise it evaluates
+// without excluding skipPluginID.
+func (h *delegatedInterceptorHost) HasStreamInterceptorsExcept(skipPluginID string) bool {
+	if h.primary == nil {
+		return false
+	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsStreamSkip() {
+		if detector, ok := h.primary.(interface{ HasStreamInterceptorsExcept(string) bool }); ok {
+			return detector.HasStreamInterceptorsExcept(skipID)
+		}
+	}
 	if detector, ok := h.primary.(interface{ HasStreamInterceptors() bool }); ok {
 		return detector.HasStreamInterceptors()
+	}
+	if detector, ok := h.primary.(interface{ HasStreamInterceptorsExcept(string) bool }); ok {
+		return detector.HasStreamInterceptorsExcept("")
+	}
+	return true
+}
+
+// StreamChunkHeaderInitIncludesRequestBody delegates header-init request-body
+// policy to the embedder's host, preserving default-true semantics when unimplemented.
+func (h *delegatedInterceptorHost) StreamChunkHeaderInitIncludesRequestBody() bool {
+	return h.StreamChunkHeaderInitIncludesRequestBodyExcept("")
+}
+
+// StreamChunkHeaderInitIncludesRequestBodyExcept delegates skip-aware header-init
+// request-body policy when the primary host supports InterceptStreamChunkExcept;
+// otherwise it evaluates without excluding skipPluginID.
+func (h *delegatedInterceptorHost) StreamChunkHeaderInitIncludesRequestBodyExcept(skipPluginID string) bool {
+	if h.primary == nil {
+		return false
+	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsStreamSkip() {
+		if policy, ok := h.primary.(interface{ StreamChunkHeaderInitIncludesRequestBodyExcept(string) bool }); ok {
+			return policy.StreamChunkHeaderInitIncludesRequestBodyExcept(skipID)
+		}
+	}
+	if policy, ok := h.primary.(interface{ StreamChunkHeaderInitIncludesRequestBody() bool }); ok {
+		return policy.StreamChunkHeaderInitIncludesRequestBody()
+	}
+	if policy, ok := h.primary.(interface{ StreamChunkHeaderInitIncludesRequestBodyExcept(string) bool }); ok {
+		return policy.StreamChunkHeaderInitIncludesRequestBodyExcept("")
 	}
 	return true
 }
@@ -156,11 +291,26 @@ func (h *delegatedInterceptorHost) HasStreamInterceptors() bool {
 // embedder's host, preserving the handler's default-true semantics when the
 // primary host does not implement the policy interface.
 func (h *delegatedInterceptorHost) StreamChunkPayloadIncludesRequestBody() bool {
+	return h.StreamChunkPayloadIncludesRequestBodyExcept("")
+}
+
+// StreamChunkPayloadIncludesRequestBodyExcept delegates skip-aware payload
+// request-body policy when the primary host supports InterceptStreamChunkExcept;
+// otherwise it evaluates without excluding skipPluginID.
+func (h *delegatedInterceptorHost) StreamChunkPayloadIncludesRequestBodyExcept(skipPluginID string) bool {
 	if h.primary == nil {
 		return false
 	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsStreamSkip() {
+		if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesRequestBodyExcept(string) bool }); ok {
+			return policy.StreamChunkPayloadIncludesRequestBodyExcept(skipID)
+		}
+	}
 	if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesRequestBody() bool }); ok {
 		return policy.StreamChunkPayloadIncludesRequestBody()
+	}
+	if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesRequestBodyExcept(string) bool }); ok {
+		return policy.StreamChunkPayloadIncludesRequestBodyExcept("")
 	}
 	return true
 }
@@ -216,6 +366,64 @@ func (h *delegatedInterceptorHost) ObserveWebSocketResponseEventExcept(ctx conte
 		return
 	}
 	h.pluginHost.ObserveWebSocketResponseEventExcept(ctx, event, skipPluginID)
+}
+
+// HasCompactionProviders delegates detection to the internal plugin host.
+func (h *delegatedInterceptorHost) HasCompactionProviders() bool {
+	return h.pluginHost != nil && h.pluginHost.HasCompactionProviders()
+}
+
+// HasCompactionProvidersExcept delegates skip-aware detection to the internal plugin host.
+func (h *delegatedInterceptorHost) HasCompactionProvidersExcept(skipPluginID string) bool {
+	return h.pluginHost != nil && h.pluginHost.HasCompactionProvidersExcept(skipPluginID)
+}
+
+// Compact delegates compaction summary takeover to the internal plugin host.
+func (h *delegatedInterceptorHost) Compact(ctx context.Context, req pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionResponse{}, false
+	}
+	return h.pluginHost.Compact(ctx, req)
+}
+
+// CompactExcept delegates skip-aware compaction takeover to the internal plugin host.
+func (h *delegatedInterceptorHost) CompactExcept(ctx context.Context, req pluginapi.CompactionRequest, skipPluginID string) (pluginapi.CompactionResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionResponse{}, false
+	}
+	return h.pluginHost.CompactExcept(ctx, req, skipPluginID)
+}
+
+// SealCompaction delegates compaction sealing to the internal plugin host.
+func (h *delegatedInterceptorHost) SealCompaction(ctx context.Context, req pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionSealResponse{}, false
+	}
+	return h.pluginHost.SealCompaction(ctx, req)
+}
+
+// SealCompactionExcept delegates skip-aware compaction sealing to the internal plugin host.
+func (h *delegatedInterceptorHost) SealCompactionExcept(ctx context.Context, req pluginapi.CompactionSealRequest, skipPluginID string) (pluginapi.CompactionSealResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionSealResponse{}, false
+	}
+	return h.pluginHost.SealCompactionExcept(ctx, req, skipPluginID)
+}
+
+// ExpandCompaction delegates compaction replay expansion to the internal plugin host.
+func (h *delegatedInterceptorHost) ExpandCompaction(ctx context.Context, req pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionExpandResponse{}, false
+	}
+	return h.pluginHost.ExpandCompaction(ctx, req)
+}
+
+// ExpandCompactionExcept delegates skip-aware compaction replay expansion to the internal plugin host.
+func (h *delegatedInterceptorHost) ExpandCompactionExcept(ctx context.Context, req pluginapi.CompactionExpandRequest, skipPluginID string) (pluginapi.CompactionExpandResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionExpandResponse{}, false
+	}
+	return h.pluginHost.ExpandCompactionExcept(ctx, req, skipPluginID)
 }
 
 // ExecutePluginExecutor delegates direct plugin-executor dispatch to the

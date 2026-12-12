@@ -21,7 +21,7 @@ func TestCopilotTurnInitiator(t *testing.T) {
 		{`{"contents":[{"role":"user","parts":[{"functionResponse":{}},{"text":"New user input"}]}]}`, translator.FormatGemini, "user"},
 		{`{"input":[{"type":"function_result","result":{}}]}`, translator.FormatInteractions, "agent"},
 	} {
-		if got := ParseCopilotTurnInput([]byte(tc.body), tc.format).Initiator; got != tc.want {
+		if got := ParseCopilotTurnInput([]byte(tc.body), tc.format, CopilotFixedModel).Initiator; got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.format, got, tc.want)
 		}
 	}
@@ -100,7 +100,7 @@ func TestCopilotClaudeImageRelayRequiresMatchingToolResult(t *testing.T) {
 		{"tool result with fresh user image", result + `,{"type":"image"}`, tool + "," + relay, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := ParseCopilotTurnInput([]byte(`{"messages":[{"role":"user","content":[`+tc.content+`]}]}`), translator.FormatClaude)
+			input := ParseCopilotTurnInput([]byte(`{"messages":[{"role":"user","content":[`+tc.content+`]}]}`), translator.FormatClaude, CopilotFixedModel)
 			// Record the relay from an actual tool result, not from the candidate wire history.
 			input.chatRelays = generated.chatRelays
 			got := links.Resolve("account", input, opts, translator.FormatOpenAI, ojson.Parse(`{"messages":[`+tc.messages+`]}`))
@@ -122,7 +122,7 @@ func TestCopilotRecycledToolIDsUseUserHistory(t *testing.T) {
 	second := first + "," + assistant + "," + result + "," + first
 	resolve := func(history string) CopilotTurn {
 		body := `{"messages":[` + history + `]}`
-		return links.Resolve("account", ParseCopilotTurnInput([]byte(body), format), opts, format, ojson.Parse(body))
+		return links.Resolve("account", ParseCopilotTurnInput([]byte(body), format, CopilotFixedModel), opts, format, ojson.Parse(body))
 	}
 	a := resolve(first)
 	links.Observe(a, format, ojson.Parse(call))

@@ -39,6 +39,8 @@ func newServerExitCommand(t *testing.T, dir string, args ...string) (*exec.Cmd, 
 	t.Cleanup(cancel)
 	cmdArgs := append([]string{"-test.run=^TestServerExitHelper$", "--"}, args...)
 	command := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+	// Bubble Tea can reopen the controlling terminal when stdin is redirected.
+	command.SysProcAttr = &serverExitProcessAttrs
 	command.Dir = dir
 	// Isolate from host store environment variables and prevent external network calls.
 	command.Env = append(os.Environ(),
@@ -47,6 +49,7 @@ func newServerExitCommand(t *testing.T, dir string, args ...string) (*exec.Cmd, 
 		"PGSTORE_DSN=", "pgstore_dsn=",
 		"GITSTORE_GIT_URL=", "gitstore_git_url=",
 		"OBJECTSTORE_ENDPOINT=", "objectstore_endpoint=",
+		"OBJECTSTORE_ALLOW_UNCONDITIONAL=", "objectstore_allow_unconditional=",
 		"DEPLOY=", "WRITABLE_PATH=", "writable_path=",
 		"HTTP_PROXY=http://127.0.0.1:1", "HTTPS_PROXY=http://127.0.0.1:1",
 		"NO_PROXY=127.0.0.1,localhost",

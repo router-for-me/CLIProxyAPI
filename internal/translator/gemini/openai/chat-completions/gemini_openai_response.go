@@ -26,7 +26,9 @@ import (
 type convertGeminiResponseToOpenAIChatParams struct {
 	UnixTimestamp int64
 	// FunctionIndex tracks tool call indices per candidate index to support multiple candidates.
-	FunctionIndex            map[int]int
+	FunctionIndex map[int]int
+	// ImageIndex tracks emitted image indices per candidate index across streaming chunks.
+	ImageIndex               map[int]int
 	SawToolCall              map[int]bool
 	SawFinishReason          map[int]bool
 	UpstreamFinishReason     map[int]string
@@ -139,6 +141,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 		*param = &convertGeminiResponseToOpenAIChatParams{
 			UnixTimestamp:            0,
 			FunctionIndex:            make(map[int]int),
+			ImageIndex:               make(map[int]int),
 			SawToolCall:              make(map[int]bool),
 			SawFinishReason:          make(map[int]bool),
 			UpstreamFinishReason:     make(map[int]string),
@@ -151,6 +154,9 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	p := (*param).(*convertGeminiResponseToOpenAIChatParams)
 	if p.FunctionIndex == nil {
 		p.FunctionIndex = make(map[int]int)
+	}
+	if p.ImageIndex == nil {
+		p.ImageIndex = make(map[int]int)
 	}
 	if p.SawToolCall == nil {
 		p.SawToolCall = make(map[int]bool)
@@ -262,8 +268,10 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 			candidateIndex := int(candidate.Get("index").Int())
 			_ = templateDoc.Set("choices.0.index", candidateIndex)
 
-			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-				p.UpstreamFinishReason[candidateIndex] = strings.Clone(strings.ToUpper(finishReasonResult.String()))
+			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Type == ojson.String {
+				if reason := strings.TrimSpace(finishReasonResult.String()); reason != "" {
+					p.UpstreamFinishReason[candidateIndex] = strings.Clone(strings.ToUpper(reason))
+				}
 			}
 
 			partsResult := candidate.Get("content.parts")
@@ -307,7 +315,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 				hasReasoningContent := false
 				for i := 0; i < len(partResults); i++ {
 					partResult := partResults[i]
-					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription") {
+					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription", "audio_transcription") {
 						delete(p.LastToolCallIndex, candidateIndex)
 						if p.ActiveToolCall[candidateIndex] != nil {
 							p.HasIncompleteToolCall[candidateIndex] = true
@@ -330,6 +338,9 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 					// Speech-to-text models (gemini-3.5-transcribe) deliver the
 					// transcript in an audioTranscription part instead of text.
 					audioTranscriptionResult := partResult.Get("audioTranscription")
+					if !audioTranscriptionResult.Exists() {
+						audioTranscriptionResult = partResult.Get("audio_transcription")
+					}
 					if audioTranscriptionResult.Exists() && !partTextResult.Exists() {
 						partTextResult = audioTranscriptionResult.Get("text")
 					}
@@ -449,7 +460,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 								p.ActiveToolCall[candidateIndex] = nil
 							}
 							rawName := strings.TrimSpace(functionCallResult.Get("name").String())
-							if rawName == "" && !functionCallResult.Get("args").Exists() {
+							if rawName == "" && !functionCallResult.Get("args").IsObject() {
 								appendToolSignature(thoughtSignature)
 								sawNoopFunctionCall = true
 								continue
@@ -472,7 +483,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 							_ = fcDoc.Set("id", fcID)
 							_ = fcDoc.Set("index", functionCallIndex)
 							_ = fcDoc.Set("function.name", fcName)
-							if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
+							if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.IsObject() {
 								_ = fcDoc.Set("function.arguments", fcArgsResult.Raw)
 							}
 							if thoughtSignature != "" {
@@ -507,7 +518,8 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 						if imagesCount == 0 {
 							_ = templateDoc.SetRaw("choices.0.delta.images", `[]`)
 						}
-						imageIndex := imagesCount
+						imageIndex := p.ImageIndex[candidateIndex]
+						p.ImageIndex[candidateIndex]++
 						imagesCount++
 						imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
 						_ = imageDoc.Set("index", imageIndex)
@@ -609,6 +621,12 @@ func buildGeminiOpenAITerminalChunkDoc(p *convertGeminiResponseToOpenAIChatParam
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
 func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+	return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON, nil)
+}
+
+// ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType allows the upstream
+// adapter to resolve inline media without changing other Gemini callers.
+func ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(originalRequestRawJSON, requestRawJSON, rawJSON []byte, mediaMIMEType func(ojson.Result) string) []byte {
 	sanitizedNameMap := geminiOpenAISanitizedToolNameMap(originalRequestRawJSON)
 	var unixTimestamp int64
 	// Initialize template with an empty choices array to support multiple candidates.
@@ -664,15 +682,17 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 			_ = choiceDoc.Set("index", candidate.Get("index").Int())
 
 			// Set finish reason.
-			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-				finishReason := strings.ToLower(finishReasonResult.String())
-				if strings.EqualFold(strings.TrimSpace(finishReasonResult.String()), "MAX_TOKENS") {
-					finishReason = "length"
-				} else if isGeminiContentFilterFinishReason(finishReasonResult.String()) {
-					finishReason = "content_filter"
+			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Type == ojson.String {
+				if rawReason := strings.TrimSpace(finishReasonResult.String()); rawReason != "" {
+					finishReason := strings.ToLower(rawReason)
+					if strings.EqualFold(rawReason, "MAX_TOKENS") {
+						finishReason = "length"
+					} else if isGeminiContentFilterFinishReason(rawReason) {
+						finishReason = "content_filter"
+					}
+					_ = choiceDoc.Set("finish_reason", finishReason)
+					_ = choiceDoc.Set("native_finish_reason", strings.ToLower(rawReason))
 				}
-				_ = choiceDoc.Set("finish_reason", finishReason)
-				_ = choiceDoc.Set("native_finish_reason", strings.ToLower(finishReasonResult.String()))
 			}
 
 			partsResult := candidate.Get("content.parts")
@@ -689,7 +709,7 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 
 				for i := 0; i < len(partsResults); i++ {
 					partResult := partsResults[i]
-					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription") {
+					if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall", "inlineData", "inline_data", "audioTranscription", "audio_transcription") {
 						lastToolCall = nil
 						continue
 					}
@@ -707,6 +727,9 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 					// Speech-to-text models (gemini-3.5-transcribe) deliver the
 					// transcript in an audioTranscription part instead of text.
 					audioTranscriptionResult := partResult.Get("audioTranscription")
+					if !audioTranscriptionResult.Exists() {
+						audioTranscriptionResult = partResult.Get("audio_transcription")
+					}
 					if audioTranscriptionResult.Exists() && !partTextResult.Exists() {
 						partTextResult = audioTranscriptionResult.Get("text")
 					}
@@ -746,7 +769,7 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 						}
 						_ = fcItemDoc.Set("id", fcID)
 						_ = fcItemDoc.Set("function.name", fcName)
-						if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
+						if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.IsObject() {
 							_ = fcItemDoc.Set("function.arguments", fcArgsResult.Raw)
 						}
 						if signature := geminiOpenAIToolThoughtSignature(thoughtSignatureResult.String()); signature != "" {
@@ -760,13 +783,24 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 							continue
 						}
 						data := inlineDataResult.Get("data").String()
-						if data != "" {
-							mimeType := inlineDataResult.Get("mimeType").String()
-							if mimeType == "" {
-								mimeType = inlineDataResult.Get("mime_type").String()
+						var mimeType string
+						if mediaMIMEType != nil {
+							data = inlineDataResult.Get("data").Str
+							mimeType = mediaMIMEType(inlineDataResult)
+							if data == "" || mimeType == "" {
+								translatorcommon.SetInlineMediaWarning(templateDoc)
+								continue
 							}
-							if mimeType == "" {
-								mimeType = "image/png"
+						}
+						if data != "" {
+							if mediaMIMEType == nil {
+								mimeType = inlineDataResult.Get("mimeType").String()
+								if mimeType == "" {
+									mimeType = inlineDataResult.Get("mime_type").String()
+								}
+								if mimeType == "" {
+									mimeType = "image/png"
+								}
 							}
 							imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 							imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)

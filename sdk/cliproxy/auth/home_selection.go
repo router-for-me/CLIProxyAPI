@@ -152,19 +152,27 @@ func (r *executionResources) Close() error {
 type HomeDispatchSelection struct {
 	Auth                       *Auth
 	Executor                   ProviderExecutor
+	ExecutorPlugin             string
 	Provider                   string
 	SelectionID                string
 	CanonicalSessionID         string
 	ParentSessionID            string
 	sessionAffinityProvider    string
+	sessionAffinityCallerScope string
 	sessionAffinityModel       string
 	lcpAffinitySessionID       string
 	lcpAccessGeneration        uint64
+	lcpRouteVersion            uint64
+	lcpRouteGrant              string
+	lcpSkipOnResultTouch       bool
+	lcpPreserveCrossAccountPin bool
 	isLCPFork                  bool
 	isLCPCompaction            bool
 	lcpNodeKind                string
+	crossAccount               bool
 	modelInfo                  *registry.ModelInfo
 	configurationUpdateSupport *bool
+	authExecutor               ProviderExecutor
 
 	authMu           sync.RWMutex
 	scope            *executionregistry.Scope
@@ -181,23 +189,33 @@ type HomeDispatchSelection struct {
 }
 
 func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispatchSelection) map[string]any {
-	if selection == nil || (selection.CanonicalSessionID == "" && selection.lcpAffinitySessionID == "") {
+	if selection == nil {
 		return base
 	}
-	meta := make(map[string]any, len(base)+9)
+	_, hasDispatchedCanonical := base[homeDispatchedCanonicalSessionIDMetadataKey]
+	if selection.CanonicalSessionID == "" && selection.lcpAffinitySessionID == "" && !selection.crossAccount && !hasDispatchedCanonical {
+		return base
+	}
+	meta := make(map[string]any, len(base)+15)
 	for k, v := range base {
 		meta[k] = v
 	}
 	if selection.CanonicalSessionID != "" {
 		meta[cliproxyexecutor.CanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
+		meta[homeDispatchedCanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
 		if selection.ParentSessionID != "" && selection.ParentSessionID != selection.CanonicalSessionID {
 			meta[cliproxyexecutor.ParentSessionIDMetadataKey] = selection.ParentSessionID
 		} else {
 			delete(meta, cliproxyexecutor.ParentSessionIDMetadataKey)
 		}
+	} else {
+		delete(meta, homeDispatchedCanonicalSessionIDMetadataKey)
 	}
 	if selection.lcpAffinitySessionID != "" {
 		meta[cliproxyexecutor.LCPAffinitySessionIDMetadataKey] = selection.lcpAffinitySessionID
+		if selection.sessionAffinityCallerScope != "" {
+			meta[cliproxyexecutor.CallerScopeMetadataKey] = selection.sessionAffinityCallerScope
+		}
 		if selection.sessionAffinityProvider != "" {
 			meta[cliproxyexecutor.SessionAffinityProviderMetadataKey] = selection.sessionAffinityProvider
 		}
@@ -208,6 +226,26 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 			meta[cliproxyexecutor.LCPAccessGenerationMetadataKey] = selection.lcpAccessGeneration
 		} else {
 			delete(meta, cliproxyexecutor.LCPAccessGenerationMetadataKey)
+		}
+		if selection.lcpRouteVersion > 0 {
+			meta[homeLCPRouteVersionMetadataKey] = selection.lcpRouteVersion
+		} else {
+			delete(meta, homeLCPRouteVersionMetadataKey)
+		}
+		if selection.lcpRouteGrant != "" {
+			meta[homeLCPRouteGrantMetadataKey] = selection.lcpRouteGrant
+		} else {
+			delete(meta, homeLCPRouteGrantMetadataKey)
+		}
+		if selection.lcpSkipOnResultTouch {
+			meta[lcpSkipOnResultTouchMetadataKey] = true
+		} else {
+			delete(meta, lcpSkipOnResultTouchMetadataKey)
+		}
+		if selection.lcpPreserveCrossAccountPin {
+			meta[homeLCPPreserveCrossAccountPinMetadataKey] = true
+		} else {
+			delete(meta, homeLCPPreserveCrossAccountPinMetadataKey)
 		}
 		if selection.isLCPFork {
 			meta[cliproxyexecutor.IsForkMetadataKey] = true
@@ -224,6 +262,9 @@ func applyHomeSelectionSessionMetadata(base map[string]any, selection *HomeDispa
 		} else {
 			delete(meta, cliproxyexecutor.NodeKindMetadataKey)
 		}
+	}
+	if selection.crossAccount {
+		meta[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 	}
 	return meta
 }

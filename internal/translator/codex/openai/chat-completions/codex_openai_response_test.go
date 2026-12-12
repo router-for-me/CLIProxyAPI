@@ -1216,3 +1216,791 @@ func TestConvertCodexResponseToOpenAI_RefusalStreamAndNonStream(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertCodexResponseToOpenAI_OverlappingMessageOutputItems(t *testing.T) {
+	ctx := context.Background()
+
+	collectContent := func(chunks [][]byte) string {
+		var param any
+		var sb strings.Builder
+		for _, chunk := range chunks {
+			for _, out := range ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param) {
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.content"); v.Exists() {
+					sb.WriteString(v.String())
+				}
+			}
+		}
+		return sb.String()
+	}
+
+	t.Run("overlapping_items_by_id_do_not_duplicate_first_item", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_a","delta":"Alpha"}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_b","delta":"Beta"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Alpha\n\nBeta" {
+			t.Fatalf("stream content = %q, want %q", got, "Alpha\n\nBeta")
+		}
+	})
+
+	t.Run("overlapping_items_preserve_unstreamed_fallback_without_duplicating_streamed_item", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_b","delta":"Beta"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Beta\n\nAlpha" {
+			t.Fatalf("stream content = %q, want %q", got, "Beta\n\nAlpha")
+		}
+	})
+
+	t.Run("overlapping_items_by_id_without_output_index_do_not_duplicate", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","item_id":"msg_a","delta":"Alpha"}`),
+			[]byte(`data: {"type":"response.output_item.added","item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.done","item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","item_id":"msg_b","delta":"Beta"}`),
+			[]byte(`data: {"type":"response.output_item.done","item":{"id":"msg_b","type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Alpha\n\nBeta" {
+			t.Fatalf("stream content = %q, want %q", got, "Alpha\n\nBeta")
+		}
+	})
+
+	t.Run("overlapping_items_by_output_index_only_do_not_duplicate", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"delta":"Alpha"}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"delta":"Beta"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Alpha\n\nBeta" {
+			t.Fatalf("stream content = %q, want %q", got, "Alpha\n\nBeta")
+		}
+	})
+
+	t.Run("added_links_id_and_output_index_across_partial_delta_and_done", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"delta":"Alpha"}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.done","item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","item_id":"msg_b","delta":"Beta"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Alpha\n\nBeta" {
+			t.Fatalf("stream content = %q, want %q", got, "Alpha\n\nBeta")
+		}
+	})
+
+	t.Run("unkeyed_delta_attributes_to_sole_open_message_item", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","delta":"Alpha"}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[{"type":"output_text","text":"Beta"}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"Alpha"}]}}`),
+		}
+		if got := collectContent(chunks); got != "Alpha\n\nBeta" {
+			t.Fatalf("stream content = %q, want %q", got, "Alpha\n\nBeta")
+		}
+	})
+
+	t.Run("response_created_resets_per_item_delta_state_across_reused_param", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"First"}`),
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_2","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Second"}]}}`),
+		}
+		if got := collectContent(chunks); got != "FirstSecond" {
+			t.Fatalf("stream content = %q, want %q", got, "FirstSecond")
+		}
+	})
+}
+
+func TestConvertCodexResponseToOpenAINonStream_MultipleSummaryTextItems(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concatenates all summary_text items", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_sum_multi","created_at":1700000000,"model":"gpt-5.4","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Step 1."},{"type":"summary_text","text":"Step 2."}]},{"type":"message","content":[{"type":"output_text","text":"Done"}]}]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String()
+		if got != "Step 1.Step 2." {
+			t.Fatalf("reasoning_content = %q, want %q; payload=%s", got, "Step 1.Step 2.", string(out))
+		}
+	})
+
+	t.Run("leading empty summary_text does not drop subsequent items", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_sum_empty","created_at":1700000000,"model":"gpt-5.4","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":""},{"type":"summary_text","text":"Step 2."}]},{"type":"message","content":[{"type":"output_text","text":"Done"}]}]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String()
+		if got != "Step 2." {
+			t.Fatalf("reasoning_content = %q, want %q; payload=%s", got, "Step 2.", string(out))
+		}
+	})
+}
+
+func TestConvertCodexResponseToOpenAI_ResponseFailedAndError(t *testing.T) {
+	ctx := context.Background()
+
+	failedJSON := []byte(`{"type":"response.failed","response":{"error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limit"}}}`)
+
+	t.Run("streaming response.failed emits OpenAI error payload", func(t *testing.T) {
+		var param any
+		chunks := ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, append([]byte("data: "), failedJSON...), &param)
+		if len(chunks) != 1 {
+			t.Fatalf("expected 1 chunk for response.failed, got %d", len(chunks))
+		}
+		if got := ojson.GetBytesNoCopy(chunks[0], "error.message").String(); got != "rate limit exceeded" {
+			t.Fatalf("error.message = %q, want %q; payload=%s", got, "rate limit exceeded", string(chunks[0]))
+		}
+		if got := ojson.GetBytesNoCopy(chunks[0], "error.type").String(); got != "rate_limit_error" {
+			t.Fatalf("error.type = %q, want %q; payload=%s", got, "rate_limit_error", string(chunks[0]))
+		}
+		if got := ojson.GetBytesNoCopy(chunks[0], "error.code").String(); got != "rate_limit" {
+			t.Fatalf("error.code = %q, want %q; payload=%s", got, "rate_limit", string(chunks[0]))
+		}
+	})
+
+	t.Run("non-stream response.failed emits OpenAI error payload", func(t *testing.T) {
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, failedJSON, nil)
+		if len(out) == 0 {
+			t.Fatalf("expected non-empty error payload for response.failed")
+		}
+		if got := ojson.GetBytesNoCopy(out, "error.message").String(); got != "rate limit exceeded" {
+			t.Fatalf("error.message = %q, want %q; payload=%s", got, "rate limit exceeded", string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "error.type").String(); got != "rate_limit_error" {
+			t.Fatalf("error.type = %q, want %q; payload=%s", got, "rate_limit_error", string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "error.code").String(); got != "rate_limit" {
+			t.Fatalf("error.code = %q, want %q; payload=%s", got, "rate_limit", string(out))
+		}
+	})
+
+	t.Run("top-level error event and missing fields use safe defaults", func(t *testing.T) {
+		topLevelErr := []byte(`{"type":"error","error":{"message":"backend boom","code":null}}`)
+		var param any
+		chunks := ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, append([]byte("data: "), topLevelErr...), &param)
+		if len(chunks) != 1 {
+			t.Fatalf("expected 1 chunk for error event, got %d", len(chunks))
+		}
+		if got := ojson.GetBytesNoCopy(chunks[0], "error.message").String(); got != "backend boom" {
+			t.Fatalf("error.message = %q, want %q; payload=%s", got, "backend boom", string(chunks[0]))
+		}
+		if got := ojson.GetBytesNoCopy(chunks[0], "error.type").String(); got != "server_error" {
+			t.Fatalf("error.type = %q, want %q; payload=%s", got, "server_error", string(chunks[0]))
+		}
+		if ojson.GetBytesNoCopy(chunks[0], "error.code").Exists() {
+			t.Fatalf("expected null error.code to be omitted; payload=%s", string(chunks[0]))
+		}
+
+		emptyFailed := []byte(`{"type":"response.failed","response":{}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, emptyFailed, nil)
+		if got := ojson.GetBytesNoCopy(out, "error.message").String(); got != "upstream response failed" {
+			t.Fatalf("error.message = %q, want %q; payload=%s", got, "upstream response failed", string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "error.type").String(); got != "server_error" {
+			t.Fatalf("error.type = %q, want %q; payload=%s", got, "server_error", string(out))
+		}
+	})
+}
+
+func TestConvertCodexResponseToOpenAI_MessagePhaseAndSeparators(t *testing.T) {
+	ctx := context.Background()
+
+	collectStream := func(chunks [][]byte) (content string, reasoning string, annotations []ojson.Result) {
+		var param any
+		var contentSB strings.Builder
+		var reasoningSB strings.Builder
+		for _, chunk := range chunks {
+			for _, out := range ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param) {
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.content"); v.Exists() {
+					contentSB.WriteString(v.String())
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.reasoning_content"); v.Exists() {
+					reasoningSB.WriteString(v.String())
+				}
+				if anns := ojson.GetBytesNoCopy(out, "choices.0.delta.annotations"); anns.IsArray() {
+					annotations = append(annotations, anns.Array()...)
+				}
+			}
+		}
+		return contentSB.String(), reasoningSB.String(), annotations
+	}
+
+	t.Run("nonstream_commentary_and_final_answer", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"gpt-5.4","output":[` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the gate first."}]},` +
+			`{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"The merge was refused by the gate."}]}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "The merge was refused by the gate." {
+			t.Fatalf("content = %q, want %q; payload=%s", got, "The merge was refused by the gate.", string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String(); got != "Checking the gate first." {
+			t.Fatalf("reasoning_content = %q, want %q; payload=%s", got, "Checking the gate first.", string(out))
+		}
+	})
+
+	t.Run("stream_commentary_and_final_answer_deltas", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"Checking the "}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"gate first."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the gate first."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"The merge was refused by the gate."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"The merge was refused by the gate."}]}}`),
+			[]byte(`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`),
+		}
+		content, reasoning, _ := collectStream(chunks)
+		if content != "The merge was refused by the gate." {
+			t.Fatalf("stream content = %q, want %q", content, "The merge was refused by the gate.")
+		}
+		if reasoning != "Checking the gate first." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoning, "Checking the gate first.")
+		}
+	})
+
+	t.Run("stream_unkeyed_commentary_and_final_answer", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_unkeyed","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","item":{"type":"message","role":"assistant","phase":"commentary"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","delta":"Checking "}`),
+			[]byte(`data: {"type":"response.output_text.delta","delta":"now."}`),
+			[]byte(`data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking now."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","item":{"type":"message","role":"assistant","phase":"final_answer"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","delta":"Final answer."}`),
+			[]byte(`data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final answer."}]}}`),
+		}
+		content, reasoning, _ := collectStream(chunks)
+		if content != "Final answer." {
+			t.Fatalf("stream content = %q, want %q", content, "Final answer.")
+		}
+		if reasoning != "Checking now." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoning, "Checking now.")
+		}
+	})
+
+	t.Run("stream_commentary_and_final_answer_done_only", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_done","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"On it."}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}}`),
+		}
+		content, reasoning, _ := collectStream(chunks)
+		if content != "Done." {
+			t.Fatalf("stream content = %q, want %q", content, "Done.")
+		}
+		if reasoning != "On it." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoning, "On it.")
+		}
+	})
+
+	t.Run("nonstream_multiple_visible_messages_separated_with_blank_line", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_multi","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First "},{"type":"output_text","text":"paragraph."}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second paragraph."}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		want := "First paragraph.\n\nSecond paragraph."
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != want {
+			t.Fatalf("content = %q, want %q; payload=%s", got, want, string(out))
+		}
+	})
+
+	t.Run("stream_multiple_visible_messages_separated_with_blank_line", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_multi_s","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"First "}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"paragraph."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"First paragraph."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"Second paragraph."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"Second paragraph."}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}}`),
+		}
+		content, reasoning, _ := collectStream(chunks)
+		want := "First paragraph.\n\nSecond paragraph."
+		if content != want {
+			t.Fatalf("stream content = %q, want %q", content, want)
+		}
+		if reasoning != "" {
+			t.Fatalf("stream reasoning_content = %q, want empty", reasoning)
+		}
+	})
+
+	t.Run("reasoning_and_commentary_separated_in_stream_and_nonstream", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_rc","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"reasoning","summary":[{"type":"summary_text","text":"Internal plan."}]},` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking files."}]},` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Running tests."}]},` +
+			`{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"All green."}]}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		wantReasoning := "Internal plan.\n\nChecking files.\n\nRunning tests."
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String(); got != wantReasoning {
+			t.Fatalf("nonstream reasoning_content = %q, want %q; payload=%s", got, wantReasoning, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "All green." {
+			t.Fatalf("nonstream content = %q, want %q; payload=%s", got, "All green.", string(out))
+		}
+
+		streamChunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_rc_s","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.reasoning_summary_text.delta","delta":"Internal plan."}`),
+			[]byte(`data: {"type":"response.reasoning_summary_text.done","text":"Internal plan."}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_c1","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_c1","delta":"Checking files."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_c1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking files."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":2,"item":{"id":"msg_c2","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":2,"item_id":"msg_c2","delta":"Running tests."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_c2","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Running tests."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":3,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":3,"item_id":"msg_f","delta":"All green."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":3,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"All green."}]}}`),
+		}
+		streamContent, streamReasoning, _ := collectStream(streamChunks)
+		if streamReasoning != wantReasoning {
+			t.Fatalf("stream reasoning_content = %q, want %q", streamReasoning, wantReasoning)
+		}
+		if streamContent != "All green." {
+			t.Fatalf("stream content = %q, want %q", streamContent, "All green.")
+		}
+	})
+
+	t.Run("citations_align_with_commentary_and_visible_message_separator", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_cit","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking ref","annotations":[{"type":"url_citation","url":"https://commentary.example","title":"Commentary","start_index":0,"end_index":8}]}]},` +
+			`{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"One."}]},` +
+			`{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"See link","annotations":[{"type":"url_citation","url":"https://final.example","title":"Final","start_index":4,"end_index":8}]}]}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.content").String(); got != "One.\n\nSee link" {
+			t.Fatalf("nonstream content = %q, want %q", got, "One.\n\nSee link")
+		}
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.annotations.#").Int(); got != 1 {
+			t.Fatalf("nonstream annotation count = %d, want 1; payload=%s", got, string(out))
+		}
+		ann := ojson.GetBytesNoCopy(out, "choices.0.message.annotations.0")
+		if ann.Get("url").String() != "https://final.example" || ann.Get("start_index").Int() != 10 || ann.Get("end_index").Int() != 14 {
+			t.Fatalf("nonstream annotation = %s, want url=https://final.example start=10 end=14", ann.Raw)
+		}
+
+		streamChunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_cit_s","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Checking ref"}`),
+			[]byte(`data: {"type":"response.output_text.annotation.added","output_index":0,"item_id":"msg_c","annotation":{"type":"url_citation","url":"https://commentary.example","title":"Commentary","start_index":0,"end_index":8}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking ref","annotations":[{"type":"url_citation","url":"https://commentary.example","title":"Commentary","start_index":0,"end_index":8}]}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"One."}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"See link","annotations":[{"type":"url_citation","url":"https://final.example","title":"Final","start_index":4,"end_index":8}]}]}}`),
+		}
+		streamContent, streamReasoning, streamAnns := collectStream(streamChunks)
+		if streamContent != "One.\n\nSee link" {
+			t.Fatalf("stream content = %q, want %q", streamContent, "One.\n\nSee link")
+		}
+		if streamReasoning != "Checking ref" {
+			t.Fatalf("stream reasoning_content = %q, want %q", streamReasoning, "Checking ref")
+		}
+		if len(streamAnns) != 1 {
+			t.Fatalf("stream annotation count = %d, want 1: %v", len(streamAnns), streamAnns)
+		}
+		if streamAnns[0].Get("url").String() != "https://final.example" || streamAnns[0].Get("start_index").Int() != 10 || streamAnns[0].Get("end_index").Int() != 14 {
+			t.Fatalf("stream annotation = %s, want url=https://final.example start=10 end=14", streamAnns[0].Raw)
+		}
+	})
+
+	t.Run("commentary_with_tool_call_keeps_content_null", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_tool","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Looking it up."}]},` +
+			`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		if c := ojson.GetBytesNoCopy(out, "choices.0.message.content"); c.Type != ojson.Null {
+			t.Fatalf("nonstream content = %s, want null; payload=%s", c.Raw, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String(); got != "Looking it up." {
+			t.Fatalf("nonstream reasoning_content = %q, want %q", got, "Looking it up.")
+		}
+		if got := ojson.GetBytesNoCopy(out, "choices.0.finish_reason").String(); got != "tool_calls" {
+			t.Fatalf("nonstream finish_reason = %q, want tool_calls", got)
+		}
+	})
+
+	t.Run("commentary_followed_by_reasoning_separated", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_cr","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},` +
+			`{"type":"reasoning","summary":[{"type":"summary_text","text":"Deeper thought."}]},` +
+			`{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}` +
+			`]}}`)
+		out := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		if got := ojson.GetBytesNoCopy(out, "choices.0.message.reasoning_content").String(); got != "Checking.\n\nDeeper thought." {
+			t.Fatalf("nonstream reasoning_content = %q, want %q", got, "Checking.\n\nDeeper thought.")
+		}
+
+		streamChunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_cr_s","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Checking."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]}}`),
+			[]byte(`data: {"type":"response.reasoning_summary_text.delta","delta":"Deeper thought."}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":2,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":2,"item_id":"msg_f","delta":"Answer."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}}`),
+		}
+		streamContent, streamReasoning, _ := collectStream(streamChunks)
+		if streamReasoning != "Checking.\n\nDeeper thought." {
+			t.Fatalf("stream reasoning_content = %q, want %q", streamReasoning, "Checking.\n\nDeeper thought.")
+		}
+		if streamContent != "Answer." {
+			t.Fatalf("stream content = %q, want %q", streamContent, "Answer.")
+		}
+	})
+
+	t.Run("empty_delta_on_commentary_preserves_done_fallback_without_content_leak", func(t *testing.T) {
+		var param any
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_ec","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":""}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Preamble."}]}}`),
+		}
+		var reasoningSB strings.Builder
+		for _, chunk := range chunks {
+			for _, out := range ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param) {
+				if ojson.GetBytesNoCopy(out, "choices.0.delta.content").Exists() {
+					t.Fatalf("unexpected content delta on commentary message: %s", string(out))
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.reasoning_content"); v.Exists() {
+					reasoningSB.WriteString(v.String())
+				}
+			}
+		}
+		if got := reasoningSB.String(); got != "Preamble." {
+			t.Fatalf("stream reasoning_content = %q, want %q", got, "Preamble.")
+		}
+	})
+
+	t.Run("overlapping_commentary_and_final_answer_items", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_ov","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Working."}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_f","delta":"Result."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Working."}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Result."}]}}`),
+		}
+		streamContent, streamReasoning, _ := collectStream(chunks)
+		if streamReasoning != "Working." {
+			t.Fatalf("stream reasoning_content = %q, want %q", streamReasoning, "Working.")
+		}
+		if streamContent != "Result." {
+			t.Fatalf("stream content = %q, want %q", streamContent, "Result.")
+		}
+	})
+
+	t.Run("bare_unkeyed_delta_then_keyed_done_does_not_duplicate", func(t *testing.T) {
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_bare","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","delta":"Hello"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}}`),
+		}
+		streamContent, _, _ := collectStream(chunks)
+		if streamContent != "Hello" {
+			t.Fatalf("stream content = %q, want %q", streamContent, "Hello")
+		}
+	})
+
+	t.Run("keyed_delta_before_done_commentary_phase_does_not_leak_to_content", func(t *testing.T) {
+		var param any
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_late_phase","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Check "}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"files."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Check files."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_f","delta":"Answer."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Answer."}]}}`),
+		}
+		var contentSB, reasoningSB strings.Builder
+		for i, chunk := range chunks {
+			outs := ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param)
+			if (i == 1 || i == 2) && len(outs) != 0 {
+				t.Fatalf("expected unknown-phase keyed delta %d to buffer, got %d chunks: %s", i, len(outs), string(outs[0]))
+			}
+			for _, out := range outs {
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.content"); v.Exists() {
+					contentSB.WriteString(v.String())
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.reasoning_content"); v.Exists() {
+					reasoningSB.WriteString(v.String())
+				}
+			}
+		}
+		if reasoningSB.String() != "Check files." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoningSB.String(), "Check files.")
+		}
+		if contentSB.String() != "Answer." {
+			t.Fatalf("stream content = %q, want %q", contentSB.String(), "Answer.")
+		}
+	})
+
+	t.Run("keyed_delta_without_added_or_done_flushes_on_completed", func(t *testing.T) {
+		var param any
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_orphan","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"Orphan."}`),
+			[]byte(`data: {"type":"response.completed","response":{"id":"resp_orphan","model":"gpt-5.4","status":"completed"}}`),
+		}
+		var emitted [][]byte
+		for _, chunk := range chunks {
+			emitted = append(emitted, ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param)...)
+		}
+		if len(emitted) != 2 {
+			t.Fatalf("expected 2 emitted chunks (flushed content + finish), got %d", len(emitted))
+		}
+		if got := ojson.GetBytesNoCopy(emitted[0], "choices.0.delta.content").String(); got != "Orphan." {
+			t.Fatalf("first chunk content = %q, want %q", got, "Orphan.")
+		}
+		if got := ojson.GetBytesNoCopy(emitted[1], "choices.0.finish_reason").String(); got != "stop" {
+			t.Fatalf("terminal chunk finish_reason = %q, want stop", got)
+		}
+	})
+
+	t.Run("keyed_delta_omitted_done_uses_completed_output_commentary_phase", func(t *testing.T) {
+		var param any
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_comp_phase","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Checking."}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_f","delta":"Final."}`),
+			[]byte(`data: {"type":"response.completed","response":{"id":"resp_comp_phase","model":"gpt-5.4","status":"completed","output":[{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final."}]}]}}`),
+		}
+		var contentSB, reasoningSB strings.Builder
+		var finishReason string
+		for _, chunk := range chunks {
+			for _, out := range ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param) {
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.content"); v.Exists() {
+					contentSB.WriteString(v.String())
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.reasoning_content"); v.Exists() {
+					reasoningSB.WriteString(v.String())
+				}
+				if fr := ojson.GetBytesNoCopy(out, "choices.0.finish_reason"); fr.Exists() && fr.Type != ojson.Null {
+					finishReason = fr.String()
+				}
+			}
+		}
+		if reasoningSB.String() != "Checking." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoningSB.String(), "Checking.")
+		}
+		if contentSB.String() != "Final." {
+			t.Fatalf("stream content = %q, want %q", contentSB.String(), "Final.")
+		}
+		if finishReason != "stop" {
+			t.Fatalf("finish_reason = %q, want stop", finishReason)
+		}
+	})
+
+	t.Run("unkeyed_added_commentary_then_keyed_delta_preserves_phase", func(t *testing.T) {
+		var param any
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_uk_added","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","item":{"type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_c","delta":"Checking."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_c","type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_f","delta":"Done."}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}}`),
+		}
+		var contentSB, reasoningSB strings.Builder
+		for i, chunk := range chunks {
+			for _, out := range ConvertCodexResponseToOpenAI(ctx, "gpt-5.4", nil, nil, chunk, &param) {
+				if i <= 3 && ojson.GetBytesNoCopy(out, "choices.0.delta.content").Exists() {
+					t.Fatalf("commentary leaked into content at step %d: %s", i, string(out))
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.content"); v.Exists() {
+					contentSB.WriteString(v.String())
+				}
+				if v := ojson.GetBytesNoCopy(out, "choices.0.delta.reasoning_content"); v.Exists() {
+					reasoningSB.WriteString(v.String())
+				}
+			}
+		}
+		if reasoningSB.String() != "Checking." {
+			t.Fatalf("stream reasoning_content = %q, want %q", reasoningSB.String(), "Checking.")
+		}
+		if contentSB.String() != "Done." {
+			t.Fatalf("stream content = %q, want %q", contentSB.String(), "Done.")
+		}
+	})
+
+	t.Run("interleaved_visible_message_deltas_group_by_message", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_interleave","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A1A2"}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}` +
+			`]}}`)
+		nonStreamOut := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		nonStreamContent := ojson.GetBytesNoCopy(nonStreamOut, "choices.0.message.content").String()
+		if nonStreamContent != "A1A2\n\nB" {
+			t.Fatalf("nonstream content = %q, want %q", nonStreamContent, "A1A2\n\nB")
+		}
+
+		chunks := [][]byte{
+			[]byte(`data: {"type":"response.created","response":{"id":"resp_interleave_s","model":"gpt-5.4"}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[]}}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_a","delta":"A1"}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_b","delta":"B"}`),
+			[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_a","delta":"A2"}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_a","type":"message","role":"assistant","content":[{"type":"output_text","text":"A1A2"}]}}`),
+			[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_b","type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}}`),
+		}
+		streamContent, _, _ := collectStream(chunks)
+		if streamContent != nonStreamContent {
+			t.Fatalf("stream content = %q, want %q", streamContent, nonStreamContent)
+		}
+	})
+
+	t.Run("annotation_before_second_message_text_aligns_after_separator", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks [][]byte
+		}{
+			{
+				name: "added_then_annotation_then_done_fallback",
+				chunks: [][]byte{
+					[]byte(`data: {"type":"response.created","response":{"id":"resp_ann_1","model":"gpt-5.4"}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"A"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.annotation.added","output_index":1,"item_id":"msg_2","annotation":{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"B","annotations":[{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}]}]}}`),
+				},
+			},
+			{
+				name: "annotation_without_added_then_done_fallback",
+				chunks: [][]byte{
+					[]byte(`data: {"type":"response.created","response":{"id":"resp_ann_2","model":"gpt-5.4"}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"A"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]}}`),
+					[]byte(`data: {"type":"response.output_text.annotation.added","output_index":1,"item_id":"msg_2","annotation":{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}}`),
+				},
+			},
+			{
+				name: "added_then_annotation_then_text_delta",
+				chunks: [][]byte{
+					[]byte(`data: {"type":"response.created","response":{"id":"resp_ann_3","model":"gpt-5.4"}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"A"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.annotation.added","output_index":1,"item_id":"msg_2","annotation":{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"B"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}}`),
+				},
+			},
+			{
+				name: "unkeyed_annotation_before_second_message_done_fallback",
+				chunks: [][]byte{
+					[]byte(`data: {"type":"response.created","response":{"id":"resp_ann_4","model":"gpt-5.4"}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"A"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]}}`),
+					[]byte(`data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}}`),
+				},
+			},
+			{
+				name: "unkeyed_annotation_before_second_message_added_and_delta",
+				chunks: [][]byte{
+					[]byte(`data: {"type":"response.created","response":{"id":"resp_ann_5","model":"gpt-5.4"}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"A"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]}}`),
+					[]byte(`data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","url":"https://b.example","title":"B","start_index":0,"end_index":1}}`),
+					[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[]}}`),
+					[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"B"}`),
+					[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}}`),
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				streamContent, _, streamAnns := collectStream(tc.chunks)
+				if streamContent != "A\n\nB" {
+					t.Fatalf("stream content = %q, want %q", streamContent, "A\n\nB")
+				}
+				if len(streamAnns) != 1 {
+					t.Fatalf("stream annotation count = %d, want 1: %v", len(streamAnns), streamAnns)
+				}
+				if streamAnns[0].Get("start_index").Int() != 3 || streamAnns[0].Get("end_index").Int() != 4 {
+					t.Fatalf("stream annotation = %s, want start_index=3 end_index=4", streamAnns[0].Raw)
+				}
+			})
+		}
+	})
+
+	t.Run("chunk_split_trailing_newlines_in_commentary_reasoning_match_unsplit", func(t *testing.T) {
+		raw := []byte(`{"type":"response.completed","response":{"id":"resp_nl","model":"gpt-5.4","status":"completed","output":[` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Note\n\n"}]},` +
+			`{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Next"}]}` +
+			`]}}`)
+		nonStreamOut := ConvertCodexResponseToOpenAINonStream(ctx, "gpt-5.4", nil, nil, raw, nil)
+		want := ojson.GetBytesNoCopy(nonStreamOut, "choices.0.message.reasoning_content").String()
+		if want != "Note\n\nNext" {
+			t.Fatalf("nonstream reasoning_content = %q, want %q", want, "Note\n\nNext")
+		}
+
+		splits := [][]string{
+			{"Note\n\n"},
+			{"Note\n", "\n"},
+			{"Note", "\n", "\n"},
+		}
+		for idx, parts := range splits {
+			chunks := [][]byte{
+				[]byte(`data: {"type":"response.created","response":{"id":"resp_nl_s","model":"gpt-5.4"}}`),
+				[]byte(`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+			}
+			for _, part := range parts {
+				chunks = append(chunks, []byte(`data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":`+string(mustJSONMarshal(t, part))+`}`))
+			}
+			chunks = append(chunks,
+				[]byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Note\n\n"}]}}`),
+				[]byte(`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"commentary","content":[]}}`),
+				[]byte(`data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_2","delta":"Next"}`),
+				[]byte(`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Next"}]}}`),
+			)
+			_, got, _ := collectStream(chunks)
+			if got != want {
+				t.Fatalf("split[%d]=%v reasoning_content = %q, want %q", idx, parts, got, want)
+			}
+		}
+	})
+}

@@ -27,4 +27,7 @@ const (
 
 	// Interactions represents the Google Interactions API format identifier.
 	Interactions = "interactions"
+
+	// GoogleUltra represents the Google AI Ultra OAuth provider identifier.
+	GoogleUltra = "google-ultra"
 )

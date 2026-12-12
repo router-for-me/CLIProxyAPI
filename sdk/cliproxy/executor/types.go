@@ -24,6 +24,15 @@ const TraceIDMetadataKey = "trace_id"
 // DisallowFreeAuthMetadataKey instructs auth selection to skip known free-tier credentials.
 const DisallowFreeAuthMetadataKey = "disallow_free_auth"
 
+// RequireImageGenerationMetadataKey marks /v1/images/* requests so auth selection
+// enforces per-credential disable-image-generation eligibility.
+const RequireImageGenerationMetadataKey = "require_image_generation"
+
+// GlobalDisableImageGenerationAllMetadataKey indicates global disable-image-generation
+// is set to true (all), restricting /v1/images/* selection to credentials that explicitly
+// override disable-image-generation to an images-enabled mode.
+const GlobalDisableImageGenerationAllMetadataKey = "global_disable_image_generation_all"
+
 // AuthSelectionModelMetadataKey overrides the model used only for auth selection.
 const AuthSelectionModelMetadataKey = "auth_selection_model"
 
@@ -96,6 +105,9 @@ const (
 	SessionAffinityProviderMetadataKey = "session_affinity_provider"
 	// SessionAffinityModelMetadataKey carries the model used during session affinity selection.
 	SessionAffinityModelMetadataKey = "session_affinity_model"
+	// CrossAccountFailoverMetadataKey indicates that the current execution attempt failed over
+	// to a different credential than the session's previously bound or attempted auth.
+	CrossAccountFailoverMetadataKey = "cross_account_failover"
 )
 
 // Request encapsulates the translated payload that will be sent to a provider executor.
@@ -215,6 +227,97 @@ type WebSocketResponseEvent struct {
 // WebSocketResponseObserver receives upstream WebSocket response events during execution.
 type WebSocketResponseObserver func(context.Context, WebSocketResponseEvent)
 
+// CompactionUsage carries token usage counters reported by a compaction hook.
+type CompactionUsage struct {
+	InputTokens     int
+	OutputTokens    int
+	TotalTokens     int
+	CachedTokens    int
+	ReasoningTokens int
+}
+
+// CompactionHookRequest describes a local Responses compaction turn for an executor hook.
+type CompactionHookRequest struct {
+	Provider             string
+	Model                string
+	BaseModel            string
+	RequestedModel       string
+	SourceFormat         string
+	Alt                  string
+	Stream               bool
+	Headers              http.Header
+	Body                 []byte
+	DefaultSummaryPrompt string
+	Metadata             map[string]any
+}
+
+// CompactionHookResponse returns a compaction hook decision.
+type CompactionHookResponse struct {
+	Handled          bool
+	SummaryPrompt    string
+	SummaryBody      []byte
+	Summary          string
+	EncryptedContent string
+	ItemID           string
+	ResponseID       string
+	Headers          http.Header
+	Usage            *CompactionUsage
+	Reject           bool
+	RejectStatusCode int
+	RejectMessage    string
+	// NestedExecution reports that the hook performed an internal host model execution,
+	// so the caller must not double-publish usage for the same summary turn.
+	NestedExecution bool
+}
+
+// CompactionSealHookRequest asks a compaction hook to seal summary text into an opaque capsule.
+type CompactionSealHookRequest struct {
+	Provider       string
+	Model          string
+	BaseModel      string
+	RequestedModel string
+	Summary        string
+	Metadata       map[string]any
+}
+
+// CompactionSealHookResponse returns a hook-sealed compaction capsule.
+type CompactionSealHookResponse struct {
+	Handled          bool
+	EncryptedContent string
+	ItemID           string
+	ResponseID       string
+}
+
+// CompactionExpandHookRequest asks a compaction hook to recognize and expand a custom compaction item.
+type CompactionExpandHookRequest struct {
+	Provider         string
+	Model            string
+	BaseModel        string
+	RequestedModel   string
+	ItemID           string
+	EncryptedContent string
+	RawItem          []byte
+	Metadata         map[string]any
+}
+
+// CompactionExpandHookResponse returns the expanded replay content for a custom compaction item.
+type CompactionExpandHookResponse struct {
+	Handled          bool
+	Summary          string
+	ReplacementItems [][]byte
+	Reject           bool
+	RejectStatusCode int
+	RejectMessage    string
+}
+
+// CompactionHooks lets plugins participate in local Responses compaction summary generation,
+// capsule sealing, and replay expansion while keeping executor routing, auth, usage, and Home intact.
+type CompactionHooks struct {
+	Compact func(context.Context, CompactionHookRequest) CompactionHookResponse
+	Seal    func(context.Context, CompactionSealHookRequest) CompactionSealHookResponse
+	Expand  func(context.Context, CompactionExpandHookRequest) CompactionExpandHookResponse
+}
+
 // Options controls execution behavior for both streaming and non-streaming calls.
 type Options struct {
 	// Stream toggles streaming mode.
@@ -229,17 +332,27 @@ type Options struct {
 	OriginalRequest []byte
 	// SourceFormat identifies the inbound schema.
 	SourceFormat sdktranslator.Format
+	// AntigravityNativeSafetyEnums identifies native AICode numeric safety categories
+	// for SDK callers providing FormatAntigravity. Set it only when the producer
+	// is known to use the AICode schema, not for Vertex or mixed-format input.
+	AntigravityNativeSafetyEnums bool
 	// ResponseFormat identifies the downstream response schema.
 	// Empty means responses should use SourceFormat for backward compatibility.
 	ResponseFormat sdktranslator.Format
 	// Metadata carries extra execution hints shared across selection and executors.
 	Metadata map[string]any
+	// WebsocketCallerScope records frontend authentication before Home dispatch updates
+	// the usage identity. An empty captured scope delegates to the forwarded credentials.
+	WebsocketCallerScope *string
 	// RequestBeforeAuthInterceptor runs before after-auth interception on bound follow-up turns.
 	RequestBeforeAuthInterceptor RequestBeforeAuthInterceptor
 	// RequestAfterAuthInterceptor runs after credential selection and before executor translation.
 	RequestAfterAuthInterceptor RequestAfterAuthInterceptor
 	// WebSocketResponseObserver receives upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
+	// CompactionHooks optionally allows plugins to take over local Responses compaction
+	// summary generation, capsule sealing, and replay expansion.
+	CompactionHooks *CompactionHooks
 	// ExecutionLifecycle owns Home-dispatched execution resources. Executors must not add it to request metadata.
 	ExecutionLifecycle ExecutionLifecycle
 	// ProxyURL overrides the credential and global proxy for this execution only.

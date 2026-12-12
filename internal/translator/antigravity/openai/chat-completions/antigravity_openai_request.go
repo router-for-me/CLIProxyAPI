@@ -1,5 +1,5 @@
 // Package openai provides request translation functionality for OpenAI to Antigravity API compatibility.
-// It converts OpenAI Chat Completions requests into Antigravity compatible JSON using gjson/sjson only.
+// It converts OpenAI Chat Completions requests into Antigravity compatible JSON using moego/ojson.
 package chat_completions
 
 import (
@@ -23,7 +23,7 @@ const antigravityFunctionThoughtSignature = "skip_thought_signature_validator"
 const antigravityOpenAIWebSearchSystemInstruction = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
 
 // ConvertOpenAIRequestToAntigravity converts an OpenAI Chat Completions request (raw JSON)
-// into a complete Antigravity request JSON. All JSON construction uses sjson and lookups use ojson.
+// into a complete Antigravity request JSON. JSON construction and lookups use moego/ojson.
 //
 // Parameters:
 //   - modelName: The name of the model to use for the request
@@ -54,8 +54,10 @@ func convertOpenAIRequestToAntigravity(modelName string, inputRawJSON []byte, st
 }
 
 func convertOpenAIRequestToAntigravityWithModelInfo(modelName string, inputRawJSON []byte, _ bool, modelInfo *registry.ModelInfo) ([]byte, error) {
-	if shouldBuildAntigravityOpenAIWebSearchRequest(modelName, inputRawJSON, modelInfo) {
-		return buildAntigravityOpenAIWebSearchRequest(modelName, inputRawJSON)
+	if searchTool, ok := selectAntigravityOpenAIWebSearchTool(inputRawJSON); ok &&
+		antigravitySupportsNativeOpenAIWebSearch(modelName, modelInfo) &&
+		allowsAntigravityOpenAIWebSearch(inputRawJSON) {
+		return buildAntigravityOpenAIWebSearchRequest(modelName, inputRawJSON, searchTool)
 	}
 	return convertOpenAIRequestToAntigravityChat(modelName, inputRawJSON)
 }
@@ -80,26 +82,51 @@ func antigravitySupportsNativeOpenAIWebSearch(model string, modelInfo *registry.
 	return modelInfo != nil && modelInfo.SupportsWebSearch
 }
 
-func hasOnlyAntigravityOpenAIWebSearchTools(payload []byte) bool {
+func selectAntigravityOpenAIWebSearchTool(payload []byte) (ojson.Result, bool) {
 	tools := ojson.GetBytesNoCopy(payload, "tools")
-	if !tools.IsArray() || len(tools.Array()) != 1 {
-		return false
+	if !tools.IsArray() {
+		return ojson.Result{}, false
 	}
-	tool := tools.Array()[0]
-	if !tool.Get("google_search").Exists() {
-		return false
+	allowed := parseAntigravityOpenAIAllowedTools(payload)
+	var searchTool ojson.Result
+	searchCount := 0
+	for _, tool := range tools.Array() {
+		hasFunction := tool.Get("type").String() == "function"
+		if hasFunction && allowed.enabled {
+			_, hasFunction = allowed.functionNames[tool.Get("function.name").String()]
+		}
+		hasCodeExec := tool.Get("code_execution").Exists()
+		if hasCodeExec && allowed.enabled {
+			_, hasCodeExec = allowed.nativeTools["code_execution"]
+		}
+		hasURLContext := tool.Get("url_context").Exists()
+		if hasURLContext && allowed.enabled {
+			_, hasURLContext = allowed.nativeTools["url_context"]
+		}
+		hasSearch := tool.Get("google_search").Exists()
+		if hasSearch && allowed.enabled {
+			_, hasSearch = allowed.nativeTools["google_search"]
+		}
+		if hasFunction || hasCodeExec || hasURLContext {
+			return ojson.Result{}, false
+		}
+		if hasSearch {
+			searchTool = tool.Get("google_search")
+			searchCount++
+			if searchCount > 1 {
+				return ojson.Result{}, false
+			}
+		}
 	}
-	if tool.Get("type").String() == "function" ||
-		tool.Get("code_execution").Exists() ||
-		tool.Get("url_context").Exists() {
-		return false
+	if searchCount != 1 {
+		return ojson.Result{}, false
 	}
-	return true
+	return searchTool, true
 }
 
 func allowsAntigravityOpenAIWebSearch(payload []byte) bool {
 	toolChoice := ojson.GetBytesNoCopy(payload, "tool_choice")
-	if !toolChoice.Exists() {
+	if !toolChoice.Exists() || toolChoice.Type == ojson.Null {
 		return true
 	}
 	if toolChoice.Type == ojson.String {
@@ -116,19 +143,23 @@ func allowsAntigravityOpenAIWebSearch(payload []byte) bool {
 	switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
 	case "", "auto", "required", "any", "google_search":
 		return true
+	case "allowed_tools":
+		allowed := parseAntigravityOpenAIAllowedTools(payload)
+		if allowed.mode != "auto" && allowed.mode != "required" && allowed.mode != "any" {
+			return false
+		}
+		_, ok := allowed.nativeTools["google_search"]
+		return ok
 	default:
 		return false
 	}
 }
 
-func shouldBuildAntigravityOpenAIWebSearchRequest(model string, payload []byte, modelInfo *registry.ModelInfo) bool {
-	return hasOnlyAntigravityOpenAIWebSearchTools(payload) &&
-		antigravitySupportsNativeOpenAIWebSearch(model, modelInfo) &&
-		allowsAntigravityOpenAIWebSearch(payload)
-}
-
-func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte) ([]byte, error) {
+func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte, sourceTool ojson.Result) ([]byte, error) {
 	chatBody, errConvert := convertOpenAIRequestToAntigravityChat(model, payload)
+	if errConvert != nil {
+		return chatBody, errConvert
+	}
 	outDoc := ojson.NewDoc(chatBody)
 	_ = outDoc.Set("requestType", "web_search")
 	_ = outDoc.Set("request.generationConfig.candidateCount", 1)
@@ -142,7 +173,7 @@ func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte) ([]byt
 	systemParts = append(systemParts, searchPartDoc.Bytes())
 	_ = outDoc.SetRawBytes("request.systemInstruction", antigravityOpenAIContent("user", systemParts))
 	googleToolDoc := ojson.NewDocString(`{"googleSearch":{"enhancedContent":{"imageSearch":{"maxResultCount":5}}}}`)
-	if sourceTool := ojson.GetBytesNoCopy(payload, "tools.0.google_search"); sourceTool.Exists() && sourceTool.IsObject() {
+	if sourceTool.Exists() && sourceTool.IsObject() {
 		for key, value := range sourceTool.Map() {
 			_ = googleToolDoc.SetRaw("googleSearch."+key, value.Raw)
 		}
@@ -153,12 +184,13 @@ func buildAntigravityOpenAIWebSearchRequest(model string, payload []byte) ([]byt
 		_ = outDoc.Delete("request.toolConfig")
 	}
 	gemini.NormalizeAntigravityRequestDoc(outDoc)
-	return outDoc.Bytes(), errConvert
+	return outDoc.Bytes(), nil
 }
 
 func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var sawToolMessage bool
 	functionNameMap := util.SanitizedFunctionNameMap(rawJSON)
 	// Base envelope (no default thinkingConfig)
 	outDoc := ojson.NewDoc([]byte(`{"project":"","request":{"contents":[]},"model":"gemini-2.5-pro"}`))
@@ -207,6 +239,9 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	} else if mct := ojson.GetBytesNoCopy(rawJSON, "max_completion_tokens"); mct.Exists() && mct.Type == ojson.Number {
 		_ = outDoc.Set("request.generationConfig.maxOutputTokens", mct.Num)
 	}
+	if stopSequences := translatorcommon.OpenAIStopSequences(ojson.GetBytesNoCopy(rawJSON, "stop")); len(stopSequences) > 0 {
+		_ = outDoc.Set("request.generationConfig.stopSequences", stopSequences)
+	}
 
 	// Map OpenAI response_format to Antigravity structured output settings.
 	if responseFormat := ojson.GetBytesNoCopy(rawJSON, "response_format"); responseFormat.Exists() {
@@ -232,31 +267,13 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	}
 
 	// Map OpenAI modalities -> Antigravity request.generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := ojson.GetBytesNoCopy(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			_ = outDoc.Set("request.generationConfig.responseModalities", responseMods)
-		}
-	}
+	common.ApplyOpenAIModalitiesToGeminiDoc(outDoc, "request.generationConfig.responseModalities", ojson.GetBytesNoCopy(rawJSON, "modalities"))
 
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into request.generationConfig.imageConfig.aspectRatio.
+	// OpenRouter/OpenAI-style image_config support (including Nano Banana 3 parameters)
 	if imgCfg := ojson.GetBytesNoCopy(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == ojson.String {
-			_ = outDoc.Set("request.generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == ojson.String {
-			_ = outDoc.Set("request.generationConfig.imageConfig.imageSize", size.Str)
-		}
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "request.generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := ojson.GetBytesNoCopy(rawJSON, "imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "request.generationConfig.imageConfig", imgCfgCamel, modelName)
 	}
 
 	// messages -> systemInstruction + contents
@@ -265,10 +282,10 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 		arr := messages.Array()
 		systemParts := make([][]byte, 0, 2)
 		contentItems := make([][]byte, 0, len(arr))
-		contentCanMergeWithToolResponse := make([]bool, 0, len(arr))
-		appendContent := func(content []byte, canMerge bool) {
-			contentItems = append(contentItems, content)
-			contentCanMergeWithToolResponse = append(contentCanMergeWithToolResponse, canMerge)
+		usedToolCallIDs := make(map[string]struct{})
+		nextToolCallSuffix := make(map[string]int)
+		appendContent := func(role string, parts [][]byte) {
+			contentItems = append(contentItems, antigravityOpenAIContent(role, parts))
 		}
 
 		hasEncounteredConversation := false
@@ -276,6 +293,11 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 			m := arr[i]
 			role := m.Get("role").String()
 			content := m.Get("content")
+			if role == "tool" {
+				// A tool message is consumed only by its preceding assistant turn.
+				sawToolMessage = true
+				continue
+			}
 
 			if (role == "system" || role == "developer") && len(arr) > 1 && !hasEncounteredConversation {
 				// system -> request.systemInstruction as a user message style
@@ -305,31 +327,31 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 							}
 						case "image_url":
 							// Only a base64 data URL can be inlined; a remote URL has no equivalent here.
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("image_url")
 							}
 						case "video_url":
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("video_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("video_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
 								drops.Drop("video_url")
 							}
 						case "file":
 							filename := item.Get("file.filename").String()
 							fileData := item.Get("file.file_data").String()
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIFileData(filename, fileData); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							} else {
-								log.Warn("Invalid file data or unknown file name extension in user message, skip")
+								log.Warn("Missing or invalid file data in user message, skip")
 								drops.Drop("file")
 							}
 						case "input_audio":
 							audioData := item.Get("input_audio.data").String()
 							if audioData != "" {
 								mimeType := antigravityOpenAIAudioMIMEType(item.Get("input_audio.format").String())
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, audioData))
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, audioData))
 							} else {
 								drops.Drop("input_audio")
 							}
@@ -339,15 +361,15 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 				// Whitespace-only text is forwarded but never keeps an emptied turn alive.
 				drops.EndTurn(translatorcommon.CountSendableGeminiParts(partItems))
 				if len(partItems) > 0 {
-					appendContent(antigravityOpenAIContent("user", partItems), role == "user")
+					appendContent("user", partItems)
 				}
 			} else if role == "assistant" {
 				hasEncounteredConversation = true
 				partItems := make([][]byte, 0, 4)
 				if reasoningContent := m.Get("reasoning_content"); reasoningContent.Type == ojson.String && reasoningContent.String() != "" {
-					part := antigravityOpenAITextPart(reasoningContent.String())
-					part, _ = ojson.SetBytes(part, "thought", true)
-					partItems = append(partItems, part)
+					partDoc := ojson.NewDocString(`{"text":"","thought":true}`)
+					_ = partDoc.Set("text", reasoningContent.String())
+					partItems = append(partItems, partDoc.Bytes())
 				}
 				if content.Type == ojson.String && content.String() != "" {
 					partItems = append(partItems, antigravityOpenAITextPart(content.String()))
@@ -359,8 +381,8 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 								partItems = append(partItems, antigravityOpenAITextPart(text))
 							}
 						case "image_url":
-							if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", item.Get("image_url.url").String()); ok {
-								partItems = append(partItems, antigravityOpenAIInlineDataPart(mimeType, data))
+							if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								partItems = append(partItems, gemini.AntigravityInlineDataPart(mimeType, data))
 							}
 						}
 					}
@@ -368,99 +390,94 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 
 				tcs := m.Get("tool_calls")
 				if tcs.IsArray() {
-					type assistantToolCall struct {
-						rawID string
-						id    string
-						name  string
-					}
-					toolCalls := make([]assistantToolCall, 0)
-					usedToolCallIDs := make(map[string]struct{})
+					var toolCalls []antigravityOpenAIAssistantToolCall
 					for _, tc := range tcs.Array() {
 						if tc.Get("type").String() != "function" {
 							continue
-						}
-						rawID := tc.Get("id").String()
-						baseID := util.SanitizeClaudeToolID(rawID)
-						functionID := baseID
-						suffix := 1
-						for {
-							if _, exists := usedToolCallIDs[functionID]; !exists {
-								usedToolCallIDs[functionID] = struct{}{}
-								break
-							}
-							functionID = fmt.Sprintf("%s_%d", baseID, suffix)
-							suffix++
 						}
 						functionName := util.MapSanitizedFunctionName(functionNameMap, tc.Get("function.name").String())
 						if functionName == "" {
 							continue
 						}
+						rawID := tc.Get("id").String()
+						if strings.TrimSpace(rawID) == "" {
+							rawID = ""
+						}
+						baseID := "call_missing"
+						if rawID != "" {
+							baseID = util.SanitizeClaudeToolID(rawID)
+						}
+						functionID := baseID
+						for {
+							if _, exists := usedToolCallIDs[functionID]; !exists {
+								usedToolCallIDs[functionID] = struct{}{}
+								break
+							}
+							nextToolCallSuffix[baseID]++
+							functionID = fmt.Sprintf("%s_%d", baseID, nextToolCallSuffix[baseID])
+						}
 						functionArgs := tc.Get("function.arguments").String()
-						partDoc := ojson.NewDoc([]byte(`{"functionCall":{"id":"","name":""}}`))
+						trimmedArgs := strings.TrimSpace(functionArgs)
+						partDoc := ojson.NewDocString(`{"functionCall":{"id":"","name":"","args":{}}}`)
 						_ = partDoc.Set("functionCall.id", functionID)
 						_ = partDoc.Set("functionCall.name", functionName)
-						if ojson.Valid(functionArgs) {
-							_ = partDoc.SetRaw("functionCall.args", functionArgs)
-						} else {
-							_ = partDoc.Set("functionCall.args.params", []byte(functionArgs))
+						if trimmedArgs != "" && trimmedArgs != "null" {
+							if ojson.Valid(trimmedArgs) && ojson.Parse(trimmedArgs).IsObject() {
+								_ = partDoc.SetRaw("functionCall.args", trimmedArgs)
+							} else {
+								_ = partDoc.Set("functionCall.args.params", functionArgs)
+							}
 						}
 						_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
 						partItems = append(partItems, partDoc.Bytes())
-						toolCalls = append(toolCalls, assistantToolCall{
+						toolCalls = append(toolCalls, antigravityOpenAIAssistantToolCall{
 							rawID: rawID,
 							id:    functionID,
 							name:  functionName,
 						})
 					}
 					if len(partItems) > 0 {
-						appendContent(antigravityOpenAIContent("model", partItems), false)
+						appendContent("model", partItems)
 					}
 
-					// Collect tool responses scoped to this assistant turn.
-					turnToolResponses := map[string]string{}
-					for j := i + 1; j < len(arr); j++ {
-						nextRole := arr[j].Get("role").String()
-						if nextRole == "assistant" {
-							break
-						}
-						if nextRole == "tool" {
-							callID := arr[j].Get("tool_call_id").String()
-							if callID != "" {
-								turnToolResponses[callID] = arr[j].Get("content").String()
-							}
-						}
-					}
-
+					responses := matchAntigravityOpenAIToolResponses(toolCalls, arr[i+1:])
 					responseParts := make([][]byte, 0, len(toolCalls))
-					for _, call := range toolCalls {
-						partDoc := ojson.NewDoc([]byte(`{"functionResponse":{"id":"","name":""}}`))
+					for index, call := range toolCalls {
+						partDoc := ojson.NewDocString(`{"functionResponse":{"id":"","name":""}}`)
 						_ = partDoc.Set("functionResponse.id", call.id)
 						_ = partDoc.Set("functionResponse.name", call.name)
-						response := turnToolResponses[call.rawID]
-						if response == "" {
-							response = "{}"
+						response := "{}"
+						var mediaParts [][]byte
+						if content := responses[index].Get("content"); content.Exists() {
+							response, mediaParts = antigravityOpenAIToolResponseContent(content)
 						}
 						// Keep it as a string instead of parsing it into JSON.
 						// Parsing it as JSON, similar to reading a JSON file with readFile, may trigger an upstream 400 error.
 						_ = partDoc.Set("functionResponse.response.result", response)
+						if len(mediaParts) > 0 {
+							_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
+						}
 						responseParts = append(responseParts, partDoc.Bytes())
 					}
 					if len(responseParts) > 0 {
-						appendContent(antigravityOpenAIContent("user", responseParts), false)
+						appendContent("user", responseParts)
 					}
 				} else if len(partItems) > 0 {
-					appendContent(antigravityOpenAIContent("model", partItems), false)
+					appendContent("model", partItems)
 				}
 			}
 		}
 		if len(systemParts) > 0 {
 			_ = outDoc.SetRawBytes("request.systemInstruction", antigravityOpenAIContent("user", systemParts))
 		}
-		contentItems = mergeAntigravityOpenAIToolResponseUserContents(contentItems, contentCanMergeWithToolResponse)
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "request.contents", contentItems)
 	}
 
 	// tools -> request.tools[].functionDeclarations + request.tools[].googleSearch/codeExecution/urlContext passthrough
+	allowed := parseAntigravityOpenAIAllowedTools(rawJSON)
+	var declaredAllowedNames []string
+	seenDeclaredAllowed := make(map[string]struct{})
+	hasAllowedNativeTools := false
 	tools := ojson.GetBytesNoCopy(rawJSON, "tools")
 	toolResults := tools.Array()
 	if tools.IsArray() && len(toolResults) > 0 {
@@ -471,12 +488,19 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 			if t.Get("type").String() == "function" {
 				fn := t.Get("function")
 				if fn.Exists() && fn.IsObject() {
+					nameResult := fn.Get("name")
+					originalName := nameResult.String()
+					if allowed.enabled {
+						if _, ok := allowed.functionNames[originalName]; !ok {
+							continue
+						}
+					}
 					fnRaw := fn.Raw
 					needDefaultSchema := false
 					if fn.Get("parameters").Exists() {
 						renamed, errRename := util.RenameKey(fnRaw, "parameters", "parametersJsonSchema")
 						if errRename != nil {
-							log.Warnf("Failed to rename parameters for tool '%s': %v", fn.Get("name").String(), errRename)
+							log.Warnf("Failed to rename parameters for tool '%s': %v", originalName, errRename)
 							needDefaultSchema = true
 						} else {
 							fnRaw = renamed
@@ -487,16 +511,14 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 					fnDoc := ojson.NewDocString(fnRaw)
 					if needDefaultSchema {
 						if errSet := fnDoc.Set("parametersJsonSchema.type", "object"); errSet != nil {
-							log.Warnf("Failed to set default schema type for tool '%s': %v", fn.Get("name").String(), errSet)
+							log.Warnf("Failed to set default schema type for tool '%s': %v", originalName, errSet)
 							continue
 						}
 						if errSet := fnDoc.SetRaw("parametersJsonSchema.properties", `{}`); errSet != nil {
-							log.Warnf("Failed to set default schema properties for tool '%s': %v", fn.Get("name").String(), errSet)
+							log.Warnf("Failed to set default schema properties for tool '%s': %v", originalName, errSet)
 							continue
 						}
 					}
-					nameResult := fn.Get("name")
-					originalName := nameResult.String()
 					mappedName := util.MapSanitizedFunctionName(functionNameMap, originalName)
 					if nameResult.Type != ojson.String || mappedName != originalName {
 						_ = fnDoc.Set("name", mappedName)
@@ -505,31 +527,44 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 						_ = fnDoc.Delete("strict")
 					}
 					functionDeclarations = append(functionDeclarations, fnDoc.Bytes())
+					if allowed.enabled {
+						if _, exists := seenDeclaredAllowed[mappedName]; !exists {
+							seenDeclaredAllowed[mappedName] = struct{}{}
+							declaredAllowedNames = append(declaredAllowedNames, mappedName)
+						}
+					}
 				}
 			}
 			if ce := t.Get("code_execution"); ce.Exists() {
-				codeToolNode := []byte(`{}`)
-				var errSet error
-				codeToolNode, errSet = ojson.SetRawBytes(codeToolNode, "codeExecution", []byte(ce.Raw))
-				if errSet != nil {
-					log.Warnf("Failed to set codeExecution tool: %v", errSet)
-					continue
+				_, allowedCodeExec := allowed.nativeTools["code_execution"]
+				if !allowed.enabled || allowedCodeExec {
+					codeToolNode := []byte(`{}`)
+					var errSet error
+					codeToolNode, errSet = ojson.SetRawBytes(codeToolNode, "codeExecution", []byte(ce.Raw))
+					if errSet != nil {
+						log.Warnf("Failed to set codeExecution tool: %v", errSet)
+						continue
+					}
+					codeExecutionNodes = append(codeExecutionNodes, codeToolNode)
 				}
-				codeExecutionNodes = append(codeExecutionNodes, codeToolNode)
 			}
 			if uc := t.Get("url_context"); uc.Exists() {
-				urlToolNode := []byte(`{}`)
-				var errSet error
-				urlToolNode, errSet = ojson.SetRawBytes(urlToolNode, "urlContext", []byte(uc.Raw))
-				if errSet != nil {
-					log.Warnf("Failed to set urlContext tool: %v", errSet)
-					continue
+				_, allowedURLContext := allowed.nativeTools["url_context"]
+				if !allowed.enabled || allowedURLContext {
+					urlToolNode := []byte(`{}`)
+					var errSet error
+					urlToolNode, errSet = ojson.SetRawBytes(urlToolNode, "urlContext", []byte(uc.Raw))
+					if errSet != nil {
+						log.Warnf("Failed to set urlContext tool: %v", errSet)
+						continue
+					}
+					urlContextNodes = append(urlContextNodes, urlToolNode)
 				}
-				urlContextNodes = append(urlContextNodes, urlToolNode)
 			}
 		}
 		deduplicated := util.DeduplicateFunctionDeclarations(translatorcommon.JoinRawArray(functionDeclarations))
 		hasFunction := len(deduplicated) > 2
+		hasAllowedNativeTools = len(codeExecutionNodes) > 0 || len(urlContextNodes) > 0
 		toolItems := make([][]byte, 0, 1+len(codeExecutionNodes)+len(urlContextNodes))
 		if hasFunction {
 			functionToolNode := []byte(`{"functionDeclarations":[]}`)
@@ -543,16 +578,26 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 		}
 	}
 
-	applyOpenAIToolChoiceToAntigravityDoc(outDoc, rawJSON, functionNameMap)
+	applyOpenAIToolChoiceToAntigravityDoc(outDoc, rawJSON, functionNameMap, allowed, declaredAllowedNames, hasAllowedNativeTools)
 	common.AttachDefaultSafetySettingsDoc(outDoc, "request.safetySettings")
 	summaryCfg := thinking.ExtractSummaryConfig(rawJSON, "openai")
 	out := thinking.ApplySummaryConfig(outDoc.Bytes(), "antigravity", summaryCfg)
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		out = gemini.SanitizeAntigravityClaudeGeminiRequestSignatures(modelName, out)
 	}
 	finalDoc := ojson.NewDoc(out)
+	mergeAntigravityOpenAIUserContents(finalDoc)
 	gemini.NormalizeAntigravityRequestDoc(finalDoc)
-	return finalDoc.Bytes(), drops.Err()
+	if errMedia := gemini.ValidateAntigravityGeminiMedia(finalDoc.Get("request")); errMedia != nil {
+		return finalDoc.Bytes(), errMedia
+	}
+	if errDrop := drops.Err(); errDrop != nil {
+		return finalDoc.Bytes(), errDrop
+	}
+	if sawToolMessage && !finalDoc.Get("request.contents.0").Exists() {
+		return finalDoc.Bytes(), &translatorcommon.UnsupportedPartError{Type: "orphaned tool message"}
+	}
+	return finalDoc.Bytes(), nil
 }
 
 func antigravityOpenAITextPart(text string) []byte {
@@ -561,53 +606,153 @@ func antigravityOpenAITextPart(text string) []byte {
 	return part
 }
 
-func antigravityOpenAIInlineDataPart(mimeType, data string) []byte {
-	partDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = partDoc.Set("inlineData.mimeType", mimeType)
-	_ = partDoc.Set("inlineData.data", data)
-	return partDoc.Bytes()
-}
-
-func mergeAntigravityOpenAIToolResponseUserContents(contents [][]byte, canMerge []bool) [][]byte {
-	if len(contents) <= 1 {
-		return contents
+// antigravityOpenAIToolResponseContent splits multimodal array tool content into
+// response text for functionResponse.response and inline media for functionResponse.parts.
+// Only array content containing at least one inlineable base64 image_url is split;
+// all other shapes preserve the plain string form.
+func antigravityOpenAIToolResponseContent(content ojson.Result) (string, [][]byte) {
+	if !content.IsArray() {
+		return content.String(), nil
 	}
-	merged := make([][]byte, 0, len(contents))
-	for i := 0; i < len(contents); i++ {
-		content := contents[i]
-		if ojson.GetBytesNoCopy(content, "role").String() != "user" ||
-			!translatorcommon.ContentHasGeminiFunctionResponse(content) {
-			merged = append(merged, content)
-			continue
-		}
-
-		j := i + 1
-		partCount := len(ojson.GetBytesNoCopy(content, "parts").Array())
-		for j < len(contents) && j < len(canMerge) && canMerge[j] {
-			partCount += len(ojson.GetBytesNoCopy(contents[j], "parts").Array())
-			j++
-		}
-		if j == i+1 {
-			merged = append(merged, content)
-			continue
-		}
-
-		parts := make([][]byte, 0, partCount)
-		for _, current := range contents[i:j] {
-			for _, part := range ojson.GetBytesNoCopy(current, "parts").Array() {
-				parts = append(parts, []byte(part.Raw))
+	var media [][]byte
+	var texts []string
+	for _, item := range content.Array() {
+		switch item.Get("type").String() {
+		case "text":
+			if text := item.Get("text").String(); text != "" {
+				texts = append(texts, text)
+			}
+		case "image_url":
+			if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+				if part := gemini.AntigravityInlineDataPart(mimeType, data); part != nil {
+					media = append(media, part)
+					continue
+				}
+			}
+			texts = append(texts, item.Raw)
+		default:
+			if item.Type == ojson.String {
+				if text := item.String(); text != "" {
+					texts = append(texts, text)
+				}
+			} else {
+				texts = append(texts, item.Raw)
 			}
 		}
-		contentDoc := ojson.NewDoc(content)
-		if errSet := contentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(parts)); errSet != nil {
-			merged = append(merged, contents[i:j]...)
-			i = j - 1
+	}
+	if len(media) == 0 {
+		return content.String(), nil
+	}
+	return strings.Join(texts, "\n"), media
+}
+
+type antigravityOpenAIAssistantToolCall struct {
+	rawID string
+	id    string
+	name  string
+}
+
+func matchAntigravityOpenAIToolResponses(calls []antigravityOpenAIAssistantToolCall, following []ojson.Result) []ojson.Result {
+	if len(calls) == 0 {
+		return nil
+	}
+	var results []ojson.Result
+	byID := make(map[string][]int)
+	for _, message := range following {
+		role := message.Get("role").String()
+		if role == "assistant" {
+			break
+		}
+		if role != "tool" {
 			continue
 		}
-		merged = append(merged, contentDoc.Bytes())
-		i = j - 1
+		id := message.Get("tool_call_id").String()
+		if strings.TrimSpace(id) == "" {
+			id = ""
+		}
+		byID[id] = append(byID[id], len(results))
+		results = append(results, message)
 	}
-	return merged
+
+	responses := make([]ojson.Result, len(calls))
+	knownIDs := make(map[string]struct{}, len(calls))
+	// Match explicit IDs first. Repeated IDs consume their results in source order.
+	for i, call := range calls {
+		if call.rawID == "" {
+			continue
+		}
+		knownIDs[call.rawID] = struct{}{}
+		if queue := byID[call.rawID]; len(queue) != 0 {
+			responses[i] = results[queue[0]]
+			byID[call.rawID] = queue[1:]
+		}
+	}
+
+	// A missing ID on either side permits positional matching, but a result
+	// with an unrelated explicit ID must never replace a named call's result.
+	var unknownIDs []int
+	for index, result := range results {
+		id := result.Get("tool_call_id").String()
+		if _, known := knownIDs[id]; !known && strings.TrimSpace(id) != "" {
+			unknownIDs = append(unknownIDs, index)
+		}
+	}
+	missingIDs := byID[""]
+	for i, call := range calls {
+		if responses[i].Exists() {
+			continue
+		}
+		switch {
+		case call.rawID == "" && len(unknownIDs) > 0 && (len(missingIDs) == 0 || unknownIDs[0] < missingIDs[0]):
+			responses[i] = results[unknownIDs[0]]
+			unknownIDs = unknownIDs[1:]
+		case len(missingIDs) > 0:
+			responses[i] = results[missingIDs[0]]
+			missingIDs = missingIDs[1:]
+		}
+	}
+	return responses
+}
+
+func mergeAntigravityOpenAIUserContents(doc *ojson.Doc) {
+	const path = "request.contents"
+	contents := doc.Get(path).Array()
+	var merged [][]byte
+	for i := 0; i < len(contents); {
+		start := i
+		i++
+		if contents[start].Get("role").String() == "user" {
+			for i < len(contents) && contents[i].Get("role").String() == "user" {
+				i++
+			}
+		}
+		if i == start+1 {
+			if merged != nil {
+				merged = append(merged, []byte(contents[start].Raw))
+			}
+			continue
+		}
+		if merged == nil {
+			merged = make([][]byte, 0, len(contents))
+			for _, content := range contents[:start] {
+				merged = append(merged, []byte(content.Raw))
+			}
+		}
+		var responses, otherParts [][]byte
+		for _, content := range contents[start:i] {
+			for _, part := range content.Get("parts").Array() {
+				if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
+					responses = append(responses, []byte(part.Raw))
+				} else {
+					otherParts = append(otherParts, []byte(part.Raw))
+				}
+			}
+		}
+		merged = append(merged, antigravityOpenAIContent("user", append(responses, otherParts...)))
+	}
+	if merged != nil {
+		translatorcommon.SetRawArrayItemsDoc(doc, path, merged)
+	}
 }
 
 func antigravityOpenAIContent(role string, parts [][]byte) []byte {
@@ -640,9 +785,85 @@ func antigravityOpenAIAudioMIMEType(format string) string {
 	}
 }
 
-func applyOpenAIToolChoiceToAntigravityDoc(outDoc *ojson.Doc, rawJSON []byte, functionNameMap map[string]string) {
+type antigravityOpenAIAllowedTools struct {
+	enabled       bool
+	mode          string
+	functionNames map[string]struct{}
+	nativeTools   map[string]struct{}
+}
+
+func parseAntigravityOpenAIAllowedTools(rawJSON []byte) antigravityOpenAIAllowedTools {
+	res := antigravityOpenAIAllowedTools{
+		mode: "auto",
+	}
 	toolChoice := ojson.GetBytesNoCopy(rawJSON, "tool_choice")
-	if !toolChoice.Exists() {
+	if toolChoice.Exists() && toolChoice.IsObject() && strings.EqualFold(strings.TrimSpace(toolChoice.Get("type").String()), "allowed_tools") {
+		res.enabled = true
+		res.functionNames = make(map[string]struct{})
+		res.nativeTools = make(map[string]struct{})
+		toolList := toolChoice.Get("allowed_tools.tools").Array()
+		if len(toolList) == 0 {
+			toolList = toolChoice.Get("tools").Array()
+		}
+		for _, t := range toolList {
+			toolType := strings.ToLower(strings.TrimSpace(t.Get("type").String()))
+			if toolType == "google_search" || t.Get("google_search").Exists() {
+				res.nativeTools["google_search"] = struct{}{}
+			}
+			if toolType == "code_execution" || t.Get("code_execution").Exists() {
+				res.nativeTools["code_execution"] = struct{}{}
+			}
+			if toolType == "url_context" || t.Get("url_context").Exists() {
+				res.nativeTools["url_context"] = struct{}{}
+			}
+			if toolType != "google_search" && toolType != "code_execution" && toolType != "url_context" {
+				fnName := strings.TrimSpace(t.Get("function.name").String())
+				if fnName == "" {
+					fnName = strings.TrimSpace(t.Get("name").String())
+				}
+				if fnName != "" {
+					res.functionNames[fnName] = struct{}{}
+				}
+			}
+		}
+		modeVal := strings.ToLower(strings.TrimSpace(toolChoice.Get("allowed_tools.mode").String()))
+		if modeVal == "" {
+			modeVal = strings.ToLower(strings.TrimSpace(toolChoice.Get("mode").String()))
+		}
+		if modeVal != "" {
+			res.mode = modeVal
+		}
+	}
+	return res
+}
+
+func applyOpenAIToolChoiceToAntigravityDoc(outDoc *ojson.Doc, rawJSON []byte, functionNameMap map[string]string, allowed antigravityOpenAIAllowedTools, declaredAllowedNames []string, hasAllowedNativeTools bool) {
+	if allowed.enabled {
+		switch allowed.mode {
+		case "none":
+			_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+		case "required", "any":
+			if len(declaredAllowedNames) > 0 {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "ANY")
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.allowedFunctionNames", declaredAllowedNames)
+			} else if !hasAllowedNativeTools {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+			}
+		case "auto":
+			if len(declaredAllowedNames) > 0 {
+				// Mode AUTO: functionDeclarations already contains only allowed tools.
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "AUTO")
+			} else if !hasAllowedNativeTools {
+				_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+			}
+		default:
+			_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", "NONE")
+		}
+		return
+	}
+
+	toolChoice := ojson.GetBytesNoCopy(rawJSON, "tool_choice")
+	if !toolChoice.Exists() || toolChoice.Type == ojson.Null {
 		return
 	}
 
@@ -661,9 +882,20 @@ func applyOpenAIToolChoiceToAntigravityDoc(outDoc *ojson.Doc, rawJSON []byte, fu
 		switch strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String())) {
 		case "none":
 			mode = "NONE"
-		case "function":
+		case "auto":
+			mode = "AUTO"
+		case "required", "any":
 			mode = "ANY"
-			allowedName = toolChoice.Get("function.name").String()
+		case "function", "tool":
+			allowedName = strings.TrimSpace(toolChoice.Get("function.name").String())
+			if allowedName == "" {
+				allowedName = strings.TrimSpace(toolChoice.Get("name").String())
+			}
+			if allowedName == "" {
+				mode = "NONE"
+			} else {
+				mode = "ANY"
+			}
 		}
 	}
 	if mode == "" {
@@ -671,7 +903,7 @@ func applyOpenAIToolChoiceToAntigravityDoc(outDoc *ojson.Doc, rawJSON []byte, fu
 	}
 
 	_ = outDoc.Set("request.toolConfig.functionCallingConfig.mode", mode)
-	if strings.TrimSpace(allowedName) != "" {
+	if allowedName != "" {
 		mappedName := util.MapSanitizedFunctionName(functionNameMap, allowedName)
 		_ = outDoc.Set("request.toolConfig.functionCallingConfig.allowedFunctionNames", []string{mappedName})
 	}

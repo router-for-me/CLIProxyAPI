@@ -62,6 +62,12 @@ type VertexCompatKey struct {
 	// Nil or a negative value means "use the global request-retry". 0 disables additional retry rounds.
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
 
+	// RequestScopedErrors configures custom classification rules for upstream errors.
+	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
+	// StreamFunctionCallArguments opts in to argument deltas on native Vertex streams.
+	StreamFunctionCallArguments bool `yaml:"stream-function-call-arguments,omitempty" json:"stream-function-call-arguments,omitempty"`
+
 	// Interactions optionally enables native Vertex Interactions API routing for this key.
 	Interactions *bool `yaml:"interactions,omitempty" json:"interactions,omitempty"`
 
@@ -89,6 +95,9 @@ type VertexCompatModel struct {
 	// DisplayName is the optional human-readable name shown in model catalogs.
 	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
 
+	// MaxContextLength overrides the context window advertised to Codex clients.
+	MaxContextLength int `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+
 	// ForceMapping rewrites upstream response model fields back to Alias.
 	ForceMapping bool `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
 
@@ -101,10 +110,11 @@ type VertexCompatModel struct {
 
 func (m VertexCompatModel) GetOpenAPI() *bool { return m.OpenAPI }
 
-func (m VertexCompatModel) GetName() string        { return m.Name }
-func (m VertexCompatModel) GetAlias() string       { return m.Alias }
-func (m VertexCompatModel) GetDisplayName() string { return m.DisplayName }
-func (m VertexCompatModel) GetForceMapping() bool  { return m.ForceMapping }
+func (m VertexCompatModel) GetName() string          { return m.Name }
+func (m VertexCompatModel) GetAlias() string         { return m.Alias }
+func (m VertexCompatModel) GetDisplayName() string   { return m.DisplayName }
+func (m VertexCompatModel) GetMaxContextLength() int { return m.MaxContextLength }
+func (m VertexCompatModel) GetForceMapping() bool    { return m.ForceMapping }
 func (m VertexCompatModel) GetThinking() *registry.ThinkingSupport {
 	return m.Thinking
 }
@@ -129,6 +139,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+		entry.RequestScopedErrors = sanitizeRequestScopedErrorRules(entry.RequestScopedErrors)
 
 		// Sanitize models: remove entries without valid model name
 		sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))

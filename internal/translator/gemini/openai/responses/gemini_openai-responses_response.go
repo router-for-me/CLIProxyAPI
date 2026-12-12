@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -114,18 +115,65 @@ func geminiResponsesTerminalState(finishReason string) (eventType, status string
 // the mime type is a supported image type; non-image mime types (e.g.
 // audio, video, PDF) must not be reported as images.
 func imageOutputFormat(mimeType string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	norm := strings.ToLower(strings.TrimSpace(mimeType))
+	if semi := strings.Index(norm, ";"); semi >= 0 {
+		norm = strings.TrimSpace(norm[:semi])
+	}
+	switch norm {
 	case "image/jpeg", "image/jpg", "jpeg", "jpg":
 		return "jpeg", true
 	case "image/webp", "webp":
 		return "webp", true
 	case "image/gif", "gif":
 		return "gif", true
+	case "image/svg+xml", "svg":
+		return "svg", true
 	case "image/png", "png", "":
 		return "png", true
 	default:
 		return "", false
 	}
+}
+
+type geminiStreamingFunction struct {
+	*translatorcommon.VertexStreamingToolCall
+	patch     *translatorcommon.ApplyPatchCallState
+	partIndex int
+}
+
+// Prefer call IDs, then part indices. Anonymous parts follow start order within each frame.
+func (st *geminiToResponsesState) streamingFunctionIndex(fc ojson.Result, partIndex int, continued map[int]bool) int {
+	if len(st.StreamingFunctions) == 0 || !fc.IsObject() {
+		return -1
+	}
+	id := strings.TrimSpace(fc.Get("id").String())
+	if id != "" {
+		for i, call := range st.StreamingFunctions {
+			if call.UpstreamID == id && call.CanContinueWith(fc) {
+				return i
+			}
+		}
+	}
+	if partIndex >= 0 {
+		for i, call := range st.StreamingFunctions {
+			if call.partIndex == partIndex && call.CanContinueWith(fc) {
+				return i
+			}
+		}
+	}
+	fallback := -1
+	for i, call := range st.StreamingFunctions {
+		if partIndex >= 0 && call.partIndex >= 0 || !call.CanContinueWith(fc) {
+			continue
+		}
+		if !continued[call.Index] {
+			return i
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+	}
+	return fallback
 }
 
 type geminiToResponsesState struct {
@@ -160,7 +208,11 @@ type geminiToResponsesState struct {
 	CompletedMessages         map[int]geminiCompletedMessageItem
 	CompletedReasoning        map[int]geminiCompletedReasoningItem
 	CompletedImages           map[int]geminiCompletedImageItem
-	LastImageHashByPart       map[int][32]byte
+	ImageHashByCandidatePart  map[[2]int][32]byte
+	SeenCandidates            map[int]bool
+	FinishedCandidates        map[int]bool
+	CandidateFinishReasons    map[int]string
+	ExpectedCandidates        int
 	SeenReasoningSignatures   map[string]bool
 	LastSemanticKind          string
 	HiddenTextSignatures      map[string][]string
@@ -181,9 +233,9 @@ type geminiToResponsesState struct {
 	RequestResolved        bool
 	ToolMapsResolved       bool
 	FunctionEvidence       map[string]*geminiFunctionCallEvidence
-	ActiveStreamingFunc    *translatorcommon.VertexStreamingToolCall
-	ActiveStreamingPatch   *translatorcommon.ApplyPatchCallState
+	StreamingFunctions     []*geminiStreamingFunction
 	HasFailedStreamingFunc bool
+	UsedCallIDs            map[string]struct{}
 
 	// web search aggregation
 	WebSearchStreamMode          bool
@@ -221,6 +273,47 @@ var responseIDCounter uint64
 // funcCallIDCounter provides a process-wide unique counter for function call identifiers.
 var funcCallIDCounter uint64
 
+func resolveGeminiResponsesFunctionCallID(fc ojson.Result, evidence *geminiFunctionCallEvidence, useEvidence bool) string {
+	if id := strings.TrimSpace(fc.Get("id").String()); id != "" {
+		return id
+	}
+	if useEvidence && evidence != nil {
+		if id := strings.TrimSpace(evidence.UpstreamID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func claimGeminiResponsesCallID(candidate string, used, reserved map[string]struct{}, fallback func() string) string {
+	id := strings.TrimSpace(candidate)
+	if id != "" && used != nil {
+		if _, exists := used[id]; exists {
+			id = ""
+		}
+	}
+	for id == "" {
+		id = fallback()
+		if used != nil {
+			if _, exists := used[id]; exists {
+				id = ""
+				continue
+			}
+		}
+		if reserved != nil {
+			if _, exists := reserved[id]; exists {
+				id = ""
+				continue
+			}
+		}
+	}
+	cloned := strings.Clone(id)
+	if used != nil {
+		used[cloned] = struct{}{}
+	}
+	return cloned
+}
+
 func pickRequestJSON(originalRequestRawJSON, requestRawJSON []byte) []byte {
 	if len(originalRequestRawJSON) > 0 && ojson.ValidBytes(originalRequestRawJSON) {
 		return originalRequestRawJSON
@@ -229,6 +322,73 @@ func pickRequestJSON(originalRequestRawJSON, requestRawJSON []byte) []byte {
 		return requestRawJSON
 	}
 	return nil
+}
+
+func extractGeminiCandidateCountFromPayload(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	r := util.ParseGJSONBytesNoCopy(raw)
+	for _, path := range []string{
+		"generationConfig.candidateCount",
+		"generation_config.candidate_count",
+		"request.generationConfig.candidateCount",
+		"request.generation_config.candidate_count",
+	} {
+		if v := r.Get(path); v.Exists() && v.Int() > 0 {
+			return int(v.Int())
+		}
+	}
+	return 0
+}
+
+func extractGeminiExpectedCandidates(requestRawJSON, originalRequestRawJSON, reqJSON []byte) int {
+	// Final upstream payload (including Antigravity request.* wrapper) is authoritative when present.
+	if cc := extractGeminiCandidateCountFromPayload(requestRawJSON); cc > 0 {
+		return cc
+	}
+	expected := 1
+	for _, raw := range [][]byte{reqJSON, originalRequestRawJSON} {
+		if len(raw) == 0 {
+			continue
+		}
+		if cc := extractGeminiCandidateCountFromPayload(raw); cc > expected {
+			expected = cc
+		}
+		r := unwrapRequestRoot(util.ParseGJSONBytesNoCopy(raw))
+		if toolsArr := r.Get("tools"); toolsArr.Exists() && toolsArr.IsArray() {
+			for _, tool := range toolsArr.Array() {
+				if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
+					if n := tool.Get("n"); n.Exists() && n.Int() > int64(expected) {
+						expected = int(n.Int())
+					}
+					break
+				}
+			}
+		}
+	}
+	return expected
+}
+
+func resolveGeminiCandidateFinishReason(byCandidate map[int]string, fallback string) string {
+	if fr := byCandidate[0]; fr != "" {
+		return fr
+	}
+	bestIdx := -1
+	bestReason := ""
+	for idx, fr := range byCandidate {
+		if fr == "" {
+			continue
+		}
+		if bestIdx < 0 || idx < bestIdx {
+			bestIdx = idx
+			bestReason = fr
+		}
+	}
+	if bestReason != "" {
+		return bestReason
+	}
+	return fallback
 }
 
 func unwrapRequestRoot(root ojson.Result) ojson.Result {
@@ -240,6 +400,69 @@ func unwrapRequestRoot(root ojson.Result) ojson.Result {
 		return req
 	}
 	return root
+}
+
+func echoOpenAIResponsesRequestFieldsDoc(doc *ojson.Doc, prefix string, req ojson.Result) {
+	if v := req.Get("instructions"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"instructions", v.String())
+	}
+	if v := req.Get("max_output_tokens"); v.Exists() && v.Type == ojson.Number {
+		_ = doc.Set(prefix+"max_output_tokens", v.Int())
+	}
+	if v := req.Get("max_tool_calls"); v.Exists() && v.Type == ojson.Number {
+		_ = doc.Set(prefix+"max_tool_calls", v.Int())
+	}
+	if v := req.Get("model"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"model", v.String())
+	}
+	if v := req.Get("parallel_tool_calls"); v.Exists() && (v.Type == ojson.True || v.Type == ojson.False) {
+		_ = doc.Set(prefix+"parallel_tool_calls", v.Bool())
+	}
+	if v := req.Get("previous_response_id"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"previous_response_id", v.String())
+	}
+	if v := req.Get("prompt_cache_key"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"prompt_cache_key", v.String())
+	}
+	if v := req.Get("reasoning"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"reasoning", v.Value())
+	}
+	if v := req.Get("safety_identifier"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"safety_identifier", v.String())
+	}
+	if v := req.Get("service_tier"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"service_tier", v.String())
+	}
+	if v := req.Get("store"); v.Exists() && (v.Type == ojson.True || v.Type == ojson.False) {
+		_ = doc.Set(prefix+"store", v.Bool())
+	}
+	if v := req.Get("temperature"); v.Exists() && v.Type == ojson.Number {
+		_ = doc.Set(prefix+"temperature", v.Float())
+	}
+	if v := req.Get("text"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"text", v.Value())
+	}
+	if v := req.Get("tool_choice"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"tool_choice", v.Value())
+	}
+	if v := req.Get("tools"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"tools", v.Value())
+	}
+	if v := req.Get("top_logprobs"); v.Exists() && v.Type == ojson.Number {
+		_ = doc.Set(prefix+"top_logprobs", v.Int())
+	}
+	if v := req.Get("top_p"); v.Exists() && v.Type == ojson.Number {
+		_ = doc.Set(prefix+"top_p", v.Float())
+	}
+	if v := req.Get("truncation"); v.Exists() && v.Type == ojson.String {
+		_ = doc.Set(prefix+"truncation", v.String())
+	}
+	if v := req.Get("user"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"user", v.Value())
+	}
+	if v := req.Get("metadata"); v.Exists() && v.Type != ojson.Null {
+		_ = doc.Set(prefix+"metadata", v.Value())
+	}
 }
 
 func unwrapGeminiResponseRoot(root ojson.Result) ojson.Result {
@@ -382,26 +605,26 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	if *param == nil {
 		reqJSON := bytes.Clone(pickRequestJSON(originalRequestRawJSON, requestRawJSON))
 		*param = &geminiToResponsesState{
-			FuncArgsBuf:             make(map[int]*strings.Builder),
-			FuncInputBuf:            make(map[int]string),
-			FuncCustom:              make(map[int]bool),
-			FuncToolSearch:          make(map[int]bool),
-			FuncNames:               make(map[int]string),
-			FuncNamespaces:          make(map[int]string),
-			FuncCallIDs:             make(map[int]string),
-			FuncDone:                make(map[int]bool),
-			DetachedReasoning:       make(map[int]geminiDetachedReasoningItem),
-			CompletedMessages:       make(map[int]geminiCompletedMessageItem),
-			CompletedReasoning:      make(map[int]geminiCompletedReasoningItem),
-			CompletedImages:         make(map[int]geminiCompletedImageItem),
-			LastImageHashByPart:     make(map[int][32]byte),
-			SeenReasoningSignatures: make(map[string]bool),
-			SanitizedNameMap:        util.SanitizedToolNameMap(originalRequestRawJSON),
-			ToolIdentityMap:         util.ResponsesToolReverseIdentityMap(reqJSON),
-			RequestJSON:             reqJSON,
-			RequestResolved:         true,
-			ToolMapsResolved:        true,
-			EmittedAnnotationCount:  make(map[int]int),
+			FuncArgsBuf:              make(map[int]*strings.Builder),
+			FuncInputBuf:             make(map[int]string),
+			FuncCustom:               make(map[int]bool),
+			FuncToolSearch:           make(map[int]bool),
+			FuncNames:                make(map[int]string),
+			FuncNamespaces:           make(map[int]string),
+			FuncCallIDs:              make(map[int]string),
+			FuncDone:                 make(map[int]bool),
+			DetachedReasoning:        make(map[int]geminiDetachedReasoningItem),
+			CompletedMessages:        make(map[int]geminiCompletedMessageItem),
+			CompletedReasoning:       make(map[int]geminiCompletedReasoningItem),
+			CompletedImages:          make(map[int]geminiCompletedImageItem),
+			ImageHashByCandidatePart: make(map[[2]int][32]byte),
+			SeenReasoningSignatures:  make(map[string]bool),
+			SanitizedNameMap:         util.SanitizedToolNameMap(originalRequestRawJSON),
+			ToolIdentityMap:          util.ResponsesToolReverseIdentityMap(reqJSON),
+			RequestJSON:              reqJSON,
+			RequestResolved:          true,
+			ToolMapsResolved:         true,
+			EmittedAnnotationCount:   make(map[int]int),
 		}
 	}
 	st := (*param).(*geminiToResponsesState)
@@ -446,8 +669,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	if st.CompletedImages == nil {
 		st.CompletedImages = make(map[int]geminiCompletedImageItem)
 	}
-	if st.LastImageHashByPart == nil {
-		st.LastImageHashByPart = make(map[int][32]byte)
+	if st.ImageHashByCandidatePart == nil {
+		st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
 	}
 	if st.SeenReasoningSignatures == nil {
 		st.SeenReasoningSignatures = make(map[string]bool)
@@ -475,7 +698,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 	}
 	done := bytes.Equal(rawJSON, []byte("[DONE]"))
 	if done {
-		if !st.Started || st.ActiveStreamingFunc != nil || st.HasFailedStreamingFunc {
+		if !st.Started || len(st.StreamingFunctions) != 0 || st.HasFailedStreamingFunc {
 			return [][]byte{}
 		}
 		if st.FinishReason == "" {
@@ -955,8 +1178,53 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 		emitLateCitations()
 	}
 
-	// Handle parts (text/thought/functionCall/inlineData)
-	if parts := root.Get("candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
+	// Track expected and observed candidates across frames for multi-candidate image streams.
+	if st.ExpectedCandidates == 0 {
+		st.ExpectedCandidates = extractGeminiExpectedCandidates(requestRawJSON, originalRequestRawJSON, reqJSON)
+	}
+
+	var primaryParts ojson.Result
+	var extraCandidates []struct {
+		candIdx int
+		cand    ojson.Result
+	}
+	if candidates := root.Get("candidates"); candidates.Exists() && candidates.IsArray() {
+		candArr := candidates.Array()
+		for pos, cand := range candArr {
+			candIdx := pos
+			if idxField := cand.Get("index"); idxField.Exists() && idxField.Type == ojson.Number {
+				candIdx = int(idxField.Int())
+			}
+			if st.SeenCandidates == nil {
+				st.SeenCandidates = make(map[int]bool)
+			}
+			st.SeenCandidates[candIdx] = true
+			if fr := cand.Get("finishReason").String(); fr != "" {
+				if st.FinishedCandidates == nil {
+					st.FinishedCandidates = make(map[int]bool)
+				}
+				st.FinishedCandidates[candIdx] = true
+				if st.CandidateFinishReasons == nil {
+					st.CandidateFinishReasons = make(map[int]string)
+				}
+				if _, exists := st.CandidateFinishReasons[candIdx]; !exists {
+					st.CandidateFinishReasons[candIdx] = strings.Clone(fr)
+				}
+			}
+			if candIdx == 0 {
+				primaryParts = cand.Get("content.parts")
+			} else {
+				extraCandidates = append(extraCandidates, struct {
+					candIdx int
+					cand    ojson.Result
+				}{candIdx: candIdx, cand: cand})
+			}
+		}
+	}
+
+	// Handle primary candidate (index 0) parts (text/thought/functionCall/inlineData)
+	if parts := primaryParts; parts.Exists() && parts.IsArray() {
+		var continued map[int]bool
 		parts.ForEach(func(partIdxInChunk, part ojson.Result) bool {
 			explicitPartIndex := -1
 			if p := part.Get("partIndex"); p.Exists() {
@@ -1023,7 +1291,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				}
 			}
 			st.StreamPartIndex = currentPartIndex
-			isStreamingFuncContinuation := functionCall.Exists() && st.ActiveStreamingFunc != nil && st.ActiveStreamingFunc.CanContinueWith(functionCall)
+			streamIndex := st.streamingFunctionIndex(functionCall, explicitPartIndex, continued)
+			isStreamingFuncContinuation := streamIndex >= 0
 			if functionCall.Exists() && !isStreamingFuncContinuation && st.PendingReasoningSignature != "" {
 				if signature == "" {
 					emitDetachedReasoning(st.PendingReasoningSignature, geminiResponsesCarrierNext, geminiResponsesCarrierFunction)
@@ -1263,14 +1532,19 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				if !isImage {
 					return true
 				}
+				imgPartIdx := int(partIdxInChunk.Int())
+				if explicitPartIndex >= 0 {
+					imgPartIdx = explicitPartIndex
+				}
+				hashKey := [2]int{0, imgPartIdx}
 				hash := sha256.Sum256([]byte(data))
-				if last, ok := st.LastImageHashByPart[currentPartIndex]; ok && last == hash {
+				if last, ok := st.ImageHashByCandidatePart[hashKey]; ok && last == hash {
 					return true
 				}
-				if st.LastImageHashByPart == nil {
-					st.LastImageHashByPart = make(map[int][32]byte)
+				if st.ImageHashByCandidatePart == nil {
+					st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
 				}
-				st.LastImageHashByPart[currentPartIndex] = hash
+				st.ImageHashByCandidatePart[hashKey] = hash
 				finalizeReasoning()
 				finalizeWebSearch()
 				if len(st.WebSearchBufferedDeltas) > 0 {
@@ -1314,11 +1588,6 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 
 				if isStreamingFuncContinuation || translatorcommon.IsVertexStreamingFunctionCall(fc) {
 					if !isStreamingFuncContinuation {
-						if st.ActiveStreamingFunc != nil {
-							st.HasFailedStreamingFunc = true
-							st.ActiveStreamingFunc = nil
-							st.ActiveStreamingPatch = nil
-						}
 						rawName := strings.Clone(strings.TrimSpace(fc.Get("name").String()))
 						if rawName == "" {
 							st.HasFailedStreamingFunc = true
@@ -1339,17 +1608,24 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 						if st.FuncArgsBuf[idx] == nil {
 							st.FuncArgsBuf[idx] = &strings.Builder{}
 						}
-						upstreamID := strings.Clone(strings.TrimSpace(fc.Get("id").String()))
-						callID := upstreamID
-						if callID == "" {
-							callID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+						if st.UsedCallIDs == nil {
+							st.UsedCallIDs = make(map[string]struct{})
 						}
+						upstreamID := strings.Clone(strings.TrimSpace(fc.Get("id").String()))
+						callID := claimGeminiResponsesCallID(upstreamID, st.UsedCallIDs, nil, func() string {
+							return fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+						})
 						st.FuncCallIDs[idx] = callID
 						st.FuncNames[idx] = name
 						st.FuncNamespaces[idx] = namespace
 						st.FuncCustom[idx] = isCustom
 						st.FuncToolSearch[idx] = isToolSearch
-						st.ActiveStreamingFunc = translatorcommon.NewVertexStreamingToolCall(rawName, name, upstreamID, callID, idx)
+						streamIndex = len(st.StreamingFunctions)
+						active := &geminiStreamingFunction{
+							VertexStreamingToolCall: translatorcommon.NewVertexStreamingToolCall(rawName, name, upstreamID, callID, idx),
+							partIndex:               explicitPartIndex,
+						}
+						st.StreamingFunctions = append(st.StreamingFunctions, active)
 
 						if isToolSearch {
 							itemID := openAIResponsesToolSearchCallItemID(callID)
@@ -1360,7 +1636,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 							out = append(out, emitEvent("response.output_item.added", itemDoc.Bytes()))
 						} else if isCustom {
 							if identity.ApplyPatch {
-								st.ActiveStreamingPatch = &translatorcommon.ApplyPatchCallState{ItemID: fmt.Sprintf("ctc_%s", callID), CallID: callID, Name: name, Namespace: namespace, OutputIndex: idx}
+								active.patch = &translatorcommon.ApplyPatchCallState{ItemID: fmt.Sprintf("ctc_%s", callID), CallID: callID, Name: name, Namespace: namespace, OutputIndex: idx}
 							}
 							itemDoc := ojson.NewDocString(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"custom_tool_call","status":"in_progress","input":"","call_id":"","name":""}}`)
 							_ = itemDoc.Set("sequence_number", nextSeq())
@@ -1380,15 +1656,25 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 						}
 					}
 
-					active := st.ActiveStreamingFunc
+					active := st.StreamingFunctions[streamIndex]
 					idx := active.Index
+					if active.partIndex < 0 {
+						active.partIndex = explicitPartIndex
+					}
+					if isStreamingFuncContinuation && len(st.StreamingFunctions) > 1 {
+						if continued == nil {
+							continued = make(map[int]bool)
+						}
+						continued[idx] = true
+					}
 					delta, fcDone := active.Assembler.PushFunctionCall(fc)
+					if fcDone || active.Assembler.Err() != nil {
+						st.StreamingFunctions = slices.Delete(st.StreamingFunctions, streamIndex, streamIndex+1)
+					}
 					if active.Assembler.Err() != nil {
 						st.HasFailedStreamingFunc = true
-						st.ActiveStreamingFunc = nil
-						if st.ActiveStreamingPatch != nil {
+						if active.patch != nil {
 							st.SetToolInputError(active.Assembler.Err())
-							st.ActiveStreamingPatch = nil
 							st.Completed = true
 							out = append(out, emitEvent("response.failed", translatorcommon.ApplyPatchFailure(st.ResponseID, nextSeq())))
 							return false
@@ -1398,8 +1684,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 					if delta != "" {
 						st.FuncArgsBuf[idx].WriteString(delta)
 						if st.FuncCustom[idx] {
-							if st.ActiveStreamingPatch != nil {
-								inputDelta, errPush := st.ActiveStreamingPatch.PushArguments(delta)
+							if active.patch != nil {
+								inputDelta, errPush := active.patch.PushArguments(delta)
 								if errPush != nil {
 									st.SetToolInputError(errPush)
 									st.Completed = true
@@ -1407,7 +1693,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 									return false
 								}
 								if inputDelta != "" {
-									out = append(out, emitEvent("response.custom_tool_call_input.delta", translatorcommon.ApplyPatchInputDelta(st.ActiveStreamingPatch, inputDelta, nextSeq())))
+									out = append(out, emitEvent("response.custom_tool_call_input.delta", translatorcommon.ApplyPatchInputDelta(active.patch, inputDelta, nextSeq())))
 								}
 							}
 						} else if !st.FuncToolSearch[idx] {
@@ -1422,7 +1708,6 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 
 					if fcDone {
 						fullArgs := active.Assembler.FullArguments()
-						st.ActiveStreamingFunc = nil
 						if st.FuncToolSearch[idx] {
 							itemStatus := "completed"
 							if fr := root.Get("candidates.0.finishReason").String(); fr != "" {
@@ -1438,8 +1723,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 							out = append(out, emitEvent("response.output_item.done", itemDoneDoc.Bytes()))
 						} else if st.FuncCustom[idx] {
 							var inputStr string
-							if st.ActiveStreamingPatch != nil {
-								tail, fullInput, errFinishArguments := st.ActiveStreamingPatch.FinishArguments("")
+							if active.patch != nil {
+								tail, fullInput, errFinishArguments := active.patch.FinishArguments("")
 								if errFinishArguments != nil {
 									st.SetToolInputError(errFinishArguments)
 									st.Completed = true
@@ -1447,7 +1732,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 									return false
 								}
 								if tail != "" {
-									out = append(out, emitEvent("response.custom_tool_call_input.delta", translatorcommon.ApplyPatchInputDelta(st.ActiveStreamingPatch, tail, nextSeq())))
+									out = append(out, emitEvent("response.custom_tool_call_input.delta", translatorcommon.ApplyPatchInputDelta(active.patch, tail, nextSeq())))
 								}
 								inputStr = fullInput
 							} else {
@@ -1455,9 +1740,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 							}
 							st.FuncInputBuf[idx] = strings.Clone(inputStr)
 							var inputDone []byte
-							if st.ActiveStreamingPatch != nil {
-								inputDone = translatorcommon.ApplyPatchInputDone(st.ActiveStreamingPatch, inputStr, nextSeq())
-								st.ActiveStreamingPatch = nil
+							if active.patch != nil {
+								inputDone = translatorcommon.ApplyPatchInputDone(active.patch, inputStr, nextSeq())
 							} else {
 								inputDoneDoc := ojson.NewDocString(`{"type":"response.custom_tool_call_input.done","sequence_number":0,"item_id":"","output_index":0,"input":""}`)
 								_ = inputDoneDoc.Set("sequence_number", nextSeq())
@@ -1502,12 +1786,6 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 					return true
 				}
 
-				if st.ActiveStreamingFunc != nil {
-					st.HasFailedStreamingFunc = true
-					st.ActiveStreamingFunc = nil
-					st.ActiveStreamingPatch = nil
-				}
-
 				evidence := geminiRecordFunctionEvidence(st, fc, explicitPartIndex, ojson.ValidBytes(rawJSON))
 				if evidence.ApplyPatch && evidence.Err != nil {
 					st.SetToolInputError(evidence.Err)
@@ -1547,19 +1825,20 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				if st.FuncArgsBuf[idx] == nil {
 					st.FuncArgsBuf[idx] = &strings.Builder{}
 				}
-				if identity.ApplyPatch || isToolSearch {
-					st.FuncCallIDs[idx] = strings.Clone(evidence.UpstreamID)
+				if st.UsedCallIDs == nil {
+					st.UsedCallIDs = make(map[string]struct{})
 				}
-				if st.FuncCallIDs[idx] == "" {
-					st.FuncCallIDs[idx] = fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
-				}
+				rawCallID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || isToolSearch)
+				st.FuncCallIDs[idx] = claimGeminiResponsesCallID(rawCallID, st.UsedCallIDs, nil, func() string {
+					return fmt.Sprintf("call_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+				})
 				st.FuncNames[idx] = name
 				st.FuncNamespaces[idx] = namespace
 				st.FuncCustom[idx] = isCustom
 				st.FuncToolSearch[idx] = isToolSearch
 
 				argsJSON := "{}"
-				if args := fc.Get("args"); args.Exists() {
+				if args := fc.Get("args"); args.Exists() && args.Type != ojson.Null && strings.TrimSpace(args.Raw) != "" {
 					argsJSON = args.Raw
 				}
 				if st.FuncArgsBuf[idx].Len() == 0 && argsJSON != "" {
@@ -1698,20 +1977,104 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 		})
 	}
 
+	// When candidateCount > 1 (e.g. n > 1 image generations), surface non-thought
+	// image parts from non-zero candidates keyed by stable candidate.index.
+	for _, extra := range extraCandidates {
+		candParts := extra.cand.Get("content.parts")
+		if !candParts.Exists() || !candParts.IsArray() {
+			continue
+		}
+		candParts.ForEach(func(partIdxInCand, part ojson.Result) bool {
+			if part.Get("thought").Bool() {
+				return true
+			}
+			inline := part.Get("inlineData")
+			if !inline.Exists() {
+				inline = part.Get("inline_data")
+			}
+			if !inline.Exists() {
+				return true
+			}
+			data := inline.Get("data").String()
+			if data == "" {
+				return true
+			}
+			mimeType := inline.Get("mimeType").String()
+			if mimeType == "" {
+				mimeType = inline.Get("mime_type").String()
+			}
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+			outFormat, isImage := imageOutputFormat(mimeType)
+			if !isImage {
+				return true
+			}
+			pIdx := int(partIdxInCand.Int())
+			if explicit := part.Get("partIndex"); explicit.Exists() {
+				pIdx = int(explicit.Int())
+			} else if explicit := part.Get("index"); explicit.Exists() {
+				pIdx = int(explicit.Int())
+			}
+			hashKey := [2]int{extra.candIdx, pIdx}
+			hash := sha256.Sum256([]byte(data))
+			if last, ok := st.ImageHashByCandidatePart[hashKey]; ok && last == hash {
+				return true
+			}
+			if st.ImageHashByCandidatePart == nil {
+				st.ImageHashByCandidatePart = make(map[[2]int][32]byte)
+			}
+			st.ImageHashByCandidatePart[hashKey] = hash
+			finalizeReasoning()
+			finalizeWebSearch()
+			if len(st.WebSearchBufferedDeltas) > 0 {
+				flushWebSearchBufferedText()
+			}
+			finalizeMessage()
+			idx := st.NextIndex
+			st.NextIndex++
+			itemID := fmt.Sprintf("ig_%s_%d", st.ResponseID, idx)
+			addedDoc := ojson.NewDocString(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"image_generation_call","status":"in_progress","output_format":"png","result":""}}`)
+			_ = addedDoc.Set("sequence_number", nextSeq())
+			_ = addedDoc.Set("output_index", idx)
+			_ = addedDoc.Set("item.id", itemID)
+			_ = addedDoc.Set("item.output_format", outFormat)
+			out = append(out, emitEvent("response.output_item.added", addedDoc.Bytes()))
+			doneDoc := ojson.NewDocString(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"","type":"image_generation_call","status":"completed","output_format":"png","result":""}}`)
+			_ = doneDoc.Set("sequence_number", nextSeq())
+			_ = doneDoc.Set("output_index", idx)
+			_ = doneDoc.Set("item.id", itemID)
+			_ = doneDoc.Set("item.output_format", outFormat)
+			_ = doneDoc.Set("item.result", data)
+			out = append(out, emitEvent("response.output_item.done", doneDoc.Bytes()))
+			if st.CompletedImages == nil {
+				st.CompletedImages = make(map[int]geminiCompletedImageItem)
+			}
+			st.CompletedImages[idx] = geminiCompletedImageItem{ID: itemID, OutputFormat: outFormat, Result: strings.Clone(data)}
+			return true
+		})
+	}
+
 	if st.Completed {
 		return out
 	}
 
-	// Preserve the first source finish, including across a usage-only tail or [DONE].
-	if fr := root.Get("candidates.0.finishReason").String(); fr != "" && st.FinishReason == "" {
-		st.FinishReason = strings.Clone(fr)
-	}
-	if st.FinishReason != "" && st.ActiveStreamingFunc == nil && !st.HasFailedStreamingFunc {
+	// Resolve finish reason deterministically (prefer primary candidate 0 to match non-stream).
+	finishReason := resolveGeminiCandidateFinishReason(st.CandidateFinishReasons, st.FinishReason)
+	if finishReason != "" && len(st.StreamingFunctions) == 0 && !st.HasFailedStreamingFunc {
 		if errIdentity := geminiPendingIdentityError(st); errIdentity != nil {
 			st.SetToolInputError(errIdentity)
 			st.Completed = true
 			return append(out, emitEvent("response.failed", translatorcommon.ApplyPatchFailure(st.ResponseID, nextSeq())))
 		}
+		requiredCandidates := st.ExpectedCandidates
+		if len(st.SeenCandidates) > requiredCandidates {
+			requiredCandidates = len(st.SeenCandidates)
+		}
+		if !done && requiredCandidates > 1 && len(st.FinishedCandidates) < requiredCandidates {
+			return out
+		}
+		st.FinishReason = finishReason
 		if !done && !hasUsage {
 			return out
 		}
@@ -1812,66 +2175,7 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 
 		if len(reqJSON) > 0 {
 			req := unwrapRequestRoot(util.ParseGJSONBytesNoCopy(reqJSON))
-			if v := req.Get("instructions"); v.Exists() {
-				_ = completedDoc.Set("response.instructions", v.String())
-			}
-			if v := req.Get("max_output_tokens"); v.Exists() {
-				_ = completedDoc.Set("response.max_output_tokens", v.Int())
-			}
-			if v := req.Get("max_tool_calls"); v.Exists() {
-				_ = completedDoc.Set("response.max_tool_calls", v.Int())
-			}
-			if v := req.Get("model"); v.Exists() {
-				_ = completedDoc.Set("response.model", v.String())
-			}
-			if v := req.Get("parallel_tool_calls"); v.Exists() {
-				_ = completedDoc.Set("response.parallel_tool_calls", v.Bool())
-			}
-			if v := req.Get("previous_response_id"); v.Exists() {
-				_ = completedDoc.Set("response.previous_response_id", v.String())
-			}
-			if v := req.Get("prompt_cache_key"); v.Exists() {
-				_ = completedDoc.Set("response.prompt_cache_key", v.String())
-			}
-			if v := req.Get("reasoning"); v.Exists() {
-				_ = completedDoc.Set("response.reasoning", v.Value())
-			}
-			if v := req.Get("safety_identifier"); v.Exists() {
-				_ = completedDoc.Set("response.safety_identifier", v.String())
-			}
-			if v := req.Get("service_tier"); v.Exists() {
-				_ = completedDoc.Set("response.service_tier", v.String())
-			}
-			if v := req.Get("store"); v.Exists() {
-				_ = completedDoc.Set("response.store", v.Bool())
-			}
-			if v := req.Get("temperature"); v.Exists() {
-				_ = completedDoc.Set("response.temperature", v.Float())
-			}
-			if v := req.Get("text"); v.Exists() {
-				_ = completedDoc.Set("response.text", v.Value())
-			}
-			if v := req.Get("tool_choice"); v.Exists() {
-				_ = completedDoc.Set("response.tool_choice", v.Value())
-			}
-			if v := req.Get("tools"); v.Exists() {
-				_ = completedDoc.Set("response.tools", v.Value())
-			}
-			if v := req.Get("top_logprobs"); v.Exists() {
-				_ = completedDoc.Set("response.top_logprobs", v.Int())
-			}
-			if v := req.Get("top_p"); v.Exists() {
-				_ = completedDoc.Set("response.top_p", v.Float())
-			}
-			if v := req.Get("truncation"); v.Exists() {
-				_ = completedDoc.Set("response.truncation", v.String())
-			}
-			if v := req.Get("user"); v.Exists() {
-				_ = completedDoc.Set("response.user", v.Value())
-			}
-			if v := req.Get("metadata"); v.Exists() {
-				_ = completedDoc.Set("response.metadata", v.Value())
-			}
+			echoOpenAIResponsesRequestFieldsDoc(completedDoc, "response.", req)
 		}
 
 		emitLateCitations()
@@ -2002,72 +2306,17 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 	_ = respDoc.Set("created_at", createdAt)
 
 	// Echo request fields when present; fallback model from response modelVersion
+	modelEchoed := false
 	if len(reqJSON) > 0 {
 		req := unwrapRequestRoot(util.ParseGJSONBytesNoCopy(reqJSON))
-		if v := req.Get("instructions"); v.Exists() {
-			_ = respDoc.Set("instructions", v.String())
-		}
-		if v := req.Get("max_output_tokens"); v.Exists() {
-			_ = respDoc.Set("max_output_tokens", v.Int())
-		}
-		if v := req.Get("max_tool_calls"); v.Exists() {
-			_ = respDoc.Set("max_tool_calls", v.Int())
-		}
-		if v := req.Get("model"); v.Exists() {
-			_ = respDoc.Set("model", v.String())
-		} else if v = root.Get("modelVersion"); v.Exists() {
+		echoOpenAIResponsesRequestFieldsDoc(respDoc, "", req)
+		v := req.Get("model")
+		modelEchoed = v.Exists() && v.Type == ojson.String
+	}
+	if !modelEchoed {
+		if v := root.Get("modelVersion"); v.Exists() && v.Type == ojson.String {
 			_ = respDoc.Set("model", v.String())
 		}
-		if v := req.Get("parallel_tool_calls"); v.Exists() {
-			_ = respDoc.Set("parallel_tool_calls", v.Bool())
-		}
-		if v := req.Get("previous_response_id"); v.Exists() {
-			_ = respDoc.Set("previous_response_id", v.String())
-		}
-		if v := req.Get("prompt_cache_key"); v.Exists() {
-			_ = respDoc.Set("prompt_cache_key", v.String())
-		}
-		if v := req.Get("reasoning"); v.Exists() {
-			_ = respDoc.Set("reasoning", v.Value())
-		}
-		if v := req.Get("safety_identifier"); v.Exists() {
-			_ = respDoc.Set("safety_identifier", v.String())
-		}
-		if v := req.Get("service_tier"); v.Exists() {
-			_ = respDoc.Set("service_tier", v.String())
-		}
-		if v := req.Get("store"); v.Exists() {
-			_ = respDoc.Set("store", v.Bool())
-		}
-		if v := req.Get("temperature"); v.Exists() {
-			_ = respDoc.Set("temperature", v.Float())
-		}
-		if v := req.Get("text"); v.Exists() {
-			_ = respDoc.Set("text", v.Value())
-		}
-		if v := req.Get("tool_choice"); v.Exists() {
-			_ = respDoc.Set("tool_choice", v.Value())
-		}
-		if v := req.Get("tools"); v.Exists() {
-			_ = respDoc.Set("tools", v.Value())
-		}
-		if v := req.Get("top_logprobs"); v.Exists() {
-			_ = respDoc.Set("top_logprobs", v.Int())
-		}
-		if v := req.Get("top_p"); v.Exists() {
-			_ = respDoc.Set("top_p", v.Float())
-		}
-		if v := req.Get("truncation"); v.Exists() {
-			_ = respDoc.Set("truncation", v.String())
-		}
-		if v := req.Get("user"); v.Exists() {
-			_ = respDoc.Set("user", v.Value())
-		}
-		if v := req.Get("metadata"); v.Exists() {
-			_ = respDoc.Set("metadata", v.Value())
-		}
-	} else if v := root.Get("modelVersion"); v.Exists() {
-		_ = respDoc.Set("model", v.String())
 	}
 
 	// Build outputs from candidates[0].content.parts
@@ -2163,7 +2412,21 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 		appendOutput(itemDoc.Bytes())
 	}
 
+	usedCallIDs := make(map[string]struct{})
+	var reservedCallIDs map[string]struct{}
 	if parts := root.Get("candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
+		parts.ForEach(func(_, p ojson.Result) bool {
+			if p.Get("thought").Bool() {
+				return true
+			}
+			if id := strings.TrimSpace(p.Get("functionCall.id").String()); id != "" {
+				if reservedCallIDs == nil {
+					reservedCallIDs = make(map[string]struct{})
+				}
+				reservedCallIDs[id] = struct{}{}
+			}
+			return true
+		})
 		parts.ForEach(func(key, p ojson.Result) bool {
 			partIdx := int(key.Int())
 			if pIdx := p.Get("partIndex"); pIdx.Exists() {
@@ -2370,14 +2633,14 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				}
 
 				args := fc.Get("args")
-				argsStr := ""
-				if args.Exists() {
+				argsStr := "{}"
+				if args.Exists() && args.Type != ojson.Null && strings.TrimSpace(args.Raw) != "" {
 					argsStr = args.Raw
 				}
-				callID := fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
-				if (identity.ApplyPatch || identity.ToolSearch) && evidence.UpstreamID != "" {
-					callID = evidence.UpstreamID
-				}
+				rawCallID := resolveGeminiResponsesFunctionCallID(fc, evidence, identity.ApplyPatch || identity.ToolSearch)
+				callID := claimGeminiResponsesCallID(rawCallID, usedCallIDs, reservedCallIDs, func() string {
+					return fmt.Sprintf("call_%x_%d", time.Now().UnixNano(), atomic.AddUint64(&funcCallIDCounter, 1))
+				})
 				var itemJSON []byte
 				if identity.ToolSearch {
 					itemJSON = buildOpenAIResponsesToolSearchCallItem(openAIResponsesToolSearchCallItemID(callID), callID, status, argsStr)
@@ -2450,6 +2713,53 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 			}
 			return true
 		})
+	}
+
+	// When candidateCount > 1 (e.g. n > 1 image generations), surface non-thought image parts
+	// from additional candidates as image_generation_call output items.
+	if candidates := root.Get("candidates"); candidates.Exists() && candidates.IsArray() {
+		candArr := candidates.Array()
+		for ci := 1; ci < len(candArr); ci++ {
+			candParts := candArr[ci].Get("content.parts")
+			if !candParts.Exists() || !candParts.IsArray() {
+				continue
+			}
+			candParts.ForEach(func(_, p ojson.Result) bool {
+				if p.Get("thought").Bool() {
+					return true
+				}
+				inline := p.Get("inlineData")
+				if !inline.Exists() {
+					inline = p.Get("inline_data")
+				}
+				if !inline.Exists() {
+					return true
+				}
+				data := inline.Get("data").String()
+				if data == "" {
+					return true
+				}
+				mimeType := inline.Get("mimeType").String()
+				if mimeType == "" {
+					mimeType = inline.Get("mime_type").String()
+				}
+				if mimeType == "" {
+					mimeType = "image/png"
+				}
+				outFormat, isImage := imageOutputFormat(mimeType)
+				if !isImage {
+					return true
+				}
+				itemDoc := ojson.NewDocString(`{"id":"","type":"image_generation_call","status":"completed","output_format":"png","result":""}`)
+				_ = itemDoc.Set("id", fmt.Sprintf("ig_%s_%d", strings.TrimPrefix(id, "resp_"), len(imageOutputs)))
+				_ = itemDoc.Set("output_format", outFormat)
+				_ = itemDoc.Set("result", data)
+				imageIndex := len(imageOutputs)
+				imageOutputs = append(imageOutputs, nonStreamImageOutput{item: itemDoc.Bytes()})
+				outputOrder = append(outputOrder, nonStreamOutputOrder{kind: "image", index: imageIndex})
+				return true
+			})
+		}
 	}
 
 	if toolInputError == nil {

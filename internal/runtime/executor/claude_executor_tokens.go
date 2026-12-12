@@ -78,7 +78,8 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	ctx = helps.WithPayloadFinalizer(ctx, finalize)
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
-	if errValidate := validateClaudeTokenCountRequest(body); errValidate != nil {
+	allowSystemRole := !isAnthropicUpstreamBase(baseURL)
+	if errValidate := validateClaudeTokenCountRequest(body, allowSystemRole); errValidate != nil {
 		return cliproxyexecutor.Response{}, errValidate
 	}
 
@@ -106,7 +107,7 @@ func newClaudeTokenCountValidationError(message string) error {
 	return claudeTokenCountValidationError{statusErr{code: http.StatusBadRequest, msg: message}}
 }
 
-func validateClaudeTokenCountRequest(body []byte) error {
+func validateClaudeTokenCountRequest(body []byte, allowSystemRole bool) error {
 	if !ojson.ValidBytes(body) {
 		return newClaudeTokenCountValidationError("invalid Claude token count request JSON")
 	}
@@ -123,7 +124,10 @@ func validateClaudeTokenCountRequest(body []byte) error {
 			return newClaudeTokenCountValidationError("Claude token count request messages must contain objects")
 		}
 		role := message.Get("role").String()
-		if role != "user" && role != "assistant" {
+		if role != "user" && role != "assistant" && (!allowSystemRole || role != "system") {
+			if allowSystemRole {
+				return newClaudeTokenCountValidationError("Claude token count request message role must be user, assistant, or system")
+			}
 			return newClaudeTokenCountValidationError("Claude token count request message role must be user or assistant")
 		}
 		content := message.Get("content")
@@ -172,7 +176,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	ctx = e.pinResponsesSystemItemPlacement(ctx, auth, from, upstreamModel, initialPolicy, initialSettings)
 	claudeSessionID := ""
 	if fp.ProfileClaudeCodeCLI {
-		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequest(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata)
+		claudeSessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, auth, apiKey, opts.Metadata, req.Metadata)
 	}
 	webSearchSessionKey, webSearchTTL, _ := e.claudeWebSearchResultCacheScope(ctx, auth, from, req, opts, originalPayload)
 	ctx = helps.WithClaudeWebSearchResultRestore(ctx, webSearchSessionKey, webSearchTTL)
@@ -213,7 +217,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 				return cliproxyexecutor.Response{}, errSystem
 			}
 		}
-		relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, settings.strictMode, explicitCacheMode, !policy.OAuth)
+		relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, settings.strictMode, explicitCacheMode, !policy.OAuth, settings.callerSystemAsReminder)
 		if matcher := settings.buildSensitiveWordMatcher(); matcher != nil {
 			helps.ObfuscateSensitiveWordsDoc(doc, matcher)
 		}
@@ -226,6 +230,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	if !explicitCacheMode {
 		normalizeCacheControlTTLDoc(doc)
 	}
+	normalizeCacheControlScopeDoc(doc)
 
 	if fp.MCPAlias && cloaked {
 		mcpAliases := resolveClaudeMCPAliasOptions(ctx, opts.Metadata, req.Metadata)

@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
@@ -268,12 +269,12 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 		}
 		return nil, reserveAntigravityReasoningReplayAbsentLocked(key, now), false, nil
 	}
-	entry.Timestamp = now
-	antigravityReasoningReplayEntries[key] = entry
 	snapshot := AntigravityReasoningReplaySnapshot{loaded: true, found: true, revision: entry.Revision, branch: entry.Branch, evictionEpoch: antigravityReasoningReplayEvictionEpoch}
 	if entry.Deleted || len(entry.Items) == 0 {
 		return nil, snapshot, false, nil
 	}
+	entry.Timestamp = now
+	antigravityReasoningReplayEntries[key] = entry
 	snapshot.items = cloneAntigravityReasoningReplayItems(entry.Items)
 	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
 }
@@ -607,22 +608,23 @@ func antigravityReasoningReplayKVKey(modelName, sessionKey string) string {
 }
 
 func normalizeAntigravityReasoningReplayItems(items [][]byte) ([][]byte, bool) {
-	if len(items) > AntigravityReasoningReplayCacheMaxItemsPerEntry {
+	if len(items) == 0 || len(items) > AntigravityReasoningReplayCacheMaxItemsPerEntry {
 		return nil, false
 	}
 	normalized := make([][]byte, 0, len(items))
 	totalBytes := 0
 	for _, item := range items {
 		normalizedItem, ok := normalizeAntigravityReasoningReplayItem(item)
-		if ok {
-			totalBytes += len(normalizedItem)
-			if totalBytes > AntigravityReasoningReplayCacheMaxBytesPerEntry {
-				return nil, false
-			}
-			normalized = append(normalized, normalizedItem)
+		if !ok {
+			return nil, false
 		}
+		totalBytes += len(normalizedItem)
+		if totalBytes > AntigravityReasoningReplayCacheMaxBytesPerEntry {
+			return nil, false
+		}
+		normalized = append(normalized, normalizedItem)
 	}
-	return normalized, len(normalized) > 0
+	return normalized, true
 }
 
 func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
@@ -642,7 +644,7 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult ojson.Result) ([]
 	if sig == "" {
 		sig = strings.TrimSpace(itemResult.Get("thought_signature").String())
 	}
-	if sig == "" || sig == "skip_thought_signature_validator" || len(sig) < minAntigravityThoughtSignatureReplayLen {
+	if sig == "" || internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(sig)) || len(sig) < minAntigravityThoughtSignatureReplayLen {
 		return nil, false
 	}
 	doc := ojson.NewDocString(`{"type":"thought_signature"}`)
@@ -664,6 +666,9 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult ojson.Result) ([]
 	}
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
+	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
 	}
 	return doc.Bytes(), true
 }
@@ -703,7 +708,7 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult ojson.Result) ([]
 		_ = doc.SetRaw("args", args.Raw)
 	}
 	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
-	if sig != "" && sig != "skip_thought_signature_validator" {
+	if sig != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(sig)) {
 		_ = doc.Set("thoughtSignature", sig)
 	}
 	if contentIndex := itemResult.Get("contentIndex"); contentIndex.Type == ojson.Number {
@@ -717,6 +722,9 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult ojson.Result) ([]
 	}
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
+	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
 	}
 	return doc.Bytes(), true
 }

@@ -26,7 +26,7 @@ func extractResponseModelEvent(payload []byte, provider string) (model string, t
 		return extractCodexResponseModelEvent(payload)
 	case "claude":
 		return extractClaudeResponseModelEvent(data)
-	case "gemini", "gemini-interactions", "vertex", "aistudio", "antigravity":
+	case "gemini", "gemini-interactions", "google-ultra", "vertex", "aistudio", "antigravity":
 		return extractGeminiResponseModelEvent(data)
 	default:
 		return extractGenericResponseModelEvent(data)
@@ -147,7 +147,7 @@ func extractGeminiResponseModelEvent(data []byte) (model string, terminal bool) 
 	if !cand.Exists() {
 		cand = ojson.GetBytesNoCopy(data, "response.candidates.0.finishReason")
 	}
-	terminal = cand.Exists() && cand.String() != ""
+	terminal = cand.Exists() && cand.String() != "" && !IsNonTerminalAntigravityFinishReason(cand.String())
 	if !terminal {
 		objectType := ojson.GetBytesNoCopy(data, "object").String()
 		finishReason := ojson.GetBytesNoCopy(data, "choices.0.finish_reason").String()

@@ -81,6 +81,19 @@ func TestIssue7000AntigravityAliasesPreserveOtherFieldsAndToolChoice(t *testing.
 							t.Errorf("%s = %q, want %q", path, got, want)
 						}
 					}
+					if systemKey == "systemInstruction" {
+						if got := request.Get("systemInstruction.role").String(); got != "user" {
+							t.Errorf("systemInstruction.role = %q, want user", got)
+						}
+						if got := request.Get("systemInstruction.parts.#").Int(); got != 1 {
+							t.Errorf("systemInstruction.parts.# = %d, want 1", got)
+						}
+						if got := request.Get("systemInstruction.parts.0.text").String(); !strings.HasPrefix(got, "keep system\n\n") {
+							t.Errorf("systemInstruction.parts.0.text = %q, want prefix %q", got, "keep system\n\n")
+						}
+					} else if got := request.Get(systemKey + ".parts.0.text").String(); got != "keep system" {
+						t.Errorf("%s.parts.0.text = %q, want %q", systemKey, got, "keep system")
+					}
 					for _, configKey := range []string{"generationConfig", "generation_config"} {
 						for _, key := range []string{"responseSchema", "responseJsonSchema", "response_schema", "response_json_schema", "responseMimeType", "response_mime_type"} {
 							if request.Get(configKey + "." + key).Exists() {
@@ -128,10 +141,13 @@ func TestIssue7000AntigravityModelAndPlainRequestBoundaries(t *testing.T) {
 		{"claude-opus-5-5-reasoning", true}, {"claude-sonnet-5-5(high)", true},
 		{"claude-opus-5-5-20261001", true}, {"claude-sonnet-5-5[1m]", true},
 		{"claude-opus-5-5-20261001[1m](high)", true}, {"claude-opus-5-5-max-20261001[1m](max)", true},
+		{"claude-fable-5", true}, {"claude-fable-5-1", true}, {"claude-fable-5-2", true},
+		{"claude-fable-5-1[1m](high)", true},
 		{"claude-opus-5-5-custom", false},
 		{"claude-opus-5-50-high", false}, {"claude-sonnet-5-50", false},
 		{"claude-opus-4-6", false}, {"claude-haiku-5-5", false},
 		{"gemini-3.8-flash-high", false}, {"other/claude-opus-5-5-high", false},
+		{"other/claude-fable-5-1", false}, {"claude-fable-", false}, {"claude-fable", false},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			payload := []byte(`{"request":{"generationConfig":{"responseSchema":{"type":"object","properties":{"title":{"type":"string"}}},"responseMimeType":"application/json"}}}`)

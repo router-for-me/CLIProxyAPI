@@ -60,9 +60,17 @@ type CooldownStateRecord struct {
 	// cooldown that is not an auth/grant failure (e.g. 403 VALIDATION_REQUIRED), so a
 	// subsequent OAuth token refresh only clears auth/grant retry windows.
 	NonAuthCredentialRetryAfter time.Time `json:"non_auth_credential_retry_after,omitempty"`
+	// AuthCredentialRebindUntil persists the deadline of any refresh-clearable
+	// auth/grant credential cooldown (e.g. 401/invalid_grant) that triggers
+	// session-affinity rebinding even when overlapped by a longer transient 5xx.
+	AuthCredentialRebindUntil time.Time `json:"auth_credential_rebind_until,omitempty"`
 	// NonAuthCredentialLastError persists the underlying non-auth credential error
 	// paired with NonAuthCredentialRetryAfter so it survives a subsequent 401 and restart.
 	NonAuthCredentialLastError *Error `json:"non_auth_credential_last_error,omitempty"`
+	// NonAuthCredentialRebindUntil persists the deadline of any non-refresh-clearable
+	// credential cooldown that triggers session-affinity rebinding (e.g. 403/402/404)
+	// independently from NonAuthCredentialRetryAfter when overlapped by a longer transient 5xx.
+	NonAuthCredentialRebindUntil time.Time `json:"non_auth_credential_rebind_until,omitempty"`
 	// NonAuthCredentialRetryEvaluated marks records produced by provenance-aware versions so
 	// a zero NonAuthCredentialRetryAfter means "explicitly no non-auth layer" rather than legacy unknown.
 	NonAuthCredentialRetryEvaluated bool `json:"non_auth_credential_retry_evaluated,omitempty"`
@@ -79,6 +87,26 @@ type CooldownStateRecord struct {
 	// IndependentNonQuotaCooldownUntil persists NonQuotaCooldownUntil for
 	// IndependentState beneath a credential_quota wrap.
 	IndependentNonQuotaCooldownUntil time.Time `json:"independent_non_quota_cooldown_until,omitempty"`
+	// NonCapacityCooldownUntil persists the deadline of any active non-quota
+	// cooldown layer other than non-forced 503 capacity exhaustion so a
+	// subsequent capacity 503 cannot mask it across restarts.
+	NonCapacityCooldownUntil time.Time `json:"non_capacity_cooldown_until,omitempty"`
+	// IndependentNonCapacityCooldownUntil persists NonCapacityCooldownUntil for
+	// IndependentState beneath a credential_quota wrap.
+	IndependentNonCapacityCooldownUntil time.Time `json:"independent_non_capacity_cooldown_until,omitempty"`
+	// NonAuthNonQuotaCooldownUntil persists the deadline of any active model
+	// non-quota cooldown layer that is not refresh-clearable (e.g. 404/403/503)
+	// so stripping a stale 401 after refresh preserves it.
+	NonAuthNonQuotaCooldownUntil time.Time `json:"non_auth_non_quota_cooldown_until,omitempty"`
+	// IndependentNonAuthNonQuotaCooldownUntil persists NonAuthNonQuotaCooldownUntil
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonAuthNonQuotaCooldownUntil time.Time `json:"independent_non_auth_non_quota_cooldown_until,omitempty"`
+	// NonAuthNonCapacityCooldownUntil persists the non-capacity counterpart of
+	// NonAuthNonQuotaCooldownUntil.
+	NonAuthNonCapacityCooldownUntil time.Time `json:"non_auth_non_capacity_cooldown_until,omitempty"`
+	// IndependentNonAuthNonCapacityCooldownUntil persists NonAuthNonCapacityCooldownUntil
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonAuthNonCapacityCooldownUntil time.Time `json:"independent_non_auth_non_capacity_cooldown_until,omitempty"`
 }
 
 // CooldownStateStore persists runtime cooldown state independently from auth tokens.
