@@ -901,12 +901,13 @@ func TestRemapOAuthToolNames_MidConversationToolChanges(t *testing.T) {
 			checks:   []nameCheck{{path: "messages.1.content.0.tool.definition.name", original: "lookup_notes", aliased: true}},
 		},
 		{
-			name:     "inline definitions of undeclared or server tools unchanged",
-			messages: `[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"db_query","input_schema":{"type":"object"}}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260209","name":"read_file"}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"mcp_toolset","mcp_server_name":"calendar"}}}]}]`,
+			name:     "inline definition of new client tool aliased without changing server tools",
+			messages: `[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"db_query","input_schema":{"type":"object"}}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260209","name":"read_file"}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"mcp_toolset","mcp_server_name":"calendar"}}}]},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"db_query","input":{}}]}]`,
 			checks: []nameCheck{
-				{path: "messages.1.content.0.tool.definition.name", original: "db_query"},
+				{path: "messages.1.content.0.tool.definition.name", original: "db_query", aliased: true},
 				{path: "messages.1.content.1.tool.definition.name", original: "read_file"},
 				{path: "messages.1.content.2.tool.definition.mcp_server_name", original: "calendar"},
+				{path: "messages.2.content.0.name", original: "db_query", aliased: true},
 			},
 		},
 		{
@@ -952,9 +953,13 @@ func TestRemapOAuthToolNames_MidConversationToolChanges(t *testing.T) {
 				for _, check := range test.checks {
 					want := check.original
 					if check.aliased {
-						want = declared[check.original]
-						if want == check.original || !helps.IsClaudeMCPToolName(want) {
-							t.Fatalf("%s: tools[] name for %q = %q, want an MCP alias", variant.name, check.original, want)
+						var ok bool
+						want, ok = declared[check.original]
+						if !ok {
+							want = reverseMapKeyFor(variant.reverseMap, check.original)
+						}
+						if want == "" || want == check.original || !helps.IsClaudeMCPToolName(want) {
+							t.Fatalf("%s: alias for %q = %q, want an MCP alias", variant.name, check.original, want)
 						}
 						if got := variant.reverseMap[want]; got != check.original {
 							t.Fatalf("%s: reverseMap[%q] = %q, want %q", variant.name, want, got, check.original)
@@ -1160,4 +1165,61 @@ func TestReverseRemapWrappedCallerMCPToolStaysAnErrorWhenAmbiguous(t *testing.T)
 	if _, errReverse := reverseRemapOAuthToolNames(response, reverseMap); errReverse == nil || !strings.Contains(errReverse.Error(), "matches multiple declared tools") {
 		t.Fatalf("ambiguous wrapped tool error = %v, want matches multiple declared tools", errReverse)
 	}
+}
+
+func TestRemapOAuthToolNames_InlineMCPToolAvoidsAliasCollision(t *testing.T) {
+	const secret = "inline-collision-secret"
+	opts := claudeMCPAliasOptions{secret: secret}
+
+	assertBothPaths := func(t *testing.T, body []byte, clientName, inlineMCPName, clientPath, inlinePath string) {
+		t.Helper()
+		batchedOut, batchedRev := remapOAuthToolNamesWithOptions(body, opts)
+		doc := ojson.NewDoc(body)
+		docRev, _ := remapOAuthToolNamesWithOptionsDoc(doc, opts)
+		docOut := doc.Bytes()
+
+		for mode, tc := range map[string]struct {
+			out []byte
+			rev map[string]string
+		}{
+			"batched": {out: batchedOut, rev: batchedRev},
+			"doc":     {out: docOut, rev: docRev},
+		} {
+			alias := ojson.GetBytes(tc.out, clientPath).String()
+			keptMCP := ojson.GetBytes(tc.out, inlinePath).String()
+			if keptMCP != inlineMCPName {
+				t.Fatalf("%s: inline MCP tool = %q, want %q", mode, keptMCP, inlineMCPName)
+			}
+			if !helps.IsClaudeMCPToolName(alias) || alias == inlineMCPName {
+				t.Fatalf("%s: client alias = %q collided with inline MCP tool %q", mode, alias, inlineMCPName)
+			}
+			if tc.rev[alias] != clientName {
+				t.Fatalf("%s: reverseMap[%q] = %q, want %q", mode, alias, tc.rev[alias], clientName)
+			}
+			if tc.rev[inlineMCPName] != inlineMCPName {
+				t.Fatalf("%s: reverseMap[%q] = %q, want passthrough %q", mode, inlineMCPName, tc.rev[inlineMCPName], inlineMCPName)
+			}
+		}
+	}
+
+	t.Run("top-level client tool avoids inline caller MCP collision", func(t *testing.T) {
+		collidingMCP := helps.ClaudeMCPToolAlias(secret, "fetch_url", 0)
+		body := []byte(fmt.Sprintf(`{"tools":[{"name":"fetch_url","input_schema":{"type":"object"}}],"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":%q,"input_schema":{"type":"object"}}}}]}
+		]}`, collidingMCP))
+		assertBothPaths(t, body, "fetch_url", collidingMCP, "tools.0.name", "messages.1.content.0.tool.definition.name")
+	})
+
+	t.Run("inline client tool avoids later inline caller MCP collision", func(t *testing.T) {
+		collidingMCP := helps.ClaudeMCPToolAlias(secret, "alpha_tool", 0)
+		body := []byte(fmt.Sprintf(`{"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"system","content":[
+				{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"alpha_tool","input_schema":{"type":"object"}}}},
+				{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":%q,"input_schema":{"type":"object"}}}}
+			]}
+		]}`, collidingMCP))
+		assertBothPaths(t, body, "alpha_tool", collidingMCP, "messages.1.content.0.tool.definition.name", "messages.1.content.1.tool.definition.name")
+	})
 }
