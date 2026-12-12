@@ -1150,8 +1150,17 @@ func TestApplyCodexWebsocketHeadersDefaultsToCurrentResponsesBeta(t *testing.T) 
 	if !strings.HasPrefix(codexUserAgent, "codex-tui/") {
 		t.Fatalf("default Codex User-Agent = %s, want codex-tui prefix", codexUserAgent)
 	}
+	if !strings.HasPrefix(codexUserAgent, "codex-tui/0.166.0 ") {
+		t.Fatalf("default Codex User-Agent = %s, want codex-tui/0.166.0 prefix", codexUserAgent)
+	}
+	if !strings.Contains(codexUserAgent, "Mac OS") {
+		t.Fatalf("default Codex User-Agent = %s, want Mac OS platform token", codexUserAgent)
+	}
 	if !strings.Contains(codexUserAgent, "(codex-tui;") {
 		t.Fatalf("default Codex User-Agent = %s, want codex-tui suffix", codexUserAgent)
+	}
+	if !strings.Contains(codexUserAgent, "(codex-tui; 0.166.0)") {
+		t.Fatalf("default Codex User-Agent = %s, want (codex-tui; 0.166.0) suffix", codexUserAgent)
 	}
 	if got := headers.Get("Originator"); got != codexOriginator {
 		t.Fatalf("Originator = %s, want %s", got, codexOriginator)
