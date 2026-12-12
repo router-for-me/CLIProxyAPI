@@ -450,7 +450,14 @@ func compileOpenAICompatibleModelCapabilities(out map[string][]apiKeyModelCapabi
 	for i := range models {
 		support := models[i].Thinking
 		if support == nil && !models[i].Image {
-			support = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+			// Preserve the built-in catalog levels for known models (including
+			// OpenRouter variants such as "meta/muse-ember-1.1:free"); the
+			// low/medium/high default only applies to unknown models.
+			if resolved := modelconfig.ResolveModelInfo(models[i].Name, "openai-compatibility", nil); resolved == nil || resolved.Thinking == nil {
+				support = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+			} else {
+				support = resolved.Thinking
+			}
 		}
 		addConfiguredModelCapability(out, models[i].Name, models[i].Alias, "openai-compatibility", support, models[i].IsCompat)
 	}

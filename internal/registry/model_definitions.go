@@ -636,6 +636,28 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 			return info
 		}
 	}
+	// OpenRouter-style variants (e.g. "meta/muse-ember-1.1:free" or
+	// "meta/muse-ember-1.1.free") name the same upstream model as the bare
+	// catalog ID, so inherit its static capabilities. The variant is stripped
+	// before the channel prefix is removed, staying inside this channel.
+	for _, variantID := range catalogVariantModelIDs(modelID) {
+		if model := findStaticModel(models, variantID); model != nil {
+			info := cloneModelInfo(model)
+			info.ID = modelID
+			return info
+		}
+		if prefix, nativeID, qualified := strings.Cut(variantID, "/"); qualified && nativeID != "" && strings.EqualFold(prefix, channel) {
+			model := findStaticModel(models, nativeID)
+			if lowerID := strings.ToLower(nativeID); model == nil && lowerID != nativeID {
+				model = findStaticModel(models, lowerID)
+			}
+			if model != nil {
+				info := cloneModelInfo(model)
+				info.ID = modelID
+				return info
+			}
+		}
+	}
 	if channel == "claude" {
 		for _, familyID := range claudeFamilyModelIDs(modelID) {
 			if model := findStaticModel(models, familyID); model != nil {
@@ -816,6 +838,30 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 			return cloneModelInfo(model)
 		}
 	}
+	// Endpoint variants such as OpenRouter's ":free" (or the ".free" spelling
+	// users type by hand) resolve to the bare catalog model.
+	for _, variantID := range catalogVariantModelIDs(modelID) {
+		for _, models := range [][]*ModelInfo{
+			data.Claude,
+			data.Gemini,
+			data.Vertex,
+			data.AIStudio,
+			data.CodexPro,
+			data.Kimi,
+			data.Antigravity,
+			data.XAI,
+			data.Meta,
+			data.Copilot,
+			data.GoogleUltra,
+			additionalCatalog,
+		} {
+			if model := findStaticModel(models, variantID); model != nil {
+				info := cloneModelInfo(model)
+				info.ID = modelID
+				return info
+			}
+		}
+	}
 	if strings.HasPrefix(modelID, "claude-") {
 		return LookupStaticModelInfoByChannel(modelID, "claude")
 	}
@@ -829,6 +875,34 @@ func findStaticModel(models []*ModelInfo, modelID string) *ModelInfo {
 		}
 	}
 	return nil
+}
+
+// catalogVariantModelIDs returns the endpoint model IDs that may alias a bare
+// catalog ID: the part before a ":" variant separator (e.g. ":free") and the
+// part before a ".free" suffix, plus each one's namespace ("channel/model")
+// form. Candidates stay in the queried namespace so a variant of one channel
+// can never cross-resolve to another channel's catalog (e.g. "devin/<model>"
+// must not match the Codex catalog's bare model). The returned info keeps the
+// queried model ID; candidates equal to the input are excluded.
+func catalogVariantModelIDs(modelID string) []string {
+	modelID = strings.TrimSpace(modelID)
+	candidates := []string{modelID}
+	if idx := strings.IndexByte(modelID, ':'); idx > 0 {
+		candidates = append(candidates, modelID[:idx])
+	}
+	if lower := strings.ToLower(modelID); strings.HasSuffix(lower, ".free") {
+		candidates = append(candidates, modelID[:len(modelID)-len(".free")])
+	}
+	var out []string
+	seen := map[string]struct{}{modelID: {}}
+	for _, candidate := range candidates {
+		if _, exists := seen[candidate]; exists {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 // claudeFamilyModelIDs returns the catalog IDs a Claude model variant may belong
