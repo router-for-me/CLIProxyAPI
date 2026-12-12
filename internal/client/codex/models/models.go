@@ -128,13 +128,6 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
-			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
-				filtered := filterCodexInputModalities(inherited)
-				entry["input_modalities"] = filtered
-				if !hasImageModality(filtered) {
-					delete(entry, "supports_image_detail_original")
-				}
-			}
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
@@ -450,13 +443,25 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 		constrainedModalities = append([]string(nil), mods...)
 		hasModalitiesConstraint = true
 	}
+	modalities := stringSliceValue(entry["input_modalities"])
+	// A template alone can advertise audio for a backend that rejects it (#8036).
+	allowAudio := false
+	if slices.Contains(modalities, "audio") && (providersForModel == nil || allCodexClientProvidersAre(providers, "codex")) {
+		if cmp, ok := compareDottedVersions(clientVersion, "0.177.0"); ok && cmp >= 0 {
+			native := registry.LookupStaticModelInfoByChannel(metadataID, "codex")
+			allowAudio = native != nil && slices.Contains(native.SupportedInputModalities, "audio")
+		}
+	}
 	if hasModalitiesConstraint {
-		codexModalities := filterCodexInputModalities(constrainedModalities)
-		entry["input_modalities"] = codexModalities
-		if hasImageModality(codexModalities) {
-			entry["supports_image_detail_original"] = true
-		} else {
+		modalities = constrainedModalities
+	}
+	if hasModalitiesConstraint || len(modalities) > 0 {
+		filtered := filterCodexInputModalities(modalities, allowAudio)
+		entry["input_modalities"] = filtered
+		if !hasImageModality(filtered) {
 			delete(entry, "supports_image_detail_original")
+		} else if hasModalitiesConstraint {
+			entry["supports_image_detail_original"] = true
 		}
 	}
 
@@ -802,7 +807,7 @@ func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []
 	if len(modalities) == 0 {
 		return
 	}
-	codexModalities := filterCodexInputModalities(modalities)
+	codexModalities := filterCodexInputModalities(modalities, false)
 	if len(codexModalities) == 0 {
 		return
 	}
@@ -814,15 +819,18 @@ func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []
 	}
 }
 
-func filterCodexInputModalities(modalities []string) []any {
+func filterCodexInputModalities(modalities []string, allowAudio bool) []any {
 	if len(modalities) == 0 {
 		return []any{}
 	}
-	codexModalities := make([]any, 0, 2)
-	seen := make(map[string]struct{}, 2)
+	codexModalities := make([]any, 0, 3)
+	seen := make(map[string]struct{}, 3)
 	for _, raw := range modalities {
 		switch modality := strings.ToLower(strings.TrimSpace(raw)); modality {
-		case "text", "image":
+		case "text", "image", "audio":
+			if modality == "audio" && !allowAudio {
+				continue
+			}
 			if _, ok := seen[modality]; ok {
 				continue
 			}

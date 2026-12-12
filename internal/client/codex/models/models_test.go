@@ -2298,6 +2298,41 @@ func TestCodexClientModelsResponse_NamedTemplateFiltersUnsupportedModalities(t *
 	}
 }
 
+func TestCodexClientModelsResponse_AstraAudioInput(t *testing.T) {
+	modelRegistry := registry.GetGlobalRegistry()
+	modelRegistry.RegisterClient(t.Name(), "codex", []*registry.ModelInfo{{
+		ID:                       "astra-no-audio-test",
+		MetadataModelID:          "gpt-6.3-astra",
+		ExplicitInputModalities:  true,
+		SupportedInputModalities: []string{"text", "image"},
+	}})
+	t.Cleanup(func() { modelRegistry.UnregisterClient(t.Name()) })
+
+	for _, tc := range []struct {
+		id, version string
+		providers   []string
+		wantAudio   bool
+	}{
+		{"gpt-6.3-astra", "0.177.3", []string{"codex"}, true},
+		{"team/gpt-6.3-astra", "0.177.0", []string{"codex"}, true},
+		{"astra-no-audio-test", "0.177.3", []string{"codex"}, false},
+		{"gpt-6.3-astra", "0.176.0", []string{"codex"}, false},
+		{"gpt-6.3-astra", "0.177.3", []string{"codex", "openai-compatibility"}, false},
+		{"gpt-6.2-sol", "0.177.3", []string{"codex"}, false},
+		{"gpt-5.5", "0.177.3", []string{"codex"}, false},
+	} {
+		resp := BuildResponseForClient([]map[string]any{{"id": tc.id}}, func(string) []string { return tc.providers }, false, tc.version)
+		entry := resp["models"].([]map[string]any)[0]
+		want := []string{"text", "image"}
+		if tc.wantAudio {
+			want = append(want, "audio")
+		}
+		if got := stringSliceValue(entry["input_modalities"]); !slices.Equal(got, want) {
+			t.Errorf("%s (%s, %v) input_modalities = %v, want %v", tc.id, tc.version, tc.providers, got, want)
+		}
+	}
+}
+
 func TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio(t *testing.T) {
 	resp := BuildResponseForClient([]map[string]any{
 		{"id": "gpt-6.2-sol"},
