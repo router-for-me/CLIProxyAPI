@@ -531,6 +531,11 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_k")
 	}
 	helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
+	if !countOnly && to == sdktranslator.FormatOpenAI && strings.HasPrefix(strings.ToLower(doc.Get("model").String()), "gemini-") {
+		if count := doc.Get("tools.#").Int(); count > 512 {
+			return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: fmt.Sprintf("copilot: Gemini received %d tools after translation, exceeding the limit of 512 on the Copilot Chat route; reduce enabled tools/MCP servers, or use Codex Code Mode (tool_mode=\"code_mode_only\") if supported by your client", count)}
+		}
+	}
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
 	}
