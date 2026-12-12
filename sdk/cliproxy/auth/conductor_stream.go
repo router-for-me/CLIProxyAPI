@@ -1016,7 +1016,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	executor = executorForAuth(executor, auth)
+	executor, errBind := executorForAuth(executor, auth)
+	if errBind != nil {
+		return nil, errBind
+	}
 	baseCtx := contextWithRequestedModelAlias(ctx, opts, routeModel)
 	var lastErr error
 	var upstreamErr error
