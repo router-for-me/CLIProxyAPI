@@ -24,13 +24,17 @@ const (
 // Controller fences admission and tracks requests through net/http's final flush.
 // It deliberately does not change the server's ordinary immediate Stop behavior.
 type Controller struct {
-	mu                  sync.Mutex
-	now                 func() time.Time
-	instance            string
-	owner               string
-	expires             time.Time
-	stopping            bool
-	signal              chan struct{}
+	mu       sync.Mutex
+	now      func() time.Time
+	instance string
+	owner    string
+	expires  time.Time
+	stopping bool
+	signal   chan struct{}
+	// toolHandOff is set for a lease that also hands off WebSocket turns
+	// waiting on tool results; toolSignal closes when such a lease begins.
+	toolHandOff         bool
+	toolSignal          chan struct{}
 	requests            map[*request]struct{}
 	sessions            map[*Session]struct{}
 	connections         map[net.Conn]*connection
@@ -75,14 +79,24 @@ type Status struct {
 
 func New() *Controller {
 	return &Controller{now: time.Now, instance: uuid.NewString(), signal: make(chan struct{}),
-		requests: make(map[*request]struct{}), sessions: make(map[*Session]struct{}),
+		toolSignal: make(chan struct{}),
+		requests:   make(map[*request]struct{}), sessions: make(map[*Session]struct{}),
 		connections: make(map[net.Conn]*connection)}
 }
 
 func (d *Controller) expireLocked() {
 	if d.owner != "" && !d.stopping && !d.now().Before(d.expires) {
-		d.owner = ""
-		d.signal = make(chan struct{})
+		d.releaseLocked()
+	}
+}
+
+// releaseLocked ends the lease and restores admission.
+func (d *Controller) releaseLocked() {
+	d.owner = ""
+	d.signal = make(chan struct{})
+	if d.toolHandOff {
+		d.toolHandOff = false
+		d.toolSignal = make(chan struct{})
 	}
 }
 
@@ -120,6 +134,17 @@ func (d *Controller) Status() Status {
 
 // Begin is idempotent for its owner; retries never extend a lease.
 func (d *Controller) Begin(instance, owner string) (Status, bool) {
+	return d.begin(instance, owner, false)
+}
+
+// BeginToolHandOff is Begin, except WebSocket turns waiting on tool results
+// are also closed with the replay-required close at their next boundary, so
+// a long agent task resumes on the new process instead of blocking the update.
+func (d *Controller) BeginToolHandOff(instance, owner string) (Status, bool) {
+	return d.begin(instance, owner, true)
+}
+
+func (d *Controller) begin(instance, owner string, toolHandOff bool) (Status, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.expireLocked()
@@ -130,6 +155,10 @@ func (d *Controller) Begin(instance, owner string) (Status, bool) {
 		d.owner = owner
 		d.expires = d.now().Add(LeaseDuration)
 		close(d.signal)
+		if toolHandOff {
+			d.toolHandOff = true
+			close(d.toolSignal)
+		}
 	}
 	return d.statusLocked(), true
 }
@@ -141,8 +170,7 @@ func (d *Controller) Cancel(instance, owner string) bool {
 	if instance != d.instance || owner == "" || owner != d.owner || d.stopping {
 		return false
 	}
-	d.owner = ""
-	d.signal = make(chan struct{})
+	d.releaseLocked()
 	return true
 }
 
@@ -290,8 +318,8 @@ func ManageWebsocket(ctx context.Context) *Session {
 }
 
 // Waiting marks a safe turn boundary. Pending tool calls must pass true.
-// The channel closes when maintenance begins. Pending tool work has no idle
-// close signal, so its already admitted continuation can finish first.
+// The channel closes when maintenance begins. Pending tool work closes only
+// for a tool hand-off lease; otherwise its admitted continuation finishes first.
 func (s *Session) Waiting(pendingTools bool) <-chan struct{} {
 	if s == nil {
 		return nil
@@ -302,13 +330,14 @@ func (s *Session) Waiting(pendingTools bool) <-chan struct{} {
 	d.expireLocked()
 	s.busy = pendingTools
 	if pendingTools {
-		return nil
+		return d.toolSignal
 	}
 	return d.signal
 }
 
 // BeginTurn races atomically with Begin. A pending tool continuation is already
-// part of admitted work and is allowed to finish even during a drain.
+// part of admitted work and is allowed to finish during a drain, unless the
+// lease hands off tool turns.
 func (s *Session) BeginTurn() bool {
 	if s == nil {
 		return true
@@ -317,7 +346,7 @@ func (s *Session) BeginTurn() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.expireLocked()
-	if d.owner != "" && !s.busy {
+	if d.owner != "" && (!s.busy || d.toolHandOff) {
 		return false
 	}
 	s.busy = true

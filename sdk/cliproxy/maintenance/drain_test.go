@@ -100,10 +100,13 @@ func TestManagedSessionPendingToolsAndCleanupBlockStop(t *testing.T) {
 	d := New()
 	ticket, _ := d.admit(httptest.NewRequest("GET", "/v1/responses", nil))
 	session := ManageWebsocket(context.WithValue(context.Background(), requestKey, ticket))
-	if signal := session.Waiting(true); signal != nil {
-		t.Fatal("pending tools can be disconnected")
-	}
+	toolSignal := session.Waiting(true)
 	begin(t, d)
+	select {
+	case <-toolSignal:
+		t.Fatal("pending tools can be disconnected")
+	default:
+	}
 	if d.Status().Ready || d.Status().ActiveRequests != 0 {
 		t.Fatal(d.Status())
 	}
@@ -126,6 +129,32 @@ func TestManagedSessionPendingToolsAndCleanupBlockStop(t *testing.T) {
 	ticket.finish()
 	if !d.Status().Ready {
 		t.Fatal(d.Status())
+	}
+}
+
+func TestToolHandOffClosesPendingToolSession(t *testing.T) {
+	d := New()
+	ticket, _ := d.admit(httptest.NewRequest("GET", "/v1/responses", nil))
+	session := ManageWebsocket(context.WithValue(context.Background(), requestKey, ticket))
+	toolSignal := session.Waiting(true)
+	if _, ok := d.BeginToolHandOff(d.Status().InstanceID, owner); !ok {
+		t.Fatal("could not acquire drain")
+	}
+	select {
+	case <-toolSignal:
+	default:
+		t.Fatal("pending tool session was not handed off")
+	}
+	if session.BeginTurn() {
+		t.Fatal("admitted tool continuation during hand-off")
+	}
+	if !d.Cancel(d.Status().InstanceID, owner) {
+		t.Fatal("could not cancel drain")
+	}
+	select {
+	case <-session.Waiting(true):
+		t.Fatal("hand-off outlived its lease")
+	default:
 	}
 }
 

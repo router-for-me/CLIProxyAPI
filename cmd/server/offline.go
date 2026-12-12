@@ -74,6 +74,7 @@ func runOfflineCommand(args []string, stdout, stderr io.Writer) (bool, int) {
 	_ = doc.Set("safe_drain", true)
 	_ = doc.Set("drain_schema_version", 1)
 	_ = doc.Set("drain_status_path", "/v8/management/server/drain")
+	_ = doc.Set("drain_tool_hand_off", true)
 	fmt.Fprintln(stdout, doc.String())
 	return true, 0
 }

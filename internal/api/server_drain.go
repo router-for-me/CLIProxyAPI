@@ -114,25 +114,26 @@ func (s *Server) writeDrainStatus(c *gin.Context, code int) {
 	c.Data(code, "application/json", body)
 }
 
-func drainOwner(c *gin.Context) (string, string, bool) {
+// drainOwner reads the lease owner and the optional tool_hand_off flag.
+func drainOwner(c *gin.Context) (string, string, bool, bool) {
 	body, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 4097))
 	if errRead != nil || len(body) > 4096 || !ojson.ValidBytes(body) {
 		c.String(http.StatusBadRequest, "invalid drain request")
-		return "", "", false
+		return "", "", false, false
 	}
 	doc := ojson.NewDoc(body)
 	instance, owner := doc.Get("instance_id").String(), doc.Get("owner_token").String()
 	if len(instance) != 36 || len(owner) < 32 || len(owner) > 128 {
 		c.String(http.StatusBadRequest, "invalid drain owner")
-		return "", "", false
+		return "", "", false, false
 	}
-	return instance, owner, true
+	return instance, owner, doc.Get("tool_hand_off").Bool(), true
 }
 
 func (s *Server) getDrain(c *gin.Context) { s.writeDrainStatus(c, http.StatusOK) }
 
 func (s *Server) beginDrain(c *gin.Context) {
-	instance, owner, ok := drainOwner(c)
+	instance, owner, toolHandOff, ok := drainOwner(c)
 	if !ok {
 		return
 	}
@@ -140,7 +141,11 @@ func (s *Server) beginDrain(c *gin.Context) {
 		s.writeDrainStatus(c, http.StatusConflict)
 		return
 	}
-	if _, ok = s.drain.Begin(instance, owner); !ok {
+	begin := s.drain.Begin
+	if toolHandOff {
+		begin = s.drain.BeginToolHandOff
+	}
+	if _, ok = begin(instance, owner); !ok {
 		s.writeDrainStatus(c, http.StatusConflict)
 		return
 	}
@@ -148,7 +153,7 @@ func (s *Server) beginDrain(c *gin.Context) {
 }
 
 func (s *Server) cancelDrain(c *gin.Context) {
-	instance, owner, ok := drainOwner(c)
+	instance, owner, _, ok := drainOwner(c)
 	if !ok {
 		return
 	}
@@ -163,7 +168,7 @@ func (s *Server) cancelDrain(c *gin.Context) {
 // This prevents lease expiration from admitting a response between ready and stop.
 // A supervisor must restart the process on its newly selected retained binary.
 func (s *Server) stopDrained(c *gin.Context) {
-	instance, owner, ok := drainOwner(c)
+	instance, owner, _, ok := drainOwner(c)
 	if !ok {
 		return
 	}

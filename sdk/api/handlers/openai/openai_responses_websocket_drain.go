@@ -26,7 +26,8 @@ func (d *responsesWebsocketDrain) Close() {
 }
 
 // Waiting closes when the drain wants this idle socket closed. A socket whose
-// last turn left tool results pending waits for them.
+// last turn left tool results pending waits for them, unless the drain hands
+// off tool turns.
 func (d *responsesWebsocketDrain) Waiting() <-chan struct{} {
 	return d.session.Waiting(d.pendingTools)
 }
