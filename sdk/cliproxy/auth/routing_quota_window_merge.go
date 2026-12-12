@@ -319,3 +319,14 @@ func clearRoutingWindowReset(dst *QuotaState, src *QuotaState, component string,
 	target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
 	return true
 }
+
+// Later periods cannot extend a refusal. Retain the original usage and its first
+// recovery deadline, while keeping history available for late corrections.
+func replayRoutingDenialWindow(w RoutingQuotaWindow, replayed routingWindowChoice) RoutingQuotaWindow {
+	w.ResetAt, w.resetObservedAt, w.evidenceHistory = replayed.resetAt, replayed.resetObservedAt, replayed.evidenceHistory
+	if !replayed.windowStartedAt.IsZero() {
+		w.ResetAt = replayed.windowStartedAt
+	}
+	w.windowStartedAt = time.Time{}
+	return w
+}

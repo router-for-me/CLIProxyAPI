@@ -19,7 +19,7 @@ func sameCodexDenialBasis(a, b *RoutingQuotaSnapshot) bool {
 		if !slices.EqualFunc(w.evidenceHistory, v.evidenceHistory, util.QuotaWindowEvidence.Equal) || !w.resetObservedAt.Equal(v.resetObservedAt) || !w.windowStartedAt.Equal(v.windowStartedAt) {
 			return false
 		}
-		if w.healthyStatus != v.healthyStatus || w.Name != v.Name || w.PeriodSeconds != v.PeriodSeconds || !w.ResetAt.Equal(v.ResetAt) || !w.observedAt.Equal(v.observedAt) ||
+		if w.nativeWindow != v.nativeWindow || w.healthyStatus != v.healthyStatus || w.Name != v.Name || w.PeriodSeconds != v.PeriodSeconds || !w.ResetAt.Equal(v.ResetAt) || !w.observedAt.Equal(v.observedAt) ||
 			(w.RemainingFraction == nil) != (v.RemainingFraction == nil) {
 			return false
 		}
@@ -58,47 +58,58 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 	basis := &RoutingQuotaSnapshot{ObservedAt: at}
 	for _, name := range []string{"Primary", "Secondary"} {
 		var histories [][]util.QuotaWindowEvidence
-		var candidates []RoutingQuotaWindow
 		latest := at
+		var known, unknown *RoutingQuotaWindow
+		retain := func(w RoutingQuotaWindow) {
+			observed := w.observedAt
+			if observed.IsZero() || observed.After(at) || !resetAt.IsZero() && !observed.After(resetAt) || at.Sub(observed) >= routingQuotaMaxAge {
+				return
+			}
+			w.nativeWindow = true
+			target := &unknown
+			if w.RemainingFraction != nil || w.healthyStatus {
+				target = &known
+			}
+			if *target == nil || observed.After((*target).observedAt) || observed.Equal((*target).observedAt) && (*target).PeriodSeconds == 0 && w.PeriodSeconds > 0 {
+				*target = &w
+			}
+		}
 		for _, w := range observations {
 			if w.Name != name {
 				continue
 			}
-			candidates = append(candidates, w)
+			retain(w)
 			history := routingHistoryAfter(routingWindowHistory(w), resetAt)
-			for _, event := range history {
-				if event.ObservedAt.After(latest) {
-					latest = event.ObservedAt
-				}
-				candidate := RoutingQuotaWindow{Name: name, PeriodSeconds: event.PeriodSeconds, observedAt: event.ObservedAt, healthyStatus: event.HealthyStatus}
-				if event.HasUsage {
-					remaining := event.RemainingFraction
-					candidate.RemainingFraction = &remaining
-				}
-				candidates = append(candidates, candidate)
+			if received := routingWindowMetadataAt(w); received.After(latest) {
+				latest = received
 			}
 			histories = append(histories, history)
 		}
 		history := util.MergeQuotaWindowHistory(latest, 2*routingQuotaMaxAge, histories...)
 		var applicable []util.QuotaWindowEvidence
-		for _, frame := range history {
-			if !(frame.HasUsage || frame.HealthyStatus) || !frame.ObservedAt.After(at) {
-				applicable = append(applicable, frame)
+		for _, event := range history {
+			candidate := RoutingQuotaWindow{Name: name, PeriodSeconds: event.PeriodSeconds, observedAt: event.ObservedAt, healthyStatus: event.HealthyStatus}
+			if event.HasUsage {
+				remaining := event.RemainingFraction
+				candidate.RemainingFraction = &remaining
+			}
+			retain(candidate)
+			if !(event.HasUsage || event.HealthyStatus) || !event.ObservedAt.After(at) {
+				applicable = append(applicable, event)
 			}
 		}
+		// The newest receipt of each kind dominates earlier ones: a reset that has
+		// already elapsed for it has also elapsed for every earlier receipt. Replay
+		// only these two candidates, never the entire history for every counter.
 		var winner *RoutingQuotaWindow
-		for _, w := range candidates {
-			observed := w.observedAt
-			if observed.IsZero() || observed.After(at) || !resetAt.IsZero() && !observed.After(resetAt) || at.Sub(observed) >= routingQuotaMaxAge {
+		for _, candidate := range []*RoutingQuotaWindow{known, unknown} {
+			if candidate == nil {
 				continue
 			}
-			w = replayCodexDenialWindow(w, replayRoutingWindowHistory(applicable, observed))
-			if !w.ResetAt.IsZero() && !w.ResetAt.After(at) {
-				continue
-			}
-			known := w.RemainingFraction != nil || w.healthyStatus
-			if winner == nil || known && winner.RemainingFraction == nil && !winner.healthyStatus || known == (winner.RemainingFraction != nil || winner.healthyStatus) && observed.After(winner.observedAt) {
+			w := replayRoutingDenialWindow(*candidate, replayRoutingWindowHistory(applicable, candidate.observedAt))
+			if w.ResetAt.IsZero() || w.ResetAt.After(at) {
 				winner = &w
+				break
 			}
 		}
 		if winner != nil {
@@ -107,17 +118,6 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 	}
 	q.codexDenialBasis = basis
 	return !sameCodexDenialBasis(previous, basis)
-}
-
-// Later periods cannot extend a refusal. Retain the original usage and its first
-// recovery deadline, while keeping history available for late corrections.
-func replayCodexDenialWindow(w RoutingQuotaWindow, replayed routingWindowChoice) RoutingQuotaWindow {
-	w.ResetAt, w.resetObservedAt, w.evidenceHistory = replayed.resetAt, replayed.resetObservedAt, replayed.evidenceHistory
-	if !replayed.windowStartedAt.IsZero() {
-		w.ResetAt = replayed.windowStartedAt
-	}
-	w.windowStartedAt = time.Time{}
-	return w
 }
 
 func codexDenialBasisAfterVerify(basis *RoutingQuotaSnapshot, at time.Time) *RoutingQuotaSnapshot {
@@ -133,7 +133,7 @@ func codexDenialBasisAfterVerify(basis *RoutingQuotaSnapshot, at time.Time) *Rou
 		if !w.observedAt.After(at) {
 			w.RemainingFraction, w.healthyStatus = nil, false
 		}
-		out.Windows[i] = replayCodexDenialWindow(w, replayRoutingWindowHistory(history, w.observedAt))
+		out.Windows[i] = replayRoutingDenialWindow(w, replayRoutingWindowHistory(history, w.observedAt))
 	}
 	return out
 }

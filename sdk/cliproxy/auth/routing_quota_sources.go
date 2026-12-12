@@ -55,6 +55,18 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			continue
 		}
 		winner, loser := mergeRoutingWindowEvidence(w, out.Windows[match])
+		if winner.deniedAt.IsZero() && !loser.deniedAt.IsZero() && winner.RemainingFraction == nil && !winner.healthyStatus {
+			// Metadata refines the refused window; it does not prove recovery or
+			// advance that window's usage/denial lifetime.
+			replayed := replayRoutingWindowHistory(winner.evidenceHistory, loser.observedAt)
+			if replayed.windowStartedAt.IsZero() {
+				winner = replayRoutingDenialWindow(winner, replayed)
+				winner.observedAt, winner.deniedAt = loser.observedAt, loser.deniedAt
+			}
+			// A crossed boundary retires the refusal while the new calendar remains
+			// available for ranking the current period.
+			loser.deniedAt = time.Time{}
+		}
 		winnerAt := winner.observedAt
 		out.Windows[match] = winner
 		if !loser.deniedAt.IsZero() && !loser.deniedAt.Before(winnerAt) {

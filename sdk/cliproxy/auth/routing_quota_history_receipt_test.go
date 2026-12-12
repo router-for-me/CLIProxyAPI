@@ -196,6 +196,7 @@ func TestRoutingQuotaLateDenialPreservesActualUsage(t *testing.T) {
 					}
 					initial := poolTestHeaders("X-Codex-", 20, base.Add(30*time.Second))
 					initial.Set("X-Codex-Secondary-Reset-At", fmt.Sprint(base.Add(65*time.Second).Unix()))
+					initial.Set("X-Codex-Secondary-Window-Minutes", "10080")
 					frames := []http.Header{initial, {"X-Codex-Primary-Used-Percent": {"100"}}, {"X-Codex-Allowed": {"false"}}, {"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(60 * time.Second).Unix())}}, poolTestHeaders("X-Codex-", 20, base.Add(time.Hour))}
 					m := NewManager(nil, &EarliestResetSelector{}, nil)
 					a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
