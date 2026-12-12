@@ -54,6 +54,7 @@ type UsageReporter struct {
 	parentSessionID      string
 	source               string
 	reasoning            string
+	reasoningUpdated     bool
 	serviceTier          string
 	effectiveServiceTier string
 	generate             bool
@@ -444,6 +445,23 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	}
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
 }
 
 // SetTranslatedReasoningEffort is retained for existing executor call sites.
