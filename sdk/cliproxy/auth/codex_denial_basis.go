@@ -1,6 +1,9 @@
 package auth
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 func sameCodexDenialBasis(a, b *RoutingQuotaSnapshot) bool {
 	if a == nil || b == nil {
@@ -11,6 +14,9 @@ func sameCodexDenialBasis(a, b *RoutingQuotaSnapshot) bool {
 	}
 	for i, w := range a.Windows {
 		v := b.Windows[i]
+		if !slices.EqualFunc(w.resetConfirmations, v.resetConfirmations, time.Time.Equal) || !w.resetObservedAt.Equal(v.resetObservedAt) || !w.resetProofAt.Equal(v.resetProofAt) || !w.windowStartedAt.Equal(v.windowStartedAt) || !w.boundaryObservedAt.Equal(v.boundaryObservedAt) {
+			return false
+		}
 		if w.Name != v.Name || w.PeriodSeconds != v.PeriodSeconds || !w.ResetAt.Equal(v.ResetAt) || !w.observedAt.Equal(v.observedAt) ||
 			(w.RemainingFraction == nil) != (v.RemainingFraction == nil) {
 			return false
@@ -54,7 +60,7 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 					existing.ResetAt = w.ResetAt
 					existing.resetObservedAt = w.resetObservedAt
 					existing.resetProofAt = w.resetProofAt
-					existing.resetConfirmationAt = w.resetConfirmationAt
+					existing.resetConfirmations = w.resetConfirmations
 				}
 				if existing.PeriodSeconds == 0 {
 					existing.PeriodSeconds = w.PeriodSeconds

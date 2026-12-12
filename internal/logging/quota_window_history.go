@@ -8,16 +8,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // QuotaWindowObservation is an original atomic frame, never synthesized usage.
 type QuotaWindowObservation struct {
-	Headers             http.Header
-	ObservedAt          time.Time
-	ResetProofAt        time.Time
-	ResetConfirmationAt time.Time
-	WindowStartedAt     time.Time
-	BoundaryObservedAt  time.Time
+	Headers            http.Header
+	ObservedAt         time.Time
+	ResetProofAt       time.Time
+	ResetConfirmations []time.Time
+	WindowStartedAt    time.Time
+	BoundaryObservedAt time.Time
 }
 
 // Keep original usage, duration, reset, and the reset preceding retained usage,
@@ -110,16 +112,16 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix string, hasUsage bool) {
 	at := frame.ObservedAt
 	frame.ResetProofAt = at
-	frame.ResetConfirmationAt = time.Time{}
+	frame.ResetConfirmations = nil
 	if !hasUsage {
-		frame.ResetConfirmationAt = at
+		frame.ResetConfirmations = []time.Time{at}
 	}
 	frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
 	if old != nil {
 		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
 		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-		if !hasUsage && (oldReset.Equal(nextReset) || oldReset.After(at)) && nextReset.After(old.ResetConfirmationAt) && !old.ResetConfirmationAt.IsZero() {
-			frame.ResetConfirmationAt = old.ResetConfirmationAt
+		if !hasUsage && (oldReset.Equal(nextReset) || oldReset.After(at)) {
+			frame.ResetConfirmations = util.MergeQuotaConfirmationTimes(at, 45*time.Minute, old.ResetConfirmations, frame.ResetConfirmations)
 		}
 		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || !old.ResetProofAt.Before(usage.ObservedAt)) {
 			frame.ResetProofAt = old.ResetProofAt
@@ -225,6 +227,7 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 			seen[frame] = true
 			copy := *frame
 			copy.Headers = cloneHTTPHeader(frame.Headers)
+			copy.ResetConfirmations = append([]time.Time(nil), frame.ResetConfirmations...)
 			out = append(out, copy)
 		}
 	}
