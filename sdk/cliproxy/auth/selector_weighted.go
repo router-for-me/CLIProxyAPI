@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -164,7 +165,7 @@ func extractWeightedAuthVersions(available []*Auth, ids []string) []weightedAuth
 	if len(available) == len(ids) {
 		sortedMatch := true
 		for i, auth := range available {
-			if auth == nil || auth.ID != ids[i] {
+			if auth == nil || auth.ID != ids[i] || (i > 0 && ids[i] == ids[i-1]) {
 				sortedMatch = false
 				break
 			}
@@ -209,6 +210,7 @@ type weightedPoolState struct {
 	peak            int                // Largest candidate count observed on a dynamic pool.
 	nextMemberEpoch uint64             // Monotonic member identity counter isolating removed/re-added IDs.
 	lastActiveIDs   []string           // Most recent active candidate IDs for post-drain compaction.
+	orderElem       *list.Element      // Entry in selector.largeOrder for O(1) FIFO removal.
 }
 
 // maxExactWeightedPoolMembers is the candidate-set size above which exact-membership
@@ -438,33 +440,45 @@ func (s *WeightedRoundRobinSelector) poolKeyLimit() int {
 	return 4096
 }
 
-func (s *WeightedRoundRobinSelector) removeLargeOrderKeyLocked(target string) {
-	for i, key := range s.largeOrder {
-		if key == target {
-			s.largeOrder = append(s.largeOrder[:i], s.largeOrder[i+1:]...)
-			return
-		}
+func (s *WeightedRoundRobinSelector) removeLargeOrderStateLocked(state *weightedPoolState) {
+	if state == nil || state.orderElem == nil {
+		return
 	}
+	if s.largeOrder != nil {
+		s.largeOrder.Remove(state.orderElem)
+	}
+	state.orderElem = nil
 }
 
 func (s *WeightedRoundRobinSelector) evictOneLargePoolLocked() {
-	if len(s.largeOrder) == 0 {
-		for k := range s.largeStates {
+	if s.largeOrder == nil || s.largeOrder.Len() == 0 {
+		for k, st := range s.largeStates {
+			if st != nil {
+				st.orderElem = nil
+			}
 			delete(s.largeStates, k)
 			return
 		}
 		return
 	}
-	for i, key := range s.largeOrder {
+	for elem := s.largeOrder.Front(); elem != nil; elem = elem.Next() {
+		key := elem.Value.(string)
 		st := s.largeStates[key]
 		if st == nil || st.inFlight == 0 {
 			delete(s.largeStates, key)
-			s.largeOrder = append(s.largeOrder[:i], s.largeOrder[i+1:]...)
+			s.largeOrder.Remove(elem)
+			if st != nil {
+				st.orderElem = nil
+			}
 			return
 		}
 	}
-	oldest := s.largeOrder[0]
-	s.largeOrder = s.largeOrder[1:]
+	front := s.largeOrder.Front()
+	oldest := front.Value.(string)
+	if st := s.largeStates[oldest]; st != nil {
+		st.orderElem = nil
+	}
+	s.largeOrder.Remove(front)
 	delete(s.largeStates, oldest)
 }
 
@@ -488,37 +502,73 @@ func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string
 			}
 			s.evictOneLargePoolLocked()
 		}
+		if s.largeOrder == nil {
+			s.largeOrder = list.New()
+		}
 		state = &weightedPoolState{route: route, dynamic: true}
+		state.orderElem = s.largeOrder.PushBack(dKey)
 		s.largeStates[dKey] = state
-		s.largeOrder = append(s.largeOrder, dKey)
 	}
 	state.syncDynamicMembers(ids, weights, versions)
 
 	var picked *Auth
 	var pickedEpoch uint64
 	var pickedCurrent, total int64
-	for _, auth := range available {
-		if auth == nil {
-			continue
+	sortedMatched := false
+	if len(available) == len(ids) {
+		sortedMatched = true
+		mIdx := 0
+		for i, auth := range available {
+			if auth == nil || auth.ID != ids[i] {
+				sortedMatched = false
+				picked, pickedEpoch, pickedCurrent, total = nil, 0, 0, 0
+				break
+			}
+			weight := weights[i]
+			if weight <= 0 {
+				continue
+			}
+			var okMember bool
+			mIdx, okMember = state.advanceMember(mIdx, auth.ID)
+			if !okMember {
+				continue
+			}
+			total = saturatingAddInt64(total, weight)
+			if authID != "" && auth.ID != authID {
+				continue
+			}
+			member := &state.members[mIdx]
+			current := saturatingAddInt64(member.current, member.pending)
+			current = saturatingAddInt64(current, weight)
+			if picked == nil || current > pickedCurrent {
+				picked, pickedEpoch, pickedCurrent = auth, member.epoch, current
+			}
 		}
-		idIndex := sort.SearchStrings(ids, auth.ID)
-		if idIndex == len(ids) || ids[idIndex] != auth.ID || weights[idIndex] <= 0 {
-			continue
-		}
-		memberIndex, okMember := state.findMember(auth.ID)
-		if !okMember {
-			continue
-		}
-		weight := weights[idIndex]
-		total = saturatingAddInt64(total, weight)
-		if authID != "" && auth.ID != authID {
-			continue
-		}
-		member := &state.members[memberIndex]
-		current := saturatingAddInt64(member.current, member.pending)
-		current = saturatingAddInt64(current, weight)
-		if picked == nil || current > pickedCurrent {
-			picked, pickedEpoch, pickedCurrent = auth, member.epoch, current
+	}
+	if !sortedMatched {
+		for _, auth := range available {
+			if auth == nil {
+				continue
+			}
+			idIndex := sort.SearchStrings(ids, auth.ID)
+			if idIndex == len(ids) || ids[idIndex] != auth.ID || weights[idIndex] <= 0 {
+				continue
+			}
+			memberIndex, okMember := state.findMember(auth.ID)
+			if !okMember {
+				continue
+			}
+			weight := weights[idIndex]
+			total = saturatingAddInt64(total, weight)
+			if authID != "" && auth.ID != authID {
+				continue
+			}
+			member := &state.members[memberIndex]
+			current := saturatingAddInt64(member.current, member.pending)
+			current = saturatingAddInt64(current, weight)
+			if picked == nil || current > pickedCurrent {
+				picked, pickedEpoch, pickedCurrent = auth, member.epoch, current
+			}
 		}
 	}
 	if picked == nil {
@@ -527,9 +577,12 @@ func (s *WeightedRoundRobinSelector) reserveDynamicPoolLocked(dKey, route string
 	candidateIDs := append([]string(nil), ids...)
 	state.lastActiveIDs = candidateIDs
 	candidateEpochs := make([]uint64, len(ids))
+	mIdx := 0
 	for i, id := range ids {
-		if memberIndex, okMember := state.findMember(id); okMember {
-			candidateEpochs[i] = state.members[memberIndex].epoch
+		var okMember bool
+		mIdx, okMember = state.advanceMember(mIdx, id)
+		if okMember {
+			candidateEpochs[i] = state.members[mIdx].epoch
 		}
 	}
 	fullTotalWeight := max(total, state.totalMemberWeight())
@@ -575,15 +628,82 @@ func (s *weightedPoolState) totalMemberWeight() int64 {
 	return total
 }
 
+// advanceMember finds the first index >= start whose member ID is >= id using
+// galloping search, achieving O(1) per lookup on dense sorted scans and
+// O(log(gap)) on sparse subsets without allocating a closure.
+func (s *weightedPoolState) advanceMember(start int, id string) (int, bool) {
+	n := len(s.members)
+	if start >= n {
+		return n, false
+	}
+	if cur := s.members[start].id; cur >= id {
+		return start, cur == id
+	}
+	if start+1 >= n {
+		return n, false
+	}
+	if next := s.members[start+1].id; next >= id {
+		return start + 1, next == id
+	}
+	step := 2
+	lo := start + 1
+	limit := n - start
+	for step < limit && s.members[start+step].id < id {
+		lo = start + step
+		step <<= 1
+	}
+	hi := n
+	if step < limit {
+		hi = start + step
+	}
+	lo++
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.members[mid].id < id {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, lo < n && s.members[lo].id == id
+}
+
+func (s *weightedPoolState) updateMemberInPlace(member *weightedPoolMember, id string, weight int64, ver weightedAuthVersion) {
+	if member.regEpoch > 0 && ver.regEpoch > member.regEpoch {
+		s.nextMemberEpoch++
+		*member = weightedPoolMember{
+			id:       id,
+			weight:   weight,
+			epoch:    s.nextMemberEpoch,
+			regEpoch: ver.regEpoch,
+			regGen:   ver.regGen,
+		}
+		return
+	}
+	member.weight = weight
+	if ver.regEpoch > member.regEpoch ||
+		(ver.regEpoch == member.regEpoch && ver.regGen > member.regGen) {
+		member.regEpoch = ver.regEpoch
+		member.regGen = ver.regGen
+	}
+}
+
 func (s *weightedPoolState) syncDynamicMembers(ids []string, weights []int64, versions []weightedAuthVersion) {
 	if len(ids) > s.peak {
 		s.peak = len(ids)
 	}
 	changed := false
+	missing := 0
+	mIdx := 0
 	for i, id := range ids {
-		if index, ok := s.findMember(id); ok && s.members[index].weight != weights[i] {
-			changed = true
-			break
+		var ok bool
+		mIdx, ok = s.advanceMember(mIdx, id)
+		if ok {
+			if s.members[mIdx].weight != weights[i] {
+				changed = true
+			}
+		} else if i == 0 || id != ids[i-1] {
+			missing++
 		}
 	}
 	if changed {
@@ -595,40 +715,50 @@ func (s *weightedPoolState) syncDynamicMembers(ids []string, weights []int64, ve
 			s.members[i].inFlight = 0
 		}
 	}
+	if missing == 0 {
+		mIdx = 0
+		for i, id := range ids {
+			var ok bool
+			mIdx, ok = s.advanceMember(mIdx, id)
+			if ok {
+				s.updateMemberInPlace(&s.members[mIdx], id, weights[i], versions[i])
+			}
+		}
+		s.pruneDynamicMembers(ids)
+		return
+	}
+	merged := make([]weightedPoolMember, 0, len(s.members)+missing)
+	mIdx = 0
 	for i, id := range ids {
 		ver := versions[i]
-		index, ok := s.findMember(id)
-		if ok {
-			if s.members[index].regEpoch > 0 && ver.regEpoch > s.members[index].regEpoch {
-				s.nextMemberEpoch++
-				s.members[index] = weightedPoolMember{
-					id:       id,
-					weight:   weights[i],
-					epoch:    s.nextMemberEpoch,
-					regEpoch: ver.regEpoch,
-					regGen:   ver.regGen,
-				}
+		for mIdx < len(s.members) && s.members[mIdx].id < id {
+			merged = append(merged, s.members[mIdx])
+			mIdx++
+		}
+		if mIdx < len(s.members) && s.members[mIdx].id == id {
+			s.updateMemberInPlace(&s.members[mIdx], id, weights[i], ver)
+			if i+1 < len(ids) && ids[i+1] == id {
 				continue
 			}
-			s.members[index].weight = weights[i]
-			if ver.regEpoch > s.members[index].regEpoch ||
-				(ver.regEpoch == s.members[index].regEpoch && ver.regGen > s.members[index].regGen) {
-				s.members[index].regEpoch = ver.regEpoch
-				s.members[index].regGen = ver.regGen
-			}
+			merged = append(merged, s.members[mIdx])
+			mIdx++
+			continue
+		}
+		if len(merged) > 0 && merged[len(merged)-1].id == id {
+			s.updateMemberInPlace(&merged[len(merged)-1], id, weights[i], ver)
 			continue
 		}
 		s.nextMemberEpoch++
-		s.members = append(s.members, weightedPoolMember{})
-		copy(s.members[index+1:], s.members[index:])
-		s.members[index] = weightedPoolMember{
+		merged = append(merged, weightedPoolMember{
 			id:       id,
 			weight:   weights[i],
 			epoch:    s.nextMemberEpoch,
 			regEpoch: ver.regEpoch,
 			regGen:   ver.regGen,
-		}
+		})
 	}
+	merged = append(merged, s.members[mIdx:]...)
+	s.members = merged
 	s.pruneDynamicMembers(ids)
 }
 
@@ -637,17 +767,13 @@ func (s *weightedPoolState) pruneDynamicMembers(presentIDs []string) {
 	if len(s.members) <= pruneBound {
 		return
 	}
-	present := make(map[string]struct{}, len(presentIDs))
-	for _, id := range presentIDs {
-		present[id] = struct{}{}
-	}
 	keepCount := 0
+	pIdx := 0
 	for _, member := range s.members {
-		if member.inFlight > 0 {
-			keepCount++
-			continue
+		for pIdx < len(presentIDs) && presentIDs[pIdx] < member.id {
+			pIdx++
 		}
-		if _, ok := present[member.id]; ok {
+		if member.inFlight > 0 || (pIdx < len(presentIDs) && presentIDs[pIdx] == member.id) {
 			keepCount++
 		}
 	}
@@ -655,12 +781,12 @@ func (s *weightedPoolState) pruneDynamicMembers(presentIDs []string) {
 		return
 	}
 	kept := make([]weightedPoolMember, 0, keepCount)
+	pIdx = 0
 	for _, member := range s.members {
-		if member.inFlight > 0 {
-			kept = append(kept, member)
-			continue
+		for pIdx < len(presentIDs) && presentIDs[pIdx] < member.id {
+			pIdx++
 		}
-		if _, ok := present[member.id]; ok {
+		if member.inFlight > 0 || (pIdx < len(presentIDs) && presentIDs[pIdx] == member.id) {
 			kept = append(kept, member)
 		}
 	}
@@ -668,12 +794,14 @@ func (s *weightedPoolState) pruneDynamicMembers(presentIDs []string) {
 }
 
 func (s *weightedPoolState) adjustDynamicPending(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, release bool) {
+	mIdx := 0
 	for i, id := range ids {
-		index, ok := s.findMemberWithEpoch(id, epochs[i])
-		if !ok {
+		var ok bool
+		mIdx, ok = s.advanceMember(mIdx, id)
+		if !ok || s.members[mIdx].epoch != epochs[i] {
 			continue
 		}
-		member := &s.members[index]
+		member := &s.members[mIdx]
 		delta := member.weight
 		if id == selectedID && epochs[i] == selectedEpoch {
 			delta -= subsetTotal
@@ -695,12 +823,14 @@ func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64
 	if fullTotalWeight <= math.MaxInt64/maxSmoothWeightedCreditRounds {
 		limit = fullTotalWeight * maxSmoothWeightedCreditRounds
 	}
+	mIdx := 0
 	for i, id := range ids {
-		index, ok := s.findMemberWithEpoch(id, epochs[i])
-		if !ok {
+		var ok bool
+		mIdx, ok = s.advanceMember(mIdx, id)
+		if !ok || s.members[mIdx].epoch != epochs[i] {
 			continue
 		}
-		member := &s.members[index]
+		member := &s.members[mIdx]
 		delta := member.weight
 		if id == selectedID && epochs[i] == selectedEpoch {
 			delta -= subsetTotal
@@ -717,14 +847,26 @@ func (s *weightedPoolState) dynamicBoundChargeFits(ids []string, epochs []uint64
 func (s *weightedPoolState) chargeDynamic(ids []string, epochs []uint64, selectedID string, selectedEpoch uint64, subsetTotal int64, bound bool) {
 	fullTotalWeight := max(subsetTotal, s.totalMemberWeight())
 	if !bound || s.dynamicBoundChargeFits(ids, epochs, selectedID, selectedEpoch, subsetTotal, fullTotalWeight) {
+		mIdx := 0
+		selectedIdx := -1
 		for i, id := range ids {
-			if index, ok := s.findMemberWithEpoch(id, epochs[i]); ok {
-				member := &s.members[index]
+			var ok bool
+			mIdx, ok = s.advanceMember(mIdx, id)
+			if ok && s.members[mIdx].epoch == epochs[i] {
+				member := &s.members[mIdx]
 				member.current = saturatingAddInt64(member.current, member.weight)
+				if id == selectedID && epochs[i] == selectedEpoch {
+					selectedIdx = mIdx
+				}
 			}
 		}
-		if index, ok := s.findMemberWithEpoch(selectedID, selectedEpoch); ok {
-			s.members[index].current = saturatingAddInt64(s.members[index].current, -subsetTotal)
+		if selectedIdx < 0 {
+			if index, ok := s.findMemberWithEpoch(selectedID, selectedEpoch); ok {
+				selectedIdx = index
+			}
+		}
+		if selectedIdx >= 0 {
+			s.members[selectedIdx].current = saturatingAddInt64(s.members[selectedIdx].current, -subsetTotal)
 		}
 	}
 	if s.inFlight == 0 {
@@ -765,7 +907,7 @@ func (s *WeightedRoundRobinSelector) ForgetAuthUpTo(authID string, maxEpoch, max
 		}
 		if len(state.members) == 0 || (state.inFlight == 0 && state.peak <= maxExactWeightedPoolMembers && len(state.members) <= maxExactWeightedPoolMembers) {
 			delete(s.largeStates, dKey)
-			s.removeLargeOrderKeyLocked(dKey)
+			s.removeLargeOrderStateLocked(state)
 		}
 	}
 	for key, head := range s.states {
