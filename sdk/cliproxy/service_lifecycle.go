@@ -248,8 +248,14 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
+// usageDrainTimeout bounds how long Shutdown waits for accepted usage records to be
+// delivered when the caller's context has no earlier deadline. It matches the 30s
+// shutdown budget Run hands to Shutdown.
+const usageDrainTimeout = 30 * time.Second
+
 // Shutdown stops background workers and immediately closes the HTTP server.
-// It ensures all resources are properly cleaned up and connections are closed.
+// It ensures all resources are properly cleaned up and connections are closed,
+// and delivers the usage records accepted before the stop to their plugins.
 // The shutdown is idempotent and can be called multiple times safely.
 //
 // Parameters:
@@ -400,6 +406,18 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			}
 		}
 
+		// Stop the usage queue now that the API server has stopped, and let the
+		// records already accepted reach their consumers while the plugins that
+		// take them are still loaded, before the process exits.
+		usage.StopDefault()
+		select {
+		case <-usage.DefaultManager().Done():
+		case <-time.After(usageDrainTimeout):
+			log.Warnf("usage queue did not drain within %s; continuing shutdown", usageDrainTimeout)
+		case <-ctx.Done():
+			log.Warn("usage queue drain cut short by the shutdown context; continuing shutdown")
+		}
+
 		if s.pluginHost != nil {
 			sdktranslator.SetPluginHooks(nil)
 			sdkAuth.RegisterPluginAuthParser(nil)
@@ -427,7 +445,6 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
-		usage.StopDefault()
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }

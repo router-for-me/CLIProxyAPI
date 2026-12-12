@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 	"weak"
@@ -196,6 +197,73 @@ type notifyUsagePlugin struct {
 
 func (p *notifyUsagePlugin) HandleUsage(_ context.Context, _ Record) {
 	p.delivered <- struct{}{}
+}
+
+// gateUsagePlugin holds every record until release is closed, so the queue cannot
+// drain behind the test's back.
+type gateUsagePlugin struct {
+	release   <-chan struct{}
+	first     chan struct{}
+	delivered chan Record
+	firstOnce sync.Once
+}
+
+func (p *gateUsagePlugin) HandleUsage(_ context.Context, record Record) {
+	p.firstOnce.Do(func() { close(p.first) })
+	<-p.release
+	p.delivered <- record
+}
+
+// Stop closes the queue. Done has to stay open until every record accepted before
+// Stop has been handed to the plugins.
+func TestManagerDoneClosesOnlyAfterAcceptedRecordsAreDelivered(t *testing.T) {
+	release := make(chan struct{})
+	const records = 3
+	plugin := &gateUsagePlugin{
+		release:   release,
+		first:     make(chan struct{}),
+		delivered: make(chan Record, records),
+	}
+	mgr := NewManager(10)
+	mgr.Register(plugin)
+	mgr.Start(context.Background())
+	for i := 0; i < records; i++ {
+		mgr.Publish(context.Background(), Record{Provider: "openai", Model: "gpt-5.4"})
+	}
+
+	mgr.Stop()
+	select {
+	case <-plugin.first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatcher did not pick up the first record")
+	}
+	select {
+	case <-mgr.Done():
+		t.Fatal("Done() closed while accepted records are still queued")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-mgr.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done() did not close after the queue drained")
+	}
+	if got := len(plugin.delivered); got != records {
+		t.Fatalf("delivered %d of %d accepted records", got, records)
+	}
+}
+
+// Shutdown waits on Done right after Stop, also when no record was ever published.
+func TestManagerStopClosesDoneWithoutStart(t *testing.T) {
+	mgr := NewManager(10)
+	mgr.Stop()
+
+	select {
+	case <-mgr.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done() did not close after Stop() on a manager that never started")
+	}
 }
 
 type retainedRequestPayload struct {

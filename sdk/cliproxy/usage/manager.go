@@ -641,6 +641,7 @@ type Manager struct {
 	once     sync.Once
 	stopOnce sync.Once
 	cancel   context.CancelFunc
+	done     chan struct{}
 
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -654,7 +655,7 @@ type Manager struct {
 
 // NewManager constructs a manager with a buffered queue.
 func NewManager(buffer int) *Manager {
-	m := &Manager{}
+	m := &Manager{done: make(chan struct{})}
 	m.cond = sync.NewCond(&m.mu)
 	return m
 }
@@ -670,15 +671,21 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 		var workerCtx context.Context
 		workerCtx, m.cancel = context.WithCancel(ctx)
-		go m.run(workerCtx)
+		go func() {
+			defer close(m.done)
+			m.run(workerCtx)
+		}()
 	})
 }
 
-// Stop stops the dispatcher and drains the queue.
+// Stop stops the dispatcher and drains the queue. It returns without waiting for
+// the drain; Done closes once it has finished.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
+	// The dispatcher closes done, so it has to run even when nothing was published.
+	m.Start(context.Background())
 	m.stopOnce.Do(func() {
 		if m.cancel != nil {
 			m.cancel()
@@ -688,6 +695,17 @@ func (m *Manager) Stop() {
 		m.mu.Unlock()
 		m.cond.Broadcast()
 	})
+}
+
+// Done closes after Stop, once every record accepted before Stop has been handed
+// to the plugins.
+func (m *Manager) Done() <-chan struct{} {
+	if m == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return m.done
 }
 
 // Register appends a plugin to the delivery list.
