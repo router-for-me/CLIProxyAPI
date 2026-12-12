@@ -495,6 +495,10 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 
 	chatModelUID := helps.ResolveDevinChatModelUID(req.Model, thinkingLevel, budgetTokens)
 
+	// Fold only the proven CUA root-union incompatibility before the wire is
+	// built so payload rules remain the final semantic barrier.
+	tools = helps.NormalizeDevinCUAToolSchemas(tools, req.Model)
+
 	helps.RestoreDevinToolCallIDs(prompts)
 	matcher := e.getSensitiveWordMatcher()
 
