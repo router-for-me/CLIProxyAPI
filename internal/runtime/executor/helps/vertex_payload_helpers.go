@@ -5,7 +5,43 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+// EnableVertexStreamingArgumentsDoc opts in only for native Gemini and Responses.
+// Other translators cannot yet track overlapping partial calls for one candidate.
+func EnableVertexStreamingArgumentsDoc(doc *ojson.Doc, auth *cliproxyauth.Auth, format sdktranslator.Format) {
+	if auth == nil || doc == nil {
+		return
+	}
+	enabled, _ := auth.Metadata["stream_function_call_arguments"].(bool)
+	if !enabled && auth.Attributes["stream_function_call_arguments"] != "true" {
+		return
+	}
+	if format != sdktranslator.FormatOpenAIResponse && format != sdktranslator.FormatGemini {
+		return
+	}
+	for _, tool := range doc.Get("tools").Array() {
+		if tool.Get("functionDeclarations.0").Exists() || tool.Get("function_declarations.0").Exists() {
+			// Native requests may already use protobuf field names at either level.
+			root := "toolConfig"
+			if doc.Get("tool_config").Exists() {
+				root = "tool_config"
+			}
+			path := root + ".functionCallingConfig"
+			if doc.Get(root + ".function_calling_config").Exists() {
+				path = root + ".function_calling_config"
+			}
+			field := ".streamFunctionCallArguments"
+			if doc.Get(path+".stream_function_call_arguments").Exists() || (strings.HasSuffix(path, ".function_calling_config") && !doc.Get(path+field).Exists()) {
+				field = ".stream_function_call_arguments"
+			}
+			_ = doc.Set(path+field, true)
+			return
+		}
+	}
+}
 
 func shouldStripVertexToolCallIDs(sourceFormat string) bool {
 	trimmed := strings.TrimSpace(sourceFormat)

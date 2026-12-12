@@ -913,6 +913,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 	}
 	if !isImagenModel(baseModel) {
 		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+		helps.EnableVertexStreamingArgumentsDoc(doc, auth, responseFormat)
 	}
 	effLocation := effectiveVertexLocation(location, baseModel)
 	baseURL := vertexBaseURL(effLocation)
@@ -1365,6 +1366,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 	}
 	if !isImagenModel(baseModel) {
 		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+		helps.EnableVertexStreamingArgumentsDoc(doc, auth, responseFormat)
 	}
 	// For API key auth, use simpler URL format without project/location
 	endpointURL := vertexAPIKeyModelsURL(baseURL, baseModel, action)
