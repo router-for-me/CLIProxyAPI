@@ -305,8 +305,19 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 		dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
 			return socksDialer.Dial(network, addr)
 		}
-	case "http", "https":
+	case "http":
 		dialer.Proxy = http.ProxyURL(setting.URL)
+	case "https":
+		// gorilla/websocket v1.5.3 refuses an https:// proxy ("proxy: unknown scheme: https"):
+		// tunnel through proxyutil's CONNECT dialer, which opens TLS to the proxy first.
+		connectDialer, _, errDialer := proxyutil.BuildDialer(proxyURL)
+		contextDialer, ok := connectDialer.(proxy.ContextDialer)
+		if errDialer != nil || !ok {
+			log.Errorf("codex websockets executor: create HTTPS proxy dialer failed: %v", errDialer)
+			return dialer
+		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = contextDialer.DialContext
 	default:
 		log.Errorf("codex websockets executor: unsupported proxy scheme: %s", setting.URL.Scheme)
 	}
