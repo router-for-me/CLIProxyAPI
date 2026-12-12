@@ -123,3 +123,54 @@ func TestRoutingQuotaHistoryKeepsDurationReceipt(t *testing.T) {
 		t.Fatalf("original usage/reset/duration receipts changed: %+v", history)
 	}
 }
+
+func TestRoutingQuotaRecoveryRequiresCurrentSiblingPeriod(t *testing.T) {
+	for _, oldCounter := range []bool{false, true} {
+		for _, currentCounter := range []bool{false, true} {
+			for _, resetSeconds := range []int{30, 120} {
+				var visit func([]int, []int)
+				visit = func(order, remaining []int) {
+					if len(remaining) > 0 {
+						for i, n := range remaining {
+							visit(append(append([]int(nil), order...), n), append(append([]int(nil), remaining[:i]...), remaining[i+1:]...))
+						}
+						return
+					}
+					t.Run(fmt.Sprintf("old=%v/current=%v/reset=%d/order=%v", oldCounter, currentCounter, resetSeconds, order), func(t *testing.T) {
+						synctest.Test(t, func(t *testing.T) {
+							base := time.Now().Truncate(time.Second).Add(-90 * time.Second)
+							frames := []http.Header{{}, {"X-Codex-Allowed": {"false"}}, {"X-Codex-Secondary-Reset-At": {fmt.Sprint(base.Add(time.Hour).Unix())}}, {}, {"X-Codex-Primary-Used-Percent": {"20"}}}
+							if oldCounter {
+								frames[0] = secondaryTestHeaders("X-Codex-", 20, base.Add(time.Duration(resetSeconds)*time.Second))
+							}
+							if currentCounter {
+								frames[3] = http.Header{"X-Codex-Secondary-Used-Percent": {"20"}}
+							}
+							m := NewManager(nil, &EarliestResetSelector{}, nil)
+							a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+							if err != nil {
+								t.Fatal(err)
+							}
+							for _, i := range order {
+								ctx := internallogging.WithResponseHeadersHolder(context.Background())
+								internallogging.SetResponseHeadersAt(ctx, frames[i], base.Add(time.Duration([]int{0, 35, 40, 45, 50}[i])*time.Second))
+								result := Result{AuthID: a.ID, Provider: "codex", Model: "model", Error: &Error{HTTPStatus: 500, Message: "failed turn"}}
+								if i == 4 {
+									result.Success = true
+									result.Error = nil
+								}
+								m.MarkResult(ctx, result)
+							}
+							current, _ := m.GetByID(a.ID)
+							want := !currentCounter && (!oldCounter || resetSeconds <= 50)
+							if got := routingQuotaExhausted(current, base.Add(75*time.Second), "model"); got != want {
+								t.Fatalf("blocked=%v want=%v", got, want)
+							}
+						})
+					})
+				}
+				visit(nil, []int{0, 1, 2, 3, 4})
+			}
+		}
+	}
+}

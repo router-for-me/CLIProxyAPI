@@ -422,6 +422,8 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 	}
 	var positions [2]int
 	var reportedAt, usageAt [2]time.Time
+	var calendars [2]routingWindowChoice
+	var lastReset [2]util.QuotaWindowEvidence
 	var recovered time.Time
 	for {
 		var at time.Time
@@ -442,6 +444,12 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 				reportedAt[i] = at
 				if frame.HasUsage {
 					usageAt[i] = at
+					calendars[i] = routingWindowChoice{}
+					calendars[i].observeRoutingReset(lastReset[i], at)
+				}
+				calendars[i].observeRoutingReset(frame, usageAt[i])
+				if !frame.ResetAt.IsZero() {
+					lastReset[i] = frame
 				}
 				successful = successful || frame.Successful
 				positions[i]++
@@ -452,7 +460,8 @@ func (q *QuotaState) retireCodexDenial(prefix string) bool {
 		}
 		known := true
 		for i := range histories {
-			if routingEvidenceWithinAge(reportedAt[i], at) && !routingEvidenceWithinAge(usageAt[i], at) {
+			current := routingEvidenceWithinAge(usageAt[i], at) && !usageAt[i].Before(calendars[i].windowStartedAt) && (calendars[i].resetAt.IsZero() || calendars[i].resetAt.After(at))
+			if routingEvidenceWithinAge(reportedAt[i], at) && !current {
 				known = false
 			}
 		}

@@ -59,32 +59,33 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 // Replay metadata against an original receipt without replacing its usage.
 func replayRoutingWindowHistory(history []util.QuotaWindowEvidence, usageAt time.Time) routingWindowChoice {
 	choice := routingWindowChoice{evidenceHistory: history}
-	if len(history) == 0 {
-		return choice
+	for _, frame := range history {
+		choice.observeRoutingReset(frame, usageAt)
 	}
-	var reset time.Time
-	for _, o := range choice.evidenceHistory {
-		if o.ResetAt.IsZero() {
-			continue
-		}
-		choice.resetObservedAt = o.ObservedAt
-		if !o.ObservedAt.After(usageAt) {
-			reset = time.Time{}
-			if routingEvidenceWithinAge(o.ObservedAt, usageAt) && o.ResetAt.After(usageAt) {
-				reset = o.ResetAt
-			}
-			continue
-		}
-		if !reset.IsZero() && !o.ObservedAt.Before(reset) && choice.windowStartedAt.IsZero() {
-			choice.windowStartedAt = reset
-		}
-		reset = time.Time{}
-		if o.ResetAt.After(usageAt) {
-			reset = o.ResetAt
-		}
-	}
-	choice.resetAt = reset
 	return choice
+}
+
+// Both live-window merging and recovery use the same calendar transition.
+// A counter keeps its original receipt and cannot cross into a later period.
+func (choice *routingWindowChoice) observeRoutingReset(frame util.QuotaWindowEvidence, usageAt time.Time) {
+	if frame.ResetAt.IsZero() {
+		return
+	}
+	choice.resetObservedAt = frame.ObservedAt
+	if !frame.ObservedAt.After(usageAt) {
+		choice.resetAt = time.Time{}
+		if routingEvidenceWithinAge(frame.ObservedAt, usageAt) && frame.ResetAt.After(usageAt) {
+			choice.resetAt = frame.ResetAt
+		}
+		return
+	}
+	if !choice.resetAt.IsZero() && !frame.ObservedAt.Before(choice.resetAt) && choice.windowStartedAt.IsZero() {
+		choice.windowStartedAt = choice.resetAt
+	}
+	choice.resetAt = time.Time{}
+	if frame.ResetAt.After(usageAt) {
+		choice.resetAt = frame.ResetAt
+	}
 }
 
 func routingWindowHistory(w RoutingQuotaWindow) []util.QuotaWindowEvidence {
