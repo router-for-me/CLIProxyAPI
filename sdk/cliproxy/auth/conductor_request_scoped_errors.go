@@ -412,7 +412,7 @@ func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule,
 	}
 
 	statusCode := statusCodeFromError(err)
-	body := extractErrorBody(err)
+	targets := requestScopedErrorMatchTargets(statusCode, err)
 
 	for _, rule := range rules {
 		if rule.Status <= 0 || rule.Status != statusCode {
@@ -424,18 +424,34 @@ func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule,
 
 		matched := false
 		for _, substr := range rule.Match {
-			if substr != "" && strings.Contains(body, substr) {
-				matched = true
+			if substr == "" {
+				continue
+			}
+			for _, target := range targets {
+				if strings.Contains(target, substr) {
+					matched = true
+					break
+				}
+			}
+			if matched {
 				break
 			}
 		}
 		if !matched {
 			for _, pattern := range rule.MatchRegexr {
-				if pattern != "" {
-					if re, errCompile := regexp.Compile(pattern); errCompile == nil && re.MatchString(body) {
-						matched = true
-						break
+				if pattern == "" {
+					continue
+				}
+				if re, errCompile := regexp.Compile(pattern); errCompile == nil {
+					for _, target := range targets {
+						if re.MatchString(target) {
+							matched = true
+							break
+						}
 					}
+				}
+				if matched {
+					break
 				}
 			}
 		}
@@ -456,6 +472,21 @@ func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule,
 	}
 
 	return "", false
+}
+
+// requestScopedErrorMatchTargets returns the text candidates evaluated by
+// MatchRequestScopedErrorRules. When an OAuth refresh error has been redacted
+// by the executor while preserving a trusted validation_required code on HTTP
+// 403, the canonical VALIDATION_REQUIRED token is also matched without exposing
+// raw upstream OAuth response bodies or secrets.
+func requestScopedErrorMatchTargets(statusCode int, err error) []string {
+	body := extractErrorBody(err)
+	if statusCode == http.StatusForbidden &&
+		strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), "validation_required") &&
+		!strings.Contains(body, "VALIDATION_REQUIRED") {
+		return []string{body, "VALIDATION_REQUIRED"}
+	}
+	return []string{body}
 }
 
 // extractRequestScopedErrorRules retrieves the configured RequestScopedErrorRule list for an auth.
@@ -668,6 +699,13 @@ func (e requestScopedContinueError) IsRequestScopedContinue() bool {
 	return true
 }
 
+// IsRequestStop shadows an overridable inner stop marker (such as an executor
+// 403 VALIDATION_REQUIRED statusErr) once a request-scoped continue rule has
+// explicitly opted into failover, while any outer requestStopError still wins.
+func (e requestScopedContinueError) IsRequestStop() bool {
+	return false
+}
+
 // IsRequestScopedContinueError reports whether err matched a request-scoped continue rule.
 func IsRequestScopedContinueError(err error) bool {
 	if err == nil {
@@ -695,6 +733,16 @@ func wrapRequestScopedContinueError(err error) error {
 
 func isRequestScopedStop(action string, okAction bool) bool {
 	return okAction && (action == RequestScopedActionStop || action == RequestScopedActionStopAndCooldown)
+}
+
+func shouldWrapRequestScopedContinueError(provider string, err error, action string, okAction bool) bool {
+	if !okAction || err == nil || isRequestScopedStop(action, okAction) {
+		return false
+	}
+	if canRequestScopedContinueOverrideAntigravityStop(provider, err) {
+		return true
+	}
+	return !isRequestStopError(err) && !isAntigravityTerminalPolicyStopError(provider, err)
 }
 
 // isTerminalRequestStopError reports whether err must terminate request retries

@@ -1541,6 +1541,8 @@ func newAntigravityOAuthStatusErr(statusCode int, headers http.Header, body []by
 			sErr.requestStop = true
 			sErr.tosAppealURL = violation.AppealURL
 			sErr.tosAppealURLText = violation.AppealURLText
+		} else if antigravityBodyHasNonValidationStrictDenial(body) {
+			sErr.requestStop = true
 		} else if cliproxyauth.IsAntigravityValidationRequiredError(statusErr{code: statusCode, msg: string(body)}) {
 			sErr.validationRequired = true
 			sErr.credentialScoped = true
@@ -1579,6 +1581,20 @@ func newAntigravityOAuthStatusErr(statusCode int, headers http.Header, body []by
 	}
 	sErr.msg = errMsg
 	return sErr
+}
+
+func antigravityBodyHasNonValidationStrictDenial(body []byte) bool {
+	found := false
+	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
+		reason := strings.ToUpper(strings.TrimSpace(info.Reason))
+		if reason == "" || reason == "VALIDATION_REQUIRED" {
+			return
+		}
+		if antigravity.IsStrictAICodeDenialReason(reason) {
+			found = true
+		}
+	})
+	return found
 }
 
 // newAntigravityOAuthHTTPClient creates an isolated per-refresh HTTP/1.1
@@ -2007,7 +2023,7 @@ func missingAntigravityProjectIDError(cause error) statusErr {
 	}
 
 	preserveAntigravityCauseTOSMetadata(&sErr, cause, statusCode, responseBody)
-	if statusCode == http.StatusForbidden && !sErr.tosViolation {
+	if statusCode == http.StatusForbidden && !sErr.tosViolation && !antigravityBodyHasNonValidationStrictDenial(responseBody) {
 		if (len(responseBody) > 0 && cliproxyauth.IsAntigravityValidationRequiredError(statusErr{code: statusCode, msg: string(responseBody)})) ||
 			cliproxyauth.IsAntigravityValidationRequiredError(cause) {
 			sErr.validationRequired = true

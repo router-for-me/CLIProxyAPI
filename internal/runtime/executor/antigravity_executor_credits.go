@@ -1524,7 +1524,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
-		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
+		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) && !antigravityBodyHasNonValidationStrictDenial(body) {
 			err.validationRequired = true
 			err.credentialScoped = true
 		}
