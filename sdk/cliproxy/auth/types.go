@@ -94,6 +94,9 @@ type Auth struct {
 	ProxyConnectionPool *ProxyConnectionPoolOverride `json:"proxy_connection_pool,omitempty"`
 	// Attributes stores provider specific metadata needed by executors (immutable configuration).
 	Attributes map[string]string `json:"attributes,omitempty"`
+	// RefreshPolicy opts this credential into a host-managed refresh policy.
+	// Only native plugin auth providers set it today.
+	RefreshPolicy *RefreshPolicy `json:"refresh_policy,omitempty"`
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
 	Metadata map[string]any `json:"metadata,omitempty"`
 	// Quota captures recent quota information for load balancers.
@@ -522,6 +525,10 @@ func (a *Auth) Clone() *Auth {
 	}
 	copyAuth := *a
 	copyAuth.Quota = a.Quota.Clone()
+	if a.RefreshPolicy != nil {
+		policy := *a.RefreshPolicy
+		copyAuth.RefreshPolicy = &policy
+	}
 	if a.LastError != nil {
 		copyAuth.LastError = a.LastError.Clone()
 	}

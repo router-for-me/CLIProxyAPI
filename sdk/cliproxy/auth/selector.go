@@ -1280,7 +1280,11 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	}
 	if !ignoreTokenExpiry {
 		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-			return true, blockReasonOther, time.Time{}
+			// Credentials that opted into host-managed lazy refresh stay selectable
+			// while refreshable; the pre-execution freshness step rotates them.
+			if !auth.LazyRefreshEligible() {
+				return true, blockReasonOther, time.Time{}
+			}
 		}
 	}
 	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {

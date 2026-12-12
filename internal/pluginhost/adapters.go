@@ -511,7 +511,8 @@ func authDataHasValue(data pluginapi.AuthData) bool {
 		len(data.StorageJSON) > 0 ||
 		len(data.Metadata) > 0 ||
 		len(data.Attributes) > 0 ||
-		!data.NextRefreshAfter.IsZero()
+		!data.NextRefreshAfter.IsZero() ||
+		data.RefreshPolicy != nil
 }
 
 func authDataWithDefaults(data pluginapi.AuthData, auth *coreauth.Auth) pluginapi.AuthData {
