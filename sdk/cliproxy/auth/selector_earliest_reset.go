@@ -34,6 +34,7 @@ func usesEarliestReset(selector Selector) bool {
 
 func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
+	ctx = withRoutingQuotaSelectionViews(ctx)
 	if isAntigravityPromptCacheKeepalive(provider, auths, opts) {
 		return nil, unboundKeepaliveError()
 	}
@@ -46,14 +47,14 @@ func (s *EarliestResetSelector) Pick(ctx context.Context, provider, model string
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	var earliest routingResetChoice
 	for _, candidate := range available {
-		if reset := routingResetForAuth(candidate, now, routingSelectionModel(ctx, candidate, quotaModel)); reset.betterThan(earliest) {
+		if reset := routingResetForSelection(ctx, candidate, now, routingSelectionModel(ctx, candidate, quotaModel)); reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
 	if !earliest.at.IsZero() {
 		matched := make([]*Auth, 0, len(available))
 		for _, candidate := range available {
-			if routingResetForAuth(candidate, now, routingSelectionModel(ctx, candidate, quotaModel)).equal(earliest) {
+			if routingResetForSelection(ctx, candidate, now, routingSelectionModel(ctx, candidate, quotaModel)).equal(earliest) {
 				matched = append(matched, candidate)
 			}
 		}
@@ -108,7 +109,7 @@ func routingSnapshotForRequest(ctx context.Context, auth *Auth, now time.Time, m
 	if auth != nil && strings.EqualFold(auth.Provider, "devin") && ctx != nil && ctx.Value(routingQuotaDevinModelCoolingKey{}) == true {
 		return verifiedNormalizedRoutingSnapshot(auth.Quota.Routing, now, model)
 	}
-	return routingSnapshotForAuth(auth, now, model)
+	return routingSnapshotForSelection(ctx, auth, now, model)
 }
 
 func filterRoutingQuotaAuths(ctx context.Context, auths []*Auth, now time.Time, model string) []*Auth {
@@ -141,7 +142,7 @@ func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now t
 		if !predicate(entry) {
 			continue
 		}
-		if reset := routingResetForAuth(entry.auth, now, routingSelectionModel(ctx, entry.auth, model)); reset.betterThan(earliest) {
+		if reset := routingResetForSelection(ctx, entry.auth, now, routingSelectionModel(ctx, entry.auth, model)); reset.betterThan(earliest) {
 			earliest = reset
 		}
 	}
@@ -149,7 +150,7 @@ func (v *readyView) pickEarliestReset(predicate func(*scheduledAuth) bool, now t
 		return v.pickRoundRobin(predicate)
 	}
 	return v.pickRoundRobin(func(entry *scheduledAuth) bool {
-		return predicate(entry) && routingResetForAuth(entry.auth, now, routingSelectionModel(ctx, entry.auth, model)).equal(earliest)
+		return predicate(entry) && routingResetForSelection(ctx, entry.auth, now, routingSelectionModel(ctx, entry.auth, model)).equal(earliest)
 	})
 }
 

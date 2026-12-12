@@ -49,9 +49,13 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		raw := strings.TrimSpace(headers.Get(prefix + "Used-Percent"))
 		used, err := strconv.ParseFloat(raw, 64)
 		hasUsage := len(raw) <= 512 && err == nil && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0
-		absolute, errAbsolute := strconv.ParseInt(headers.Get(prefix+"Reset-At"), 10, 64)
+		absolute := strings.TrimSpace(headers.Get(prefix + "Reset-At"))
+		hasAbsolute := false
+		if len(absolute) <= 512 {
+			_, hasAbsolute = util.ParseQuotaResetTimestamp(absolute)
+		}
 		relative, errRelative := strconv.ParseInt(headers.Get(prefix+"Reset-After-Seconds"), 10, 64)
-		hasReset := errAbsolute == nil && absolute > 0 || errRelative == nil && relative >= 0 && relative <= 31*24*60*60
+		hasReset := hasAbsolute || errRelative == nil && relative >= 0 && relative <= 31*24*60*60
 		minutes, errMinutes := strconv.ParseInt(headers.Get(prefix+"Window-Minutes"), 10, 64)
 		hasDuration := errMinutes == nil && minutes > 0 && minutes <= 365*24*60
 		if !hasUsage && !hasReset && !hasDuration {
@@ -119,8 +123,8 @@ func quotaFrameResetAt(frame *QuotaWindowObservation, prefix string) time.Time {
 	if frame == nil {
 		return time.Time{}
 	}
-	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-At"), 10, 64); err == nil && seconds > 0 {
-		return time.Unix(seconds, 0)
+	if reset, ok := util.ParseQuotaResetTimestamp(frame.Headers.Get(prefix + "Reset-At")); ok {
+		return reset
 	}
 	if seconds, err := strconv.ParseInt(frame.Headers.Get(prefix+"Reset-After-Seconds"), 10, 64); err == nil && seconds >= 0 && seconds <= 31*24*60*60 {
 		return frame.ObservedAt.Add(time.Duration(seconds) * time.Second)

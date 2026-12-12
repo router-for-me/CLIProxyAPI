@@ -341,8 +341,12 @@ func (c routingResetChoice) equal(other routingResetChoice) bool {
 }
 
 func routingResetForAuth(auth *Auth, now time.Time, model ...string) routingResetChoice {
+	return routingResetForSnapshot(routingSnapshotForAuth(auth, now, model...), now, model...)
+}
+
+func routingResetForSnapshot(snapshot *RoutingQuotaSnapshot, now time.Time, model ...string) routingResetChoice {
 	var choice routingResetChoice
-	for _, w := range applicableRoutingWindows(routingSnapshotForAuth(auth, now, model...), model...) {
+	for _, w := range applicableRoutingWindows(snapshot, model...) {
 		if !w.ResetAt.After(now) {
 			continue
 		}
@@ -376,7 +380,7 @@ func routingAbsoluteResetHeaders(headers http.Header, received map[string]time.T
 			continue
 		}
 		absoluteKey := key[:len(key)-len("Reset-After-Seconds")] + "Reset-At"
-		if absolute, err := strconv.ParseInt(headers.Get(absoluteKey), 10, 64); err == nil && absolute > 0 && !received[http.CanonicalHeaderKey(absoluteKey)].Before(at) {
+		if _, ok := util.ParseQuotaResetTimestamp(headers.Get(absoluteKey)); ok && !received[http.CanonicalHeaderKey(absoluteKey)].Before(at) {
 			continue
 		}
 		reset := at.Add(time.Duration(seconds) * time.Second)

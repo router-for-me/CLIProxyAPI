@@ -497,6 +497,7 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 	}
 	if quotaStrategy == schedulerStrategyEarliestReset {
 		ctx = withRoutingRequestedModel(ctx, model)
+		ctx = withRoutingQuotaSelectionViews(ctx)
 	}
 	providerState := s.providers[providerKey]
 	if providerState == nil {
@@ -605,6 +606,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	}
 	if quotaStrategy == schedulerStrategyEarliestReset {
 		ctx = withRoutingRequestedModel(ctx, model)
+		ctx = withRoutingQuotaSelectionViews(ctx)
 	}
 	if pinnedAuthID != "" && strategy != schedulerStrategyWeightedRoundRobin {
 		providerKey := s.authProviders[pinnedAuthID]
