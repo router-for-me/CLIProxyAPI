@@ -2098,6 +2098,50 @@ func isClaudeSystemDirectiveMessage(message ojson.Result) bool {
 		content.IsArray() && len(content.Array()) == 0
 }
 
+func isClaudeSystemToolChangeMessage(message ojson.Result) bool {
+	if message.Get("role").String() != "system" {
+		return false
+	}
+	content := message.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts := content.Array()
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part.Get("type").String() {
+		case "tool_addition", "tool_removal":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func claudeMidConversationSystemMessagesAtEndBlocks(messageBlocks []ojson.Result, firstUserIdx int) bool {
+	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
+	if insertAt == len(messageBlocks) || insertAt > firstUserIdx+1 {
+		return true
+	}
+	// Pure tool-change system turns (tool_addition/tool_removal) appended after
+	// the leading user run must not force caller system blocks out of top-level
+	// system[] and break the cached prefix on first-party API keys.
+	idx := insertAt
+	for idx < len(messageBlocks) {
+		msg := messageBlocks[idx]
+		if msg.Get("role").String() == "user" {
+			return true
+		}
+		if !isClaudeSystemToolChangeMessage(msg) && !isClaudeSystemDirectiveMessage(msg) {
+			return false
+		}
+		idx++
+	}
+	return true
+}
+
 func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	firstUserIdx := firstClaudeUserMessageIndex(payload)
 	if firstUserIdx < 0 {
@@ -2108,9 +2152,7 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
@@ -2126,9 +2168,7 @@ func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func insertClaudeMidConversationSystemMessages(payload []byte, texts []string) []byte {
