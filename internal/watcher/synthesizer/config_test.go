@@ -802,6 +802,31 @@ func TestConfigSynthesizer_OpenAICompat_UsesNamespacedProviderKey(t *testing.T) 
 	}
 }
 
+func TestVertexStreamFunctionCallArgumentsConfig(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`api-keys:
+  vertex:
+    - name: test
+      stream-function-call-arguments: true
+      keys:
+        - api-key: enabled
+        - api-key: disabled
+          stream-function-call-arguments: false
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator()})
+	if err != nil || len(auths) != 2 {
+		t.Fatalf("synthesized %d keys, err=%v", len(auths), err)
+	}
+	for _, auth := range auths {
+		want := auth.Attributes["api_key"] == "enabled"
+		if got := auth.Attributes["stream_function_call_arguments"] == "true"; got != want {
+			t.Fatalf("stream_function_call_arguments = %t, want %t", got, want)
+		}
+	}
+}
+
 func TestConfigSynthesizer_VertexCompat(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{
