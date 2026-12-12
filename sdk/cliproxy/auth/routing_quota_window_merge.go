@@ -92,7 +92,14 @@ func routingWindowHistory(w RoutingQuotaWindow) []util.QuotaWindowEvidence {
 		return w.evidenceHistory
 	}
 	var out []util.QuotaWindowEvidence
-	usage := util.QuotaWindowEvidence{ObservedAt: w.observedAt, PeriodSeconds: w.PeriodSeconds, HealthyStatus: w.healthyStatus}
+	durationAt := w.durationObservedAt
+	if durationAt.IsZero() {
+		durationAt = w.observedAt
+	}
+	usage := util.QuotaWindowEvidence{ObservedAt: w.observedAt, HealthyStatus: w.healthyStatus}
+	if durationAt.Equal(w.observedAt) {
+		usage.PeriodSeconds = w.PeriodSeconds
+	}
 	if w.RemainingFraction != nil {
 		usage.HasUsage, usage.RemainingFraction = true, *w.RemainingFraction
 	}
@@ -104,6 +111,9 @@ func routingWindowHistory(w RoutingQuotaWindow) []util.QuotaWindowEvidence {
 	}
 	if !w.ResetAt.IsZero() && !routingWindowResetReceipt(w).Equal(w.observedAt) {
 		out = append(out, util.QuotaWindowEvidence{ObservedAt: routingWindowResetReceipt(w), ResetAt: w.ResetAt})
+	}
+	if w.PeriodSeconds > 0 && !durationAt.Equal(w.observedAt) {
+		out = append(out, util.QuotaWindowEvidence{ObservedAt: durationAt, PeriodSeconds: w.PeriodSeconds})
 	}
 	return util.MergeQuotaWindowHistory(routingWindowMetadataAt(w), 2*routingQuotaMaxAge, out)
 }
@@ -244,11 +254,6 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	delete(q.poolObservedAt, component+"Exhaustion-Receipt")
 	if exhaustionAt.After(at) {
 		q.poolObservedAt[component+"Exhaustion-Receipt"] = exhaustionAt
-	}
-	successKey := component + "Confirmed-Success"
-	delete(q.poolObservedAt, successKey)
-	if successAt := src.poolObservedAt[successKey]; successAt.Equal(at) {
-		q.poolObservedAt[successKey] = successAt
 	}
 	latest := routingQuotaWindowAt(src, component)
 	if exhaustionAt.After(latest) {

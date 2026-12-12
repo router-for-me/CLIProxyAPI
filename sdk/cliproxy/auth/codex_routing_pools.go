@@ -305,14 +305,6 @@ func mergeCodexPoolObservation(dst, src QuotaState, prefix string, resetAt time.
 			dst.Signals[prefix+"Limit-Name"] = name
 		}
 	}
-	clearedKey := prefix + "Denial-Recovered"
-	if at := src.poolObservedAt[clearedKey]; at.After(dst.poolObservedAt[clearedKey]) && (resetAt.IsZero() || at.After(resetAt)) {
-		if dst.poolObservedAt == nil {
-			dst.poolObservedAt = make(map[string]time.Time)
-		}
-		dst.poolObservedAt[clearedKey] = at
-		changed = true
-	}
 	changed = dst.retireCodexDenial(prefix) || changed
 	changed = dst.retainCodexDenialBasis(prefix, resetAt, previous, src) || changed
 	return dst, changed
@@ -399,56 +391,95 @@ func codexRoutingQuotaAuthForModel(auth *Auth, model string) *Auth {
 // Success is tied to each window's receipt, never to turn completion or a
 // different pool's later event. Probes alone do not prove inference recovery.
 func (q *QuotaState) recordCodexSuccessfulWindows() {
-	if q.poolObservedAt == nil {
-		q.poolObservedAt = make(map[string]time.Time)
-	}
+	components := make(map[string]bool)
 	for key := range q.Signals {
-		if !strings.HasSuffix(key, "Used-Percent") {
-			continue
-		}
 		component := codexQuotaComponentPrefix(key)
-		used, knownUsed := codexRoutingUsedPercent(*q, component)
-		if component != "" && knownUsed && used < 100 {
-			q.poolObservedAt[component+"Confirmed-Success"] = routingQuotaComponentAt(*q, component)
+		if strings.HasSuffix(component, "Primary-") || strings.HasSuffix(component, "Secondary-") {
+			components[component] = true
+		}
+	}
+	for component := range components {
+		q.recordRoutingWindowHistory(component, routingWindowHistory(codexWindowEvidence(*q, component)))
+		for i, frame := range q.windowHistory[component] {
+			if frame.HasUsage && frame.RemainingFraction > 0 {
+				q.windowHistory[component][i].Successful = true
+			}
 		}
 	}
 }
 
-// A fresh successful window can retire an older blanket denial once all known
-// windows have usable usage data. Explicit exhausted windows still block on
-// their own, and unknown siblings keep the conservative blanket denial.
+// Fold original successful usage in receipt order. Metadata can reveal an
+// uncertain sibling before a success, but cannot undo an earlier valid recovery.
+// Later explicit exhaustion remains an independent blocker.
 func (q *QuotaState) retireCodexDenial(prefix string) bool {
 	if !strings.EqualFold(q.Signals[prefix+"Allowed"], "false") && !strings.EqualFold(q.Signals[prefix+"Limit-Reached"], "true") {
 		return false
 	}
 	statusAt := routingQuotaComponentAt(*q, prefix)
-	clearedKey := prefix + "Denial-Recovered"
-	clearedAt := q.poolObservedAt[clearedKey]
-	reported := false
-	for _, name := range []string{"Primary-", "Secondary-"} {
-		component := prefix + name
-		minutesRaw, usedRaw := q.Signals[component+"Window-Minutes"], q.Signals[component+"Used-Percent"]
-		if minutesRaw == "" && usedRaw == "" && codexWindowReset(&Auth{Quota: *q}, component).IsZero() {
+	var histories [2][]util.QuotaWindowEvidence
+	for i, name := range []string{"Primary-", "Secondary-"} {
+		histories[i] = routingWindowHistory(codexWindowEvidence(*q, prefix+name))
+	}
+	var positions [2]int
+	var reportedAt, usageAt [2]time.Time
+	var recovered time.Time
+	for {
+		var at time.Time
+		for i, history := range histories {
+			if positions[i] < len(history) && (at.IsZero() || history[positions[i]].ObservedAt.Before(at)) {
+				at = history[positions[i]].ObservedAt
+			}
+		}
+		if at.IsZero() {
+			break
+		}
+		successful := false
+		// Simultaneous sibling observations form one atomic receipt. Update all
+		// window states before deciding whether that receipt proves recovery.
+		for i, history := range histories {
+			for positions[i] < len(history) && history[positions[i]].ObservedAt.Equal(at) {
+				frame := history[positions[i]]
+				reportedAt[i] = at
+				if frame.HasUsage {
+					usageAt[i] = at
+				}
+				successful = successful || frame.Successful
+				positions[i]++
+			}
+		}
+		if !successful || !at.After(statusAt) {
 			continue
 		}
-		reported = true
-		used, knownUsed := codexRoutingUsedPercent(*q, component)
-		if !knownUsed || used > 100 {
-			return false
+		known := true
+		for i := range histories {
+			if routingEvidenceWithinAge(reportedAt[i], at) && !routingEvidenceWithinAge(usageAt[i], at) {
+				known = false
+			}
 		}
-		if at := q.poolObservedAt[component+"Confirmed-Success"]; used < 100 && at.After(statusAt) && at.After(clearedAt) {
-			clearedAt = at
+		if known {
+			recovered = at
 		}
 	}
-	if reported && clearedAt.After(statusAt) && clearedAt.After(q.poolObservedAt[clearedKey]) {
-		q.poolObservedAt[clearedKey] = clearedAt
-		return true
+	key := prefix + "Denial-Recovered"
+	if recovered.Equal(q.poolObservedAt[key]) {
+		return false
 	}
-	return false
+	if recovered.IsZero() {
+		delete(q.poolObservedAt, key)
+	} else {
+		if q.poolObservedAt == nil {
+			q.poolObservedAt = make(map[string]time.Time)
+		}
+		q.poolObservedAt[key] = recovered
+	}
+	return true
 }
 
 func codexWindowEvidence(q QuotaState, component string) RoutingQuotaWindow {
 	w := RoutingQuotaWindow{ResetAt: codexWindowReset(&Auth{Quota: q}, component), observedAt: routingQuotaWindowAt(q, component), resetObservedAt: routingQuotaMetadataReceipt(q, component, "Reset"), evidenceHistory: routingQuotaWindowHistory(q, component), durationObservedAt: routingQuotaMetadataReceipt(q, component, "Duration"), windowStartedAt: q.poolObservedAt[component+"Window-Boundary"]}
+	if minutes, err := strconv.ParseInt(q.Signals[component+"Window-Minutes"], 10, 64); err == nil && minutes > 0 && minutes <= 365*24*60 {
+		w.PeriodSeconds = minutes * 60
+	}
 	if used, known := codexRoutingUsedPercent(q, component); known {
 		w.RemainingFraction = validRoutingFraction(1 - math.Min(used, 100)/100)
 	}

@@ -39,3 +39,18 @@ func TestMergeQuotaWindowHistoryKeepsUsageWithoutReset(t *testing.T) {
 		t.Fatalf("usage lifetime not applied at boundary: %+v", retired)
 	}
 }
+
+func TestMergeQuotaWindowHistoryPreservesSuccessProof(t *testing.T) {
+	at := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	failed := QuotaWindowEvidence{ObservedAt: at, HasUsage: true}
+	success := QuotaWindowEvidence{ObservedAt: at, HasUsage: true, RemainingFraction: 0.8, Successful: true}
+	for _, frames := range [][]QuotaWindowEvidence{{failed, success}, {success, failed}} {
+		got := MergeQuotaWindowHistory(at, time.Minute, frames)
+		if len(got) != 1 || !got[0].Successful || got[0].RemainingFraction != 0 {
+			t.Fatalf("lost proof or replaced conservative counter: %+v", got)
+		}
+	}
+	if failed.Successful || !success.Successful {
+		t.Fatal("merge modified original proof")
+	}
+}

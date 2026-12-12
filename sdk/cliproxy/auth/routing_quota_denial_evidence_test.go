@@ -53,6 +53,7 @@ func BenchmarkRoutingQuotaDenialHistory(b *testing.B) {
 			q.recordRoutingWindowHistory("X-Codex-Primary-", history)
 			b.ResetTimer()
 			for b.Loop() {
+				q.retireCodexDenial("X-Codex-")
 				q.retainCodexDenialBasis("X-Codex-", time.Time{})
 			}
 		})

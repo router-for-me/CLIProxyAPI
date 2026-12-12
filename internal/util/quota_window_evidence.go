@@ -14,10 +14,12 @@ type QuotaWindowEvidence struct {
 	HasUsage            bool
 	RemainingFraction   float64
 	HealthyStatus       bool
+	// Successful records a completed inference with usable quota at this receipt.
+	Successful bool
 }
 
 func (o QuotaWindowEvidence) Equal(other QuotaWindowEvidence) bool {
-	return o.ObservedAt.Equal(other.ObservedAt) && o.ResetAt.Equal(other.ResetAt) && o.PeriodSeconds == other.PeriodSeconds && o.HasUsage == other.HasUsage && o.RemainingFraction == other.RemainingFraction && o.HealthyStatus == other.HealthyStatus
+	return o.ObservedAt.Equal(other.ObservedAt) && o.ResetAt.Equal(other.ResetAt) && o.PeriodSeconds == other.PeriodSeconds && o.HasUsage == other.HasUsage && o.RemainingFraction == other.RemainingFraction && o.HealthyStatus == other.HealthyStatus && o.Successful == other.Successful
 }
 
 // MergeQuotaWindowHistory returns an independent ordered set within the history
@@ -59,5 +61,15 @@ func MergeQuotaWindowHistory(latest time.Time, maxAge time.Duration, histories .
 		}
 		return cmp.Compare(b.PeriodSeconds, a.PeriodSeconds)
 	})
-	return slices.CompactFunc(out, func(a, b QuotaWindowEvidence) bool { return a.ObservedAt.Equal(b.ObservedAt) })
+	// Recovery proof belongs to the receipt independently of which counter wins
+	// an equal-receipt tie. Failed copies must not erase a successful inference.
+	compact := out[:0]
+	for _, frame := range out {
+		if len(compact) > 0 && compact[len(compact)-1].ObservedAt.Equal(frame.ObservedAt) {
+			compact[len(compact)-1].Successful = compact[len(compact)-1].Successful || frame.Successful
+		} else {
+			compact = append(compact, frame)
+		}
+	}
+	return compact
 }
