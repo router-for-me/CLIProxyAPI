@@ -513,14 +513,23 @@ func (m *Manager) filterExecutionModels(auth *Auth, routeModel string, candidate
 }
 
 func (m *Manager) filterExecutionModelsForRequest(ctx context.Context, auth *Auth, routeModel string, candidates []string, pooled bool, clientHeaders ...http.Header) []string {
+	var opts cliproxyexecutor.Options
+	if len(clientHeaders) > 0 {
+		opts.Headers = clientHeaders[0]
+	}
+	return m.filterExecutionModelsForOptions(ctx, auth, routeModel, candidates, pooled, opts)
+}
+
+func (m *Manager) filterExecutionModelsForOptions(ctx context.Context, auth *Auth, routeModel string, candidates []string, pooled bool, opts cliproxyexecutor.Options) []string {
 	if len(candidates) == 0 {
 		return nil
 	}
 	now := time.Now()
+	cfg := m.runtimeConfigSnapshot()
 	out := make([]string, 0, len(candidates))
 	for _, upstreamModel := range candidates {
 		stateModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
-		blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, stateModel, now, clientHeaders...)
+		blocked, _, _, _ := isAuthBlockedForAntigravitySelectionModel(ctx, auth, routeModel, stateModel, opts, cfg, now)
 		if blocked {
 			continue
 		}
@@ -540,8 +549,16 @@ func (m *Manager) preparedExecutionModelsWithAlias(auth *Auth, routeModel string
 }
 
 func (m *Manager) preparedExecutionModelsWithAliasForRequest(ctx context.Context, auth *Auth, routeModel string, clientHeaders ...http.Header) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
+	var opts cliproxyexecutor.Options
+	if len(clientHeaders) > 0 {
+		opts.Headers = clientHeaders[0]
+	}
+	return m.preparedExecutionModelsWithAliasForOptions(ctx, auth, routeModel, opts)
+}
+
+func (m *Manager) preparedExecutionModelsWithAliasForOptions(ctx context.Context, auth *Auth, routeModel string, opts cliproxyexecutor.Options) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
 	candidates, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
-	return m.filterExecutionModelsForRequest(ctx, auth, routeModel, candidates, pooled, clientHeaders...), pooled, aliasResult, routing
+	return m.filterExecutionModelsForOptions(ctx, auth, routeModel, candidates, pooled, opts), pooled, aliasResult, routing
 }
 
 func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel string) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
