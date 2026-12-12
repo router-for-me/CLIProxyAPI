@@ -1405,11 +1405,17 @@ func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 		if auth == nil {
 			continue
 		}
+		status := auth.Status
+		// These candidates already passed the host's request-level availability
+		// checks. A historical 502 must not extend an expired cooldown in the plugin.
+		if status == StatusError && statusCodeFromResult(auth.LastError) == http.StatusBadGateway {
+			status = StatusActive
+		}
 		out = append(out, pluginapi.SchedulerAuthCandidate{
 			ID:         auth.ID,
 			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
 			Priority:   authPriority(auth),
-			Status:     string(auth.Status),
+			Status:     string(status),
 			Attributes: schedulerSafeAttributes(auth.Attributes),
 		})
 	}
