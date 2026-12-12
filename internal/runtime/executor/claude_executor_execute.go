@@ -97,7 +97,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	doc := ojson.NewDoc(body)
 	helps.SetStringIfDifferentDoc(doc, "model", upstreamModel)
-	helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
+	provider := e.upstreamRequestLogProvider()
+	if err = helps.NormalizeKimiToolChangesDoc(provider, doc); err != nil {
+		return resp, err
+	}
+	helps.NormalizeClaudeToolChoiceDoc(provider, upstreamModel, doc)
 
 	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 		return resp, err

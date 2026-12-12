@@ -192,7 +192,11 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	}
 	doc := ojson.NewDoc(body)
 	helps.SetStringIfDifferentDoc(doc, "model", upstreamModel)
-	helps.NormalizeClaudeToolChoiceDoc(e.upstreamRequestLogProvider(), upstreamModel, doc)
+	provider := e.upstreamRequestLogProvider()
+	if errNormalize := helps.NormalizeKimiToolChangesDoc(provider, doc); errNormalize != nil {
+		return cliproxyexecutor.Response{}, errNormalize
+	}
+	helps.NormalizeClaudeToolChoiceDoc(provider, upstreamModel, doc)
 	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); errThinking != nil {
 		return cliproxyexecutor.Response{}, errThinking
 	}
