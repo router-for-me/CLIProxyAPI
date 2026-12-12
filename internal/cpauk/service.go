@@ -360,6 +360,16 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 		return ReconfigureResult{Error: ErrClosed}
 	}
 	previous := s.config
+	if (s.starting || s.teardownPending > 0) && s.backend == nil && s.collector == nil && config.Enabled {
+		// Startup owns the backend generation. Absorb reloads that arrive while
+		// the factory is opening so they cannot cancel or reconfigure a
+		// not-yet-published store.
+		s.config = config
+		s.invalidatePricingDemandLocked()
+		s.mu.Unlock()
+		s.snapshots.setConfig(config)
+		return ReconfigureResult{Applied: true}
+	}
 	if !s.validConfig {
 		s.config = config
 		s.validConfig = true
@@ -382,6 +392,13 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 				health.Message = ""
 			})
 		}
+		return ReconfigureResult{Applied: true}
+	}
+	if s.starting && s.backend == nil && s.collector == nil && previous.Enabled && !config.Enabled {
+		// The server's initial asynchronous sync can briefly expose a partial
+		// config before analytics fields are loaded. Do not tear down a valid
+		// startup generation for that transient disabled view.
+		s.mu.Unlock()
 		return ReconfigureResult{Applied: true}
 	}
 	restartFields := restartRequiredFields(previous, config)
@@ -442,6 +459,16 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 	currentCollector := s.collector
 	currentRetention := s.retention
 	if config.Enabled && backend == nil && currentCollector == nil {
+		if s.starting {
+			// Keep the in-flight startup generation alive. It will consume this
+			// config on its next factory attempt instead of being canceled by the
+			// asynchronous server config sync.
+			s.config = config
+			s.invalidatePricingDemandLocked()
+			s.mu.Unlock()
+			s.snapshots.setConfig(config)
+			return ReconfigureResult{Applied: true}
+		}
 		if s.startCancel != nil {
 			s.startCancel()
 			s.startCancel = nil
@@ -1088,6 +1115,16 @@ func (s *service) start(ctx context.Context, sequence uint64, config Config) {
 	var err error
 	delay := 100 * time.Millisecond
 	for {
+		// A config watcher can deliver a newer analytics configuration while
+		// backend startup is retrying. Read it before each attempt so an
+		// accepted reload is not lost behind the stale start argument.
+		s.mu.RLock()
+		if s.closed || sequence != s.startSeq.Load() {
+			s.mu.RUnlock()
+			return
+		}
+		config = s.config
+		s.mu.RUnlock()
 		backend, identityKey, err = callFactory(ctx, s.factory, config)
 		if err == nil {
 			break

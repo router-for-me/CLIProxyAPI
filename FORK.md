@@ -4090,3 +4090,9 @@ regressions cover the byte limits and stream propagation.
 Merged upstream `main` into the fork without rebasing or rewriting the six published fork commits. The merge resolved upstream's server and configuration file splits by moving DL001 hooks into the new route, reload, management, middleware, and config-load files instead of restoring the pre-refactor monoliths. Direct OpenAI Realtime routes receive the limiter after authentication. DL002 files remain unchanged from `53866c01`.
 
 The integration resolved content conflicts in `internal/api/server.go`, `internal/config/config.go`, and `internal/config/parse.go`. It kept upstream's refactored `server.go` and `config.go`, then reapplied the fork behavior in the split files listed under DL001.
+
+### 2026-12-12 - Analytics startup reload hardening
+
+Prevented asynchronous configuration synchronization from canceling or reconfiguring an in-flight CPAUK startup generation. Startup now consumes the latest accepted configuration across retries and defers transient reloads while teardown is pending, avoiding closed-store analytics health states during boot.
+
+Validation: focused CPAUK startup/reload regressions pass and the server build succeeds.
