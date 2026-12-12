@@ -40,6 +40,9 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	functionNameMap := util.SanitizedFunctionNameMap(inputRawJSON)
 	reqDoc := ojson.NewDoc(inputRawJSON)
+	if errMedia := ValidateAntigravityGeminiMedia(reqDoc.Get("@this")); errMedia != nil {
+		return nil, errMedia
+	}
 	if reqDoc.Get("model").Exists() {
 		_ = reqDoc.Delete("model")
 	}
@@ -132,6 +135,11 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 							_ = ensureDeclDoc().SetRaw("parametersJsonSchema", normalizedParams)
 							declarationsChanged = true
 						}
+					} else if parametersJSONSchema := declaration.Get("parameters_json_schema"); parametersJSONSchema.Exists() {
+						if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parametersJSONSchema.Raw); normalizedParams != parametersJSONSchema.Raw {
+							_ = ensureDeclDoc().SetRaw("parameters_json_schema", normalizedParams)
+							declarationsChanged = true
+						}
 					}
 					if declarationDoc != nil {
 						declarationItems = append(declarationItems, declarationDoc.Bytes())
@@ -161,13 +169,16 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 	rewriteGeminiFunctionNamesDocAt(reqDoc, "", functionNameMap)
 
-	if strings.Contains(strings.ToLower(modelName), "claude") {
+	if util.IsClaudeModel(modelName) {
 		SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName, reqDoc, "")
+		ensureAntigravityClaudeFunctionCallIDsDocAt(modelName, reqDoc, "")
 	} else {
 		signature.SanitizeGeminiRequestThoughtSignaturesDoc(reqDoc, "contents")
 	}
 
+	normalizeAntigravityMediaFieldsDocAt(reqDoc, "")
 	common.AttachDefaultSafetySettingsDoc(reqDoc, "safetySettings")
+	normalizeAntigravityRequestDocAt(reqDoc, "")
 
 	modelJSON, _ := json.Marshal(modelName)
 	out := make([]byte, 0, 34+len(modelJSON)+reqDoc.Len())
@@ -177,6 +188,76 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	out = append(out, modelJSON...)
 	out = append(out, '}')
 	return out, nil
+}
+
+func normalizeAntigravityMediaFieldsDocAt(doc *ojson.Doc, prefix string) {
+	contentsPath := prefix + "contents"
+	for contentIndex, content := range doc.Get(contentsPath).Array() {
+		partsPath := fmt.Sprintf("%s.%d.parts", contentsPath, contentIndex)
+		normalizeAntigravityPartsDocAt(doc, content.Get("parts"), partsPath)
+	}
+
+	systemPartsPath := prefix + "systemInstruction.parts"
+	normalizeAntigravityPartsDocAt(doc, doc.Get(systemPartsPath), systemPartsPath)
+}
+
+func normalizeAntigravityPartsDocAt(doc *ojson.Doc, parts ojson.Result, partsPath string) {
+	if !parts.IsArray() {
+		return
+	}
+	for partIndex, part := range parts.Array() {
+		partPath := fmt.Sprintf("%s.%d", partsPath, partIndex)
+		if antigravityMediaFieldNeedsNormalization(part, "inline_data", "inlineData") {
+			normalizeAntigravityMediaFieldDoc(doc, partPath, "inline_data", "inlineData")
+		}
+		if antigravityMediaFieldNeedsNormalization(part, "file_data", "fileData") {
+			normalizeAntigravityMediaFieldDoc(doc, partPath, "file_data", "fileData")
+		}
+		for _, field := range []string{"functionResponse", "function_response"} {
+			if functionParts := part.Get(field + ".parts"); functionParts.IsArray() {
+				normalizeAntigravityPartsDocAt(doc, functionParts, partPath+"."+field+".parts")
+			}
+		}
+	}
+}
+
+func antigravityMediaFieldNeedsNormalization(part ojson.Result, snakeName, camelName string) bool {
+	if part.Get(snakeName).Exists() {
+		return true
+	}
+	media := part.Get(camelName)
+	if !media.Exists() {
+		return false
+	}
+	return media.Get("mime_type").Exists() || (camelName == "fileData" && media.Get("file_uri").Exists())
+}
+
+func normalizeAntigravityMediaFieldDoc(doc *ojson.Doc, partPath, snakeName, camelName string) {
+	snakePath := partPath + "." + snakeName
+	camelPath := partPath + "." + camelName
+	if snake := doc.Get(snakePath); snake.Exists() {
+		if !doc.Get(camelPath).Exists() {
+			_ = doc.SetRaw(camelPath, snake.Raw)
+		}
+		_ = doc.Delete(snakePath)
+	}
+
+	if media := doc.Get(camelPath); media.Exists() {
+		normalizeAntigravityMediaKeyDoc(doc, camelPath, "mime_type", "mimeType")
+		if camelName == "fileData" {
+			normalizeAntigravityMediaKeyDoc(doc, camelPath, "file_uri", "fileUri")
+		}
+	}
+}
+
+func normalizeAntigravityMediaKeyDoc(doc *ojson.Doc, basePath, snakeName, camelName string) {
+	snakePath := basePath + "." + snakeName
+	if snake := doc.Get(snakePath); snake.Exists() {
+		if !doc.Get(basePath + "." + camelName).Exists() {
+			_ = doc.SetRaw(basePath+"."+camelName, snake.Raw)
+		}
+		_ = doc.Delete(snakePath)
+	}
 }
 
 // normalizeGeminiGenerationConfigResponseSchema converts generationConfig.responseJsonSchema
@@ -206,7 +287,7 @@ func normalizeGeminiGenerationConfigResponseSchemaDocAt(doc *ojson.Doc, prefix s
 			oldPath := container + "." + schemaKey
 			if schema := doc.Get(oldPath); schema.Exists() {
 				targetPath := container + ".responseSchema"
-				if !doc.Get(targetPath).Exists() {
+				if !doc.Get(targetPath).Exists() && !doc.Get(container+".response_schema").Exists() {
 					_ = doc.SetRaw(targetPath, schema.Raw)
 				}
 				_ = doc.Delete(oldPath)
@@ -478,12 +559,23 @@ func SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName string, doc
 
 	contentsArray := contents.Array()
 	changed := false
+	droppedModelSinceLastKept := false
+	hasDroppedModelBoundary := false
 	rewrittenContents := make([][]byte, 0, len(contentsArray))
+	mergeBefore := make([]bool, 0, len(contentsArray))
+	appendKeptContent := func(raw []byte) {
+		rewrittenContents = append(rewrittenContents, raw)
+		mergeBefore = append(mergeBefore, droppedModelSinceLastKept)
+		if droppedModelSinceLastKept {
+			hasDroppedModelBoundary = true
+			droppedModelSinceLastKept = false
+		}
+	}
 
 	for contentIndex, content := range contentsArray {
 		parts := content.Get("parts")
 		if !parts.IsArray() {
-			rewrittenContents = append(rewrittenContents, []byte(content.Raw))
+			appendKeptContent([]byte(content.Raw))
 			continue
 		}
 
@@ -502,7 +594,8 @@ func SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName string, doc
 			}
 
 			rawSignature, hasStringSignature := antigravityClaudeGeminiPartThoughtSignature(part)
-			hasSignatureKey := hasStringSignature || antigravityClaudeGeminiPartHasThoughtSignatureKey(part) || antigravityClaudeGeminiPartHasThoughtSignatureKeyInRaw(partResult.Raw)
+			rawSigScan := scanAntigravityClaudeGeminiPartThoughtSignatureKeysInRaw(partResult.Raw)
+			hasSignatureKey := hasStringSignature || antigravityClaudeGeminiPartHasThoughtSignatureKey(part) || rawSigScan.hasAny()
 
 			if hasFunctionResponsePart(part) {
 				if hasSignatureKey {
@@ -547,15 +640,22 @@ func SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName string, doc
 					logAntigravityClaudeGeminiSignatureSanitize(modelName, "drop_thinking_block", "empty_thinking_text", contentIndex, partIndex, rawSignature)
 					continue
 				}
-				if normalized != rawSignature {
+				canonicalVal, hasCanonicalString := stringAtPath(part, "thoughtSignature")
+				hadNonCanonical := rawSigScan.hasNonCanonical ||
+					rawSigScan.canonicalCount != 1 ||
+					!hasCanonicalString ||
+					canonicalVal != normalized
+				if normalized != rawSignature || hadNonCanonical {
 					changed = true
 					contentChanged = true
 					logAntigravityClaudeGeminiSignatureSanitize(modelName, "normalize_signature", "compatible_claude_signature", contentIndex, partIndex, rawSignature)
+					deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
+					part["thoughtSignature"] = normalized
+					partBytes, _ := json.Marshal(part)
+					rewrittenParts = append(rewrittenParts, partBytes)
+				} else {
+					rewrittenParts = append(rewrittenParts, []byte(partResult.Raw))
 				}
-				deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part)
-				part["thoughtSignature"] = normalized
-				partBytes, _ := json.Marshal(part)
-				rewrittenParts = append(rewrittenParts, partBytes)
 				continue
 			}
 
@@ -573,32 +673,271 @@ func SanitizeAntigravityClaudeGeminiRequestSignaturesDocAt(modelName string, doc
 
 		if len(rewrittenParts) == 0 {
 			changed = true
+			if isModelTurn || antigravityClaudeContentRole(content) == "model" {
+				droppedModelSinceLastKept = true
+			}
 			continue
 		}
 		if contentChanged || len(rewrittenParts) != len(partsArray) {
 			contentBytes := []byte(content.Raw)
 			contentBytes, _ = ojson.SetRawBytes(contentBytes, "parts", translatorcommon.JoinRawArray(rewrittenParts))
-			rewrittenContents = append(rewrittenContents, contentBytes)
+			appendKeptContent(contentBytes)
 		} else {
-			rewrittenContents = append(rewrittenContents, []byte(content.Raw))
+			appendKeptContent([]byte(content.Raw))
 		}
 	}
 
 	if !changed {
 		return false
 	}
+	if hasDroppedModelBoundary {
+		rewrittenContents = mergeAdjacentAntigravityClaudeUserContents(rewrittenContents, mergeBefore)
+	}
 	return doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(rewrittenContents)) == nil
 }
 
-func antigravityClaudeGeminiPartHasThoughtSignatureKeyInRaw(raw string) bool {
+func antigravityClaudeContentRole(content ojson.Result) string {
+	if !content.IsObject() {
+		return ""
+	}
+	role := ""
+	content.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "role" {
+			if val.Type == ojson.String {
+				role = strings.ToLower(strings.TrimSpace(val.String()))
+			} else {
+				role = ""
+			}
+		}
+		return true
+	})
+	return role
+}
+
+func antigravityClaudeContentLastParts(content ojson.Result) (parts ojson.Result, count int) {
+	if !content.IsObject() {
+		return ojson.Result{}, 0
+	}
+	content.ForEach(func(key, val ojson.Result) bool {
+		if key.Str == "parts" {
+			count++
+			parts = val
+		}
+		return true
+	})
+	return parts, count
+}
+
+func deleteAllAntigravityKeyOccurrencesDoc(doc *ojson.Doc, path string) {
+	if doc == nil || path == "" {
+		return
+	}
+	for doc.Get(path).Exists() {
+		beforeLen := doc.Len()
+		if errDel := doc.Delete(path); errDel != nil || doc.Len() >= beforeLen {
+			break
+		}
+	}
+}
+
+func isRecognizableAntigravityGeminiPartObject(part ojson.Result) bool {
+	if !part.IsObject() {
+		return false
+	}
+	recognized := false
+	part.ForEach(func(key, val ojson.Result) bool {
+		switch key.Str {
+		case "text":
+			if val.Type == ojson.String {
+				recognized = true
+				return false
+			}
+		case "inlineData", "inline_data",
+			"fileData", "file_data",
+			"functionCall", "function_call",
+			"functionResponse", "function_response",
+			"executableCode", "executable_code",
+			"codeExecutionResult", "code_execution_result",
+			"videoMetadata", "video_metadata":
+			if val.IsObject() {
+				recognized = true
+				return false
+			}
+		}
+		return true
+	})
+	return recognized
+}
+
+func extractAntigravityClaudeUserTurnParts(content ojson.Result) (parts [][]byte, partsCount int, partsIsArr bool, mergeable bool) {
+	lastParts, count := antigravityClaudeContentLastParts(content)
+	if count == 0 || lastParts.Type == ojson.Null {
+		return nil, count, false, true
+	}
+	if lastParts.IsArray() {
+		var extracted [][]byte
+		lastParts.ForEach(func(_, part ojson.Result) bool {
+			if raw := strings.TrimSpace(part.Raw); raw != "" {
+				extracted = append(extracted, []byte(raw))
+			}
+			return true
+		})
+		return extracted, count, true, true
+	}
+	if isRecognizableAntigravityGeminiPartObject(lastParts) {
+		if raw := strings.TrimSpace(lastParts.Raw); raw != "" {
+			return [][]byte{[]byte(raw)}, count, false, true
+		}
+	}
+	return nil, count, false, false
+}
+
+// mergeAdjacentAntigravityClaudeUserContents merges consecutive user turns only
+// across boundaries where an intervening emptied model turn was dropped
+// (mergeBefore[k] == true), preserving original part order and leaving
+// pre-existing user boundaries or non-losslessly-mergeable turns untouched.
+func mergeAdjacentAntigravityClaudeUserContents(contents [][]byte, mergeBefore []bool) [][]byte {
+	n := len(contents)
+	if n < 2 || len(mergeBefore) != n {
+		return contents
+	}
+
+	type parsedUserTurn struct {
+		isMergeableUser bool
+		parts           [][]byte
+		partsCount      int
+		partsIsArr      bool
+	}
+	turns := make([]parsedUserTurn, n)
+	hasMergeableBoundary := false
+	for i, raw := range contents {
+		parsed := util.ParseGJSONBytesNoCopy(raw)
+		if antigravityClaudeContentRole(parsed) == "user" {
+			parts, partsCount, partsIsArr, mergeable := extractAntigravityClaudeUserTurnParts(parsed)
+			if mergeable {
+				turns[i] = parsedUserTurn{
+					isMergeableUser: true,
+					parts:           parts,
+					partsCount:      partsCount,
+					partsIsArr:      partsIsArr,
+				}
+				if i > 0 && mergeBefore[i] && turns[i-1].isMergeableUser {
+					hasMergeableBoundary = true
+				}
+			}
+		}
+	}
+	if !hasMergeableBoundary {
+		return contents
+	}
+
+	merged := make([][]byte, 0, n)
+	for i := 0; i < n; {
+		if !turns[i].isMergeableUser {
+			merged = append(merged, contents[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && turns[j].isMergeableUser && mergeBefore[j] {
+			j++
+		}
+		if j-i < 2 {
+			merged = append(merged, contents[i])
+			i = j
+			continue
+		}
+
+		totalParts := 0
+		for k := i; k < j; k++ {
+			totalParts += len(turns[k].parts)
+		}
+		combinedParts := make([][]byte, 0, totalParts)
+		for k := i; k < j; k++ {
+			combinedParts = append(combinedParts, turns[k].parts...)
+		}
+
+		if turns[i].partsIsArr || len(combinedParts) > 0 {
+			turnDoc := ojson.NewDoc(contents[i])
+			if turns[i].partsCount > 1 || !turns[i].partsIsArr {
+				deleteAllAntigravityKeyOccurrencesDoc(turnDoc, "parts")
+			}
+			if errSet := turnDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(combinedParts)); errSet == nil {
+				merged = append(merged, turnDoc.Bytes())
+			} else {
+				merged = append(merged, contents[i:j]...)
+			}
+		} else {
+			merged = append(merged, contents[i])
+		}
+		i = j
+	}
+	return merged
+}
+
+var antigravityClaudeGeminiThoughtSignaturePaths = [][]string{
+	{"thoughtSignature"},
+	{"thought_signature"},
+	{"functionCall", "thoughtSignature"},
+	{"functionCall", "thought_signature"},
+	{"function_call", "thoughtSignature"},
+	{"function_call", "thought_signature"},
+	{"functionResponse", "thoughtSignature"},
+	{"functionResponse", "thought_signature"},
+	{"function_response", "thoughtSignature"},
+	{"function_response", "thought_signature"},
+	{"extra_content", "google", "thought_signature"},
+	{"extra_content", "google", "thoughtSignature"},
+}
+
+type antigravityClaudeGeminiRawSignatureScan struct {
+	canonicalCount  int
+	hasNonCanonical bool
+}
+
+func (s antigravityClaudeGeminiRawSignatureScan) hasAny() bool {
+	return s.canonicalCount > 0 || s.hasNonCanonical
+}
+
+type antigravityRawJSONFrame struct {
+	isObject  bool
+	expectKey bool
+	key       string
+}
+
+func matchAntigravityClaudeGeminiSignatureStack(stack []antigravityRawJSONFrame) (bool, bool) {
+	for _, frame := range stack {
+		if !frame.isObject {
+			return false, false
+		}
+	}
+	for pathIdx, path := range antigravityClaudeGeminiThoughtSignaturePaths {
+		if len(path) != len(stack) {
+			continue
+		}
+		matched := true
+		for i, key := range path {
+			if stack[i].key != key {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return pathIdx == 0, pathIdx > 0
+		}
+	}
+	return false, false
+}
+
+func scanAntigravityClaudeGeminiPartThoughtSignatureKeysInRaw(raw string) antigravityClaudeGeminiRawSignatureScan {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	var stack []bool
-	expectKey := false
+	var stack []antigravityRawJSONFrame
+	var scan antigravityClaudeGeminiRawSignatureScan
 
 	for {
-		t, err := dec.Token()
-		if err != nil {
+		t, errTok := dec.Token()
+		if errTok != nil {
 			break
 		}
 
@@ -606,60 +945,45 @@ func antigravityClaudeGeminiPartHasThoughtSignatureKeyInRaw(raw string) bool {
 		case json.Delim:
 			switch v {
 			case '{':
-				stack = append(stack, true)
-				expectKey = true
-			case '}':
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-				if len(stack) > 0 && stack[len(stack)-1] {
-					expectKey = true
-				} else {
-					expectKey = false
-				}
+				stack = append(stack, antigravityRawJSONFrame{isObject: true, expectKey: true})
 			case '[':
-				stack = append(stack, false)
-				expectKey = false
-			case ']':
+				stack = append(stack, antigravityRawJSONFrame{isObject: false})
+			case '}', ']':
 				if len(stack) > 0 {
 					stack = stack[:len(stack)-1]
 				}
-				if len(stack) > 0 && stack[len(stack)-1] {
-					expectKey = true
-				} else {
-					expectKey = false
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].key = ""
 				}
 			}
 		case string:
-			if expectKey && len(stack) > 0 && stack[len(stack)-1] {
-				if v == "thoughtSignature" || v == "thought_signature" {
-					return true
-				}
-				expectKey = false
-			} else {
-				if len(stack) > 0 && stack[len(stack)-1] {
-					expectKey = true
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				if stack[len(stack)-1].expectKey {
+					stack[len(stack)-1].key = v
+					stack[len(stack)-1].expectKey = false
+					if isCanonical, isNonCanonical := matchAntigravityClaudeGeminiSignatureStack(stack); isCanonical {
+						scan.canonicalCount++
+					} else if isNonCanonical {
+						scan.hasNonCanonical = true
+					}
+				} else {
+					stack[len(stack)-1].expectKey = true
+					stack[len(stack)-1].key = ""
 				}
 			}
 		default:
-			if len(stack) > 0 && stack[len(stack)-1] {
-				expectKey = true
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				stack[len(stack)-1].expectKey = true
+				stack[len(stack)-1].key = ""
 			}
 		}
 	}
-	return false
+	return scan
 }
 
 func antigravityClaudeGeminiPartHasThoughtSignatureKey(part map[string]any) bool {
-	for _, path := range [][]string{
-		{"thoughtSignature"},
-		{"thought_signature"},
-		{"functionCall", "thoughtSignature"},
-		{"functionCall", "thought_signature"},
-		{"functionResponse", "thoughtSignature"},
-		{"functionResponse", "thought_signature"},
-		{"extra_content", "google", "thought_signature"},
-	} {
+	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		if hasKeyAtPath(part, path...) {
 			return true
 		}
@@ -683,33 +1007,39 @@ func hasKeyAtPath(value map[string]any, path ...string) bool {
 }
 
 func antigravityClaudeGeminiPartThoughtSignature(part map[string]any) (string, bool) {
-	for _, path := range [][]string{
-		{"thoughtSignature"},
-		{"thought_signature"},
-		{"functionCall", "thoughtSignature"},
-		{"functionCall", "thought_signature"},
-		{"functionResponse", "thoughtSignature"},
-		{"functionResponse", "thought_signature"},
-		{"extra_content", "google", "thought_signature"},
-	} {
+	fallback := ""
+	hasFallback := false
+	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		if value, ok := stringAtPath(part, path...); ok {
-			return value, true
+			if strings.TrimSpace(value) != "" {
+				return value, true
+			}
+			if !hasFallback {
+				fallback = value
+				hasFallback = true
+			}
 		}
 	}
-	return "", false
+	return fallback, hasFallback
 }
 
 func deleteAntigravityClaudeGeminiPartThoughtSignatureFields(part map[string]any) {
-	for _, path := range [][]string{
-		{"thoughtSignature"},
-		{"thought_signature"},
-		{"functionCall", "thoughtSignature"},
-		{"functionCall", "thought_signature"},
-		{"functionResponse", "thoughtSignature"},
-		{"functionResponse", "thought_signature"},
-		{"extra_content", "google", "thought_signature"},
-	} {
+	for _, path := range antigravityClaudeGeminiThoughtSignaturePaths {
 		deleteAtPath(part, path...)
+	}
+	pruneEmptyExtraContentGoogle(part)
+}
+
+func pruneEmptyExtraContentGoogle(part map[string]any) {
+	extraContent, ok := part["extra_content"].(map[string]any)
+	if !ok {
+		return
+	}
+	if google, okGoogle := extraContent["google"].(map[string]any); okGoogle && len(google) == 0 {
+		delete(extraContent, "google")
+	}
+	if len(extraContent) == 0 {
+		delete(part, "extra_content")
 	}
 }
 
@@ -798,7 +1128,7 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 	byName := make(map[string][]int, len(collected))
 	var emptyNameIdxs []int
 	for idx, resp := range collected {
-		funcResp := resp.Get("functionResponse")
+		funcResp := translatorcommon.GeminiPartFunctionResponse(resp)
 		if id := funcResp.Get("id").String(); id != "" {
 			byID[id] = append(byID[id], idx)
 		}
@@ -887,38 +1217,51 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 }
 
 func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
+	if !part.IsObject() {
+		return nil, false
+	}
 	inline := part.Get("inlineData")
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		inline = part.Get("inline_data")
 	}
-	if !inline.Exists() {
+	if !inline.IsObject() {
 		return nil, false
 	}
 	data := inline.Get("data").String()
 	if data == "" {
 		return nil, false
 	}
-	mimeType := inline.Get("mimeType").String()
-	if mimeType == "" {
-		mimeType = inline.Get("mime_type").String()
+	mimeType := antigravityMediaMIMEType(inline)
+	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return nil, false
 	}
-	if mimeType == "" {
-		// Cloud Code Assist ignores inlineData without mimeType.
-		mimeType = "image/png"
+	return AntigravityInlineDataPart(mimeType, data), true
+}
+
+func functionResponseFieldKey(part ojson.Result) string {
+	if !part.IsObject() {
+		return ""
 	}
-	outDoc := ojson.NewDoc([]byte(`{"inlineData":{"mimeType":"","data":""}}`))
-	_ = outDoc.Set("inlineData.mimeType", mimeType)
-	_ = outDoc.Set("inlineData.data", data)
-	return outDoc.Bytes(), true
+	if part.Get("functionResponse").IsObject() {
+		return "functionResponse"
+	}
+	if part.Get("function_response").IsObject() {
+		return "function_response"
+	}
+	return ""
 }
 
 func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) ojson.Result {
 	if len(images) == 0 {
 		return response
 	}
+	key := functionResponseFieldKey(response)
+	if key == "" {
+		key = "functionResponse"
+	}
 	targetDoc := ojson.NewDocString(response.Raw)
 	for _, img := range images {
-		_ = targetDoc.SetRawBytes("functionResponse.parts.-1", img)
+		_ = targetDoc.SetRawBytes(key+".parts.-1", img)
 	}
 	return util.ParseGJSONBytesNoCopy(targetDoc.Bytes())
 }
@@ -926,12 +1269,14 @@ func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) 
 // collectFunctionResponsesWithSiblingInlineData keeps functionResponse parts and
 // moves sibling inline_data/inlineData onto the nearest preceding functionResponse.
 // Leading images before the first functionResponse attach to that first response.
-func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) []ojson.Result {
+// Parts not associated with a function response are returned separately for preservation.
+func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) ([]ojson.Result, [][]byte) {
 	responses := make([]ojson.Result, 0)
+	otherParts := make([][]byte, 0)
 	leadingImages := make([][]byte, 0)
 	current := -1
 	parts.ForEach(func(_, part ojson.Result) bool {
-		if part.Get("functionResponse").Exists() {
+		if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
 			responses = append(responses, part)
 			current = len(responses) - 1
 			if len(leadingImages) > 0 {
@@ -942,6 +1287,7 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) []ojson.R
 		}
 		imagePart, ok := normalizeAntigravityInlineDataPart(part)
 		if !ok {
+			otherParts = append(otherParts, []byte(part.Raw))
 			return true
 		}
 		if current >= 0 {
@@ -951,7 +1297,7 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) []ojson.R
 		leadingImages = append(leadingImages, imagePart)
 		return true
 	})
-	return responses
+	return responses, otherParts
 }
 
 // parseFunctionResponseRaw attempts to normalize a function response part into a JSON object string.
@@ -960,16 +1306,21 @@ func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) []ojson.R
 func parseFunctionResponseRaw(response ojson.Result, fallbackName string) string {
 	if response.IsObject() && ojson.Valid(response.Raw) {
 		raw := response.Raw
-		name := response.Get("functionResponse.name").String()
+		key := functionResponseFieldKey(response)
+		if key == "" {
+			key = "functionResponse"
+		}
+		name := response.Get(key + ".name").String()
 		if strings.TrimSpace(name) == "" && fallbackName != "" {
-			updated, _ := ojson.SetBytes([]byte(raw), "functionResponse.name", fallbackName)
-			raw = string(updated)
+			frDoc := ojson.NewDocString(raw)
+			_ = frDoc.Set(key+".name", fallbackName)
+			raw = frDoc.String()
 		}
 		return raw
 	}
 
 	log.Debugf("parse function response failed, using fallback")
-	funcResp := response.Get("functionResponse")
+	funcResp := translatorcommon.GeminiPartFunctionResponse(response)
 	if funcResp.Exists() {
 		frDoc := ojson.NewDoc([]byte(`{"functionResponse":{"name":"","response":{"result":""}}}`))
 		name := funcResp.Get("name").String()
@@ -1038,13 +1389,9 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			allContentsAreObjects = false
 			return true
 		}
-		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
-			if part.Get("functionResponse").Exists() {
-				needsGrouping = true
-				return false
-			}
-			return true
-		})
+		if translatorcommon.GeminiPartsHaveFunctionResponse(content.Get("parts")) {
+			needsGrouping = true
+		}
 		return !needsGrouping
 	})
 	if contents.IsArray() && allContentsAreObjects && !needsGrouping {
@@ -1055,10 +1402,36 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 	contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
 	var pendingGroups []*FunctionCallGroup // Groups awaiting completion with responses
 	var collectedResponses []ojson.Result  // Standalone responses to be matched
-	appendFunctionResponses := func(responses []ojson.Result, callNames []string) {
+	var deferredOtherContents [][]byte
+	flushDeferredOtherContents := func() {
+		contentItems = append(contentItems, deferredOtherContents...)
+		deferredOtherContents = nil
+	}
+	appendFunctionResponses := func(responses []ojson.Result, group *FunctionCallGroup) {
+		var callNameByID map[string]string
+		for idx, id := range group.CallIDs {
+			if id == "" || idx >= len(group.CallNames) {
+				continue
+			}
+			if callNameByID == nil {
+				callNameByID = make(map[string]string, len(group.CallIDs))
+			}
+			if _, exists := callNameByID[id]; !exists {
+				callNameByID[id] = group.CallNames[idx]
+			}
+		}
 		partItems := make([][]byte, 0, len(responses))
 		for responseIndex, response := range responses {
-			partRaw := parseFunctionResponseRaw(response, callNames[responseIndex])
+			fallbackName := ""
+			if callNameByID != nil {
+				if id := translatorcommon.GeminiPartFunctionResponse(response).Get("id").String(); id != "" {
+					fallbackName = callNameByID[id]
+				}
+			}
+			if fallbackName == "" && responseIndex < len(group.CallNames) {
+				fallbackName = group.CallNames[responseIndex]
+			}
+			partRaw := parseFunctionResponseRaw(response, fallbackName)
 			if partRaw != "" {
 				partItems = append(partItems, []byte(partRaw))
 			}
@@ -1067,6 +1440,9 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
 			functionResponseContent, _ = ojson.SetRawBytes(functionResponseContent, "parts", translatorcommon.JoinRawArray(partItems))
 			contentItems = append(contentItems, functionResponseContent)
+		}
+		if len(pendingGroups) == 0 {
+			flushDeferredOtherContents()
 		}
 	}
 
@@ -1077,7 +1453,7 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 		parts := value.Get("parts")
 
 		// Collect function responses and attach sibling inlineData to the nearest one.
-		responsePartsInThisContent := collectFunctionResponsesWithSiblingInlineData(parts)
+		responsePartsInThisContent, otherPartsInThisContent := collectFunctionResponsesWithSiblingInlineData(parts)
 
 		// If this content has function responses, collect them
 		if len(responsePartsInThisContent) > 0 {
@@ -1092,25 +1468,37 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 				var groupResponses []ojson.Result
 				groupResponses, collectedResponses = selectGroupResponses(collectedResponses, group)
 
-				appendFunctionResponses(groupResponses, group.CallNames)
+				appendFunctionResponses(groupResponses, group)
 			}
 			if len(pendingGroups) == 0 {
 				// Any remaining responses in this turn have no preceding functionCall group
 				// to match and must not leak into subsequent model turns.
 				collectedResponses = nil
 			}
+			if len(otherPartsInThisContent) > 0 && value.IsObject() {
+				userContentDoc := ojson.NewDocString(value.Raw)
+				if errSetRole := userContentDoc.Set("role", "user"); errSetRole != nil {
+					log.Warnf("failed to preserve user role in function response content: %v", errSetRole)
+				} else if errSetParts := userContentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(otherPartsInThisContent)); errSetParts != nil {
+					log.Warnf("failed to preserve user parts in function response content: %v", errSetParts)
+				} else if len(pendingGroups) > 0 {
+					deferredOtherContents = append(deferredOtherContents, userContentDoc.Bytes())
+				} else {
+					contentItems = append(contentItems, userContentDoc.Bytes())
+				}
+			}
 
-			return true // Skip adding this content, responses are merged
+			return true // Skip adding the original content; responses are merged and other parts preserved.
 		}
 
-		// If this is a model with function calls, create a new group
-		if role == "model" {
+		// If this is a model turn (or an untagged/non-user turn carrying function calls), create a new group
+		if role == "model" || (role != "user" && translatorcommon.GeminiPartsHaveFunctionCall(parts)) {
 			var callIDs []string
 			var callNames []string
 			parts.ForEach(func(_, part ojson.Result) bool {
-				if part.Get("functionCall").Exists() {
-					callIDs = append(callIDs, part.Get("functionCall.id").String())
-					callNames = append(callNames, part.Get("functionCall.name").String())
+				if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
+					callIDs = append(callIDs, fc.Get("id").String())
+					callNames = append(callNames, fc.Get("name").String())
 				}
 				return true
 			})
@@ -1144,7 +1532,11 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 				log.Warnf("failed to parse content")
 				return true
 			}
-			contentItems = append(contentItems, []byte(value.Raw))
+			if len(pendingGroups) > 0 {
+				deferredOtherContents = append(deferredOtherContents, []byte(value.Raw))
+			} else {
+				contentItems = append(contentItems, []byte(value.Raw))
+			}
 		}
 
 		return true
@@ -1153,12 +1545,13 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 	// Handle any remaining pending groups with remaining responses
 	for _, group := range pendingGroups {
 		if len(collectedResponses) >= group.ResponsesNeeded {
-			groupResponses := collectedResponses[:group.ResponsesNeeded]
-			collectedResponses = collectedResponses[group.ResponsesNeeded:]
+			groupResponses, remaining := selectGroupResponses(collectedResponses, group)
+			collectedResponses = remaining
 
-			appendFunctionResponses(groupResponses, group.CallNames)
+			appendFunctionResponses(groupResponses, group)
 		}
 	}
+	flushDeferredOtherContents()
 
 	// Update the document with the new contents
 	_ = doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(contentItems))

@@ -2,14 +2,13 @@ package openai
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -69,18 +68,17 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAvailableAuthsForModel(mod
 	if h == nil || h.AuthManager == nil {
 		return nil, ""
 	}
-	resolvedModelName := responsesWebsocketResolvedModelName(modelName)
+	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
 	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
 	if len(providerSet) == 0 {
 		return nil, modelKey
 	}
 
-	registryRef := registry.GetGlobalRegistry()
 	now := time.Now()
 	auths := h.AuthManager.List()
 	available := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
-		if !responsesWebsocketAuthMatchesModel(auth, providerSet, modelKey, registryRef, now) {
+		if !h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now) {
 			continue
 		}
 		available = append(available, auth)
@@ -139,46 +137,41 @@ func responsesWebsocketAuthSupportsIncrementalInput(auth *coreauth.Auth) bool {
 	return websocketUpstreamSupportsIncrementalInput(auth.Attributes, auth.Metadata)
 }
 
-func responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
+func responsesWebsocketBaseModelKey(modelName string) string {
+	parsed := thinking.ParseSuffix(modelName)
+	if baseModel := strings.TrimSpace(parsed.ModelName); baseModel != "" {
+		return baseModel
+	}
+	return strings.TrimSpace(modelName)
+}
+
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(auth *coreauth.Auth, modelName string, pinnedModelKey string, homeRuntime bool) bool {
 	if auth == nil {
 		return false
 	}
-	providerSet, modelKey := responsesWebsocketProviderSetForModel(responsesWebsocketResolvedModelName(modelName))
-	providerKey := strings.ToLower(strings.TrimSpace(auth.Provider))
-	if !homeRuntime || len(providerSet) > 0 {
-		if _, ok := providerSet[providerKey]; !ok {
-			return false
-		}
-	}
-	if !responsesWebsocketAuthAvailableForModel(auth, modelKey, time.Now()) {
-		return false
-	}
-
+	now := time.Now()
 	if homeRuntime {
-		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey))
+		modelKey := responsesWebsocketBaseModelKey(modelName)
+		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
+			responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 	}
-	return registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey)
+	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
+	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
+	return h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now)
 }
 
-func responsesWebsocketResolvedModelName(modelName string) string {
-	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName == "auto" {
-		resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
-		if initialSuffix.HasSuffix {
-			return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-		}
-		return resolvedBase
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModelName(modelName string) string {
+	if h != nil && h.BaseAPIHandler != nil {
+		return h.ResolveRequestedModelName(modelName)
 	}
-	return util.ResolveAutoModel(modelName)
+	var base *handlers.BaseAPIHandler
+	return base.ResolveRequestedModelName(modelName)
 }
 
 func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string]struct{}, string) {
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
-	providers := util.GetProviderName(baseModel)
-	if len(providers) == 0 && baseModel != resolvedModelName {
-		providers = util.GetProviderName(resolvedModelName)
-	}
+	providers := handlers.RegisteredModelProviders(resolvedModelName, baseModel)
 	providerSet := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {
 		providerKey := strings.TrimSpace(strings.ToLower(provider))
@@ -187,14 +180,17 @@ func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string
 		}
 		providerSet[providerKey] = struct{}{}
 	}
+	exactModel := strings.TrimSpace(resolvedModelName)
 	modelKey := baseModel
 	if modelKey == "" {
-		modelKey = strings.TrimSpace(resolvedModelName)
+		modelKey = exactModel
+	} else if len(providerSet) > 0 && exactModel != baseModel && len(handlers.RegisteredModelProviders(baseModel, baseModel)) == 0 {
+		modelKey = exactModel
 	}
 	return providerSet, modelKey
 }
 
-func responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[string]struct{}, modelKey string, registryRef *registry.ModelRegistry, now time.Time) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[string]struct{}, resolvedModelName, modelKey string, now time.Time) bool {
 	if auth == nil {
 		return false
 	}
@@ -202,7 +198,15 @@ func responsesWebsocketAuthMatchesModel(auth *coreauth.Auth, providerSet map[str
 	if _, ok := providerSet[providerKey]; !ok {
 		return false
 	}
-	if modelKey != "" && registryRef != nil && !registryRef.ClientSupportsModel(auth.ID, modelKey) {
+	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
+		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
+		return source != "" && responsesWebsocketAuthAvailableForModel(auth, source, now)
+	}
+	exactModel := strings.TrimSpace(resolvedModelName)
+	if exactModel != "" && exactModel != modelKey && registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, exactModel) {
+		return responsesWebsocketAuthAvailableForModel(auth, exactModel, now)
+	}
+	if modelKey != "" && !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, modelKey) {
 		return false
 	}
 	return responsesWebsocketAuthAvailableForModel(auth, modelKey, now)

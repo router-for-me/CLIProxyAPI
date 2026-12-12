@@ -998,3 +998,152 @@ func TestSanitizeAntigravityRequestSchemasPreservesToolArrayWhitespace(t *testin
 		t.Fatalf("pretty-printed tools lost whitespace outside the cleaned declaration\nwant:\n%s\ngot:\n%s", want, got)
 	}
 }
+
+func TestSanitizeAntigravityRequestSchemasNormalizesNumericProtoTypesInWrappedDeclarations_Issue8032(t *testing.T) {
+	input := `{
+		"request": {
+			"tools": [{
+				"function_declarations": [{
+					"name": "search",
+					"parameters_json_schema": {
+						"type": 6,
+						"properties": {
+							"query": {"type": 1},
+							"tags": {"type": 5, "items": {"type": 1}},
+							"emptyObj": {"type": 6}
+						},
+						"required": ["query"]
+					},
+					"response": {
+						"type": 6,
+						"properties": {
+							"matches": {"type": 5, "items": {"type": 1}}
+						}
+					}
+				}]
+			}]
+		}
+	}`
+
+	got := sanitizeAntigravityRequestSchemasForModel(input, true, false)
+	decl := ojson.Get(got, "request.tools.0.function_declarations.0")
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"parameters_json_schema.type", "object"},
+		{"parameters_json_schema.properties.query.type", "string"},
+		{"parameters_json_schema.properties.tags.type", "array"},
+		{"parameters_json_schema.properties.tags.items.type", "string"},
+		{"parameters_json_schema.properties.emptyObj.type", "object"},
+		{"parameters_json_schema.properties.emptyObj.properties.reason.type", "string"},
+		{"response.type", "object"},
+		{"response.properties.matches.type", "array"},
+		{"response.properties.matches.items.type", "string"},
+	} {
+		val := decl.Get(tc.path)
+		if val.Type != ojson.String || val.String() != tc.want {
+			t.Fatalf("%s = %s (type %v), want string %q; decl=%s", tc.path, val.Raw, val.Type, tc.want, decl.Raw)
+		}
+	}
+}
+
+func TestSanitizeAntigravityDeclarationPreservesExistingParameters_Issue8847(t *testing.T) {
+	t.Run("canonical parameters wins over parametersJsonSchema without overwrite or duplicate keys", func(t *testing.T) {
+		payload := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","$id":"drop","properties":{"keep":{"type":"string"}}},"parametersJsonSchema":{"type":"object","properties":{"overwrite":{"type":"string"}}}}]}]}}`
+		got := sanitizeAntigravityRequestSchemas(payload, false)
+		decl := ojson.Get(got, "request.tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() {
+			t.Fatalf("parametersJsonSchema should be stripped when canonical parameters exists: %s", decl.Raw)
+		}
+		if !decl.Get("parameters.properties.keep").Exists() {
+			t.Fatalf("canonical parameters.properties.keep was overwritten: %s", decl.Raw)
+		}
+		if decl.Get("parameters.properties.overwrite").Exists() {
+			t.Fatalf("parametersJsonSchema overwrote canonical parameters: %s", decl.Raw)
+		}
+		if decl.Get(`parameters.\$id`).Exists() {
+			t.Fatalf("canonical parameters was not cleaned: %s", decl.Raw)
+		}
+		if count := strings.Count(decl.Raw, `"parameters"`); count != 1 {
+			t.Fatalf("expected exactly one parameters key, got %d in %s", count, decl.Raw)
+		}
+	})
+
+	t.Run("null parametersJsonSchema does not clobber canonical parameters", func(t *testing.T) {
+		payload := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","$id":"drop","properties":{"keep":{"type":"string"}}},"parametersJsonSchema":null}]}]}}`
+		got := sanitizeAntigravityRequestSchemas(payload, false)
+		decl := ojson.Get(got, "request.tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() {
+			t.Fatalf("null parametersJsonSchema should be stripped: %s", decl.Raw)
+		}
+		if !decl.Get("parameters.properties.keep").Exists() {
+			t.Fatalf("canonical parameters was clobbered by null parametersJsonSchema: %s", decl.Raw)
+		}
+	})
+
+	t.Run("null parameters allows parametersJsonSchema promotion", func(t *testing.T) {
+		payload := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":null,"parametersJsonSchema":{"type":"object","$id":"drop","properties":{"promoted":{"type":"string"}}}}]}]}}`
+		got := sanitizeAntigravityRequestSchemas(payload, false)
+		decl := ojson.Get(got, "request.tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() {
+			t.Fatalf("parametersJsonSchema should be renamed onto parameters when parameters is null: %s", decl.Raw)
+		}
+		if !decl.Get("parameters.properties.promoted").Exists() {
+			t.Fatalf("parametersJsonSchema was not promoted onto null parameters: %s", decl.Raw)
+		}
+		if decl.Get(`parameters.\$id`).Exists() {
+			t.Fatalf("promoted parameters schema was not cleaned: %s", decl.Raw)
+		}
+	})
+
+	t.Run("null parametersJsonSchema alone is stripped without writing null parameters", func(t *testing.T) {
+		payload := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parametersJsonSchema":null}]}]}}`
+		got := sanitizeAntigravityRequestSchemas(payload, false)
+		decl := ojson.Get(got, "request.tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() {
+			t.Fatalf("null parametersJsonSchema should be stripped: %s", decl.Raw)
+		}
+		if decl.Get("parameters").Exists() {
+			t.Fatalf("null parametersJsonSchema should not synthesize parameters: %s", decl.Raw)
+		}
+	})
+
+	t.Run("non-object parameters allows object parametersJsonSchema promotion", func(t *testing.T) {
+		payload := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":"invalid","parametersJsonSchema":{"type":"object","$id":"drop","properties":{"promoted":{"type":"string"}}}}]}]}}`
+		got := sanitizeAntigravityRequestSchemas(payload, false)
+		decl := ojson.Get(got, "request.tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() {
+			t.Fatalf("parametersJsonSchema should be promoted over non-object parameters: %s", decl.Raw)
+		}
+		if !decl.Get("parameters.properties.promoted").Exists() {
+			t.Fatalf("object parametersJsonSchema was not promoted over non-object parameters: %s", decl.Raw)
+		}
+		if decl.Get(`parameters.\$id`).Exists() {
+			t.Fatalf("promoted parameters schema was not cleaned: %s", decl.Raw)
+		}
+	})
+
+	t.Run("duplicate parametersJsonSchema keys are stripped in a single pass", func(t *testing.T) {
+		withCanonical := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parameters":{"type":"object","$id":"drop","properties":{"keep":{"type":"string"}}},"parametersJsonSchema":{"type":"object","properties":{"dup1":{"type":"string"}}},"parametersJsonSchema":{"type":"object","properties":{"dup2":{"type":"string"}}}}]}]}}`
+		gotCanonical := sanitizeAntigravityRequestSchemas(withCanonical, false)
+		declCanonical := ojson.Get(gotCanonical, "request.tools.0.functionDeclarations.0")
+		if strings.Contains(declCanonical.Raw, "parametersJsonSchema") {
+			t.Fatalf("duplicate parametersJsonSchema remained: %s", declCanonical.Raw)
+		}
+		if !declCanonical.Get("parameters.properties.keep").Exists() || declCanonical.Get(`parameters.\$id`).Exists() {
+			t.Fatalf("canonical parameters was not preserved and cleaned: %s", declCanonical.Raw)
+		}
+
+		withoutCanonical := `{"request":{"tools":[{"functionDeclarations":[{"name":"t","parametersJsonSchema":{"type":"object","$id":"drop","properties":{"first":{"type":"string"}}},"parametersJsonSchema":{"type":"object","properties":{"second":{"type":"string"}}}}]}]}}`
+		gotPromoted := sanitizeAntigravityRequestSchemas(withoutCanonical, false)
+		declPromoted := ojson.Get(gotPromoted, "request.tools.0.functionDeclarations.0")
+		if strings.Contains(declPromoted.Raw, "parametersJsonSchema") {
+			t.Fatalf("duplicate parametersJsonSchema remained after promotion: %s", declPromoted.Raw)
+		}
+		if !declPromoted.Get("parameters.properties.first").Exists() || declPromoted.Get("parameters.properties.second").Exists() || declPromoted.Get(`parameters.\$id`).Exists() {
+			t.Fatalf("first-wins parametersJsonSchema was not promoted and cleaned: %s", declPromoted.Raw)
+		}
+	})
+}

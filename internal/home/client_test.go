@@ -64,6 +64,34 @@ func TestAuthDispatchRequestDefaultsCountToOne(t *testing.T) {
 	}
 }
 
+func TestAuthDispatchRequestAdvertisesExecutorPlugins(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		plugins map[string][]string
+		want    string
+	}{
+		{name: "absent"},
+		{name: "supported-with-no-plugins", plugins: map[string][]string{}, want: `{}`},
+		{name: "ready", plugins: map[string][]string{"demo": {"antigravity"}}, want: `{"demo":["antigravity"]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := newAuthDispatchRequest("model", "", "", nil, 1, "", nil, "")
+			req.ExecutorPlugins = tt.plugins
+			raw, errMarshal := json.Marshal(req)
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			var payload map[string]json.RawMessage
+			if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+				t.Fatal(errUnmarshal)
+			}
+			if got := string(payload["executor_plugins"]); got != tt.want {
+				t.Errorf("executor_plugins = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAuthDispatchRequestIncludesCredentialPolicy(t *testing.T) {
 	req := newAuthDispatchRequest("gpt-5.4", "", "", nil, 1, "codex_alpha_search_v1", nil, "")
 	raw, errMarshal := json.Marshal(&req)
@@ -226,6 +254,47 @@ func TestAuthDispatchRequestIncludesNodeKind(t *testing.T) {
 	}
 	if got := payload["node_kind"]; got != "compaction" {
 		t.Fatalf("payload node_kind = %#v, want compaction", got)
+	}
+}
+
+func TestAuthDispatchRequestIncludesSessionAliases(t *testing.T) {
+	ctx := WithSessionAliases(context.Background(), []string{" session:casc-C ", "session:sess-S", "session:casc-C", "agy:casc-C", ""})
+	if got := SessionAliasesFromContext(ctx); !reflect.DeepEqual(got, []string{" session:casc-C ", "session:sess-S", "session:casc-C", "agy:casc-C", ""}) {
+		t.Fatalf("SessionAliasesFromContext() = %#v", got)
+	}
+
+	req := newAuthDispatchRequest("gemini-pro-orchestrator", "session:sess-S", "", nil, 1, "", nil, "")
+	req.SessionAliases = normalizeDispatchSessionAliases(SessionAliasesFromContext(ctx), req.SessionID, req.ParentSessionID)
+	wantAliases := []string{"session:casc-C", "agy:casc-C"}
+	if !reflect.DeepEqual(req.SessionAliases, wantAliases) {
+		t.Fatalf("SessionAliases = %#v, want %#v", req.SessionAliases, wantAliases)
+	}
+
+	raw, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		t.Fatalf("marshal auth dispatch request: %v", errMarshal)
+	}
+	var payload map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
+		t.Fatalf("unmarshal auth dispatch request: %v", errUnmarshal)
+	}
+	gotRaw, ok := payload["session_aliases"].([]any)
+	if !ok || len(gotRaw) != 2 || gotRaw[0] != "session:casc-C" || gotRaw[1] != "agy:casc-C" {
+		t.Fatalf("payload session_aliases = %#v, want %#v", payload["session_aliases"], wantAliases)
+	}
+
+	// Backward compatibility: requests without aliases must omit session_aliases.
+	plainReq := newAuthDispatchRequest("gemini-pro-orchestrator", "session:sess-S", "", nil, 1, "", nil, "")
+	plainRaw, errPlain := json.Marshal(&plainReq)
+	if errPlain != nil {
+		t.Fatalf("marshal plain auth dispatch request: %v", errPlain)
+	}
+	var plainPayload map[string]any
+	if errUnmarshal := json.Unmarshal(plainRaw, &plainPayload); errUnmarshal != nil {
+		t.Fatalf("unmarshal plain auth dispatch request: %v", errUnmarshal)
+	}
+	if _, exists := plainPayload["session_aliases"]; exists {
+		t.Fatalf("plain payload unexpectedly included session_aliases: %#v", plainPayload["session_aliases"])
 	}
 }
 
@@ -1542,15 +1611,16 @@ func readRedisCommand(reader *bufio.Reader) ([]string, error) {
 }
 
 func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
-	req := modelsRequest{
-		Type:    "models",
-		Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer test-key"}}),
-		Query:   queryToLowerMap(url.Values{"key": {"gemini-key"}}),
-	}
-
-	raw, err := json.Marshal(&req)
+	client, _ := newRedisCommandTestClient(t, func(args []string) string {
+		if len(args) == 2 && strings.EqualFold(args[0], "GET") {
+			return fmt.Sprintf("$%d\r\n%s\r\n", len(args[1]), args[1])
+		}
+		return "-ERR unexpected command\r\n"
+	})
+	raw, err := client.GetModels(t.Context(), http.Header{"Authorization": {"Bearer test-key"}},
+		url.Values{"key": {"gemini-key"}, "client_version": {"pi", "cpa"}})
 	if err != nil {
-		t.Fatalf("marshal models request: %v", err)
+		t.Fatalf("get models: %v", err)
 	}
 
 	var payload map[string]any
@@ -1573,6 +1643,9 @@ func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
 	}
 	if query["key"] != "gemini-key" {
 		t.Fatalf("query.key = %v, want gemini-key", query["key"])
+	}
+	if query["client_version"] != "pi" {
+		t.Fatalf("query.client_version = %v, want pi", query["client_version"])
 	}
 }
 

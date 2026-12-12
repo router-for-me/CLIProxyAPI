@@ -231,18 +231,12 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			}
 
 			// Parse and set arguments
-			argsStr := itemResult.Get("arguments").String()
-			if argsStr != "" {
-				argsResult := ojson.Parse(argsStr)
-				if argsResult.IsObject() {
-					_ = functionCallDoc.SetRawBytes("functionCall.args", []byte(argsStr))
-				}
-			}
+			setGeminiFunctionCallArgsDoc(functionCallDoc, itemResult.Get("arguments").String())
 			setGeminiFunctionCallIDDoc(functionCallDoc, itemResult)
 			attachPendingThoughtSignatureDoc(functionCallDoc)
 
 			translatorcommon.SetRawArrayItemsDoc(templateDoc, "candidates.0.content.parts", [][]byte{functionCallDoc.Bytes()})
-			_ = templateDoc.Set("candidates.0.finishReason", "STOP")
+			// Do not set candidates.0.finishReason here; response.completed/response.incomplete emits the authoritative finishReason.
 
 			params.StorageOutputs = append(params.StorageOutputs, append([]byte(nil), templateDoc.Bytes()...))
 
@@ -263,6 +257,9 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 		_ = templateDoc.Set("modelVersion", rootResult.Get("response.model").String())
 		_ = templateDoc.Set("responseId", rootResult.Get("response.id").String())
 		params.ResponseID = strings.Clone(rootResult.Get("response.id").String())
+	} else if typeStr == "response.output_item.added" && rootResult.Get("item.type").String() == "message" {
+		params.HasOutputTextDelta = false
+		return [][]byte{}
 	} else if typeStr == "response.output_item.added" && rootResult.Get("item.type").String() == "reasoning" {
 		params.HasReasoningDelta = false
 		if params.PendingThoughtSignature != "" {
@@ -290,11 +287,14 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 		part, _ = ojson.SetBytes(part, "text", rootResult.Get("delta").String())
 		emittedParts = append(emittedParts, part)
 		translatorcommon.SetRawArrayItemsDoc(templateDoc, "candidates.0.content.parts", emittedParts)
-	} else if typeStr == "response.output_text.delta" { // Handle regular text content delta
-		params.HasOutputTextDelta = true
+	} else if typeStr == "response.output_text.delta" || typeStr == "response.refusal.delta" { // Handle regular text or refusal content delta
+		deltaText := rootResult.Get("delta").String()
+		if deltaText != "" {
+			params.HasOutputTextDelta = true
+		}
 		partDoc := ojson.NewDocString(`{"text":""}`)
-		_ = partDoc.Set("text", rootResult.Get("delta").String())
-		if rootResult.Get("delta").String() != "" {
+		_ = partDoc.Set("text", deltaText)
+		if deltaText != "" {
 			// An empty text part may be discarded by clients; never spend the
 			// only signature copy on one.
 			attachPendingThoughtSignatureDoc(partDoc)
@@ -302,7 +302,13 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 		translatorcommon.SetRawArrayItemsDoc(templateDoc, "candidates.0.content.parts", [][]byte{partDoc.Bytes()})
 	} else if typeStr == "response.output_item.done" { // Fallback: emit final message text when no delta chunks were received
 		itemResult := rootResult.Get("item")
-		if itemResult.Get("type").String() != "message" || params.HasOutputTextDelta {
+		if itemResult.Get("type").String() != "message" {
+			return [][]byte{}
+		}
+		defer func() {
+			params.HasOutputTextDelta = false
+		}()
+		if params.HasOutputTextDelta {
 			return [][]byte{}
 		}
 		contentResult := itemResult.Get("content")
@@ -311,10 +317,16 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 		}
 		wroteText := false
 		contentResult.ForEach(func(_, partResult ojson.Result) bool {
-			if partResult.Get("type").String() != "output_text" {
-				return true
+			var text string
+			switch partResult.Get("type").String() {
+			case "output_text":
+				text = partResult.Get("text").String()
+			case "refusal":
+				text = partResult.Get("refusal").String()
+				if text == "" {
+					text = partResult.Get("text").String()
+				}
 			}
-			text := partResult.Get("text").String()
 			if text == "" {
 				return true
 			}
@@ -326,7 +338,6 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			return true
 		})
 		if wroteText {
-			params.HasOutputTextDelta = true
 			return flushStorageOutputs(templateDoc.Bytes())
 		}
 		return [][]byte{}
@@ -336,10 +347,7 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			params.PendingThoughtSignature = ""
 			translatorcommon.SetRawArrayItemsDoc(templateDoc, "candidates.0.content.parts", [][]byte{part})
 		}
-		_ = templateDoc.Set("usageMetadata.promptTokenCount", rootResult.Get("response.usage.input_tokens").Int())
-		_ = templateDoc.Set("usageMetadata.candidatesTokenCount", rootResult.Get("response.usage.output_tokens").Int())
-		totalTokens := rootResult.Get("response.usage.input_tokens").Int() + rootResult.Get("response.usage.output_tokens").Int()
-		_ = templateDoc.Set("usageMetadata.totalTokenCount", totalTokens)
+		setGeminiUsageMetadataFromCodexUsageDoc(templateDoc, rootResult.Get("response.usage"))
 		if typeStr == "response.incomplete" {
 			_ = templateDoc.Set("candidates.0.finishReason", codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String()))
 		} else {
@@ -397,15 +405,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 		}
 
 		// Set usage metadata
-		if usage := responseData.Get("usage"); usage.Exists() {
-			inputTokens := usage.Get("input_tokens").Int()
-			outputTokens := usage.Get("output_tokens").Int()
-			totalTokens := inputTokens + outputTokens
-
-			_ = templateDoc.Set("usageMetadata.promptTokenCount", inputTokens)
-			_ = templateDoc.Set("usageMetadata.candidatesTokenCount", outputTokens)
-			_ = templateDoc.Set("usageMetadata.totalTokenCount", totalTokens)
-		}
+		setGeminiUsageMetadataFromCodexUsageDoc(templateDoc, responseData.Get("usage"))
 
 		// Process output content to build parts array
 		var parts [][]byte
@@ -457,12 +457,20 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 					// Add regular text content
 					if content := value.Get("content"); content.Exists() && content.IsArray() {
 						content.ForEach(func(_, contentItem ojson.Result) bool {
-							if contentItem.Get("type").String() == "output_text" {
-								if text := contentItem.Get("text"); text.Exists() {
-									part := []byte(`{"text":""}`)
-									part, _ = ojson.SetBytes(part, "text", text.String())
-									parts = append(parts, part)
+							var text string
+							switch contentItem.Get("type").String() {
+							case "output_text":
+								text = contentItem.Get("text").String()
+							case "refusal":
+								text = contentItem.Get("refusal").String()
+								if text == "" {
+									text = contentItem.Get("text").String()
 								}
+							}
+							if text != "" {
+								partDoc := ojson.NewDocString(`{"text":""}`)
+								_ = partDoc.Set("text", text)
+								parts = append(parts, partDoc.Bytes())
 							}
 							return true
 						})
@@ -495,12 +503,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 					}
 
 					// Parse and set arguments
-					if argsStr := value.Get("arguments").String(); argsStr != "" {
-						argsResult := ojson.Parse(argsStr)
-						if argsResult.IsObject() {
-							_ = functionCallDoc.SetRawBytes("functionCall.args", []byte(argsStr))
-						}
-					}
+					setGeminiFunctionCallArgsDoc(functionCallDoc, value.Get("arguments").String())
 					setGeminiFunctionCallIDDoc(functionCallDoc, value)
 
 					pendingFunctionCalls = append(pendingFunctionCalls, functionCallDoc.Bytes())
@@ -529,11 +532,7 @@ func buildReverseMapFromGeminiOriginal(original []byte) map[string]string {
 	var names []string
 	tarr := tools.Array()
 	for i := 0; i < len(tarr); i++ {
-		fns := tarr[i].Get("functionDeclarations")
-		if !fns.IsArray() {
-			continue
-		}
-		for _, fn := range fns.Array() {
+		for _, fn := range geminiToolFunctionDeclarations(tarr[i]) {
 			if v := fn.Get("name"); v.Exists() {
 				names = append(names, v.String())
 			}
@@ -605,6 +604,16 @@ func setGeminiThoughtSignatureDoc(doc *ojson.Doc, rawSignature string) {
 	_ = doc.Set("thoughtSignature", encoded)
 }
 
+func setGeminiFunctionCallArgsDoc(doc *ojson.Doc, rawArgs string) {
+	argsStr := strings.TrimSpace(rawArgs)
+	if argsStr == "" || !ojson.Valid(argsStr) {
+		return
+	}
+	if ojson.Parse(argsStr).IsObject() {
+		_ = doc.SetRaw("functionCall.args", argsStr)
+	}
+}
+
 func setGeminiFunctionCallIDDoc(doc *ojson.Doc, item ojson.Result) {
 	if callID := strings.TrimSpace(item.Get("call_id").String()); callID != "" {
 		_ = doc.Set("functionCall.id", callID)
@@ -612,6 +621,49 @@ func setGeminiFunctionCallIDDoc(doc *ojson.Doc, item ojson.Result) {
 	}
 	if id := strings.TrimSpace(item.Get("id").String()); id != "" {
 		_ = doc.Set("functionCall.id", id)
+	}
+}
+
+// setGeminiUsageMetadataFromCodexUsageDoc maps OpenAI Responses API usage fields
+// onto Gemini UsageMetadata semantics:
+//   - promptTokenCount: total input tokens (including cached tokens)
+//   - cachedContentTokenCount: cached read tokens only (excluding cache_write_tokens)
+//   - thoughtsTokenCount: reasoning tokens from output_tokens_details.reasoning_tokens
+//   - candidatesTokenCount: visible output tokens (output_tokens - reasoning_tokens)
+//   - totalTokenCount: total_tokens when provided, else prompt + candidates + thoughts
+func setGeminiUsageMetadataFromCodexUsageDoc(doc *ojson.Doc, usage ojson.Result) {
+	if doc == nil || !usage.Exists() || !usage.IsObject() {
+		return
+	}
+	inputTokens := usage.Get("input_tokens").Int()
+	outputTokens := usage.Get("output_tokens").Int()
+	cachedTokens := usage.Get("input_tokens_details.cached_tokens").Int()
+	reasoningTokens := usage.Get("output_tokens_details.reasoning_tokens").Int()
+
+	candidatesTokens := outputTokens
+	if reasoningTokens > 0 {
+		candidatesTokens = outputTokens - reasoningTokens
+		if candidatesTokens < 0 {
+			candidatesTokens = 0
+		}
+	}
+
+	totalTokens := usage.Get("total_tokens").Int()
+	if totalTokens <= 0 {
+		totalTokens = inputTokens + candidatesTokens
+		if reasoningTokens > 0 {
+			totalTokens += reasoningTokens
+		}
+	}
+
+	_ = doc.Set("usageMetadata.promptTokenCount", inputTokens)
+	_ = doc.Set("usageMetadata.candidatesTokenCount", candidatesTokens)
+	_ = doc.Set("usageMetadata.totalTokenCount", totalTokens)
+	if cachedTokens > 0 {
+		_ = doc.Set("usageMetadata.cachedContentTokenCount", cachedTokens)
+	}
+	if reasoningTokens > 0 {
+		_ = doc.Set("usageMetadata.thoughtsTokenCount", reasoningTokens)
 	}
 }
 

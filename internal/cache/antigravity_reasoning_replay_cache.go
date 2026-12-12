@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
@@ -268,12 +269,12 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 		}
 		return nil, reserveAntigravityReasoningReplayAbsentLocked(key, now), false, nil
 	}
-	entry.Timestamp = now
-	antigravityReasoningReplayEntries[key] = entry
 	snapshot := AntigravityReasoningReplaySnapshot{loaded: true, found: true, revision: entry.Revision, branch: entry.Branch, evictionEpoch: antigravityReasoningReplayEvictionEpoch}
 	if entry.Deleted || len(entry.Items) == 0 {
 		return nil, snapshot, false, nil
 	}
+	entry.Timestamp = now
+	antigravityReasoningReplayEntries[key] = entry
 	snapshot.items = cloneAntigravityReasoningReplayItems(entry.Items)
 	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
 }
@@ -282,7 +283,13 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 // per-key tombstone so eviction of an unrelated key cannot invalidate it.
 // antigravityReasoningReplayMu must be held by the caller.
 func reserveAntigravityReasoningReplayAbsentLocked(key string, now time.Time) AntigravityReasoningReplaySnapshot {
-	if len(antigravityReasoningReplayEntries) >= AntigravityReasoningReplayCacheMaxEntries {
+	return writeAntigravityReasoningReplayTombstoneLocked(key, now)
+}
+
+func writeAntigravityReasoningReplayTombstoneLocked(key string, now time.Time) AntigravityReasoningReplaySnapshot {
+	_, exists := antigravityReasoningReplayEntries[key]
+	if (!exists && len(antigravityReasoningReplayEntries) >= AntigravityReasoningReplayCacheMaxEntries) ||
+		len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
 		evictOldestAntigravityReasoningReplayEntries(AntigravityReasoningReplayCacheEvictBatchSize)
 	}
 	antigravityReasoningReplayNextRevision++
@@ -383,33 +390,47 @@ func ReplaceAntigravityReasoningReplayItemsIfUnchanged(ctx context.Context, mode
 // DeleteAntigravityReasoningReplayItemsIfUnchanged clears replay state only when
 // it still matches the state read for this request.
 func DeleteAntigravityReasoningReplayItemsIfUnchanged(ctx context.Context, modelName, sessionKey string, snapshot AntigravityReasoningReplaySnapshot) (bool, error) {
+	_, deleted, errDelete := DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(ctx, modelName, sessionKey, snapshot)
+	return deleted, errDelete
+}
+
+// DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot clears replay
+// state only when it still matches snapshot and returns the snapshot of the
+// newly written tombstone when the conditional delete succeeds.
+func DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(ctx context.Context, modelName, sessionKey string, snapshot AntigravityReasoningReplaySnapshot) (AntigravityReasoningReplaySnapshot, bool, error) {
 	key := antigravityReasoningReplayCacheKey(modelName, sessionKey)
 	if key == "" {
-		return false, nil
+		return AntigravityReasoningReplaySnapshot{}, false, nil
 	}
 	if !snapshot.loaded {
-		return true, DeleteAntigravityReasoningReplayItemRequired(ctx, modelName, sessionKey)
+		return deleteAntigravityReasoningReplayItemWithSnapshot(ctx, modelName, sessionKey)
 	}
 	client, homeMode, errClient := currentAntigravityReasoningReplayKVClient()
 	if homeMode {
 		if errClient != nil {
-			return false, errClient
+			return AntigravityReasoningReplaySnapshot{}, false, errClient
 		}
-		return client.KVCompareAndSwap(ctx, antigravityReasoningReplayKVKey(modelName, sessionKey), snapshot.raw, snapshot.found, newAntigravityReasoningReplayTombstone(), AntigravityReasoningReplayCacheTTL)
+		tombstone, branch := newAntigravityReasoningReplayTombstoneWithBranch()
+		deleted, errCAS := client.KVCompareAndSwap(ctx, antigravityReasoningReplayKVKey(modelName, sessionKey), snapshot.raw, snapshot.found, tombstone, AntigravityReasoningReplayCacheTTL)
+		if errCAS != nil || !deleted {
+			return AntigravityReasoningReplaySnapshot{}, deleted, errCAS
+		}
+		return AntigravityReasoningReplaySnapshot{
+			raw:    append([]byte(nil), tombstone...),
+			loaded: true,
+			found:  true,
+			branch: branch,
+		}, true, nil
 	}
 	cacheCleanupOnce.Do(startCacheCleanup)
+	now := time.Now()
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
 	entry, found := antigravityReasoningReplayEntries[key]
 	if found != snapshot.found || (found && entry.Revision != snapshot.revision) || (!found && snapshot.evictionEpoch != antigravityReasoningReplayEvictionEpoch) {
-		return false, nil
+		return AntigravityReasoningReplaySnapshot{}, false, nil
 	}
-	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{Timestamp: time.Now(), Revision: antigravityReasoningReplayNextRevision, Branch: newAntigravityReasoningReplayGeneration(), Deleted: true}
-	if len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(AntigravityReasoningReplayCacheEvictBatchSize)
-	}
-	return true, nil
+	return writeAntigravityReasoningReplayTombstoneLocked(key, now), true, nil
 }
 
 // DeleteAntigravityReasoningReplayItem removes one replay item after upstream rejects
@@ -422,27 +443,37 @@ func DeleteAntigravityReasoningReplayItem(modelName, sessionKey string) {
 
 // DeleteAntigravityReasoningReplayItemRequired removes one replay item for request-time paths.
 func DeleteAntigravityReasoningReplayItemRequired(ctx context.Context, modelName, sessionKey string) error {
+	_, _, errDelete := deleteAntigravityReasoningReplayItemWithSnapshot(ctx, modelName, sessionKey)
+	return errDelete
+}
+
+func deleteAntigravityReasoningReplayItemWithSnapshot(ctx context.Context, modelName, sessionKey string) (AntigravityReasoningReplaySnapshot, bool, error) {
 	key := antigravityReasoningReplayCacheKey(modelName, sessionKey)
 	if key == "" {
-		return nil
+		return AntigravityReasoningReplaySnapshot{}, false, nil
 	}
 	client, homeMode, errClient := currentAntigravityReasoningReplayKVClient()
 	if homeMode {
 		if errClient != nil {
-			return errClient
+			return AntigravityReasoningReplaySnapshot{}, false, errClient
 		}
-		_, errSet := client.KVSet(ctx, antigravityReasoningReplayKVKey(modelName, sessionKey), newAntigravityReasoningReplayTombstone(), homekv.KVSetOptions{EX: AntigravityReasoningReplayCacheTTL})
-		return errSet
+		tombstone, branch := newAntigravityReasoningReplayTombstoneWithBranch()
+		written, errSet := client.KVSet(ctx, antigravityReasoningReplayKVKey(modelName, sessionKey), tombstone, homekv.KVSetOptions{EX: AntigravityReasoningReplayCacheTTL})
+		if errSet != nil || !written {
+			return AntigravityReasoningReplaySnapshot{}, written, errSet
+		}
+		return AntigravityReasoningReplaySnapshot{
+			raw:    append([]byte(nil), tombstone...),
+			loaded: true,
+			found:  true,
+			branch: branch,
+		}, true, nil
 	}
 	cacheCleanupOnce.Do(startCacheCleanup)
+	now := time.Now()
 	antigravityReasoningReplayMu.Lock()
-	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{Timestamp: time.Now(), Revision: antigravityReasoningReplayNextRevision, Branch: newAntigravityReasoningReplayGeneration(), Deleted: true}
-	if len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(AntigravityReasoningReplayCacheEvictBatchSize)
-	}
-	antigravityReasoningReplayMu.Unlock()
-	return nil
+	defer antigravityReasoningReplayMu.Unlock()
+	return writeAntigravityReasoningReplayTombstoneLocked(key, now), true, nil
 }
 
 func newAntigravityReasoningReplayGeneration() string {
@@ -538,12 +569,18 @@ func antigravityReasoningReplayItemsPrefix(prefix, items [][]byte) bool {
 	return true
 }
 
-func newAntigravityReasoningReplayTombstone() []byte {
+func newAntigravityReasoningReplayTombstoneWithBranch() ([]byte, string) {
+	branch := newAntigravityReasoningReplayGeneration()
 	doc := ojson.NewDocString(`{"type":"","generation":"","branch":"","deleted":true}`)
 	_ = doc.Set("type", antigravityReasoningReplayGenerationItemType)
 	_ = doc.Set("generation", newAntigravityReasoningReplayGeneration())
-	_ = doc.Set("branch", newAntigravityReasoningReplayGeneration())
+	_ = doc.Set("branch", branch)
 	raw, _ := marshalReasoningReplayRawJSONArray([][]byte{doc.Bytes()})
+	return raw, branch
+}
+
+func newAntigravityReasoningReplayTombstone() []byte {
+	raw, _ := newAntigravityReasoningReplayTombstoneWithBranch()
 	return raw
 }
 
@@ -571,22 +608,23 @@ func antigravityReasoningReplayKVKey(modelName, sessionKey string) string {
 }
 
 func normalizeAntigravityReasoningReplayItems(items [][]byte) ([][]byte, bool) {
-	if len(items) > AntigravityReasoningReplayCacheMaxItemsPerEntry {
+	if len(items) == 0 || len(items) > AntigravityReasoningReplayCacheMaxItemsPerEntry {
 		return nil, false
 	}
 	normalized := make([][]byte, 0, len(items))
 	totalBytes := 0
 	for _, item := range items {
 		normalizedItem, ok := normalizeAntigravityReasoningReplayItem(item)
-		if ok {
-			totalBytes += len(normalizedItem)
-			if totalBytes > AntigravityReasoningReplayCacheMaxBytesPerEntry {
-				return nil, false
-			}
-			normalized = append(normalized, normalizedItem)
+		if !ok {
+			return nil, false
 		}
+		totalBytes += len(normalizedItem)
+		if totalBytes > AntigravityReasoningReplayCacheMaxBytesPerEntry {
+			return nil, false
+		}
+		normalized = append(normalized, normalizedItem)
 	}
-	return normalized, len(normalized) > 0
+	return normalized, true
 }
 
 func normalizeAntigravityReasoningReplayItem(item []byte) ([]byte, bool) {
@@ -606,7 +644,7 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult ojson.Result) ([]
 	if sig == "" {
 		sig = strings.TrimSpace(itemResult.Get("thought_signature").String())
 	}
-	if sig == "" || sig == "skip_thought_signature_validator" || len(sig) < minAntigravityThoughtSignatureReplayLen {
+	if sig == "" || internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(sig)) || len(sig) < minAntigravityThoughtSignatureReplayLen {
 		return nil, false
 	}
 	doc := ojson.NewDocString(`{"type":"thought_signature"}`)
@@ -628,6 +666,9 @@ func normalizeAntigravityThoughtSignatureReplayItem(itemResult ojson.Result) ([]
 	}
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
+	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
 	}
 	return doc.Bytes(), true
 }
@@ -667,7 +708,7 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult ojson.Result) ([]
 		_ = doc.SetRaw("args", args.Raw)
 	}
 	sig := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
-	if sig != "" && sig != "skip_thought_signature_validator" {
+	if sig != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(sig)) {
 		_ = doc.Set("thoughtSignature", sig)
 	}
 	if contentIndex := itemResult.Get("contentIndex"); contentIndex.Type == ojson.Number {
@@ -681,6 +722,9 @@ func normalizeAntigravityFunctionCallPartReplayItem(itemResult ojson.Result) ([]
 	}
 	if contextHash := strings.TrimSpace(itemResult.Get("contextHash").String()); contextHash != "" {
 		_ = doc.Set("contextHash", contextHash)
+	}
+	if compactionContextHash := strings.TrimSpace(itemResult.Get("compactionContextHash").String()); compactionContextHash != "" {
+		_ = doc.Set("compactionContextHash", compactionContextHash)
 	}
 	return doc.Bytes(), true
 }

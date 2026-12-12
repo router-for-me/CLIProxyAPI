@@ -73,6 +73,22 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 	}
 }
 
+func TestModelTableDecisionsDeclaration(t *testing.T) {
+	model := LookupStaticModelInfoByChannel("gpt-6-luna-decisions", "copilot")
+	if model == nil || !model.SupportsDecisions {
+		t.Fatal("missing Decisions declaration in the Copilot model table")
+	}
+	raw, err := json.Marshal(model)
+	if err != nil || strings.Contains(string(raw), "supports_decisions") {
+		t.Fatalf("ordinary model serialization: %s, %v", raw, err)
+	}
+	before := *model
+	before.SupportsDecisions = false
+	if !modelSectionChanged([]*ModelInfo{&before}, []*ModelInfo{model}) {
+		t.Fatal("catalog refresh ignored the Decisions declaration")
+	}
+}
+
 func TestGetStaticModelDefinitionsByChannelSupportsGeminiInteractions(t *testing.T) {
 	models := GetStaticModelDefinitionsByChannel("gemini-interactions")
 	if len(models) == 0 {
@@ -302,6 +318,100 @@ func TestAntigravityWebSearchModelForRequiresRequestedModelCapability(t *testing
 	}
 }
 
+func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		group   string
+		modelID string
+		levels  []string
+		want    bool
+	}{
+		{name: "neon low inherits from neon xhigh", group: "gemini-4-neon", modelID: "gemini-4-neon-low", levels: []string{"low", "medium", "high", "xhigh"}, want: true},
+		{name: "neon high inherits without xhigh listed", group: "gemini-4-neon", modelID: "gemini-4-neon-high", levels: []string{"low", "high"}, want: true},
+		{name: "hydrogen low inherits from hydrogen xhigh", group: "gemini-4-hydrogen", modelID: "gemini-4-hydrogen-low", want: true},
+		{name: "carbon medium inherits from carbon high", group: "gemini-4-carbon", modelID: "gemini-4-carbon-medium", want: true},
+		{name: "argon low inherits from argon high", group: "gemini-4-argon", modelID: "gemini-4-argon-low", want: true},
+		{name: "flash 3.8 low inherits from flash 3.8 high", group: "gemini-3.8-flash", modelID: "gemini-3.8-flash-low", want: true},
+		{name: "claude opus 5.5 low does not inherit", group: "claude-opus-5-5", modelID: "claude-opus-5-5-low", want: false},
+		{name: "claude sonnet 5.5 low does not inherit", group: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5-low", want: false},
+		{name: "synthetic group does not inherit", group: "gemini-review", modelID: "gemini-review-low", want: false},
+		{name: "non-thinking image and lite suffixes do not match unrelated group", group: "gemini-3.1-flash", modelID: "gemini-3.1-flash-low", levels: []string{"low", "high"}, want: false},
+		{name: "empty group returns false", group: "", modelID: "gemini-4-neon-high", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AntigravityStaticThinkingVariantSupportsWebSearch(tc.group, tc.modelID, tc.levels...); got != tc.want {
+				t.Fatalf("AntigravityStaticThinkingVariantSupportsWebSearch(%q, %q, %v) = %v, want %v", tc.group, tc.modelID, tc.levels, got, tc.want)
+			}
+		})
+	}
+
+	disabled := false
+	enabled := true
+	customCatalog := []*ModelInfo{
+		{ID: "gemini-custom-xhigh", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &enabled}},
+		{ID: "gemini-custom-low", NativeCapabilities: &NativeCapabilities{WebSearch: &disabled}},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false on target variant should veto group inheritance")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-high") {
+		t.Fatal("sibling variant without explicit veto should inherit group web search")
+	}
+	reversedCatalog := []*ModelInfo{customCatalog[1], customCatalog[0]}
+	if antigravityStaticThinkingVariantSupportsWebSearch(reversedCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false veto must be order-independent")
+	}
+	customLevelCatalog := []*ModelInfo{
+		{ID: "gemini-custom-ultra-turbo", SupportsWebSearch: true},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("non-canonical suffix without matching memberLevels should not match group")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
+		t.Fatal("declared custom memberLevel should allow group inheritance")
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-neon-high", true},
+		{"gemini-4-neon-low", true},
+		{"gemini-4-neon-high(high)", true},
+		{"gemini-4-hydrogen-medium", true},
+		{"gemini-4-neon-extra_high", false},
+		{"gemini-4-neon-thinking_level_high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-3.1-flash-low", false},
+		{"gemini-3.1-flash-lite", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticCatalogVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticCatalogVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-carbon-high", true},
+		{"gemini-4-hydrogen-high", true},
+		{"gemini-3.5-flash-lite", true},
+		{"gemini-4-neon-extra_high", false},
+		{"claude-opus-5-5-high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticModelOrVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticModelOrVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+	if antigravityStaticModelOrVariantSupportsWebSearch(customCatalog, "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false should stay false in AntigravityStaticModelOrVariantSupportsWebSearch")
+	}
+}
+
 func TestValidateModelsCatalog_Meta(t *testing.T) {
 	valid := &staticModelsJSON{
 		Meta: []*ModelInfo{
@@ -396,57 +506,57 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	foundDeepSeekV4Flash := false
 	foundDeepSeekV41Flash := false
 	for _, m := range devinModels {
-		if m != nil && m.ID == "devin/swe-2" {
+		if m != nil && m.ID == "swe-2" {
 			foundSWE2 = true
 			if m.Type != "devin" {
-				t.Errorf("devin/swe-2 Type = %q, want devin", m.Type)
+				t.Errorf("swe-2 Type = %q, want devin", m.Type)
 			}
 		}
-		if m != nil && m.ID == "devin/claude-fable-5-1" {
+		if m != nil && m.ID == "claude-fable-5-1" {
 			foundFable = true
 		}
-		if m != nil && m.ID == "devin/gemini-3-8-flash" {
+		if m != nil && m.ID == "gemini-3-8-flash" {
 			foundGemini38 = true
 			if m.OwnedBy != "google" {
-				t.Errorf("devin/gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
+				t.Errorf("gemini-3-8-flash OwnedBy = %q, want google", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/grok-4-6" {
+		if m != nil && m.ID == "grok-4-6" {
 			foundGrok46 = true
 			if m.OwnedBy != "xai" {
-				t.Errorf("devin/grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
+				t.Errorf("grok-4-6 OwnedBy = %q, want xai", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-flash" {
+		if m != nil && m.ID == "deepseek-v4-flash" {
 			foundDeepSeekV4Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-flash OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
-		if m != nil && m.ID == "devin/deepseek-v4-1-flash-1017" {
+		if m != nil && m.ID == "deepseek-v4-1-flash-1017" {
 			foundDeepSeekV41Flash = true
 			if m.OwnedBy != "deepseek" {
-				t.Errorf("devin/deepseek-v4-1-flash-1017 OwnedBy = %q, want deepseek", m.OwnedBy)
+				t.Errorf("deepseek-v4-1-flash-1017 OwnedBy = %q, want deepseek", m.OwnedBy)
 			}
 		}
 	}
 	if !foundSWE2 {
-		t.Error("expected devin/swe-2 in GetDevinModels()")
+		t.Error("expected swe-2 in GetDevinModels()")
 	}
 	if !foundFable {
-		t.Error("expected devin/claude-fable-5-1 in GetDevinModels()")
+		t.Error("expected claude-fable-5-1 in GetDevinModels()")
 	}
 	if !foundGemini38 {
-		t.Error("expected devin/gemini-3-8-flash in GetDevinModels()")
+		t.Error("expected gemini-3-8-flash in GetDevinModels()")
 	}
 	if !foundGrok46 {
-		t.Error("expected devin/grok-4-6 in GetDevinModels()")
+		t.Error("expected grok-4-6 in GetDevinModels()")
 	}
 	if !foundDeepSeekV4Flash {
-		t.Error("expected devin/deepseek-v4-flash in GetDevinModels()")
+		t.Error("expected deepseek-v4-flash in GetDevinModels()")
 	}
 	if !foundDeepSeekV41Flash {
-		t.Error("expected devin/deepseek-v4-1-flash-1017 in GetDevinModels()")
+		t.Error("expected deepseek-v4-1-flash-1017 in GetDevinModels()")
 	}
 
 	byChannel := GetStaticModelDefinitionsByChannel("devin")
@@ -460,5 +570,43 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	}
 	if info.DisplayName != "SWE-2" {
 		t.Errorf("info.DisplayName = %q, want SWE-2", info.DisplayName)
+	}
+}
+
+func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
+	wantByID := map[string][]string{
+		"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+		"gemini-4-neon":     {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":   {"low", "medium", "high"},
+	}
+	for _, suite := range []struct {
+		name   string
+		models []*ModelInfo
+	}{
+		{name: "catalog", models: GetGoogleUltraModels()},
+		{name: "fallback", models: defaultGoogleUltraModels()},
+	} {
+		t.Run(suite.name, func(t *testing.T) {
+			byID := make(map[string]*ModelInfo, len(suite.models))
+			for _, m := range suite.models {
+				if m != nil {
+					byID[m.ID] = m
+				}
+			}
+			for id, wantLevels := range wantByID {
+				model := byID[id]
+				if model == nil || model.Thinking == nil {
+					t.Fatalf("missing google-ultra model or thinking metadata for %s", id)
+				}
+				if len(model.Thinking.Levels) != len(wantLevels) {
+					t.Fatalf("%s levels = %v, want %v", id, model.Thinking.Levels, wantLevels)
+				}
+				for i, wantLevel := range wantLevels {
+					if model.Thinking.Levels[i] != wantLevel {
+						t.Fatalf("%s levels[%d] = %q, want %q (all=%v)", id, i, model.Thinking.Levels[i], wantLevel, model.Thinking.Levels)
+					}
+				}
+			}
+		})
 	}
 }

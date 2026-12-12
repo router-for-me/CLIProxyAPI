@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -32,8 +33,155 @@ type pluginInterceptorSkipHost interface {
 	InterceptStreamChunkExcept(context.Context, pluginapi.StreamChunkInterceptRequest, string) pluginapi.StreamChunkInterceptResponse
 }
 
+type streamChunkPayloadRequestBodiesUnavailableKey struct{}
+
+func withStreamChunkPayloadRequestBodiesUnavailable(ctx context.Context, unavailable bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !unavailable && !StreamChunkPayloadRequestBodiesUnavailable(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, streamChunkPayloadRequestBodiesUnavailableKey{}, unavailable)
+}
+
+// StreamChunkPayloadRequestBodiesUnavailable reports whether the current stream
+// started without snapshotting request bodies for payload chunks (all active
+// interceptors at header-init were schema v3+ and omitted them), so late-reloaded
+// legacy (< v3) interceptors must defer to the next stream rather than receive nil bodies.
+func StreamChunkPayloadRequestBodiesUnavailable(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	unavailable, _ := ctx.Value(streamChunkPayloadRequestBodiesUnavailableKey{}).(bool)
+	return unavailable
+}
+
+// interceptorRequestBodyIsolator marks hosts that never mutate caller-owned
+// OriginalRequest/RequestBody slices and resolve per-plugin omission, skipping,
+// and in-process clone isolation atomically against a single active plugin snapshot.
+// When supported, handlers pass read-only request-body slices directly without
+// pre-cloning or splitting policy checks across separate snapshots.
+type interceptorRequestBodyIsolator interface {
+	IsolatesInterceptorRequestBodies() bool
+}
+
+func hostIsolatesInterceptorRequestBodies(host PluginInterceptorHost) bool {
+	if host == nil {
+		return false
+	}
+	if isolator, ok := host.(interceptorRequestBodyIsolator); ok {
+		return isolator.IsolatesInterceptorRequestBodies()
+	}
+	return false
+}
+
+type responseInterceptorDetector interface {
+	HasResponseInterceptors() bool
+}
+
+type responseInterceptorSkipDetector interface {
+	HasResponseInterceptorsExcept(skipPluginID string) bool
+}
+
+// responseInterceptorRequestBodyPolicy reports whether any active response
+// interceptor still requires OriginalRequest/RequestBody.
+type responseInterceptorRequestBodyPolicy interface {
+	ResponseInterceptorIncludesRequestBody() bool
+}
+
+type responseInterceptorSkipRequestBodyPolicy interface {
+	ResponseInterceptorIncludesRequestBodyExcept(skipPluginID string) bool
+}
+
+type responseInterceptorSkipHost interface {
+	InterceptResponseExcept(ctx context.Context, req pluginapi.ResponseInterceptRequest, skipPluginID string) pluginapi.ResponseInterceptResponse
+}
+
+type streamChunkInterceptorSkipHost interface {
+	InterceptStreamChunkExcept(ctx context.Context, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) pluginapi.StreamChunkInterceptResponse
+}
+
+func effectiveResponseSkipPluginID(host PluginInterceptorHost, skipPluginID string) string {
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID == "" {
+		return ""
+	}
+	if _, ok := host.(responseInterceptorSkipHost); ok {
+		return skipPluginID
+	}
+	return ""
+}
+
+func effectiveStreamSkipPluginID(host PluginInterceptorHost, skipPluginID string) string {
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID == "" {
+		return ""
+	}
+	if _, ok := host.(streamChunkInterceptorSkipHost); ok {
+		return skipPluginID
+	}
+	return ""
+}
+
+// responseInterceptorIncludesRequestBody returns true when at least one active
+// response interceptor (excluding skipPluginID when the host supports response-phase
+// skipping) needs OriginalRequest/RequestBody. Unknown hosts default to true.
+func responseInterceptorIncludesRequestBody(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	if effectiveSkip := effectiveResponseSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if policy, ok := host.(responseInterceptorSkipRequestBodyPolicy); ok {
+			return policy.ResponseInterceptorIncludesRequestBodyExcept(effectiveSkip)
+		}
+	}
+	if policy, ok := host.(responseInterceptorRequestBodyPolicy); ok {
+		return policy.ResponseInterceptorIncludesRequestBody()
+	}
+	if policy, ok := host.(responseInterceptorSkipRequestBodyPolicy); ok {
+		return policy.ResponseInterceptorIncludesRequestBodyExcept("")
+	}
+	return true
+}
+
 type streamInterceptorDetector interface {
 	HasStreamInterceptors() bool
+}
+
+type streamInterceptorSkipDetector interface {
+	HasStreamInterceptorsExcept(skipPluginID string) bool
+}
+
+// streamChunkHeaderInitRequestBodyPolicy reports whether any active stream-chunk
+// interceptor still requires OriginalRequest/RequestBody on StreamChunkHeaderInitIndex.
+type streamChunkHeaderInitRequestBodyPolicy interface {
+	StreamChunkHeaderInitIncludesRequestBody() bool
+}
+
+type streamChunkHeaderInitSkipRequestBodyPolicy interface {
+	StreamChunkHeaderInitIncludesRequestBodyExcept(skipPluginID string) bool
+}
+
+// streamChunkHeaderInitIncludesRequestBody returns true when at least one active
+// stream interceptor (excluding skipPluginID when the host supports stream-phase
+// skipping) needs request bodies on header-init. Unknown hosts default to true.
+func streamChunkHeaderInitIncludesRequestBody(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	if effectiveSkip := effectiveStreamSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if policy, ok := host.(streamChunkHeaderInitSkipRequestBodyPolicy); ok {
+			return policy.StreamChunkHeaderInitIncludesRequestBodyExcept(effectiveSkip)
+		}
+	}
+	if policy, ok := host.(streamChunkHeaderInitRequestBodyPolicy); ok {
+		return policy.StreamChunkHeaderInitIncludesRequestBody()
+	}
+	if policy, ok := host.(streamChunkHeaderInitSkipRequestBodyPolicy); ok {
+		return policy.StreamChunkHeaderInitIncludesRequestBodyExcept("")
+	}
+	return true
 }
 
 // streamChunkRequestBodyPolicy reports whether payload stream-chunk interceptors
@@ -42,15 +190,28 @@ type streamChunkRequestBodyPolicy interface {
 	StreamChunkPayloadIncludesRequestBody() bool
 }
 
+type streamChunkSkipRequestBodyPolicy interface {
+	StreamChunkPayloadIncludesRequestBodyExcept(skipPluginID string) bool
+}
+
 // streamChunkPayloadIncludesRequestBody returns true when at least one active
-// stream interceptor needs per-chunk request bodies. Evaluated per call so
-// mid-stream plugin reloads stay correct. Unknown hosts default to true.
-func streamChunkPayloadIncludesRequestBody(host PluginInterceptorHost) bool {
+// stream interceptor (excluding skipPluginID when the host supports stream-phase
+// skipping) needs per-chunk request bodies. Evaluated per call so mid-stream
+// plugin reloads stay correct. Unknown hosts default to true.
+func streamChunkPayloadIncludesRequestBody(host PluginInterceptorHost, skipPluginID string) bool {
 	if host == nil {
 		return false
 	}
+	if effectiveSkip := effectiveStreamSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if policy, ok := host.(streamChunkSkipRequestBodyPolicy); ok {
+			return policy.StreamChunkPayloadIncludesRequestBodyExcept(effectiveSkip)
+		}
+	}
 	if policy, ok := host.(streamChunkRequestBodyPolicy); ok {
 		return policy.StreamChunkPayloadIncludesRequestBody()
+	}
+	if policy, ok := host.(streamChunkSkipRequestBodyPolicy); ok {
+		return policy.StreamChunkPayloadIncludesRequestBodyExcept("")
 	}
 	return true
 }
@@ -108,6 +269,46 @@ func webSocketResponseObserversEnabled(host PluginInterceptorHost) bool {
 	return true
 }
 
+type compactionProviderHost interface {
+	Compact(context.Context, pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool)
+	SealCompaction(context.Context, pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompaction(context.Context, pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderSkipHost interface {
+	CompactExcept(context.Context, pluginapi.CompactionRequest, string) (pluginapi.CompactionResponse, bool)
+	SealCompactionExcept(context.Context, pluginapi.CompactionSealRequest, string) (pluginapi.CompactionSealResponse, bool)
+	ExpandCompactionExcept(context.Context, pluginapi.CompactionExpandRequest, string) (pluginapi.CompactionExpandResponse, bool)
+}
+
+type compactionProviderDetector interface {
+	HasCompactionProviders() bool
+}
+
+type compactionProviderSkipDetector interface {
+	HasCompactionProvidersExcept(string) bool
+}
+
+func compactionProvidersEnabled(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" {
+		if _, okSkip := host.(compactionProviderSkipHost); !okSkip {
+			return false
+		}
+		if detector, ok := host.(compactionProviderSkipDetector); ok {
+			return detector.HasCompactionProvidersExcept(skipPluginID)
+		}
+	}
+	if detector, ok := host.(compactionProviderDetector); ok {
+		return detector.HasCompactionProviders()
+	}
+	_, ok := host.(compactionProviderHost)
+	return ok
+}
+
 type requestLifecycleTracker struct {
 	once         sync.Once
 	ctx          context.Context
@@ -117,8 +318,29 @@ type requestLifecycleTracker struct {
 }
 
 func (h *BaseAPIHandler) newRequestLifecycleTracker(ctx context.Context, sourceFormat, model, requestedModel string, stream bool, metadata map[string]any, skipPluginID string) *requestLifecycleTracker {
-	requestID := uuid.NewString()
+	var requestID string
+	if metadata != nil {
+		if existing, _ := metadata[coreexecutor.RequestIDMetadataKey].(string); strings.TrimSpace(existing) != "" {
+			requestID = strings.TrimSpace(existing)
+		}
+	}
+	if requestID == "" {
+		requestID = coreauth.ContinuitySessionRequestID(ctx)
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
 	traceID := logging.GetRequestID(ctx)
+	if metadata != nil {
+		if existing, _ := metadata[coreexecutor.RequestIDMetadataKey].(string); strings.TrimSpace(existing) == "" {
+			metadata[coreexecutor.RequestIDMetadataKey] = requestID
+		}
+		if traceID != "" {
+			if existing, _ := metadata[coreexecutor.TraceIDMetadataKey].(string); strings.TrimSpace(existing) == "" {
+				metadata[coreexecutor.TraceIDMetadataKey] = traceID
+			}
+		}
+	}
 	return &requestLifecycleTracker{
 		ctx:          ctx,
 		host:         h.interceptorHost(),
@@ -354,12 +576,38 @@ func (h *BaseAPIHandler) interceptorHost() PluginInterceptorHost {
 	return host
 }
 
-func streamInterceptorsEnabled(host PluginInterceptorHost) bool {
+func responseInterceptorsEnabled(host PluginInterceptorHost, skipPluginID string) bool {
 	if host == nil {
 		return false
 	}
+	if effectiveSkip := effectiveResponseSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if detector, ok := host.(responseInterceptorSkipDetector); ok {
+			return detector.HasResponseInterceptorsExcept(effectiveSkip)
+		}
+	}
+	if detector, ok := host.(responseInterceptorDetector); ok {
+		return detector.HasResponseInterceptors()
+	}
+	if detector, ok := host.(responseInterceptorSkipDetector); ok {
+		return detector.HasResponseInterceptorsExcept("")
+	}
+	return true
+}
+
+func streamInterceptorsEnabled(host PluginInterceptorHost, skipPluginID string) bool {
+	if host == nil {
+		return false
+	}
+	if effectiveSkip := effectiveStreamSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if detector, ok := host.(streamInterceptorSkipDetector); ok {
+			return detector.HasStreamInterceptorsExcept(effectiveSkip)
+		}
+	}
 	if detector, ok := host.(streamInterceptorDetector); ok {
 		return detector.HasStreamInterceptors()
+	}
+	if detector, ok := host.(streamInterceptorSkipDetector); ok {
+		return detector.HasStreamInterceptorsExcept("")
 	}
 	return true
 }
@@ -473,18 +721,18 @@ func interceptRequestAfterAuth(ctx context.Context, host PluginInterceptorHost, 
 }
 
 func interceptResponse(ctx context.Context, host PluginInterceptorHost, req pluginapi.ResponseInterceptRequest, skipPluginID string) pluginapi.ResponseInterceptResponse {
-	if skipPluginID != "" {
-		if skipper, ok := host.(pluginInterceptorSkipHost); ok {
-			return skipper.InterceptResponseExcept(ctx, req, skipPluginID)
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" {
+		if skipper, ok := host.(responseInterceptorSkipHost); ok {
+			return skipper.InterceptResponseExcept(ctx, req, skipID)
 		}
 	}
 	return host.InterceptResponse(ctx, req)
 }
 
 func interceptStreamChunk(ctx context.Context, host PluginInterceptorHost, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) pluginapi.StreamChunkInterceptResponse {
-	if skipPluginID != "" {
-		if skipper, ok := host.(pluginInterceptorSkipHost); ok {
-			return skipper.InterceptStreamChunkExcept(ctx, req, skipPluginID)
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" {
+		if skipper, ok := host.(streamChunkInterceptorSkipHost); ok {
+			return skipper.InterceptStreamChunkExcept(ctx, req, skipID)
 		}
 	}
 	return host.InterceptStreamChunk(ctx, req)
@@ -567,7 +815,7 @@ func (h *BaseAPIHandler) requestAfterAuthInterceptor(capture *requestAfterAuthCa
 	}
 	return func(ctx context.Context, req coreexecutor.RequestAfterAuthInterceptRequest) coreexecutor.RequestAfterAuthInterceptResponse {
 		resp := h.applyRequestInterceptorsAfterAuth(ctx, req, requestID, skipPluginID)
-		if capture != nil {
+		if capture != nil && !resp.Terminate {
 			capture.record(req, resp)
 		}
 		return resp
@@ -615,6 +863,167 @@ func (h *BaseAPIHandler) webSocketResponseObserver(requestID, skipPluginID strin
 	}
 }
 
+func (h *BaseAPIHandler) compactionHooks(requestID, requestedModel, skipPluginID string) *coreexecutor.CompactionHooks {
+	host := h.interceptorHost()
+	if !compactionProvidersEnabled(host, skipPluginID) {
+		return nil
+	}
+	providerHost, ok := host.(compactionProviderHost)
+	if !ok || providerHost == nil {
+		return nil
+	}
+	skipHost, _ := host.(compactionProviderSkipHost)
+	skipPluginID = strings.TrimSpace(skipPluginID)
+	if skipPluginID != "" && skipHost == nil {
+		return nil
+	}
+	return &coreexecutor.CompactionHooks{
+		Compact: func(ctx context.Context, req coreexecutor.CompactionHookRequest) coreexecutor.CompactionHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionRequest{
+				RequestID:            requestID,
+				TraceID:              logging.GetRequestID(ctx),
+				Provider:             req.Provider,
+				Model:                req.Model,
+				BaseModel:            req.BaseModel,
+				RequestedModel:       reqModel,
+				SourceFormat:         req.SourceFormat,
+				Alt:                  req.Alt,
+				Stream:               req.Stream,
+				Headers:              cloneHeader(req.Headers),
+				Body:                 cloneBytes(req.Body),
+				DefaultSummaryPrompt: req.DefaultSummaryPrompt,
+				CallerScope:          callerScopeFromMetadata(req.Metadata),
+				Metadata:             req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			callCtx, nestedTracker, candidateResult := withCompactionNestedExecutionTracking(hookCtx)
+			var (
+				resp pluginapi.CompactionResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.CompactExcept(callCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.Compact(callCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionHookResponse{}
+			}
+			out := coreexecutor.CompactionHookResponse{
+				Handled:          true,
+				SummaryPrompt:    resp.SummaryPrompt,
+				SummaryBody:      cloneBytes(resp.SummaryBody),
+				Summary:          resp.Summary,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+				Headers:          cloneHeader(resp.Headers),
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+				NestedExecution:  candidateResult.nestedExecution(nestedTracker),
+			}
+			if resp.Usage != nil {
+				out.Usage = &coreexecutor.CompactionUsage{
+					InputTokens:     resp.Usage.InputTokens,
+					OutputTokens:    resp.Usage.OutputTokens,
+					TotalTokens:     resp.Usage.TotalTokens,
+					CachedTokens:    resp.Usage.CachedTokens,
+					ReasoningTokens: resp.Usage.ReasoningTokens,
+				}
+			}
+			return out
+		},
+		Seal: func(ctx context.Context, req coreexecutor.CompactionSealHookRequest) coreexecutor.CompactionSealHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionSealRequest{
+				RequestID:      requestID,
+				TraceID:        logging.GetRequestID(ctx),
+				Provider:       req.Provider,
+				Model:          req.Model,
+				BaseModel:      req.BaseModel,
+				RequestedModel: reqModel,
+				Summary:        req.Summary,
+				CallerScope:    callerScopeFromMetadata(req.Metadata),
+				Metadata:       req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionSealResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.SealCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.SealCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionSealHookResponse{}
+			}
+			return coreexecutor.CompactionSealHookResponse{
+				Handled:          true,
+				EncryptedContent: resp.EncryptedContent,
+				ItemID:           resp.ItemID,
+				ResponseID:       resp.ResponseID,
+			}
+		},
+		Expand: func(ctx context.Context, req coreexecutor.CompactionExpandHookRequest) coreexecutor.CompactionExpandHookResponse {
+			reqModel := strings.TrimSpace(req.RequestedModel)
+			if reqModel == "" {
+				reqModel = requestedModel
+			}
+			pluginReq := pluginapi.CompactionExpandRequest{
+				RequestID:        requestID,
+				TraceID:          logging.GetRequestID(ctx),
+				Provider:         req.Provider,
+				Model:            req.Model,
+				BaseModel:        req.BaseModel,
+				RequestedModel:   reqModel,
+				ItemID:           req.ItemID,
+				EncryptedContent: req.EncryptedContent,
+				RawItem:          cloneBytes(req.RawItem),
+				CallerScope:      callerScopeFromMetadata(req.Metadata),
+				Metadata:         req.Metadata,
+			}
+			hookCtx := withoutOuterTurnState(coreexecutor.WithoutWebsocketTransport(ctx))
+			var (
+				resp pluginapi.CompactionExpandResponse
+				ok   bool
+			)
+			if skipPluginID != "" {
+				resp, ok = skipHost.ExpandCompactionExcept(hookCtx, pluginReq, skipPluginID)
+			} else {
+				resp, ok = providerHost.ExpandCompaction(hookCtx, pluginReq)
+			}
+			if !ok || !resp.Handled {
+				return coreexecutor.CompactionExpandHookResponse{}
+			}
+			var items [][]byte
+			if len(resp.ReplacementItems) > 0 {
+				items = make([][]byte, 0, len(resp.ReplacementItems))
+				for _, raw := range resp.ReplacementItems {
+					items = append(items, cloneBytes(raw))
+				}
+			}
+			return coreexecutor.CompactionExpandHookResponse{
+				Handled:          true,
+				Summary:          resp.Summary,
+				ReplacementItems: items,
+				Reject:           resp.Reject,
+				RejectStatusCode: resp.RejectStatusCode,
+				RejectMessage:    resp.RejectMessage,
+			}
+		},
+	}
+}
+
 func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, req coreexecutor.RequestAfterAuthInterceptRequest, requestID, skipPluginID string) coreexecutor.RequestAfterAuthInterceptResponse {
 	host := h.interceptorHost()
 	if !requestInterceptorsEnabled(host) {
@@ -639,18 +1048,29 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, 
 		Body:            resp.Body,
 		ClearHeaders:    resp.ClearHeaders,
 		Terminate:       resp.Terminate,
+		TerminateScope:  resp.TerminateScope,
 		StatusCode:      normalizedTerminationStatus(resp.StatusCode),
 		ResponseHeaders: resp.ResponseHeaders,
 		ResponseBody:    resp.ResponseBody,
 	}
 }
 
-func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestID, handlerType, normalizedModel, requestedModel string, opts coreexecutor.Options, rawResponseHeaders, responseHeaders http.Header, originalRequest, requestBody, body []byte, statusCode int, skipPluginID string, passthrough bool) ([]byte, http.Header) {
+func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, kind, requestID, handlerType, normalizedModel, requestedModel string, opts coreexecutor.Options, rawResponseHeaders, responseHeaders http.Header, originalRequest, requestBody, body []byte, statusCode int, skipPluginID string, passthrough bool) ([]byte, http.Header) {
 	host := h.interceptorHost()
-	if host == nil {
+	if !responseInterceptorsEnabled(host, skipPluginID) {
 		return body, responseHeaders
 	}
+	var reqOriginalRequest []byte
+	var reqRequestBody []byte
+	if hostIsolatesInterceptorRequestBodies(host) {
+		reqOriginalRequest = originalRequest
+		reqRequestBody = requestBody
+	} else if responseInterceptorIncludesRequestBody(host, skipPluginID) {
+		reqOriginalRequest = cloneBytes(originalRequest)
+		reqRequestBody = cloneBytes(requestBody)
+	}
 	resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
+		Kind:            kind,
 		RequestID:       requestID,
 		SourceFormat:    handlerType,
 		Model:           normalizedModel,
@@ -658,8 +1078,8 @@ func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestI
 		Stream:          false,
 		RequestHeaders:  cloneHeader(opts.Headers),
 		ResponseHeaders: cloneHeader(rawResponseHeaders),
-		OriginalRequest: cloneBytes(originalRequest),
-		RequestBody:     cloneBytes(requestBody),
+		OriginalRequest: reqOriginalRequest,
+		RequestBody:     reqRequestBody,
 		Body:            cloneBytes(body),
 		StatusCode:      statusCode,
 		Metadata:        opts.Metadata,
@@ -752,26 +1172,29 @@ func (h *BaseAPIHandler) WriteModelListResponse(c *gin.Context, sourceFormat str
 		}
 		metadata := modelListInterceptorMetadata(c)
 		lifecycle = h.newRequestLifecycleTracker(ctx, sourceFormat, "", "", false, metadata, "")
-		resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
-			RequestID:       lifecycle.requestID(),
-			SourceFormat:    sourceFormat,
-			Model:           "",
-			RequestedModel:  "",
-			Stream:          false,
-			RequestHeaders:  reqHeaders,
-			ResponseHeaders: cloneHeader(rawResponseHeaders),
-			OriginalRequest: nil,
-			RequestBody:     nil,
-			Body:            cloneBytes(body),
-			StatusCode:      http.StatusOK,
-			Metadata:        metadata,
-		}, "")
-		if len(resp.Body) > 0 {
-			body = cloneBytes(resp.Body)
-		}
-		if resp.Headers != nil {
-			for key, values := range resp.Headers {
-				c.Writer.Header()[key] = append([]string(nil), values...)
+		if responseInterceptorsEnabled(host, "") {
+			resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
+				Kind:            pluginapi.ResponseInterceptKindModelList,
+				RequestID:       lifecycle.requestID(),
+				SourceFormat:    sourceFormat,
+				Model:           "",
+				RequestedModel:  "",
+				Stream:          false,
+				RequestHeaders:  reqHeaders,
+				ResponseHeaders: cloneHeader(rawResponseHeaders),
+				OriginalRequest: nil,
+				RequestBody:     nil,
+				Body:            cloneBytes(body),
+				StatusCode:      http.StatusOK,
+				Metadata:        metadata,
+			}, "")
+			if len(resp.Body) > 0 {
+				body = cloneBytes(resp.Body)
+			}
+			if resp.Headers != nil {
+				for key, values := range resp.Headers {
+					c.Writer.Header()[key] = append([]string(nil), values...)
+				}
 			}
 		}
 	}

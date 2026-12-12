@@ -39,7 +39,7 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas(t *testing.T) {
 	if !strings.Contains(betas, "future-feature-2030-01-01") {
 		t.Fatalf("Anthropic-Beta = %q, want unmanaged caller beta forwarded", betas)
 	}
-	if !strings.Contains(betas, "prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24") {
+	if !strings.Contains(betas, "prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24") {
 		t.Fatalf("Anthropic-Beta = %q, want fable-5-1 per-turn-control right after prompt-caching-scope", betas)
 	}
 }
@@ -73,7 +73,7 @@ func TestApplyClaudeHeaders_PreservesNativeGatewayHintsOnly(t *testing.T) {
 	}{
 		{name: "confirmed main", requestClass: "main", confirmed: true},
 		{name: "confirmed auxiliary", requestClass: "auxiliary", confirmed: true},
-		{name: "unconfirmed caller", requestClass: "main"},
+		{name: "unconfirmed caller", requestClass: "auxiliary"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
@@ -86,9 +86,7 @@ func TestApplyClaudeHeaders_PreservesNativeGatewayHintsOnly(t *testing.T) {
 				"x-claude-code-prev-tool-durations": {"5"},
 				"x-claude-code-compaction":          {"false"},
 				"x-claude-code-context-compacted":   {"false"},
-				"x-claude-code-sandy-plover":        {"native-state"},
 				"anthropic-dispatch-id":             {"11111111-2222-4333-8444-555555555555"},
-				"x-claude-code-prompt-id":           {"66666666-7777-4888-8999-aaaaaaaaaaaa"},
 				"anthropic-usage-limit":             {"test-limit"},
 			}
 			auth := fixtureAuth()
@@ -98,10 +96,19 @@ func TestApplyClaudeHeaders_PreservesNativeGatewayHintsOnly(t *testing.T) {
 			}
 			for key, values := range incoming {
 				got := req.Header.Get(key)
-				if tt.confirmed && got != values[0] {
-					t.Errorf("%s = %q, want %q", key, got, values[0])
+				if tt.confirmed {
+					if got != values[0] {
+						t.Errorf("%s = %q, want %q", key, got, values[0])
+					}
+					continue
 				}
-				if !tt.confirmed && got != "" {
+				if strings.EqualFold(key, "x-claude-code-request-class") {
+					if got != "main" {
+						t.Errorf("unconfirmed caller %s = %q, want authoritative main", key, got)
+					}
+					continue
+				}
+				if got != "" {
 					t.Errorf("unconfirmed caller forwarded %s = %q", key, got)
 				}
 			}
@@ -143,5 +150,62 @@ func TestApplyClaudeHeaders_ForwardsUnmanagedCallerBetas_OAuth(t *testing.T) {
 	}
 	if !strings.Contains(betas, "mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01") {
 		t.Fatalf("Anthropic-Beta = %q, want fable-5-1 per-turn-control assembled", betas)
+	}
+}
+
+func TestClaudePassthroughEntrypoint_ParsesUserAgentWithTrailingFields(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		body    []byte
+		headers http.Header
+		want    string
+	}{
+		{
+			name:    "billing header takes precedence",
+			body:    []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.334.abc; cc_entrypoint=claude-desktop-3p;"}]}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, sdk-cli)"}},
+			want:    "claude-desktop-3p",
+		},
+		{
+			name:    "user-agent fallback with agent-sdk suffix",
+			body:    []byte(`{"system":[{"type":"text","text":"You are a security monitor."}]}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, claude-desktop-3p, agent-sdk/0.3.334)"}},
+			want:    "claude-desktop-3p",
+		},
+		{
+			name:    "user-agent fallback with trailing workload field",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, sdk-cli, workload/cron)"}},
+			want:    "sdk-cli",
+		},
+		{
+			name:    "user-agent fallback case-insensitive external token",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (External, sdk-ts, agent-sdk/0.3.334)"}},
+			want:    "sdk-ts",
+		},
+		{
+			name:    "user-agent fallback simple entrypoint",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.321 (external, sdk-cli)"}},
+			want:    "sdk-cli",
+		},
+		{
+			name:    "non-external or empty entrypoint falls back to cli",
+			body:    []byte(`{}`),
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.334 (external, , agent-sdk/0.3.334)"}},
+			want:    config.ClaudeCloakEntrypointCLI,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := claudePassthroughEntrypoint(tc.body, tc.headers); got != tc.want {
+				t.Fatalf("claudePassthroughEntrypoint() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

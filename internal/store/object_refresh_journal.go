@@ -15,15 +15,31 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// RefreshClaim requires S3 conditional creation, not a last-writer-wins upload.
-// Backends that ignore If-None-Match fail the capability probe before any OAuth
-// request. A claim is never deleted or retried after an uncertain PUT response.
+func (s *ObjectTokenStore) localRefreshJournal() *codex.FileRefreshJournal {
+	dir := s.spoolRoot
+	if dir == "" {
+		dir = s.authDir
+	}
+	return &codex.FileRefreshJournal{Dir: dir}
+}
+
+// RefreshClaim requires S3 conditional creation, not a last-writer-wins upload,
+// unless single-instance AllowUnconditional mode delegates to the local file journal.
+// Backends that reject or ignore If-None-Match fail the capability probe strictly
+// before any claim or OAuth request. A claim is never deleted or retried after an
+// uncertain PUT response.
 func (s *ObjectTokenStore) RefreshClaim(ctx context.Context, key string) (bool, error) {
-	if s == nil || s.client == nil {
-		return false, fmt.Errorf("object refresh journal is unavailable")
+	if s == nil {
+		return false, &codex.RefreshPreSendError{Stage: "claim", Cause: fmt.Errorf("object refresh journal is unavailable")}
+	}
+	if s.cfg.AllowUnconditional {
+		return s.localRefreshJournal().RefreshClaim(ctx, key)
+	}
+	if s.client == nil {
+		return false, &codex.RefreshPreSendError{Stage: "claim", Cause: fmt.Errorf("object refresh journal is unavailable")}
 	}
 	if errProbe := s.ensureRefreshConditionalCreate(ctx); errProbe != nil {
-		return false, errProbe
+		return false, &codex.RefreshPreSendError{Stage: "claim-probe", Cause: errProbe}
 	}
 	claimed, errClaim := s.createRefreshObject(ctx, s.refreshObjectKey(key, "claim"), []byte("pending"))
 	if errClaim == nil && claimed {
@@ -33,6 +49,15 @@ func (s *ObjectTokenStore) RefreshClaim(ctx context.Context, key string) (bool, 
 }
 
 func (s *ObjectTokenStore) RefreshRead(ctx context.Context, key string) ([]byte, error) {
+	if s == nil {
+		return nil, fmt.Errorf("object refresh journal is unavailable")
+	}
+	if s.cfg.AllowUnconditional {
+		return s.localRefreshJournal().RefreshRead(ctx, key)
+	}
+	if s.client == nil {
+		return nil, fmt.Errorf("object refresh journal is unavailable")
+	}
 	object, errGet := s.client.GetObject(ctx, s.cfg.Bucket, s.refreshObjectKey(key, "receipt"), minio.GetObjectOptions{})
 	if errGet != nil {
 		return nil, errGet
@@ -57,6 +82,15 @@ func (s *ObjectTokenStore) RefreshRead(ctx context.Context, key string) ([]byte,
 }
 
 func (s *ObjectTokenStore) RefreshComplete(ctx context.Context, key string, receipt []byte) error {
+	if s == nil {
+		return fmt.Errorf("object refresh journal is unavailable")
+	}
+	if s.cfg.AllowUnconditional {
+		return s.localRefreshJournal().RefreshComplete(ctx, key, receipt)
+	}
+	if s.client == nil {
+		return fmt.Errorf("object refresh journal is unavailable")
+	}
 	s.refreshClaims.Delete(key)
 	created, errCreate := s.createRefreshObject(ctx, s.refreshObjectKey(key, "receipt"), receipt)
 	if errCreate != nil {
@@ -72,7 +106,13 @@ func (s *ObjectTokenStore) RefreshComplete(ctx context.Context, key string, rece
 // unretried HTTP request. Uncertain responses fail closed without retrying so a
 // delayed or retried DELETE can never erase a successor claimant's lock.
 func (s *ObjectTokenStore) RefreshRelease(ctx context.Context, key string) error {
-	if s == nil || s.client == nil {
+	if s == nil {
+		return fmt.Errorf("object refresh journal is unavailable")
+	}
+	if s.cfg.AllowUnconditional {
+		return s.localRefreshJournal().RefreshRelease(ctx, key)
+	}
+	if s.client == nil {
 		return fmt.Errorf("object refresh journal is unavailable")
 	}
 	if _, owned := s.refreshClaims.LoadAndDelete(key); !owned {
@@ -104,10 +144,10 @@ func newSingleAttemptObjectTransport() *http.Transport {
 	}
 }
 
-func (s *ObjectTokenStore) singleAttemptRefreshRequest(ctx context.Context, method, key string, headers http.Header, data []byte) (*http.Response, error) {
+func (s *ObjectTokenStore) singleAttemptObjectRequest(ctx context.Context, method, key string, headers http.Header, data []byte) (*http.Response, error) {
 	presignedURL, errPresign := s.client.PresignHeader(ctx, method, s.cfg.Bucket, key, time.Minute, nil, headers)
 	if errPresign != nil {
-		return nil, fmt.Errorf("sign refresh journal %s: %w", method, errPresign)
+		return nil, fmt.Errorf("sign object store %s: %w", method, errPresign)
 	}
 	var body io.Reader
 	if data != nil {
@@ -115,7 +155,7 @@ func (s *ObjectTokenStore) singleAttemptRefreshRequest(ctx context.Context, meth
 	}
 	req, errRequest := http.NewRequestWithContext(ctx, method, presignedURL.String(), body)
 	if errRequest != nil {
-		return nil, fmt.Errorf("create refresh journal %s request", method)
+		return nil, fmt.Errorf("create object store %s request", method)
 	}
 	if len(headers) > 0 {
 		req.Header = headers
@@ -133,7 +173,7 @@ func (s *ObjectTokenStore) createRefreshObject(ctx context.Context, key string, 
 	headers := http.Header{"If-None-Match": []string{"*"}}
 	// The bundled minio PutObjectOptions quotes "*" as an ETag; use signed
 	// headers to send the actual HTTP wildcard, not the literal ETag "*".
-	resp, errDo := s.singleAttemptRefreshRequest(ctx, http.MethodPut, key, headers, data)
+	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodPut, key, headers, data)
 	if errDo != nil {
 		return false, fmt.Errorf("conditional refresh journal write outcome unknown")
 	}
@@ -152,7 +192,7 @@ func (s *ObjectTokenStore) createRefreshObject(ctx context.Context, key string, 
 }
 
 func (s *ObjectTokenStore) headRefreshObject(ctx context.Context, key string) (bool, error) {
-	resp, errDo := s.singleAttemptRefreshRequest(ctx, http.MethodHead, key, nil, nil)
+	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodHead, key, nil, nil)
 	if errDo != nil {
 		return false, fmt.Errorf("refresh journal receipt check outcome unknown")
 	}
@@ -171,7 +211,7 @@ func (s *ObjectTokenStore) headRefreshObject(ctx context.Context, key string) (b
 }
 
 func (s *ObjectTokenStore) deleteRefreshObject(ctx context.Context, key string) error {
-	resp, errDo := s.singleAttemptRefreshRequest(ctx, http.MethodDelete, key, nil, nil)
+	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodDelete, key, nil, nil)
 	if errDo != nil {
 		return fmt.Errorf("refresh journal claim delete outcome unknown")
 	}
@@ -208,18 +248,25 @@ func (s *ObjectTokenStore) probeRefreshConditionalCreate(ctx context.Context) er
 	}
 	key := s.refreshObjectKey(fmt.Sprintf("probe-%x", nonce), "claim")
 	first, errFirst := s.createRefreshObject(ctx, key, []byte("probe"))
-	if errFirst != nil || !first {
-		return fmt.Errorf("refresh journal conditional-create probe failed: %v", errFirst)
+	if errFirst != nil {
+		return fmt.Errorf("refresh journal conditional-create probe failed: %w (for single-instance deployments on S3 backends without conditional PUT support, set OBJECTSTORE_ALLOW_UNCONDITIONAL=true)", errFirst)
 	}
+	if !first {
+		return fmt.Errorf("refresh journal conditional-create probe rejected with precondition failed")
+	}
+	defer func() {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelCleanup()
+		if errRemove := s.client.RemoveObject(cleanupCtx, s.cfg.Bucket, key, minio.RemoveObjectOptions{}); errRemove != nil {
+			log.Warnf("remove refresh journal capability probe: %v", errRemove)
+		}
+	}()
 	second, errSecond := s.createRefreshObject(ctx, key, []byte("probe"))
 	if errSecond != nil {
 		return errSecond
 	}
 	if second {
-		return fmt.Errorf("object backend does not enforce conditional creation; refresh refused")
-	}
-	if errRemove := s.client.RemoveObject(ctx, s.cfg.Bucket, key, minio.RemoveObjectOptions{}); errRemove != nil {
-		log.Warnf("remove refresh journal capability probe: %v", errRemove)
+		return fmt.Errorf("object backend does not enforce conditional creation; refresh refused (for single-instance deployments on S3 backends without conditional PUT support, set OBJECTSTORE_ALLOW_UNCONDITIONAL=true)")
 	}
 	return nil
 }

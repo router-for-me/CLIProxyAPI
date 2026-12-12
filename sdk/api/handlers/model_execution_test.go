@@ -2,16 +2,19 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -823,6 +826,65 @@ func TestExecuteModelPropagatesForcedProviderAndAuthID(t *testing.T) {
 	}
 }
 
+func TestExecuteModelDecisionsHonorsForcedProvider(t *testing.T) {
+	const model = "model-execution-shared-decisions"
+	manager := coreauth.NewManager(nil, nil, nil)
+	reg := registry.GetGlobalRegistry()
+	calls := 0
+	for _, provider := range []struct {
+		name, priority string
+		decisions      bool
+	}{
+		{"decisions-provider-a", "0", true},
+		{"decisions-provider-b", "100", true},
+		{"decisions-chat-only", "200", false},
+	} {
+		manager.RegisterExecutor(&modelExecutionCaptureExecutor{
+			provider: provider.name,
+			execute: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+				calls++
+				return coreexecutor.Response{Payload: fmt.Appendf(nil, `{"provider":%q}`, auth.Provider)}, nil
+			},
+		})
+		auth, errRegister := manager.Register(t.Context(), &coreauth.Auth{
+			ID: t.Name() + "/" + provider.name, Provider: provider.name, Status: coreauth.StatusActive,
+			Attributes: map[string]string{"priority": provider.priority},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model, SupportsDecisions: provider.decisions}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	}
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for _, tc := range []struct {
+		name, forcedProvider, wantProvider string
+	}{
+		{name: "no restriction", wantProvider: "decisions-provider-b"},
+		{name: "forced lower priority", forcedProvider: " Decisions-Provider-A ", wantProvider: "decisions-provider-a"},
+		{name: "forced provider lacks Decisions", forcedProvider: "decisions-chat-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls
+			resp, errMsg := handler.ExecuteModel(t.Context(), ModelExecutionRequest{
+				EntryProtocol: sdktranslator.FormatOpenAIDecisions.String(),
+				Model:         model, ForcedProvider: tc.forcedProvider,
+				Body: fmt.Appendf(nil, `{"model":%q,"input":"hello","questions":[{"type":"predicate","name":"urgent"}]}`, model),
+			})
+			if tc.wantProvider == "" {
+				if errMsg == nil || errMsg.StatusCode != http.StatusNotFound || calls != before {
+					t.Fatalf("expected 404 without execution, got response %+v, error %+v, calls %d", resp, errMsg, calls-before)
+				}
+				return
+			}
+			if want := fmt.Sprintf(`{"provider":%q}`, tc.wantProvider); errMsg != nil || resp.StatusCode != http.StatusOK || string(resp.Body) != want {
+				t.Fatalf("ExecuteModel() = %+v, %v; want HTTP 200 with %s", resp, errMsg, want)
+			}
+		})
+	}
+}
+
 func TestExecuteModelStreamPropagatesForcedProviderAndAuthID(t *testing.T) {
 	model := "model-execution-stream-pinned-model"
 	requestBody := []byte(fmt.Sprintf(`{"model":%q}`, model))
@@ -1353,5 +1415,633 @@ func TestExecuteModelReplaysInterceptedCallerScopeWithoutGinContext(t *testing.T
 	}
 	if got := replayExecOpts.Metadata[coreexecutor.DerivedSessionIDMetadataKey]; got != originalDerivedSession {
 		t.Fatalf("replay execute DerivedSessionIDMetadataKey = %v, want %q", got, originalDerivedSession)
+	}
+}
+
+type nestedContinuityTestScheduler struct {
+	mu           sync.Mutex
+	requestIDs   []string
+	continuityFn func(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
+}
+
+func (s *nestedContinuityTestScheduler) PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	return pluginapi.SchedulerPickResponse{}, false, nil
+}
+
+func (s *nestedContinuityTestScheduler) HasSchedulerContinuity() bool { return true }
+
+func (s *nestedContinuityTestScheduler) EvaluateSchedulerContinuity(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error) {
+	s.mu.Lock()
+	s.requestIDs = append(s.requestIDs, req.RequestID)
+	s.mu.Unlock()
+	if s.continuityFn != nil {
+		return s.continuityFn(ctx, req)
+	}
+	return pluginapi.SchedulerContinuityResponse{Decision: pluginapi.SchedulerContinuityDisabled}, true, nil
+}
+
+func TestExecuteModelIsolatesContinuitySessionAcrossSequentialAndConcurrentCalls(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&modelExecutionCaptureExecutor{
+		provider: "codex",
+		execute: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(`{"ok":"codex"}`)}, nil
+		},
+	})
+	manager.RegisterExecutor(&modelExecutionCaptureExecutor{
+		provider: "gemini",
+		execute: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(`{"ok":"gemini"}`)}, nil
+		},
+		stream: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			ch := make(chan coreexecutor.StreamChunk, 1)
+			ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"ok":"gemini-stream"}` + "\n\n")}
+			close(ch)
+			return &coreexecutor.StreamResult{Chunks: ch}, nil
+		},
+	})
+
+	recoverAt := time.Now().Add(time.Minute)
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:             "codex-nested-cool",
+		Provider:       "codex",
+		Status:         coreauth.StatusActive,
+		Quota:          coreauth.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: recoverAt},
+		NextRetryAfter: recoverAt,
+	}); errRegister != nil {
+		t.Fatalf("register codex: %v", errRegister)
+	}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "gemini-nested-ok",
+		Provider: "gemini",
+		Status:   coreauth.StatusActive,
+	}); errRegister != nil {
+		t.Fatalf("register gemini: %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient("codex-nested-cool", "codex", []*registry.ModelInfo{{ID: "gpt-5-codex"}})
+	registry.GetGlobalRegistry().RegisterClient("gemini-nested-ok", "gemini", []*registry.ModelInfo{{ID: "gemini-2.5-pro"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient("codex-nested-cool")
+		registry.GetGlobalRegistry().UnregisterClient("gemini-nested-ok")
+	})
+
+	scheduler := &nestedContinuityTestScheduler{}
+	manager.SetPluginScheduler(scheduler)
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+
+	// Shared parent context simulating a parent request lifecycle that already bound a continuity session.
+	parentCtx := coreauth.WithRequestContinuitySession(context.Background())
+
+	// 1. Sequential: first Codex nested call terminates its continuity session;
+	// subsequent Gemini and Codex nested calls on the same parentCtx must remain isolated.
+	_, errCodex := handler.ExecuteModel(parentCtx, ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         "gpt-5-codex",
+		Body:          []byte(`{"model":"gpt-5-codex","messages":[{"role":"user","content":"hi"}]}`),
+	})
+	if errCodex == nil {
+		t.Fatal("expected first nested Codex ExecuteModel to fail with cooldown when continuity disabled")
+	}
+
+	geminiResp, errGemini := handler.ExecuteModel(parentCtx, ModelExecutionRequest{
+		EntryProtocol: "gemini",
+		ExitProtocol:  "gemini",
+		Model:         "gemini-2.5-pro",
+		Body:          []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+	})
+	if errGemini != nil {
+		t.Fatalf("subsequent nested Gemini ExecuteModel() error = %+v, want nil (must not inherit Codex continuity termination)", errGemini)
+	}
+	if !strings.Contains(string(geminiResp.Body), "gemini") {
+		t.Fatalf("geminiResp.Body = %s, want gemini payload", geminiResp.Body)
+	}
+
+	_, errCodexStream := handler.ExecuteModelStream(parentCtx, ModelExecutionRequest{
+		EntryProtocol: "openai-response",
+		ExitProtocol:  "openai-response",
+		Model:         "gpt-5-codex",
+		Stream:        true,
+		Body:          []byte(`{"model":"gpt-5-codex","stream":true,"input":"hi"}`),
+	})
+	if errCodexStream == nil {
+		t.Fatal("expected second nested Codex ExecuteModelStream to fail with cooldown when continuity disabled")
+	}
+
+	scheduler.mu.Lock()
+	seqIDs := append([]string(nil), scheduler.requestIDs...)
+	scheduler.mu.Unlock()
+	if len(seqIDs) != 2 || seqIDs[0] == "" || seqIDs[1] == "" || seqIDs[0] == seqIDs[1] {
+		t.Fatalf("sequential continuity requestIDs = %v, want 2 distinct non-empty IDs", seqIDs)
+	}
+
+	// 2. Concurrent nested ExecuteModel and ExecuteModelStream calls sharing parentCtx under -race.
+	const workers = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, errExec := handler.ExecuteModel(parentCtx, ModelExecutionRequest{
+				EntryProtocol: "openai",
+				ExitProtocol:  "openai",
+				Model:         "gpt-5-codex",
+				Body:          []byte(`{"model":"gpt-5-codex","messages":[{"role":"user","content":"hi"}]}`),
+			}); errExec == nil {
+				errCh <- fmt.Errorf("concurrent nested Codex ExecuteModel succeeded unexpectedly")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			stream, errExec := handler.ExecuteModelStream(parentCtx, ModelExecutionRequest{
+				EntryProtocol: "gemini",
+				ExitProtocol:  "gemini",
+				Model:         "gemini-2.5-pro",
+				Stream:        true,
+				Body:          []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+			})
+			if errExec != nil {
+				errCh <- fmt.Errorf("concurrent nested Gemini ExecuteModelStream error = %v", errExec.Error)
+				return
+			}
+			for range stream.Chunks {
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for errWorker := range errCh {
+		t.Fatal(errWorker)
+	}
+
+	scheduler.mu.Lock()
+	totalIDs := len(scheduler.requestIDs)
+	uniqueIDs := make(map[string]struct{}, totalIDs)
+	for _, id := range scheduler.requestIDs {
+		uniqueIDs[id] = struct{}{}
+	}
+	scheduler.mu.Unlock()
+	if totalIDs != 2+workers || len(uniqueIDs) != 2+workers {
+		t.Fatalf("totalIDs=%d uniqueIDs=%d, want %d distinct continuity RequestIDs", totalIDs, len(uniqueIDs), 2+workers)
+	}
+}
+
+func TestStreamBootstrapRetriesWithoutContinuityDoNotShareAttemptCount(t *testing.T) {
+	model := "bootstrap-compat-model"
+	var calls atomic.Int32
+	executor := &modelExecutionCaptureExecutor{
+		provider: "codex",
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			switch calls.Add(1) {
+			case 1:
+				// First ExecuteStream call, attempt 0: transient 503 triggers internal retry.
+				return nil, &coreauth.Error{Code: "upstream_503", Message: "busy", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+			case 2:
+				// First ExecuteStream call, attempt 1: returns pre-output 503 stream chunk -> triggers outer bootstrap retry.
+				ch := make(chan coreexecutor.StreamChunk, 1)
+				ch <- coreexecutor.StreamChunk{Err: &coreauth.Error{Code: "stream_503", Message: "pre-output busy", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}}
+				close(ch)
+				return &coreexecutor.StreamResult{Chunks: ch}, nil
+			case 3:
+				// Second ExecuteStream call (bootstrap retry 1) MUST reset attempt back to 0 so RequestRetry=1 applies again.
+				return nil, &coreauth.Error{Code: "upstream_503", Message: "busy again", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+			default:
+				ch := make(chan coreexecutor.StreamChunk, 1)
+				ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.completed"}`)}
+				close(ch)
+				return &coreexecutor.StreamResult{Chunks: ch}, nil
+			}
+		},
+	}
+
+	disableCooling := true
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	manager.SetRetryConfig(1, 0, 0)
+	manager.SetConfigSnapshot(&sdkconfig.Config{
+		DisableCooling: disableCooling,
+		RequestRetry:   1,
+	})
+	auth := &coreauth.Auth{
+		ID:       "codex-bootstrap-compat",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+	}
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register: %v", errReg)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	cfg := &sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{BootstrapRetries: 1},
+	}
+	handler := NewBaseAPIHandlers(cfg, manager)
+	stream, errMsg := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Stream:        true,
+		Body:          []byte(`{"model":"bootstrap-compat-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	})
+	if errMsg != nil {
+		t.Fatalf("ExecuteModelStream error = %+v", errMsg)
+	}
+	var got []string
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk.Err = %+v", chunk.Err)
+		}
+		got = append(got, string(chunk.Payload))
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("executor calls = %d, want 4 (2 internal attempts per ExecuteStream call)", calls.Load())
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "response.completed") {
+		t.Fatalf("chunks = %v, want response.completed", got)
+	}
+}
+
+func TestMixedProviderStreamBootstrapRetriesDoNotShareNonCodexAttemptCount(t *testing.T) {
+	model := "mixed-bootstrap-compat-model"
+	var claudeCalls atomic.Int32
+	claudeExec := &modelExecutionCaptureExecutor{
+		provider: "claude",
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			switch claudeCalls.Add(1) {
+			case 1:
+				return nil, &coreauth.Error{Code: "upstream_503", Message: "busy", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+			case 2:
+				ch := make(chan coreexecutor.StreamChunk, 1)
+				ch <- coreexecutor.StreamChunk{Err: &coreauth.Error{Code: "stream_503", Message: "pre-output busy", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}}
+				close(ch)
+				return &coreexecutor.StreamResult{Chunks: ch}, nil
+			case 3:
+				return nil, &coreauth.Error{Code: "upstream_503", Message: "busy again", Retryable: true, HTTPStatus: http.StatusServiceUnavailable}
+			default:
+				ch := make(chan coreexecutor.StreamChunk, 1)
+				ch <- coreexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.completed"}`)}
+				close(ch)
+				return &coreexecutor.StreamResult{Chunks: ch}, nil
+			}
+		},
+	}
+	var codexCalls atomic.Int32
+	codexExec := &modelExecutionCaptureExecutor{
+		provider: "codex",
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			codexCalls.Add(1)
+			return nil, &coreauth.Error{Code: "unexpected_codex", Message: "unexpected codex execution", HTTPStatus: http.StatusInternalServerError}
+		},
+	}
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(claudeExec)
+	manager.RegisterExecutor(codexExec)
+	manager.SetRetryConfig(1, 0, 0)
+	manager.SetConfigSnapshot(&sdkconfig.Config{
+		DisableCooling: true,
+		RequestRetry:   1,
+	})
+	manager.SetPluginScheduler(&nestedContinuityTestScheduler{})
+
+	claudeAuth := &coreauth.Auth{
+		ID:       "claude-mixed-compat",
+		Provider: "claude",
+		Status:   coreauth.StatusActive,
+	}
+	codexAuth := &coreauth.Auth{
+		ID:       "codex-mixed-compat",
+		Provider: "codex",
+		Status:   coreauth.StatusDisabled,
+		Disabled: true,
+	}
+	for _, a := range []*coreauth.Auth{claudeAuth, codexAuth} {
+		if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+			t.Fatalf("Register %s: %v", a.ID, errReg)
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+		id := a.ID
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient(id)
+		})
+	}
+
+	cfg := &sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{BootstrapRetries: 1},
+	}
+	handler := NewBaseAPIHandlers(cfg, manager)
+	stream, errMsg := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Stream:        true,
+		Body:          []byte(`{"model":"mixed-bootstrap-compat-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+	})
+	if errMsg != nil {
+		t.Fatalf("ExecuteModelStream error = %+v", errMsg)
+	}
+	var got []string
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream chunk.Err = %+v", chunk.Err)
+		}
+		got = append(got, string(chunk.Payload))
+	}
+	if claudeCalls.Load() != 4 || codexCalls.Load() != 0 {
+		t.Fatalf("claudeCalls=%d codexCalls=%d, want 4 and 0", claudeCalls.Load(), codexCalls.Load())
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "response.completed") {
+		t.Fatalf("chunks = %v, want response.completed", got)
+	}
+}
+
+func TestReceiveInitialModelExecutionChunkReturnsErrorOnContextCancellation(t *testing.T) {
+	t.Run("canceled_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		done := make(chan struct{})
+		var (
+			pending []ModelExecutionChunk
+			errMsg  *interfaces.ErrorMessage
+		)
+		go func() {
+			defer close(done)
+			pending, _, _, errMsg = receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		}()
+		cancel()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("receiveInitialModelExecutionChunk did not return after cancel")
+		}
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+	})
+
+	t.Run("deadline_exceeded_while_waiting", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+		if len(pending) != 0 {
+			t.Fatalf("pending = %+v, want empty", pending)
+		}
+		if errMsg == nil {
+			t.Fatal("errMsg = nil, want 504 deadline exceeded error")
+		}
+		if errMsg.StatusCode != http.StatusGatewayTimeout {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, http.StatusGatewayTimeout)
+		}
+		if !errors.Is(errMsg.Error, context.DeadlineExceeded) {
+			t.Fatalf("Error = %v, want context.DeadlineExceeded", errMsg.Error)
+		}
+	})
+
+	t.Run("channels_closed_alongside_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage)
+			close(dataChan)
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil {
+				t.Fatalf("round %d: errMsg = nil, want 499 cancellation error", round)
+			}
+			if errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("already_canceled_with_ready_payload", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte, 1)
+			dataChan <- []byte("data: {\"ok\":true}\n\n")
+			errChan := make(chan *interfaces.ErrorMessage)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("canceled_with_pending_upstream_error_prefers_cancellation", func(t *testing.T) {
+		for round := range 200 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			dataChan := make(chan []byte)
+			errChan := make(chan *interfaces.ErrorMessage, 1)
+			errChan <- &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errors.New("upstream 502")}
+			close(errChan)
+			pending, _, _, errMsg := receiveInitialModelExecutionChunk(ctx, dataChan, errChan)
+			if len(pending) != 0 {
+				t.Fatalf("round %d: pending = %+v, want empty", round, pending)
+			}
+			if errMsg == nil || errMsg.StatusCode != clienterror.StatusClientClosedRequest || !errors.Is(errMsg.Error, context.Canceled) {
+				t.Fatalf("round %d: errMsg = %+v, want 499/context.Canceled", round, errMsg)
+			}
+		}
+	})
+
+	t.Run("clean_empty_stream_without_cancellation", func(t *testing.T) {
+		dataChan := make(chan []byte)
+		errChan := make(chan *interfaces.ErrorMessage)
+		close(dataChan)
+		close(errChan)
+		pending, _, _, errMsg := receiveInitialModelExecutionChunk(context.Background(), dataChan, errChan)
+		if len(pending) != 0 || errMsg != nil {
+			t.Fatalf("got pending=%+v errMsg=%+v, want empty/nil", pending, errMsg)
+		}
+	})
+}
+
+func TestExecuteModelStreamCanceledBeforeFirstChunkReturns499AndExitsProducer(t *testing.T) {
+	t.Run("plugin_executor_stream", func(t *testing.T) {
+		model := "model-execution-plugin-stream-cancel-499-model"
+		started := make(chan struct{})
+		producerExited := make(chan struct{})
+		host := &handlerDirectExecutorRouteHost{}
+		host.hasRouters = true
+		host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: "cancel-stream-plugin"}, true
+		}
+		host.stream = func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk)
+			go func() {
+				defer close(producerExited)
+				defer close(chunks)
+				close(started)
+				<-ctx.Done()
+			}()
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		stream, errMsg := handler.ExecuteModelStream(ctx, ModelExecutionRequest{
+			EntryProtocol: "openai",
+			ExitProtocol:  "openai",
+			Model:         model,
+			Stream:        true,
+			Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+		})
+		if errMsg == nil {
+			t.Fatal("ExecuteModelStream() error = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+		if stream.Chunks != nil {
+			t.Fatal("stream.Chunks != nil on canceled startup")
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-producerExited:
+		case <-timer.C:
+			t.Fatal("plugin stream producer goroutine did not exit after cancellation")
+		}
+	})
+
+	t.Run("auth_manager_stream_canceled_after_bootstrap", func(t *testing.T) {
+		model := "model-execution-auth-stream-cancel-499-model"
+		droppedFirst := make(chan struct{})
+		producerExited := make(chan struct{})
+		executor := &modelExecutionCaptureExecutor{
+			stream: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+				chunks := make(chan coreexecutor.StreamChunk, 1)
+				chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"ignored\":true}\n\n")}
+				go func() {
+					defer close(producerExited)
+					defer close(chunks)
+					<-ctx.Done()
+				}()
+				return &coreexecutor.StreamResult{Chunks: chunks}, nil
+			},
+		}
+		handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+		handler.SetPluginHost(&handlerInterceptorTestHost{
+			interceptStreamChunk: func(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+				if req.ChunkIndex == 0 {
+					close(droppedFirst)
+					return pluginapi.StreamChunkInterceptResponse{DropChunk: true}
+				}
+				return pluginapi.StreamChunkInterceptResponse{}
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			<-droppedFirst
+			cancel()
+		}()
+
+		stream, errMsg := handler.ExecuteModelStream(ctx, ModelExecutionRequest{
+			EntryProtocol: "openai",
+			ExitProtocol:  "openai",
+			Model:         model,
+			Stream:        true,
+			Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+		})
+		if errMsg == nil {
+			t.Fatal("ExecuteModelStream() error = nil, want 499 cancellation error")
+		}
+		if errMsg.StatusCode != clienterror.StatusClientClosedRequest {
+			t.Fatalf("StatusCode = %d, want %d", errMsg.StatusCode, clienterror.StatusClientClosedRequest)
+		}
+		if !errors.Is(errMsg.Error, context.Canceled) {
+			t.Fatalf("Error = %v, want context.Canceled", errMsg.Error)
+		}
+		if stream.Chunks != nil {
+			t.Fatal("stream.Chunks != nil on canceled startup")
+		}
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-producerExited:
+		case <-timer.C:
+			t.Fatal("auth manager stream producer goroutine did not exit after cancellation")
+		}
+	})
+}
+
+func TestExecuteModelStreamStartupErrorExitsPluginProducer(t *testing.T) {
+	model := "model-execution-plugin-startup-err-model"
+	producerExited := make(chan struct{})
+	host := &handlerDirectExecutorRouteHost{}
+	host.hasRouters = true
+	host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: "err-stream-plugin"}, true
+	}
+	host.stream = func(_ context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+		chunks := make(chan coreexecutor.StreamChunk)
+		go func() {
+			defer close(producerExited)
+			defer close(chunks)
+			chunks <- coreexecutor.StreamChunk{Err: errors.New("plugin stream startup failed")}
+		}()
+		return &coreexecutor.StreamResult{Chunks: chunks}, nil
+	}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetModelRouterHost(host)
+
+	stream, errMsg := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Stream:        true,
+		Body:          []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model)),
+	})
+	if errMsg == nil || errMsg.Error == nil || !strings.Contains(errMsg.Error.Error(), "plugin stream startup failed") {
+		t.Fatalf("ExecuteModelStream() error = %+v, want plugin stream startup failed", errMsg)
+	}
+	if stream.Chunks != nil {
+		t.Fatal("stream.Chunks != nil on startup error")
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-producerExited:
+	case <-timer.C:
+		t.Fatal("plugin stream producer goroutine did not exit after startup error")
 	}
 }

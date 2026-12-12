@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 )
 
@@ -17,6 +18,32 @@ func TestConvertInteractionsRequestToGeminiStringInput(t *testing.T) {
 	}
 	if got := ojson.GetBytesNoCopy(out, "contents.0.parts.0.text").String(); got != "hello" {
 		t.Fatalf("text = %q, want hello", got)
+	}
+}
+
+func TestConvertInteractionsRequestToGeminiMergesMultipartUserInput(t *testing.T) {
+	input := []byte(`{"model":"gemini-3-flash","input":[{"type":"user_input","content":[{"type":"text","text":"What is in this image?"},{"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}]}]}`)
+
+	out, errConvert := ConvertInteractionsRequestToGemini("gemini-3-flash", input, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+	}
+	contents := ojson.GetBytesNoCopy(out, "contents").Array()
+	if len(contents) != 1 {
+		t.Fatalf("contents length = %d, want 1. Output: %s", len(contents), string(out))
+	}
+	if role := contents[0].Get("role").String(); role != "user" {
+		t.Fatalf("contents.0.role = %q, want user. Output: %s", role, string(out))
+	}
+	parts := contents[0].Get("parts").Array()
+	if len(parts) != 2 {
+		t.Fatalf("contents.0.parts length = %d, want 2. Output: %s", len(parts), string(out))
+	}
+	if text := parts[0].Get("text").String(); text != "What is in this image?" {
+		t.Fatalf("contents.0.parts.0.text = %q, want question text. Output: %s", text, string(out))
+	}
+	if data := parts[1].Get("inlineData.data").String(); data != "iVBORw0KGgo=" {
+		t.Fatalf("contents.0.parts.1.inlineData.data = %q, want image data. Output: %s", data, string(out))
 	}
 }
 
@@ -111,6 +138,10 @@ func TestConvertInteractionsResponseToGeminiStreamFunctionCall(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(delta[0], "candidates.0.content.parts.0.thoughtSignature").String(); got != "sig_1" {
 		t.Fatalf("thoughtSignature = %q, want sig_1. Payload: %s", got, string(delta[0]))
 	}
+	stopped := ConvertInteractionsResponseToGemini(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(`data: {"event_type":"step.stop","index":0}`), &param)
+	if len(stopped) != 0 {
+		t.Fatalf("step.stop after arguments_delta emitted a duplicate chunk: %s", stopped)
+	}
 	completed := ConvertInteractionsResponseToGemini(context.Background(), "gemini-3.1-flash-lite", nil, nil, []byte(`data: {"interaction":{"id":"i1","status":"requires_action","usage":{"total_input_tokens":2,"total_output_tokens":3,"total_tokens":5,"total_thought_tokens":1,"total_cached_tokens":4},"service_tier":"standard","model":"gemini-3.1-flash-lite"},"event_type":"interaction.completed"}`), &param)
 	if len(completed) != 1 {
 		t.Fatalf("completed output count = %d, want 1", len(completed))
@@ -134,6 +165,188 @@ func TestConvertInteractionsResponseToGeminiStreamFunctionCall(t *testing.T) {
 data: [DONE]`), &param)
 	if len(done) != 0 {
 		t.Fatalf("done output count = %d, want 0", len(done))
+	}
+}
+
+func TestConvertInteractionsResponseToGeminiStreamFragmentedArguments(t *testing.T) {
+	const startLookup = `{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"lookup","signature":"sig_1","arguments":{}}}`
+	const stopLookup = `{"event_type":"step.stop","index":0}`
+	type functionCall struct{ id, name, args, signature string }
+	for _, tt := range []struct {
+		name   string
+		events []string
+		want   []functionCall
+	}{
+		{
+			name: "split JSON object",
+			events: []string{
+				startLookup,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"\"example\"}"}}`,
+				stopLookup,
+			},
+			want: []functionCall{{"call_1", "lookup", `{"q":"example"}`, "sig_1"}},
+		},
+		{
+			name: "single delta emits the equivalent call",
+			events: []string{
+				startLookup,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":\"example\"}"}}`,
+				stopLookup,
+			},
+			want: []functionCall{{"call_1", "lookup", `{"q":"example"}`, "sig_1"}},
+		},
+		{
+			name: "interleaved calls preserve whitespace inside strings",
+			events: []string{
+				startLookup,
+				`{"event_type":"step.start","index":1,"step":{"type":"function_call","call_id":"call_2","name":"search","signature":"sig_2","arguments":{}}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":\"New "}}`,
+				`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"q\":\"exa"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":" "}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":" York\"}"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":" "}}`,
+				stopLookup,
+				`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"mple\"}"}}`,
+				`{"event_type":"step.stop","index":1}`,
+			},
+			want: []functionCall{{"call_1", "lookup", `{"q":"New   York"}`, "sig_1"}, {"call_2", "search", `{"q":"example"}`, "sig_2"}},
+		},
+		{
+			name: "complete arguments before late function name",
+			events: []string{
+				`{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","signature":"sig_1","arguments":{}}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":\"example\"}"}}`,
+				`{"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":{}}}`,
+				stopLookup,
+			},
+			want: []functionCall{{"call_1", "lookup", `{"q":"example"}`, "sig_1"}},
+		},
+		{
+			name: "nested objects and escaped quotes across fragments",
+			events: []string{
+				startLookup,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"items\":[{\"n\":1}"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":",{\"n\":2}"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"],\"q\":\"left\\"}}`,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"\"}right\"}"}}`,
+				stopLookup,
+			},
+			want: []functionCall{{"call_1", "lookup", `{"items":[{"n":1},{"n":2}],"q":"left\"}right"}`, "sig_1"}},
+		},
+		{
+			name: "truncated arguments do not become an empty call",
+			events: []string{
+				startLookup,
+				`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":"}}`,
+				stopLookup,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var param any
+			var calls []functionCall
+			for _, event := range tt.events {
+				for _, chunk := range ConvertInteractionsResponseToGemini(context.Background(), "gemini-test", nil, nil, []byte("data: "+event), &param) {
+					for _, part := range ojson.GetBytesNoCopy(chunk, "candidates.0.content.parts").Array() {
+						if call := part.Get("functionCall"); call.Exists() {
+							calls = append(calls, functionCall{call.Get("id").String(), call.Get("name").String(), call.Get("args").Raw, part.Get("thoughtSignature").String()})
+						}
+					}
+				}
+			}
+			if len(calls) != len(tt.want) {
+				t.Fatalf("got %d function calls (%+v), want %d (%+v)", len(calls), calls, len(tt.want), tt.want)
+			}
+			for i, want := range tt.want {
+				if calls[i] != want {
+					t.Errorf("function call %d = %+v, want %+v", i, calls[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToGeminiStreamArgumentBufferLimit(t *testing.T) {
+	var param any
+	send := func(payload []byte) [][]byte {
+		return ConvertInteractionsResponseToGemini(context.Background(), "gemini-test", nil, nil, payload, &param)
+	}
+	send([]byte(`{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"lookup","arguments":{}}}`))
+	send([]byte(`{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"call_2","name":"lookup","arguments":{}}}`))
+	send([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":\""}}`))
+	send([]byte(`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"q\":\""}}`))
+	padding := strings.Repeat("x", 1<<20)
+	delta0 := []byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"` + padding + `"}}`)
+	delta1 := []byte(`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"` + padding + `"}}`)
+	for range 30 {
+		if chunks := send(delta0); len(chunks) != 0 {
+			t.Fatal("incomplete call emitted before step 0 closed")
+		}
+	}
+	for range 25 {
+		if chunks := send(delta1); len(chunks) != 0 {
+			t.Fatal("incomplete call emitted before step 1 closed")
+		}
+	}
+	if chunks := send([]byte(`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"\"}"}}`)); len(chunks) != 0 {
+		t.Fatal("call that exceeded the shared argument budget was emitted")
+	}
+	if chunks := send([]byte(`{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{}"}}`)); len(chunks) != 0 {
+		t.Fatal("later arguments restarted a rejected call")
+	}
+	send(delta0) // This fragment only fits if step 1's buffer was released.
+	if chunks := send([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"\"}"}}`)); len(chunks) != 1 {
+		t.Fatalf("call within budget emitted %d chunks, want 1", len(chunks))
+	}
+}
+
+func TestConvertInteractionsResponseToGeminiStreamCompleteFunctionCall(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args string
+	}{
+		{name: "with arguments", args: `{"q":"example"}`},
+		{name: "empty arguments", args: `{}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var param any
+			send := func(payload string) [][]byte {
+				return ConvertInteractionsResponseToGemini(context.Background(), "gemini-test", nil, nil, []byte("data: "+payload), &param)
+			}
+			if started := send(`{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"lookup","arguments":` + tt.args + `}}`); len(started) != 0 {
+				t.Fatalf("step.start output = %s, want no chunks before the step closes", started)
+			}
+			const stop = `{"event_type":"step.stop","index":0}`
+			stopped := send(stop)
+			if len(stopped) != 1 {
+				t.Fatalf("step.stop output count = %d, want one functionCall chunk", len(stopped))
+			}
+			parts := ojson.GetBytesNoCopy(stopped[0], "candidates.0.content.parts").Array()
+			if len(parts) != 1 {
+				t.Fatalf("step.stop parts = %d, want 1: %s", len(parts), stopped[0])
+			}
+			call := parts[0].Get("functionCall")
+			if id, name, args := call.Get("id").String(), call.Get("name").String(), call.Get("args").Raw; id != "call_1" || name != "lookup" || args != tt.args {
+				t.Fatalf("functionCall = %s, want id call_1, name lookup, and args %s", call.Raw, tt.args)
+			}
+			if duplicate := send(stop); len(duplicate) != 0 {
+				t.Fatalf("repeated step.stop emitted a duplicate chunk: %s", duplicate)
+			}
+			completed := send(`{"event_type":"interaction.completed","interaction":{"status":"requires_action"}}`)
+			if len(completed) != 1 {
+				t.Fatalf("interaction.completed output count = %d, want one STOP chunk", len(completed))
+			}
+			candidate := ojson.GetBytesNoCopy(completed[0], "candidates.0")
+			if got := candidate.Get("finishReason").String(); got != "STOP" {
+				t.Fatalf("finishReason = %q, want STOP", got)
+			}
+			for _, part := range candidate.Get("content.parts").Array() {
+				if part.Get("functionCall").Exists() {
+					t.Fatalf("interaction.completed emitted a duplicate functionCall: %s", completed[0])
+				}
+			}
+		})
 	}
 }
 
@@ -1614,5 +1827,1501 @@ func TestConvertGeminiRequestToInteractions_GoogleSearchAndBuiltinToolOptions(t 
 	}
 	if !tools[2].Get("sandbox").Bool() {
 		t.Fatalf("tools[2].sandbox = false, want true; tool=%s", tools[2].Raw)
+	}
+}
+
+func TestConvertGeminiRequestToInteractions_FunctionResponsePartsMedia(t *testing.T) {
+	t.Run("inlineData image and PDF alongside response result", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"name": "read_files", "id": "call_1", "args": {}}}]},
+				{"role": "user", "parts": [{
+					"functionResponse": {
+						"name": "read_files",
+						"id": "call_1",
+						"response": {"result": "Loaded files"},
+						"parts": [
+							{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+							{"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0xLjQK"}}
+						]
+					}
+				}]}
+			]
+		}`)
+
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", inputJSON, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions() error = %v", err)
+		}
+		step := ojson.GetBytesNoCopy(out, "input.1")
+		if got := step.Get("type").String(); got != "function_result" {
+			t.Fatalf("input.1.type = %q, want function_result; out=%s", got, string(out))
+		}
+		result := step.Get("result")
+		if !result.IsArray() {
+			t.Fatalf("expected function_result.result to be array, got %s; out=%s", result.Raw, string(out))
+		}
+		items := result.Array()
+		if len(items) != 3 {
+			t.Fatalf("expected 3 items (text + image + document), got %d: %s", len(items), result.Raw)
+		}
+		if items[0].Get("type").String() != "text" || items[0].Get("text").String() != "Loaded files" {
+			t.Fatalf("items[0] = %s, want text 'Loaded files'", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "image" || items[1].Get("mime_type").String() != "image/png" || items[1].Get("data").String() != "iVBORw0KGgo=" {
+			t.Fatalf("items[1] = %s, want image/png item", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "document" || items[2].Get("mime_type").String() != "application/pdf" || items[2].Get("data").String() != "JVBERi0xLjQK" {
+			t.Fatalf("items[2] = %s, want application/pdf document item", items[2].Raw)
+		}
+	})
+
+	t.Run("fileData audio URI with empty response", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"name": "fetch_audio", "id": "call_2", "args": {}}}]},
+				{"role": "user", "parts": [{
+					"functionResponse": {
+						"name": "fetch_audio",
+						"id": "call_2",
+						"response": {},
+						"parts": [
+							{"fileData": {"mimeType": "audio/wav", "fileUri": "https://example.com/a.wav"}}
+						]
+					}
+				}]}
+			]
+		}`)
+
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", inputJSON, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions() error = %v", err)
+		}
+		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
+		if len(items) != 1 {
+			t.Fatalf("expected 1 audio item (no empty text item), got %d; out=%s", len(items), string(out))
+		}
+		if items[0].Get("type").String() != "audio" || items[0].Get("mime_type").String() != "audio/wav" || items[0].Get("uri").String() != "https://example.com/a.wav" {
+			t.Fatalf("items[0] = %s, want audio uri item", items[0].Raw)
+		}
+	})
+
+	t.Run("preserves sibling response fields alongside result and nested parts", func(t *testing.T) {
+		inputJSON := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"name": "read_files", "id": "call_3", "args": {}}}]},
+				{"role": "user", "parts": [{
+					"functionResponse": {
+						"name": "read_files",
+						"id": "call_3",
+						"response": {"result": "partial", "error": "second file failed"},
+						"parts": [
+							{"text": "extra note"},
+							{"inline_data": {"mime_type": "image/png", "data": "iVBORw0KGgo="}}
+						]
+					}
+				}]}
+			]
+		}`)
+
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", inputJSON, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions() error = %v", err)
+		}
+		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
+		if len(items) != 3 {
+			t.Fatalf("expected 3 items, got %d; out=%s", len(items), string(out))
+		}
+		if items[0].Get("type").String() != "text" || !strings.Contains(items[0].Get("text").String(), "second file failed") {
+			t.Fatalf("items[0] = %s, want text preserving error field", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "text" || items[1].Get("text").String() != "extra note" {
+			t.Fatalf("items[1] = %s, want nested text 'extra note'", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "image" || items[2].Get("mime_type").String() != "image/png" {
+			t.Fatalf("items[2] = %s, want image/png item", items[2].Raw)
+		}
+	})
+
+	t.Run("streaming response delta preserves functionResponse.parts", func(t *testing.T) {
+		var param any
+		chunk := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionResponse":{"name":"read_files","id":"call_4","response":{"result":"Loaded"},"parts":[{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]}}]}}]}`)
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, chunk, &param)
+		delta := findStepDeltaPayloadByType(events, "function_result")
+		if len(delta) == 0 {
+			t.Fatalf("expected function_result step.delta event, got %d events", len(events))
+		}
+		items := ojson.GetBytesNoCopy(delta, "delta.result").Array()
+		if len(items) != 2 || items[0].Get("text").String() != "Loaded" || items[1].Get("type").String() != "image" {
+			t.Fatalf("delta.result = %s, want [text, image]", ojson.GetBytesNoCopy(delta, "delta.result").Raw)
+		}
+	})
+}
+
+func TestConvertGeminiRequestToInteractions_NormalizesNumericProtoSchemaTypes_Issue8032(t *testing.T) {
+	inputJSON := []byte(`{
+		"contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+		"tools": [{
+			"functionDeclarations": [{
+				"name": "search",
+				"parameters": {
+					"type": 6,
+					"properties": {
+						"query": {"type": 1},
+						"tags": {"type": 5, "items": {"type": 1}}
+					}
+				}
+			}]
+		}],
+		"generationConfig": {
+			"responseSchema": {
+				"type": 6,
+				"properties": {
+					"answer": {"type": 1}
+				}
+			}
+		}
+	}`)
+
+	out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", inputJSON, false)
+	if err != nil {
+		t.Fatalf("ConvertGeminiRequestToInteractions returned error: %v", err)
+	}
+
+	toolSchema := ojson.GetBytesNoCopy(out, "tools.0.parameters")
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"type", "object"},
+		{"properties.query.type", "string"},
+		{"properties.tags.type", "array"},
+		{"properties.tags.items.type", "string"},
+	} {
+		got := toolSchema.Get(tc.path)
+		if got.Type != ojson.String || got.String() != tc.want {
+			t.Errorf("tools.0.parameters.%s = %s (type %v), want string %q", tc.path, got.Raw, got.Type, tc.want)
+		}
+	}
+
+	respSchema := ojson.GetBytesNoCopy(out, "response_format.schema")
+	if got := respSchema.Get("type"); got.Type != ojson.String || got.String() != "object" {
+		t.Errorf("response_format.schema.type = %s (type %v), want string object", got.Raw, got.Type)
+	}
+	if got := respSchema.Get("properties.answer.type"); got.Type != ojson.String || got.String() != "string" {
+		t.Errorf("response_format.schema.properties.answer.type = %s (type %v), want string", got.Raw, got.Type)
+	}
+}
+
+func TestConvertInteractionsRequestToGeminiGenerationConfigPreservesArraysEmptyContainersAndEscapedKeys(t *testing.T) {
+	input := []byte(`{
+		"model": "gemini-3.5-flash",
+		"input": "hi",
+		"generation_config": {
+			"response_schema": {
+				"type": "object",
+				"properties": {},
+				"required": [],
+				"any_of": [
+					{"type": "string", "min_length": 1},
+					{"type": "integer", "minimum": 0}
+				]
+			},
+			"speech_config": {
+				"multi_speaker_voice_config": {
+					"speaker_voice_configs": [
+						{
+							"speaker": "Alice",
+							"voice_config": {"prebuilt_voice_config": {"voice_name": "Kore"}}
+						}
+					]
+				}
+			},
+			"nested_matrix": [[1, 2], [3, 4]],
+			"special_keys": {
+				"user.name": "a",
+				"wild*card": "b",
+				":leading": "c",
+				"": "d",
+				"0": "e"
+			}
+		}
+	}`)
+
+	out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.5-flash", input, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+	}
+
+	genCfg := ojson.GetBytesNoCopy(out, "generationConfig")
+
+	anyOf := genCfg.Get("responseSchema.anyOf").Array()
+	if len(anyOf) != 2 {
+		t.Fatalf("responseSchema.anyOf len = %d, want 2. Output: %s", len(anyOf), genCfg.Raw)
+	}
+	if anyOf[0].Get("type").String() != "string" || anyOf[0].Get("minLength").Int() != 1 {
+		t.Fatalf("responseSchema.anyOf[0] = %s, want both type and minLength", anyOf[0].Raw)
+	}
+	if minField := anyOf[1].Get("minimum"); anyOf[1].Get("type").String() != "integer" || !minField.Exists() || minField.Raw != "0" {
+		t.Fatalf("responseSchema.anyOf[1] = %s, want both type and minimum", anyOf[1].Raw)
+	}
+
+	speakers := genCfg.Get("speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs").Array()
+	if len(speakers) != 1 {
+		t.Fatalf("speakerVoiceConfigs len = %d, want 1. Output: %s", len(speakers), genCfg.Raw)
+	}
+	if speakers[0].Get("speaker").String() != "Alice" || speakers[0].Get("voiceConfig.prebuiltVoiceConfig.voiceName").String() != "Kore" {
+		t.Fatalf("speakerVoiceConfigs[0] = %s, want both speaker and voiceConfig", speakers[0].Raw)
+	}
+
+	props := genCfg.Get("responseSchema.properties")
+	if !props.Exists() || !props.IsObject() || len(props.Map()) != 0 {
+		t.Fatalf("responseSchema.properties = %q (exists=%v), want empty object {}", props.Raw, props.Exists())
+	}
+	req := genCfg.Get("responseSchema.required")
+	if !req.Exists() || !req.IsArray() || len(req.Array()) != 0 {
+		t.Fatalf("responseSchema.required = %q (exists=%v), want empty array []", req.Raw, req.Exists())
+	}
+
+	matrix := genCfg.Get("nestedMatrix").Array()
+	if len(matrix) != 2 || len(matrix[0].Array()) != 2 || len(matrix[1].Array()) != 2 {
+		t.Fatalf("nestedMatrix = %s, want [[1,2],[3,4]]", genCfg.Get("nestedMatrix").Raw)
+	}
+
+	special := genCfg.Get("specialKeys").Map()
+	for k, want := range map[string]string{
+		"user.name": "a",
+		"wild*card": "b",
+		":leading":  "c",
+		"":          "d",
+		"0":         "e",
+	} {
+		if got, ok := special[k]; !ok || got.String() != want {
+			t.Fatalf("specialKeys[%q] = %q (ok=%v), want %q. Raw: %s", k, got.String(), ok, want, genCfg.Get("specialKeys").Raw)
+		}
+	}
+}
+
+func TestConvertGeminiRequestToInteractionsPreservesArraysEmptyContainersAndRootArrays(t *testing.T) {
+	input := []byte(`{
+		"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+		"generationConfig": {
+			"speechConfig": {
+				"multiSpeakerVoiceConfig": {
+					"speakerVoiceConfigs": [
+						{
+							"speaker": "Alice",
+							"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}
+						}
+					]
+				}
+			},
+			"emptyMap": {},
+			"emptyList": [],
+			"nestedMatrix": [[1, 2], [3, 4]],
+			"specialKeys": {
+				"user.name": "a",
+				"wild*card": "b",
+				":leading": "c",
+				"": "d",
+				"0": "e"
+			}
+		},
+		"tools": [
+			{
+				"googleSearch": {
+					"excludeDomains": ["example.com", "test.org"],
+					"customRules": [
+						{"matchPattern": "*.pdf", "maxDepth": 2},
+						{"matchPattern": "*.txt", "maxDepth": 1}
+					],
+					"emptyRules": []
+				}
+			}
+		]
+	}`)
+
+	out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", input, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+	}
+
+	genCfg := ojson.GetBytesNoCopy(out, "generation_config")
+	speakers := genCfg.Get("speech_config.multi_speaker_voice_config.speaker_voice_configs").Array()
+	if len(speakers) != 1 {
+		t.Fatalf("speaker_voice_configs len = %d, want 1. Output: %s", len(speakers), genCfg.Raw)
+	}
+	if speakers[0].Get("speaker").String() != "Alice" || speakers[0].Get("voice_config.prebuilt_voice_config.voice_name").String() != "Kore" {
+		t.Fatalf("speaker_voice_configs[0] = %s, want both speaker and voice_config", speakers[0].Raw)
+	}
+
+	emptyMap := genCfg.Get("empty_map")
+	if !emptyMap.Exists() || !emptyMap.IsObject() || len(emptyMap.Map()) != 0 {
+		t.Fatalf("empty_map = %q (exists=%v), want empty object {}", emptyMap.Raw, emptyMap.Exists())
+	}
+	emptyList := genCfg.Get("empty_list")
+	if !emptyList.Exists() || !emptyList.IsArray() || len(emptyList.Array()) != 0 {
+		t.Fatalf("empty_list = %q (exists=%v), want empty array []", emptyList.Raw, emptyList.Exists())
+	}
+
+	matrix := genCfg.Get("nested_matrix").Array()
+	if len(matrix) != 2 || len(matrix[0].Array()) != 2 || len(matrix[1].Array()) != 2 {
+		t.Fatalf("nested_matrix = %s, want [[1,2],[3,4]]", genCfg.Get("nested_matrix").Raw)
+	}
+
+	special := genCfg.Get("special_keys").Map()
+	for k, want := range map[string]string{
+		"user.name": "a",
+		"wild*card": "b",
+		":leading":  "c",
+		"":          "d",
+		"0":         "e",
+	} {
+		if got, ok := special[k]; !ok || got.String() != want {
+			t.Fatalf("special_keys[%q] = %q (ok=%v), want %q. Raw: %s", k, got.String(), ok, want, genCfg.Get("special_keys").Raw)
+		}
+	}
+
+	gs := ojson.GetBytesNoCopy(out, "tools.0")
+	exclude := gs.Get("exclude_domains")
+	if !exclude.IsArray() || len(exclude.Array()) != 2 || exclude.Array()[0].String() != "example.com" || exclude.Array()[1].String() != "test.org" {
+		t.Fatalf("tools.0.exclude_domains = %s, want [\"example.com\",\"test.org\"]", exclude.Raw)
+	}
+	rules := gs.Get("custom_rules")
+	if !rules.IsArray() || len(rules.Array()) != 2 {
+		t.Fatalf("tools.0.custom_rules = %s, want 2-element array", rules.Raw)
+	}
+	if rules.Array()[0].Get("match_pattern").String() != "*.pdf" || rules.Array()[0].Get("max_depth").Int() != 2 {
+		t.Fatalf("tools.0.custom_rules[0] = %s, want both match_pattern and max_depth", rules.Array()[0].Raw)
+	}
+	emptyRules := gs.Get("empty_rules")
+	if !emptyRules.Exists() || !emptyRules.IsArray() || len(emptyRules.Array()) != 0 {
+		t.Fatalf("tools.0.empty_rules = %q (exists=%v), want empty array []", emptyRules.Raw, emptyRules.Exists())
+	}
+}
+
+func TestConvertInteractionsResponseToGeminiNonStream_ThoughtSummaryAndSignature(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantParts []struct {
+			text    string
+			thought bool
+			sig     string
+		}
+	}{
+		{
+			name: "thought summary with signature",
+			raw:  `{"id":"int_1","model":"gemini-3-pro","steps":[{"type":"thought","summary":[{"type":"text","text":"reasoning step"}],"signature":"sig_summary"},{"type":"model_output","content":[{"type":"text","text":"final answer"}]}]}`,
+			wantParts: []struct {
+				text    string
+				thought bool
+				sig     string
+			}{
+				{text: "reasoning step", thought: true, sig: "sig_summary"},
+				{text: "final answer", thought: false, sig: ""},
+			},
+		},
+		{
+			name: "thought text with snake_case thought_signature",
+			raw:  `{"id":"int_2","model":"gemini-3-pro","steps":[{"type":"thought","text":"plain thought","thought_signature":"sig_text"}]}`,
+			wantParts: []struct {
+				text    string
+				thought bool
+				sig     string
+			}{
+				{text: "plain thought", thought: true, sig: "sig_text"},
+			},
+		},
+		{
+			name: "thought content array attaches thoughtSignature to last part",
+			raw:  `{"id":"int_3","model":"gemini-3-pro","steps":[{"type":"thought","content":[{"type":"text","text":"part 1"},{"type":"text","text":"part 2"}],"thoughtSignature":"sig_multi"}]}`,
+			wantParts: []struct {
+				text    string
+				thought bool
+				sig     string
+			}{
+				{text: "part 1", thought: true, sig: ""},
+				{text: "part 2", thought: true, sig: "sig_multi"},
+			},
+		},
+		{
+			name: "signature-only thought step preserved",
+			raw:  `{"id":"int_4","model":"gemini-3-pro","steps":[{"type":"thought","signature":"sig_only"},{"type":"model_output","content":[{"type":"text","text":"done"}]}]}`,
+			wantParts: []struct {
+				text    string
+				thought bool
+				sig     string
+			}{
+				{text: "", thought: true, sig: "sig_only"},
+				{text: "done", thought: false, sig: ""},
+			},
+		},
+		{
+			name: "empty content array falls back to summary and preserves signature",
+			raw:  `{"id":"int_5","model":"gemini-3-pro","steps":[{"type":"thought","content":[],"summary":[{"type":"text","text":"fallback summary"}],"signature":"sig_fallback"}]}`,
+			wantParts: []struct {
+				text    string
+				thought bool
+				sig     string
+			}{
+				{text: "fallback summary", thought: true, sig: "sig_fallback"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3-pro", nil, nil, []byte(tc.raw), nil)
+			parts := ojson.GetBytesNoCopy(out, "candidates.0.content.parts").Array()
+			if len(parts) != len(tc.wantParts) {
+				t.Fatalf("parts count = %d, want %d. Output: %s", len(parts), len(tc.wantParts), string(out))
+			}
+			for i, want := range tc.wantParts {
+				if got := parts[i].Get("text").String(); got != want.text {
+					t.Errorf("parts[%d].text = %q, want %q. Part: %s", i, got, want.text, parts[i].Raw)
+				}
+				if got := parts[i].Get("thought").Bool(); got != want.thought {
+					t.Errorf("parts[%d].thought = %v, want %v. Part: %s", i, got, want.thought, parts[i].Raw)
+				}
+				if got := parts[i].Get("thoughtSignature").String(); got != want.sig {
+					t.Errorf("parts[%d].thoughtSignature = %q, want %q. Part: %s", i, got, want.sig, parts[i].Raw)
+				}
+			}
+		})
+	}
+}
+
+func TestConvertGeminiRequestToInteractions_ModelHistoryThoughtSignature(t *testing.T) {
+	const validGeminiThoughtSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
+
+	t.Run("non-empty thought part writes summary and survives sanitization", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3-pro","contents":[{"role":"model","parts":[{"text":"deep thought","thought":true,"thoughtSignature":"` + validGeminiThoughtSig + `"}]}]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3-pro", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(out, false)
+		steps := ojson.GetBytesNoCopy(sanitized, "input").Array()
+		if len(steps) != 1 {
+			t.Fatalf("input len = %d, want 1. Output: %s", len(steps), string(sanitized))
+		}
+		if got := steps[0].Get("type").String(); got != "thought" {
+			t.Fatalf("steps[0].type = %q, want thought", got)
+		}
+		if got := steps[0].Get("signature").String(); got != validGeminiThoughtSig {
+			t.Fatalf("steps[0].signature = %q, want %q. Output: %s", got, validGeminiThoughtSig, string(sanitized))
+		}
+		if steps[0].Get("content").Exists() {
+			t.Fatalf("thought step should use summary rather than content: %s", steps[0].Raw)
+		}
+		if got := steps[0].Get("summary.0.text").String(); got != "deep thought" {
+			t.Fatalf("steps[0].summary.0.text = %q, want deep thought. Step: %s", got, steps[0].Raw)
+		}
+	})
+
+	t.Run("non-empty model text preserves signature as thought step", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3-pro","contents":[{"role":"model","parts":[{"text":"answer","thoughtSignature":"sig_answer"}]}]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3-pro", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2. Output: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "model_output" || steps[0].Get("content.0.text").String() != "answer" {
+			t.Fatalf("steps[0] = %s, want model_output answer", steps[0].Raw)
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != "sig_answer" {
+			t.Fatalf("steps[1] = %s, want thought with signature sig_answer", steps[1].Raw)
+		}
+	})
+
+	t.Run("model inlineData preserves signature as thought step", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3-pro","contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="},"thoughtSignature":"sig_img"}]}]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3-pro", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2. Output: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "model_output" || steps[0].Get("content.0.type").String() != "image" {
+			t.Fatalf("steps[0] = %s, want model_output image", steps[0].Raw)
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != "sig_img" {
+			t.Fatalf("steps[1] = %s, want thought with signature sig_img", steps[1].Raw)
+		}
+	})
+
+	t.Run("model fileData preserves signature as thought step", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3-pro","contents":[{"role":"model","parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://bucket/img.png"},"thoughtSignature":"sig_file"}]}]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3-pro", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2. Output: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "model_output" || steps[0].Get("content.0.uri").String() != "gs://bucket/img.png" {
+			t.Fatalf("steps[0] = %s, want model_output file uri", steps[0].Raw)
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != "sig_file" {
+			t.Fatalf("steps[1] = %s, want thought with signature sig_file", steps[1].Raw)
+		}
+	})
+
+	t.Run("standalone signature-only parts without text key preserved", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3-pro","contents":[{"role":"model","parts":[{"thoughtSignature":"sig_bare"},{"thought":true,"thought_signature":"sig_thought_bare"}]}]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3-pro", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2. Output: %s", len(steps), string(out))
+		}
+		if steps[0].Get("type").String() != "thought" || steps[0].Get("signature").String() != "sig_bare" {
+			t.Fatalf("steps[0] = %s, want thought with signature sig_bare", steps[0].Raw)
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != "sig_thought_bare" {
+			t.Fatalf("steps[1] = %s, want thought with signature sig_thought_bare", steps[1].Raw)
+		}
+	})
+
+	t.Run("non-stream response to follow-up request round-trips multi-part text summary and signature through sanitization", func(t *testing.T) {
+		upstream := []byte(`{"id":"int_rt","model":"gemini-3-pro","steps":[{"type":"thought","summary":[{"type":"text","text":"step one"},{"type":"text","text":"step two"}],"signature":"` + validGeminiThoughtSig + `"},{"type":"model_output","content":[{"type":"text","text":"hello"}]},{"type":"thought","signature":"` + validGeminiThoughtSig + `"}]}`)
+		geminiResp := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3-pro", nil, nil, upstream, nil)
+		modelContent := ojson.GetBytesNoCopy(geminiResp, "candidates.0.content").Raw
+
+		followUp := `{"model":"gemini-3-pro","contents":[{"role":"user","parts":[{"text":"hi"}]},` + modelContent + `,{"role":"user","parts":[{"text":"continue"}]}]}`
+		interactionsReq, err := ConvertGeminiRequestToInteractions("gemini-3-pro", []byte(followUp), false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(interactionsReq, false)
+		steps := ojson.GetBytesNoCopy(sanitized, "input").Array()
+		if len(steps) != 5 {
+			t.Fatalf("input len = %d, want 5. Output: %s", len(steps), string(sanitized))
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != validGeminiThoughtSig {
+			t.Fatalf("steps[1] = %s, want thought with valid signature", steps[1].Raw)
+		}
+		if steps[1].Get("summary.#").Int() != 2 || steps[1].Get("summary.0.text").String() != "step one" || steps[1].Get("summary.1.text").String() != "step two" {
+			t.Fatalf("steps[1].summary = %s, want [step one, step two]", steps[1].Raw)
+		}
+		if steps[2].Get("type").String() != "model_output" || steps[2].Get("content.0.text").String() != "hello" {
+			t.Fatalf("steps[2] = %s, want model_output hello", steps[2].Raw)
+		}
+		if steps[3].Get("type").String() != "thought" || steps[3].Get("signature").String() != validGeminiThoughtSig {
+			t.Fatalf("steps[3] = %s, want thought with valid signature", steps[3].Raw)
+		}
+	})
+
+	t.Run("non-stream response to follow-up request round-trips mixed text and image thought summary", func(t *testing.T) {
+		upstream := []byte(`{"id":"int_rt_img","model":"gemini-3-pro","steps":[{"type":"thought","summary":[{"type":"text","text":"sketch diagram"},{"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}],"signature":"` + validGeminiThoughtSig + `"},{"type":"model_output","content":[{"type":"text","text":"final answer"}]}]}`)
+		geminiResp := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3-pro", nil, nil, upstream, nil)
+		respParts := ojson.GetBytesNoCopy(geminiResp, "candidates.0.content.parts").Array()
+		if len(respParts) != 3 {
+			t.Fatalf("response parts count = %d, want 3. Output: %s", len(respParts), string(geminiResp))
+		}
+		if !respParts[0].Get("thought").Bool() || respParts[0].Get("text").String() != "sketch diagram" {
+			t.Fatalf("respParts[0] = %s, want thought text part", respParts[0].Raw)
+		}
+		if !respParts[1].Get("thought").Bool() || respParts[1].Get("inlineData.mimeType").String() != "image/png" || respParts[1].Get("thoughtSignature").String() != validGeminiThoughtSig {
+			t.Fatalf("respParts[1] = %s, want thought inlineData image part with thoughtSignature", respParts[1].Raw)
+		}
+		if respParts[2].Get("thought").Bool() || respParts[2].Get("text").String() != "final answer" {
+			t.Fatalf("respParts[2] = %s, want non-thought model text part", respParts[2].Raw)
+		}
+
+		modelContent := ojson.GetBytesNoCopy(geminiResp, "candidates.0.content").Raw
+		followUp := `{"model":"gemini-3-pro","contents":[{"role":"user","parts":[{"text":"hi"}]},` + modelContent + `,{"role":"user","parts":[{"text":"next"}]}]}`
+		interactionsReq, err := ConvertGeminiRequestToInteractions("gemini-3-pro", []byte(followUp), false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(interactionsReq, false)
+		steps := ojson.GetBytesNoCopy(sanitized, "input").Array()
+		if len(steps) != 4 {
+			t.Fatalf("input len = %d, want 4. Output: %s", len(steps), string(sanitized))
+		}
+		if steps[1].Get("type").String() != "thought" || steps[1].Get("signature").String() != validGeminiThoughtSig {
+			t.Fatalf("steps[1] = %s, want thought step with valid signature", steps[1].Raw)
+		}
+		if steps[1].Get("summary.#").Int() != 2 || steps[1].Get("summary.0.text").String() != "sketch diagram" || steps[1].Get("summary.1.type").String() != "image" || steps[1].Get("summary.1.data").String() != "iVBORw0KGgo=" {
+			t.Fatalf("steps[1].summary = %s, want mixed text and image summary", steps[1].Raw)
+		}
+		if steps[2].Get("type").String() != "model_output" || steps[2].Get("content.0.text").String() != "final answer" {
+			t.Fatalf("steps[2] = %s, want model_output final answer", steps[2].Raw)
+		}
+	})
+}
+
+func TestConvertInteractionsResponseToGemini_FunctionCallArgsNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name      string
+		argsField string
+		wantRaw   string
+	}{
+		{
+			name:      "valid JSON object preserved",
+			argsField: `,"arguments":{"city":"Tokyo","unit":"c"}`,
+			wantRaw:   `{"city":"Tokyo","unit":"c"}`,
+		},
+		{
+			name:      "args alias with JSON-encoded object string unwrapped",
+			argsField: `,"args":" {\"city\":\"Tokyo\"} "`,
+			wantRaw:   `{"city":"Tokyo"}`,
+		},
+		{
+			name:      "JSON-encoded object string unwrapped",
+			argsField: `,"arguments":"{\"city\":\"Tokyo\"}"`,
+			wantRaw:   `{"city":"Tokyo"}`,
+		},
+		{
+			name:      "JSON-encoded array string falls back to empty object",
+			argsField: `,"arguments":"[1,2,3]"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "JSON-encoded scalar string falls back to empty object",
+			argsField: `,"arguments":"123"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "JSON-encoded null string falls back to empty object",
+			argsField: `,"arguments":"null"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "JSON-encoded string literal falls back to empty object",
+			argsField: `,"arguments":"\"hello\""`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "empty string falls back to empty object",
+			argsField: `,"arguments":""`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "invalid JSON string falls back to empty object",
+			argsField: `,"arguments":"{broken"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "null value falls back to empty object",
+			argsField: `,"arguments":null`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "array value falls back to empty object",
+			argsField: `,"arguments":[1,2]`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "number scalar falls back to empty object",
+			argsField: `,"arguments":42`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "boolean scalar falls back to empty object",
+			argsField: `,"arguments":true`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "missing arguments defaults to empty object",
+			argsField: "",
+			wantRaw:   `{}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{
+				"id": "i1",
+				"model": "gemini-3.1-flash-lite",
+				"steps": [
+					{"type": "function_call", "call_id": "call_1", "name": "get_weather"` + tt.argsField + `}
+				]
+			}`)
+			out := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3.1-flash-lite", nil, nil, raw, nil)
+			args := ojson.GetBytesNoCopy(out, "candidates.0.content.parts.0.functionCall.args")
+			if !args.Exists() || !args.IsObject() {
+				t.Fatalf("functionCall.args = %s (type=%s), want JSON object. Output: %s", args.Raw, args.Type, string(out))
+			}
+			if args.Raw != tt.wantRaw {
+				t.Fatalf("functionCall.args = %s, want %s. Output: %s", args.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGemini_FunctionCallArgsNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name      string
+		argsField string
+		wantRaw   string
+	}{
+		{
+			name:      "valid JSON object preserved",
+			argsField: `,"arguments":{"city":"Tokyo","unit":"c"}`,
+			wantRaw:   `{"city":"Tokyo","unit":"c"}`,
+		},
+		{
+			name:      "JSON-encoded object string unwrapped",
+			argsField: `,"arguments":" {\"city\":\"Tokyo\"} "`,
+			wantRaw:   `{"city":"Tokyo"}`,
+		},
+		{
+			name:      "JSON-encoded array string falls back to empty object",
+			argsField: `,"arguments":"[1,2,3]"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "JSON-encoded scalar string falls back to empty object",
+			argsField: `,"arguments":"123"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "empty string falls back to empty object",
+			argsField: `,"arguments":""`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "invalid JSON string falls back to empty object",
+			argsField: `,"arguments":"{broken"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "null value falls back to empty object",
+			argsField: `,"arguments":null`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "array value falls back to empty object",
+			argsField: `,"arguments":[1,2]`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "number scalar falls back to empty object",
+			argsField: `,"arguments":42`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "boolean scalar falls back to empty object",
+			argsField: `,"arguments":true`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "missing arguments defaults to empty object",
+			argsField: "",
+			wantRaw:   `{}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.1-flash-lite",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "check weather"}]},
+					{"type": "function_call", "call_id": "call_1", "name": "get_weather"` + tt.argsField + `},
+					{"type": "function_result", "call_id": "call_1", "name": "get_weather", "result": {"temp": 22}}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.1-flash-lite", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			args := ojson.GetBytesNoCopy(out, "contents.1.parts.0.functionCall.args")
+			if !args.Exists() || !args.IsObject() {
+				t.Fatalf("functionCall.args = %s (type=%s), want JSON object. Output: %s", args.Raw, args.Type, string(out))
+			}
+			if args.Raw != tt.wantRaw {
+				t.Fatalf("functionCall.args = %s, want %s. Output: %s", args.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGemini_NativeFunctionCallArgsNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name      string
+		argsField string
+		wantRaw   string
+	}{
+		{
+			name:      "valid object preserved",
+			argsField: `,"args":{"q":"go"}`,
+			wantRaw:   `{"q":"go"}`,
+		},
+		{
+			name:      "JSON-encoded object string unwrapped",
+			argsField: `,"args":"{\"q\":\"go\"}"`,
+			wantRaw:   `{"q":"go"}`,
+		},
+		{
+			name:      "array falls back to empty object",
+			argsField: `,"args":[]`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "null falls back to empty object",
+			argsField: `,"args":null`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "scalar falls back to empty object",
+			argsField: `,"args":42`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "invalid JSON string falls back to empty object",
+			argsField: `,"args":"{bad"`,
+			wantRaw:   `{}`,
+		},
+		{
+			name:      "missing args defaults to empty object",
+			argsField: "",
+			wantRaw:   `{}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.1-flash-lite",
+				"input": [
+					{"role": "user", "parts": [{"text": "lookup"}]},
+					{"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "call_1"` + tt.argsField + `}, "thoughtSignature": "sig_keep"}]},
+					{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "call_1", "response": {"ok": true}}}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.1-flash-lite", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			part := ojson.GetBytesNoCopy(out, "contents.1.parts.0")
+			args := part.Get("functionCall.args")
+			if !args.Exists() || !args.IsObject() {
+				t.Fatalf("functionCall.args = %s (type=%s), want JSON object. Output: %s", args.Raw, args.Type, string(out))
+			}
+			if args.Raw != tt.wantRaw {
+				t.Fatalf("functionCall.args = %s, want %s. Output: %s", args.Raw, tt.wantRaw, string(out))
+			}
+			if got := part.Get("functionCall.name").String(); got != "lookup" {
+				t.Fatalf("functionCall.name = %q, want lookup", got)
+			}
+			if got := part.Get("thoughtSignature").String(); got != "sig_keep" {
+				t.Fatalf("thoughtSignature = %q, want sig_keep", got)
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToGemini_StreamCompleteStringArgumentsEmittedOnStop(t *testing.T) {
+	t.Run("complete JSON object string in step.start emitted once on step.stop", func(t *testing.T) {
+		var param any
+		ctx := context.Background()
+		startEvent := []byte(`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":" {\"q\":1} ","signature":"sig_1"}}`)
+		stopEvent := []byte(`data: {"event_type":"step.stop","index":0}`)
+
+		if chunks := ConvertInteractionsResponseToGemini(ctx, "gemini-3.1-flash-lite", nil, nil, startEvent, &param); len(chunks) != 0 {
+			t.Fatalf("step.start emitted %d chunks, want 0", len(chunks))
+		}
+		chunks := ConvertInteractionsResponseToGemini(ctx, "gemini-3.1-flash-lite", nil, nil, stopEvent, &param)
+		if len(chunks) != 1 {
+			t.Fatalf("step.stop emitted %d chunks, want 1", len(chunks))
+		}
+		part := ojson.GetBytesNoCopy(chunks[0], "candidates.0.content.parts.0")
+		if got := part.Get("functionCall.name").String(); got != "lookup" {
+			t.Fatalf("functionCall.name = %q, want lookup", got)
+		}
+		if got := part.Get("functionCall.id").String(); got != "call_1" {
+			t.Fatalf("functionCall.id = %q, want call_1", got)
+		}
+		if got := part.Get("thoughtSignature").String(); got != "sig_1" {
+			t.Fatalf("thoughtSignature = %q, want sig_1", got)
+		}
+		args := part.Get("functionCall.args")
+		if !args.Exists() || !args.IsObject() || args.Raw != `{"q":1}` {
+			t.Fatalf("functionCall.args = %s (type=%s), want %s", args.Raw, args.Type, `{"q":1}`)
+		}
+		if dup := ConvertInteractionsResponseToGemini(ctx, "gemini-3.1-flash-lite", nil, nil, stopEvent, &param); len(dup) != 0 {
+			t.Fatalf("duplicate step.stop emitted %d chunks, want 0", len(dup))
+		}
+	})
+
+	t.Run("incomplete or non-object string in step.start does not emit on step.stop", func(t *testing.T) {
+		for _, argsRaw := range []string{`""`, `"{broken"`, `"[1,2]"`} {
+			var param any
+			ctx := context.Background()
+			startEvent := []byte(`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":` + argsRaw + `}}`)
+			stopEvent := []byte(`data: {"event_type":"step.stop","index":0}`)
+
+			_ = ConvertInteractionsResponseToGemini(ctx, "gemini-3.1-flash-lite", nil, nil, startEvent, &param)
+			if chunks := ConvertInteractionsResponseToGemini(ctx, "gemini-3.1-flash-lite", nil, nil, stopEvent, &param); len(chunks) != 0 {
+				t.Fatalf("args=%s: step.stop emitted %d chunks, want 0; payload=%s", argsRaw, len(chunks), string(chunks[0]))
+			}
+		}
+	})
+}
+
+func TestConvertInteractionsResponseToGemini_FinishReasonMapping(t *testing.T) {
+	cases := []struct {
+		name         string
+		status       string
+		finishReason string
+		want         string
+	}{
+		{name: "max_tokens", status: "completed", finishReason: "max_tokens", want: "MAX_TOKENS"},
+		{name: "length", status: "completed", finishReason: "length", want: "MAX_TOKENS"},
+		{name: "max_output_tokens", status: "incomplete", finishReason: "max_output_tokens", want: "MAX_TOKENS"},
+		{name: "incomplete_status_only", status: "incomplete", finishReason: "", want: "MAX_TOKENS"},
+		{name: "safety", status: "completed", finishReason: "safety", want: "SAFETY"},
+		{name: "content_filter", status: "completed", finishReason: "content_filter", want: "SAFETY"},
+		{name: "incomplete_with_content_filter", status: "incomplete", finishReason: "content_filter", want: "SAFETY"},
+		{name: "recitation", status: "completed", finishReason: "recitation", want: "RECITATION"},
+		{name: "uppercase_trimmed", status: "completed", finishReason: " MAX_TOKENS ", want: "MAX_TOKENS"},
+		{name: "completed_default", status: "completed", finishReason: "", want: "STOP"},
+		{name: "requires_action_default", status: "requires_action", finishReason: "", want: "STOP"},
+	}
+
+	buildFields := func(status, finishReason string) string {
+		var b strings.Builder
+		if status != "" {
+			b.WriteString(`,"status":"`)
+			b.WriteString(status)
+			b.WriteString(`"`)
+		}
+		if finishReason != "" {
+			b.WriteString(`,"finish_reason":"`)
+			b.WriteString(finishReason)
+			b.WriteString(`"`)
+		}
+		return b.String()
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fields := buildFields(tc.status, tc.finishReason)
+
+			// Non-stream flat payload
+			flatRaw := []byte(`{"id":"i1","model":"gemini-3.5-flash"` + fields + `,"steps":[{"type":"model_output","content":[{"text":"partial"}]}]}`)
+			flatOut := ConvertInteractionsResponseToGeminiNonStream(ctx, "gemini-3.5-flash", nil, nil, flatRaw, nil)
+			if got := ojson.GetBytesNoCopy(flatOut, "candidates.0.finishReason").String(); got != tc.want {
+				t.Fatalf("non-stream flat finishReason = %q, want %q; payload=%s", got, tc.want, string(flatOut))
+			}
+
+			// Non-stream nested interaction payload
+			nestedRaw := []byte(`{"interaction":{"id":"i1","model":"gemini-3.5-flash"` + fields + `,"steps":[{"type":"model_output","content":[{"text":"partial"}]}]}}`)
+			nestedOut := ConvertInteractionsResponseToGeminiNonStream(ctx, "gemini-3.5-flash", nil, nil, nestedRaw, nil)
+			if got := ojson.GetBytesNoCopy(nestedOut, "candidates.0.finishReason").String(); got != tc.want {
+				t.Fatalf("non-stream nested finishReason = %q, want %q; payload=%s", got, tc.want, string(nestedOut))
+			}
+
+			// Stream interaction.completed event
+			var streamParam any
+			streamEvent := []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i1","model":"gemini-3.5-flash"` + fields + `}}`)
+			streamOut := ConvertInteractionsResponseToGemini(ctx, "gemini-3.5-flash", nil, nil, streamEvent, &streamParam)
+			if len(streamOut) != 1 {
+				t.Fatalf("stream interaction.completed chunk count = %d, want 1", len(streamOut))
+			}
+			if got := ojson.GetBytesNoCopy(streamOut[0], "candidates.0.finishReason").String(); got != tc.want {
+				t.Fatalf("stream interaction.completed finishReason = %q, want %q; payload=%s", got, tc.want, string(streamOut[0]))
+			}
+
+			// Stream finish event with top-level status/finish_reason
+			var finishParam any
+			finishEvent := []byte(`data: {"event_type":"finish"` + fields + `}`)
+			finishOut := ConvertInteractionsResponseToGemini(ctx, "gemini-3.5-flash", nil, nil, finishEvent, &finishParam)
+			if len(finishOut) != 1 {
+				t.Fatalf("stream finish chunk count = %d, want 1", len(finishOut))
+			}
+			if got := ojson.GetBytesNoCopy(finishOut[0], "candidates.0.finishReason").String(); got != tc.want {
+				t.Fatalf("stream finish finishReason = %q, want %q; payload=%s", got, tc.want, string(finishOut[0]))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToGemini_SynthesizedTotalTokenCountIncludesThoughtTokens(t *testing.T) {
+	cases := []struct {
+		name         string
+		usageJSON    string
+		wantPrompt   int64
+		wantCand     int64
+		wantThoughts int64
+		wantTotal    int64
+	}{
+		{
+			name:         "total_thought_tokens_included_when_total_tokens_absent",
+			usageJSON:    `{"total_input_tokens":10,"total_output_tokens":20,"total_thought_tokens":30}`,
+			wantPrompt:   10,
+			wantCand:     20,
+			wantThoughts: 30,
+			wantTotal:    60,
+		},
+		{
+			name:         "reasoning_tokens_included_when_total_tokens_absent",
+			usageJSON:    `{"input_tokens":5,"output_tokens":7,"reasoning_tokens":13}`,
+			wantPrompt:   5,
+			wantCand:     7,
+			wantThoughts: 13,
+			wantTotal:    25,
+		},
+		{
+			name:         "thought_tokens_only_synthesizes_total",
+			usageJSON:    `{"total_thought_tokens":15}`,
+			wantPrompt:   0,
+			wantCand:     0,
+			wantThoughts: 15,
+			wantTotal:    15,
+		},
+		{
+			name:         "explicit_total_tokens_preserved",
+			usageJSON:    `{"total_input_tokens":10,"total_output_tokens":20,"total_thought_tokens":30,"total_tokens":99}`,
+			wantPrompt:   10,
+			wantCand:     20,
+			wantThoughts: 30,
+			wantTotal:    99,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			// Non-stream
+			nonStreamRaw := []byte(`{"id":"i1","model":"gemini-3.5-flash","steps":[{"type":"model_output","content":[{"text":"ok"}]}],"usage":` + tc.usageJSON + `}`)
+			nonStreamOut := ConvertInteractionsResponseToGeminiNonStream(ctx, "gemini-3.5-flash", nil, nil, nonStreamRaw, nil)
+			if got := ojson.GetBytesNoCopy(nonStreamOut, "usageMetadata.thoughtsTokenCount").Int(); got != tc.wantThoughts {
+				t.Fatalf("non-stream thoughtsTokenCount = %d, want %d; payload=%s", got, tc.wantThoughts, string(nonStreamOut))
+			}
+			if got := ojson.GetBytesNoCopy(nonStreamOut, "usageMetadata.totalTokenCount").Int(); got != tc.wantTotal {
+				t.Fatalf("non-stream totalTokenCount = %d, want %d; payload=%s", got, tc.wantTotal, string(nonStreamOut))
+			}
+			if tc.wantPrompt > 0 {
+				if got := ojson.GetBytesNoCopy(nonStreamOut, "usageMetadata.promptTokenCount").Int(); got != tc.wantPrompt {
+					t.Fatalf("non-stream promptTokenCount = %d, want %d; payload=%s", got, tc.wantPrompt, string(nonStreamOut))
+				}
+			}
+			if tc.wantCand > 0 {
+				if got := ojson.GetBytesNoCopy(nonStreamOut, "usageMetadata.candidatesTokenCount").Int(); got != tc.wantCand {
+					t.Fatalf("non-stream candidatesTokenCount = %d, want %d; payload=%s", got, tc.wantCand, string(nonStreamOut))
+				}
+			}
+
+			// Stream interaction.completed
+			var param any
+			streamEvent := []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"i1","model":"gemini-3.5-flash","status":"completed","usage":` + tc.usageJSON + `}}`)
+			streamOut := ConvertInteractionsResponseToGemini(ctx, "gemini-3.5-flash", nil, nil, streamEvent, &param)
+			if len(streamOut) != 1 {
+				t.Fatalf("stream chunk count = %d, want 1", len(streamOut))
+			}
+			if got := ojson.GetBytesNoCopy(streamOut[0], "usageMetadata.thoughtsTokenCount").Int(); got != tc.wantThoughts {
+				t.Fatalf("stream thoughtsTokenCount = %d, want %d; payload=%s", got, tc.wantThoughts, string(streamOut[0]))
+			}
+			if got := ojson.GetBytesNoCopy(streamOut[0], "usageMetadata.totalTokenCount").Int(); got != tc.wantTotal {
+				t.Fatalf("stream totalTokenCount = %d, want %d; payload=%s", got, tc.wantTotal, string(streamOut[0]))
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseToInteractionsStream_PreservesUpstreamResponseID(t *testing.T) {
+	t.Run("bare_responseId_preserved_and_cloned", func(t *testing.T) {
+		var param any
+		frame1 := []byte(`{"responseId":"resp_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}`)
+		buf := make([]byte, len(frame1))
+		copy(buf, frame1)
+
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, buf, &param)
+		// Overwrite caller buffer to verify the stored interaction ID is cloned.
+		for i := range buf {
+			buf[i] = 'X'
+		}
+		frame2 := []byte(`{"responseId":"resp_stream_1","candidates":[{"content":{"role":"model","parts":[{"text":" world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, frame2, &param)...)
+
+		created := findEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.created id = %q, want resp_stream_1; payload=%s", got, string(created))
+		}
+		statusUpdate := findEventPayload(events, "interaction.status_update")
+		if got := ojson.GetBytesNoCopy(statusUpdate, "interaction_id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.status_update interaction_id = %q, want resp_stream_1; payload=%s", got, string(statusUpdate))
+		}
+		completed := findCompletedPayload(events)
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_stream_1" {
+			t.Fatalf("interaction.completed id = %q, want resp_stream_1; payload=%s", got, string(completed))
+		}
+	})
+
+	t.Run("vertex_response_envelope_unwrapped_stream_and_nonstream", func(t *testing.T) {
+		raw := []byte(`{"response":{"responseId":"resp_vertex_1","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}}`)
+
+		var param any
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, raw, &param)
+		created := findEventPayload(events, "interaction.created")
+		if got := ojson.GetBytesNoCopy(created, "interaction.id").String(); got != "resp_vertex_1" {
+			t.Fatalf("stream wrapped interaction.created id = %q, want resp_vertex_1; payload=%s", got, string(created))
+		}
+		completed := findCompletedPayload(events)
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_vertex_1" {
+			t.Fatalf("stream wrapped interaction.completed id = %q, want resp_vertex_1; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.usage.total_tokens").Int(); got != 3 {
+			t.Fatalf("stream wrapped total_tokens = %d, want 3; payload=%s", got, string(completed))
+		}
+
+		nonStream := convertGeminiResponseToInteractionsNonStreamDirect("gemini-3.5-flash", nil, nil, raw)
+		if got := ojson.GetBytesNoCopy(nonStream, "id").String(); got != "resp_vertex_1" {
+			t.Fatalf("non-stream wrapped id = %q, want resp_vertex_1; payload=%s", got, string(nonStream))
+		}
+		if got := ojson.GetBytesNoCopy(nonStream, "steps.0.content.0.text").String(); got != "ok" {
+			t.Fatalf("non-stream wrapped text = %q, want ok; payload=%s", got, string(nonStream))
+		}
+	})
+
+	t.Run("missing_responseId_falls_back_to_generated_id", func(t *testing.T) {
+		var param any
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`), &param)
+		created := findEventPayload(events, "interaction.created")
+		got := ojson.GetBytesNoCopy(created, "interaction.id").String()
+		if !strings.HasPrefix(got, "interaction_") {
+			t.Fatalf("fallback interaction.id = %q, want interaction_ prefix", got)
+		}
+	})
+}
+
+func TestConvertGeminiResponseToInteractions_TerminalStatusMapping(t *testing.T) {
+	tests := []struct {
+		name            string
+		partsJSON       string
+		finishFieldName string
+		finishReason    string
+		wantStatus      string
+	}{
+		{
+			name:            "text_stop",
+			partsJSON:       `[{"text":"hello"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "STOP",
+			wantStatus:      "completed",
+		},
+		{
+			name:            "function_call_stop",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "STOP",
+			wantStatus:      "requires_action",
+		},
+		{
+			name:            "function_call_empty_finish_reason",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "",
+			wantStatus:      "requires_action",
+		},
+		{
+			name:            "text_max_tokens",
+			partsJSON:       `[{"text":"truncated"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "text_snake_case_max_tokens",
+			partsJSON:       `[{"text":"truncated"}]`,
+			finishFieldName: "finish_reason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "function_call_max_tokens_overrides_requires_action",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MAX_TOKENS",
+			wantStatus:      "incomplete",
+		},
+		{
+			name:            "text_safety",
+			partsJSON:       `[{"text":"blocked"}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "SAFETY",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_malformed_function_call",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "MALFORMED_FUNCTION_CALL",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_image_prohibited_content",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "IMAGE_PROHIBITED_CONTENT",
+			wantStatus:      "failed",
+		},
+		{
+			name:            "function_call_other_finish_reason_not_requires_action",
+			partsJSON:       `[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]`,
+			finishFieldName: "finishReason",
+			finishReason:    "OTHER",
+			wantStatus:      "completed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run("non_stream/"+tc.name, func(t *testing.T) {
+			raw := []byte(`{"responseId":"resp_1","candidates":[{"content":{"role":"model","parts":` + tc.partsJSON + `},"` + tc.finishFieldName + `":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+			out := convertGeminiResponseToInteractionsNonStreamDirect("gemini-3.5-flash", nil, nil, raw)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tc.wantStatus {
+				t.Fatalf("non-stream status = %q, want %q; payload=%s", got, tc.wantStatus, string(out))
+			}
+		})
+
+		t.Run("stream/"+tc.name, func(t *testing.T) {
+			var param any
+			chunk := []byte(`{"responseId":"resp_1","candidates":[{"content":{"role":"model","parts":` + tc.partsJSON + `},"` + tc.finishFieldName + `":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+			events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, chunk, &param)
+			if tc.finishReason == "" {
+				events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, []byte("[DONE]"), &param)...)
+			}
+			completed := findCompletedPayload(events)
+			if len(completed) == 0 {
+				t.Fatalf("interaction.completed not found; events=%s", eventTypes(events))
+			}
+			if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != tc.wantStatus {
+				t.Fatalf("stream interaction.status = %q, want %q; payload=%s", got, tc.wantStatus, string(completed))
+			}
+		})
+	}
+
+	t.Run("stream/split_function_call_finish_and_usage", func(t *testing.T) {
+		var param any
+		callFrame := []byte(`{"responseId":"resp_split_fc","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","id":"call_1","args":{"q":"x"}}}]}}]}`)
+		finishFrame := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}]}`)
+		usageFrame := []byte(`{"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`)
+
+		events := ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, callFrame, &param)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, finishFrame, &param)...)
+		events = append(events, ConvertGeminiResponseToInteractionsStream(context.Background(), "gemini-3.5-flash", nil, nil, usageFrame, &param)...)
+
+		completed := findCompletedPayload(events)
+		if len(completed) == 0 {
+			t.Fatalf("interaction.completed not found; events=%s", eventTypes(events))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.id").String(); got != "resp_split_fc" {
+			t.Fatalf("interaction.id = %q, want resp_split_fc; payload=%s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "interaction.status").String(); got != "requires_action" {
+			t.Fatalf("interaction.status = %q, want requires_action; payload=%s", got, string(completed))
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToGemini_FunctionResultNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name        string
+		resultField string
+		wantRaw     string
+	}{
+		{
+			name:        "plain string result wrapped under result",
+			resultField: `,"result":"Task started in background"`,
+			wantRaw:     `{"result":"Task started in background"}`,
+		},
+		{
+			name:        "array result wrapped under result",
+			resultField: `,"result":[{"type":"text","text":"ok"}]`,
+			wantRaw:     `{"result":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:        "number result wrapped under result",
+			resultField: `,"result":42`,
+			wantRaw:     `{"result":42}`,
+		},
+		{
+			name:        "boolean result wrapped under result",
+			resultField: `,"result":true`,
+			wantRaw:     `{"result":true}`,
+		},
+		{
+			name:        "null result wrapped under result",
+			resultField: `,"result":null`,
+			wantRaw:     `{"result":null}`,
+		},
+		{
+			name:        "object result preserved",
+			resultField: `,"result":{"ok":true}`,
+			wantRaw:     `{"ok":true}`,
+		},
+		{
+			name:        "missing result wrapped as empty string under result",
+			resultField: "",
+			wantRaw:     `{"result":""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.5-flash",
+				"input": [
+					{"type": "user_input", "content": [{"type": "text", "text": "Run the status check tool."}]},
+					{"type": "function_call", "id": "call_1", "name": "check_status", "arguments": {}},
+					{"type": "function_result", "call_id": "call_1", "name": "check_status"` + tt.resultField + `}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.5-flash", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			resp := ojson.GetBytesNoCopy(out, "contents.2.parts.0.functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGemini_NativeFunctionResponseNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name          string
+		responseField string
+		wantRaw       string
+	}{
+		{
+			name:          "plain string response wrapped under result",
+			responseField: `,"response":"plain output"`,
+			wantRaw:       `{"result":"plain output"}`,
+		},
+		{
+			name:          "array response wrapped under result",
+			responseField: `,"response":[1,2]`,
+			wantRaw:       `{"result":[1,2]}`,
+		},
+		{
+			name:          "null response wrapped under result",
+			responseField: `,"response":null`,
+			wantRaw:       `{"result":null}`,
+		},
+		{
+			name:          "missing response wrapped as empty string under result",
+			responseField: "",
+			wantRaw:       `{"result":""}`,
+		},
+		{
+			name:          "object response preserved",
+			responseField: `,"response":{"ok":true}`,
+			wantRaw:       `{"ok":true}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{
+				"model": "gemini-3.5-flash",
+				"input": [
+					{"role": "user", "parts": [{"text": "lookup"}]},
+					{"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "call_1", "args": {}}}]},
+					{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "call_1"` + tt.responseField + `}}]}
+				]
+			}`)
+			out, errConvert := ConvertInteractionsRequestToGemini("gemini-3.5-flash", input, false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", errConvert)
+			}
+			part := ojson.GetBytesNoCopy(out, "contents.2.parts.0")
+			resp := part.Get("functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+			if got := part.Get("functionResponse.name").String(); got != "lookup" {
+				t.Fatalf("functionResponse.name = %q, want lookup", got)
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToGemini_FunctionResultNormalizedToObject(t *testing.T) {
+	tests := []struct {
+		name        string
+		resultField string
+		wantRaw     string
+	}{
+		{
+			name:        "plain string result wrapped under result",
+			resultField: `,"result":"plain output"`,
+			wantRaw:     `{"result":"plain output"}`,
+		},
+		{
+			name:        "JSON-encoded scalar string stays string under result",
+			resultField: `,"result":"123"`,
+			wantRaw:     `{"result":"123"}`,
+		},
+		{
+			name:        "JSON-encoded array string stays string under result",
+			resultField: `,"result":"[1,2]"`,
+			wantRaw:     `{"result":"[1,2]"}`,
+		},
+		{
+			name:        "JSON-encoded object string unwrapped",
+			resultField: `,"result":"{\"ok\":true}"`,
+			wantRaw:     `{"ok":true}`,
+		},
+		{
+			name:        "array result wrapped under result",
+			resultField: `,"result":[1,2]`,
+			wantRaw:     `{"result":[1,2]}`,
+		},
+		{
+			name:        "null result wrapped under result",
+			resultField: `,"result":null`,
+			wantRaw:     `{"result":null}`,
+		},
+		{
+			name:        "missing result wrapped as empty string under result",
+			resultField: "",
+			wantRaw:     `{"result":""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{
+				"id": "i1",
+				"model": "gemini-3.5-flash",
+				"steps": [
+					{"type": "function_result", "call_id": "call_1", "name": "check_status"` + tt.resultField + `}
+				]
+			}`)
+			out := ConvertInteractionsResponseToGeminiNonStream(context.Background(), "gemini-3.5-flash", nil, nil, raw, nil)
+			resp := ojson.GetBytesNoCopy(out, "candidates.0.content.parts.0.functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object. Output: %s", resp.Raw, resp.Type, string(out))
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s. Output: %s", resp.Raw, tt.wantRaw, string(out))
+			}
+		})
 	}
 }

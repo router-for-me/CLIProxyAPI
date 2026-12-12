@@ -58,6 +58,7 @@ type modelRegistrationFence struct {
 	fallbackExclusionProvider string
 	registryEpoch             uint64
 	registrationEpoch         uint64
+	generation                uint64
 	prefix                    string
 	provider                  string
 	disabled                  bool
@@ -85,6 +86,7 @@ func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegist
 		exclusionProvider: provider,
 		registryEpoch:     GlobalModelRegistry().ClientRegistrationEpoch(a.ID),
 		registrationEpoch: a.RegistrationEpoch,
+		generation:        a.Generation,
 		prefix:            a.Prefix,
 		provider:          a.Provider,
 		disabled:          a.Disabled || a.Status == coreauth.StatusDisabled,
@@ -108,14 +110,36 @@ func (f modelRegistrationFence) withAuth(a *coreauth.Auth) modelRegistrationFenc
 }
 
 func (f modelRegistrationFence) publishModels(s *Service, authID, providerKey string, models []*ModelInfo) bool {
+	return f.publishModelsWithCandidates(s, authID, providerKey, models, nil)
+}
+
+func (f modelRegistrationFence) publishModelsWithCandidates(s *Service, authID, providerKey string, models, candidates []*ModelInfo) bool {
 	return f.publishIfCurrent(s, authID, func() bool {
-		return GlobalModelRegistry().RegisterClientIfEpochCurrent(authID, providerKey, f.registryEpoch, models, func() bool { return true })
+		if !registry.GetGlobalRegistry().RegisterClientIfEpochCurrentWithCandidates(authID, providerKey, f.registryEpoch, models, candidates, func() bool { return true }) {
+			return false
+		}
+		if len(models) == 0 {
+			if f.disabled {
+				s.clearAntigravityPublishedSnapshotForDisabledAuth(authID, f.registrationEpoch, f.generation)
+			} else {
+				s.clearAntigravityPublishedSnapshotForAuth(authID, f.registrationEpoch, false)
+			}
+		}
+		return true
 	})
 }
 
 func (f modelRegistrationFence) publishUnregister(s *Service, authID string) bool {
 	return f.publishIfCurrent(s, authID, func() bool {
-		return GlobalModelRegistry().UnregisterClientIfEpochCurrent(authID, f.registryEpoch, func() bool { return true })
+		if !GlobalModelRegistry().UnregisterClientIfEpochCurrent(authID, f.registryEpoch, func() bool { return true }) {
+			return false
+		}
+		if f.disabled {
+			s.clearAntigravityPublishedSnapshotForDisabledAuth(authID, f.registrationEpoch, f.generation)
+		} else {
+			s.clearAntigravityPublishedSnapshotForAuth(authID, f.registrationEpoch, false)
+		}
+		return true
 	})
 }
 

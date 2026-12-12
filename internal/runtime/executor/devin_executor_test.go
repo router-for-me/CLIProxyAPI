@@ -103,6 +103,56 @@ func TestDevinExecutorPrepareRequest(t *testing.T) {
 	}
 }
 
+func TestDevinSWE17ModelUIDFromThinkingBudget(t *testing.T) {
+	const model = "devin/swe-1-7"
+	const body = `{"messages":[{"role":"user","content":"hi"}],"max_tokens":20000}`
+	exec := NewDevinExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+
+	for _, tc := range []struct {
+		name, model, body, wantUID string
+	}{
+		{"omitted", model, body, "swe-1-7"},
+		{"disabled", model + "(0)", body, "swe-1-7"},
+		{"numeric suffix", model + "(16000)", body, "swe-1-7-medium"},
+		{"Claude body", model, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":20000,"thinking":{"type":"enabled","budget_tokens":16000}}`, "swe-1-7-medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
+			httpReq, _, _, errPrep := exec.prepareDevinHTTPRequest(t.Context(), auth, req, opts)
+			if errPrep != nil {
+				t.Fatal(errPrep)
+			}
+			defer func() {
+				if err := httpReq.Body.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			flag, wire, errRead := helps.ReadConnectFrame(httpReq.Body)
+			if errRead != nil || flag != 0 {
+				t.Fatalf("read request frame: flag=%d, err=%v", flag, errRead)
+			}
+			for len(wire) > 0 {
+				num, typ, n := protowire.ConsumeField(wire)
+				if n < 0 {
+					t.Fatal(protowire.ParseError(n))
+				}
+				if num == 21 && typ == protowire.BytesType {
+					_, _, tagLen := protowire.ConsumeTag(wire)
+					uid, _ := protowire.ConsumeString(wire[tagLen:n])
+					if uid != tc.wantUID {
+						t.Errorf("upstream model UID = %q, want %q", uid, tc.wantUID)
+					}
+					return
+				}
+				wire = wire[n:]
+			}
+			t.Fatal("upstream model UID is missing")
+		})
+	}
+}
+
 func TestDevinAuthCredentials(t *testing.T) {
 	auth := &cliproxyauth.Auth{
 		Attributes: map[string]string{
@@ -5070,4 +5120,49 @@ func TestRegressionIssue6505_DevinClaudeStreamingNoFullInputEstimate(t *testing.
 	t.Run("partially cached prompt (input_tokens positive)", func(t *testing.T) {
 		runTest(t, 10, 0)
 	})
+}
+
+func TestDevinExecutor_ResponsesInputSystemAndDeveloperReachSystemPrompt(t *testing.T) {
+	for _, role := range []string{"system", "developer"} {
+		t.Run(role, func(t *testing.T) {
+			responsesPayload := []byte(`{
+				"model": "devin/swe-2",
+				"stream": false,
+				"input": [
+					{"role": "` + role + `", "content": "MARKER-123: you are a terse assistant."},
+					{"role": "user", "content": "Reply with exactly: OK"}
+				]
+			}`)
+
+			interactionsJSON := sdktranslator.TranslateRequest(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, "devin/swe-2", responsesPayload, false)
+			systemPrompt, prompts, tools, temp, maxTokens, sessionID, cascadeID, _, _ := parseInteractionsPayload(interactionsJSON, responsesPayload)
+
+			wantSys := "MARKER-123: you are a terse assistant."
+			if systemPrompt != wantSys {
+				t.Fatalf("systemPrompt = %q, want %q (interactions: %s)", systemPrompt, wantSys, string(interactionsJSON))
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("len(prompts) = %d, want 1 (%+v)", len(prompts), prompts)
+			}
+			if prompts[0].Source != 1 || prompts[0].Content != "Reply with exactly: OK" {
+				t.Fatalf("prompts[0] = %+v, want user prompt 'Reply with exactly: OK'", prompts[0])
+			}
+
+			logBody := helps.BuildDevinUpstreamLogBody(
+				interactionsJSON,
+				false,
+				"swe-2",
+				systemPrompt,
+				prompts,
+				tools,
+				temp,
+				maxTokens,
+				sessionID,
+				cascadeID,
+			)
+			if !strings.Contains(string(logBody), `"system_prompt": "MARKER-123: you are a terse assistant."`) {
+				t.Fatalf("expected system_prompt in Devin upstream log body: %s", string(logBody))
+			}
+		})
+	}
 }

@@ -559,6 +559,78 @@ func VertexAPIKeyOpenAPIBaseURL(baseURL, version, projectID, location string) st
 	return rewriteVertexOpenAPILocation(base, loc) + "/endpoints/openapi"
 }
 
+// RewriteVertexLocationURL rewrites a Google Vertex regional/REP host and any
+// Vertex /projects/<project>/locations/<loc> resource segment in base to target
+// location while leaving custom relay hosts and unrelated path prefixes intact.
+func RewriteVertexLocationURL(base, location string) string {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return base
+	}
+	rewritten := rewriteVertexProjectsLocationSegment(base, loc)
+	if IsGoogleVertexHost(rewritten) {
+		return rewriteURLSchemeAndHost(rewritten, VertexOpenAPIHostBaseURL(loc))
+	}
+	return rewritten
+}
+
+func vertexRawURLPathRange(rawURL string) (int, int) {
+	if rawURL == "" {
+		return -1, -1
+	}
+	searchStart := 0
+	if schemeIdx := strings.Index(rawURL, "://"); schemeIdx >= 0 {
+		searchStart = schemeIdx + 3
+	}
+	pathEnd := len(rawURL)
+	if qIdx := strings.IndexAny(rawURL[searchStart:], "?#"); qIdx >= 0 {
+		pathEnd = searchStart + qIdx
+	}
+	relPathStart := strings.IndexByte(rawURL[searchStart:pathEnd], '/')
+	if relPathStart < 0 {
+		return -1, pathEnd
+	}
+	return searchStart + relPathStart, pathEnd
+}
+
+func rewriteVertexProjectsLocationSegment(rawURL, loc string) string {
+	pathStart, pathEnd := vertexRawURLPathRange(rawURL)
+	if pathStart < 0 {
+		return rawURL
+	}
+	rawPath := rawURL[pathStart:pathEnd]
+	segs := strings.Split(rawPath, "/")
+	changed := false
+	for i := 0; i+3 < len(segs); i++ {
+		if segs[i] == "projects" && segs[i+1] != "" && segs[i+2] == "locations" && segs[i+3] != "" {
+			if segs[i+3] != loc {
+				segs[i+3] = loc
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	return rawURL[:pathStart] + strings.Join(segs, "/") + rawURL[pathEnd:]
+}
+
+func rewriteURLSchemeAndHost(rawURL, targetBase string) string {
+	targetBase = strings.TrimRight(strings.TrimSpace(targetBase), "/")
+	if targetBase == "" {
+		return rawURL
+	}
+	pathStart, pathEnd := vertexRawURLPathRange(rawURL)
+	if pathStart >= 0 {
+		return targetBase + rawURL[pathStart:]
+	}
+	if pathEnd >= 0 && pathEnd < len(rawURL) {
+		return targetBase + rawURL[pathEnd:]
+	}
+	return targetBase
+}
+
 func rewriteVertexOpenAPILocation(base, location string) string {
 	loc := strings.TrimSpace(location)
 	if loc == "" {
@@ -585,14 +657,34 @@ func rewriteVertexOpenAPILocation(base, location string) string {
 	return rewritten
 }
 
-func vertexOpenAPIHasVersionSegment(base string) bool {
+func vertexURLPath(base string) string {
 	if base == "" {
+		return ""
+	}
+	s := base
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	pathStart := strings.IndexByte(s, '/')
+	if pathStart < 0 {
+		return ""
+	}
+	return s[pathStart:]
+}
+
+// VertexAPIVersionSuffix reports whether the base URL's path portion ends with
+// a Google API version segment such as "/v1" or "/v1beta1". Only the URL path
+// is inspected so bare hostnames like "http://vertex1" or "http://v1-gateway"
+// are not mistaken for a version segment.
+func VertexAPIVersionSuffix(base string) bool {
+	path := strings.TrimRight(vertexURLPath(base), "/")
+	if path == "" {
 		return false
 	}
-	if strings.Contains(base, "/v1/") || strings.Contains(base, "/v1beta1/") {
-		return true
-	}
-	seg := base[strings.LastIndexByte(base, '/')+1:]
+	seg := path[strings.LastIndexByte(path, '/')+1:]
 	if len(seg) < 2 || seg[0] != 'v' {
 		return false
 	}
@@ -608,4 +700,15 @@ func vertexOpenAPIHasVersionSegment(base string) bool {
 		}
 	}
 	return hasDigit
+}
+
+func vertexOpenAPIHasVersionSegment(base string) bool {
+	if base == "" {
+		return false
+	}
+	if VertexAPIVersionSuffix(base) {
+		return true
+	}
+	path := vertexURLPath(base)
+	return strings.Contains(path, "/v1/") || strings.Contains(path, "/v1beta1/")
 }

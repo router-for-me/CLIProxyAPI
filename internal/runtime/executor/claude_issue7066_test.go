@@ -26,10 +26,8 @@ func TestClaudeExecutorIssue7066NativeHeaders(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				incoming := claudeNativeHelperHeaders("claude-code-20250219,"+claudeNativeHelperCoreBetas, "gzip, deflate, br, zstd")
 				reported := http.Header{
-					"x-claude-code-sandy-plover": {"native-state"},
-					"anthropic-dispatch-id":      {"11111111-2222-4333-8444-555555555555"},
-					"x-claude-code-prompt-id":    {"66666666-7777-4888-8999-aaaaaaaaaaaa"},
-					"anthropic-usage-limit":      {"test-limit"},
+					"anthropic-dispatch-id": {"11111111-2222-4333-8444-555555555555"},
+					"anthropic-usage-limit": {"test-limit"},
 				}
 				// Preserve lowercase keys to exercise case-insensitive source lookup.
 				for key, values := range reported {
@@ -56,7 +54,7 @@ func TestClaudeExecutorIssue7066NativeHeaders(t *testing.T) {
 }
 
 func TestApplyClaudeHeadersIssue7066MissingAndOverriddenHeaders(t *testing.T) {
-	keys := []string{"X-Claude-Code-Sandy-Plover", "Anthropic-Dispatch-Id", "X-Claude-Code-Prompt-Id", "Anthropic-Usage-Limit"}
+	keys := []string{"Anthropic-Dispatch-Id", "Anthropic-Usage-Limit"}
 	for _, override := range []bool{false, true} {
 		name := "absent headers stay absent"
 		if override {

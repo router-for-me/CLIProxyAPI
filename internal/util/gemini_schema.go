@@ -13,7 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-var gjsonPathKeyReplacer = strings.NewReplacer(".", "\\.", "*", "\\*", "?", "\\?")
+var gjsonPathKeyReplacer = strings.NewReplacer("\\", "\\\\", ".", "\\.", "*", "\\*", "?", "\\?")
 
 const placeholderReasonDescription = "Brief explanation of why you are calling this tool"
 
@@ -129,6 +129,104 @@ func CleanJSONSchemaForGeminiJSONSchema(jsonStr string) string {
 	})
 }
 
+// DedupeJSONSchemaRequired removes repeated names from required arrays in
+// schema nodes, without traversing example, default, const, or other instance data.
+func DedupeJSONSchemaRequired(raw string) string {
+	var doc *ojson.Doc
+	walkJSONSchemaFields(ojson.Parse(raw), "", func(key string, val ojson.Result, path string) {
+		if key != "required" || !val.IsArray() {
+			return
+		}
+		items := val.Array()
+		if len(items) < 2 {
+			return
+		}
+		seen := make(map[string]struct{}, len(items))
+		unique := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Type != ojson.String {
+				return
+			}
+			if _, exists := seen[item.Str]; !exists {
+				seen[item.Str] = struct{}{}
+				unique = append(unique, item.Str)
+			}
+		}
+		if len(unique) != len(items) {
+			if doc == nil {
+				doc = ojson.NewDocString(raw)
+			}
+			_ = doc.Set(path, unique)
+		}
+	})
+	if doc == nil {
+		return raw
+	}
+	return doc.String()
+}
+
+// sanitizeJSONSchemaRequired drops non-string entries and stably deduplicates repeated
+// names in required arrays across schema nodes before any pass stringifies or skips
+// required cleanup (e.g. conjunction-preserving allOf schemas), without modifying literal
+// instance data or dropping names defined in sibling conjunction branches.
+func sanitizeJSONSchemaRequired(raw string) string {
+	root := ojson.Parse(raw)
+	if !root.IsObject() {
+		return raw
+	}
+	walkNode := root
+	walkPrefix := ""
+	keyCount := 0
+	var onlyKey string
+	var onlyVal ojson.Result
+	root.ForEach(func(k, v ojson.Result) bool {
+		keyCount++
+		onlyKey = k.String()
+		onlyVal = v
+		return keyCount < 2
+	})
+	if keyCount == 1 && onlyKey == "schema" && onlyVal.IsObject() {
+		walkNode = onlyVal
+		walkPrefix = "schema"
+	}
+
+	var doc *ojson.Doc
+	walkJSONSchemaFields(walkNode, walkPrefix, func(key string, val ojson.Result, path string) {
+		if key != "required" || !val.IsArray() {
+			return
+		}
+		items := val.Array()
+		if len(items) == 0 {
+			return
+		}
+		seen := make(map[string]struct{}, len(items))
+		unique := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Type != ojson.String {
+				continue
+			}
+			if _, exists := seen[item.Str]; !exists {
+				seen[item.Str] = struct{}{}
+				unique = append(unique, item.Str)
+			}
+		}
+		if len(unique) != len(items) {
+			if doc == nil {
+				doc = ojson.NewDocString(raw)
+			}
+			if len(unique) == 0 {
+				_ = doc.Delete(path)
+			} else {
+				_ = doc.Set(path, unique)
+			}
+		}
+	})
+	if doc == nil {
+		return raw
+	}
+	return doc.String()
+}
+
 // cleanJSONSchema performs the core cleaning operations on the JSON schema.
 func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// Phase 0: Normalize malformed schemas (e.g. bare property maps and boolean required from MCP tools).
@@ -136,16 +234,21 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	// local references are inlined and allOf/union structures are resolved, so synthetic placeholders
 	// do not clobber items supplied by $ref targets or allOf branches.
 	jsonStr = normalizeMalformedSchemaObjects(jsonStr)
+	jsonStr = sanitizeJSONSchemaRequired(jsonStr)
 	jsonStr = NormalizeJSONSchemaNumericConstraints(jsonStr)
 
 	// Phase 1: Convert and add hints. Every cleaner removes $defs/definitions later, so local
 	// references must be expanded here for every route; otherwise nested fields are lost.
-	jsonStr = inlineLocalRefsForClean(jsonStr)
+	if inlined := inlineLocalRefsForClean(jsonStr); inlined != jsonStr {
+		jsonStr = sanitizeJSONSchemaRequired(inlined)
+	}
 	jsonStr = convertRefsToHints(jsonStr, options.antigravitySemantics)
 	jsonStr = convertConstToEnum(jsonStr)
-	jsonStr = convertEnumValuesToStrings(jsonStr, options.forceEnumStringType)
+	var strippedEnumHints []strippedEnumHint
+	jsonStr, strippedEnumHints = convertEnumValuesToStringsAndCollectHints(jsonStr, options.forceEnumStringType, options.antigravitySemantics)
 	jsonStr = addEnumHints(jsonStr)
 	jsonStr = dropIgnoredEnumsToHints(jsonStr, options)
+	jsonStr = applyStrippedEnumHints(jsonStr, strippedEnumHints)
 	if !options.preserveAdditionalPropertiesFalse && !options.preserveAllAdditionalProperties {
 		jsonStr = addAdditionalPropertiesHints(jsonStr)
 	}
@@ -183,7 +286,10 @@ func cleanJSONSchema(jsonStr string, options jsonSchemaCleanOptions) string {
 	if !preserveConjunctions {
 		jsonStr = cleanupRequiredFields(jsonStr)
 		jsonStr = sanitizeObjectProperties(jsonStr)
-		jsonStr = sanitizeArrayItems(jsonStr, options.addMissingArrayItems)
+		jsonStr = sanitizeArrayItems(jsonStr, options)
+	}
+	if !options.preserveStandardConstraints {
+		jsonStr = removeKeywords(jsonStr, []string{"prefixItems"})
 	}
 	// Phase 4: Add placeholder for empty object schemas (Claude VALIDATED mode requirement)
 	if options.addPlaceholder {
@@ -226,7 +332,7 @@ func sanitizeObjectProperties(jsonStr string) string {
 // sanitizeArrayItems normalizes native Schema arrays and supplies missing items placeholders.
 // The caller skips this pass for JSON Schema conjunctions, where element and instance types
 // may be constrained elsewhere and synthesizing local fields can make the intersection impossible.
-func sanitizeArrayItems(jsonStr string, addMissing bool) string {
+func sanitizeArrayItems(jsonStr string, options jsonSchemaCleanOptions) string {
 	paths := findPaths(jsonStr, "items")
 	sortByDepth(paths)
 	doc := ojson.NewDocString(jsonStr)
@@ -237,22 +343,37 @@ func sanitizeArrayItems(jsonStr string, addMissing bool) string {
 			continue
 		}
 		typePath := joinPath(parentPath, "type")
-		t := doc.Get(typePath).String()
-		if t == "" {
+		typeVal := doc.Get(typePath)
+		if !typeVal.Exists() || typeVal.Type == ojson.Null || (typeVal.Type == ojson.String && typeVal.String() == "") {
 			if doc.Set(typePath, "array") == nil {
 				modified = true
 			}
-		} else if !strings.EqualFold(t, "array") {
+		} else if isArr, isNumeric := isArraySchemaTypeResult(typeVal); isArr {
+			if isNumeric && doc.Set(typePath, "array") == nil {
+				modified = true
+			}
+		} else {
 			if doc.Delete(p) == nil {
 				modified = true
 			}
+			continue
+		}
+		if options.preserveStandardConstraints {
+			continue
+		}
+		itemsVal := doc.Get(p)
+		if itemsVal.IsObject() {
+			continue
+		}
+		if normalizeNonObjectArrayItemsDoc(doc, parentPath, p, itemsVal, options) {
+			modified = true
 		}
 	}
 	if modified {
 		jsonStr = doc.String()
 	}
 
-	if !addMissing {
+	if !options.addMissingArrayItems {
 		return jsonStr
 	}
 	typePaths := findPaths(jsonStr, "type")
@@ -261,8 +382,15 @@ func sanitizeArrayItems(jsonStr string, addMissing bool) string {
 	modified = false
 	for _, p := range typePaths {
 		parentPath := trimSuffix(p, ".type")
-		if isPropertyDefinition(parentPath) || !isArrayDeclaredType(doc.Get(p).Value()) {
+		if isPropertyDefinition(parentPath) {
 			continue
+		}
+		isArr, isNumeric := isArraySchemaTypeResult(doc.Get(p))
+		if !isArr {
+			continue
+		}
+		if isNumeric && doc.Set(p, "array") == nil {
+			modified = true
 		}
 		if doc.Get(joinPath(parentPath, "items")).Exists() || doc.Get(joinPath(parentPath, "$ref")).Exists() {
 			continue
@@ -275,6 +403,122 @@ func sanitizeArrayItems(jsonStr string, addMissing bool) string {
 		return doc.String()
 	}
 	return jsonStr
+}
+
+func defaultArrayItemsSchema(addMissing bool) string {
+	if addMissing {
+		return `{"type":"string"}`
+	}
+	return `{}`
+}
+
+func canonicalSchemaKey(raw string) string {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var parsed any
+	if errDecode := decoder.Decode(&parsed); errDecode != nil {
+		return strings.TrimSpace(raw)
+	}
+	out, errMarshal := marshalJSONNoHTMLEscape(parsed)
+	if errMarshal != nil {
+		return strings.TrimSpace(raw)
+	}
+	return string(out)
+}
+
+func deduplicateSchemaBranches(items []ojson.Result) []ojson.Result {
+	if len(items) <= 1 {
+		return items
+	}
+	seen := make(map[string]struct{}, len(items))
+	unique := make([]ojson.Result, 0, len(items))
+	for _, item := range items {
+		key := canonicalSchemaKey(item.Raw)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, item)
+	}
+	return unique
+}
+
+// normalizeNonObjectArrayItemsDoc converts Draft-07 tuple items arrays ([...]) and non-object
+// items values (such as boolean false) into a single Schema object for native protobuf Schema
+// carriers, where Schema.items must always be an object.
+func normalizeNonObjectArrayItemsDoc(doc *ojson.Doc, parentPath, itemsPath string, itemsVal ojson.Result, options jsonSchemaCleanOptions) bool {
+	if itemsVal.IsArray() {
+		nonNullItems, hasNull, _ := partitionUnionBranches(itemsVal.Array(), ojson.Result{})
+		nonNullItems = deduplicateSchemaBranches(nonNullItems)
+		preserveNullable := !options.removeGeminiMetadata
+
+		if len(nonNullItems) == 0 {
+			fallbackDoc := ojson.NewDocString(defaultArrayItemsSchema(options.addMissingArrayItems))
+			if hasNull {
+				if preserveNullable {
+					_ = fallbackDoc.Set("nullable", true)
+				}
+				appendHintDoc(fallbackDoc, "", "(nullable)")
+			}
+			return doc.SetRaw(itemsPath, fallbackDoc.String()) == nil
+		}
+
+		if len(nonNullItems) >= 2 && !options.flattenMultiBranchUnions {
+			unionDoc := ojson.NewDocString(`{}`)
+			rawBranches := make([]json.RawMessage, 0, len(nonNullItems))
+			for _, item := range nonNullItems {
+				rawBranches = append(rawBranches, json.RawMessage(item.Raw))
+			}
+			if unionDoc.Set("anyOf", rawBranches) != nil {
+				return false
+			}
+			if hasNull {
+				if preserveNullable {
+					_ = unionDoc.Set("nullable", true)
+				}
+				appendHintDoc(unionDoc, "", "(nullable)")
+			}
+			return doc.SetRaw(itemsPath, unionDoc.String()) == nil
+		}
+
+		candidateItems := nonNullItems
+		if hasNull {
+			candidateItems = append(append([]ojson.Result(nil), nonNullItems...), ojson.Parse(`{"type":"null"}`))
+		}
+		_, allTypes := selectBest(candidateItems)
+		bestIdx, _ := selectBest(nonNullItems)
+		if bestIdx < 0 || bestIdx >= len(nonNullItems) {
+			bestIdx = 0
+		}
+		selectedDoc := ojson.NewDocString(nonNullItems[bestIdx].Raw)
+		if hasNull && preserveNullable {
+			_ = selectedDoc.Set("nullable", true)
+		}
+		uniqueTypes := make([]string, 0, len(allTypes))
+		for _, typeName := range allTypes {
+			if !contains(uniqueTypes, typeName) {
+				uniqueTypes = append(uniqueTypes, typeName)
+			}
+		}
+		if len(uniqueTypes) > 1 {
+			appendHintDoc(selectedDoc, "", "Accepts: "+strings.Join(uniqueTypes, " | "))
+		} else if hasNull {
+			appendHintDoc(selectedDoc, "", "(nullable)")
+		}
+		return doc.SetRaw(itemsPath, selectedDoc.String()) == nil
+	}
+
+	if itemsVal.Type == ojson.True {
+		return doc.SetRaw(itemsPath, `{}`) == nil
+	}
+	if itemsVal.Type == ojson.False {
+		hint := "No items allowed"
+		if prefixItems := doc.Get(joinPath(parentPath, "prefixItems")); prefixItems.IsArray() && len(prefixItems.Array()) > 0 {
+			hint = "No additional items allowed"
+		}
+		appendHintDoc(doc, parentPath, hint)
+	}
+	return doc.SetRaw(itemsPath, defaultArrayItemsSchema(options.addMissingArrayItems)) == nil
 }
 
 // removeKeywords removes all occurrences of specified keywords from the JSON schema.
@@ -309,7 +553,7 @@ func removePlaceholderFields(jsonStr string) string {
 		doc := ojson.NewDocString(jsonStr)
 		modified := false
 		for _, p := range paths {
-			if !strings.HasSuffix(p, ".properties._") {
+			if p != "properties._" && !strings.HasSuffix(p, ".properties._") {
 				continue
 			}
 			if doc.Delete(p) == nil {
@@ -348,7 +592,7 @@ func removePlaceholderFields(jsonStr string) string {
 		doc := ojson.NewDocString(jsonStr)
 		modified := false
 		for _, p := range reasonPaths {
-			if !strings.HasSuffix(p, ".properties.reason") {
+			if p != "properties.reason" && !strings.HasSuffix(p, ".properties.reason") {
 				continue
 			}
 			parentPath := trimSuffix(p, ".properties.reason")
@@ -480,9 +724,24 @@ func isKnownSchemaKeywordOrExtension(key string) bool {
 	return false
 }
 
+func declaredProtoSchemaTypeName(t any) (string, bool) {
+	num, ok := t.(json.Number)
+	if !ok {
+		return "", false
+	}
+	n, okInt := parseSchemaNonNegativeInt(string(num))
+	if !okInt {
+		return "", false
+	}
+	return protoSchemaTypeName(n)
+}
+
 func isNonObjectDeclaredType(t any) bool {
 	if s, ok := t.(string); ok {
 		return s != "" && !strings.EqualFold(s, "object")
+	}
+	if typeName, ok := declaredProtoSchemaTypeName(t); ok {
+		return typeName != "object"
 	}
 	if arr, ok := t.([]any); ok {
 		for _, item := range arr {
@@ -495,18 +754,28 @@ func isNonObjectDeclaredType(t any) bool {
 	return false
 }
 
-func isArrayDeclaredType(t any) bool {
-	switch typeValue := t.(type) {
-	case string:
-		return strings.EqualFold(typeValue, "array")
-	case []any:
-		for _, item := range typeValue {
-			if itemType, ok := item.(string); ok && strings.EqualFold(itemType, "array") {
-				return true
+func isArraySchemaTypeResult(val ojson.Result) (isArray, isNumericProto bool) {
+	switch val.Type {
+	case ojson.String:
+		return strings.EqualFold(val.String(), "array"), false
+	case ojson.Number:
+		n, ok := parseSchemaNonNegativeInt(val.Raw)
+		if !ok {
+			return false, false
+		}
+		typeName, okType := protoSchemaTypeName(n)
+		return okType && typeName == "array", okType && typeName == "array"
+	case ojson.JSON:
+		if !val.IsArray() {
+			return false, false
+		}
+		for _, elem := range val.Array() {
+			if arr, _ := isArraySchemaTypeResult(elem); arr {
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 func isAPIRequestDocument(m map[string]any) bool {
@@ -1396,11 +1665,15 @@ func convertConstToEnum(jsonStr string) string {
 	doc := ojson.NewDocString(jsonStr)
 	modified := false
 	for _, p := range paths {
+		parentPath := trimSuffix(p, ".const")
+		if isPropertyDefinition(parentPath) {
+			continue
+		}
 		val := doc.Get(p)
 		if !val.Exists() {
 			continue
 		}
-		enumPath := trimSuffix(p, ".const") + ".enum"
+		enumPath := joinPath(parentPath, "enum")
 		if !doc.Get(enumPath).Exists() {
 			if doc.Set(enumPath, []interface{}{val.Value()}) == nil {
 				modified = true
@@ -1413,41 +1686,132 @@ func convertConstToEnum(jsonStr string) string {
 	return jsonStr
 }
 
+type strippedEnumHint struct {
+	parentPath string
+	hint       string
+}
+
+const (
+	emptyStringEnumAllowedHint = `Empty string "" allowed`
+	emptyStringEnumOnlyHint    = `Allowed: ""`
+)
+
 // convertEnumValuesToStrings ensures all enum values use the string representation required by
-// Gemini's proto schema. The declared type remains independent: Antigravity uses it to choose the
-// emitted JSON type on both response and function-argument paths.
+// Gemini's proto schema and strips empty, whitespace-only, or null members that Google's Schema
+// validator rejects with "enum[N]: cannot be empty". The declared type remains independent:
+// Antigravity uses it to choose the emitted JSON type on both response and function-argument paths.
 func convertEnumValuesToStrings(jsonStr string, forceStringType bool) string {
+	updated, hints := convertEnumValuesToStringsAndCollectHints(jsonStr, forceStringType, false)
+	return applyStrippedEnumHints(updated, hints)
+}
+
+func convertEnumValuesToStringsAndCollectHints(jsonStr string, forceStringType, preserveNativeNullable bool) (string, []strippedEnumHint) {
 	paths := findPaths(jsonStr, "enum")
 	if len(paths) == 0 {
-		return jsonStr
+		return jsonStr, nil
 	}
 	doc := ojson.NewDocString(jsonStr)
 	modified := false
+	var hints []strippedEnumHint
 	for _, p := range paths {
+		parentPath := trimSuffix(p, ".enum")
+		if isPropertyDefinition(parentPath) {
+			continue
+		}
 		arr := doc.Get(p)
 		if !arr.IsArray() {
 			continue
 		}
 
-		var stringVals []string
-		for _, item := range arr.Array() {
-			stringVals = append(stringVals, item.String())
+		typePath := joinPath(parentPath, "type")
+		items := arr.Array()
+		if len(items) == 0 {
+			if forceStringType && doc.Get(typePath).String() != "string" {
+				if doc.Set(typePath, "string") == nil {
+					modified = true
+				}
+			}
+			continue
+		}
+
+		stringVals := make([]string, 0, len(items))
+		sawEmptyString := false
+		sawNull := false
+		for _, item := range items {
+			if item.Type == ojson.Null {
+				sawNull = true
+				continue
+			}
+			val := item.String()
+			if strings.TrimSpace(val) == "" {
+				sawEmptyString = true
+				continue
+			}
+			stringVals = append(stringVals, val)
+		}
+
+		if len(stringVals) == 0 {
+			if doc.Delete(p) == nil {
+				modified = true
+			}
+			if sawEmptyString {
+				if forceStringType || !doc.Get(typePath).Exists() {
+					if doc.Set(typePath, "string") == nil {
+						modified = true
+					}
+				}
+				hints = append(hints, strippedEnumHint{parentPath: parentPath, hint: emptyStringEnumOnlyHint})
+			} else if sawNull && !doc.Get(typePath).Exists() {
+				if doc.Set(typePath, "null") == nil {
+					modified = true
+				}
+			}
+			if sawNull {
+				if preserveNativeNullable {
+					if doc.Set(joinPath(parentPath, "nullable"), true) == nil {
+						modified = true
+					}
+				}
+				hints = append(hints, strippedEnumHint{parentPath: parentPath, hint: "(nullable)"})
+			}
+			continue
 		}
 
 		if doc.Set(p, stringVals) == nil {
 			modified = true
 		}
 		if forceStringType {
-			parentPath := trimSuffix(p, ".enum")
-			if doc.Set(joinPath(parentPath, "type"), "string") == nil {
+			if doc.Set(typePath, "string") == nil {
 				modified = true
 			}
 		}
+		if sawEmptyString {
+			hints = append(hints, strippedEnumHint{parentPath: parentPath, hint: emptyStringEnumAllowedHint})
+		}
+		if sawNull {
+			if preserveNativeNullable {
+				if doc.Set(joinPath(parentPath, "nullable"), true) == nil {
+					modified = true
+				}
+			}
+			hints = append(hints, strippedEnumHint{parentPath: parentPath, hint: "(nullable)"})
+		}
 	}
 	if modified {
-		return doc.String()
+		return doc.String(), hints
 	}
-	return jsonStr
+	return jsonStr, hints
+}
+
+func applyStrippedEnumHints(jsonStr string, hints []strippedEnumHint) string {
+	if len(hints) == 0 {
+		return jsonStr
+	}
+	doc := ojson.NewDocString(jsonStr)
+	for _, h := range hints {
+		appendHintDoc(doc, h.parentPath, h.hint)
+	}
+	return doc.String()
 }
 
 func addEnumHints(jsonStr string) string {
@@ -1458,6 +1822,10 @@ func addEnumHints(jsonStr string) string {
 	doc := ojson.NewDocString(jsonStr)
 	modified := false
 	for _, p := range paths {
+		parentPath := trimSuffix(p, ".enum")
+		if isPropertyDefinition(parentPath) {
+			continue
+		}
 		arr := doc.Get(p)
 		if !arr.IsArray() {
 			continue
@@ -1471,7 +1839,7 @@ func addEnumHints(jsonStr string) string {
 		for _, item := range items {
 			vals = append(vals, item.String())
 		}
-		appendHintDoc(doc, trimSuffix(p, ".enum"), "Allowed: "+strings.Join(vals, ", "))
+		appendHintDoc(doc, parentPath, "Allowed: "+strings.Join(vals, ", "))
 		modified = true
 	}
 	if modified {
@@ -1492,6 +1860,9 @@ func dropIgnoredEnumsToHints(jsonStr string, options jsonSchemaCleanOptions) str
 	modified := false
 	for _, path := range paths {
 		parentPath := trimSuffix(path, ".enum")
+		if isPropertyDefinition(parentPath) {
+			continue
+		}
 		shouldDrop := options.dropAllEnums || (options.dropBooleanEnums && doc.Get(joinPath(parentPath, "type")).String() == "boolean")
 		if !shouldDrop {
 			continue
@@ -1517,8 +1888,12 @@ func addAdditionalPropertiesHints(jsonStr string) string {
 	doc := ojson.NewDocString(jsonStr)
 	modified := false
 	for _, p := range paths {
+		parentPath := trimSuffix(p, ".additionalProperties")
+		if isPropertyDefinition(parentPath) {
+			continue
+		}
 		if doc.Get(p).Type == ojson.False {
-			appendHintDoc(doc, trimSuffix(p, ".additionalProperties"), "No extra properties allowed")
+			appendHintDoc(doc, parentPath, "No extra properties allowed")
 			modified = true
 		}
 	}
@@ -1534,104 +1909,128 @@ var numericSchemaConstraintKeywords = []string{
 	"minProperties", "maxProperties",
 }
 
-type numericConstraintEdit struct {
-	offset      int
-	end         int
-	replacement string
-}
-
 // NormalizeJSONSchemaNumericConstraints converts string-encoded integer values on JSON Schema
 // numeric constraint keywords (minLength, maxLength, minItems, maxItems, minProperties,
-// maxProperties) to JSON numbers. Google's Protobuf Schema format represents these int64
-// fields as strings, whereas standard JSON Schema carriers (such as parametersJsonSchema)
-// require numeric values.
+// maxProperties) to JSON numbers, and converts numeric Google Protobuf Schema.Type enum values
+// (1..7) on schema "type" keywords to standard lowercase JSON Schema type strings.
+// Google's Protobuf Schema wire/JSON format can emit int64 constraints as strings and enum
+// types as integers, whereas standard JSON Schema carriers (such as parametersJsonSchema)
+// require numeric constraints and string type names.
 func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
-	if !hasNumericSchemaConstraintKeyword(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasNumericSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
 		return jsonStr
 	}
 	root := ojson.Parse(jsonStr)
 	if !root.IsObject() {
 		return jsonStr
 	}
-	doc := root.Raw
-	root.Index = 0
-	var edits []numericConstraintEdit
-	collectNumericConstraintEdits(doc, root, &edits)
-	if len(edits) == 0 {
+	var doc *ojson.Doc
+	normalizeNumericSchemaNodeDoc(jsonStr, root, "", &doc)
+	if doc == nil {
 		return jsonStr
 	}
-	var sb strings.Builder
-	sb.Grow(len(doc))
-	cursor := 0
-	for _, edit := range edits {
-		if edit.offset < cursor || edit.end > len(doc) {
-			return jsonStr
-		}
-		sb.WriteString(doc[cursor:edit.offset])
-		sb.WriteString(edit.replacement)
-		cursor = edit.end
-	}
-	sb.WriteString(doc[cursor:])
-	return sb.String()
+	return doc.String()
 }
 
-func collectNumericConstraintEdits(doc string, node ojson.Result, edits *[]numericConstraintEdit) {
+func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string, doc **ojson.Doc) {
+	ensureDoc := func() *ojson.Doc {
+		if *doc == nil {
+			*doc = ojson.NewDocString(raw)
+		}
+		return *doc
+	}
+	walkJSONSchemaFields(node, prefix, func(key string, val ojson.Result, path string) {
+		switch key {
+		case "type":
+			if val.Type == ojson.Number {
+				if n, ok := parseSchemaNonNegativeInt(val.Raw); ok {
+					if typeName, okType := protoSchemaTypeName(n); okType {
+						_ = ensureDoc().Set(path, typeName)
+					}
+				}
+			}
+		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+			if val.Type == ojson.String {
+				if n, ok := parseSchemaNonNegativeInt(val.String()); ok {
+					_ = ensureDoc().Set(path, n)
+				}
+			}
+		}
+	})
+}
+
+func walkJSONSchemaFields(node ojson.Result, prefix string, visit func(string, ojson.Result, string)) {
 	if !node.IsObject() {
 		return
 	}
 	node.ForEach(func(key, val ojson.Result) bool {
-		keyStr := key.String()
-		switch keyStr {
-		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
-			if val.Type == ojson.String {
-				if n, ok := parseSchemaNonNegativeInt(val.String()); ok {
-					end := val.Index + len(val.Raw)
-					if val.Index >= 0 && end <= len(doc) && doc[val.Index:end] == val.Raw {
-						*edits = append(*edits, numericConstraintEdit{
-							offset:      val.Index,
-							end:         end,
-							replacement: strconv.FormatInt(n, 10),
-						})
-					}
-				}
-			}
+		name := key.String()
+		path := joinOJSONSetPath(prefix, name)
+		visit(name, val, path)
+		switch name {
 		case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
 			if val.IsObject() {
-				val.ForEach(func(_, propVal ojson.Result) bool {
-					if propVal.IsObject() {
-						collectNumericConstraintEdits(doc, propVal, edits)
-					}
-					return true
-				})
-			}
-		case "items":
-			if val.IsObject() {
-				collectNumericConstraintEdits(doc, val, edits)
-			} else if val.IsArray() {
-				val.ForEach(func(_, item ojson.Result) bool {
-					if item.IsObject() {
-						collectNumericConstraintEdits(doc, item, edits)
-					}
+				val.ForEach(func(propKey, propVal ojson.Result) bool {
+					walkJSONSchemaFields(propVal, joinOJSONSetPath(path, escapeOJSONSetPathKey(propKey.String())), visit)
 					return true
 				})
 			}
 		case "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
 			"if", "then", "else", "not", "contains", "propertyNames", "contentSchema":
-			if val.IsObject() {
-				collectNumericConstraintEdits(doc, val, edits)
-			}
-		case "prefixItems", "anyOf", "oneOf", "allOf":
-			if val.IsArray() {
+			walkJSONSchemaFields(val, path, visit)
+		case "items", "prefixItems", "anyOf", "oneOf", "allOf":
+			if name == "items" && val.IsObject() {
+				walkJSONSchemaFields(val, path, visit)
+			} else if val.IsArray() {
+				idx := 0
 				val.ForEach(func(_, item ojson.Result) bool {
-					if item.IsObject() {
-						collectNumericConstraintEdits(doc, item, edits)
-					}
+					walkJSONSchemaFields(item, joinOJSONSetPath(path, strconv.Itoa(idx)), visit)
+					idx++
 					return true
 				})
 			}
 		}
 		return true
 	})
+}
+
+func joinOJSONSetPath(prefix, segment string) string {
+	if prefix == "" {
+		return segment
+	}
+	return prefix + "." + segment
+}
+
+func escapeOJSONSetPathKey(key string) string {
+	if key == "" {
+		return key
+	}
+	needsEscape := key[0] == ':' || key[0] == '[' || key[0] == '{' || key[0] == '!'
+	if !needsEscape {
+		for i := 0; i < len(key); i++ {
+			switch key[i] {
+			case '.', '\\', '|', '#', '*', '?', '@':
+				needsEscape = true
+			}
+			if needsEscape {
+				break
+			}
+		}
+	}
+	if !needsEscape {
+		return key
+	}
+	var sb strings.Builder
+	sb.Grow(len(key) + 4)
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if (i == 0 && (b == ':' || b == '[' || b == '{' || b == '!')) ||
+			b == '.' || b == '\\' || b == '|' || b == '#' || b == '*' || b == '?' || b == '@' {
+			sb.WriteByte('\\')
+		}
+		sb.WriteByte(b)
+	}
+	return sb.String()
 }
 
 func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
@@ -1641,6 +2040,56 @@ func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
 		}
 	}
 	return false
+}
+
+func hasNumericSchemaTypeCandidate(jsonStr string) bool {
+	const token = `"type"`
+	search := jsonStr
+	for {
+		idx := strings.Index(search, token)
+		if idx < 0 {
+			return false
+		}
+		i := idx + len(token)
+		for i < len(search) && isJSONWhitespace(search[i]) {
+			i++
+		}
+		if i < len(search) && search[i] == ':' {
+			i++
+			for i < len(search) && isJSONWhitespace(search[i]) {
+				i++
+			}
+			if i < len(search) && search[i] >= '1' && search[i] <= '7' {
+				return true
+			}
+		}
+		search = search[idx+len(token):]
+	}
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func protoSchemaTypeName(n int64) (string, bool) {
+	switch n {
+	case 1:
+		return "string", true
+	case 2:
+		return "number", true
+	case 3:
+		return "integer", true
+	case 4:
+		return "boolean", true
+	case 5:
+		return "array", true
+	case 6:
+		return "object", true
+	case 7:
+		return "null", true
+	default:
+		return "", false
+	}
 }
 
 func parseSchemaNonNegativeInt(raw string) (int64, bool) {
@@ -1656,7 +2105,7 @@ func parseSchemaNonNegativeInt(raw string) (int64, bool) {
 
 var unsupportedConstraints = []string{
 	"minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum",
-	"pattern", "minItems", "maxItems", "uniqueItems", "contains", "format",
+	"pattern", "minItems", "maxItems", "minProperties", "maxProperties", "uniqueItems", "contains", "format",
 	"default", "examples", // Claude rejects these in VALIDATED mode
 }
 
@@ -2090,7 +2539,7 @@ func flattenAnyOfOneOf(jsonStr string, preserveOneOf, flattenMultiBranch bool) s
 			}
 		}
 
-		if len(allTypes) > 1 {
+		if len(candidateItems) > 1 && len(allTypes) > 1 {
 			hint := "Accepts: " + strings.Join(allTypes, " | ")
 			appendHintDoc(selectedDoc, "", hint)
 			selectedModified = true
@@ -2114,24 +2563,88 @@ func flattenAnyOfOneOf(jsonStr string, preserveOneOf, flattenMultiBranch bool) s
 func selectBest(items []ojson.Result) (bestIdx int, types []string) {
 	bestScore := -1
 	for i, item := range items {
-		t := item.Get("type").String()
+		typeVal := item.Get("type")
 		score := 0
+		var branchTypes []string
 
-		switch {
-		case t == "object" || item.Get("properties").Exists():
-			score, t = 3, orDefault(t, "object")
-		case t == "array" || item.Get("items").Exists():
-			score, t = 2, orDefault(t, "array")
-		case t != "" && t != "null":
-			score = 1
-		case t == "null":
-			score, t = 0, "null"
-		default:
-			score, t = 0, ""
+		if typeVal.IsArray() {
+			hasNull := false
+			var nonNullTypes []string
+			for _, elem := range typeVal.Array() {
+				if elem.Type != ojson.String {
+					continue
+				}
+				et := elem.String()
+				if et == "" {
+					continue
+				}
+				branchTypes = append(branchTypes, et)
+				if et == "null" {
+					hasNull = true
+				} else {
+					nonNullTypes = append(nonNullTypes, et)
+				}
+			}
+
+			// Score using the same single-type projection flattenTypeArrays will apply so
+			// a branch that flattens to a scalar does not outrank an object/array branch.
+			projectedType := ""
+			if len(nonNullTypes) > 0 {
+				if item.Get("items").Exists() && contains(nonNullTypes, "array") {
+					projectedType = "array"
+				} else if item.Get("properties").Exists() && contains(nonNullTypes, "object") {
+					projectedType = "object"
+				} else {
+					projectedType = nonNullTypes[0]
+				}
+			} else if hasNull {
+				projectedType = "null"
+			}
+
+			effectiveType := projectedType
+			if effectiveType == "" {
+				switch {
+				case item.Get("properties").Exists():
+					effectiveType = "object"
+					branchTypes = append(branchTypes, "object")
+				case item.Get("items").Exists():
+					effectiveType = "array"
+					branchTypes = append(branchTypes, "array")
+				}
+			}
+			switch {
+			case effectiveType == "object":
+				score = 3
+			case effectiveType == "array":
+				score = 2
+			case effectiveType != "" && effectiveType != "null":
+				score = 1
+			default:
+				score = 0
+			}
+		} else {
+			t := typeVal.String()
+			switch {
+			case t == "object" || item.Get("properties").Exists():
+				score, t = 3, orDefault(t, "object")
+			case t == "array" || item.Get("items").Exists():
+				score, t = 2, orDefault(t, "array")
+			case t != "" && t != "null":
+				score = 1
+			case t == "null":
+				score, t = 0, "null"
+			default:
+				score, t = 0, ""
+			}
+			if t != "" {
+				branchTypes = append(branchTypes, t)
+			}
 		}
 
-		if t != "" {
-			types = append(types, t)
+		for _, t := range branchTypes {
+			if !contains(types, t) {
+				types = append(types, t)
+			}
 		}
 		if score > bestScore {
 			bestScore, bestIdx = score, i
@@ -2179,6 +2692,8 @@ func flattenTypeArrays(jsonStr string, preserveNativeNullable bool) string {
 			} else {
 				firstType = nonNullTypes[0]
 			}
+		} else if hasNull {
+			firstType = "null"
 		}
 
 		_ = doc.Set(p, firstType)
@@ -2219,8 +2734,11 @@ func flattenTypeArrays(jsonStr string, preserveNativeNullable bool) string {
 
 		var filtered []string
 		for _, required := range req.Array() {
-			if !contains(fields, required.String()) {
-				filtered = append(filtered, required.String())
+			if required.Type != ojson.String {
+				continue
+			}
+			if !contains(fields, required.Str) {
+				filtered = append(filtered, required.Str)
 			}
 		}
 		if len(filtered) == 0 {
@@ -2362,15 +2880,24 @@ func cleanupRequiredFields(jsonStr string) string {
 			continue
 		}
 
-		var valid []string
-		for _, r := range req.Array() {
-			key := r.String()
+		reqItems := req.Array()
+		seen := make(map[string]struct{}, len(reqItems))
+		valid := make([]string, 0, len(reqItems))
+		for _, r := range reqItems {
+			if r.Type != ojson.String {
+				continue
+			}
+			key := r.Str
+			if _, exists := seen[key]; exists {
+				continue
+			}
 			if props.Get(escapeGJSONPathKey(key)).Exists() {
+				seen[key] = struct{}{}
 				valid = append(valid, key)
 			}
 		}
 
-		if len(valid) != len(req.Array()) {
+		if len(valid) != len(reqItems) {
 			if len(valid) == 0 {
 				_ = doc.Delete(p)
 			} else {
@@ -2401,7 +2928,7 @@ func addEmptySchemaPlaceholder(jsonStr string) string {
 	modified := false
 	for _, p := range paths {
 		typeVal := doc.Get(p)
-		if typeVal.String() != "object" {
+		if !strings.EqualFold(typeVal.String(), "object") {
 			continue
 		}
 
@@ -2645,7 +3172,7 @@ func orDefault(val, def string) string {
 }
 
 func escapeGJSONPathKey(key string) string {
-	if strings.IndexAny(key, ".*?") == -1 {
+	if strings.IndexAny(key, `\.*?`) == -1 {
 		return key
 	}
 	return gjsonPathKeyReplacer.Replace(key)
