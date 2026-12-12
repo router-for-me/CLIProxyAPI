@@ -257,7 +257,7 @@ func TestRoutingQuotaProofAcrossUsageUpdates(t *testing.T) {
 	}
 }
 
-func TestRoutingQuotaVerificationRetiresResetHistory(t *testing.T) {
+func TestRoutingQuotaVerificationRetiresEvidenceHistory(t *testing.T) {
 	for _, provider := range []string{"codex", "claude"} {
 		t.Run(provider, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -23,6 +23,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -391,6 +392,8 @@ type QuotaState struct {
 	routingVerifiedAt map[string]time.Time
 	// poolObservedAt timestamps each window/status component of the raw response.
 	poolObservedAt map[string]time.Time
+	// windowHistory retains original window evidence independently of scalar slots.
+	windowHistory map[string][]util.QuotaWindowEvidence
 	// codexDenialBasis preserves the original windows of a retained denial.
 	codexDenialBasis *RoutingQuotaSnapshot
 	// cooldownSignals retains rejected quota headers captured when the active
@@ -418,6 +421,7 @@ func (q QuotaState) Clone() QuotaState {
 	copyQuota.codexDenialBasis = q.codexDenialBasis.Clone()
 	copyQuota.Signals = maps.Clone(q.Signals)
 	copyQuota.poolObservedAt = maps.Clone(q.poolObservedAt)
+	copyQuota.windowHistory = cloneRoutingWindowHistory(q.windowHistory)
 	copyQuota.routingVerifiedAt = maps.Clone(q.routingVerifiedAt)
 	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota

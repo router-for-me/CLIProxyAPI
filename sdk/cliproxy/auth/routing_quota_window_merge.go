@@ -8,15 +8,13 @@ import (
 )
 
 type routingWindowChoice struct {
-	replace            bool
-	clearReset         bool
-	exhaustionAt       time.Time
-	resetAt            time.Time
-	resetObservedAt    time.Time
-	resetProofAt       time.Time
-	resetHistory       []util.QuotaResetObservation
-	windowStartedAt    time.Time
-	boundaryObservedAt time.Time
+	replace         bool
+	clearReset      bool
+	exhaustionAt    time.Time
+	resetAt         time.Time
+	resetObservedAt time.Time
+	evidenceHistory []util.QuotaWindowEvidence
+	windowStartedAt time.Time
 }
 
 // Usage and reset-only metadata keep separate receipts. Metadata cannot advance
@@ -38,50 +36,76 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 	}
 	// A fresh usage may inherit a reset received up to one evidence lifetime
 	// earlier. Keep two lifetimes so late fresh usage can reconstruct that seed.
-	choice.resetHistory = util.MergeQuotaResetHistory(latest, 2*routingQuotaMaxAge, routingWindowResetHistory(incoming), routingWindowResetHistory(previous))
-	if len(choice.resetHistory) == 0 {
+	choice.evidenceHistory = util.MergeQuotaWindowHistory(latest, 2*routingQuotaMaxAge, routingWindowHistory(incoming), routingWindowHistory(previous))
+	if len(choice.evidenceHistory) == 0 {
 		choice.clearReset = !winner.ResetAt.IsZero()
 		return choice
 	}
-	choice.resetObservedAt = choice.resetHistory[len(choice.resetHistory)-1].ObservedAt
 	if winner.RemainingFraction == nil && !winner.healthyStatus {
-		choice.resetAt = choice.resetHistory[len(choice.resetHistory)-1].ResetAt
-		choice.resetProofAt = choice.resetObservedAt
+		for _, o := range choice.evidenceHistory {
+			if !o.ResetAt.IsZero() {
+				choice.resetAt, choice.resetObservedAt = o.ResetAt, o.ObservedAt
+			}
+		}
+		choice.clearReset = choice.resetAt.IsZero() && !winner.ResetAt.IsZero()
 		return choice
 	}
-	var reset, proof, receipt time.Time
-	for _, o := range choice.resetHistory {
+	replayed := replayRoutingWindowHistory(choice.evidenceHistory, usageAt)
+	replayed.replace, replayed.exhaustionAt = choice.replace, choice.exhaustionAt
+	replayed.clearReset = replayed.resetAt.IsZero() && !winner.ResetAt.IsZero()
+	return replayed
+}
+
+// Replay metadata against an original receipt without replacing its usage.
+func replayRoutingWindowHistory(history []util.QuotaWindowEvidence, usageAt time.Time) routingWindowChoice {
+	choice := routingWindowChoice{evidenceHistory: history}
+	if len(history) == 0 {
+		return choice
+	}
+	var reset time.Time
+	for _, o := range choice.evidenceHistory {
+		if o.ResetAt.IsZero() {
+			continue
+		}
+		choice.resetObservedAt = o.ObservedAt
 		if !o.ObservedAt.After(usageAt) {
-			reset, proof, receipt = time.Time{}, o.ObservedAt, o.ObservedAt
+			reset = time.Time{}
 			if routingEvidenceWithinAge(o.ObservedAt, usageAt) && o.ResetAt.After(usageAt) {
 				reset = o.ResetAt
 			}
 			continue
 		}
-		if !reset.IsZero() && !o.ObservedAt.Before(reset) {
-			choice.windowStartedAt, choice.boundaryObservedAt = reset, receipt
-			proof = o.ObservedAt
-		} else if reset.IsZero() {
-			proof = o.ObservedAt
+		if !reset.IsZero() && !o.ObservedAt.Before(reset) && choice.windowStartedAt.IsZero() {
+			choice.windowStartedAt = reset
 		}
-		reset, receipt = time.Time{}, o.ObservedAt
+		reset = time.Time{}
 		if o.ResetAt.After(usageAt) {
 			reset = o.ResetAt
 		}
 	}
-	choice.resetAt, choice.resetProofAt = reset, proof
-	choice.clearReset = reset.IsZero() && !winner.ResetAt.IsZero()
+	choice.resetAt = reset
 	return choice
 }
 
-func routingWindowResetHistory(w RoutingQuotaWindow) []util.QuotaResetObservation {
-	if len(w.resetHistory) > 0 {
-		return w.resetHistory
+func routingWindowHistory(w RoutingQuotaWindow) []util.QuotaWindowEvidence {
+	if len(w.evidenceHistory) > 0 {
+		return w.evidenceHistory
 	}
-	if !w.ResetAt.IsZero() {
-		return []util.QuotaResetObservation{{ObservedAt: routingWindowResetReceipt(w), ResetAt: w.ResetAt}}
+	var out []util.QuotaWindowEvidence
+	usage := util.QuotaWindowEvidence{ObservedAt: w.observedAt, PeriodSeconds: w.PeriodSeconds, HealthyStatus: w.healthyStatus}
+	if w.RemainingFraction != nil {
+		usage.HasUsage, usage.RemainingFraction = true, *w.RemainingFraction
 	}
-	return nil
+	if routingWindowResetReceipt(w).Equal(w.observedAt) {
+		usage.ResetAt = w.ResetAt
+	}
+	if usage.HasUsage || usage.HealthyStatus || usage.PeriodSeconds > 0 || !usage.ResetAt.IsZero() {
+		out = append(out, usage)
+	}
+	if !w.ResetAt.IsZero() && !routingWindowResetReceipt(w).Equal(w.observedAt) {
+		out = append(out, util.QuotaWindowEvidence{ObservedAt: routingWindowResetReceipt(w), ResetAt: w.ResetAt})
+	}
+	return util.MergeQuotaWindowHistory(routingWindowMetadataAt(w), 2*routingQuotaMaxAge, out)
 }
 
 func routingWindowMetadataAt(w RoutingQuotaWindow) time.Time {
@@ -89,6 +113,11 @@ func routingWindowMetadataAt(w RoutingQuotaWindow) time.Time {
 	for _, candidate := range []time.Time{w.observedAt, w.durationObservedAt} {
 		if candidate.After(at) {
 			at = candidate
+		}
+	}
+	for _, o := range w.evidenceHistory {
+		if o.ObservedAt.After(at) {
+			at = o.ObservedAt
 		}
 	}
 	return at
@@ -144,8 +173,8 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 	if choice.replace {
 		winner, loser = incoming, previous
 	}
-	winner.windowStartedAt, winner.boundaryObservedAt = choice.windowStartedAt, choice.boundaryObservedAt
-	winner.resetHistory = choice.resetHistory
+	winner.windowStartedAt = choice.windowStartedAt
+	winner.evidenceHistory = choice.evidenceHistory
 	if loser.durationObservedAt.After(winner.durationObservedAt) {
 		winner.durationObservedAt = loser.durationObservedAt
 	}
@@ -153,14 +182,12 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 	if choice.clearReset {
 		winner.ResetAt = time.Time{}
 		winner.resetObservedAt = choice.resetObservedAt
-		winner.resetProofAt = time.Time{}
-		winner.resetHistory = choice.resetHistory
+		winner.evidenceHistory = choice.evidenceHistory
 	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
 		winner.resetObservedAt = choice.resetObservedAt
-		winner.resetProofAt = choice.resetProofAt
-		winner.resetHistory = choice.resetHistory
+		winner.evidenceHistory = choice.evidenceHistory
 	}
 	if choice.exhaustionAt.After(winner.observedAt) {
 		zero := 0.0
@@ -188,7 +215,7 @@ func routingQuotaWindowAt(q QuotaState, component string) time.Time {
 	return at
 }
 
-// Replace only this window's signals and proof receipts. Provider adapters
+// Replace only this window's signals and original evidence. Provider adapters
 // choose the evidence and encode reset metadata; storage has no vendor rules.
 func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exhaustionAt time.Time, matches func(string) bool) {
 	if q.Signals == nil {
@@ -209,10 +236,9 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	}
 	at := routingQuotaComponentAt(src, component)
 	q.poolObservedAt[component] = at
-	q.recordRoutingResetHistory(component, routingQuotaResetHistory(src, component))
+	q.recordRoutingWindowHistory(component, routingQuotaWindowHistory(src, component))
 	q.poolObservedAt[component+"Window-Boundary"] = src.poolObservedAt[component+"Window-Boundary"]
-	q.poolObservedAt[component+"Window-Boundary-Receipt"] = src.poolObservedAt[component+"Window-Boundary-Receipt"]
-	for _, name := range []string{"Reset", "Reset-Proof", "Duration"} {
+	for _, name := range []string{"Reset", "Duration"} {
 		q.poolObservedAt[component+name+"-Receipt"] = routingQuotaMetadataReceipt(src, component, name)
 	}
 	delete(q.poolObservedAt, component+"Exhaustion-Receipt")
@@ -240,17 +266,7 @@ func routingQuotaMetadataReceipt(q QuotaState, component, name string) time.Time
 	if at, ok := q.poolObservedAt[component+name+"-Receipt"]; ok {
 		return at
 	}
-	if name == "Reset-Proof" {
-		return routingQuotaMetadataReceipt(q, component, "Reset")
-	}
 	return routingQuotaComponentAt(q, component)
-}
-
-func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
-	if !w.resetProofAt.IsZero() {
-		return w.resetProofAt
-	}
-	return routingWindowResetReceipt(w)
 }
 
 func routingWindowResetReceipt(w RoutingQuotaWindow) time.Time {
@@ -272,7 +288,7 @@ func retainRoutingWindowState(dst *QuotaState, src *QuotaState, component string
 	if choice.replace {
 		target = src
 	}
-	if choice.windowStartedAt.Equal(target.poolObservedAt[component+"Window-Boundary"]) && choice.boundaryObservedAt.Equal(target.poolObservedAt[component+"Window-Boundary-Receipt"]) && slices.EqualFunc(routingQuotaResetHistory(*target, component), choice.resetHistory, util.QuotaResetObservation.Equal) {
+	if choice.windowStartedAt.Equal(target.poolObservedAt[component+"Window-Boundary"]) && slices.EqualFunc(routingQuotaWindowHistory(*target, component), choice.evidenceHistory, util.QuotaWindowEvidence.Equal) {
 		return false
 	}
 	if target == src {
@@ -281,9 +297,8 @@ func retainRoutingWindowState(dst *QuotaState, src *QuotaState, component string
 	if target.poolObservedAt == nil {
 		target.poolObservedAt = make(map[string]time.Time)
 	}
-	target.recordRoutingResetHistory(component, choice.resetHistory)
+	target.recordRoutingWindowHistory(component, choice.evidenceHistory)
 	target.poolObservedAt[component+"Window-Boundary"] = choice.windowStartedAt
-	target.poolObservedAt[component+"Window-Boundary-Receipt"] = choice.boundaryObservedAt
 	return true
 }
 
@@ -302,6 +317,5 @@ func clearRoutingWindowReset(dst *QuotaState, src *QuotaState, component string,
 		delete(target.Signals, component+suffix)
 	}
 	target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
-	target.recordRoutingMetadataReceipt(component, "Reset-Proof", time.Time{})
 	return true
 }

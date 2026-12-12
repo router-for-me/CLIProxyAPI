@@ -14,12 +14,9 @@ import (
 
 // QuotaWindowObservation is an original atomic frame, never synthesized usage.
 type QuotaWindowObservation struct {
-	Headers            http.Header
-	ObservedAt         time.Time
-	ResetProofAt       time.Time
-	ResetHistory       []util.QuotaResetObservation
-	WindowStartedAt    time.Time
-	BoundaryObservedAt time.Time
+	Headers         http.Header
+	ObservedAt      time.Time
+	EvidenceHistory []util.QuotaWindowEvidence
 }
 
 // Keep original usage, duration, reset, and the reset preceding retained usage,
@@ -28,6 +25,7 @@ type QuotaWindowObservation struct {
 type quotaWindowHistory struct {
 	usage, duration, reset, usageReset *QuotaWindowObservation
 	denial                             *quotaWindowHistory
+	evidence                           []util.QuotaWindowEvidence
 }
 
 func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.Time) {
@@ -76,6 +74,18 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 		if value := h.headers.Get(pool + "Limit-Name"); value != "" && len(value) <= 512 {
 			frame.Headers.Set(pool+"Limit-Name", value)
 		}
+		event := util.QuotaWindowEvidence{ObservedAt: at, ResetAt: quotaFrameResetAt(frame, prefix), HasUsage: hasUsage}
+		if hasUsage {
+			event.RemainingFraction = 1 - math.Min(used, 100)/100
+		}
+		if hasDuration {
+			event.PeriodSeconds = minutes * 60
+		}
+		latest := at
+		if len(previous.evidence) > 0 && previous.evidence[len(previous.evidence)-1].ObservedAt.After(latest) {
+			latest = previous.evidence[len(previous.evidence)-1].ObservedAt
+		}
+		previous.evidence = util.MergeQuotaWindowHistory(latest, 90*time.Minute, previous.evidence, []util.QuotaWindowEvidence{event})
 		newer := func(old *QuotaWindowObservation) bool { return old == nil || !at.Before(old.ObservedAt) }
 		if hasUsage && newer(previous.usage) {
 			previous.usageReset = previous.reset
@@ -85,7 +95,6 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 			previous.duration = frame
 		}
 		if hasReset && newer(previous.reset) {
-			foldQuotaResetFrame(frame, previous.reset, previous.usage, prefix, hasUsage)
 			previous.reset = frame
 			if previous.usage == frame {
 				previous.usageReset = frame
@@ -97,40 +106,13 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 				basis.duration = frame
 			}
 			if hasReset && newer(basis.reset) {
-				correction := *frame
-				foldQuotaResetFrame(&correction, basis.reset, basis.usage, prefix, false)
-				basis.reset = &correction
+				basis.reset = frame
 			}
 			previous.denial = &basis
 		}
 		h.quotaWindows[prefix] = previous
 	}
 	h.recordQuotaStatuses(headers, at)
-}
-
-// Denial metadata follows the same reset timeline without replacing its usage.
-func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix string, hasUsage bool) {
-	at := frame.ObservedAt
-	frame.ResetProofAt = at
-	frame.ResetHistory = []util.QuotaResetObservation{{ObservedAt: at, ResetAt: quotaFrameResetAt(frame, prefix)}}
-	frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
-	if old != nil {
-		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
-		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
-		frame.ResetHistory = util.MergeQuotaResetHistory(at, 90*time.Minute, old.ResetHistory, frame.ResetHistory)
-		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || !old.ResetProofAt.Before(usage.ObservedAt)) {
-			frame.ResetProofAt = old.ResetProofAt
-			if frame.ResetProofAt.IsZero() {
-				frame.ResetProofAt = old.ObservedAt
-			}
-		}
-		if !oldReset.IsZero() && !oldReset.After(at) && nextReset.After(oldReset) && oldReset.After(frame.WindowStartedAt) {
-			frame.WindowStartedAt, frame.BoundaryObservedAt = oldReset, old.ObservedAt
-		}
-		if frame.ResetProofAt.Before(frame.WindowStartedAt) && at.After(frame.BoundaryObservedAt) {
-			frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
-		}
-	}
 }
 
 func quotaFrameResetAt(frame *QuotaWindowObservation, prefix string) time.Time {
@@ -217,12 +199,12 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 	defer holder.mu.RUnlock()
 	out := make([]QuotaWindowObservation, 0, len(holder.quotaWindows)*8+len(holder.quotaStatuses))
 	seen := make(map[*QuotaWindowObservation]bool)
-	appendFrame := func(frame *QuotaWindowObservation) {
+	appendFrame := func(frame *QuotaWindowObservation, evidence []util.QuotaWindowEvidence) {
 		if frame != nil && !seen[frame] {
 			seen[frame] = true
 			copy := *frame
 			copy.Headers = cloneHTTPHeader(frame.Headers)
-			copy.ResetHistory = append([]util.QuotaResetObservation(nil), frame.ResetHistory...)
+			copy.EvidenceHistory = append([]util.QuotaWindowEvidence(nil), evidence...)
 			out = append(out, copy)
 		}
 	}
@@ -230,13 +212,13 @@ func GetQuotaWindowObservations(ctx context.Context) []QuotaWindowObservation {
 		for _, history := range []*quotaWindowHistory{&window, window.denial} {
 			if history != nil {
 				for _, frame := range []*QuotaWindowObservation{history.usageReset, history.usage, history.duration, history.reset} {
-					appendFrame(frame)
+					appendFrame(frame, window.evidence)
 				}
 			}
 		}
 	}
 	for _, frame := range holder.quotaStatuses {
-		appendFrame(frame)
+		appendFrame(frame, nil)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].ObservedAt.Before(out[j].ObservedAt) })
 	return out

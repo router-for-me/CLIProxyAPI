@@ -16,7 +16,7 @@ var claudeRoutingWindows = []struct {
 
 func claudeRoutingWindow(q QuotaState, name string, period int64) (RoutingQuotaWindow, bool) {
 	prefix := "Anthropic-Ratelimit-Unified-" + name + "-"
-	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), resetProofAt: routingQuotaMetadataReceipt(q, prefix, "Reset-Proof"), resetHistory: routingQuotaResetHistory(q, prefix), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"], boundaryObservedAt: q.poolObservedAt[prefix+"Window-Boundary-Receipt"]}
+	w := RoutingQuotaWindow{Name: name, PeriodSeconds: period, observedAt: routingQuotaWindowAt(q, prefix), resetObservedAt: routingQuotaMetadataReceipt(q, prefix, "Reset"), evidenceHistory: routingQuotaWindowHistory(q, prefix), windowStartedAt: q.poolObservedAt[prefix+"Window-Boundary"]}
 	if reset, ok := util.ParseQuotaResetTimestamp(q.Signals[prefix+"Reset"]); ok {
 		w.ResetAt = reset
 	}
@@ -43,6 +43,7 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 		if !present || incoming.observedAt.IsZero() || !resetAt.IsZero() && !incoming.observedAt.After(resetAt) {
 			continue
 		}
+		incoming.evidenceHistory = routingHistoryAfter(incoming.evidenceHistory, resetAt)
 		previous, exists := claudeRoutingWindow(dst, window.name, window.seconds)
 		prefix := "Anthropic-Ratelimit-Unified-" + window.name + "-"
 		exhaustionAt := src.poolObservedAt[prefix+"Exhaustion-Receipt"]
@@ -57,7 +58,6 @@ func mergeClaudeRoutingObservation(dst, src QuotaState, resetAt time.Time) (Quot
 			}
 			target.Signals[prefix+"Reset"] = choice.resetAt.Format(time.RFC3339Nano)
 			target.recordRoutingMetadataReceipt(prefix, "Reset", choice.resetObservedAt)
-			target.recordRoutingMetadataReceipt(prefix, "Reset-Proof", choice.resetProofAt)
 			changed = true
 		}
 		if !choice.replace {

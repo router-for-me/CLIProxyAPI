@@ -75,7 +75,7 @@ func sameRoutingScopes(a, b QuotaState) bool {
 	}
 	for key, scope := range a.routingScopes {
 		other, ok := b.routingScopes[key]
-		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) || !maps.EqualFunc(scope.poolObservedAt, other.poolObservedAt, time.Time.Equal) {
+		if !ok || !scope.ObservedAt.Equal(other.ObservedAt) || scope.observationModel != other.observationModel || scope.observationRouteModel != other.observationRouteModel || !maps.Equal(scope.Signals, other.Signals) || !maps.EqualFunc(scope.poolObservedAt, other.poolObservedAt, time.Time.Equal) || !sameRoutingWindowHistory(scope, other) {
 			return false
 		}
 	}

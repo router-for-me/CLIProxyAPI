@@ -65,12 +65,9 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 	}
 	q.Signals = maps.Clone(q.Signals)
 	q.poolObservedAt = maps.Clone(q.poolObservedAt)
+	q.windowHistory = cloneRoutingWindowHistory(q.windowHistory)
 	retireHistory := func(component string) {
-		history := routingQuotaResetHistory(q, component)
-		for len(history) > 0 && !history[0].ObservedAt.After(at) {
-			history = history[1:]
-		}
-		q.recordRoutingResetHistory(component, history)
+		q.recordRoutingWindowHistory(component, routingHistoryAfter(routingQuotaWindowHistory(q, component), at))
 	}
 	if strings.EqualFold(auth.Provider, "codex") {
 		for field := range q.Signals {
@@ -82,6 +79,7 @@ func nativeRoutingQuotaAfterVerify(auth *Auth, q QuotaState, model string, root 
 		for _, name := range []string{"Primary-", "Secondary-"} {
 			retireHistory(prefix + name)
 		}
+		q.codexDenialBasis = codexDenialBasisAfterVerify(q.codexDenialBasis, at)
 	} else if strings.EqualFold(auth.Provider, "devin") {
 		if !q.ObservedAt.After(at) {
 			for field := range q.Signals {
