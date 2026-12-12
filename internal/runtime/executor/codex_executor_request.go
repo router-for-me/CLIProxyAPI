@@ -83,6 +83,13 @@ func shouldPreserveFullCodexOpenAIInclude(ctx context.Context, auth *cliproxyaut
 	return !helps.IsChatGPTCodexBackendBaseURL(baseURL)
 }
 
+// shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
+// upstream is the ChatGPT Codex backend, which expects input_audio content
+// parts to use a sibling audio_url data URL instead of a nested input_audio object.
+func shouldNormalizeCodexInputAudioToDataURL(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
+	return !shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, headers)
+}
+
 // normalizeCodexOutputBudgetDoc raises small positive integer output budgets to the
 // Codex minimum. It judges the translated payload (max_output_tokens) rather than the
 // client payload so every source format and budget field (max_tokens,
