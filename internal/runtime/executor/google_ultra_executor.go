@@ -728,8 +728,15 @@ func googleUltraInteractionsEventType(payload []byte) string {
 }
 
 func isGoogleUltraInteractionsTerminalEvent(payload []byte) bool {
-	eventType := googleUltraInteractionsEventType(payload)
-	return eventType == "interaction.completed" || eventType == "interaction.complete"
+	if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+		return true
+	}
+	switch googleUltraInteractionsEventType(payload) {
+	case "interaction.completed", "interaction.complete", "interaction.done",
+		"interaction.incomplete", "interaction.failed", "interaction.cancelled", "interaction.canceled":
+		return true
+	}
+	return false
 }
 
 func normalizeGoogleUltraInteractionsEventPayload(payload []byte) []byte {
@@ -751,7 +758,12 @@ func normalizeGoogleUltraInteractionsEventPayload(payload []byte) []byte {
 }
 
 func googleUltraStreamErrorHTTPStatus(code string) int {
-	switch strings.ToUpper(strings.TrimSpace(code)) {
+	code = strings.TrimSpace(code)
+	// The Interactions API reports numeric codes as strings (e.g. "429").
+	if status, errParse := strconv.Atoi(code); errParse == nil && status >= 400 && status <= 599 {
+		return status
+	}
+	switch strings.ToUpper(code) {
 	case "UNAVAILABLE":
 		return http.StatusServiceUnavailable
 	case "DEADLINE_EXCEEDED":
@@ -771,7 +783,13 @@ func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 	if len(payload) == 0 || payload[0] != '{' {
 		return nil
 	}
-	if errObj := ojson.GetBytesNoCopy(payload, "error"); errObj.Exists() && errObj.IsObject() {
+	// Upstream failures arrive either nested under interaction.error (the shape used by the
+	// Interactions translators) or as a top-level error object.
+	for _, path := range [...]string{"interaction.error", "error"} {
+		errObj := ojson.GetBytesNoCopy(payload, path)
+		if !errObj.Exists() || !errObj.IsObject() {
+			continue
+		}
 		code := strings.TrimSpace(errObj.Get("code").String())
 		if code == "" {
 			code = strings.TrimSpace(errObj.Get("status").String())
@@ -790,7 +808,7 @@ func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 		status = strings.TrimSpace(ojson.GetBytesNoCopy(payload, "status").String())
 	}
 	if status != "" && status != "completed" && status != "requires_action" && status != "incomplete" {
-		return statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("Google Interactions API completed with status: %s", status)}
+		return statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("Google Interactions API terminated with status: %s", status)}
 	}
 	return nil
 }
@@ -814,8 +832,16 @@ func checkGoogleUltraInteractionsStreamError(payload []byte) error {
 		}
 		return statusErr{code: googleUltraStreamErrorHTTPStatus(code), msg: msg}
 	}
-	if eventType == "interaction.completed" || eventType == "interaction.complete" {
+	switch eventType {
+	case "interaction.completed", "interaction.complete", "interaction.done", "interaction.incomplete":
 		return checkGoogleUltraInteractionsResponseStatus(payload)
+	case "interaction.failed", "interaction.cancelled", "interaction.canceled":
+		if errStatus := checkGoogleUltraInteractionsResponseStatus(payload); errStatus != nil {
+			return errStatus
+		}
+		// A failure event without any error or status field must still be reported,
+		// otherwise the attempt is booked as successful.
+		return statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("Google Interactions interaction %s", strings.TrimPrefix(eventType, "interaction."))}
 	}
 	return nil
 }
