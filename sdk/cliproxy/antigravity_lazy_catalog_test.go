@@ -15,6 +15,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -1427,6 +1428,204 @@ func TestAntigravityLazyCatalogWarmHitRetriesFailedPersistenceWithoutModelReplac
 		}
 		if probes.Load() != 1 {
 			t.Fatalf("probes = %d, want 1", probes.Load())
+		}
+	})
+}
+
+func TestAntigravityLazyCatalogHydratesPersistedCatalogOnStartup(t *testing.T) {
+	newPersistedAuth := func(t *testing.T, s *Service, id, endpoint string, tokenExpiry, hintsExpiry time.Time, refreshToken string) *coreauth.Auth {
+		t.Helper()
+		acc := antigravityTestAuth(id, endpoint)
+		acc.Metadata["expired"] = tokenExpiry.UTC().Format(time.RFC3339)
+		if refreshToken != "" {
+			acc.Metadata["refresh_token"] = refreshToken
+		} else {
+			delete(acc.Metadata, "refresh_token")
+		}
+		proxyURL := antigravityModelFetchProxyURLWithConfig(acc, s.cfg)
+		userAgent := resolveAntigravityModelUserAgent(acc, s.cfg)
+		aicodeMode := resolveAntigravityAICodeModeWithConfig(s.cfg)
+		routeFP := antigravityCapabilityRouteFingerprintWithAICode(acc, proxyURL, userAgent, aicodeMode)
+		grantFP := coreauth.AntigravityAuthGrantFingerprint(acc)
+		projectID, _ := acc.Metadata["project_id"].(string)
+		effectiveEP := effectiveAntigravityV1InternalEndpoint(acc)
+		persisted := buildPersistedAntigravityCapabilityHintsValue(projectID, effectiveEP, antigravityModelCapabilityHints{
+			ModelIDs: map[string]struct{}{
+				"gemini-4-neon-medium":   {},
+				"claude-opus-5-5-medium": {},
+			},
+			unavailableModelIDs: map[string]struct{}{
+				"gemini-4-neon-deprecated-disabled": {},
+			},
+			deprecatedModelReroutes: map[string]string{
+				"gemini-4-neon-deprecated-disabled": "gemini-4-neon-medium",
+				"gemini-4-neon-deprecated-active":   "gemini-4-neon-medium",
+			},
+			catalogModels: map[string]sdkauth.AntigravityCatalogModel{
+				"gemini-4-neon-medium": {
+					DisplayName:      "Gemini 4 Neon (Medium)",
+					InputTokenLimit:  1048576,
+					OutputTokenLimit: 65536,
+				},
+				"claude-opus-5-5-medium": {
+					DisplayName:      "Claude Opus 5.5 (Medium)",
+					InputTokenLimit:  200000,
+					OutputTokenLimit: 64000,
+				},
+			},
+			updatedAt:        hintsExpiry.Add(-time.Hour),
+			expiresAt:        hintsExpiry,
+			routeFingerprint: routeFP,
+			grantFingerprint: grantFP,
+		})
+		acc.Metadata[antigravityPersistedHintsMetaKey] = persisted
+		return acc
+	}
+
+	t.Run("valid_token_hydrates_dynamic_models_and_aliases_with_zero_probes", func(t *testing.T) {
+		resetAntigravityCapabilityCache()
+		t.Cleanup(resetAntigravityCapabilityCache)
+
+		var probes atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probes.Add(1)
+			http.Error(w, "unexpected network probe", http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		cfg := &config.Config{}
+		cfg.Antigravity.RefreshMode = "lazy"
+		cfg.OAuthModelAlias = map[string][]config.OAuthModelAlias{
+			"antigravity": {
+				{Name: "gemini-4-neon-medium", Alias: "gemini-4-neon", Fork: true},
+			},
+		}
+		mgr := coreauth.NewManager(nil, nil, nil)
+		mgr.SetConfig(cfg)
+		s := &Service{cfg: cfg, coreManager: mgr}
+
+		now := time.Now()
+		acc := newPersistedAuth(t, s, t.Name(), server.URL, now.Add(time.Hour), now.Add(2*time.Hour), "rt-valid")
+		regAcc, errReg := mgr.Register(t.Context(), acc)
+		if errReg != nil {
+			t.Fatal(errReg)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(regAcc.ID) })
+
+		s.registerModelsForAuth(t.Context(), regAcc)
+		s.WaitAntigravityProbes()
+
+		for _, modelID := range []string{"gemini-4-neon-medium", "gemini-4-neon", "claude-opus-5-5-medium", "gemini-4-neon-deprecated-active"} {
+			if !GlobalModelRegistry().ClientSupportsModel(regAcc.ID, modelID) {
+				t.Fatalf("expected startup hydration to register %q without probes", modelID)
+			}
+		}
+		if GlobalModelRegistry().ClientSupportsModel(regAcc.ID, "gemini-4-neon-deprecated-disabled") {
+			t.Fatal("unavailable deprecated model leaked into registry after persisted catalog hydration")
+		}
+		if probes.Load() != 0 {
+			t.Fatalf("probes = %d, want 0", probes.Load())
+		}
+	})
+
+	t.Run("expired_token_refreshable_hydrates_on_startup_with_zero_probes", func(t *testing.T) {
+		resetAntigravityCapabilityCache()
+		t.Cleanup(resetAntigravityCapabilityCache)
+
+		var probes atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			probes.Add(1)
+			http.Error(w, "unexpected network probe", http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		cfg := &config.Config{}
+		cfg.Antigravity.RefreshMode = "lazy"
+		mgr := coreauth.NewManager(nil, nil, nil)
+		mgr.SetConfig(cfg)
+		s := &Service{cfg: cfg, coreManager: mgr}
+
+		now := time.Now()
+		acc := newPersistedAuth(t, s, t.Name(), server.URL, now.Add(-30*time.Minute), now.Add(2*time.Hour), "rt-expired-access")
+		regAcc, errReg := mgr.Register(t.Context(), acc)
+		if errReg != nil {
+			t.Fatal(errReg)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(regAcc.ID) })
+
+		s.registerModelsForAuth(t.Context(), regAcc)
+		s.WaitAntigravityProbes()
+
+		for _, modelID := range []string{"gemini-4-neon-medium", "claude-opus-5-5-medium"} {
+			if !GlobalModelRegistry().ClientSupportsModel(regAcc.ID, modelID) {
+				t.Fatalf("expected expired-token lazy startup hydration to register %q", modelID)
+			}
+		}
+		if probes.Load() != 0 {
+			t.Fatalf("probes = %d, want 0", probes.Load())
+		}
+	})
+
+	t.Run("errored_or_expired_hints_register_nothing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*coreauth.Auth, time.Time)
+		}{
+			{
+				name: "missing_refresh_token_with_expired_access",
+				mutate: func(a *coreauth.Auth, now time.Time) {
+					a.Metadata["expired"] = now.Add(-30 * time.Minute).UTC().Format(time.RFC3339)
+					delete(a.Metadata, "refresh_token")
+				},
+			},
+			{
+				name: "requires_sign_in",
+				mutate: func(a *coreauth.Auth, now time.Time) {
+					a.RequiresSignIn = true
+				},
+			},
+			{
+				name: "status_error_with_expired_access",
+				mutate: func(a *coreauth.Auth, now time.Time) {
+					a.Metadata["expired"] = now.Add(-30 * time.Minute).UTC().Format(time.RFC3339)
+					a.Status = coreauth.StatusError
+				},
+			},
+			{
+				name: "expired_hints",
+				mutate: func(a *coreauth.Auth, now time.Time) {
+					if m, ok := a.Metadata[antigravityPersistedHintsMetaKey].(map[string]any); ok {
+						m["expires_at"] = now.Add(-time.Minute).UTC().Format(time.RFC3339)
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetAntigravityCapabilityCache()
+				t.Cleanup(resetAntigravityCapabilityCache)
+
+				cfg := &config.Config{}
+				cfg.Antigravity.RefreshMode = "lazy"
+				mgr := coreauth.NewManager(nil, nil, nil)
+				mgr.SetConfig(cfg)
+				s := &Service{cfg: cfg, coreManager: mgr}
+
+				now := time.Now()
+				acc := newPersistedAuth(t, s, t.Name(), "https://daily-cloudcode-pa.googleapis.com", now.Add(time.Hour), now.Add(2*time.Hour), "rt-neg")
+				tc.mutate(acc, now)
+				regAcc, errReg := mgr.Register(t.Context(), acc)
+				if errReg != nil {
+					t.Fatal(errReg)
+				}
+				t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(regAcc.ID) })
+
+				s.registerModelsForAuth(t.Context(), regAcc)
+				s.WaitAntigravityProbes()
+
+				if GlobalModelRegistry().ClientSupportsModel(regAcc.ID, "gemini-4-neon-medium") {
+					t.Fatalf("case %s unexpectedly registered gemini-4-neon-medium", tc.name)
+				}
+			})
 		}
 	})
 }
