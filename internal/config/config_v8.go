@@ -404,6 +404,9 @@ func isAllowedV8GroupField(provider, field string) bool {
 	if sharedKeyFields[field] {
 		return true
 	}
+	if provider == "vertex" && field == "stream-function-call-arguments" {
+		return true
+	}
 	if (provider == "gemini" || provider == "interactions") && field == "allow-vertex-signatures" {
 		return true
 	}
