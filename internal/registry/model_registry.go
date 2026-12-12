@@ -191,6 +191,15 @@ type ModelRegistration struct {
 	// SuspendedClientDeadlines records optional expiry deadlines for suspended clients.
 	// Clients without an entry (or with a zero deadline) stay suspended until resumed.
 	SuspendedClientDeadlines map[string]time.Time
+	// listedClients counts the active client bindings whose model info is not
+	// unlisted, keyed by client ID. Listing visibility is derived from this map,
+	// so it does not depend on which registration wrote Info last.
+	listedClients map[string]int
+	// listedCount is the number of listed client bindings for this model.
+	listedCount int
+	// listedInfoSource is the cached smallest listed client ID. Empty while a
+	// source has to be re-derived, so batch removals never rescan per model.
+	listedInfoSource string
 }
 
 // ModelRegistryHook provides optional callbacks for external integrations to track model list changes.
@@ -812,6 +821,17 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 			hasWebSearch := model.SupportsWebSearch || r.hasClientSupportingWebSearchLocked(id, "", clientID)
 			reg.Info = cloneModelInfo(model)
 			reg.Info.SupportsWebSearch = hasWebSearch
+			if _, isAdded := addedSet[id]; !isAdded {
+				oldClientInfo := r.clientModelInfos[clientID][id]
+				oldUnlisted := oldClientInfo != nil && oldClientInfo.Unlisted
+				switch {
+				case oldUnlisted == model.Unlisted:
+				case model.Unlisted:
+					r.dropListedBindingLocked(reg, clientID)
+				default:
+					r.addListedBindingLocked(reg, clientID, model)
+				}
+			}
 			if provider != "" {
 				if reg.InfoByProvider == nil {
 					reg.InfoByProvider = make(map[string]*ModelInfo)
@@ -877,6 +897,107 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 	misc.LogCredentialSeparator()
 }
 
+// addListedBindingLocked records one listed binding for clientID and keeps the
+// cached source at the smallest listed client ID.
+func (r *ModelRegistry) addListedBindingLocked(reg *ModelRegistration, clientID string, model *ModelInfo) {
+	if reg == nil || model == nil || model.Unlisted {
+		return
+	}
+	if reg.listedClients == nil {
+		reg.listedClients = make(map[string]int)
+	}
+	reg.listedClients[clientID]++
+	reg.listedCount++
+	if reg.listedInfoSource == "" || clientID < reg.listedInfoSource {
+		reg.listedInfoSource = clientID
+	}
+}
+
+// dropListedBindingLocked removes one listed binding. When the cached source
+// disappears the source is invalidated and re-derived lazily, so a batch of
+// removals does not rescan every model.
+func (r *ModelRegistry) dropListedBindingLocked(reg *ModelRegistration, clientID string) {
+	if reg == nil {
+		return
+	}
+	if reg.listedClients != nil {
+		if count := reg.listedClients[clientID]; count > 1 {
+			reg.listedClients[clientID] = count - 1
+		} else {
+			delete(reg.listedClients, clientID)
+		}
+	}
+	if reg.listedCount > 0 {
+		reg.listedCount--
+	}
+	if reg.listedCount <= 0 {
+		reg.listedCount = 0
+		reg.listedClients = nil
+		reg.listedInfoSource = ""
+		return
+	}
+	if reg.listedInfoSource == clientID {
+		reg.listedInfoSource = ""
+	}
+}
+
+// listedSourceForLocked returns the smallest listed client for the model. The
+// cached source is used while it is still valid; otherwise it is re-derived and,
+// when cache is true (write lock held), stored back.
+func (r *ModelRegistry) listedSourceForLocked(reg *ModelRegistration, modelID string, cache bool) string {
+	if reg == nil || reg.listedCount <= 0 {
+		return ""
+	}
+	if source := reg.listedInfoSource; source != "" {
+		if info := r.clientModelInfos[source][modelID]; info != nil && !info.Unlisted {
+			return source
+		}
+	}
+	best := ""
+	for clientID, count := range reg.listedClients {
+		if count <= 0 || (best != "" && clientID >= best) {
+			continue
+		}
+		infos := r.clientModelInfos[clientID]
+		if infos == nil {
+			continue
+		}
+		info := infos[modelID]
+		if info == nil || info.Unlisted {
+			continue
+		}
+		best = clientID
+	}
+	if cache && best != "" {
+		reg.listedInfoSource = best
+	}
+	return best
+}
+
+// catalogModelInfoLocked returns the catalog projection for a listed model,
+// combining the listed client's metadata with the aggregate capability flags.
+// Availability is aggregated over every client that provides the model (listed
+// or not); this projection only decides whether the model is advertised, so a
+// suspended listed credential next to a healthy unlisted one keeps the model
+// visible, matching how the model stays routable.
+// The caller must hold at least the read lock; cache must be false unless the
+// write lock is held.
+func (r *ModelRegistry) catalogModelInfoLocked(reg *ModelRegistration, modelID string, cache bool) *ModelInfo {
+	source := r.listedSourceForLocked(reg, modelID, cache)
+	if source == "" {
+		return nil
+	}
+	info := r.clientModelInfos[source][modelID]
+	if info == nil {
+		return nil
+	}
+	out := cloneModelInfo(info)
+	if reg.Info != nil {
+		out.SupportsWebSearch = reg.Info.SupportsWebSearch
+	}
+	return out
+}
+
 func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *ModelInfo, now time.Time, excludeClientID string) {
 	if model == nil || modelID == "" {
 		return
@@ -905,6 +1026,9 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 			existing.InfoByProvider[provider] = cloneModelInfo(model)
 			existing.InfoByProvider[provider].SupportsWebSearch = hasProvWebSearch
 		}
+		if !model.Unlisted {
+			r.addListedBindingLocked(existing, excludeClientID, model)
+		}
 		log.Debugf("Incremented count for model %s, now %d clients", modelID, existing.Count)
 		return
 	}
@@ -917,6 +1041,9 @@ func (r *ModelRegistry) addModelRegistration(modelID, provider string, model *Mo
 		QuotaExceededClients:     make(map[string]*time.Time),
 		SuspendedClients:         make(map[string]string),
 		SuspendedClientDeadlines: make(map[string]time.Time),
+	}
+	if !model.Unlisted {
+		r.addListedBindingLocked(registration, excludeClientID, model)
 	}
 	if provider != "" {
 		registration.Providers = map[string]int{provider: 1}
@@ -931,6 +1058,9 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 	registration, exists := r.models[modelID]
 	if !exists {
 		return
+	}
+	if info := r.clientModelInfos[clientID][modelID]; info != nil && !info.Unlisted {
+		r.dropListedBindingLocked(registration, clientID)
 	}
 	registration.Count--
 	registration.LastUpdated = now
@@ -1070,6 +1200,9 @@ func (r *ModelRegistry) unregisterClientInternal(clientID string) {
 	now := r.now()
 	for _, modelID := range models {
 		if registration, isExists := r.models[modelID]; isExists {
+			if info := r.clientModelInfos[clientID][modelID]; info != nil && !info.Unlisted {
+				r.dropListedBindingLocked(registration, clientID)
+			}
 			registration.Count--
 			registration.LastUpdated = now
 
@@ -1814,12 +1947,16 @@ func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
 	defer r.mutex.RUnlock()
 
 	result := make([]*ModelInfo, 0, len(r.models))
-	for _, registration := range r.models {
+	for modelID, registration := range r.models {
 		available, _ := modelRegistrationAvailability(registration, now)
-		if !available || registration == nil || registration.Info == nil || registration.Info.Unlisted {
+		if !available || registration == nil {
 			continue
 		}
-		result = append(result, cloneModelInfo(registration.Info))
+		info := r.catalogModelInfoLocked(registration, modelID, false)
+		if info == nil {
+			continue
+		}
+		result = append(result, info)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		return strings.TrimSpace(result[i].ID) < strings.TrimSpace(result[j].ID)
@@ -1831,16 +1968,20 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 	models := make([]map[string]any, 0, len(r.models))
 	var expiresAt time.Time
 
-	for _, registration := range r.models {
+	for modelID, registration := range r.models {
 		available, registrationExpiresAt := modelRegistrationAvailability(registration, now)
 		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
 			expiresAt = registrationExpiresAt
 		}
-		if !available || registration == nil || (registration.Info != nil && registration.Info.Unlisted) {
+		if !available || registration == nil {
+			continue
+		}
+		info := r.catalogModelInfoLocked(registration, modelID, true)
+		if info == nil {
 			continue
 		}
 
-		model := r.convertModelToMap(registration.Info, handlerType)
+		model := r.convertModelToMap(info, handlerType)
 		if model != nil {
 			models = append(models, model)
 		}
@@ -1887,6 +2028,10 @@ func cloneModelMapValue(value any) any {
 }
 
 // GetAvailableModelsByProvider returns models available for the given provider identifier.
+// Unlike the catalog listings it deliberately keeps unlisted models: this is
+// routing and administrative inventory (the management model-definitions
+// fallback reads it), so visibility filtering happens at the catalog output
+// boundary instead.
 // Parameters:
 //   - provider: Provider identifier (e.g., "codex", "gemini", "antigravity")
 //
