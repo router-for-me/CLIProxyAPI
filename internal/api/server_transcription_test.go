@@ -236,6 +236,91 @@ func TestAudioTranscriptionCompatibleProvider(t *testing.T) {
 	}
 }
 
+func TestAudioTranscriptionRejectsTruncatedChat(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case transcriptionPath:
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"content":"partial speech"}}]}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+	s := newTestServer(t)
+	provider := executor.NewOpenAICompatExecutor("openai-compatible-mimo", &config.Config{})
+	registerTranscriptionProvider(
+		t,
+		s,
+		provider,
+		"limited-asr",
+		upstream.URL+"/v1",
+		"upstream-key",
+	)
+	for _, format := range []string{"json", "text"} {
+		t.Run(format, func(t *testing.T) {
+			fields := url.Values{"model": {"limited-asr"}, "response_format": {format}}
+			w := httptest.NewRecorder()
+			req := transcriptionRequest(
+				t,
+				fields,
+				"clip.wav",
+				"audio",
+			)
+			s.engine.ServeHTTP(w, req)
+			body := ojson.ParseBytes(w.Body.Bytes())
+			if w.Code != http.StatusBadGateway || body.Get("error.type").String() != "server_error" ||
+				!strings.Contains(body.Get("error.message").String(), "truncated") ||
+				strings.Contains(w.Body.String(), "partial speech") {
+				t.Fatalf("got %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestAudioTranscriptionGeminiInteractions(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		audio := ojson.GetBytesNoCopy(data, "input.0.content.1")
+		if r.URL.Path != "/v1beta/interactions" || audio.Get("type").String() != "audio" ||
+			audio.Get("mime_type").String() != "audio/wav" ||
+			audio.Get("data").String() != base64.StdEncoding.EncodeToString([]byte("audio")) {
+			t.Errorf("unexpected Interactions request: %s %s", r.URL.Path, data)
+		}
+		_, _ = io.WriteString(w, `{"id":"i1","status":"completed","steps":[
+			{"type":"model_output","content":[{"type":"text","text":"bonjour"}]}
+		]}`)
+	}))
+	defer upstream.Close()
+	s := newTestServer(t)
+	provider := executor.NewGeminiInteractionsExecutor(&config.Config{})
+	registerTranscriptionProvider(
+		t,
+		s,
+		provider,
+		"interactions-asr",
+		upstream.URL,
+		"upstream-key",
+	)
+	w := httptest.NewRecorder()
+	req := transcriptionRequest(
+		t,
+		url.Values{"model": {"interactions-asr"}},
+		"clip.wav",
+		"audio",
+	)
+	s.engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != `{"text":"bonjour"}` {
+		t.Fatalf("got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestAudioTranscriptionGemini(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

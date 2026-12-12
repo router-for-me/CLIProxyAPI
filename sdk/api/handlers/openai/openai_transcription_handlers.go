@@ -102,7 +102,12 @@ func (h *OpenAIAPIHandler) AudioTranscriptions(c *gin.Context) {
 
 func transcriptionResponse(body []byte, format, nativeFormat string) ([]byte, string, error) {
 	if choices := ojson.GetBytesNoCopy(body, "choices"); choices.IsArray() {
-		text := choices.Get("0.message.content")
+		choice := choices.Get("0")
+		switch strings.ToLower(choice.Get("finish_reason").String()) {
+		case "length", "max_tokens", "max_output_tokens":
+			return nil, "", errors.New("transcription truncated by the upstream model's output token limit")
+		}
+		text := choice.Get("message.content")
 		if text.Type != ojson.String {
 			return nil, "", errors.New("chat response did not contain a transcript")
 		}
