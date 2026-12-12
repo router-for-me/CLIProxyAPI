@@ -1078,6 +1078,18 @@ func (claudeEntitlementError) IsCredentialScoped() bool {
 	return false
 }
 
+// claudeModelRouteError marks a 401 whose body reports an unknown model ID rather
+// than a rejected credential. Anthropic-compatible upstreams such as Kimi keep
+// error.type "authentication_error" for it, so the generic pipeline would read the
+// response as an invalid key. The auth manager must neither rotate nor cool down on it.
+type claudeModelRouteError struct {
+	statusErr
+}
+
+func (claudeModelRouteError) IsRequestScoped() bool {
+	return true
+}
+
 type claudeRateLimitError struct {
 	statusErr
 	credentialScoped bool
@@ -1146,6 +1158,9 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 		retryAfter = helps.ParseClaudeRateLimitResetForError(headers, body, time.Now())
 	}
 	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
+	if statusCode == http.StatusUnauthorized && claudeBodyIndicatesModelRouteError(body) {
+		return claudeModelRouteError{err}
+	}
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
 			return &claudeRateLimitError{
@@ -1177,6 +1192,25 @@ func claudeBodyIndicatesFastModeCredits(body []byte) bool {
 	return strings.Contains(message, "fast request rejected") ||
 		(strings.Contains(message, "fast") &&
 			(strings.Contains(message, "usage credits") || strings.Contains(message, "credits are required")))
+}
+
+// claudeBodyIndicatesModelRouteError matches the 401 Kimi's Anthropic-compatible
+// endpoint returns for an unknown model ID. Its error.type is "authentication_error",
+// the same as for a rejected key, so only the message can tell the two apart. The
+// parsed error object and all three routing phrases are required: an empty, malformed
+// or partial body may still be a genuine credential failure.
+func claudeBodyIndicatesModelRouteError(body []byte) bool {
+	if !ojson.ValidBytes(body) {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(body)
+	if root.Get("type").String() != "error" || !root.Get("error").IsObject() {
+		return false
+	}
+	message := strings.ToLower(strings.TrimSpace(root.Get("error.message").String()))
+	return strings.Contains(message, "model id does not exist") &&
+		strings.Contains(message, "recognized as") &&
+		strings.Contains(message, "set model id as")
 }
 
 // claudeRequestedBetas collects every beta the caller asked for, from the
