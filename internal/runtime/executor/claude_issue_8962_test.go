@@ -646,8 +646,10 @@ func TestClaudeExecutor_CallerSystemAsReminder_PreservesCacheControlWithoutTTLAn
 						if got := reminder.Get("cache_control.type").String(); got != "ephemeral" {
 							t.Fatalf("%s reminder cache_control.type = %q, want ephemeral: %s", tc.name, got, reminder.Raw)
 						}
-						if got := reminder.Get("cache_control.scope").String(); got != "global" {
-							t.Fatalf("%s reminder cache_control.scope = %q, want global: %s", tc.name, got, reminder.Raw)
+						// The cloak's unscoped identity breakpoint precedes the reminder, so a
+						// global scope here would be rejected by Anthropic with a 400.
+						if got := reminder.Get("cache_control.scope").String(); got != "" {
+							t.Fatalf("%s reminder cache_control.scope = %q, want none after the cloak breakpoint: %s", tc.name, got, reminder.Raw)
 						}
 					})
 				}
@@ -756,8 +758,8 @@ func TestClaudeExecutor_CallerSystemAsReminder_PreservesCacheControlWithoutTTLAn
 				if len(content) != 3 {
 					t.Fatalf("messages.0.content len = %d, want 3 (deduplicated): %s", len(content), string(body))
 				}
-				if got := content[1].Get("cache_control.scope").String(); got != "global" {
-					t.Fatalf("merged reminder cache_control.scope = %q, want global: %s", got, content[1].Raw)
+				if got := content[1].Get("cache_control.scope").String(); got != "" {
+					t.Fatalf("merged reminder cache_control.scope = %q, want none after the cloak breakpoint: %s", got, content[1].Raw)
 				}
 			})
 		}
@@ -789,8 +791,8 @@ func TestClaudeExecutor_CallerSystemAsReminder_PreservesCacheControlWithoutTTLAn
 				if len(content) != 4 {
 					t.Fatalf("messages.0.content len = %d, want 4 (separate reminder on conflict): %s", len(content), string(body))
 				}
-				if got := content[1].Get("cache_control.scope").String(); got != "global" {
-					t.Fatalf("inserted reminder cache_control.scope = %q, want global: %s", got, content[1].Raw)
+				if got := content[1].Get("cache_control.scope").String(); got != "" {
+					t.Fatalf("inserted reminder cache_control.scope = %q, want none after the cloak breakpoint: %s", got, content[1].Raw)
 				}
 				if got := content[2].Get("cache_control.ttl").String(); got != "5m" {
 					t.Fatalf("existing reminder cache_control.ttl = %q, want 5m preserved: %s", got, content[2].Raw)
