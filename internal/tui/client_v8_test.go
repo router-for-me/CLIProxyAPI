@@ -266,6 +266,98 @@ func TestClient_V8OAuthStartPrefersSharedEndpoint(t *testing.T) {
 	}
 }
 
+// readBody returns the request body as a string.
+func readBody(t *testing.T, r *http.Request) string {
+	t.Helper()
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatalf("read request body: %v", err)
+	}
+	return string(data)
+}
+
+// TestClient_EnterpriseOAuthStartPostsOptionsInBody verifies the enterprise
+// login sends its options in the POST body, never in the URL.
+func TestClient_EnterpriseOAuthStartPostsOptionsInBody(t *testing.T) {
+	var gotMethod, gotPath, gotQuery, gotContentType string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotQuery = r.Method, r.URL.Path, r.URL.RawQuery
+		gotContentType = r.Header.Get("Content-Type")
+		if err := json.Unmarshal([]byte(readBody(t, r)), &gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		writeJSON(t, w, map[string]any{"url": "https://x", "state": "s"})
+	}))
+	defer srv.Close()
+
+	data, err := NewClientWithBaseURL(srv.URL, "secret").StartAntigravityEnterpriseOAuthFlow("  acme-gemini-prod ")
+	if err != nil {
+		t.Fatalf("StartAntigravityEnterpriseOAuthFlow: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v8/management/oauth/auth-url" {
+		t.Fatalf("request = %s %s, want POST /v8/management/oauth/auth-url", gotMethod, gotPath)
+	}
+	if gotQuery != "" {
+		t.Fatalf("query = %q, want the options kept out of the URL", gotQuery)
+	}
+	if !strings.HasPrefix(gotContentType, "application/json") {
+		t.Fatalf("content type = %q, want JSON", gotContentType)
+	}
+	want := map[string]any{
+		"provider":   "antigravity",
+		"is_webui":   true,
+		"auth_mode":  "business_licensed_enterprise",
+		"project_id": "acme-gemini-prod",
+	}
+	for key, value := range want {
+		if gotBody[key] != value {
+			t.Fatalf("body[%q] = %v, want %v", key, gotBody[key], value)
+		}
+	}
+	if len(gotBody) != len(want) {
+		t.Fatalf("body = %v, want only %v", gotBody, want)
+	}
+	if getString(data, "state") != "s" {
+		t.Fatalf("state = %q, want s", getString(data, "state"))
+	}
+}
+
+// TestClient_EnterpriseOAuthStartErrors verifies a rejected enterprise login
+// surfaces the server's reason, and that a server without the v8 endpoint is
+// never downgraded to the v0 consumer login.
+func TestClient_EnterpriseOAuthStartErrors(t *testing.T) {
+	t.Run("rejected options", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(t, w, map[string]any{"error": "invalid project_id"})
+		}))
+		defer srv.Close()
+		_, err := NewClientWithBaseURL(srv.URL, "secret").StartAntigravityEnterpriseOAuthFlow("Bad Project")
+		if err == nil || !strings.Contains(err.Error(), "invalid project_id") {
+			t.Fatalf("err = %v, want the server's reason", err)
+		}
+	})
+
+	t.Run("server without the v8 endpoint", func(t *testing.T) {
+		var v0Requests int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/") {
+				atomic.AddInt32(&v0Requests, 1)
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+		_, err := NewClientWithBaseURL(srv.URL, "secret").StartAntigravityEnterpriseOAuthFlow("acme-gemini-prod")
+		if err == nil || !strings.Contains(err.Error(), "does not support enterprise login") {
+			t.Fatalf("err = %v, want an unsupported-server error", err)
+		}
+		if got := atomic.LoadInt32(&v0Requests); got != 0 {
+			t.Fatalf("v0 requests = %d, want no fallback to the consumer login", got)
+		}
+	})
+}
+
 // TestClient_V8MissingNodeWrites verifies that an absent config node is treated
 // as an empty value on the v8 contract (not a missing route), so the TUI can
 // create the first access.api-keys entry and reads empty provider lists.
