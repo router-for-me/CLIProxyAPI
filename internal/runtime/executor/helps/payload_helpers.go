@@ -228,6 +228,12 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 		return touched, false
 	}
 	mutated := false
+	if isCodexTargetExecutor(targetExecutor) {
+		switch strings.ToLower(strings.TrimSpace(protocol)) {
+		case sdktranslator.FormatCodex.String(), sdktranslator.FormatOpenAIResponse.String():
+			mutated = normalizeCodexInputAudioDoc(doc, root)
+		}
+	}
 	model = strings.TrimSpace(model)
 	var rules config.PayloadConfig
 	var hasPayloadRules bool
