@@ -425,6 +425,8 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 type CodexConfig struct {
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
 	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
+	// ForceHTTP1 restricts ChatGPT Codex HTTP/SSE requests to HTTP/1.1.
+	ForceHTTP1 bool `yaml:"force-http1" json:"force-http1"`
 	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
 	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// UpstreamRequestCompressionMinBytes defaults to 1024 when zero or negative.
