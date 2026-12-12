@@ -887,9 +887,7 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
 		}
 		if errToken != nil {
-			if !v8Login {
-				log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
-			}
+			log.Errorf("Failed to exchange token: %s", redactSessionProxyInString(errToken.Error(), sessionProxyURL))
 			SetOAuthSessionError(state, "Failed to exchange token")
 			return
 		}
