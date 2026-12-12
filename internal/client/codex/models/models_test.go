@@ -703,6 +703,48 @@ func TestSanitizeCodexClientReasoningMetadataPreservesEmptyArray(t *testing.T) {
 	}
 }
 
+func TestSanitizeCodexClientReasoningMetadataPersistentLevel(t *testing.T) {
+	tests := []struct {
+		name        string
+		version     string
+		wantEfforts []string
+		wantDefault string
+	}{
+		{name: "client with persistent", version: "0.151.0", wantEfforts: []string{"high", "max", "ultra", "persistent"}, wantDefault: "persistent"},
+		{name: "client before persistent", version: "0.150.9", wantEfforts: []string{"high", "max", "ultra"}, wantDefault: "high"},
+		{name: "legacy client", version: "0.143.9", wantEfforts: []string{"high"}, wantDefault: "high"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := map[string]any{
+				"supported_reasoning_levels": []any{
+					map[string]any{"effort": "high"},
+					map[string]any{"effort": "max"},
+					map[string]any{"effort": "ultra"},
+					map[string]any{"effort": "persistent"},
+				},
+				"default_reasoning_level": "persistent",
+			}
+			sanitizeCodexClientReasoningMetadata(entry, tt.version)
+
+			rawLevels, ok := entry["supported_reasoning_levels"].([]any)
+			if !ok || len(rawLevels) != len(tt.wantEfforts) {
+				t.Fatalf("supported_reasoning_levels = %#v, want %v", entry["supported_reasoning_levels"], tt.wantEfforts)
+			}
+			for index, want := range tt.wantEfforts {
+				level, ok := rawLevels[index].(map[string]any)
+				if !ok || stringModelValue(level, "effort") != want {
+					t.Fatalf("supported_reasoning_levels[%d] = %#v, want %q", index, rawLevels[index], want)
+				}
+			}
+			if got := stringModelValue(entry, "default_reasoning_level"); got != tt.wantDefault {
+				t.Fatalf("default_reasoning_level = %q, want %q", got, tt.wantDefault)
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_PrefixedRouteInheritsCanonicalTemplate(t *testing.T) {
 	resp := BuildResponseForClient([]map[string]any{{
 		"id": "1/gpt-6-astra",

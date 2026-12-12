@@ -37,14 +37,15 @@ var (
 )
 
 var codexClientAllowedReasoningLevels = map[string]struct{}{
-	"none":    {},
-	"minimal": {},
-	"low":     {},
-	"medium":  {},
-	"high":    {},
-	"xhigh":   {},
-	"max":     {},
-	"ultra":   {},
+	"none":       {},
+	"minimal":    {},
+	"low":        {},
+	"medium":     {},
+	"high":       {},
+	"xhigh":      {},
+	"max":        {},
+	"ultra":      {},
+	"persistent": {},
 }
 
 var codexClientLegacyAllowedReasoningLevels = map[string]struct{}{
@@ -915,6 +916,10 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 	if _, ok := codexClientAllowedReasoningLevels[level]; !ok {
 		return ""
 	}
+	// Codex CLI added the "persistent" level in 0.151.0.
+	if level == "persistent" && !codexClientVersionAtLeast(clientVersion, "0.151.0") {
+		return ""
+	}
 	return level
 }
 
@@ -922,11 +927,17 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 // extended reasoning effort levels ("max" and "ultra"), which require Codex CLI >= 0.144.0.
 // If the version is empty or unparseable, it returns true to preserve modern features.
 func supportsExtendedReasoningLevels(clientVersion string) bool {
+	return codexClientVersionAtLeast(clientVersion, "0.144.0")
+}
+
+// codexClientVersionAtLeast reports whether clientVersion is at least minVersion.
+// If the version is empty or unparseable, it returns true to preserve modern features.
+func codexClientVersionAtLeast(clientVersion, minVersion string) bool {
 	clientVersion = strings.TrimSpace(clientVersion)
 	if clientVersion == "" {
 		return true
 	}
-	cmp, ok := compareDottedVersions(clientVersion, "0.144.0")
+	cmp, ok := compareDottedVersions(clientVersion, minVersion)
 	if !ok {
 		return true
 	}
