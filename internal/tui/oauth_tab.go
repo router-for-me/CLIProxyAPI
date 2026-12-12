@@ -29,6 +29,7 @@ var oauthProviders = []oauthProvider{
 	{"Kimi (kimi.ai)", "kimi-ai-auth-url", "🟫", true, false},
 	{"xAI", "xai-auth-url", "⬛", true, false},
 	{"Meta", "meta-auth-url", "🔵", true, false},
+	{"Google AI Ultra", "google-ultra-auth-url", "🔷", false, false},
 }
 
 // oauthTabModel handles OAuth login flows.

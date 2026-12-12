@@ -162,6 +162,10 @@ type ClaudeCloakDefaults struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+	// CallerSystemAsReminder places cloaked caller system prompts inside the first user message
+	// as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	// This keeps the first-turn prefix stable for prompt caching across turns 1 and 2.
+	CallerSystemAsReminder bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
@@ -247,6 +251,19 @@ type SensitivePatternRule struct {
 
 	// Replacement is the substitution string (empty string deletes matches).
 	Replacement string `yaml:"replacement" json:"replacement"`
+}
+
+// GoogleUltraConfig configures provider-wide Google AI Ultra OAuth credentials and client attribution.
+// Google AI Ultra login and inference remain disabled until client-id, client-secret, and client-version are all set.
+type GoogleUltraConfig struct {
+	// ClientID is the Google OAuth client ID configured by the user for Google AI Ultra sign-in.
+	ClientID string `yaml:"client-id,omitempty" json:"client-id,omitempty"`
+
+	// ClientSecret is the Google OAuth client secret configured by the user for Google AI Ultra sign-in.
+	ClientSecret string `yaml:"client-secret,omitempty" json:"client-secret,omitempty"`
+
+	// ClientVersion is the client attribution version sent in x-goog-api-client and User-Agent headers.
+	ClientVersion string `yaml:"client-version,omitempty" json:"client-version,omitempty"`
 }
 
 // DevinConfig configures provider-wide Devin request behavior.
@@ -356,6 +373,29 @@ type AntigravityConnectionPoolConfig struct {
 	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
 
 	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential.
+	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
+	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
+// MetaConfig configures provider-wide Meta (Muse Code) request behavior.
+type MetaConfig struct {
+	// ConnectionPool controls upstream HTTP/1.1 connection pooling across all Meta OAuth
+	// and meta-api-key credentials, matching the official Muse Code CLI transport.
+	ConnectionPool MetaConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+}
+
+// MetaConnectionPoolConfig controls upstream HTTP/1.1 keep-alive connection pooling
+// for Meta credentials, matching official Muse Code CLI (ALPN=[http/1.1], HTTP/1.1).
+type MetaConnectionPoolConfig struct {
+	// Enabled controls whether upstream connection pooling is active for all Meta credentials.
+	// Defaults to false (short-lived HTTP/1.1 connections). Set to true to enable credential-scoped pooling.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// IdleConnTimeout specifies how long an idle connection stays in the pool before expiring.
+	// Defaults to "60s" (10s safety margin below Meta edge's observed ~70s idle disconnect).
+	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
+
+	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential lane.
 	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
 	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
 }
@@ -1022,6 +1062,11 @@ type CloakConfig struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Overrides upstream.claude.cloak.cache-ttl for this credential.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+
+	// CallerSystemAsReminder optionally overrides upstream.claude.cloak.caller-system-as-reminder
+	// for this credential. When true, cloaked caller system prompts are prepended to the first user
+	// message as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	CallerSystemAsReminder *bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,

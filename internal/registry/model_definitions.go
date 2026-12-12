@@ -44,6 +44,7 @@ type staticModelsJSON struct {
 	XAI         []*ModelInfo `json:"xai"`
 	Devin       []*ModelInfo `json:"devin"`
 	Meta        []*ModelInfo `json:"meta"`
+	GoogleUltra []*ModelInfo `json:"google-ultra"`
 }
 
 // GetClaudeModels returns the standard Claude model definitions.
@@ -604,6 +605,8 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 		return devinModelDefinitions()
 	case "meta", "muse":
 		return data.Meta
+	case "google-ultra":
+		return GetGoogleUltraModels()
 	default:
 		return nil
 	}
@@ -648,6 +651,131 @@ func GetMetaModels() []*ModelInfo {
 	return cloneModelInfos(getModels().Meta)
 }
 
+// GetGoogleUltraModels returns the Google AI Ultra plan release model definitions.
+// Plan tokens cannot call models.list; if a remote models.json omits google-ultra,
+// this falls back to the built-in release catalog.
+func GetGoogleUltraModels() []*ModelInfo {
+	if models := getModels().GoogleUltra; len(models) > 0 {
+		return cloneModelInfos(models)
+	}
+	return defaultGoogleUltraModels()
+}
+
+func defaultGoogleUltraModels() []*ModelInfo {
+	return []*ModelInfo{
+		{
+			ID:                  "gemini-4-hydrogen",
+			Object:              "model",
+			OwnedBy:             "google",
+			Type:                "google-ultra",
+			DisplayName:         "Gemini 4 Hydrogen",
+			Name:                "models/gemini-4-hydrogen",
+			Version:             "4.0",
+			Description:         "Gemini 4 Hydrogen (Google AI Ultra plan)",
+			ContextLength:       1048576,
+			InputTokenLimit:     1048576,
+			OutputTokenLimit:    65536,
+			MaxCompletionTokens: 65536,
+			Thinking: &ThinkingSupport{
+				Min:            128,
+				Max:            65535,
+				DynamicAllowed: true,
+				Levels:         []string{"low", "medium", "high", "xhigh"},
+			},
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+		},
+		{
+			ID:                  "gemini-4-neon",
+			Object:              "model",
+			OwnedBy:             "google",
+			Type:                "google-ultra",
+			DisplayName:         "Gemini 4 Neon",
+			Name:                "models/gemini-4-neon",
+			Version:             "4.0",
+			Description:         "Gemini 4 Neon (Google AI Ultra plan)",
+			ContextLength:       1048576,
+			InputTokenLimit:     1048576,
+			OutputTokenLimit:    65536,
+			MaxCompletionTokens: 65536,
+			Thinking: &ThinkingSupport{
+				Min:            128,
+				Max:            65535,
+				DynamicAllowed: true,
+				Levels:         []string{"low", "medium", "high", "xhigh"},
+			},
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+		},
+		{
+			ID:                  "gemini-4-carbon",
+			Object:              "model",
+			OwnedBy:             "google",
+			Type:                "google-ultra",
+			DisplayName:         "Gemini 4 Carbon",
+			Name:                "models/gemini-4-carbon",
+			Version:             "4.0",
+			Description:         "Gemini 4 Carbon (Google AI Ultra plan)",
+			ContextLength:       1048576,
+			InputTokenLimit:     1048576,
+			OutputTokenLimit:    65536,
+			MaxCompletionTokens: 65536,
+			Thinking: &ThinkingSupport{
+				Min:            128,
+				Max:            65535,
+				DynamicAllowed: true,
+				Levels:         []string{"low", "medium", "high"},
+			},
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+		},
+		{
+			ID:                  "gemini-3.5-flash-lite",
+			Object:              "model",
+			OwnedBy:             "google",
+			Type:                "google-ultra",
+			DisplayName:         "Gemini 3.5 Flash Lite",
+			Name:                "models/gemini-3.5-flash-lite",
+			Version:             "3.5",
+			Description:         "Gemini 3.5 Flash Lite (Google AI Ultra plan)",
+			ContextLength:       1048576,
+			InputTokenLimit:     1048576,
+			OutputTokenLimit:    65536,
+			MaxCompletionTokens: 65536,
+			Thinking: &ThinkingSupport{
+				Min:            128,
+				Max:            32768,
+				DynamicAllowed: true,
+				Levels:         []string{"minimal", "low", "medium", "high"},
+			},
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+		},
+		{
+			ID:                  "gemini-flash-lite-latest",
+			Object:              "model",
+			OwnedBy:             "google",
+			Type:                "google-ultra",
+			DisplayName:         "Gemini Flash-Lite Latest",
+			Name:                "models/gemini-flash-lite-latest",
+			Version:             "3.5",
+			Description:         "Gemini Flash-Lite Latest (Google AI Ultra plan)",
+			ContextLength:       1048576,
+			InputTokenLimit:     1048576,
+			OutputTokenLimit:    65536,
+			MaxCompletionTokens: 65536,
+			Thinking: &ThinkingSupport{
+				Min:            128,
+				Max:            32768,
+				DynamicAllowed: true,
+				Levels:         []string{"minimal", "low", "medium", "high"},
+			},
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+		},
+	}
+}
+
 // LookupStaticModelInfo searches all static model definitions for a model by ID.
 // Returns nil if no matching model is found.
 func LookupStaticModelInfo(modelID string) *ModelInfo {
@@ -680,6 +808,7 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 		data.XAI,
 		data.Meta,
 		data.Copilot,
+		data.GoogleUltra,
 		// Keep the existing lookup order for bare IDs shared with independent catalogs.
 		additionalCatalog,
 	} {

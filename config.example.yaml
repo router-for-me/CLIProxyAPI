@@ -609,6 +609,7 @@ upstream:
     #   system-prompt-prefix: ""       # optional inline extra top-level system text (or JSON array of text blocks) inserted after billing & identity
     #   system-prompt-prefix-file: ""  # optional file path loaded when system-prompt-prefix is empty
     #   cache-ttl: ""                  # optional default prompt cache TTL for cloaked requests: "5m" or "1h" (empty keeps default: 1h on OAuth/CLI profiles)
+    #   caller-system-as-reminder: false # optional: place cloaked caller system prompt in first user message as <system-reminder> to preserve turn-1->turn-2 prompt cache
 
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
@@ -664,6 +665,15 @@ upstream:
     # When true, inject the native x_search tool when the request does not declare it.
     # The injected tool is also added to tool_choice.allowed_tools when applicable.
     inject-x-search: false
+
+  meta:
+    # Upstream HTTP/1.1 keep-alive connection pool for all Meta OAuth and meta-api-key credentials,
+    # matching the official Muse Code CLI wire transport (ALPN=[http/1.1], HTTP/1.1).
+    # Defaults to enabled: false (short-lived HTTP/1.1 connections).
+    connection-pool:
+      enabled: false
+      idle-conn-timeout: "60s"   # default 60s (under Meta edge ~70s idle close), capped at 600s
+      max-idle-conns-per-host: 2 # default 2, capped at 100 (<= 0 disables idle pooling)
 
 # API-key upstreams are separate from access.api-keys (client authentication).
 # Each provider contains named groups: one base-url, shared settings, and a keys list.
@@ -947,6 +957,7 @@ upstream:
 #             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
 #             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
 #             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
+#             caller-system-as-reminder: false # optional: override upstream.claude.cloak.caller-system-as-reminder for this credential
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):
@@ -1392,6 +1403,13 @@ oauth:
       # When true, validates full Claude protobuf tree (Field 2 -> Field 1 structure).
       # When false (default), only checks R/E prefix + base64 + first byte 0x12.
       # signature-bypass-strict: false
+
+    # Google AI Ultra OAuth settings.
+    # Disabled until client-id, client-secret, and client-version are all configured.
+    # google-ultra:
+    #   client-id: ""
+    #   client-secret: ""
+    #   client-version: ""
 
     # Devin provider behavior.
     # devin:

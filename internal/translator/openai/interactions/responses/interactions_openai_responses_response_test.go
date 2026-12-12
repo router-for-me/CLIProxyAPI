@@ -1605,3 +1605,657 @@ func TestConvertInteractionsResponseToOpenAIResponses_PreservesIDAndSeqOnFailure
 		t.Fatalf("failed sequence_number = %d, want 2", seq)
 	}
 }
+
+func TestConvertInteractionsResponseToOpenAIResponsesStreamGeminiThoughtSignatureVariants(t *testing.T) {
+	const geminiSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
+
+	findReasoningDone := func(events [][]byte) []byte {
+		var latest []byte
+		for _, raw := range events {
+			payload := findResponsesEventPayload([][]byte{raw}, "response.output_item.done")
+			if len(payload) > 0 && ojson.GetBytesNoCopy(payload, "item.type").String() == "reasoning" {
+				latest = payload
+			}
+		}
+		return latest
+	}
+
+	t.Run("step_delta_without_start_or_stop", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"interaction.created","interaction":{"id":"int_1","model":"gemini-4-neon"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"planning title"}}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","thought_signature":"` + geminiSig + `"}}`,
+			`{"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"title","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		donePayload := findReasoningDone(out)
+		if len(donePayload) == 0 {
+			t.Fatalf("missing response.output_item.done for reasoning. Events: %s", strings.Join(responsesEventNames(out), ","))
+		}
+		if got := ojson.GetBytesNoCopy(donePayload, "item.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("done encrypted_content = %q, want geminiSig", got)
+		}
+		if got := ojson.GetBytesNoCopy(donePayload, "item.summary.0.text").String(); got != "planning title" {
+			t.Fatalf("done summary = %q, want planning title", got)
+		}
+		completed := findResponsesEventPayload(out, "response.completed")
+		if got := ojson.GetBytesNoCopy(completed, "response.output.0.type").String(); got != "reasoning" {
+			t.Fatalf("completed output.0.type = %q, want reasoning. Payload: %s", got, string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "response.output.0.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("completed output.0.encrypted_content mismatch. Payload: %s", string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "response.output.1.type").String(); got != "function_call" {
+			t.Fatalf("completed output.1.type = %q, want function_call. Payload: %s", got, string(completed))
+		}
+	})
+
+	t.Run("thought_signature_on_step_start_without_stop", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"` + geminiSig + `","summary":[{"type":"text","text":"inline summary"}]}}`,
+			`{"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"title","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_2","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		donePayload := findReasoningDone(out)
+		if got := ojson.GetBytesNoCopy(donePayload, "item.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("done encrypted_content = %q, want geminiSig", got)
+		}
+		if got := ojson.GetBytesNoCopy(donePayload, "item.summary.0.text").String(); got != "inline summary" {
+			t.Fatalf("done summary = %q, want inline summary", got)
+		}
+	})
+
+	t.Run("thought_only_in_interaction_completed_steps", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"title","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_3","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + geminiSig + `","summary":[{"type":"text","text":"from completed"}]},{"type":"function_call","id":"call_1","name":"title","arguments":{"title":"Overview"}}]}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		donePayload := findReasoningDone(out)
+		if got := ojson.GetBytesNoCopy(donePayload, "item.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("done encrypted_content = %q, want geminiSig", got)
+		}
+		completed := findResponsesEventPayload(out, "response.completed")
+		if got := ojson.GetBytesNoCopy(completed, "response.output.0.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("completed output.0.encrypted_content mismatch. Payload: %s", string(completed))
+		}
+		if got := ojson.GetBytesNoCopy(completed, "response.output.0.summary.0.text").String(); got != "from completed" {
+			t.Fatalf("completed output.0.summary.0.text = %q, want from completed", got)
+		}
+	})
+
+	t.Run("signature_attached_to_function_call_step_emits_single_reasoning_done", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"type":"thought"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"thinking"}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_4","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		reasoningDoneCount := 0
+		for _, raw := range out {
+			payload := findResponsesEventPayload([][]byte{raw}, "response.output_item.done")
+			if len(payload) > 0 && ojson.GetBytesNoCopy(payload, "item.type").String() == "reasoning" {
+				reasoningDoneCount++
+			}
+		}
+		if reasoningDoneCount != 1 {
+			t.Fatalf("reasoning output_item.done count = %d, want 1. Events: %s", reasoningDoneCount, strings.Join(responsesEventNames(out), ","))
+		}
+		donePayload := findReasoningDone(out)
+		if got := ojson.GetBytesNoCopy(donePayload, "item.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("late reasoning done encrypted_content = %q, want geminiSig", got)
+		}
+		completed := findResponsesEventPayload(out, "response.completed")
+		if got := ojson.GetBytesNoCopy(completed, "response.output.0.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("completed output.0.encrypted_content mismatch. Payload: %s", string(completed))
+		}
+	})
+
+	assertDoneMatchesCompleted := func(t *testing.T, out [][]byte) []ojson.Result {
+		t.Helper()
+		completed := findResponsesEventPayload(out, "response.completed")
+		if len(completed) == 0 {
+			t.Fatalf("missing response.completed event")
+		}
+		items := ojson.GetBytesNoCopy(completed, "response.output").Array()
+		doneCount := 0
+		for _, raw := range out {
+			payload := findResponsesEventPayload([][]byte{raw}, "response.output_item.done")
+			if len(payload) == 0 {
+				continue
+			}
+			doneCount++
+			outIdx := int(ojson.GetBytesNoCopy(payload, "output_index").Int())
+			if outIdx < 0 || outIdx >= len(items) {
+				t.Fatalf("output_item.done output_index=%d out of range [0,%d): %s", outIdx, len(items), string(payload))
+			}
+			if gotID, wantID := ojson.GetBytesNoCopy(payload, "item.id").String(), items[outIdx].Get("id").String(); gotID != wantID {
+				t.Fatalf("output_item.done[%d].item.id = %q, want completed output[%d].id = %q", outIdx, gotID, outIdx, wantID)
+			}
+			if ojson.GetBytesNoCopy(payload, "item.type").String() == "reasoning" {
+				if gotSummary, wantSummary := ojson.GetBytesNoCopy(payload, "item.summary.0.text").String(), items[outIdx].Get("summary.0.text").String(); gotSummary != wantSummary {
+					t.Fatalf("reasoning done[%d] summary = %q, want completed summary %q", outIdx, gotSummary, wantSummary)
+				}
+				if gotEnc, wantEnc := ojson.GetBytesNoCopy(payload, "item.encrypted_content").String(), items[outIdx].Get("encrypted_content").String(); gotEnc != wantEnc {
+					t.Fatalf("reasoning done[%d] encrypted_content = %q, want completed %q", outIdx, gotEnc, wantEnc)
+				}
+			}
+		}
+		if doneCount != len(items) {
+			t.Fatalf("output_item.done count = %d, want %d", doneCount, len(items))
+		}
+		return items
+	}
+
+	t.Run("function_call_at_index_zero_with_signature_and_second_call_preserves_order_and_indices", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_0","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"step.start","index":1,"step":{"id":"call_1","type":"function_call","name":"read","arguments":{"path":"README.md"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		items := assertDoneMatchesCompleted(t, out)
+		if len(items) != 3 {
+			t.Fatalf("completed output len = %d, want 3 (reasoning + 2 function_calls)", len(items))
+		}
+		if items[0].Get("type").String() != "reasoning" || items[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("output[0] = %s, want reasoning with geminiSig", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "function_call" || items[1].Get("call_id").String() != "call_0" {
+			t.Fatalf("output[1] = %s, want call_0", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "function_call" || items[2].Get("call_id").String() != "call_1" {
+			t.Fatalf("output[2] = %s, want call_1", items[2].Raw)
+		}
+	})
+
+	t.Run("completed_thought_step_before_streamed_call_preserves_canonical_order", func(t *testing.T) {
+		// Case A: call_A carried signature on step.start AND completed.steps lists [thought(sig, summary="checked"), call_A].
+		var paramA any
+		var outA [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_A","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5a","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + geminiSig + `","summary":[{"type":"text","text":"checked"}]},{"id":"call_A","type":"function_call","name":"title","arguments":{"title":"Overview"}}]}}`,
+		} {
+			outA = append(outA, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramA)...)
+		}
+		itemsA := assertDoneMatchesCompleted(t, outA)
+		if len(itemsA) != 2 || itemsA[0].Get("type").String() != "reasoning" || itemsA[0].Get("encrypted_content").String() != geminiSig || itemsA[0].Get("summary.0.text").String() != "checked" || itemsA[1].Get("call_id").String() != "call_A" {
+			t.Fatalf("Case A output order/summary mismatch: %v", itemsA)
+		}
+
+		// Case B: call_A streamed at index 1 without signature AND completed.steps supplies [thought(sig), call_A].
+		// Slot 0 is free, so streamed output_index and response.completed.output both match [reasoning(0), call_A(1)].
+		var paramB any
+		var outB [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":1,"step":{"id":"call_A","type":"function_call","name":"title","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5b","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","id":"th_0","signature":"` + geminiSig + `","summary":[{"type":"text","text":"from completed"}]},{"id":"call_A","type":"function_call","name":"title","arguments":{"title":"Overview"}}]}}`,
+		} {
+			outB = append(outB, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramB)...)
+		}
+		itemsB := assertDoneMatchesCompleted(t, outB)
+		if len(itemsB) != 2 || itemsB[0].Get("type").String() != "reasoning" || itemsB[0].Get("encrypted_content").String() != geminiSig || itemsB[0].Get("summary.0.text").String() != "from completed" || itemsB[1].Get("call_id").String() != "call_A" {
+			t.Fatalf("Case B output mismatch: %v", itemsB)
+		}
+
+		// Case C: Unstreamed function_call with inline signature appearing only in interaction.completed.steps.
+		var paramC any
+		var outC [][]byte
+		outC = append(outC, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"int_5c","status":"requires_action","model":"gemini-4-neon","steps":[{"id":"call_only","type":"function_call","name":"title","signature":"`+geminiSig+`","arguments":{"title":"Overview"}}]}}`+"\n\n"), &paramC)...)
+		itemsC := assertDoneMatchesCompleted(t, outC)
+		if len(itemsC) != 2 {
+			t.Fatalf("Case C output len = %d, want 2 ([reasoning, function_call])", len(itemsC))
+		}
+		if itemsC[0].Get("type").String() != "reasoning" || itemsC[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("Case C output[0] = %s, want reasoning with geminiSig", itemsC[0].Raw)
+		}
+		if itemsC[1].Get("type").String() != "function_call" || itemsC[1].Get("call_id").String() != "call_only" || itemsC[1].Get("arguments").String() != `{"title":"Overview"}` {
+			t.Fatalf("Case C output[1] = %s, want call_only with arguments", itemsC[1].Raw)
+		}
+
+		// Case D: Only call_B (index 2) was streamed; completed.steps has [thought(sig), call_A, call_B].
+		// thought(sig) must precede unstreamed call_A rather than jumping ahead onto call_B.
+		var paramD any
+		var outD [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":2,"step":{"id":"call_B","type":"function_call","name":"read","arguments":{"path":"README.md"}}}`,
+			`{"event_type":"step.stop","index":2}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5d","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","id":"th_d","signature":"` + geminiSig + `","summary":[{"type":"text","text":"plan A then B"}]},{"id":"call_A","type":"function_call","name":"title","arguments":{"title":"Overview"}},{"id":"call_B","type":"function_call","name":"read","arguments":{"path":"README.md"}}]}}`,
+		} {
+			outD = append(outD, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramD)...)
+		}
+		itemsD := assertDoneMatchesCompleted(t, outD)
+		if len(itemsD) != 3 {
+			t.Fatalf("Case D output len = %d, want 3 ([thought, call_A, call_B])", len(itemsD))
+		}
+		if itemsD[0].Get("type").String() != "reasoning" || itemsD[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("Case D output[0] = %s, want reasoning before call_A", itemsD[0].Raw)
+		}
+		if itemsD[1].Get("type").String() != "function_call" || itemsD[1].Get("call_id").String() != "call_A" {
+			t.Fatalf("Case D output[1] = %s, want call_A", itemsD[1].Raw)
+		}
+		if itemsD[2].Get("type").String() != "function_call" || itemsD[2].Get("call_id").String() != "call_B" {
+			t.Fatalf("Case D output[2] = %s, want call_B", itemsD[2].Raw)
+		}
+
+		// Case E: Ordinary function_call started with only id on step.start; completed.steps supplies name, arguments, and signature.
+		var paramE any
+		var outE [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_late","type":"function_call"}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5e","status":"requires_action","model":"gemini-4-neon","steps":[{"id":"call_late","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Late"}}]}}`,
+		} {
+			outE = append(outE, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramE)...)
+		}
+		itemsE := assertDoneMatchesCompleted(t, outE)
+		if len(itemsE) != 2 {
+			t.Fatalf("Case E output len = %d, want 2 ([reasoning, call_late])", len(itemsE))
+		}
+		if itemsE[0].Get("type").String() != "reasoning" || itemsE[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("Case E output[0] = %s, want reasoning with geminiSig", itemsE[0].Raw)
+		}
+		if itemsE[1].Get("type").String() != "function_call" || itemsE[1].Get("name").String() != "title" || itemsE[1].Get("arguments").String() != `{"title":"Late"}` {
+			t.Fatalf("Case E output[1] = %s, want completed call_late with name and arguments", itemsE[1].Raw)
+		}
+
+		// Case F: Documented live-streaming causality exception — call_0 is announced live at output_index=0
+		// before its signature arrives on step.stop. Streaming cannot retroactively rewrite output_index=0,
+		// so the synthetic reasoning streams on the next free output_index while response.completed.output
+		// preserves canonical [reasoning(sig), function_call(call_0)] order for multi-turn Gemini replay.
+		var paramF any
+		var outF [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_0","type":"function_call","name":"title","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":0,"step":{"type":"function_call","signature":"` + geminiSig + `"}}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5f","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			outF = append(outF, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramF)...)
+		}
+		doneF := findReasoningDone(outF)
+		if got := ojson.GetBytesNoCopy(doneF, "item.encrypted_content").String(); got != geminiSig {
+			t.Fatalf("Case F reasoning done encrypted_content = %q, want geminiSig", got)
+		}
+		if got := ojson.GetBytesNoCopy(doneF, "output_index").Int(); got != 1 {
+			t.Fatalf("Case F reasoning done output_index = %d, want 1", got)
+		}
+		var callDoneOutIdx int64 = -1
+		for _, raw := range outF {
+			payload := findResponsesEventPayload([][]byte{raw}, "response.output_item.done")
+			if len(payload) > 0 && ojson.GetBytesNoCopy(payload, "item.type").String() == "function_call" {
+				callDoneOutIdx = ojson.GetBytesNoCopy(payload, "output_index").Int()
+			}
+		}
+		if callDoneOutIdx != 0 {
+			t.Fatalf("Case F call done output_index = %d, want 0", callDoneOutIdx)
+		}
+		completedF := findResponsesEventPayload(outF, "response.completed")
+		itemsF := ojson.GetBytesNoCopy(completedF, "response.output").Array()
+		if len(itemsF) != 2 || itemsF[0].Get("type").String() != "reasoning" || itemsF[0].Get("encrypted_content").String() != geminiSig || itemsF[1].Get("call_id").String() != "call_0" {
+			t.Fatalf("Case F completed output mismatch: %s", string(completedF))
+		}
+
+		// Case G: Already-announced ordinary function_call without streamed arguments receives arguments only in interaction.completed.steps.
+		var paramG any
+		var outG [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_added","type":"function_call","name":"title"}}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5g","status":"requires_action","model":"gemini-4-neon","steps":[{"id":"call_added","type":"function_call","name":"title","arguments":{"title":"Late"}}]}}`,
+		} {
+			outG = append(outG, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramG)...)
+		}
+		argsDoneG := findResponsesEventPayload(outG, "response.function_call_arguments.done")
+		if got := ojson.GetBytesNoCopy(argsDoneG, "arguments").String(); got != `{"title":"Late"}` {
+			t.Fatalf("Case G function_call_arguments.done = %q, want %q", got, `{"title":"Late"}`)
+		}
+		itemsG := assertDoneMatchesCompleted(t, outG)
+		if len(itemsG) != 1 || itemsG[0].Get("arguments").String() != `{"title":"Late"}` {
+			t.Fatalf("Case G completed output mismatch: %v", itemsG)
+		}
+
+		// Case G2: Already-announced ordinary function_call with partial streamed arguments delta receives the full snapshot in interaction.completed.steps.
+		var paramG2 any
+		var outG2 [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"call_partial","type":"function_call","name":"title"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"title\":"}}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_5g2","status":"requires_action","model":"gemini-4-neon","steps":[{"id":"call_partial","type":"function_call","name":"title","arguments":{"title":"Late"}}]}}`,
+		} {
+			outG2 = append(outG2, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &paramG2)...)
+		}
+		var deltaConcatG2 strings.Builder
+		for _, raw := range outG2 {
+			payload := findResponsesEventPayload([][]byte{raw}, "response.function_call_arguments.delta")
+			if len(payload) > 0 {
+				deltaConcatG2.WriteString(ojson.GetBytesNoCopy(payload, "delta").String())
+			}
+		}
+		if got := deltaConcatG2.String(); got != `{"title":"Late"}` {
+			t.Fatalf("Case G2 concatenated argument deltas = %q, want %q", got, `{"title":"Late"}`)
+		}
+		argsDoneG2 := findResponsesEventPayload(outG2, "response.function_call_arguments.done")
+		if got := ojson.GetBytesNoCopy(argsDoneG2, "arguments").String(); got != `{"title":"Late"}` {
+			t.Fatalf("Case G2 function_call_arguments.done = %q, want %q", got, `{"title":"Late"}`)
+		}
+		itemsG2 := assertDoneMatchesCompleted(t, outG2)
+		if len(itemsG2) != 1 || itemsG2[0].Get("arguments").String() != `{"title":"Late"}` {
+			t.Fatalf("Case G2 completed output mismatch: %v", itemsG2)
+		}
+
+		// Case H: Completed-only sequence [thought(S), call_A, thought(S), call_B] keeps both thoughts separated by call_A.
+		var paramH any
+		var outH [][]byte
+		outH = append(outH, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"int_5h","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","signature":"`+geminiSig+`","summary":[{"type":"text","text":"step 1"}]},{"id":"call_A","type":"function_call","name":"title","arguments":{"title":"A"}},{"type":"thought","signature":"`+geminiSig+`","summary":[{"type":"text","text":"step 2"}]},{"id":"call_B","type":"function_call","name":"read","arguments":{"path":"README.md"}}]}}`+"\n\n"), &paramH)...)
+		itemsH := assertDoneMatchesCompleted(t, outH)
+		if len(itemsH) != 4 {
+			t.Fatalf("Case H output len = %d, want 4 ([thought, call_A, thought, call_B])", len(itemsH))
+		}
+		if itemsH[0].Get("type").String() != "reasoning" || itemsH[0].Get("encrypted_content").String() != geminiSig || itemsH[0].Get("summary.0.text").String() != "step 1" {
+			t.Fatalf("Case H output[0] mismatch: %s", itemsH[0].Raw)
+		}
+		if itemsH[1].Get("type").String() != "function_call" || itemsH[1].Get("call_id").String() != "call_A" {
+			t.Fatalf("Case H output[1] mismatch: %s", itemsH[1].Raw)
+		}
+		if itemsH[2].Get("type").String() != "reasoning" || itemsH[2].Get("encrypted_content").String() != geminiSig || itemsH[2].Get("summary.0.text").String() != "step 2" {
+			t.Fatalf("Case H output[2] mismatch: %s", itemsH[2].Raw)
+		}
+		if itemsH[3].Get("type").String() != "function_call" || itemsH[3].Get("call_id").String() != "call_B" {
+			t.Fatalf("Case H output[3] mismatch: %s", itemsH[3].Raw)
+		}
+	})
+
+	t.Run("same_signature_across_model_output_boundary_not_deduplicated", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"type":"thought","id":"th_0","signature":"` + geminiSig + `"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"first"}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"step.start","index":1,"step":{"type":"model_output","id":"msg_1"}}`,
+			`{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"middle"}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"step.start","index":2,"step":{"id":"call_2","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":2}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_same_sig_boundary","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","id":"th_0","signature":"` + geminiSig + `","summary":[{"type":"text","text":"first"}]},{"type":"model_output","id":"msg_1","content":[{"type":"text","text":"middle"}]},{"id":"call_2","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}]}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		items := assertDoneMatchesCompleted(t, out)
+		if len(items) != 4 {
+			t.Fatalf("same-sig boundary output len = %d, want 4 ([thought, message, reasoning(sig), call]). Items: %v", len(items), items)
+		}
+		if items[0].Get("type").String() != "reasoning" || items[0].Get("encrypted_content").String() != geminiSig || items[0].Get("summary.0.text").String() != "first" {
+			t.Fatalf("output[0] mismatch: %s", items[0].Raw)
+		}
+		if items[2].Get("type").String() != "reasoning" || items[2].Get("encrypted_content").String() != geminiSig || items[2].Get("summary.0.text").String() != "" {
+			t.Fatalf("output[2] should be call-adjacent reasoning with sig and empty summary, got: %s", items[2].Raw)
+		}
+		if items[3].Get("type").String() != "function_call" || items[3].Get("call_id").String() != "call_2" {
+			t.Fatalf("output[3] mismatch: %s", items[3].Raw)
+		}
+	})
+
+	t.Run("unsigned_thought_flushed_before_model_output_and_not_crossed_by_later_call_signature", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"type":"thought","id":"th_0"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"initial thought"}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"step.start","index":1,"step":{"type":"model_output","id":"msg_1"}}`,
+			`{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"calling tool"}}`,
+			`{"event_type":"step.stop","index":1}`,
+			`{"event_type":"step.start","index":2,"step":{"id":"call_2","type":"function_call","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}}`,
+			`{"event_type":"step.stop","index":2}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_boundary","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		items := assertDoneMatchesCompleted(t, out)
+		if len(items) != 4 {
+			t.Fatalf("boundary output len = %d, want 4 ([thought, message, reasoning(sig), call]). Items: %v", len(items), items)
+		}
+		if items[0].Get("type").String() != "reasoning" || items[0].Get("encrypted_content").String() != "" {
+			t.Fatalf("output[0] should remain unsigned thought, got %s", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "message" {
+			t.Fatalf("output[1] = %s, want message", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "reasoning" || items[2].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("output[2] = %s, want signed reasoning immediately before call", items[2].Raw)
+		}
+		if items[3].Get("type").String() != "function_call" || items[3].Get("call_id").String() != "call_2" {
+			t.Fatalf("output[3] = %s, want call_2", items[3].Raw)
+		}
+	})
+
+	t.Run("stopped_signed_thought_ignores_late_deltas_and_keeps_done_completed_consistent", func(t *testing.T) {
+		const otherSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGd="
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"type":"thought","id":"th_done"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"plan"}}`,
+			`{"event_type":"step.stop","index":0,"step":{"type":"thought","signature":"` + geminiSig + `"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":" late"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + otherSig + `"}}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_immutable","status":"completed","model":"gemini-4-neon","steps":[{"type":"thought","id":"th_done","signature":"` + geminiSig + `","summary":[{"type":"text","text":"plan complete"}]}]}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		names := responsesEventNames(out)
+		doneSeen := false
+		for _, name := range names {
+			if name == "response.output_item.done" {
+				doneSeen = true
+			} else if doneSeen && name == "response.reasoning_summary_text.delta" {
+				t.Fatalf("unexpected reasoning delta after output_item.done: %s", strings.Join(names, ","))
+			}
+		}
+		items := assertDoneMatchesCompleted(t, out)
+		if len(items) != 1 || items[0].Get("summary.0.text").String() != "plan" || items[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("expected immutable done/completed summary and signature, got %v", items)
+		}
+	})
+
+	t.Run("signature_delta_before_summary_delta_emits_added_before_text_delta", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"` + geminiSig + `"}}`,
+			`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"plan"}}`,
+			`{"event_type":"step.stop","index":0,"step":{"type":"thought","summary":[{"type":"text","text":"plan complete"}]}}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_6","status":"completed","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		names := responsesEventNames(out)
+		addedIdx, deltaIdx := -1, -1
+		for i, name := range names {
+			if name == "response.output_item.added" && addedIdx == -1 {
+				addedIdx = i
+			}
+			if name == "response.reasoning_summary_text.delta" && deltaIdx == -1 {
+				deltaIdx = i
+			}
+		}
+		if addedIdx == -1 || deltaIdx == -1 || addedIdx >= deltaIdx {
+			t.Fatalf("expected output_item.added before reasoning_summary_text.delta, got events: %s", strings.Join(names, ","))
+		}
+		donePayload := findReasoningDone(out)
+		if got := ojson.GetBytesNoCopy(donePayload, "item.summary.0.text").String(); got != "plan complete" {
+			t.Fatalf("done summary = %q, want %q. Payload: %s", got, "plan complete", string(donePayload))
+		}
+	})
+
+	t.Run("apply_patch_step_start_preserves_signature_before_call_id_finalization", func(t *testing.T) {
+		var param any
+		var out [][]byte
+		for _, raw := range []string{
+			`{"event_type":"step.start","index":0,"step":{"id":"item_patch_0","type":"function_call","name":"functions__apply_patch","signature":"` + geminiSig + `","arguments":{"input":"*** Begin Patch\n*** End Patch\n"}}}`,
+			`{"event_type":"step.stop","index":0}`,
+			`{"event_type":"interaction.completed","interaction":{"id":"int_7","status":"requires_action","model":"gemini-4-neon"}}`,
+		} {
+			out = append(out, ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", []byte(patchRequest), nil, []byte("data: "+raw+"\n\n"), &param)...)
+		}
+		completed := findResponsesEventPayload(out, "response.completed")
+		items := ojson.GetBytesNoCopy(completed, "response.output").Array()
+		if len(items) != 2 {
+			t.Fatalf("completed output len = %d, want 2 (reasoning + custom_tool_call). Payload: %s", len(items), string(completed))
+		}
+		if items[0].Get("type").String() != "reasoning" || items[0].Get("encrypted_content").String() != geminiSig {
+			t.Fatalf("output[0] = %s, want reasoning with geminiSig", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "custom_tool_call" {
+			t.Fatalf("output[1] = %s, want custom_tool_call", items[1].Raw)
+		}
+	})
+}
+
+func TestConvertInteractionsResponseToOpenAIResponsesNonStreamGeminiThoughtSummaryAndFunctionSignature(t *testing.T) {
+	const geminiSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
+	tink := append([]byte{0x01, 0x8f, 0x3d, 0x6b, 0x5f}, bytes.Repeat([]byte{0x5a}, 64)...)
+	secondSig := base64.StdEncoding.EncodeToString(tink)
+
+	rawSummary := []byte(`{"id":"int_ns_1","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + geminiSig + `","summary":[{"type":"text","text":"checked project"}]},{"type":"function_call","id":"call_1","name":"title","arguments":{"title":"Overview"}}]}`)
+	outSummary := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, rawSummary, nil)
+	if got := ojson.GetBytesNoCopy(outSummary, "output.0.type").String(); got != "reasoning" {
+		t.Fatalf("output.0.type = %q, want reasoning. Output: %s", got, string(outSummary))
+	}
+	if got := ojson.GetBytesNoCopy(outSummary, "output.0.encrypted_content").String(); got != geminiSig {
+		t.Fatalf("output.0.encrypted_content mismatch. Output: %s", string(outSummary))
+	}
+	if got := ojson.GetBytesNoCopy(outSummary, "output.0.summary.0.text").String(); got != "checked project" {
+		t.Fatalf("output.0.summary.0.text = %q, want checked project. Output: %s", got, string(outSummary))
+	}
+
+	rawFuncSig := []byte(`{"id":"int_ns_2","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_1","name":"title","signature":"` + geminiSig + `","arguments":{"title":"Overview"}}]}`)
+	outFuncSig := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, rawFuncSig, nil)
+	if got := ojson.GetBytesNoCopy(outFuncSig, "output.0.type").String(); got != "reasoning" {
+		t.Fatalf("output.0.type = %q, want reasoning. Output: %s", got, string(outFuncSig))
+	}
+	if got := ojson.GetBytesNoCopy(outFuncSig, "output.0.encrypted_content").String(); got != geminiSig {
+		t.Fatalf("output.0.encrypted_content mismatch. Output: %s", string(outFuncSig))
+	}
+	if got := ojson.GetBytesNoCopy(outFuncSig, "output.1.type").String(); got != "function_call" {
+		t.Fatalf("output.1.type = %q, want function_call. Output: %s", got, string(outFuncSig))
+	}
+
+	// Distinct signatures on a preceding thought and a following function_call must both be preserved.
+	rawDistinct := []byte(`{"id":"int_ns_3","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"thought","signature":"` + geminiSig + `","summary":[{"type":"text","text":"first"}]},{"type":"function_call","id":"call_1","name":"title","signature":"` + secondSig + `","arguments":{"title":"Overview"}}]}`)
+	outDistinct := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, rawDistinct, nil)
+	if got := ojson.GetBytesNoCopy(outDistinct, "output.#").Int(); got != 3 {
+		t.Fatalf("distinct sig output len = %d, want 3. Output: %s", got, string(outDistinct))
+	}
+	if got := ojson.GetBytesNoCopy(outDistinct, "output.0.encrypted_content").String(); got != geminiSig {
+		t.Fatalf("output.0.encrypted_content mismatch. Output: %s", string(outDistinct))
+	}
+	if got := ojson.GetBytesNoCopy(outDistinct, "output.1.encrypted_content").String(); got != secondSig {
+		t.Fatalf("output.1.encrypted_content mismatch. Output: %s", string(outDistinct))
+	}
+}
+
+func TestConvertInteractionsResponseToOpenAIResponses_EmptyIDAndNonStreamFunctionCallID(t *testing.T) {
+	t.Run("non_stream_empty_response_id_and_missing_call_id", func(t *testing.T) {
+		raw := []byte(`{"id":"","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_explicit","name":"list_dir","arguments":{"path":"/tmp"}},{"type":"function_call","name":"ping","arguments":{}}]}`)
+		out := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+		if respID := ojson.GetBytesNoCopy(out, "id").String(); !strings.HasPrefix(respID, "resp_") {
+			t.Fatalf("non-stream response id = %q, want non-empty resp_* fallback. Output: %s", respID, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.0.id").String(); got != "call_explicit" {
+			t.Fatalf("output.0.id = %q, want call_explicit. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.0.call_id").String(); got != "call_explicit" {
+			t.Fatalf("output.0.call_id = %q, want call_explicit. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.1.id").String(); got == "" {
+			t.Fatalf("output.1.id must not be empty when upstream omits id. Output: %s", string(out))
+		}
+		callID1 := ojson.GetBytesNoCopy(out, "output.1.call_id").String()
+		if callID1 == "" {
+			t.Fatalf("output.1.call_id must not be empty when upstream omits call_id. Output: %s", string(out))
+		}
+		// A second non-stream response omitting id/call_id must generate a distinct fallback call_id to prevent cross-turn collisions.
+		out2 := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+		callID2 := ojson.GetBytesNoCopy(out2, "output.1.call_id").String()
+		if callID2 == "" || callID2 == callID1 {
+			t.Fatalf("cross-turn fallback call_ids collided: first=%q second=%q", callID1, callID2)
+		}
+	})
+
+	t.Run("stream_empty_interaction_id_stability_and_late_id_continuation", func(t *testing.T) {
+		// A: upstream omits ID on both created and completed (e.g. Google Ultra store=false) ->
+		// stable resp_local_* ID is NOT forwarded as previous_interaction_id.
+		var paramEmpty any
+		eventsCreatedA := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon"}}`), &paramEmpty)
+		eventsCompletedA := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"","status":"completed","model":"gemini-4-neon"}}`), &paramEmpty)
+		createdIDA := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCreatedA, "response.created"), "response.id").String()
+		completedIDA := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCompletedA, "response.completed"), "response.id").String()
+		if !strings.HasPrefix(createdIDA, "resp_local_") || completedIDA != createdIDA {
+			t.Fatalf("empty-ID stream ids = (%q, %q), want matching resp_local_*", createdIDA, completedIDA)
+		}
+		turn2Empty, errEmpty := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"`+createdIDA+`","input":"follow up"}`), false)
+		if errEmpty != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(empty) error = %v", errEmpty)
+		}
+		if ojson.GetBytesNoCopy(turn2Empty, "previous_interaction_id").Exists() {
+			t.Fatalf("unmapped synthetic response ID must not become previous_interaction_id. Output: %s", string(turn2Empty))
+		}
+
+		// B: upstream omits ID on created, supplies real ID on completed ->
+		// stream keeps ONE stable resp_local_* ID AND Turn 2 continuation resolves it to the real upstream ID.
+		var paramLate any
+		eventsCreatedB := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon"}}`), &paramLate)
+		eventsCompletedB := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"int_late_id","status":"completed","model":"gemini-4-neon"}}`), &paramLate)
+		createdIDB := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCreatedB, "response.created"), "response.id").String()
+		completedIDB := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCompletedB, "response.completed"), "response.id").String()
+		if !strings.HasPrefix(createdIDB, "resp_local_") || completedIDB != createdIDB {
+			t.Fatalf("late-ID stream ids = (%q, %q), want matching resp_local_*", createdIDB, completedIDB)
+		}
+		turn2Late, errLate := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"`+createdIDB+`","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`), false)
+		if errLate != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(late) error = %v", errLate)
+		}
+		if got := ojson.GetBytesNoCopy(turn2Late, "previous_interaction_id").String(); got != "int_late_id" {
+			t.Fatalf("previous_interaction_id = %q, want int_late_id resolved from late completed ID. Output: %s", got, string(turn2Late))
+		}
+
+		// C: if a synthetic local ID is unmapped/evicted and Turn 2 sends an orphan function_call_output
+		// relying on server-side continuation, fail fast with a 400 error instead of forwarding an orphan result.
+		_, errOrphan := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"resp_local_evicted_id","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`), false)
+		if errOrphan == nil {
+			t.Fatalf("expected 400 error for unmapped synthetic previous_response_id with orphan function_call_output, got nil")
+		}
+		if sc, ok := errOrphan.(interface{ StatusCode() int }); !ok || sc.StatusCode() != 400 {
+			t.Fatalf("errOrphan = %T (%v), want 400 status error", errOrphan, errOrphan)
+		}
+	})
+}

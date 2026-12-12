@@ -1146,3 +1146,96 @@ func TestConvertOpenAIResponsesRequestToInteractions_PreservesForwardableAttachm
 		t.Fatalf("input.1.content.0.text = %q, want hi. Output: %s", gotText, string(out))
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_ReplaysGeminiThoughtSignature(t *testing.T) {
+	const geminiSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
+	tink := append([]byte{0x01, 0x8f, 0x3d, 0x6b, 0x5f}, bytes.Repeat([]byte{0x5a}, 64)...)
+	vertexSig := base64.StdEncoding.EncodeToString(tink)
+
+	doc := ojson.NewDocString(`{
+		"model":"gemini-4-neon",
+		"input":[
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect repo"}]},
+			{"type":"reasoning","summary":[{"type":"summary_text","text":"call title tool"}],"encrypted_content":""},
+			{"type":"reasoning","summary":[],"encrypted_content":""},
+			{"type":"reasoning","summary":[],"encrypted_content":"skip_thought_signature_validator"},
+			{"type":"reasoning","summary":[],"encrypted_content":""},
+			{"type":"reasoning","summary":[],"encrypted_content":"gAAAAforeign-gpt"},
+			{"type":"function_call","name":"title","call_id":"call_1","arguments":"{\"title\":\"Repo\"}"}
+		]
+	}`)
+	_ = doc.Set("input.1.encrypted_content", geminiSig)
+	_ = doc.Set("input.2.encrypted_content", vertexSig)
+	_ = doc.Set("input.4.encrypted_content", "google#"+geminiSig)
+
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", doc.Bytes(), true)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 3 {
+		t.Fatalf("input len = %d, want 3 (user + protobuf_field_2 thought + function_call; bare-tink/bypass/prefixed/foreign dropped). Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "thought" {
+		t.Fatalf("input.1.type = %q, want thought. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.signature").String(); got != geminiSig {
+		t.Fatalf("input.1.signature mismatch. Output: %s", string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.summary.0.text").String(); got != "call title tool" {
+		t.Fatalf("input.1.summary.0.text = %q, want call title tool. Output: %s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.1.content").Exists() || ojson.GetBytesNoCopy(out, "input.1.signature_type").Exists() {
+		t.Fatalf("Google Interactions thought step must not emit content or signature_type. Output: %s", string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.2.type").String(); got != "function_call" {
+		t.Fatalf("input.2.type = %q, want function_call (bare-tink/invalid/bypass/prefixed/foreign thoughts dropped). Output: %s", got, string(out))
+	}
+
+	// Empty summary on a valid protobuf_field_2 thought step must omit summary rather than emit an empty array.
+	emptySummaryDoc := ojson.NewDocString(`{"model":"gemini-4-neon","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect repo"}]},{"type":"reasoning","summary":[],"encrypted_content":""}]}`)
+	_ = emptySummaryDoc.Set("input.1.encrypted_content", geminiSig)
+	outEmpty, errEmpty := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", emptySummaryDoc.Bytes(), true)
+	if errEmpty != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(empty summary) error = %v", errEmpty)
+	}
+	if got := ojson.GetBytesNoCopy(outEmpty, "input.1.signature").String(); got != geminiSig {
+		t.Fatalf("empty summary input.1.signature mismatch. Output: %s", string(outEmpty))
+	}
+	if ojson.GetBytesNoCopy(outEmpty, "input.1.summary").Exists() {
+		t.Fatalf("empty summary must be omitted on Google Interactions thought step. Output: %s", string(outEmpty))
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToInteractions_BareStringAndEmptyAssistantMessage(t *testing.T) {
+	raw := []byte(`{
+		"model": "gemini-4-neon",
+		"previous_response_id": "resp_local_00000000-0000-0000-0000-000000000001",
+		"input": [
+			"list /tmp",
+			{"type": "message", "role": "assistant", "content": []},
+			{"type": "message", "role": "assistant", "content": ""},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+			{"type": "output_text", "text": ""},
+			{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\"/tmp\"}"}
+		]
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", raw, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 2 {
+		t.Fatalf("input len = %d, want 2 ([user_input, function_call]). Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "user_input" {
+		t.Fatalf("input.0.type = %q, want user_input. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.content.0.text").String(); got != "list /tmp" {
+		t.Fatalf("input.0 text = %q, want list /tmp. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "function_call" {
+		t.Fatalf("input.1.type = %q, want function_call. Output: %s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "previous_interaction_id").Exists() {
+		t.Fatalf("synthetic local previous_response_id must not be forwarded as previous_interaction_id. Output: %s", string(out))
+	}
+}

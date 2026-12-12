@@ -178,6 +178,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 				return nil
 			}
 		}
+		translateCtx = helps.WithPayloadRequestPath(translateCtx, helps.PayloadRequestPath(opts))
 		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
 		if countTokens {
 			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
@@ -808,6 +809,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
 		}
 		if isClaudeModel {
+			antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, doc)
 			// Compaction either has no tools or already disables them; do not
 			// synthesize a callable mode before finalizing its payload.
 			if !isAntigravityPublicCompaction(ctx) && !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
