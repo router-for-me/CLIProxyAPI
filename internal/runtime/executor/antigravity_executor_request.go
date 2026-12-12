@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -438,6 +439,81 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		AuthValue: authValue,
 	})
 	return httpReq, nil
+}
+
+// compressAntigravityRequestBody gzip-encodes payload when upstream request
+// compression is enabled and the body reaches the configured threshold. The
+// Antigravity endpoint accepts identity/gzip only and rejects zstd with HTTP
+// 415; large agent payloads spend most of their TTFT on upload, so compression
+// above the threshold is worthwhile. Returns nil when the payload should be
+// sent unchanged.
+func (e *AntigravityExecutor) compressAntigravityRequestBody(payload []byte) []byte {
+	if e.cfg == nil || !e.cfg.Antigravity.UpstreamRequestCompression ||
+		len(payload) < e.cfg.Antigravity.RequestCompressionMinBytes() {
+		return nil
+	}
+	var buf bytes.Buffer
+	encoder, errNewWriter := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if errNewWriter != nil {
+		log.Errorf("antigravity executor: create request encoder error: %v", errNewWriter)
+		return nil
+	}
+	if _, errWrite := encoder.Write(payload); errWrite != nil {
+		log.Errorf("antigravity executor: compress request body error: %v", errWrite)
+		return nil
+	}
+	if errClose := encoder.Close(); errClose != nil {
+		log.Errorf("antigravity executor: close request encoder error: %v", errClose)
+		return nil
+	}
+	if buf.Len() >= len(payload) {
+		return nil
+	}
+	// Match the native Antigravity client's minimum savings gate (1/16): skip
+	// compression when gzip saves less than 6.25% of the original body.
+	if int64(buf.Len()) > int64(len(payload))-int64(len(payload))/16 {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+// doAntigravityRequest sends req with an optionally gzip-compressed body and
+// retries once with the plain payload when the upstream rejects the compressed
+// body with 400 or 415. The body is replaced at send time so attempt clones
+// (which are built from plain payloads) stay consistent. Custom
+// Antigravity-compatible endpoints that do not accept gzip therefore keep
+// working.
+func (e *AntigravityExecutor) doAntigravityRequest(httpClient *http.Client, auth *cliproxyauth.Auth, operation string, req *http.Request, plainPayload []byte) (*http.Response, error) {
+	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, operation)
+	compressed := e.compressAntigravityRequestBody(plainPayload)
+	if compressed != nil {
+		req.Body = io.NopCloser(bytes.NewReader(compressed))
+		req.ContentLength = int64(len(compressed))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(compressed)), nil
+		}
+		req.Header.Set("Content-Encoding", "gzip")
+	} else {
+		req.Header.Del("Content-Encoding")
+	}
+	resp, errDo := tracedClient.Do(req)
+	if errDo != nil {
+		return nil, errDo
+	}
+	if compressed == nil || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
+		return resp, nil
+	}
+	if errClose := resp.Body.Close(); errClose != nil {
+		log.Errorf("antigravity executor: close rejected response body error: %v", errClose)
+	}
+	plainReq, errNewRequest := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), bytes.NewReader(plainPayload))
+	if errNewRequest != nil {
+		return nil, errNewRequest
+	}
+	plainReq.Header = req.Header.Clone()
+	plainReq.Header.Del("Content-Encoding")
+	plainReq.Host = req.Host
+	return tracedClient.Do(plainReq)
 }
 
 // validateAntigravityUpstreamProjectDoc rejects a placeholder reintroduced by

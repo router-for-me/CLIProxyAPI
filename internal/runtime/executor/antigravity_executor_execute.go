@@ -327,7 +327,6 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
 
-	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate")
 	sleepFn := antigravityTPURetrySleep
 	var leg1BaseDoc *ojson.Doc
 	if len(leg1UnfinalizedBase) > 0 {
@@ -399,7 +398,7 @@ unaryLegLoop:
 			}
 			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
-			httpResp, errDo = tracedClient.Do(attemptReq)
+			httpResp, errDo = e.doAntigravityRequest(httpClient, auth, "generate", attemptReq, currentLegPayload)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -1068,7 +1067,6 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	if len(replayRequestPayload) == 0 {
 		replayRequestPayload = canonicalTranslated
 	}
-	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate")
 	sleepFn := antigravityTPURetrySleep
 	var leg1BaseDoc *ojson.Doc
 	if len(leg1UnfinalizedBase) > 0 {
@@ -1164,7 +1162,7 @@ claudeLegLoop:
 			}
 			cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 			var errDo error
-			httpResp, errDo = tracedClient.Do(attemptReq)
+			httpResp, errDo = e.doAntigravityRequest(httpClient, auth, "generate", attemptReq, currentLegPayload)
 			if errDo != nil {
 				if attempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
