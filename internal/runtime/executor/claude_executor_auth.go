@@ -111,7 +111,12 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 			claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 			return auth, nil
 		}
-		return nil, fmt.Errorf("populate Claude OAuth account profile: %w", errProfile)
+		// Any other failure says nothing about the access token: the profile only
+		// supplies the account identity. The request continues without it and
+		// Messages decides whether the token is valid. Nothing is stored, which
+		// leaves the lookup retryable on a later selection.
+		log.Warnf("Claude OAuth account profile lookup failed for auth %s: %v (continuing with the access token)", auth.ID, errProfile)
+		return auth, nil
 	}
 	if profile == nil || strings.TrimSpace(profile.Account.UUID) == "" {
 		log.Debugf("Claude OAuth account profile lookup returned empty account UUID for auth %s (falling back to stable credential identity)", auth.ID)
