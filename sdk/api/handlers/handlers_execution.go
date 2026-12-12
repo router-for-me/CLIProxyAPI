@@ -30,6 +30,11 @@ type pluginExecutorFormatResolver interface {
 	PluginExecutorRequestToFormat(string, coreexecutor.Request, coreexecutor.Options) sdktranslator.Format
 }
 
+func codeModePluginRouteError() *interfaces.ErrorMessage {
+	return &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable,
+		Error: errors.New("Code Mode requires a directly approved Claude OAuth route")}
+}
+
 type pluginExecutorAttributionHost interface {
 	ExecutePluginExecutorWithAttribution(context.Context, string, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, *pluginapi.UsageAttribution, error)
 	ExecutePluginExecutorStreamWithAttribution(context.Context, string, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, *pluginapi.UsageAttribution, error)
@@ -250,6 +255,9 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 }
 
 func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	if coreauth.CodeModeRestricted(ctx) {
+		return nil, nil, codeModePluginRouteError()
+	}
 	grant := execOptions.homeLocalExecutor
 	if h.AuthManager != nil && h.AuthManager.HomeEnabled() && grant == nil {
 		return nil, nil, &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: fmt.Errorf("plugin executor routing is unavailable while Home is enabled")}
@@ -322,6 +330,9 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 }
 
 func (h *BaseAPIHandler) countWithPluginExecutor(ctx context.Context, handlerType, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	if coreauth.CodeModeRestricted(ctx) {
+		return nil, nil, codeModePluginRouteError()
+	}
 	grant := execOptions.homeLocalExecutor
 	if h.AuthManager != nil && h.AuthManager.HomeEnabled() && grant == nil {
 		return nil, nil, &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: fmt.Errorf("plugin executor routing is unavailable while Home is enabled")}

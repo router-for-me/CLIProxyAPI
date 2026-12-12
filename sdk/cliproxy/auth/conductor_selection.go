@@ -116,6 +116,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	codeMode                  *codeModeScope
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -178,6 +179,9 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
+		if scope, ok := codeModeApproval(ctx); ok {
+			eligibility.codeMode = &scope
+		}
 	}
 	return eligibility
 }
@@ -194,6 +198,9 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if e.codeMode != nil && !e.codeMode.allows(auth) {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
@@ -3555,12 +3562,14 @@ func routeProvidersFromContext(ctx context.Context) []string {
 }
 
 type poolAvailabilitySnapshot struct {
-	earliest          time.Time
-	hasUnblocked      bool
-	hasOtherUnblocked bool
-	hasQuotaCooldown  bool
-	totalCandidates   int
-	otherCandidates   int
+	earliest           time.Time
+	hasUnblocked       bool
+	hasOtherUnblocked  bool
+	hasQuotaCooldown   bool
+	codeModeQuotaCount int
+	codeModeQuotaReset time.Time
+	totalCandidates    int
+	otherCandidates    int
 }
 
 func (m *Manager) inspectPoolAvailabilityForModelAt(
@@ -3594,6 +3603,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	hasExcluded := len(excluded) > 0
 
 	var snap poolAvailabilitySnapshot
+	leased := CodeModeRestricted(ctx)
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
@@ -3649,6 +3659,15 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		if reason == blockReasonCooldown {
 			snap.hasQuotaCooldown = true
+			if leased {
+				_, signals := claudeUnifiedCooldownForAuth(candidate, checkModel, now)
+				if reset := codeModeSubscriptionReset(signals, now, next); !reset.IsZero() {
+					snap.codeModeQuotaCount++
+					if snap.codeModeQuotaReset.IsZero() || reset.Before(snap.codeModeQuotaReset) {
+						snap.codeModeQuotaReset = reset
+					}
+				}
+			}
 		}
 		// Count every timed auto-recovery toward the pool's earliest reset,
 		// including transient non-cooldown blocks (e.g. a short capacity 429
