@@ -745,6 +745,12 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if projectID := authProjectID(auth); projectID != "" {
 		entry["project_id"] = projectID
 	}
+	// The dashboard needs auth_mode to tell enterprise subscriptions from consumer accounts.
+	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		if authMode := coreauth.AntigravityAuthMode(auth); authMode != "" {
+			entry["auth_mode"] = authMode
+		}
+	}
 	if accountType, account := auth.AccountInfo(); accountType != "" || account != "" {
 		if accountType != "" {
 			entry["account_type"] = accountType

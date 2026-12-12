@@ -91,7 +91,9 @@ func init() {
 
 type antigravityAICodeTokenEntry struct {
 	accessToken string
-	expiresAt   time.Time
+	// scope is the OAuth scope the token was minted for; empty means AICodeScope.
+	scope     string
+	expiresAt time.Time
 }
 
 type antigravityLazyProjectEntry struct {
@@ -122,6 +124,13 @@ func resetAntigravityAICodeCaches() {
 }
 
 func getFreshAICodeCachedToken(cacheKey, rejectedToken string, now time.Time) (string, bool) {
+	return getFreshAICodeCachedTokenForScope(cacheKey, rejectedToken, antigravity.AICodeScope, now)
+}
+
+// getFreshAICodeCachedTokenForScope returns the cached token only when it was
+// minted for tokenScope. A credential whose route changed keeps its cache key,
+// so a token minted for the previous route must read as a miss.
+func getFreshAICodeCachedTokenForScope(cacheKey, rejectedToken, tokenScope string, now time.Time) (string, bool) {
 	aicodeTokenCacheMu.Lock()
 	defer aicodeTokenCacheMu.Unlock()
 	entry, ok := aicodeAccessTokenCache.Get(cacheKey)
@@ -134,6 +143,9 @@ func getFreshAICodeCachedToken(cacheKey, rejectedToken string, now time.Time) (s
 		aicodeAccessTokenCache.Delete(cacheKey)
 		return "", false
 	}
+	if !antigravity.AICodeTokenScopeMatches(entry.scope, tokenScope) {
+		return "", false
+	}
 	if entry.expiresAt.After(now.Add(antigravityRequestTokenSafetyWindow)) {
 		return entry.accessToken, true
 	}
@@ -141,9 +153,14 @@ func getFreshAICodeCachedToken(cacheKey, rejectedToken string, now time.Time) (s
 }
 
 func setAICodeCachedToken(cacheKey, token string, expiresAt time.Time) {
+	setAICodeCachedTokenForScope(cacheKey, token, antigravity.AICodeScope, expiresAt)
+}
+
+func setAICodeCachedTokenForScope(cacheKey, token, tokenScope string, expiresAt time.Time) {
 	aicodeTokenCacheMu.Lock()
 	aicodeAccessTokenCache.Set(cacheKey, antigravityAICodeTokenEntry{
 		accessToken: token,
+		scope:       tokenScope,
 		expiresAt:   expiresAt,
 	})
 	aicodeTokenCacheMu.Unlock()
@@ -484,6 +501,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		ctx = context.Background()
 	}
 	rejectedTokenSHA256 := sha256HexTokenFingerprint(rejectedToken)
+	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		now := antigravityNow()
@@ -491,7 +509,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 			e.warnSignOutMissingAICodeScopeIfEnabled(callerCtx, auth, cacheKey, flags, now)
 			return "", errAICodeScopeMissing
 		}
-		if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, now); ok {
+		if cached, ok := getFreshAICodeCachedTokenForScope(cacheKey, rejectedToken, tokenScope, now); ok {
 			return cached, nil
 		}
 		if errCtx := ctx.Err(); errCtx != nil {
@@ -499,9 +517,10 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		}
 
 		// Normal mint and 401 force-refresh share the exact same singleflight key
-		// (cacheKey) so concurrent callers coalesce onto one /token exchange and
-		// atomic compare-and-delete never evicts a freshly minted newer token.
-		flightCh := aicodeRefreshGroup.Load().DoChan(cacheKey, func() (any, error) {
+		// (cacheKey, partitioned by token scope) so concurrent callers coalesce
+		// onto one /token exchange and atomic compare-and-delete never evicts a
+		// freshly minted newer token.
+		flightCh := aicodeRefreshGroup.Load().DoChan(antigravity.AICodeTokenFlightKey(cacheKey, tokenScope), func() (any, error) {
 			flightNow := antigravityNow()
 			exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(cacheKey, flightNow)
 			if cooldownActive {
@@ -509,7 +528,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 				return nil, errAICodeScopeMissing
 			}
 			defer exchangeGuard.Finish()
-			if cached, ok := getFreshAICodeCachedToken(cacheKey, rejectedToken, flightNow); ok {
+			if cached, ok := getFreshAICodeCachedTokenForScope(cacheKey, rejectedToken, tokenScope, flightNow); ok {
 				return antigravityAICodeFlightResult{
 					token:               cached,
 					mintedFresh:         false,
@@ -571,7 +590,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 			var commitFn func()
 			if cacheKey != "" && expiresAt.After(commitNow.Add(antigravityRequestTokenSafetyWindow)) && !rejectedFresh {
 				commitFn = func() {
-					setAICodeCachedToken(cacheKey, token, expiresAt)
+					setAICodeCachedTokenForScope(cacheKey, token, tokenScope, expiresAt)
 				}
 			}
 			// Atomically verify under the shared cooldown lock that no concurrent
@@ -673,7 +692,9 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	form.Set("refresh_token", refreshToken)
 	form.Set("client_id", antigravityClientID)
 	form.Set("client_secret", antigravityClientSecret)
-	form.Set("scope", antigravity.AICodeScope)
+	// Business AICode rejects the AICode-only token the consumer hosts require.
+	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
+	form.Set("scope", tokenScope)
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, antigravity.TokenEndpoint, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -723,7 +744,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 		fallbackMsg := fmt.Sprintf("antigravity aicode token exchange failed with status %d", mappedCode)
 		return nil, newAntigravityOAuthStatusErr(mappedCode, httpResp.Header, bodyBytes, fallbackMsg)
 	}
-	token, expiresIn, errGrant := antigravity.ParseAICodeTokenGrant(bodyBytes)
+	token, expiresIn, errGrant := antigravity.ParseAICodeTokenGrantForScope(bodyBytes, tokenScope)
 	if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
 		e.markAICodeScopeMissingWithContext(ctx, auth, antigravityAICodeCacheKey(auth), flags, antigravityNow())
 		return nil, errAICodeScopeMissing

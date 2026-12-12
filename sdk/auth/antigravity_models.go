@@ -1356,6 +1356,11 @@ func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
 
 // AICodeProbeRequest configures a single-shot GET /v1alpha:fetch* control-plane probe
 // against aicode.googleapis.com using a downscoped auth/aicode Bearer token.
+//
+// A Business AICode BaseURL changes the contract: the token carries
+// antigravity.BusinessAICodeScope, methods live under
+// /v1beta/projects/<QuotaProject>/locations/<LicenseLocation>, and UserTier is
+// sent as the required entitlement.
 type AICodeProbeRequest struct {
 	BaseURL       string
 	ProxyURL      string
@@ -1364,7 +1369,24 @@ type AICodeProbeRequest struct {
 	UserAgent     string
 	RequestReason string
 	AuthMode      string
-	HTTPClient    *http.Client
+	// UserTier is the licence tier sent as entitlement.userTier on Business AICode.
+	UserTier string
+	// LicenseLocation is the licence location bound in Business AICode paths.
+	LicenseLocation string
+	HTTPClient      *http.Client
+}
+
+// aicodeProbePath returns the path of a control-plane method for req's host.
+// fallback is the consumer path of the method.
+func aicodeProbePath(req AICodeProbeRequest, method, fallback string) string {
+	if !isBusinessAICodeBaseURL(req.BaseURL) {
+		return fallback
+	}
+	path := antigravity.AICodeMethodPath(true, method, req.QuotaProject, req.LicenseLocation)
+	if tier := strings.TrimSpace(req.UserTier); tier != "" {
+		path += "?entitlement.userTier=" + url.QueryEscape(tier)
+	}
+	return path
 }
 
 // AICodeUpgradeSubscription holds subscription upgrade metadata from FetchLicenses.
@@ -1376,6 +1398,9 @@ type AICodeUpgradeSubscription struct {
 
 // AICodeLicense represents one license entry returned by GET /v1alpha:fetchLicenses.
 type AICodeLicense struct {
+	// ProjectID is the bare project the licence is bound to; empty when the
+	// response names none.
+	ProjectID           string
 	UserTier            string
 	TierDisplayName     string
 	UpgradeSubscription *AICodeUpgradeSubscription
@@ -1386,6 +1411,31 @@ type AICodeLicensesResponse struct {
 	UserTier string
 	Licenses []AICodeLicense
 	RawBody  []byte
+}
+
+// PreferProject moves the first licence bound to projectID that carries a tier
+// to the front, so PrimaryUserTier reports the tier of that project. It leaves
+// the response untouched when projectID is empty or no licence is bound to it.
+func (r *AICodeLicensesResponse) PreferProject(projectID string) {
+	if r == nil {
+		return
+	}
+	want := antigravity.NormalizeQuotaProjectID(projectID)
+	if want == "" {
+		return
+	}
+	for i, lic := range r.Licenses {
+		if lic.ProjectID != want || strings.TrimSpace(lic.UserTier) == "" {
+			continue
+		}
+		reordered := make([]AICodeLicense, 0, len(r.Licenses))
+		reordered = append(reordered, lic)
+		reordered = append(reordered, r.Licenses[:i]...)
+		reordered = append(reordered, r.Licenses[i+1:]...)
+		r.Licenses = reordered
+		r.UserTier = strings.TrimSpace(lic.UserTier)
+		return
+	}
 }
 
 // PrimaryUserTier returns the first non-empty userTier across Licenses,
@@ -1815,13 +1865,23 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 
 // FetchAICodeLicenses invokes GET /v1alpha:fetchLicenses to discover the account's userTier and licenses.
 func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
-	data, status, errGet := doAICodeProbeGET(ctx, req, AntigravityAICodeFetchLicensesPath)
+	path := AntigravityAICodeFetchLicensesPath
+	if isBusinessAICodeBaseURL(req.BaseURL) {
+		// Licences belong to the account, so this method has no resource parent.
+		path = antigravity.BusinessAICodeFetchLicensesPath
+	}
+	data, status, errGet := doAICodeProbeGET(ctx, req, path)
 	if errGet != nil {
 		return nil, status, errGet
 	}
 	parsed, ok := ParseAICodeLicenses(data)
 	if !ok {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode fetchLicenses: invalid JSON response")
+	}
+	if isBusinessAICodeBaseURL(req.BaseURL) {
+		// An account can hold licences for several projects; the credential's own
+		// project decides which tier it is entitled to, as it does at login.
+		parsed.PreferProject(req.QuotaProject)
 	}
 	if parsed.PrimaryUserTier() == "" {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AI Code FetchLicenses response is missing userTier")
@@ -1858,6 +1918,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 				return nil, false
 			}
 			lic := AICodeLicense{
+				ProjectID:       antigravity.NormalizeQuotaProjectID(firstOJSONString(item, "projectId", "project_id")),
 				UserTier:        userTier,
 				TierDisplayName: tierDisplayName,
 			}
@@ -1879,11 +1940,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 
 // FetchAICodeQuotaStatus invokes GET /v1alpha:fetchQuotaStatus to retrieve quota summary and credit balances.
 func FetchAICodeQuotaStatus(ctx context.Context, req AICodeProbeRequest) (*AICodeQuotaStatusResponse, AntigravityProbeStatus, error) {
-	path := AntigravityAICodeFetchQuotaStatusPath
-	if bareProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); bareProject != "" && isBusinessAICodeBaseURL(req.BaseURL) {
-		path += "?parent=" + url.QueryEscape("projects/"+bareProject)
-	}
-	data, status, errGet := doAICodeProbeGET(ctx, req, path)
+	data, status, errGet := doAICodeProbeGET(ctx, req, aicodeProbePath(req, "fetchQuotaStatus", AntigravityAICodeFetchQuotaStatusPath))
 	if errGet != nil {
 		return nil, status, errGet
 	}
@@ -2205,7 +2262,7 @@ func ParseAICodeClaimBankedQuotaReset(body []byte) (*AICodeClaimBankedQuotaReset
 // FetchAICodeConfig invokes GET /v1alpha:fetchConfig to discover available experiences,
 // models, and Mendel experiment flags.
 func FetchAICodeConfig(ctx context.Context, req AICodeProbeRequest) (*AICodeConfigResponse, AntigravityProbeStatus, error) {
-	data, status, errGet := doAICodeProbeGET(ctx, req, AntigravityAICodeFetchConfigPath)
+	data, status, errGet := doAICodeProbeGET(ctx, req, aicodeProbePath(req, "fetchConfig", AntigravityAICodeFetchConfigPath))
 	if errGet != nil {
 		return nil, status, errGet
 	}

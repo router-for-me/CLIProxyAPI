@@ -1,0 +1,479 @@
+package management
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+type stubAntigravityEnterpriseOAuthService struct {
+	stubAntigravityProjectOAuthService
+	mu            sync.Mutex
+	licenceErr    error
+	gotRefresh    string
+	gotProjectID  string
+	consumerCalls int
+}
+
+func (s *stubAntigravityEnterpriseOAuthService) FetchLoginProject(ctx context.Context, token string) (antigravity.LoginProject, error) {
+	s.mu.Lock()
+	s.consumerCalls++
+	s.mu.Unlock()
+	return s.stubAntigravityProjectOAuthService.FetchLoginProject(ctx, token)
+}
+
+func (s *stubAntigravityEnterpriseOAuthService) FetchEnterpriseLoginProject(_ context.Context, refreshToken, projectID string) (antigravity.LoginProject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gotRefresh, s.gotProjectID = refreshToken, projectID
+	if s.licenceErr != nil {
+		return antigravity.LoginProject{}, s.licenceErr
+	}
+	return antigravity.LoginProject{ID: projectID, PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true, LicenseLocation: "europe"}, nil
+}
+
+func newAntigravityEnterpriseLoginRouter(t *testing.T, stub antigravityOAuthService) (*gin.Engine, *coreauth.Manager, string) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	origFactory := newAntigravityOAuthService
+	newAntigravityOAuthService = func(*config.Config) antigravityOAuthService { return stub }
+	t.Cleanup(func() { newAntigravityOAuthService = origFactory })
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.POST("/v8/management/oauth/auth-url", h.StartOAuthV8)
+	router.GET("/status", h.GetAuthStatus)
+	return router, manager, authDir
+}
+
+func TestAntigravityEnterpriseLoginSavesEnterpriseCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  func() *http.Request
+	}{
+		{"query parameters", func() *http.Request {
+			query := url.Values{"provider": {"antigravity"}, "auth_mode": {"business_licensed_enterprise"}, "project_id": {"acme-gemini-prod"}}
+			return httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?"+query.Encode(), nil)
+		}},
+		{"JSON body", func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url",
+				strings.NewReader(`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"projects/acme-gemini-prod"}`))
+			req.Header.Set("Content-Type", "application/json")
+			return req
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The consumer onboarding path fails, proving enterprise login never uses it.
+			stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+				email:      "admin@acme.example",
+				projectErr: errors.New("consumer onboarding must not run"),
+			}}
+			router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+
+			startRec := httptest.NewRecorder()
+			router.ServeHTTP(startRec, tc.req())
+			if startRec.Code != http.StatusOK {
+				t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+			}
+			var startResp struct {
+				State string `json:"state"`
+			}
+			if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+				t.Fatalf("unmarshal start response: %v", errUnmarshal)
+			}
+			t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+			if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "ag-code", ""); errCb != nil {
+				t.Fatalf("write callback file: %v", errCb)
+			}
+			if statusResp := waitForOAuthStatus(t, router, startResp.State); statusResp.Status != "ok" {
+				t.Fatalf("status = %#v, want ok", statusResp)
+			}
+
+			if stub.consumerCalls != 0 {
+				t.Fatalf("consumer onboarding ran %d times, want 0", stub.consumerCalls)
+			}
+			if stub.gotRefresh != "ag-refresh-ag-code" || stub.gotProjectID != "acme-gemini-prod" {
+				t.Fatalf("licence check got (refresh=%q, project=%q), want the login refresh token and acme-gemini-prod", stub.gotRefresh, stub.gotProjectID)
+			}
+			registered := manager.List()
+			if len(registered) != 1 {
+				t.Fatalf("expected 1 registered auth, got %d", len(registered))
+			}
+			meta := registered[0].Metadata
+			for key, want := range map[string]string{
+				"auth_mode":  "business_licensed_enterprise",
+				"project_id": "acme-gemini-prod",
+				"paid_tier":  "enterprise-tier",
+			} {
+				if got, _ := meta[key].(string); got != want {
+					t.Errorf("Metadata[%s] = %q, want %q", key, got, want)
+				}
+			}
+			// The stub authorization response carries no scope; verification proved the grant.
+			if granted, _ := meta["aicode_scope_granted"].(bool); !granted {
+				t.Errorf("Metadata[aicode_scope_granted] = %v, want true", meta["aicode_scope_granted"])
+			}
+			if !coreauth.AntigravityUsesEnterpriseAICodeRoute(registered[0]) {
+				t.Error("the saved credential should route to Business AICode")
+			}
+		})
+	}
+}
+
+func TestAntigravityEnterpriseLoginRejectsBadOptionsBeforeStartingSession(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{}
+	router, _, _ := newAntigravityEnterpriseLoginRouter(t, stub)
+	for _, tc := range []struct {
+		body      string
+		wantError string
+	}{
+		{`{"provider":"antigravity","auth_mode":"business_agent_platform_paygo"}`, "invalid auth_mode"},
+		{`{"provider":"antigravity","auth_mode":42}`, "invalid auth_mode"},
+		{`{"provider":"antigravity","auth_mode":"business_licensed_enterprise"}`, "project_id is required for enterprise login"},
+		{`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"default-cli-project"}`, "invalid project_id"},
+		{`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"Not A Project"}`, "invalid project_id"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.wantError) {
+			t.Errorf("body %s: status = %d, response = %s, want 400 with %q", tc.body, rec.Code, rec.Body.String(), tc.wantError)
+		}
+	}
+}
+
+func TestAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{
+		stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"},
+		licenceErr:                         &antigravity.HTTPStatusError{StatusCodeValue: http.StatusForbidden, Message: "GEMINI_ENTERPRISE_LICENSE_REQUIRED"},
+	}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+
+	startRec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url",
+		strings.NewReader(`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"acme-gemini-prod"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(startRec, req)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, "ag-code", ""); errCb != nil {
+		t.Fatalf("write callback file: %v", errCb)
+	}
+	statusResp := waitForOAuthStatus(t, router, startResp.State)
+	if statusResp.Status != "error" || statusResp.Error != "Failed to verify the enterprise licence for this project" {
+		t.Fatalf("status = %#v, want the enterprise licence error", statusResp)
+	}
+	if registered := manager.List(); len(registered) != 0 {
+		t.Fatalf("expected no credential after a failed licence check, got %d", len(registered))
+	}
+}
+
+func TestAntigravityLoginOptionsKeepEnterpriseModeOnTargetedRelogin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, nil, nil)
+	existing := &coreauth.Auth{ID: "antigravity-enterprise.json", Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":  "business_licensed_enterprise",
+		"project_id": "acme-gemini-prod",
+	}}
+	if _, errRegister := manager.Register(context.Background(), existing); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	resolve := func(query string, targeted bool) (antigravityLoginOptions, error) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?"+query, nil)
+		if targeted {
+			ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{AuthID: existing.ID})
+		}
+		return h.resolveAntigravityLoginOptions(ctx)
+	}
+
+	if opts, err := resolve("", true); err != nil || opts != (antigravityLoginOptions{authMode: "business_licensed_enterprise", projectID: "acme-gemini-prod"}) {
+		t.Fatalf("targeted re-login options = (%+v, %v), want the stored enterprise mode and project", opts, err)
+	}
+	if opts, err := resolve("auth_mode=personal_consumer", true); err != nil || opts != (antigravityLoginOptions{authMode: "personal_consumer"}) {
+		t.Fatalf("explicit personal re-login options = (%+v, %v), want personal_consumer", opts, err)
+	}
+	if opts, err := resolve("", false); err != nil || opts != (antigravityLoginOptions{}) {
+		t.Fatalf("untargeted login options = (%+v, %v), want none", opts, err)
+	}
+}
+
+// An administrator quota_project attribute outranks everything a login saves.
+// A re-login for a different project is rejected before the user signs in.
+func TestAntigravityLoginOptionsRejectProjectConflictingWithQuotaProjectAttribute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, nil, nil)
+	existing := &coreauth.Auth{ID: "antigravity-enterprise.json", Provider: "antigravity",
+		Attributes: map[string]string{"quota_project": "projects/pinned-project"},
+		Metadata: map[string]any{
+			"auth_mode":  "business_licensed_enterprise",
+			"project_id": "acme-gemini-prod",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), existing); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	resolve := func(query string) (antigravityLoginOptions, error) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?"+query, nil)
+		ctx.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{AuthID: existing.ID})
+		return h.resolveAntigravityLoginOptions(ctx)
+	}
+
+	want := antigravityLoginOptions{authMode: "business_licensed_enterprise", projectID: "pinned-project"}
+	if opts, err := resolve(""); err != nil || opts != want {
+		t.Fatalf("inherited options = (%+v, %v), want the pinned quota project", opts, err)
+	}
+	if opts, err := resolve("project_id=pinned-project"); err != nil || opts != want {
+		t.Fatalf("matching project options = (%+v, %v), want the pinned quota project", opts, err)
+	}
+	for _, query := range []string{"project_id=other-project", "auth_mode=business_licensed_enterprise&project_id=other-project"} {
+		if _, err := resolve(query); err == nil || err.Error() != antigravityQuotaProjectConflictMessage {
+			t.Errorf("resolve(%q) error = %v, want %q", query, err, antigravityQuotaProjectConflictMessage)
+		}
+	}
+	if opts, err := resolve("auth_mode=personal_consumer"); err != nil || opts != (antigravityLoginOptions{authMode: "personal_consumer"}) {
+		t.Fatalf("personal re-login options = (%+v, %v), want no project check", opts, err)
+	}
+}
+
+func startAntigravityEnterpriseLogin(t *testing.T, router *gin.Engine, authDir, body, code string) oauthStatusResponse {
+	t.Helper()
+	startRec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(startRec, req)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8 status = %d, body = %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		State string `json:"state"`
+	}
+	if errUnmarshal := json.Unmarshal(startRec.Body.Bytes(), &startResp); errUnmarshal != nil {
+		t.Fatalf("unmarshal start response: %v", errUnmarshal)
+	}
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if _, errCb := WriteOAuthCallbackFileForPendingSession(authDir, "antigravity", startResp.State, code, ""); errCb != nil {
+		t.Fatalf("write callback file: %v", errCb)
+	}
+	return waitForOAuthStatus(t, router, startResp.State)
+}
+
+func readAuthFileJSON(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read %s: %v", path, errRead)
+	}
+	var out map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &out); errUnmarshal != nil {
+		t.Fatalf("unmarshal %s: %v", path, errUnmarshal)
+	}
+	return out
+}
+
+// assertEnterpriseQuotaProject checks the stored file and the registered
+// credential both resolve to the project whose licence was verified.
+func assertEnterpriseQuotaProject(t *testing.T, manager *coreauth.Manager, path, id, want string) {
+	t.Helper()
+	stored := readAuthFileJSON(t, path)
+	if stale, _ := stored["quota_project"].(string); stale != "" {
+		t.Errorf("stored quota_project = %q, want it cleared", stale)
+	}
+	if got, _ := stored["project_id"].(string); got != want {
+		t.Errorf("stored project_id = %q, want %q", got, want)
+	}
+	if got, _ := stored["priority"].(float64); got != 4 {
+		t.Errorf("stored priority = %v, want operator metadata preserved", stored["priority"])
+	}
+	registered, ok := manager.GetByID(id)
+	if !ok || registered == nil {
+		t.Fatalf("credential %s is not registered", id)
+	}
+	if got := coreauth.ResolveAntigravityAICodeQuotaProject(registered); got != want {
+		t.Errorf("effective quota project = %q, want %q", got, want)
+	}
+}
+
+// A stored quota_project outranks project_id. Re-login with a new project must
+// leave inference on the project whose licence was verified, not the old one.
+func TestAntigravityEnterpriseTargetedReloginReplacesStaleQuotaProject(t *testing.T) {
+	const fileName = "antigravity-admin@acme.example.json"
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	filePath := filepath.Join(authDir, fileName)
+	stored := map[string]any{
+		"type":          "antigravity",
+		"email":         "admin@acme.example",
+		"access_token":  "expired-access",
+		"refresh_token": "old-refresh",
+		"auth_mode":     "business_licensed_enterprise",
+		"project_id":    "old-project",
+		"quota_project": "old-project",
+		"priority":      float64(4),
+	}
+	raw, errMarshal := json.Marshal(stored)
+	if errMarshal != nil {
+		t.Fatalf("marshal stored credential: %v", errMarshal)
+	}
+	if errWrite := os.WriteFile(filePath, raw, 0o600); errWrite != nil {
+		t.Fatalf("write stored credential: %v", errWrite)
+	}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID: fileName, FileName: fileName, Provider: "antigravity", Metadata: stored,
+		Attributes: map[string]string{coreauth.AttributePath: filePath},
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	// The mode is inherited from the stored credential; only the project changes.
+	status := startAntigravityEnterpriseLogin(t, router, authDir, `{"provider":"antigravity","name":"`+fileName+`","project_id":"new-project"}`, "relogin-code")
+	if status.Status != "ok" {
+		t.Fatalf("targeted re-login status = %#v, want ok", status)
+	}
+	if stub.gotProjectID != "new-project" {
+		t.Fatalf("licence verified against %q, want new-project", stub.gotProjectID)
+	}
+	assertEnterpriseQuotaProject(t, manager, filePath, fileName, "new-project")
+}
+
+func TestAntigravityEnterpriseUntargetedReloginReplacesStaleQuotaProject(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+
+	login := func(project, code string) {
+		t.Helper()
+		body := `{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"` + project + `"}`
+		if status := startAntigravityEnterpriseLogin(t, router, authDir, body, code); status.Status != "ok" {
+			t.Fatalf("login for %s status = %#v, want ok", project, status)
+		}
+	}
+	login("old-project", "first-code")
+	fileName := "antigravity-" + antigravity.LoginAccountBinding("10001") + ".json"
+	filePath := filepath.Join(authDir, fileName)
+
+	// An operator then pins the quota project and a priority in the stored file.
+	stored := readAuthFileJSON(t, filePath)
+	stored["quota_project"] = "old-project"
+	stored["priority"] = float64(4)
+	raw, errMarshal := json.Marshal(stored)
+	if errMarshal != nil {
+		t.Fatalf("marshal stored credential: %v", errMarshal)
+	}
+	if errWrite := os.WriteFile(filePath, raw, 0o600); errWrite != nil {
+		t.Fatalf("write stored credential: %v", errWrite)
+	}
+
+	login("new-project", "second-code")
+	if stub.gotProjectID != "new-project" {
+		t.Fatalf("licence verified against %q, want new-project", stub.gotProjectID)
+	}
+	assertEnterpriseQuotaProject(t, manager, filePath, fileName, "new-project")
+}
+
+// An untargeted login learns which credential it replaces only after sign-in.
+// A conflicting quota_project attribute on that credential fails the session.
+func TestAntigravityEnterpriseUntargetedLoginRejectsConflictingQuotaProjectAttribute(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	fileName := "antigravity-" + antigravity.LoginAccountBinding("10001") + ".json"
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID: fileName, FileName: fileName, Provider: "antigravity",
+		Attributes: map[string]string{"quota_project": "pinned-project", "runtime_only": "true"},
+		Metadata:   map[string]any{"auth_mode": "business_licensed_enterprise", "project_id": "pinned-project"},
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	status := startAntigravityEnterpriseLogin(t, router, authDir,
+		`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"other-project"}`, "conflict-code")
+	if status.Status != "error" || status.Error != antigravityQuotaProjectConflictMessage {
+		t.Fatalf("status = %#v, want the quota project conflict error", status)
+	}
+	if _, errStat := os.Stat(filepath.Join(authDir, fileName)); !os.IsNotExist(errStat) {
+		t.Fatalf("a rejected login must not save a credential (stat error = %v)", errStat)
+	}
+}
+
+func TestListAuthFilesExposesAntigravityAuthModeOnV8Only(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, nil, nil)
+	for _, auth := range []*coreauth.Auth{
+		{ID: "enterprise.json", FileName: "enterprise.json", Provider: "antigravity", Metadata: map[string]any{"auth_mode": "business_licensed_enterprise", "project_id": "acme-gemini-prod"}},
+		{ID: "consumer.json", FileName: "consumer.json", Provider: "antigravity", Metadata: map[string]any{"project_id": "consumer-proj-1"}},
+	} {
+		// Credentials without a file path are listed only when runtime-only.
+		auth.Attributes = map[string]string{"runtime_only": "true"}
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("register auth: %v", errRegister)
+		}
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	listFiles := func(v8 bool) map[string]map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		target := "/v0/management/auth-files"
+		if v8 {
+			target = "/v8/management/credentials"
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		h.ListAuthFiles(ctx)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Files []map[string]any `json:"files"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+			t.Fatalf("failed to unmarshal files: %v", errUnmarshal)
+		}
+		out := make(map[string]map[string]any, len(resp.Files))
+		for _, f := range resp.Files {
+			id, _ := f["id"].(string)
+			out[id] = f
+		}
+		return out
+	}
+
+	v8Files := listFiles(true)
+	if got := v8Files["enterprise.json"]["auth_mode"]; got != "business_licensed_enterprise" {
+		t.Fatalf("v8 enterprise auth_mode = %v, want business_licensed_enterprise", got)
+	}
+	if _, present := v8Files["consumer.json"]["auth_mode"]; present {
+		t.Fatal("v8 consumer entry must not carry auth_mode")
+	}
+	if _, present := listFiles(false)["enterprise.json"]["auth_mode"]; present {
+		t.Fatal("the frozen v0 listing must not gain auth_mode")
+	}
+}

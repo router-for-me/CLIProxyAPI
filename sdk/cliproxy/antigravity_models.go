@@ -680,7 +680,9 @@ func antigravityFailureNextRetryLocked(cacheKey, tokenFailureKey string) time.Ti
 
 type antigravityAICodeProbeTokenEntry struct {
 	accessToken string
-	expiresAt   time.Time
+	// scope is the OAuth scope the token was minted for; empty means AICodeScope.
+	scope     string
+	expiresAt time.Time
 }
 
 type antigravityAICodeProbeOutcome int
@@ -892,6 +894,20 @@ func resolveAntigravityAICodeModeWithConfig(cfg *config.Config) string {
 	return internalconfig.AntigravityAICodeEndpointModeV1Internal
 }
 
+// resolveAntigravityAICodeModeForAuth resolves the AICode endpoint mode for one
+// credential: enterprise subscriptions use v1alpha whatever the service-wide mode is.
+func resolveAntigravityAICodeModeForAuth(auth *coreauth.Auth, cfg *config.Config) string {
+	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
+		if _, errParse := strconv.ParseBool(envVal); errParse == nil {
+			return resolveAntigravityAICodeModeWithConfig(cfg)
+		}
+	}
+	if coreauth.AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return internalconfig.AntigravityAICodeEndpointModeV1Alpha
+	}
+	return resolveAntigravityAICodeModeWithConfig(cfg)
+}
+
 func resolveAntigravityAICodeProbeBaseURL(auth *coreauth.Auth) (baseURL string, hasExplicitBaseURL bool) {
 	if trimmedEnv := coreauth.NormalizeAntigravityAdminEndpoint(os.Getenv("AICODE_ENDPOINT_URL")); trimmedEnv != "" {
 		return trimmedEnv, true
@@ -926,7 +942,7 @@ func antigravityCapabilityKeyWithConfig(auth *coreauth.Auth, cfg *config.Config)
 		effectiveAntigravityV1InternalEndpoint(auth),
 		antigravityModelFetchProxyURLWithConfig(auth, cfg),
 		resolveAntigravityModelUserAgent(auth, cfg),
-		resolveAntigravityAICodeModeWithConfig(cfg),
+		resolveAntigravityAICodeModeForAuth(auth, cfg),
 	)
 }
 
@@ -945,7 +961,7 @@ func (s *Service) antigravitySnapshotRouteFingerprint(auth *coreauth.Auth) strin
 		cfg = s.cfg
 		s.cfgMu.RUnlock()
 	}
-	return antigravitySnapshotRouteFingerprint(auth, resolveAntigravityAICodeModeWithConfig(cfg))
+	return antigravitySnapshotRouteFingerprint(auth, resolveAntigravityAICodeModeForAuth(auth, cfg))
 }
 
 func antigravityCapabilityKeyForRouteWithAICode(auth *coreauth.Auth, endpoint, proxy, userAgent, aicodeMode string) string {
@@ -990,7 +1006,7 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 	endpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	userAgent := resolveAntigravityModelUserAgent(auth, cfg)
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
+	aicodeMode := resolveAntigravityAICodeModeForAuth(auth, cfg)
 	key := antigravityCapabilityKeyForRouteWithAICode(auth, endpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
 	return s.cachedAntigravityHintsForKey(auth, endpoint, routeFingerprint, key, aicodeMode)
@@ -1289,7 +1305,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 	effectiveEndpoint := effectiveAntigravityV1InternalEndpoint(auth)
 	proxyURL := antigravityModelFetchProxyURLWithConfig(auth, cfg)
 	userAgent := resolveAntigravityModelUserAgent(auth, cfg)
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(cfg)
+	aicodeMode := resolveAntigravityAICodeModeForAuth(auth, cfg)
 	cacheKey := antigravityCapabilityKeyForRouteWithAICode(auth, effectiveEndpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
 	snapshotRouteFingerprint := antigravitySnapshotRouteFingerprint(auth, aicodeMode)
@@ -2051,13 +2067,20 @@ func (s *Service) warnAntigravitySignOutMissingAICodeScope(ctx context.Context, 
 }
 
 func getFreshAntigravityAICodeToken(credKey string, now time.Time) (string, bool) {
+	return getFreshAntigravityAICodeTokenForScope(credKey, antigravity.AICodeScope, now)
+}
+
+// getFreshAntigravityAICodeTokenForScope returns the cached token only when it
+// was minted for tokenScope. A credential whose route changed keeps its cache
+// key, so a token minted for the previous route must read as a miss.
+func getFreshAntigravityAICodeTokenForScope(credKey, tokenScope string, now time.Time) (string, bool) {
 	if credKey == "" {
 		return "", false
 	}
 	antigravityAICodeTokenCacheMu.Lock()
 	defer antigravityAICodeTokenCacheMu.Unlock()
 	entry, ok := antigravityAICodeTokenCache.Get(credKey)
-	if !ok || entry.accessToken == "" {
+	if !ok || entry.accessToken == "" || !antigravity.AICodeTokenScopeMatches(entry.scope, tokenScope) {
 		return "", false
 	}
 	if entry.expiresAt.After(now.Add(antigravityAICodeTokenRefreshBuffer)) {
@@ -2149,11 +2172,17 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 }
 
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
+	return acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, antigravity.AICodeScope, userAgents...)
+}
+
+// acquireAntigravityAICodeAccessTokenForScope mints the downscoped token an
+// AICode route accepts (see antigravity.AICodeTokenScope).
+func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, refreshToken, proxyURL, tokenScope string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
 	now := antigravityNowFunc()
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
 	}
-	if cached, ok := getFreshAntigravityAICodeToken(credKey, now); ok {
+	if cached, ok := getFreshAntigravityAICodeTokenForScope(credKey, tokenScope, now); ok {
 		return cached, sdkauth.AntigravityProbeStatusSuccess, nil
 	}
 	if ctx == nil {
@@ -2167,14 +2196,16 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		token  string
 		status sdkauth.AntigravityProbeStatus
 	}
-	flightCh := antigravityAICodeTokenGroup.Load().DoChan(credKey, func() (any, error) {
+	// The flight is partitioned by scope so a mint for one route never answers a
+	// caller that needs the token of another.
+	flightCh := antigravityAICodeTokenGroup.Load().DoChan(antigravity.AICodeTokenFlightKey(credKey, tokenScope), func() (any, error) {
 		flightNow := antigravityNowFunc()
 		exchangeGuard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(credKey, flightNow)
 		if cooldownActive {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, fmt.Errorf("aicode scope cooldown active")
 		}
 		defer exchangeGuard.Finish()
-		if cached, ok := getFreshAntigravityAICodeToken(credKey, flightNow); ok {
+		if cached, ok := getFreshAntigravityAICodeTokenForScope(credKey, tokenScope, flightNow); ok {
 			return tokenFlightResult{token: cached, status: sdkauth.AntigravityProbeStatusSuccess}, nil
 		}
 
@@ -2189,7 +2220,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		form.Set("refresh_token", refreshToken)
 		form.Set("client_id", antigravity.ClientID)
 		form.Set("client_secret", antigravity.ClientSecret)
-		form.Set("scope", antigravity.AICodeScope)
+		form.Set("scope", tokenScope)
 
 		// Detach caller cancellation so one caller timing out or canceling does not
 		// abort other singleflight waiters sharing this credential acquisition.
@@ -2244,7 +2275,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			}
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("aicode token exchange in-band error: %s", rpcErr.Summary())
 		}
-		accessToken, expiresIn, errGrant := antigravity.ParseAICodeTokenGrant(bodyBytes)
+		accessToken, expiresIn, errGrant := antigravity.ParseAICodeTokenGrantForScope(bodyBytes, tokenScope)
 		if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
 			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, errGrant
@@ -2264,6 +2295,7 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 			antigravityAICodeTokenCacheMu.Lock()
 			antigravityAICodeTokenCache.Set(credKey, antigravityAICodeProbeTokenEntry{
 				accessToken: accessToken,
+				scope:       tokenScope,
 				expiresAt:   expiresAt,
 			})
 			antigravityAICodeTokenCacheMu.Unlock()
@@ -2317,7 +2349,10 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = userAgent
 	}
-	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
+	// Business AICode rejects the AICode-only token the consumer hosts require.
+	tokenScope := antigravity.AICodeTokenScope(helps.IsAntigravityBusinessAICodeHost(baseURL))
+	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2332,17 +2367,18 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 	}
 
-	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
 	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
 
 	probeReq := sdkauth.AICodeProbeRequest{
-		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth),
-		BaseURL:      baseURL,
-		ProxyURL:     proxyURL,
-		AccessToken:  aicodeToken,
-		QuotaProject: quotaProject,
-		UserAgent:    userAgent,
-		AuthMode:     helps.AntigravityAuthMode(auth),
+		HTTPClient:      s.antigravitySharedProbeClient(ctx, cfg, auth),
+		BaseURL:         baseURL,
+		ProxyURL:        proxyURL,
+		AccessToken:     aicodeToken,
+		QuotaProject:    quotaProject,
+		UserAgent:       userAgent,
+		AuthMode:        helps.AntigravityAuthMode(auth),
+		UserTier:        helps.AntigravityAICodeUserTier(auth),
+		LicenseLocation: coreauth.AntigravityLicenseLocation(auth),
 	}
 	classifyConfigFailure := func(stage string, cfgStatus sdkauth.AntigravityProbeStatus, errCfg error, flags map[string]bool) antigravityAICodeProbeOutcome {
 		switch cfgStatus {
@@ -2382,7 +2418,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		retried401 = true
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
-		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
 		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
 			switch freshStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -3328,7 +3364,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 					if hasNonEmptyModels(models) {
 						pub.registered = true
 						pub.registeredCacheKey = expectedKey
-						pub.registeredRouteFingerprint = antigravitySnapshotRouteFingerprint(current, resolveAntigravityAICodeModeWithConfig(s.cfg))
+						pub.registeredRouteFingerprint = antigravitySnapshotRouteFingerprint(current, resolveAntigravityAICodeModeForAuth(current, s.cfg))
 						pub.registeredRegistration = current.RegistrationEpoch
 						pub.registeredGeneration = current.Generation
 					} else {
@@ -3398,7 +3434,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 	// queuing successors so a stalled old request cannot hold its account worker.
 	s.cancelStaleAntigravityProbes("")
 	s.cfgMu.RLock()
-	aicodeMode := resolveAntigravityAICodeModeWithConfig(s.cfg)
+	modeCfg := s.cfg
 	s.cfgMu.RUnlock()
 	for _, auth := range s.coreManager.List() {
 		if ctx.Err() != nil {
@@ -3420,7 +3456,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		needsPublish := s.antigravitySnapshotNeedsPublishLocked(snapshot, key, entry, routeFP)
 		seededStale := s.antigravitySeededSnapshotStaleLocked(snapshot, entry, routeFP)
 		staleRevoke := entry.hints.ModelIDs == nil && s.antigravityPublishedSnapshotStaleForRouteLocked(snapshot.ID, key, routeFP)
-		scopeRevoked := antigravityCatalogScopeDenied(snapshot, aicodeMode) && !entry.hints.strictAICodeDenial
+		scopeRevoked := antigravityCatalogScopeDenied(snapshot, resolveAntigravityAICodeModeForAuth(snapshot, modeCfg)) && !entry.hints.strictAICodeDenial
 		fresh := !needsPublish && !entry.checkSeededEnums && !seededStale && !staleRevoke && !scopeRevoked && ((antigravityNowFunc().Before(entry.expiresAt) && registered && persisted) || antigravityNowFunc().Before(antigravityFailureNextRetryLocked(key, failureKey)))
 		antigravityCapabilityMu.RUnlock()
 		if fresh {

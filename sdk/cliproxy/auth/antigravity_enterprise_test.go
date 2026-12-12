@@ -1,0 +1,122 @@
+package auth
+
+import (
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+func TestAntigravityEnterpriseCredentialUsesBusinessAICodeRoute(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	enterprise := &Auth{Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":  antigravity.AuthModeBusinessLicensedEnterprise,
+		"project_id": "acme-gemini-prod",
+	}}
+	consumer := &Auth{Provider: "antigravity", Metadata: map[string]any{"project_id": "consumer-proj-1"}}
+	pinned := &Auth{Provider: "antigravity",
+		Attributes: map[string]string{"auth_mode": antigravity.AuthModeBusinessLicensedEnterprise, "base_url": "https://daily-cloudcode-pa.googleapis.com"},
+		Metadata:   map[string]any{"project_id": "acme-gemini-prod"},
+	}
+
+	if !AntigravityUsesEnterpriseAICodeRoute(enterprise) {
+		t.Fatal("enterprise credential without an endpoint should use the Business AICode route")
+	}
+	if AntigravityUsesEnterpriseAICodeRoute(consumer) || AntigravityUsesEnterpriseAICodeRoute(nil) {
+		t.Fatal("consumer or nil credentials must not use the Business AICode route")
+	}
+	if AntigravityUsesEnterpriseAICodeRoute(pinned) {
+		t.Fatal("an administrator endpoint must keep control of enterprise routing")
+	}
+
+	if base, ok := ResolveAntigravityCustomAICodeBaseURL(enterprise); !ok || base != antigravity.BusinessAICodeAPIEndpoint {
+		t.Fatalf("enterprise AICode base URL = (%q, %v), want %q", base, ok, antigravity.BusinessAICodeAPIEndpoint)
+	}
+	if base, ok := ResolveAntigravityCustomAICodeBaseURL(consumer); ok {
+		t.Fatalf("consumer AICode base URL = %q, want none", base)
+	}
+	if base, ok := ResolveAntigravityCustomAICodeBaseURL(pinned); ok {
+		t.Fatalf("pinned v1internal endpoint resolved AICode base URL %q, want none", base)
+	}
+
+	// The catalog route of an enterprise credential is v1alpha even in the default mode.
+	defaultCfg := &config.Config{}
+	alphaCfg := &config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}}
+	if got, want := AntigravitySnapshotRouteFingerprint(enterprise, defaultCfg), AntigravitySnapshotRouteFingerprint(enterprise, alphaCfg); got != want {
+		t.Fatalf("enterprise route fingerprint in default mode = %q, want the v1alpha fingerprint %q", got, want)
+	}
+	if AntigravitySnapshotRouteFingerprint(consumer, defaultCfg) == AntigravitySnapshotRouteFingerprint(consumer, alphaCfg) {
+		t.Fatal("consumer route fingerprint must still follow the service-wide mode")
+	}
+
+	t.Setenv("USE_AICODE", "false")
+	if got, want := AntigravitySnapshotRouteFingerprint(enterprise, defaultCfg), AntigravitySnapshotRouteFingerprintForMode(enterprise, config.AntigravityAICodeEndpointModeV1Internal); got != want {
+		t.Fatalf("USE_AICODE=false fingerprint = %q, want the v1internal fingerprint %q", got, want)
+	}
+}
+
+// CLIProxyAPIHome resolves routes from the service-wide mode only. A credential
+// dispatched by Home must keep that contract so execution matches Home's catalog.
+func TestAntigravityEnterpriseRouteDefaultDoesNotApplyToHomeCredentials(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+
+	homeScoped := &Auth{Provider: "antigravity",
+		Attributes: map[string]string{AntigravityModelEnumHomeScopeAttribute: "home-registration-1"},
+		Metadata: map[string]any{
+			"auth_mode":  antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id": "acme-gemini-prod",
+		},
+	}
+	if !IsAntigravityEnterpriseAuth(homeScoped) {
+		t.Fatal("the Home credential is still an enterprise credential")
+	}
+	if AntigravityUsesEnterpriseAICodeRoute(homeScoped) {
+		t.Fatal("a Home-dispatched enterprise credential must not use the local Business AICode default")
+	}
+	if base, ok := ResolveAntigravityCustomAICodeBaseURL(homeScoped); ok {
+		t.Fatalf("Home credential AICode base URL = %q, want none", base)
+	}
+	defaultCfg := &config.Config{}
+	if got, want := AntigravitySnapshotRouteFingerprint(homeScoped, defaultCfg), AntigravitySnapshotRouteFingerprintForMode(homeScoped, config.AntigravityAICodeEndpointModeV1Internal); got != want {
+		t.Fatalf("Home credential fingerprint = %q, want the service-wide v1internal fingerprint %q", got, want)
+	}
+}
+
+func TestAntigravityAuthModeReadsAttributesBeforeMetadata(t *testing.T) {
+	auth := &Auth{
+		Attributes: map[string]string{"authMode": " business_agent_platform_paygo "},
+		Metadata:   map[string]any{"auth_mode": antigravity.AuthModeBusinessLicensedEnterprise},
+	}
+	if got := AntigravityAuthMode(auth); got != "business_agent_platform_paygo" {
+		t.Fatalf("AntigravityAuthMode = %q, want the attribute value", got)
+	}
+	auth.Attributes = nil
+	if !IsAntigravityEnterpriseAuth(auth) {
+		t.Fatal("metadata auth_mode should mark the credential as enterprise")
+	}
+}
+
+func TestAntigravityLicenseLocationReadsAttributesBeforeMetadata(t *testing.T) {
+	if got := AntigravityLicenseLocation(nil); got != antigravity.DefaultBusinessLicenseLocation {
+		t.Fatalf("AntigravityLicenseLocation(nil) = %q, want %q", got, antigravity.DefaultBusinessLicenseLocation)
+	}
+	auth := &Auth{
+		Attributes: map[string]string{"license_location": " us "},
+		Metadata:   map[string]any{"license_location": "europe"},
+	}
+	if got := AntigravityLicenseLocation(auth); got != "us" {
+		t.Fatalf("AntigravityLicenseLocation = %q, want the attribute value", got)
+	}
+	auth.Attributes = nil
+	if got := AntigravityLicenseLocation(auth); got != "europe" {
+		t.Fatalf("AntigravityLicenseLocation = %q, want the metadata value", got)
+	}
+	// The location is a path segment, so anything else falls back to the default.
+	auth.Metadata["license_location"] = "europe/../../v1internal"
+	if got := AntigravityLicenseLocation(auth); got != antigravity.DefaultBusinessLicenseLocation {
+		t.Fatalf("AntigravityLicenseLocation = %q, want %q for an unsafe value", got, antigravity.DefaultBusinessLicenseLocation)
+	}
+}

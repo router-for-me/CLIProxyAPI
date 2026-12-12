@@ -1325,6 +1325,14 @@ type LoginProject struct {
 	CurrentTierUpgradeType string
 	PaidTierUpgradeType    string
 	Region                 string
+	// AuthMode is the auth_mode chosen for the login; empty keeps the stored value.
+	AuthMode string
+	// AICodeGrantVerified reports that verification minted the downscoped token
+	// the credential's AICode route requires from the login refresh token,
+	// proving the grant even when the authorization response carried no scope.
+	AICodeGrantVerified bool
+	// LicenseLocation is the location of the verified enterprise licence.
+	LicenseLocation string
 }
 
 // FetchLoginProject validates the project and eligibility before persisting a new login.

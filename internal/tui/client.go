@@ -1084,6 +1084,41 @@ func (c *Client) StartOAuthFlow(legacyAPIPath string) (map[string]any, error) {
 	return nil, err
 }
 
+// antigravityEnterpriseAuthMode is the auth_mode of a Google enterprise AI
+// subscription, as the v8 login endpoint expects it.
+const antigravityEnterpriseAuthMode = "business_licensed_enterprise"
+
+// StartAntigravityEnterpriseOAuthFlow begins an Antigravity login for a Google
+// enterprise subscription licensed on projectID. The options travel in the
+// POST body so the project stays out of the URL. Only the v8 endpoint accepts
+// them, so there is no v0 fallback: a consumer login would be the wrong account type.
+func (c *Client) StartAntigravityEnterpriseOAuthFlow(projectID string) (map[string]any, error) {
+	body, errMarshal := json.Marshal(map[string]any{
+		"provider":   "antigravity",
+		"is_webui":   true,
+		"auth_mode":  antigravityEnterpriseAuthMode,
+		"project_id": strings.TrimSpace(projectID),
+	})
+	if errMarshal != nil {
+		return nil, errMarshal
+	}
+	data, code, _, errRequest := c.doRequest("POST", "/v8/management/oauth/auth-url", strings.NewReader(string(body)))
+	if errRequest != nil {
+		return nil, errRequest
+	}
+	if isRouteUnsupported(code) {
+		return nil, fmt.Errorf("the server does not support enterprise login (HTTP %d)", code)
+	}
+	if code >= 400 {
+		return nil, fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(data)))
+	}
+	var result map[string]any
+	if errDecode := json.Unmarshal(data, &result); errDecode != nil {
+		return nil, errDecode
+	}
+	return result, nil
+}
+
 // SubmitOAuthCallback posts a callback URL to the management server, preferring
 // the v8 callback endpoint.
 func (c *Client) SubmitOAuthCallback(providerKey, redirectURL, state string) error {

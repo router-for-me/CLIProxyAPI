@@ -17,17 +17,19 @@ type oauthProvider struct {
 	apiPath    string // legacy v0 management path segment (e.g. "codex-auth-url")
 	emoji      string
 	deviceFlow bool // true for RFC 8628 device-code providers
+	enterprise bool // true when the login needs the licence's Google Cloud project first
 }
 
 var oauthProviders = []oauthProvider{
-	{"Claude (Anthropic)", "anthropic-auth-url", "🟧", false},
-	{"Codex (OpenAI)", "codex-auth-url", "🟩", false},
-	{"Antigravity", "antigravity-auth-url", "🟪", false},
-	{"Kimi (kimi.com)", "kimi-auth-url", "🟫", true},
-	{"Kimi (kimi.ai)", "kimi-ai-auth-url", "🟫", true},
-	{"xAI", "xai-auth-url", "⬛", true},
-	{"Meta", "meta-auth-url", "🔵", true},
-	{"Google AI Ultra", "google-ultra-auth-url", "🔷", false},
+	{"Claude (Anthropic)", "anthropic-auth-url", "🟧", false, false},
+	{"Codex (OpenAI)", "codex-auth-url", "🟩", false, false},
+	{"Antigravity", "antigravity-auth-url", "🟪", false, false},
+	{"Antigravity (Enterprise)", "antigravity-auth-url", "🟪", false, true},
+	{"Kimi (kimi.com)", "kimi-auth-url", "🟫", true, false},
+	{"Kimi (kimi.ai)", "kimi-ai-auth-url", "🟫", true, false},
+	{"xAI", "xai-auth-url", "⬛", true, false},
+	{"Meta", "meta-auth-url", "🔵", true, false},
+	{"Google AI Ultra", "google-ultra-auth-url", "🔷", false, false},
 }
 
 // oauthTabModel handles OAuth login flows.
@@ -53,6 +55,10 @@ type oauthTabModel struct {
 	callbackInput textinput.Model
 	inputActive   bool // true when user is typing callback URL
 
+	// Enterprise login: the project is collected before the flow starts.
+	projectInput      textinput.Model
+	enterpriseProject string // project the current enterprise attempt signs in for
+
 	// pollGeneration invalidates in-flight start/poll commands after cancel or restart.
 	pollGeneration int
 }
@@ -60,7 +66,8 @@ type oauthTabModel struct {
 type oauthState int
 
 const (
-	oauthIdle oauthState = iota
+	oauthIdle         oauthState = iota
+	oauthProjectInput            // enterprise login: waiting for the Google Cloud project ID
 	oauthPending
 	oauthRemote // remote browser mode: waiting for manual callback or device auth
 	oauthSuccess
@@ -104,10 +111,21 @@ func newOAuthTabModel(client *Client) oauthTabModel {
 	ti.Placeholder = "http://localhost:.../auth/callback?code=...&state=..."
 	ti.CharLimit = 2048
 	ti.Prompt = "  回调 URL: "
+	project := textinput.New()
+	project.Placeholder = "my-company-project"
+	project.CharLimit = 128
+	project.Prompt = "  > "
 	return oauthTabModel{
 		client:        client,
 		callbackInput: ti,
+		projectInput:  project,
 	}
+}
+
+// capturesText reports whether the tab is reading typed text, so the app must
+// not treat printable keys such as "q" as global shortcuts.
+func (m oauthTabModel) capturesText() bool {
+	return m.state == oauthProjectInput || (m.inputActive && !m.deviceFlow)
 }
 
 func (m oauthTabModel) Init() tea.Cmd {
@@ -186,6 +204,42 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// ---- Enterprise login: typing the Google Cloud project ID ----
+		if m.state == oauthProjectInput {
+			switch msg.String() {
+			case "enter":
+				project := strings.TrimSpace(m.projectInput.Value())
+				if project == "" {
+					m.message = errorStyle.Render("✗ " + T("oauth_project_empty"))
+					m.viewport.SetContent(m.renderContent())
+					return m, nil
+				}
+				if m.cursor < 0 || m.cursor >= len(oauthProviders) {
+					return m, nil
+				}
+				provider := oauthProviders[m.cursor]
+				m.projectInput.Blur()
+				m.enterpriseProject = project
+				m.pollGeneration++
+				m.state = oauthPending
+				m.message = warningStyle.Render(fmt.Sprintf(T("oauth_initiating"), provider.name))
+				m.viewport.SetContent(m.renderContent())
+				return m, m.startOAuth(provider, project, m.pollGeneration)
+			case "esc":
+				m.projectInput.Blur()
+				m.state = oauthIdle
+				m.message = ""
+				m.viewport.SetContent(m.renderContent())
+				return m, nil
+			default:
+				var cmd tea.Cmd
+				m.message = ""
+				m.projectInput, cmd = m.projectInput.Update(msg)
+				m.viewport.SetContent(m.renderContent())
+				return m, cmd
+			}
+		}
+
 		// ---- Input active: typing callback URL (web flow only) ----
 		if m.inputActive && !m.deviceFlow {
 			switch msg.String() {
@@ -258,11 +312,22 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 		case "enter":
 			if m.cursor >= 0 && m.cursor < len(oauthProviders) {
 				provider := oauthProviders[m.cursor]
+				m.enterpriseProject = ""
+				if provider.enterprise {
+					// The licence project is part of the login request, so ask first.
+					m.state = oauthProjectInput
+					m.message = ""
+					m.err = nil
+					m.projectInput.SetValue("")
+					m.projectInput.Focus()
+					m.viewport.SetContent(m.renderContent())
+					return m, textinput.Blink
+				}
 				m.pollGeneration++
 				m.state = oauthPending
 				m.message = warningStyle.Render(fmt.Sprintf(T("oauth_initiating"), provider.name))
 				m.viewport.SetContent(m.renderContent())
-				return m, m.startOAuth(provider, m.pollGeneration)
+				return m, m.startOAuth(provider, "", m.pollGeneration)
 			}
 			return m, nil
 		case "esc":
@@ -283,10 +348,19 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 	return m, cmd
 }
 
-func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cmd {
+// startOAuth begins the login for provider. enterpriseProject is the Google
+// Cloud project of an enterprise login and is empty for every other provider.
+func (m oauthTabModel) startOAuth(provider oauthProvider, enterpriseProject string, generation int) tea.Cmd {
 	return func() tea.Msg {
-		// Call the shared v8 auth-url endpoint (falls back to the v0 route).
-		data, err := m.client.StartOAuthFlow(provider.apiPath)
+		var data map[string]any
+		var err error
+		if provider.enterprise {
+			// Enterprise options exist only on the v8 endpoint.
+			data, err = m.client.StartAntigravityEnterpriseOAuthFlow(enterpriseProject)
+		} else {
+			// Call the shared v8 auth-url endpoint (falls back to the v0 route).
+			data, err = m.client.StartOAuthFlow(provider.apiPath)
+		}
 		if err != nil {
 			return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, err)}
 		}
@@ -463,6 +537,7 @@ func (m *oauthTabModel) SetSize(w, h int) {
 	m.width = w
 	m.height = h
 	m.callbackInput.Width = w - 16
+	m.projectInput.Width = w - 16
 	if !m.ready {
 		m.viewport = viewport.New(w, h)
 		m.viewport.SetContent(m.renderContent())
@@ -506,6 +581,18 @@ func (m oauthTabModel) renderContent() string {
 		return sb.String()
 	}
 
+	// ---- Enterprise login: project prompt ----
+	if m.state == oauthProjectInput {
+		sb.WriteString(helpStyle.Render(T("oauth_project_hint")))
+		sb.WriteString("\n\n")
+		sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(T("oauth_project_id")))
+		sb.WriteString("\n")
+		sb.WriteString(m.projectInput.View())
+		sb.WriteString("\n")
+		sb.WriteString(helpStyle.Render("  " + T("enter_submit") + " • " + T("esc_cancel")))
+		return sb.String()
+	}
+
 	sb.WriteString(helpStyle.Render(T("oauth_select")))
 	sb.WriteString("\n\n")
 
@@ -538,6 +625,11 @@ func (m oauthTabModel) renderRemoteMode() string {
 	providerStyle := lipgloss.NewStyle().Bold(true).Foreground(colorHighlight)
 	sb.WriteString(providerStyle.Render(fmt.Sprintf("  ✦ %s OAuth", m.providerName)))
 	sb.WriteString("\n\n")
+
+	if m.enterpriseProject != "" {
+		sb.WriteString(helpStyle.Render(fmt.Sprintf(T("oauth_project_line"), m.enterpriseProject)))
+		sb.WriteString("\n\n")
+	}
 
 	// Auth URL section
 	sb.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorInfo).Render(T("oauth_auth_url")))

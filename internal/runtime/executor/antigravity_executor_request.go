@@ -263,8 +263,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocWithBase(ctx context.Contex
 }
 
 const (
-	antigravityAICodeStreamPath   = "/v1alpha:streamGenerateContent"
-	antigravityAICodeGeneratePath = "/v1alpha:generateContent"
+	antigravityAICodeStreamMethod   = "streamGenerateContent"
+	antigravityAICodeGenerateMethod = "generateContent"
 )
 
 type antigravityBuiltRequest struct {
@@ -323,7 +323,7 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // "auto" mode is gated by Mendel flags (use-aicode-jetski-endpoint,
 // enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
 // into selection.
-func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
+func resolveAntigravityAICodeTarget(cfg *config.Config, auth *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
 	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
 		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
 			if b {
@@ -331,6 +331,10 @@ func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, se
 			}
 			return config.AntigravityAICodeEndpointModeV1Internal, false, false
 		}
+	}
+	// Enterprise subscriptions use Business AICode whatever the service-wide mode is.
+	if cliproxyauth.AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
 	}
 	if cfg != nil {
 		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
@@ -351,6 +355,13 @@ func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, se
 
 func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
 	return helps.ResolveAntigravityAICodeBaseURLForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth)
+}
+
+// antigravityAICodeTokenScopeForAuth returns the scope of the downscoped token
+// the credential's AICode route accepts.
+func antigravityAICodeTokenScopeForAuth(auth *cliproxyauth.Auth) string {
+	_, business := resolveAntigravityAICodeBaseURL(auth)
+	return antigravity.AICodeTokenScope(business)
 }
 
 func resolveAntigravityAICodeBaseURLWithPreprod(auth *cliproxyauth.Auth, usePreprod bool) (string, bool) {
@@ -970,10 +981,24 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
 	aicodePayload := helps.SerializeAntigravityPayload(aicodeDoc, false)
 
-	aicodePath := antigravityAICodeGeneratePath
+	aicodeMethod := antigravityAICodeGenerateMethod
 	if stream {
-		aicodePath = antigravityAICodeStreamPath
+		aicodeMethod = antigravityAICodeStreamMethod
 	}
+	// Business AICode binds the licence project and location in the path. The
+	// finalized parent is authoritative: a payload rule that rewrites it moves the
+	// path with the body, so the two never name different projects. A filtered or
+	// malformed parent leaves the credential's own project and location.
+	pathProject, pathLocation := quotaProject, cliproxyauth.AntigravityLicenseLocation(auth)
+	if businessMode {
+		if parentProject, parentLocation := antigravity.BusinessAICodeParentResource(aicodeDoc.Get("parent").String()); parentProject != "" {
+			pathProject = parentProject
+			if parentLocation != "" {
+				pathLocation = parentLocation
+			}
+		}
+	}
+	aicodePath := antigravity.AICodeMethodPath(businessMode, aicodeMethod, pathProject, pathLocation)
 	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
 		ctx, auth, aicodeBaseURL, aicodePath, stream, alt, aicodeToken, aicodePayload, reqOpts, quotaProject, extraHeaders,
 	)

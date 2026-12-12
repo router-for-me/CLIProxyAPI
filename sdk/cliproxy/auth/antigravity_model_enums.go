@@ -896,7 +896,7 @@ func AntigravityAuthGrantFingerprint(auth *Auth) string {
 	return AntigravityCredentialGrantFingerprint(AntigravityRefreshGrant(auth), AntigravityAccessToken(auth))
 }
 
-func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
+func resolveAntigravityAICodeModeForSnapshot(auth *Auth, cfg *config.Config) string {
 	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
 		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
 			if b {
@@ -904,6 +904,9 @@ func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
 			}
 			return config.AntigravityAICodeEndpointModeV1Internal
 		}
+	}
+	if AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return config.AntigravityAICodeEndpointModeV1Alpha
 	}
 	if cfg != nil {
 		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
@@ -991,6 +994,9 @@ func ResolveAntigravityCustomAICodeBaseURL(auth *Auth) (string, bool) {
 			return validated, true
 		}
 	}
+	if AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return antigravity.BusinessAICodeAPIEndpoint, true
+	}
 	return "", false
 }
 
@@ -1027,7 +1033,7 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 	} else {
 		ua = misc.AntigravityRequestUserAgent(ua)
 	}
-	mode := resolveAntigravityAICodeModeForSnapshot(cfg)
+	mode := resolveAntigravityAICodeModeForSnapshot(auth, cfg)
 	if mode != config.AntigravityAICodeEndpointModeV1Internal {
 		base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
 		if base == "" {
@@ -1043,7 +1049,7 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 // an Antigravity catalog snapshot from the effective AICode endpoint mode, explicit
 // AICode base URL override (if any), and normalized quota project.
 func AntigravitySnapshotRouteFingerprint(auth *Auth, cfg *config.Config) string {
-	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(cfg))
+	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(auth, cfg))
 }
 
 // AntigravitySnapshotRouteFingerprintForMode computes the canonical route fingerprint

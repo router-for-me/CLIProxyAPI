@@ -1,0 +1,316 @@
+package auth
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+func TestBuildAntigravityLoginAuthRecordsAuthMode(t *testing.T) {
+	token := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+
+	enterprise := BuildAntigravityLoginAuth(token, "admin@acme.example", "10001", antigravity.LoginProject{
+		ID:       "acme-gemini-prod",
+		PaidTier: "enterprise-tier",
+		AuthMode: antigravity.AuthModeBusinessLicensedEnterprise,
+	})
+	if enterprise == nil {
+		t.Fatal("BuildAntigravityLoginAuth() returned nil for an enterprise login")
+	}
+	if got, _ := enterprise.Metadata["auth_mode"].(string); got != antigravity.AuthModeBusinessLicensedEnterprise {
+		t.Fatalf("Metadata[auth_mode] = %q, want %q", got, antigravity.AuthModeBusinessLicensedEnterprise)
+	}
+	if got, _ := enterprise.Metadata["project_id"].(string); got != "acme-gemini-prod" {
+		t.Fatalf("Metadata[project_id] = %q, want acme-gemini-prod", got)
+	}
+
+	consumer := BuildAntigravityLoginAuth(token, "user@example.com", "10002", antigravity.LoginProject{ID: "consumer-proj-1"})
+	if consumer == nil {
+		t.Fatal("BuildAntigravityLoginAuth() returned nil for a consumer login")
+	}
+	if _, present := consumer.Metadata["auth_mode"]; present {
+		t.Fatal("a login without a chosen mode must not write auth_mode")
+	}
+	if _, present := consumer.Metadata["quota_project"]; present {
+		t.Fatal("a consumer login must leave a stored quota_project untouched")
+	}
+}
+
+// The authorization response may omit scope. Enterprise verification mints the
+// token the Business AICode route requires, so the saved credential must not be
+// marked scope-denied.
+func TestBuildAntigravityLoginAuthRecordsVerifiedAICodeGrant(t *testing.T) {
+	scopeless := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+	for _, tc := range []struct {
+		name    string
+		project antigravity.LoginProject
+		want    bool
+	}{
+		{"verified enterprise grant", antigravity.LoginProject{ID: "acme-gemini-prod", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true}, true},
+		{"unverified login without scope", antigravity.LoginProject{ID: "consumer-proj-1"}, false},
+	} {
+		record := BuildAntigravityLoginAuth(scopeless, "admin@acme.example", "10001", tc.project)
+		if record == nil {
+			t.Fatalf("%s: BuildAntigravityLoginAuth() returned nil", tc.name)
+		}
+		if got, _ := record.Metadata["aicode_scope_granted"].(bool); got != tc.want {
+			t.Errorf("%s: aicode_scope_granted = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A stored quota_project outranks project_id. An enterprise login writes an
+// empty value so the save merge cannot restore a project it never verified.
+func TestBuildAntigravityLoginAuthClearsStaleEnterpriseQuotaProject(t *testing.T) {
+	token := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+	record := BuildAntigravityLoginAuth(token, "admin@acme.example", "10001", antigravity.LoginProject{
+		ID:       "new-project",
+		AuthMode: antigravity.AuthModeBusinessLicensedEnterprise,
+	})
+	if record == nil {
+		t.Fatal("BuildAntigravityLoginAuth() returned nil")
+	}
+	coreauth.MergeExistingAuthMetadata(record, map[string]any{"quota_project": "old-project", "priority": float64(4)})
+	if got := coreauth.ResolveAntigravityAICodeQuotaProject(record); got != "new-project" {
+		t.Fatalf("quota project after merge = %q, want the verified new-project", got)
+	}
+	if got, _ := record.Metadata["priority"].(float64); got != 4 {
+		t.Fatalf("priority = %v, want operator metadata preserved", record.Metadata["priority"])
+	}
+}
+
+// Business AICode binds the licence location in the request path, so the login
+// must keep the location the licence check returned.
+func TestBuildAntigravityLoginAuthRecordsLicenseLocation(t *testing.T) {
+	token := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+	for _, tc := range []struct {
+		name     string
+		location string
+		want     string
+	}{
+		{"licence location", "europe", "europe"},
+		{"missing location", "", antigravity.DefaultBusinessLicenseLocation},
+		{"unsafe location", "../v1internal", antigravity.DefaultBusinessLicenseLocation},
+	} {
+		record := BuildAntigravityLoginAuth(token, "admin@acme.example", "10001", antigravity.LoginProject{
+			ID:              "acme-gemini-prod",
+			AuthMode:        antigravity.AuthModeBusinessLicensedEnterprise,
+			LicenseLocation: tc.location,
+		})
+		if record == nil {
+			t.Fatalf("%s: BuildAntigravityLoginAuth() returned nil", tc.name)
+		}
+		if got, _ := record.Metadata["license_location"].(string); got != tc.want {
+			t.Errorf("%s: license_location = %q, want %q", tc.name, got, tc.want)
+		}
+		if got := coreauth.AntigravityLicenseLocation(record); got != tc.want {
+			t.Errorf("%s: AntigravityLicenseLocation = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	consumer := BuildAntigravityLoginAuth(token, "user@example.com", "10002", antigravity.LoginProject{ID: "consumer-proj-1"})
+	if _, present := consumer.Metadata["license_location"]; present {
+		t.Fatal("a consumer login must not write license_location")
+	}
+}
+
+// The licence and config probes must use the paths Business AICode serves.
+func TestAICodeProbesUseBusinessPaths(t *testing.T) {
+	var seenURLs []string
+	client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+		seenURLs = append(seenURLs, req.URL.String())
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+		}, nil
+	})}
+	req := AICodeProbeRequest{
+		BaseURL:         antigravity.BusinessAICodeAPIEndpoint,
+		AuthMode:        antigravity.AuthModeBusinessLicensedEnterprise,
+		AccessToken:     "business-tok",
+		QuotaProject:    "projects/acme-gemini-prod",
+		UserTier:        "enterprise-tier",
+		LicenseLocation: "europe",
+		HTTPClient:      client,
+	}
+	_, _, _ = FetchAICodeLicenses(context.Background(), req)
+	_, _, _ = FetchAICodeConfig(context.Background(), req)
+	want := []string{
+		"https://businessaicode.googleapis.com/v1beta:fetchLicenses",
+		"https://businessaicode.googleapis.com/v1beta/projects/acme-gemini-prod/locations/europe:fetchConfig?entitlement.userTier=enterprise-tier",
+	}
+	if !slices.Equal(seenURLs, want) {
+		t.Fatalf("probe URLs = %q, want %q", seenURLs, want)
+	}
+}
+
+// An account can hold licences for several projects. The catalog refresh must
+// report the tier of the credential's own project, as the login does, instead
+// of the first licence in the response.
+func TestFetchAICodeLicensesPrefersCredentialProject(t *testing.T) {
+	const body = `{"licenses":[` +
+		`{"userTier":"tier-a","projectId":"project-a","location":"global"},` +
+		`{"userTier":"tier-b","projectId":"projects/project-b","location":"global"}]}`
+	fetch := func(t *testing.T, baseURL, quotaProject string) *AICodeLicensesResponse {
+		t.Helper()
+		client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+		parsed, status, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+			BaseURL:      baseURL,
+			AuthMode:     antigravity.AuthModeBusinessLicensedEnterprise,
+			AccessToken:  "business-tok",
+			QuotaProject: quotaProject,
+			HTTPClient:   client,
+		})
+		if errFetch != nil || status != AntigravityProbeStatusSuccess {
+			t.Fatalf("FetchAICodeLicenses = (%v, %v)", status, errFetch)
+		}
+		return parsed
+	}
+
+	for _, tc := range []struct {
+		name, quotaProject, wantTier string
+	}{
+		{"credential on the second project", "projects/project-b", "tier-b"},
+		{"credential on the first project", "project-a", "tier-a"},
+		{"credential on a project without a licence", "project-c", "tier-a"},
+		{"credential without a project", "", "tier-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := fetch(t, antigravity.BusinessAICodeAPIEndpoint, tc.quotaProject)
+			if got := parsed.PrimaryUserTier(); got != tc.wantTier {
+				t.Fatalf("PrimaryUserTier() = %q, want %q", got, tc.wantTier)
+			}
+			if parsed.UserTier != tc.wantTier {
+				t.Fatalf("UserTier = %q, want %q", parsed.UserTier, tc.wantTier)
+			}
+			if len(parsed.Licenses) != 2 {
+				t.Fatalf("licences = %d, want both kept", len(parsed.Licenses))
+			}
+		})
+	}
+}
+
+func TestResolveAntigravityLoginSelection(t *testing.T) {
+	enterprise := antigravity.AuthModeBusinessLicensedEnterprise
+	for _, tc := range []struct {
+		name, mode, projectID string
+		want                  antigravityLoginSelection
+		wantErr               bool
+	}{
+		{name: "no mode keeps the consumer flow"},
+		{name: "project without a mode is not read", projectID: "acme-gemini-prod"},
+		{name: "consumer", mode: " Personal_Consumer ", want: antigravityLoginSelection{authMode: antigravity.AuthModePersonalConsumer}},
+		{name: "enterprise", mode: enterprise, projectID: "projects/acme-gemini-prod", want: antigravityLoginSelection{authMode: enterprise, projectID: "acme-gemini-prod"}},
+		{name: "enterprise without a project", mode: enterprise, wantErr: true},
+		{name: "enterprise with an invalid project", mode: enterprise, projectID: "Acme_Project", wantErr: true},
+		{name: "unknown mode", mode: "business_agent_platform_paygo", projectID: "acme-gemini-prod", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &LoginOptions{ProjectID: tc.projectID, Metadata: map[string]string{}}
+			if tc.mode != "" {
+				opts.Metadata[AntigravityAuthModeMetadataKey] = tc.mode
+			}
+			got, errResolve := resolveAntigravityLoginSelection(opts)
+			if (errResolve != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("resolveAntigravityLoginSelection() = (%+v, %v), want (%+v, error=%v)", got, errResolve, tc.want, tc.wantErr)
+			}
+		})
+	}
+	if got, errResolve := resolveAntigravityLoginSelection(nil); errResolve != nil || got != (antigravityLoginSelection{}) {
+		t.Fatalf("resolveAntigravityLoginSelection(nil) = (%+v, %v), want the consumer flow", got, errResolve)
+	}
+}
+
+// An unusable account type must fail before the callback server or browser starts.
+func TestAntigravityLoginRejectsInvalidEnterpriseOptionsBeforeOAuth(t *testing.T) {
+	_, errLogin := AntigravityAuthenticator{}.Login(t.Context(), &config.Config{}, &LoginOptions{
+		NoBrowser: true,
+		Metadata:  map[string]string{AntigravityAuthModeMetadataKey: antigravity.AuthModeBusinessLicensedEnterprise},
+	})
+	if errLogin == nil || !strings.Contains(errLogin.Error(), "project ID is required") {
+		t.Fatalf("Login error = %v, want the missing project error", errLogin)
+	}
+}
+
+// The command-line enterprise login verifies the licence instead of running
+// consumer onboarding, and saves the same record as the management login.
+func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
+	newClient := func(t *testing.T, licences string, seen *[]string) *http.Client {
+		t.Helper()
+		return &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body := ""
+			switch {
+			case req.URL.String() == antigravity.TokenEndpoint:
+				raw, _ := io.ReadAll(req.Body)
+				form, _ := url.ParseQuery(string(raw))
+				*seen = append(*seen, "token:"+form.Get("grant_type"))
+				body = `{"access_token":"login-token","refresh_token":"login-refresh","expires_in":3600,"token_type":"Bearer"}`
+				if form.Get("grant_type") == "refresh_token" {
+					body = `{"access_token":"business-token","expires_in":3600,"scope":"` + form.Get("scope") + `"}`
+				}
+			case strings.HasPrefix(req.URL.String(), antigravity.UserInfoEndpoint):
+				*seen = append(*seen, "userinfo")
+				body = `{"email":"admin@acme.example","id":"10001","verified_email":true}`
+			case req.URL.String() == antigravity.BusinessAICodeAPIEndpoint+antigravity.BusinessAICodeFetchLicensesPath:
+				*seen = append(*seen, "licences")
+				body = licences
+			default:
+				t.Fatalf("unexpected request to %s", req.URL)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})}
+	}
+	selection := antigravityLoginSelection{authMode: antigravity.AuthModeBusinessLicensedEnterprise, projectID: "acme-gemini-prod"}
+
+	t.Run("licensed project", func(t *testing.T) {
+		var seen []string
+		client := newClient(t, `{"licenses":[{"userTier":"enterprise-tier","projectId":"acme-gemini-prod","location":"europe"}]}`, &seen)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		if errLogin != nil {
+			t.Fatalf("completeAntigravityLogin error: %v", errLogin)
+		}
+		if want := []string{"token:authorization_code", "userinfo", "token:refresh_token", "licences"}; !slices.Equal(seen, want) {
+			t.Fatalf("requests = %q, want %q without consumer onboarding", seen, want)
+		}
+		for key, want := range map[string]any{
+			"auth_mode":            antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id":           "acme-gemini-prod",
+			"paid_tier":            "enterprise-tier",
+			"license_location":     "europe",
+			"quota_project":        "",
+			"aicode_scope_granted": true,
+		} {
+			if got := record.Metadata[key]; got != want {
+				t.Errorf("Metadata[%s] = %v, want %v", key, got, want)
+			}
+		}
+	})
+
+	t.Run("no licence saves nothing", func(t *testing.T) {
+		var seen []string
+		client := newClient(t, `{"licenses":[]}`, &seen)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
+			t.Fatalf("completeAntigravityLogin = (%v, %v), want a licence verification error", record, errLogin)
+		}
+	})
+}

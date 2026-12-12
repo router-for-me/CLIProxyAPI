@@ -225,6 +225,14 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// While the OAuth tab reads typed text, printable keys belong to its
+		// input: a project ID containing "q" must not quit the app.
+		if a.activeTab == tabOAuth && a.oauth.capturesText() && msg.Type == tea.KeyRunes {
+			var cmd tea.Cmd
+			a.oauth, cmd = a.oauth.Update(msg)
+			return a, cmd
+		}
+
 		switch msg.String() {
 		case "ctrl+c":
 			return a, tea.Quit

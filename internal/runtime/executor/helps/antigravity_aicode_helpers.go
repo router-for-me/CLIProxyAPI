@@ -57,7 +57,7 @@ const (
 	AntigravityAuthModeBusinessAgentPlatformPaygo = "business_agent_platform_paygo"
 	// AntigravityAuthModeBusinessLicensedEnterprise is the Hub 2.36.0 enterprise auth_mode
 	// that keeps X-Goog-User-Project on businessaicode hosts and omits it on cloudcode-pa.
-	AntigravityAuthModeBusinessLicensedEnterprise = "business_licensed_enterprise"
+	AntigravityAuthModeBusinessLicensedEnterprise = antigravity.AuthModeBusinessLicensedEnterprise
 )
 
 // ShouldOmitAntigravityUserProjectHeader reports whether X-Goog-User-Project
@@ -229,20 +229,7 @@ func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, projectID string) st
 // AntigravityAuthMode returns the optional auth_mode / authMode attribute or
 // metadata value (e.g. business_agent_platform_paygo, business_licensed_enterprise).
 func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthAttrString(auth, key); v != "" {
-			return v
-		}
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthMetaString(auth, key); v != "" {
-			return v
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAuthMode(auth)
 }
 
 func isVerifiedAntigravityPaidTier(tier string) bool {

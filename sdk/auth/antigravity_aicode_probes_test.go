@@ -431,30 +431,34 @@ func TestAICodeConfigTypedMendelFlags(t *testing.T) {
 }
 
 func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T) {
-	t.Run("businessaicode sends bare X-Goog-User-Project and prefixed parent while parsing business schema", func(t *testing.T) {
+	t.Run("businessaicode sends bare X-Goog-User-Project and binds the project in the path while parsing business schema", func(t *testing.T) {
 		cases := []struct {
 			name            string
 			baseURL         string
 			authMode        string
 			quotaProject    string
 			wantUserProject string
-			wantParent      string
+			wantPath        string
+			wantTier        string
 		}{
-			{name: "business enterprise bare project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
-			{name: "business enterprise already prefixed", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: "projects/my-project"},
-			{name: "business paygo omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_agent_platform_paygo", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
-			{name: "business consumer omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
-			{name: "business unspecified auth_mode omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "", quotaProject: "my-project", wantUserProject: "", wantParent: "projects/my-project"},
-			{name: "business empty quota project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "", wantUserProject: "", wantParent: ""},
-			{name: "business prefix only", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/", wantUserProject: "", wantParent: ""},
-			{name: "personal aicode omits parent and strips prefix", baseURL: antigravity.AICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "projects/my-project", wantUserProject: "my-project", wantParent: ""},
+			{name: "business enterprise bare project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "my-project", wantUserProject: "my-project", wantPath: "/v1beta/projects/my-project/locations/europe:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business enterprise already prefixed", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/my-project", wantUserProject: "my-project", wantPath: "/v1beta/projects/my-project/locations/europe:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business paygo omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_agent_platform_paygo", quotaProject: "my-project", wantUserProject: "", wantPath: "/v1beta/projects/my-project/locations/europe:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business consumer omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "my-project", wantUserProject: "", wantPath: "/v1beta/projects/my-project/locations/europe:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business unspecified auth_mode omits X-Goog-User-Project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "", quotaProject: "my-project", wantUserProject: "", wantPath: "/v1beta/projects/my-project/locations/europe:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business empty quota project", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "", wantUserProject: "", wantPath: "/v1beta:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "business prefix only", baseURL: antigravity.BusinessAICodeAPIEndpoint, authMode: "business_licensed_enterprise", quotaProject: "projects/", wantUserProject: "", wantPath: "/v1beta:fetchQuotaStatus", wantTier: "enterprise-tier"},
+			{name: "personal aicode omits parent and strips prefix", baseURL: antigravity.AICodeAPIEndpoint, authMode: "personal_consumer", quotaProject: "projects/my-project", wantUserProject: "my-project", wantPath: "/v1alpha:fetchQuotaStatus"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				var seenParent, seenUserProject string
+				var seenPath, seenTier, seenUserProject string
+				seenParentQuery := false
 				client := &http.Client{
 					Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
-						seenParent = req.URL.Query().Get("parent")
+						seenPath = req.URL.Path
+						seenTier = req.URL.Query().Get("entitlement.userTier")
+						seenParentQuery = req.URL.Query().Has("parent")
 						seenUserProject = req.Header.Get("X-Goog-User-Project")
 						return &http.Response{
 							StatusCode: http.StatusOK,
@@ -501,11 +505,13 @@ func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T)
 					}),
 				}
 				resp, status, errFetch := FetchAICodeQuotaStatus(context.Background(), AICodeProbeRequest{
-					BaseURL:      tc.baseURL,
-					AuthMode:     tc.authMode,
-					AccessToken:  "tok",
-					QuotaProject: tc.quotaProject,
-					HTTPClient:   client,
+					BaseURL:         tc.baseURL,
+					AuthMode:        tc.authMode,
+					AccessToken:     "tok",
+					QuotaProject:    tc.quotaProject,
+					UserTier:        "enterprise-tier",
+					LicenseLocation: "europe",
+					HTTPClient:      client,
 				})
 				if errFetch != nil || status != AntigravityProbeStatusSuccess {
 					t.Fatalf("FetchAICodeQuotaStatus = (status=%v, err=%v)", status, errFetch)
@@ -513,8 +519,14 @@ func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T)
 				if seenUserProject != tc.wantUserProject {
 					t.Fatalf("X-Goog-User-Project = %q, want %q", seenUserProject, tc.wantUserProject)
 				}
-				if seenParent != tc.wantParent {
-					t.Fatalf("query parent = %q, want %q", seenParent, tc.wantParent)
+				if seenPath != tc.wantPath {
+					t.Fatalf("path = %q, want %q", seenPath, tc.wantPath)
+				}
+				if seenTier != tc.wantTier {
+					t.Fatalf("entitlement.userTier = %q, want %q", seenTier, tc.wantTier)
+				}
+				if seenParentQuery {
+					t.Fatal("parent query parameter sent; Business AICode binds the project in the path")
 				}
 				if resp.Description != "Business organization quota" {
 					t.Fatalf("Description = %q, want Business organization quota", resp.Description)
