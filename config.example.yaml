@@ -472,6 +472,10 @@ upstream:
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false
+    # Offer only HTTP/1.1 for HTTP/SSE requests to chatgpt.com/backend-api/codex/.
+    # Useful when HTTP/2 flow control stalls large uploads on high-latency links.
+    # Default false keeps automatic protocol negotiation. WebSockets are unaffected.
+    force-http1: false
     # Compress request bodies sent to the ChatGPT Codex backend with zstd,
     # mirroring the official Codex client. Applies only to OAuth credentials
     # targeting https://chatgpt.com/backend-api/codex (API-key credentials,

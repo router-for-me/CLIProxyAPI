@@ -28,7 +28,8 @@ import (
 // providers that require browser-like TLS. The HTTP version follows ALPN. Each
 // request gets a dedicated connection that is closed with the response body.
 type utlsRoundTripper struct {
-	dialer proxy.Dialer
+	dialer          proxy.Dialer
+	forceCodexHTTP1 bool
 }
 
 type closeConnectionBody struct {
@@ -56,7 +57,7 @@ func (b *closeConnectionBody) Close() error {
 	return b.err
 }
 
-func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
+func newUtlsRoundTripper(proxyURL string, forceCodexHTTP1 bool) *utlsRoundTripper {
 	var dialer proxy.Dialer = proxy.Direct
 	if proxyURL != "" {
 		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
@@ -66,10 +67,10 @@ func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
 			dialer = proxyDialer
 		}
 	}
-	return &utlsRoundTripper{dialer: dialer}
+	return &utlsRoundTripper{dialer: dialer, forceCodexHTTP1: forceCodexHTTP1}
 }
 
-func (t *utlsRoundTripper) createConnection(ctx context.Context, host, addr string) (*tls.UConn, error) {
+func (t *utlsRoundTripper) createConnection(ctx context.Context, host, addr string, forceHTTP1 bool) (*tls.UConn, error) {
 	contextDialer, ok := t.dialer.(proxy.ContextDialer)
 	if !ok {
 		return nil, fmt.Errorf("utls: dialer does not support context cancellation")
@@ -81,6 +82,24 @@ func (t *utlsRoundTripper) createConnection(ctx context.Context, host, addr stri
 
 	tlsConfig := &tls.Config{ServerName: host}
 	tlsConn := tls.UClient(conn, tlsConfig, tls.HelloChrome_Auto)
+	if forceHTTP1 {
+		// The Chrome preset overrides Config.NextProtos. Edit this connection's
+		// ClientHello and omit HTTP/2 application settings (ALPS) alongside h2.
+		if errBuild := tlsConn.BuildHandshakeState(); errBuild != nil {
+			return nil, errors.Join(fmt.Errorf("utls: build ClientHello: %w", errBuild), conn.Close())
+		}
+		extensions := tlsConn.Extensions[:0]
+		for _, ext := range tlsConn.Extensions {
+			switch e := ext.(type) {
+			case *tls.ALPNExtension:
+				e.AlpnProtocols = []string{"http/1.1"}
+			case *tls.ApplicationSettingsExtension, *tls.ApplicationSettingsExtensionNew:
+				continue
+			}
+			extensions = append(extensions, ext)
+		}
+		tlsConn.Extensions = extensions
+	}
 
 	handshakeCtx, cancelHandshake := handshakeContext(ctx)
 	defer cancelHandshake()
@@ -106,7 +125,8 @@ func (t *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	addr := net.JoinHostPort(hostname, port)
 
-	tlsConn, err := t.createConnection(req.Context(), hostname, addr)
+	forceHTTP1 := t.forceCodexHTTP1 && strings.HasPrefix(req.URL.Path, "/backend-api/codex/")
+	tlsConn, err := t.createConnection(req.Context(), hostname, addr, forceHTTP1)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +533,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		ctxRoundTripper, _ = ctx.Value("cliproxy.roundtripper").(http.RoundTripper)
 	}
 
-	var chromeRT http.RoundTripper = newUtlsRoundTripper(proxyURL)
+	var chromeRT http.RoundTripper = newUtlsRoundTripper(proxyURL, cfg != nil && cfg.Codex.ForceHTTP1)
 	var anthropicRT http.RoundTripper = cachedClaudeCodeRoundTripper(proxyURL)
 	var standardTransport http.RoundTripper = http.DefaultTransport
 	var anthropicFn, fallbackFn func() http.RoundTripper
