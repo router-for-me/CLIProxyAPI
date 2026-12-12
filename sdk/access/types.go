@@ -30,6 +30,13 @@ const (
 
 	// DefaultAccessProviderName is applied when no provider name is supplied.
 	DefaultAccessProviderName = "config-inline"
+
+	// MetadataKeyUser is the Result.Metadata key naming the authenticated access user.
+	// Requests carrying it only use upstream credentials owned by that user.
+	MetadataKeyUser = "user"
+
+	// MetadataKeyAllowShared is "true" when the access user may also use unowned credentials.
+	MetadataKeyAllowShared = "allow_shared"
 )
 
 // MakeInlineAPIKeyProvider constructs an inline API key provider configuration.

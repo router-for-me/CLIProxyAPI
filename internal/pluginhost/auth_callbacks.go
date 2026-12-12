@@ -480,6 +480,7 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 	}
 	coreauth.ApplyAuthPriorityMetadata(auth, metadata)
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
+	coreauth.ApplyAuthOwnerMetadata(auth)
 	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
 		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
 	}
@@ -568,6 +569,7 @@ func (h *Host) finalizePluginParsedAuths(out []*coreauth.Auth, metadata map[stri
 			coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
 		}
 		coreauth.ApplyCustomHeadersFromMetadata(auth)
+		coreauth.ApplyAuthOwnerMetadata(auth)
 		if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
 			preserveExistingAuthState(auth, existing)
 		}
