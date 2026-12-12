@@ -869,16 +869,17 @@ func ensureImageGenerationToolDoc(doc *ojson.Doc, baseModel string, auth *clipro
 		return false
 	}
 	modelName := strings.TrimSpace(thinking.ParseSuffix(baseModel).ModelName)
+	docModelName := strings.TrimSpace(thinking.ParseSuffix(doc.Get("model").String()).ModelName)
 	if modelName == "" {
-		modelName = strings.TrimSpace(thinking.ParseSuffix(doc.Get("model").String()).ModelName)
+		modelName = docModelName
+	}
+	if helps.CodexModelSkipsAutoImageGeneration(modelName) || (docModelName != "" && docModelName != modelName && helps.CodexModelSkipsAutoImageGeneration(docModelName)) {
+		return false
 	}
 	if isCodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
 		return false
 	}
 	if isCodexResponsesLiteModel(modelName) && codexRequestHasReasoningForHostedImageDoc(doc, baseModel) {
-		return false
-	}
-	if strings.HasSuffix(strings.ToLower(modelName), "spark") {
 		return false
 	}
 	return appendImageGenerationToolDoc(doc)
