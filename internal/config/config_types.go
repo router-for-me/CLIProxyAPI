@@ -262,7 +262,7 @@ type GoogleUltraConfig struct {
 	// ClientSecret is the Google OAuth client secret configured by the user for Google AI Ultra sign-in.
 	ClientSecret string `yaml:"client-secret,omitempty" json:"client-secret,omitempty"`
 
-	// ClientVersion is the client attribution version sent in x-goog-api-client and User-Agent headers.
+	// ClientVersion is the User-Agent header value sent on Google AI Ultra requests.
 	ClientVersion string `yaml:"client-version,omitempty" json:"client-version,omitempty"`
 }
 

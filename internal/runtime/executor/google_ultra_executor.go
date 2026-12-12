@@ -70,7 +70,11 @@ func (e *GoogleUltraExecutor) PrepareRequest(req *http.Request, auth *cliproxyau
 	if errCfg != nil {
 		return statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
-	applyGoogleUltraHeaders(req, auth, googleUltraAccessToken(auth), settings.ClientVersion, nil, false)
+	accessToken := googleUltraAccessToken(auth)
+	if accessToken == "" {
+		return statusErr{code: http.StatusUnauthorized, msg: "google-ultra: missing access token"}
+	}
+	applyGoogleUltraHeaders(req, auth, accessToken, settings.ClientVersion, nil, false)
 	return nil
 }
 
@@ -594,12 +598,6 @@ func applyGoogleUltraHeaders(req *http.Request, auth *cliproxyauth.Auth, accessT
 	if req == nil {
 		return
 	}
-	clientVersion = strings.TrimSpace(clientVersion)
-	req.Header.Set("Content-Type", "application/json")
-	if clientVersion != "" {
-		req.Header.Set("x-goog-api-client", clientVersion)
-		req.Header.Set("User-Agent", clientVersion)
-	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
@@ -610,21 +608,14 @@ func applyGoogleUltraHeaders(req *http.Request, auth *cliproxyauth.Auth, accessT
 	}
 	util.ApplyCustomHeadersFromAttrs(req, attrs, clientHeaders)
 
-	// Per-user quota requests enforce required attribution/revision headers and strip billing or DPoP headers.
 	req.Header.Del("x-goog-api-key")
 	req.Header.Del("x-goog-user-project")
+	req.Header.Del("x-goog-api-client")
 	req.Header.Del("DPoP")
-	if strings.TrimSpace(accessToken) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
-	} else {
-		req.Header.Del("Authorization")
-	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Api-Revision", helps.GeminiInteractionsAPIRevision)
-	if clientVersion != "" {
-		req.Header.Set("x-goog-api-client", clientVersion)
-		req.Header.Set("User-Agent", clientVersion)
-	}
+	req.Header.Set("User-Agent", clientVersion)
 }
 
 func googleUltraAccessToken(auth *cliproxyauth.Auth) string {
