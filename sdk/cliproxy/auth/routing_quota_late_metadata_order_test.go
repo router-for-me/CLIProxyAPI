@@ -150,36 +150,59 @@ func TestRoutingQuotaLateFullContraction(t *testing.T) {
 }
 
 func TestRoutingQuotaCompactedCorrectionCrossesLiveFullFrame(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		base := time.Now().Truncate(time.Second)
-		m := NewManager(nil, &EarliestResetSelector{}, nil)
-		a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
-		if err != nil {
-			t.Fatal(err)
-		}
-		record := func(h http.Header, at time.Time) {
-			ctx := internallogging.WithResponseHeadersHolder(context.Background())
-			internallogging.SetResponseHeadersAt(ctx, h, at)
-			m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
-		}
-		old := poolTestHeaders("X-Codex-", 20, base.Add(30*time.Second))
-		record(old, base)
-		ctx := internallogging.WithResponseHeadersHolder(context.Background())
-		internallogging.SetResponseHeadersAt(ctx, old, base)
-		time.Sleep(15 * time.Second)
-		extension := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(120 * time.Second).Unix())}}
-		internallogging.MergeResponseHeaders(ctx, extension)
-		time.Sleep(5 * time.Second)
-		record(poolTestHeaders("X-Codex-", 100, base.Add(60*time.Second)), time.Now())
-		time.Sleep(20 * time.Second)
-		internallogging.MergeResponseHeaders(ctx, extension)
-		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
-		record(http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}, base.Add(10*time.Second))
-		current, _ := m.GetByID(a.ID)
-		if !routingQuotaExhausted(current, base.Add(60*time.Second), "model") {
-			t.Fatal("compacted correction lost the intervening full-frame proof")
-		}
-	})
+	for _, contraction := range []bool{false, true} {
+		t.Run(fmt.Sprint(contraction), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now().Truncate(time.Second)
+				m := NewManager(nil, &EarliestResetSelector{}, nil)
+				a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+				if err != nil {
+					t.Fatal(err)
+				}
+				record := func(h http.Header, at time.Time) {
+					ctx := internallogging.WithResponseHeadersHolder(context.Background())
+					internallogging.SetResponseHeadersAt(ctx, h, at)
+					m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
+				}
+				initial, fullAt, fullReset, metadataAt, checkAt := 30, 20, 60, 15, 60
+				if contraction {
+					initial, fullAt, fullReset, metadataAt, checkAt = 120, 10, 30, 20, 45
+				}
+				old := poolTestHeaders("X-Codex-", 20, base.Add(time.Duration(initial)*time.Second))
+				record(old, base)
+				ctx := internallogging.WithResponseHeadersHolder(context.Background())
+				internallogging.SetResponseHeadersAt(ctx, old, base)
+				extension := http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(120 * time.Second).Unix())}}
+				type step struct {
+					seconds  int
+					metadata bool
+				}
+				steps := []step{{metadataAt, true}, {fullAt, false}, {40, true}}
+				if contraction {
+					steps[0], steps[1] = steps[1], steps[0]
+				}
+				for _, step := range steps {
+					time.Sleep(base.Add(time.Duration(step.seconds) * time.Second).Sub(time.Now()))
+					if step.metadata {
+						internallogging.MergeResponseHeaders(ctx, extension)
+					} else {
+						record(poolTestHeaders("X-Codex-", 100, base.Add(time.Duration(fullReset)*time.Second)), time.Now())
+					}
+				}
+				m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "model", Success: true})
+				if !contraction {
+					record(http.Header{"X-Codex-Primary-Reset-At": {fmt.Sprint(base.Add(30 * time.Second).Unix())}}, base.Add(10*time.Second))
+				}
+				current, _ := m.GetByID(a.ID)
+				if !routingQuotaExhausted(current, base.Add(time.Duration(checkAt)*time.Second), "model") {
+					t.Fatal("compacted correction lost the intervening full-frame proof")
+				}
+				if routingQuotaExhausted(current, base.Add(120*time.Second), "model") {
+					t.Fatal("compacted correction blocked beyond its confirmed deadline")
+				}
+			})
+		})
+	}
 }
 
 func TestRoutingQuotaProofAcrossUsageUpdates(t *testing.T) {

@@ -54,6 +54,7 @@ func (q *QuotaState) retainCodexDenialBasis(prefix string, resetAt time.Time, so
 					existing.ResetAt = w.ResetAt
 					existing.resetObservedAt = w.resetObservedAt
 					existing.resetProofAt = w.resetProofAt
+					existing.resetConfirmationAt = w.resetConfirmationAt
 				}
 				if existing.PeriodSeconds == 0 {
 					existing.PeriodSeconds = w.PeriodSeconds

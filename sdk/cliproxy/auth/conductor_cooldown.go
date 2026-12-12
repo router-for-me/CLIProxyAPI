@@ -2338,7 +2338,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						receipts[key] = frame.ObservedAt
 					}
 					headers := routingAbsoluteResetHeaders(frame.Headers, receipts)
-					turn.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, codexQuotaObservation{successful: result.Success, resetProofAt: frame.ResetProofAt, windowStartedAt: frame.WindowStartedAt, boundaryObservedAt: frame.BoundaryObservedAt})
+					turn.retainCodexRoutingPools(headers, receipts, frame.ObservedAt, scope, route, codexQuotaObservation{successful: result.Success, resetProofAt: frame.ResetProofAt, resetConfirmationAt: frame.ResetConfirmationAt, windowStartedAt: frame.WindowStartedAt, boundaryObservedAt: frame.BoundaryObservedAt})
 				}
 				turn.retainCodexRoutingPools(responseHeaders, headerReceipt, quotaObservedAt, scope, route, codexQuotaObservation{successful: result.Success})
 				auth.Quota = mergeRoutingPools(auth.Quota, turn)

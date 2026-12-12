@@ -3,14 +3,15 @@ package auth
 import "time"
 
 type routingWindowChoice struct {
-	replace            bool
-	clearReset         bool
-	exhaustionAt       time.Time
-	resetAt            time.Time
-	resetObservedAt    time.Time
-	resetProofAt       time.Time
-	windowStartedAt    time.Time
-	boundaryObservedAt time.Time
+	replace             bool
+	clearReset          bool
+	exhaustionAt        time.Time
+	resetAt             time.Time
+	resetObservedAt     time.Time
+	resetProofAt        time.Time
+	resetConfirmationAt time.Time
+	windowStartedAt     time.Time
+	boundaryObservedAt  time.Time
 }
 
 // Usage and reset-only metadata keep separate receipts. Metadata cannot advance
@@ -91,8 +92,37 @@ func chooseRoutingWindow(incoming, previous RoutingQuotaWindow, incomingBase, pr
 			}
 		}
 	}
+	// Keep the first later confirmation separately from the original full-frame
+	// proof and latest receipt; an intervening contraction may arrive later.
+	reset, proof, receipt := winner.ResetAt, routingWindowResetProof(winner), winnerBase
+	if !choice.resetAt.IsZero() {
+		reset, proof, receipt = choice.resetAt, choice.resetProofAt, choice.resetObservedAt
+	}
+	var confirmation time.Time
+	if !choice.clearReset {
+		for _, w := range []RoutingQuotaWindow{incoming, previous} {
+			for _, candidate := range []time.Time{routingWindowResetConfirmation(w), routingWindowResetProof(w)} {
+				if (w.ResetAt.Equal(reset) || w.ResetAt.After(receipt)) && reset.After(candidate) && candidate.After(proof) && (confirmation.IsZero() || candidate.Before(confirmation)) {
+					confirmation = candidate
+				}
+			}
+		}
+		if !confirmation.Equal(winner.resetConfirmationAt) || !choice.resetAt.IsZero() {
+			choice.resetAt, choice.resetProofAt, choice.resetObservedAt, choice.resetConfirmationAt = reset, proof, receipt, confirmation
+		}
+	}
 	choice.windowStartedAt, choice.boundaryObservedAt = boundary, boundaryReceipt
 	return choice
+}
+
+func routingWindowResetConfirmation(w RoutingQuotaWindow) time.Time {
+	if !w.resetConfirmationAt.IsZero() {
+		return w.resetConfirmationAt
+	}
+	if w.RemainingFraction == nil && !w.healthyStatus && !w.ResetAt.IsZero() {
+		return routingWindowResetReceipt(w)
+	}
+	return time.Time{}
 }
 
 func routingWindowHasUsageResetProof(w RoutingQuotaWindow) bool {
@@ -101,8 +131,15 @@ func routingWindowHasUsageResetProof(w RoutingQuotaWindow) bool {
 
 func routingWindowCorrectsBoundary(w RoutingQuotaWindow, boundary, boundaryReceipt time.Time) bool {
 	// An explicit corrected deadline is stronger than an inferred period start.
-	return !boundary.IsZero() && w.observedAt.Before(boundary) && w.ResetAt.After(boundary) &&
-		routingWindowResetProof(w).Before(boundary) && !routingWindowResetProof(w).Before(boundaryReceipt)
+	if boundary.IsZero() || !w.observedAt.Before(boundary) || !w.ResetAt.After(boundary) {
+		return false
+	}
+	for _, proof := range []time.Time{routingWindowResetProof(w), routingWindowResetConfirmation(w)} {
+		if !proof.IsZero() && proof.Before(boundary) && !proof.Before(boundaryReceipt) {
+			return true
+		}
+	}
+	return false
 }
 
 func routingWindowMetadataAt(w RoutingQuotaWindow) time.Time {
@@ -174,11 +211,13 @@ func mergeRoutingWindowEvidence(incoming, previous RoutingQuotaWindow) (winner, 
 		winner.ResetAt = time.Time{}
 		winner.resetObservedAt = choice.resetObservedAt
 		winner.resetProofAt = time.Time{}
+		winner.resetConfirmationAt = time.Time{}
 	}
 	if !choice.resetAt.IsZero() {
 		winner.ResetAt = choice.resetAt
 		winner.resetObservedAt = choice.resetObservedAt
 		winner.resetProofAt = choice.resetProofAt
+		winner.resetConfirmationAt = choice.resetConfirmationAt
 	}
 	if choice.exhaustionAt.After(winner.observedAt) {
 		zero := 0.0
@@ -229,7 +268,7 @@ func (q *QuotaState) replaceRoutingWindow(src QuotaState, component string, exha
 	q.poolObservedAt[component] = at
 	q.poolObservedAt[component+"Window-Boundary"] = src.poolObservedAt[component+"Window-Boundary"]
 	q.poolObservedAt[component+"Window-Boundary-Receipt"] = src.poolObservedAt[component+"Window-Boundary-Receipt"]
-	for _, name := range []string{"Reset", "Reset-Proof", "Duration"} {
+	for _, name := range []string{"Reset", "Reset-Proof", "Reset-Confirmation", "Duration"} {
 		q.poolObservedAt[component+name+"-Receipt"] = routingQuotaMetadataReceipt(src, component, name)
 	}
 	delete(q.poolObservedAt, component+"Exhaustion-Receipt")
@@ -257,6 +296,9 @@ func routingQuotaMetadataReceipt(q QuotaState, component, name string) time.Time
 	if at, ok := q.poolObservedAt[component+name+"-Receipt"]; ok {
 		return at
 	}
+	if name == "Reset-Confirmation" {
+		return time.Time{}
+	}
 	if name == "Reset-Proof" {
 		return routingQuotaMetadataReceipt(q, component, "Reset")
 	}
@@ -273,6 +315,9 @@ func routingWindowResetProof(w RoutingQuotaWindow) time.Time {
 // A correction before the existing deadline keeps the same usage window alive.
 func routingResetCorrectionProof(usage, metadata RoutingQuotaWindow) time.Time {
 	usageProof, metadataProof := routingWindowResetProof(usage), routingWindowResetProof(metadata)
+	if confirmation := routingWindowResetConfirmation(metadata); confirmation.After(usageProof) && confirmation.Before(usage.ResetAt) && confirmation.After(metadataProof) {
+		metadataProof = confirmation
+	}
 	// A confirmation received by the later usage receipt is independent proof
 	// of the inherited deadline, even when its original full frame is older.
 	if receipt := routingWindowResetReceipt(usage); !receipt.After(usage.observedAt) && receipt.After(usageProof) {
@@ -337,5 +382,6 @@ func clearRoutingWindowReset(dst *QuotaState, src *QuotaState, component string,
 	}
 	target.recordRoutingMetadataReceipt(component, "Reset", choice.resetObservedAt)
 	target.recordRoutingMetadataReceipt(component, "Reset-Proof", time.Time{})
+	target.recordRoutingMetadataReceipt(component, "Reset-Confirmation", time.Time{})
 	return true
 }

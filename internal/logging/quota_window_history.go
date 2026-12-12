@@ -12,11 +12,12 @@ import (
 
 // QuotaWindowObservation is an original atomic frame, never synthesized usage.
 type QuotaWindowObservation struct {
-	Headers            http.Header
-	ObservedAt         time.Time
-	ResetProofAt       time.Time
-	WindowStartedAt    time.Time
-	BoundaryObservedAt time.Time
+	Headers             http.Header
+	ObservedAt          time.Time
+	ResetProofAt        time.Time
+	ResetConfirmationAt time.Time
+	WindowStartedAt     time.Time
+	BoundaryObservedAt  time.Time
 }
 
 // Keep original usage, duration, reset, and the reset preceding retained usage,
@@ -109,10 +110,17 @@ func (h *responseHeadersHolder) recordQuotaWindows(headers http.Header, at time.
 func foldQuotaResetFrame(frame, old, usage *QuotaWindowObservation, prefix string, hasUsage bool) {
 	at := frame.ObservedAt
 	frame.ResetProofAt = at
+	frame.ResetConfirmationAt = time.Time{}
+	if !hasUsage {
+		frame.ResetConfirmationAt = at
+	}
 	frame.WindowStartedAt, frame.BoundaryObservedAt = time.Time{}, time.Time{}
 	if old != nil {
 		frame.WindowStartedAt, frame.BoundaryObservedAt = old.WindowStartedAt, old.BoundaryObservedAt
 		oldReset, nextReset := quotaFrameResetAt(old, prefix), quotaFrameResetAt(frame, prefix)
+		if !hasUsage && (oldReset.Equal(nextReset) || oldReset.After(at)) && nextReset.After(old.ResetConfirmationAt) && !old.ResetConfirmationAt.IsZero() {
+			frame.ResetConfirmationAt = old.ResetConfirmationAt
+		}
 		if oldReset.After(at) && !hasUsage && (oldReset.Equal(nextReset) || usage == nil || !old.ResetProofAt.Before(usage.ObservedAt)) {
 			frame.ResetProofAt = old.ResetProofAt
 			if frame.ResetProofAt.IsZero() {
