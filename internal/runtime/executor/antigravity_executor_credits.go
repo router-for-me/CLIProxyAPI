@@ -1480,6 +1480,11 @@ func parseAntigravityTOSViolationForStatus(statusCode int, body []byte) *antigra
 	return violation
 }
 
+// antigravityNotFoundCooldown caps default cooldowns for upstream HTTP 404
+// responses below antigravityRetryDelayCeiling (240s) so a single transient 404
+// on a catalog-verified model neither locks it out for 12h nor blocks failover.
+const antigravityNotFoundCooldown = 2 * time.Minute
+
 func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 	return newAntigravityStatusErrWithHeaders(statusCode, nil, body)
 }
@@ -1505,6 +1510,19 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 	} else if statusCode == http.StatusInternalServerError || statusCode == http.StatusBadGateway {
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
 			err.retryAfter = ceilingDelay
+		}
+	} else if statusCode == http.StatusNotFound {
+		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
+			err.retryAfter = ceilingDelay
+		}
+		if err.retryAfter == nil {
+			if retryAfter, parseErr := helps.ParseRetryDelayWithHeaders(headers, body, now); parseErr == nil && retryAfter != nil && *retryAfter > 0 {
+				err.retryAfter = retryAfter
+			}
+		}
+		if err.retryAfter == nil {
+			retry := antigravityNotFoundCooldown
+			err.retryAfter = &retry
 		}
 	} else if statusCode == http.StatusUnauthorized {
 		err.credentialScoped = true
