@@ -67,6 +67,9 @@ func reconcileRoutingSources(a, b *RoutingQuotaSnapshot, models ...string) *Rout
 			// available for ranking the current period.
 			loser.deniedAt = time.Time{}
 		}
+		if !winner.deniedAt.IsZero() && winner.windowStartedAt.After(winner.deniedAt) {
+			winner.deniedAt = time.Time{}
+		}
 		winnerAt := winner.observedAt
 		out.Windows[match] = winner
 		if !loser.deniedAt.IsZero() && !loser.deniedAt.Before(winnerAt) {
