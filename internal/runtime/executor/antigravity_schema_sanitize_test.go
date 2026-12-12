@@ -1147,3 +1147,21 @@ func TestSanitizeAntigravityDeclarationPreservesExistingParameters_Issue8847(t *
 		}
 	})
 }
+
+func TestSanitizeAntigravityRequestSchemasStripsUnknownMCPFields(t *testing.T) {
+	payload := `{"request":{"tools":[{"function_declarations":[{"name":"mcp_elevenlabs_agents_get","description":"Get agent","parameters":{"additionalProperties":false,"properties":{"agent_id":{"description":"The id of an agent.","embed":true,"examples":["agent_1"],"title":"Agent Id","type":"string"},"embed":{"description":"Whether to embed","type":"boolean"}},"required":["agent_id"],"type":"object"}}]}]}}`
+
+	for _, useAntigravitySchema := range []bool{false, true} {
+		got := sanitizeAntigravityRequestSchemas(payload, useAntigravitySchema)
+		decl := ojson.Get(got, "request.tools.0.function_declarations.0.parameters")
+		if decl.Get("properties.agent_id.embed").Exists() {
+			t.Fatalf("useAntigravitySchema=%v: unknown schema keyword embed survived: %s", useAntigravitySchema, decl.Raw)
+		}
+		if !decl.Get("properties.embed").Exists() {
+			t.Fatalf("useAntigravitySchema=%v: property named embed was dropped: %s", useAntigravitySchema, decl.Raw)
+		}
+		if decl.Get("properties.agent_id.type").String() != "string" {
+			t.Fatalf("useAntigravitySchema=%v: agent_id type lost: %s", useAntigravitySchema, decl.Raw)
+		}
+	}
+}
