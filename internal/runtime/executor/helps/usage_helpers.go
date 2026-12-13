@@ -524,6 +524,9 @@ func (r *UsageReporter) ObserveResponse(resp *http.Response) {
 		mark: func() {
 			r.MarkFirstResponseByte()
 		},
+		markAt: func(at time.Time) {
+			r.markFirstResponseByteAt(at)
+		},
 	}
 }
 
@@ -536,6 +539,9 @@ func (r *UsageReporter) ObserveResponsePacketOnly(resp *http.Response) {
 		ReadCloser: resp.Body,
 		mark: func() {
 			r.RecordFirstPacket()
+		},
+		markAt: func(at time.Time) {
+			r.recordFirstPacketAt(at)
 		},
 	}
 }
@@ -616,8 +622,15 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 }
 
 func (r *UsageReporter) MarkFirstResponseByte() {
+	r.markFirstResponseByteAt(time.Now())
+}
+
+func (r *UsageReporter) markFirstResponseByteAt(at time.Time) {
 	if r == nil {
 		return
+	}
+	if at.IsZero() {
+		at = time.Now()
 	}
 	r.ttftMu.Lock()
 	if r.ttftSet {
@@ -630,7 +643,27 @@ func (r *UsageReporter) MarkFirstResponseByte() {
 	if start.IsZero() {
 		return
 	}
-	r.setTTFT(time.Since(start))
+	r.setTTFT(at.Sub(start))
+}
+
+func (r *UsageReporter) recordFirstPacketAt(at time.Time) {
+	if r == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	r.ttftMu.Lock()
+	defer r.ttftMu.Unlock()
+	if r.ttftSet || r.firstPacketSet || r.ttftStart.IsZero() {
+		return
+	}
+	d := at.Sub(r.ttftStart)
+	if d < 0 {
+		d = 0
+	}
+	r.firstPacketDuration = d
+	r.firstPacketSet = true
 }
 
 func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.Detail) (usage.Record, bool) {
@@ -930,8 +963,22 @@ func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 type usageTTFTReadCloser struct {
 	io.ReadCloser
-	once sync.Once
-	mark func()
+	once   sync.Once
+	mark   func()
+	markAt func(time.Time)
+}
+
+func (r *usageTTFTReadCloser) commitAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.once.Do(func() {
+		if r.markAt != nil {
+			r.markAt(at)
+		} else if r.mark != nil {
+			r.mark()
+		}
+	})
 }
 
 func (r *usageTTFTReadCloser) Read(p []byte) (int, error) {
