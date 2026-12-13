@@ -103,3 +103,38 @@ func TestBrowserLoginGoogleUltraExchange(t *testing.T) {
 		t.Fatal("login-only secrets persisted")
 	}
 }
+
+func TestBrowserLoginXAIClient(t *testing.T) {
+	const endpoint = "https://auth.x.ai/oauth2/token"
+	data := map[string]any{"code_verifier": "fixture-verifier", "token_endpoint": endpoint}
+	exchange := func(client *http.Client) error {
+		_, err := CompleteBrowserLogin(t.Context(), nil, "xai", "state", "code", data, client)
+		return err
+	}
+
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	defaults := 0
+	http.DefaultTransport = browserGrantTransport(func(req *http.Request) (*http.Response, error) {
+		defaults++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(`{"access_token":"fixture"}`))}, nil
+	})
+
+	// A host transport can deny the exchange. Never retry through the default client.
+	denied := errors.New("denied by host")
+	calls := 0
+	client := &http.Client{Transport: browserGrantTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Method != http.MethodPost || req.URL.String() != endpoint ||
+			req.PostFormValue("grant_type") != "authorization_code" || req.PostFormValue("code_verifier") != "fixture-verifier" {
+			t.Fatal("unexpected xAI token request")
+		}
+		return nil, denied
+	})}
+	if err := exchange(client); !errors.Is(err, denied) || calls != 1 || defaults != 0 {
+		t.Errorf("host exchange: calls=%d default=%d err=%v", calls, defaults, err)
+	}
+	if err := exchange(nil); err != nil || defaults != 1 {
+		t.Errorf("default exchange: calls=%d err=%v", defaults, err)
+	}
+}
