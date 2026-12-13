@@ -291,3 +291,33 @@ func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateReco
 	}
 	return out
 }
+
+// SchedulingMetadata returns an independent allowlist of the common fields
+// needed by a scheduling index. Never copy provider secrets into this view.
+func (a *Auth) SchedulingMetadata() map[string]any {
+	out := make(map[string]any, 4)
+	if a == nil {
+		return out
+	}
+	if strings.TrimSpace(a.Attributes[AttributeAuthKind]) == "" {
+		if kind := a.AuthKind(); kind != "" {
+			out[AttributeAuthKind] = kind
+		}
+	}
+	if requestRetry, ok := a.RequestRetryOverride(); ok {
+		out["request_retry"] = requestRetry
+	}
+	for _, key := range []string{"request_scoped_errors", "request-scoped-errors"} {
+		if rules := a.Metadata[key]; rules != nil {
+			out["request_scoped_errors"] = cloneMetadataValue(rules)
+			break
+		}
+	}
+	if AuthWebsocketsEnabled(a) {
+		out["websockets"] = true
+	}
+	if weight, ok := a.Metadata[AttributeWeight]; ok {
+		out[AttributeWeight] = weight
+	}
+	return out
+}

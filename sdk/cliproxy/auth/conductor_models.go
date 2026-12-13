@@ -645,51 +645,24 @@ func configuredModelAliasEntries(cfg *internalconfig.Config, auth *Auth) []model
 	if cfg == nil || auth == nil {
 		return nil
 	}
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	var models []modelAliasEntry
-	switch provider {
-	case "gemini":
-		if entry := resolveGeminiAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "gemini-interactions":
-		if entry := resolveInteractionsAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "claude":
-		if entry := resolveClaudeAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "codex":
-		if entry := resolveCodexAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "xai":
-		if entry := resolveXAIAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "vertex":
-		if entry := resolveVertexAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	case "meta":
-		if entry := resolveMetaAPIKeyConfig(cfg, auth); entry != nil {
-			models = ModelAliasEntries(entry.Models)
-		}
-	default:
-		providerKey := ""
-		compatName := ""
-		if auth.Attributes != nil {
-			providerKey = strings.TrimSpace(auth.Attributes["provider_key"])
-			compatName = strings.TrimSpace(auth.Attributes["compat_name"])
-		}
-		if compatName != "" || strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-			if entry := resolveOpenAICompatConfigForAuth(cfg, auth, providerKey, compatName); entry != nil {
-				models = ModelAliasEntries(entry.Models)
+	gemini := func(k *internalconfig.GeminiKey) []internalconfig.GeminiModel { return k.Models }
+	codex := func(k *internalconfig.CodexKey) []internalconfig.CodexModel { return k.Models }
+	sources := ModelAliasSources{
+		Gemini:       KeyModelSource(cfg.GeminiKey, gemini),
+		Interactions: KeyModelSource(cfg.InteractionsKey, gemini),
+		Claude:       KeyModelSource(cfg.ClaudeKey, func(k *internalconfig.ClaudeKey) []internalconfig.ClaudeModel { return k.Models }),
+		Codex:        KeyModelSource(cfg.CodexKey, codex),
+		XAI:          KeyModelSource(cfg.XAIKey, codex),
+		Meta:         KeyModelSource(cfg.MetaKey, codex),
+		Vertex:       KeyModelSource(cfg.VertexCompatAPIKey, func(k *internalconfig.VertexCompatKey) []internalconfig.VertexCompatModel { return k.Models }),
+		Compatibility: func(a *Auth, key, name string) []ModelAliasEntry {
+			if entry := ResolveOpenAICompatConfig(cfg.OpenAICompatibility, a, key, name); entry != nil {
+				return ModelAliasEntries(entry.Models)
 			}
-		}
+			return nil
+		},
 	}
-	return models
+	return sources.ForAuth(auth)
 }
 
 func resolveModelAliasResultForUpstream(cfg *internalconfig.Config, auth *Auth, requestedModel, upstreamModel string) OAuthModelAliasResult {
@@ -936,32 +909,8 @@ func (m *Manager) applyAPIKeyModelAliasWithRouting(routing *apiKeyModelRoutingSn
 		return resolved
 	}
 
-	// Slow path: scan the same config snapshot used to compile the alias table.
-	cfg := routing.config
-	if cfg == nil {
-		cfg = &internalconfig.Config{}
-	}
-
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	upstreamModel := ""
-	switch provider {
-	case "gemini":
-		upstreamModel = resolveUpstreamModelForGeminiAPIKey(cfg, auth, requestedModel)
-	case "gemini-interactions":
-		upstreamModel = resolveUpstreamModelForInteractionsAPIKey(cfg, auth, requestedModel)
-	case "claude":
-		upstreamModel = resolveUpstreamModelForClaudeAPIKey(cfg, auth, requestedModel)
-	case "codex":
-		upstreamModel = resolveUpstreamModelForCodexAPIKey(cfg, auth, requestedModel)
-	case "xai":
-		upstreamModel = resolveUpstreamModelForXAIAPIKey(cfg, auth, requestedModel)
-	case "vertex":
-		upstreamModel = resolveUpstreamModelForVertexAPIKey(cfg, auth, requestedModel)
-	case "meta":
-		upstreamModel = resolveUpstreamModelForMetaAPIKey(cfg, auth, requestedModel)
-	default:
-		upstreamModel = resolveUpstreamModelForOpenAICompatAPIKey(cfg, auth, requestedModel)
-	}
+	// Slow path: use the same provider resolver as response-alias mapping.
+	upstreamModel := resolveModelAliasFromConfigModels(requestedModel, configuredModelAliasEntries(routing.config, auth))
 
 	// Return upstream model if found, otherwise return requested model.
 	if upstreamModel != "" {
@@ -1017,79 +966,6 @@ func resolveMetaAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalco
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.MetaKey, auth)
-}
-
-func resolveUpstreamModelForGeminiAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveGeminiAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForInteractionsAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveInteractionsAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForClaudeAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveClaudeAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForCodexAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveCodexAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForXAIAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveXAIAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForVertexAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveVertexAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForMetaAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveMetaAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForOpenAICompatAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	providerKey := ""
-	compatName := ""
-	if auth != nil && len(auth.Attributes) > 0 {
-		providerKey = strings.TrimSpace(auth.Attributes["provider_key"])
-		compatName = strings.TrimSpace(auth.Attributes["compat_name"])
-	}
-	if compatName == "" && !strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-		return ""
-	}
-	entry := resolveOpenAICompatConfigForAuth(cfg, auth, providerKey, compatName)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
 }
 
 type apiKeyModelAliasTable map[string]map[string]string

@@ -67,7 +67,7 @@ func (e *GoogleUltraExecutor) PrepareRequest(req *http.Request, auth *cliproxyau
 	if req == nil {
 		return nil
 	}
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -101,7 +101,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return resp, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -201,7 +201,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -417,7 +417,7 @@ func (e *GoogleUltraExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Aut
 // Refresh renews the Google AI Ultra OAuth access token using the credential device-bound DPoP key
 // and persists any rotated DPoP nonce.
 func (e *GoogleUltraExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
-	if _, errCfg := googleultra.ResolveClientSettings(e.cfg); errCfg != nil {
+	if _, errCfg := googleultra.ResolveExecutionSettings(e.cfg); errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
 	if refreshed, handled, errHome := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {

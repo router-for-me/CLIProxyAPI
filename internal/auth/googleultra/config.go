@@ -64,6 +64,19 @@ func isValidHeaderValue(v string) bool {
 	return true
 }
 
+// ResolveExecutionSettings only needs client attribution on a Home node.
+// All OAuth exchanges run on the control plane and still require full settings.
+func ResolveExecutionSettings(cfg *config.Config) (ClientSettings, error) {
+	if cfg == nil || !cfg.Home.Enabled {
+		return ResolveClientSettings(cfg)
+	}
+	version := strings.TrimSpace(cfg.GoogleUltra.ClientVersion)
+	if version == "" || !isValidHeaderValue(version) {
+		return ClientSettings{}, fmt.Errorf("%w: missing or invalid %s", ErrNotConfigured, ConfigKeyClientVersion)
+	}
+	return ClientSettings{ClientVersion: version}, nil
+}
+
 // IsConfigured reports whether google-ultra has all required OAuth client settings configured.
 func IsConfigured(cfg *config.Config) bool {
 	_, err := ResolveClientSettings(cfg)

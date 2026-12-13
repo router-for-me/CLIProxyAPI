@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -163,35 +162,8 @@ func codexHTTPToWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
 }
 
 func codexAuthBoolFlag(auth *cliproxyauth.Auth, key string) bool {
-	if auth == nil {
-		return false
-	}
-	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes[key]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed
-			}
-		}
-	}
-	if len(auth.Metadata) == 0 {
-		return false
-	}
-	raw, ok := auth.Metadata[key]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
-	case bool:
-		return v
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-		if errParse == nil {
-			return parsed
-		}
-	default:
-	}
-	return false
+	enabled, _ := auth.BoolOption(key)
+	return enabled
 }
 
 func shouldFallbackCodexHTTPOnDialFailure(respHS *http.Response) bool {

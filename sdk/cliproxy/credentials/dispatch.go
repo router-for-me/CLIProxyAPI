@@ -226,6 +226,27 @@ func StripOAuthModelAliases(meta map[string]any, attrs map[string]string) {
 	}
 }
 
+// StripCredentialConfig removes centrally managed keys and login settings
+// from a normalized config snapshot before dispatch. The snapshot may contain
+// both flat and scoped copies of the same provider.
+func StripCredentialConfig(root map[string]any) {
+	for _, family := range config.CredentialKeyFamilies() {
+		delete(root, family.Legacy)
+	}
+	delete(root, "api-keys")
+	oauth, _ := root["oauth"].(map[string]any)
+	providers, _ := oauth["providers"].(map[string]any)
+	for _, section := range []map[string]any{root, providers} {
+		if settings, ok := section["google-ultra"].(map[string]any); ok {
+			if version, exists := settings["client-version"]; exists {
+				section["google-ultra"] = map[string]any{"client-version": version}
+			} else {
+				delete(section, "google-ultra")
+			}
+		}
+	}
+}
+
 // StripRenewalSecrets removes acquisition credentials from a dispatch projection,
 // including legacy OAuth bundles. Nested input maps belong to the source snapshot.
 func StripRenewalSecrets(meta map[string]any, attrs map[string]string) {
@@ -255,7 +276,7 @@ var grantKeyNormalizer = strings.NewReplacer("_", "", "-", "")
 
 func privateGrantField(key string) bool {
 	switch strings.ToLower(grantKeyNormalizer.Replace(key)) {
-	case "refreshtoken", "dcatoken", "serviceaccount", "dpop", "codexrefreshoutcome", "codexrefreshoutcomes":
+	case "refreshtoken", "clientsecret", "dcatoken", "serviceaccount", "dpop", "codexrefreshoutcome", "codexrefreshoutcomes":
 		return true
 	}
 	return false

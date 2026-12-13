@@ -1347,6 +1347,7 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 	if attributes == nil {
 		attributes = make(map[string]string)
 	}
+	attributes[coreauth.AttributePluginOwned] = "true"
 	if hint := authDataPortalHint(&data); hint != "" {
 		metadata["oauth_provider"] = hint
 		attributes["oauth_provider"] = hint

@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
@@ -11,28 +10,6 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
-
-// Each supported provider registers its refresh lead and grant family together.
-// Devin uses a permanent session and revalidates quota separately.
-var refreshFamilies = make(map[string]string)
-
-func init() {
-	for _, provider := range []Authenticator{
-		NewCodexAuthenticator(), NewClaudeAuthenticator(), NewAntigravityAuthenticator(),
-		NewKimiAuthenticator(), NewKimiAIAuthenticator(), NewKimiAIDotAuthenticator(),
-		NewXAIAuthenticator(), CopilotAuthenticator{}, NewMetaAuthenticator(), NewGoogleUltraAuthenticator(),
-	} {
-		name := provider.Provider()
-		cliproxyauth.RegisterRefreshLeadProvider(name, provider.RefreshLead)
-		refreshFamilies[name] = name
-		if _, ok := provider.(*KimiAuthenticator); ok {
-			refreshFamilies[name] = "kimi"
-		}
-	}
-	refreshFamilies["kimi.com"] = "kimi"
-	cliproxyauth.RegisterRefreshLeadProvider("kimi.com", NewKimiAuthenticator().RefreshLead)
-	cliproxyauth.RegisterRefreshLeadProvider("devin", NewDevinAuthenticator().RefreshLead)
-}
 
 // GrantRefreshResult distinguishes an unsupported grant, a skipped check and
 // an acquisition. A partial rotation must be persisted even on error.
@@ -48,7 +25,8 @@ func BuiltInRefreshReason(a *cliproxyauth.Auth) string {
 	if a == nil {
 		return "no_refresh_handler"
 	}
-	switch refreshFamilies[strings.ToLower(strings.TrimSpace(a.Provider))] {
+	provider, _ := LookupOAuthProvider(a.Provider)
+	switch provider.RefreshFamily {
 	case "codex":
 		if _, ok, _ := cliproxyauth.CodexSIWCNeedsRefresh(a, time.Now()); ok {
 			return ""
@@ -98,7 +76,8 @@ func RefreshCredential(ctx context.Context, cfg *config.Config, a *cliproxyauth.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	provider := refreshFamilies[strings.ToLower(strings.TrimSpace(a.Provider))]
+	capabilities, _ := LookupOAuthProvider(a.Provider)
+	provider := capabilities.RefreshFamily
 	if client == nil && (provider == "copilot" || provider == "antigravity" || provider == "google-ultra") {
 		var proxy config.SDKConfig
 		if cfg != nil {

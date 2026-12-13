@@ -3791,65 +3791,11 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 	if !activeAuthForce.After(now) && !auth.forceCooldownUntil.IsZero() {
 		auth.forceCooldownUntil = time.Time{}
 	}
-	if len(auth.ModelStates) == 0 {
-		if activeAuthForce.After(now) {
-			auth.Unavailable = true
-			if auth.NextRetryAfter.Before(activeAuthForce) {
-				auth.NextRetryAfter = activeAuthForce
-			}
-			return
-		}
-		if auth.credentialRetryAfter.After(now) {
-			auth.Unavailable = true
-			if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
-				auth.NextRetryAfter = auth.credentialRetryAfter
-			}
-			return
-		}
-		clearAggregatedAvailability(auth)
-		return
-	}
-	allUnavailable := true
-	earliestRetry := time.Time{}
-	quotaExceeded := false
-	quotaRecover := time.Time{}
-	maxBackoffLevel := 0
-	hasState := false
+	var models ModelAvailabilitySummary
 	for _, state := range auth.ModelStates {
-		if state == nil {
-			continue
-		}
-		hasState = true
-		stateUnavailable := false
-		if state.Status == StatusDisabled {
-			stateUnavailable = true
-		} else if state.Unavailable {
-			if state.NextRetryAfter.IsZero() {
-				stateUnavailable = false
-			} else if state.NextRetryAfter.After(now) {
-				stateUnavailable = true
-				if earliestRetry.IsZero() || state.NextRetryAfter.Before(earliestRetry) {
-					earliestRetry = state.NextRetryAfter
-				}
-			} else {
-				state.Unavailable = false
-				state.NextRetryAfter = time.Time{}
-			}
-		}
-		if !stateUnavailable {
-			allUnavailable = false
-		}
-		if state.Quota.Exceeded {
-			quotaExceeded = true
-			if quotaRecover.IsZero() || (!state.Quota.NextRecoverAt.IsZero() && state.Quota.NextRecoverAt.Before(quotaRecover)) {
-				quotaRecover = state.Quota.NextRecoverAt
-			}
-			if state.Quota.BackoffLevel > maxBackoffLevel {
-				maxBackoffLevel = state.Quota.BackoffLevel
-			}
-		}
+		models.Observe(state, now)
 	}
-	if !hasState {
+	if !models.HasState {
 		if activeAuthForce.After(now) {
 			auth.Unavailable = true
 			if auth.NextRetryAfter.Before(activeAuthForce) {
@@ -3867,12 +3813,8 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		clearAggregatedAvailability(auth)
 		return
 	}
-	auth.Unavailable = allUnavailable
-	if allUnavailable {
-		auth.NextRetryAfter = earliestRetry
-	} else {
-		auth.NextRetryAfter = time.Time{}
-	}
+	auth.Unavailable = models.Unavailable
+	auth.NextRetryAfter = models.NextRetryAfter
 	if activeAuthForce.After(now) {
 		auth.Unavailable = true
 		if auth.NextRetryAfter.Before(activeAuthForce) {
@@ -3885,14 +3827,15 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 			auth.NextRetryAfter = auth.credentialRetryAfter
 		}
 	}
-	if quotaExceeded {
+	if models.Quota.Exceeded {
 		auth.Quota.Exceeded = true
-		auth.Quota.Reason = "quota"
+		auth.Quota.Reason = models.Quota.Reason
+		quotaRecover := models.Quota.NextRecoverAt
 		if auth.Quota.NextRecoverAt.After(quotaRecover) {
 			quotaRecover = auth.Quota.NextRecoverAt
 		}
 		auth.Quota.NextRecoverAt = quotaRecover
-		auth.Quota.BackoffLevel = maxBackoffLevel
+		auth.Quota.BackoffLevel = models.Quota.BackoffLevel
 	} else if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
 		// Retain active auth-level quota cooldown
 	} else {

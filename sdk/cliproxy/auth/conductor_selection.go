@@ -1796,7 +1796,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 		return false, time.Time{}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-		return credentialRetryRoundStateEligible(auth.LastError, true), next
+		return CredentialRetryRoundStateEligible(auth.LastError, true), next
 	}
 
 	modelKey := canonicalModelLookupKey(model)
@@ -1814,7 +1814,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 				continue
 			}
 			matchedBlocked = true
-			if stateNext.IsZero() || !credentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded) {
+			if stateNext.IsZero() || !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded) {
 				return false, time.Time{}
 			}
 		}
@@ -1822,7 +1822,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 			return true, next
 		}
 	}
-	if !credentialRetryRoundStateEligible(auth.LastError, auth.Quota.Exceeded) {
+	if !CredentialRetryRoundStateEligible(auth.LastError, auth.Quota.Exceeded) {
 		return false, time.Time{}
 	}
 	return true, next
@@ -1871,7 +1871,9 @@ func hasTransientZeroWaitEligibility(auth *Auth, model string) bool {
 	return isTransientRateLimitResultError(auth.LastError)
 }
 
-func credentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool {
+// CredentialRetryRoundStateEligible reports whether a cooling credential or model
+// can be retried in a later request round.
+func CredentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool {
 	if lastErr == nil {
 		return quotaExceeded
 	}

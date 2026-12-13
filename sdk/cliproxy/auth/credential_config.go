@@ -214,3 +214,55 @@ func MatchesCatalogCompatibility(entryName, entryBaseURL, expectedName string, a
 	}
 	return true
 }
+
+// ModelAliasSources adapts typed key lists without duplicating the provider
+// selection and compatibility fallback rules in each host.
+type ModelAliasSources struct {
+	Gemini, Interactions, Claude, Codex, XAI, Vertex, Meta func(*Auth) []ModelAliasEntry
+	Compatibility                                          func(*Auth, string, string) []ModelAliasEntry
+}
+
+// KeyModelSource adapts a provider-specific list and its native model type.
+func KeyModelSource[T APIKeyConfigEntry, M ModelAliasEntry](entries []T, models func(*T) []M) func(*Auth) []ModelAliasEntry {
+	return func(a *Auth) []ModelAliasEntry {
+		if key := ResolveAPIKeyConfig(entries, a); key != nil {
+			return ModelAliasEntries(models(key))
+		}
+		return nil
+	}
+}
+
+// ForAuth selects just the credential's provider. Unknown providers may use
+// a named compatibility group, never another provider's credentials.
+func (sources ModelAliasSources) ForAuth(auth *Auth) []ModelAliasEntry {
+	if auth == nil {
+		return nil
+	}
+	var lookup func(*Auth) []ModelAliasEntry
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	switch provider {
+	case "gemini":
+		lookup = sources.Gemini
+	case "gemini-interactions":
+		lookup = sources.Interactions
+	case "claude":
+		lookup = sources.Claude
+	case "codex":
+		lookup = sources.Codex
+	case "xai":
+		lookup = sources.XAI
+	case "vertex":
+		lookup = sources.Vertex
+	case "meta":
+		lookup = sources.Meta
+	default:
+		name := strings.TrimSpace(auth.Attributes["compat_name"])
+		if sources.Compatibility != nil && (name != "" || provider == "openai-compatibility") {
+			return sources.Compatibility(auth, strings.TrimSpace(auth.Attributes["provider_key"]), name)
+		}
+	}
+	if lookup == nil {
+		return nil
+	}
+	return lookup(auth)
+}
