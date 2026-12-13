@@ -26,7 +26,36 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 		toolSearchCapabilityForModel = h.SupportsNativeToolSearchModel
 	}
 	modelRegistry := registry.GetGlobalRegistry()
-	return codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	response := codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	models, _ := response["models"].([]map[string]any)
+	hideDuplicateHydrogenInCodex(models, modelRegistry)
+	return response
+}
+
+// Keep the original ID in the catalog for saved sessions and explicit model selection.
+func hideDuplicateHydrogenInCodex(models []map[string]any, modelRegistry *registry.ModelRegistry) {
+	const baseID = "gemini-4-hydrogen"
+	const legacyID = "gemini-4-hydrogen-xhigh"
+	var base, legacy map[string]any
+	for _, model := range models {
+		switch model["slug"] {
+		case baseID:
+			base = model
+		case legacyID:
+			legacy = model
+		}
+	}
+	if base == nil || legacy == nil || base["visibility"] != "list" {
+		return
+	}
+	providers := modelRegistry.GetModelProviders(legacyID)
+	if len(providers) != 1 || providers[0] != "antigravity" {
+		return
+	}
+	if info := modelRegistry.GetModelInfo(baseID, "antigravity"); info != nil && info.OAuthAliasSource == legacyID {
+		legacy["visibility"] = "hide"
+		base["description"] = "Gemini 4 Hydrogen with selectable reasoning effort"
+	}
 }
 
 // CodexClientModelsResponse builds a Codex client model response.
