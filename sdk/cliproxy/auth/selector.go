@@ -1997,7 +1997,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			isFork = true
 		}
 	}
-	isSubagent := !isFork && (isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemoryRequest(opts.Headers))
+	isSubagent := !isFork && (isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemorySubagent(opts.Headers, primaryID, fallbackID))
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
@@ -3626,7 +3626,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
-	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isAuxiliaryMemoryRequest(res.Options.Headers) && !isFork {
+	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isAuxiliaryMemorySubagent(res.Options.Headers, primaryID, fallbackID) && !isFork {
 		fallbackKey = sessionAffinityCacheKey(ns, fallbackID, nsModel, callerScope)
 	}
 	if res.Success {
@@ -3789,7 +3789,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		}
 	}
 	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-	if !isFork && !info.IsFork && fallbackID != primaryID && (!(isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemoryRequest(opts.Headers)) || s.subagentAffinity) {
+	if !isFork && !info.IsFork && fallbackID != primaryID && (!(isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemorySubagent(opts.Headers, primaryID, fallbackID)) || s.subagentAffinity) {
 		return checkID(fallbackID)
 	}
 	return "", false
@@ -3803,6 +3803,22 @@ func isGuardianRequest(headers http.Header) bool {
 		}
 	}
 	return false
+}
+
+// isAuxiliaryMemorySubagent reports whether an auxiliary memory/memgen request
+// carries a distinct parent session fallback rather than a same-session
+// prompt_cache_key -> conversation alias fallback.
+func isAuxiliaryMemorySubagent(headers http.Header, primaryID, fallbackID string) bool {
+	if !isAuxiliaryMemoryRequest(headers) {
+		return false
+	}
+	if fallbackID == "" || primaryID == "" || fallbackID == primaryID {
+		return false
+	}
+	if strings.HasPrefix(primaryID, "pck:") && strings.HasPrefix(fallbackID, "conv:") {
+		return false
+	}
+	return true
 }
 
 // isAuxiliaryMemoryRequest matches Codex background memory and Computer History

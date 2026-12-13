@@ -125,3 +125,46 @@ func TestSessionAffinityAuxiliaryMemoryRespectsSubagentFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionAffinityAuxiliaryPreservesSameSessionConversationAlias(t *testing.T) {
+	t.Parallel()
+
+	disabled := false
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:         &RoundRobinSelector{},
+		TTL:              time.Minute,
+		SubagentAffinity: &disabled,
+	})
+	t.Cleanup(selector.Stop)
+
+	authA := &Auth{ID: "auth-a", Provider: "codex"}
+	authB := &Auth{ID: "auth-b", Provider: "codex"}
+
+	// First turn of an auxiliary worker omits session headers and supplies both
+	// prompt_cache_key and conversation (same-session alias, not a parent thread).
+	firstOpts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-OpenAI-Memgen-Request": []string{"true"},
+		},
+		OriginalRequest: []byte(`{"prompt_cache_key":"pck-worker-1","conversation":"conv-worker-1"}`),
+		Metadata:        map[string]any{},
+	}
+	firstPick, err := selector.Pick(context.Background(), "codex", "gpt-6.1-terra", firstOpts, []*Auth{authA, authB})
+	if err != nil || firstPick == nil {
+		t.Fatalf("first auxiliary pick = (%v, %v), want non-nil auth", firstPick, err)
+	}
+
+	// Follow-up turn supplies only the same conversation ID; it must stay pinned
+	// to the worker's bound credential instead of cold-selecting under round-robin.
+	secondOpts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-OpenAI-Memgen-Request": []string{"true"},
+		},
+		OriginalRequest: []byte(`{"conversation":"conv-worker-1"}`),
+		Metadata:        map[string]any{},
+	}
+	secondPick, err := selector.Pick(context.Background(), "codex", "gpt-6.1-terra", secondOpts, []*Auth{authA, authB})
+	if err != nil || secondPick == nil || secondPick.ID != firstPick.ID {
+		t.Fatalf("second auxiliary pick = (%v, %v), want %s", secondPick, err, firstPick.ID)
+	}
+}
