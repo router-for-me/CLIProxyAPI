@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -50,6 +51,27 @@ func TestTelemetryQueryAndSchema(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `"9007199254740992"`) || !strings.Contains(w.Body.String(), "2020-01-01T00:00:00Z") {
 		t.Fatal(w.Body)
+	}
+	w = run("POST", "/", `{"sql":"SELECT CAST(map('User-Agent', ['curl/8.0'], 'X-Multi', ['a', 'b']), 'Map(LowCardinality(String), Array(String))') AS headers"}`)
+	if w.Code != 200 {
+		t.Fatalf("header map query: %d %s", w.Code, w.Body)
+	}
+	var mapResp struct {
+		Columns []telemetryColumn `json:"columns"`
+		Rows    [][]any           `json:"rows"`
+	}
+	if err = json.Unmarshal(w.Body.Bytes(), &mapResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(mapResp.Columns) != 1 || mapResp.Columns[0].Type != "Map(LowCardinality(String), Array(String))" {
+		t.Fatalf("columns = %+v", mapResp.Columns)
+	}
+	wantHeaders := map[string]any{
+		"User-Agent": []any{"curl/8.0"},
+		"X-Multi":    []any{"a", "b"},
+	}
+	if len(mapResp.Rows) != 1 || !reflect.DeepEqual(mapResp.Rows[0][0], wantHeaders) {
+		t.Fatalf("rows = %#v, want %#v", mapResp.Rows, wantHeaders)
 	}
 	w = run("POST", "/", `{"sql":"SELECT number FROM numbers(10)","max_rows":2}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"truncated":true`) {
@@ -107,5 +129,25 @@ func TestTelemetryQueryAndSchema(t *testing.T) {
 	w = run("POST", "/", `{"sql":"SELECT 1"}`)
 	if w.Code != 503 || !bytes.Contains(w.Body.Bytes(), []byte("disabled")) {
 		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func TestTelemetryJSONHeaderMap(t *testing.T) {
+	headers := map[string][]string{
+		"User-Agent": {"curl/8.0"},
+		"X-Multi":    {"a", "b"},
+		"Empty":      {},
+	}
+	encoded := telemetryJSON(reflect.ValueOf(&headers))
+	raw, err := json.Marshal(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string][]string
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+	if !reflect.DeepEqual(got, headers) {
+		t.Fatalf("got %#v, want %#v", got, headers)
 	}
 }

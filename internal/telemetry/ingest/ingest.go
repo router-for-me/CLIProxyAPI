@@ -17,6 +17,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/outbox"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/record"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/splice"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/store"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/transcript"
 	log "github.com/sirupsen/logrus"
@@ -377,13 +378,16 @@ func (i *Ingester) insert(ctx context.Context, table string, cols string, vals .
 	return nil
 }
 func (i *Ingester) flush(ctx context.Context) error {
-	for _, table := range []string{"transcript_content", "transcript_entries", "request_contexts", "attempts", "requests"} {
+	for _, table := range []string{"transcript_blobs", "transcript_content", "transcript_entries", "request_contexts", "attempts", "requests"} {
 		b := i.pending[table]
 		if b == nil {
 			continue
 		}
-		if table == "transcript_content" || table == "transcript_entries" {
+		if table == "transcript_blobs" || table == "transcript_content" || table == "transcript_entries" {
 			col := "content_id"
+			if table == "transcript_blobs" {
+				col = "blob_id"
+			}
 			if table == "transcript_entries" {
 				col = "entry_id"
 			}
@@ -472,12 +476,30 @@ func (i *Ingester) rowExists(ctx context.Context, table, condition string, args 
 	err := i.store.DB().Conn().QueryRow(ctx, "SELECT count() FROM "+i.table(table)+" WHERE "+condition, args...).Scan(&n)
 	return n > 0, err
 }
-func (i *Ingester) content(ctx context.Context, id, kind string, raw []byte, text string, at time.Time) error {
+func (i *Ingester) blob(ctx context.Context, b splice.Blob, at time.Time) error {
+	exists, err := i.exists(ctx, "transcript_blobs", "blob_id", b.ID)
+	if err != nil || exists {
+		return err
+	}
+	err = i.insert(ctx, "transcript_blobs", "blob_id,encoding,data,bytes,first_observed_at", b.ID, b.Encoding.String(), string(b.Data), uint64(len(b.Data)), at)
+	if err == nil {
+		i.known["transcript_blobs:"+b.ID] = true
+	}
+	return err
+}
+
+func (i *Ingester) content(ctx context.Context, id, kind string, raw []byte, text string, at time.Time, session string) error {
 	exists, err := i.exists(ctx, "transcript_content", "content_id", id)
 	if err != nil || exists {
 		return err
 	}
-	err = i.insert(ctx, "transcript_content", "content_id,kind,raw,text,bytes,first_observed_at", id, kind, string(raw), text, uint64(len(raw)), at)
+	e := splice.EncodeDocument(raw)
+	for _, b := range e.Blobs {
+		if err = i.blob(ctx, b, at); err != nil {
+			return err
+		}
+	}
+	err = i.insert(ctx, "transcript_content", "content_id,kind,raw,text,bytes,first_observed_at,session_id,blob_ids,blob_offsets", id, kind, string(e.Body), text, uint64(len(raw)), at, session, e.IDs, e.Offsets)
 	if err == nil {
 		i.known["transcript_content:"+id] = true
 	}
@@ -541,15 +563,60 @@ func (i *Ingester) process(ctx context.Context, r *record.Request) error {
 			return e
 		}
 		if !existsAttempt {
-			e = i.insert(ctx, "attempts", "request_id,attempt_index,request_started_at,started_at,response_at,method,url,upstream_format,provider,auth_id,auth_label,auth_type,transport,request_headers,envelope_content_id,request_body_raw,status,response_headers,response_body,response_truncated,websocket_timeline,errors,response_id", r.RequestID, uint32(idx), at, actual(a.StartedAt, at), nullable(a.ResponseAt), a.Method, a.URL, string(af), a.Provider, a.AuthID, a.AuthLabel, a.AuthType, a.Transport, jsonString(a.Headers), av.envelope, string(av.raw), uint16(a.Status), jsonString(a.ResponseHeaders), string(a.Response), a.ResponseTruncated, string(a.WebsocketTimeline), a.Errors, av.responseID)
+			attemptAt := actual(a.StartedAt, at)
+			var responseBody []byte
+			var responseBase string
+			var responsePrefix, responseSuffix uint32
+			var responseRefIDs []string
+			var responseRefOffsets []uint32
+			if derived, ok := splice.Derive(a.Response, r.Response); ok {
+				responseBody = derived.Hunk
+				responseBase = derived.Base.String()
+				responsePrefix = derived.Prefix
+				responseSuffix = derived.Suffix
+				responseRefIDs = []string{}
+				responseRefOffsets = []uint32{}
+			} else {
+				encoded := splice.EncodeResponse(a.Response)
+				responseBody = encoded.Body
+				responseBase = splice.BaseInline.String()
+				for _, tool := range encoded.Tools {
+					if e = i.content(ctx, tool.ID, "tools", tool.Raw, "", attemptAt, r.SessionID); e != nil {
+						return e
+					}
+				}
+				for _, blob := range encoded.Blobs {
+					if e = i.blob(ctx, blob, attemptAt); e != nil {
+						return e
+					}
+				}
+				responseRefIDs = encoded.IDs
+				responseRefOffsets = encoded.Offsets
+			}
+			reqHeaderMap, reqLegacy := store.EncodeHeaders(a.Headers)
+			respHeaderMap, respLegacy := store.EncodeHeaders(a.ResponseHeaders)
+			e = i.insert(ctx, "attempts", "request_id,attempt_index,request_started_at,started_at,response_at,method,url,upstream_format,provider,auth_id,auth_label,auth_type,transport,request_headers,request_header_map,envelope_content_id,request_body_raw,status,response_headers,response_header_map,response_body,response_body_bytes,response_ref_ids,response_ref_offsets,response_base,response_base_prefix,response_base_suffix,response_truncated,websocket_timeline,errors,response_id,storage_version", r.RequestID, uint32(idx), at, attemptAt, nullable(a.ResponseAt), a.Method, a.URL, string(af), a.Provider, a.AuthID, a.AuthLabel, a.AuthType, a.Transport, reqLegacy, reqHeaderMap, av.envelope, string(av.raw), uint16(a.Status), respLegacy, respHeaderMap, string(responseBody), uint64(len(a.Response)), responseRefIDs, responseRefOffsets, responseBase, responsePrefix, responseSuffix, a.ResponseTruncated, string(a.WebsocketTimeline), a.Errors, av.responseID, uint8(1))
 		}
 
 		if e != nil {
 			return e
 		}
 	}
+	encodedResponse := splice.EncodeResponse(r.Response)
+	for _, tool := range encodedResponse.Tools {
+		if err = i.content(ctx, tool.ID, "tools", tool.Raw, "", at, r.SessionID); err != nil {
+			return err
+		}
+	}
+	for _, blob := range encodedResponse.Blobs {
+		if err = i.blob(ctx, blob, at); err != nil {
+			return err
+		}
+	}
+	reqHeaderMap, reqLegacy := store.EncodeHeaders(r.Headers)
+	respHeaderMap, respLegacy := store.EncodeHeaders(r.ResponseHeaders)
 	i.known["requests:"+r.RequestID] = true
-	return i.insert(ctx, "requests", "request_id,proxy_request_id,started_at,first_chunk_at,finished_at,method,url,path,client_format,model,stream,status,actor_key_id,session_id,detail,source,transport,request_headers,response_headers,envelope_content_id,response_id,response_body,response_truncated,websocket_timeline,errors,request_body_raw,ingested_at", r.RequestID, r.ProxyRequestID, at, nullable(r.FirstChunkAt), nullable(r.FinishedAt), r.Method, r.URL, path, string(f), view.model, requestedStream, uint16(r.Status), r.ActorKeyID, r.SessionID, r.Detail, r.Source, r.Transport, jsonString(r.Headers), jsonString(r.ResponseHeaders), view.envelope, view.responseID, string(r.Response), r.ResponseTruncated, string(r.WebsocketTimeline), r.Errors, string(view.raw), time.Now().UTC())
+	return i.insert(ctx, "requests", "request_id,proxy_request_id,started_at,first_chunk_at,finished_at,method,url,path,client_format,model,stream,status,actor_key_id,session_id,detail,source,transport,request_headers,response_headers,request_header_map,response_header_map,envelope_content_id,response_id,response_body,response_body_bytes,response_ref_ids,response_ref_offsets,storage_version,response_truncated,websocket_timeline,errors,request_body_raw,ingested_at", r.RequestID, r.ProxyRequestID, at, nullable(r.FirstChunkAt), nullable(r.FinishedAt), r.Method, r.URL, path, string(f), view.model, requestedStream, uint16(r.Status), r.ActorKeyID, r.SessionID, r.Detail, r.Source, r.Transport, reqLegacy, respLegacy, reqHeaderMap, respHeaderMap, view.envelope, view.responseID, string(encodedResponse.Body), uint64(len(r.Response)), encodedResponse.IDs, encodedResponse.Offsets, uint8(1), r.ResponseTruncated, string(r.WebsocketTimeline), r.Errors, string(view.raw), time.Now().UTC())
 }
 
 // timelinePayload extracts complete JSON websocket frames when bodies were not captured.
@@ -591,7 +658,7 @@ func (i *Ingester) processView(ctx context.Context, r *record.Request, index int
 		return viewResult{raw: body}, nil
 	}
 	out := viewResult{envelope: parsed.EnvelopeID, model: parsed.Model}
-	if err = i.content(ctx, parsed.EnvelopeID, "envelope", parsed.Envelope, "", at); err != nil {
+	if err = i.content(ctx, parsed.EnvelopeID, "envelope", parsed.Envelope, "", at, r.SessionID); err != nil {
 		return out, err
 	}
 	parent := transcript.RootEntryID(r.ActorKeyID, f)
@@ -624,7 +691,7 @@ func (i *Ingester) processView(ctx context.Context, r *record.Request, index int
 		contentIDs = append(contentIDs, e.ContentID)
 	}
 	if parsed.ToolsID != "" {
-		if err = i.content(ctx, parsed.ToolsID, "tools", parsed.Tools, "", at); err != nil {
+		if err = i.content(ctx, parsed.ToolsID, "tools", parsed.Tools, "", at, r.SessionID); err != nil {
 			return out, err
 		}
 		ids = append(ids, "")
@@ -675,7 +742,7 @@ func (i *Ingester) processView(ctx context.Context, r *record.Request, index int
 }
 func (i *Ingester) entry(ctx context.Context, r *record.Request, index int, f transcript.Format, parent string, depth uint32, e transcript.Element, origin string, at time.Time, occurred *time.Time) (string, error) {
 	id := transcript.OccurrenceID(r.ActorKeyID, f, parent, e)
-	if err := i.content(ctx, e.ContentID, "element", e.Raw, e.Text, at); err != nil {
+	if err := i.content(ctx, e.ContentID, "element", e.Raw, e.Text, at, r.SessionID); err != nil {
 		return "", err
 	}
 	if id == "" {
@@ -709,20 +776,20 @@ func headKey(actor string, f transcript.Format, responseID string, index int) st
 	return jsonString([]string{actor, string(f), responseID, view})
 }
 func (i *Ingester) previousHead(ctx context.Context, actor string, f transcript.Format, responseID, root string, index int) (string, uint32, error) {
-	var reqID, body string
+	var reqID string
 	var attempt uint32
 	var stream bool
 	var started time.Time
 	pending, hasPending := i.heads[headKey(actor, f, responseID, index)]
-	query := "SELECT request_id, toUInt32(0), response_body, stream, started_at FROM " + i.table("requests") + " WHERE response_id = ? AND actor_key_id = ? AND client_format = ? ORDER BY started_at DESC LIMIT 1"
+	query := "SELECT request_id, toUInt32(0), stream, started_at FROM " + i.table("requests") + " WHERE response_id = ? AND actor_key_id = ? AND client_format = ? ORDER BY started_at DESC LIMIT 1"
 	args := []any{responseID, actor, string(f)}
 	if index > 0 {
 		// Restrict the joined requests to the matching attempts so both
 		// request_id and response_id indexes prune instead of hashing all requests.
-		query = "SELECT a.request_id, a.attempt_index, a.response_body, r.stream, a.request_started_at FROM " + i.table("attempts") + " a INNER JOIN (SELECT request_id, stream FROM " + i.table("requests") + " WHERE actor_key_id = ? AND request_id IN (SELECT request_id FROM " + i.table("attempts") + " WHERE response_id = ?)) r ON a.request_id=r.request_id WHERE a.response_id = ? AND a.upstream_format = ? ORDER BY a.request_started_at DESC LIMIT 1"
+		query = "SELECT a.request_id, a.attempt_index, r.stream, a.request_started_at FROM " + i.table("attempts") + " a INNER JOIN (SELECT request_id, stream FROM " + i.table("requests") + " WHERE actor_key_id = ? AND request_id IN (SELECT request_id FROM " + i.table("attempts") + " WHERE response_id = ?)) r ON a.request_id=r.request_id WHERE a.response_id = ? AND a.upstream_format = ? ORDER BY a.request_started_at DESC LIMIT 1"
 		args = []any{actor, responseID, responseID, string(f)}
 	}
-	err := i.store.DB().Conn().QueryRow(ctx, query, args...).Scan(&reqID, &attempt, &body, &stream, &started)
+	err := i.store.DB().Conn().QueryRow(ctx, query, args...).Scan(&reqID, &attempt, &stream, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		if hasPending {
 			return pending.parent, pending.depth, nil
@@ -748,6 +815,10 @@ func (i *Ingester) previousHead(ctx context.Context, actor string, f transcript.
 	if responseHead != "" {
 		return responseHead, responseDepth, nil
 	}
+	body, bodyErr := store.ResponseBody(ctx, i.store.DB(), reqID, int(attempt))
+	if bodyErr != nil {
+		return "", 0, bodyErr
+	}
 	parent := root
 	depth := uint32(0)
 	for len(ids) > 0 && ids[len(ids)-1] == "" {
@@ -762,9 +833,9 @@ func (i *Ingester) previousHead(ctx context.Context, actor string, f transcript.
 		}
 		depth = d + 1
 	}
-	parsed, err := transcript.ParseResponse(f, []byte(body), stream)
+	parsed, err := transcript.ParseResponse(f, body, stream)
 	if err != nil {
-		parsed, err = transcript.ParseResponse(f, []byte(body), !stream)
+		parsed, err = transcript.ParseResponse(f, body, !stream)
 	}
 	if err != nil {
 		return parent, depth, nil

@@ -15,6 +15,7 @@ import (
 var migrations embed.FS
 
 const LegacyJob = "legacy-import:request-logs"
+const CompactionJob = "telemetry-storage-v2"
 
 type Store struct {
 	db *clickhouse.DB
@@ -27,6 +28,9 @@ func (s *Store) Unlock() { s.mu.Unlock() }
 // Open applies the telemetry schema and schedules legacy import on first creation.
 func Open(ctx context.Context, db *clickhouse.DB, retentionDays int) (*Store, error) {
 	if _, err := db.MigrateWithJob(ctx, "telemetry", migrations, LegacyJob); err != nil {
+		return nil, err
+	}
+	if err := db.EnsureJob(ctx, CompactionJob); err != nil {
 		return nil, err
 	}
 	s := &Store{db: db}
@@ -60,22 +64,34 @@ func (s *Store) SetRetention(ctx context.Context, days int) error {
 	return nil
 }
 
-// GC removes old unreferenced entries and then unreferenced content. Mutations
-// are synchronous so content is never removed while a surviving entry needs it.
+// GC removes old unreferenced entries, content, and blobs. Mutations are
+// synchronous so referenced rows are never removed while a survivor needs them.
+// GC skips while storage-v2 staging tables exist to avoid racing compaction.
 func (s *Store) GC(ctx context.Context, days int) error {
 	if days <= 0 {
 		return fmt.Errorf("telemetry retention must be positive")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var staging uint64
+	if err := s.db.Conn().QueryRow(ctx, "SELECT count() FROM system.tables WHERE database = ? AND name IN ('transcript_content_next', 'transcript_entries_next', 'transcript_content_sessions_tmp')", s.db.Database()).Scan(&staging); err != nil {
+		return fmt.Errorf("telemetry GC staging check: %w", err)
+	}
+	if staging > 0 {
+		return nil
+	}
 	db := "`" + s.db.Database() + "`."
 	entries := fmt.Sprintf("ALTER TABLE %stranscript_entries DELETE WHERE first_observed_at < now() - INTERVAL %d DAY AND entry_id NOT IN (SELECT arrayJoin(entry_ids) FROM %srequest_contexts) AND first_request_id NOT IN (SELECT request_id FROM %srequests) SETTINGS mutations_sync=2", db, days, db, db)
 	if err := s.db.Conn().Exec(ctx, entries); err != nil {
 		return fmt.Errorf("telemetry entry GC: %w", err)
 	}
-	content := fmt.Sprintf("ALTER TABLE %stranscript_content DELETE WHERE first_observed_at < now() - INTERVAL %d DAY AND content_id NOT IN (SELECT content_id FROM %stranscript_entries) AND content_id NOT IN (SELECT arrayJoin(content_ids) FROM %srequest_contexts) AND content_id NOT IN (SELECT envelope_content_id FROM %srequests) AND content_id NOT IN (SELECT envelope_content_id FROM %sattempts) SETTINGS mutations_sync=2", db, days, db, db, db, db)
+	content := fmt.Sprintf("ALTER TABLE %stranscript_content DELETE WHERE first_observed_at < now() - INTERVAL %d DAY AND content_id NOT IN (SELECT content_id FROM %stranscript_entries) AND content_id NOT IN (SELECT arrayJoin(content_ids) FROM %srequest_contexts) AND content_id NOT IN (SELECT envelope_content_id FROM %srequests) AND content_id NOT IN (SELECT envelope_content_id FROM %sattempts) AND content_id NOT IN (SELECT arrayJoin(response_ref_ids) FROM %srequests) AND content_id NOT IN (SELECT arrayJoin(response_ref_ids) FROM %sattempts) SETTINGS mutations_sync=2", db, days, db, db, db, db, db, db)
 	if err := s.db.Conn().Exec(ctx, content); err != nil {
 		return fmt.Errorf("telemetry content GC: %w", err)
+	}
+	blobs := fmt.Sprintf("ALTER TABLE %stranscript_blobs DELETE WHERE first_observed_at < now() - INTERVAL %d DAY AND blob_id NOT IN (SELECT arrayJoin(blob_ids) FROM %stranscript_content) AND blob_id NOT IN (SELECT arrayJoin(response_ref_ids) FROM %srequests) AND blob_id NOT IN (SELECT arrayJoin(response_ref_ids) FROM %sattempts) SETTINGS mutations_sync=2", db, days, db, db, db)
+	if err := s.db.Conn().Exec(ctx, blobs); err != nil {
+		return fmt.Errorf("telemetry blob GC: %w", err)
 	}
 	return nil
 }

@@ -4108,3 +4108,7 @@ Validation: maintenance retention tests and the server build pass.
 Pricing reprocessing jobs now run online: CPAUK keeps the collector attached, accepts new events, and continues serving Analytics/Usage reads while each reprice chunk executes. Destructive maintenance operations retain the existing detach/drain/attach lifecycle.
 
 Validation: online maintenance lifecycle regression, reprice handler tests, and server build pass.
+
+### 2026-12-14 - Merge origin PR #10
+
+Merged origin PR #10 (`7f174ed23da32f75aff5ddfb84a92d602dc143a1`), optimizing ClickHouse telemetry storage v2 schema and compaction. The optimization is included before online analytics reprocessing performance validation.
