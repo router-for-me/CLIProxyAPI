@@ -637,10 +637,20 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 	if !okAction {
 		return
 	}
-	if action == RequestScopedActionStop || action == RequestScopedActionContinue {
-		result.Error.Code = ErrorCodeRequestScoped
-	} else if action == RequestScopedActionStopAndCooldown || action == RequestScopedActionContinueAndCooldown {
-		result.Error.Code = ErrorCodeForceCooldown
+	if code := RequestScopedActionCode(action); code != "" {
+		result.Error.Code = code
+	}
+}
+
+// RequestScopedActionCode returns the scheduling classification of a matched rule.
+func RequestScopedActionCode(action string) string {
+	switch action {
+	case RequestScopedActionStop, RequestScopedActionContinue:
+		return ErrorCodeRequestScoped
+	case RequestScopedActionStopAndCooldown, RequestScopedActionContinueAndCooldown:
+		return ErrorCodeForceCooldown
+	default:
+		return ""
 	}
 }
 
