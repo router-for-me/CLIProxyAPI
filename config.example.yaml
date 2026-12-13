@@ -585,6 +585,14 @@ upstream:
     # for Responses).
     server-side-fallback: false
 
+    # Compress request bodies of 4096 bytes or more sent to https://api.anthropic.com
+    # with gzip, matching Claude Code; gzip is the only request encoding Anthropic
+    # accepts (zstd is rejected with 400, br with 415). Custom base URLs (Kimi,
+    # gateways) are never compressed, and payloads that do not shrink stay plaintext.
+    # A 415, or a 400 whose error names the encoding, is retried once uncompressed.
+    # Default: false.
+    upstream-request-compression: false
+
     # Days to retain the cloaked currentDate pin per session in in-memory mode
     # (server.kv-store.disabled: true without Home), so an idle gap or a credential
     # switch cannot re-anchor the date and invalidate earlier thinking signatures and the

@@ -75,3 +75,12 @@ func TestDiffConfigs_ClaudeCloakOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffConfigs_ClaudeUpstreamRequestCompression(t *testing.T) {
+	oldCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: false}}
+	newCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}
+	joined := strings.Join(BuildConfigChangeDetails(oldCfg, newCfg), "\n")
+	if !strings.Contains(joined, "claude.upstream-request-compression: false -> true") {
+		t.Fatalf("BuildConfigChangeDetails() missing compression diff in:\n%s", joined)
+	}
+}
