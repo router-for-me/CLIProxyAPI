@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -802,14 +803,7 @@ func (t *antigravityCreditsRefreshTask) isActive() bool {
 	return t.ctx != nil && t.ctx.Err() == nil
 }
 
-type antigravityTokenRefreshData struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	requestedAt  time.Time
-}
+type antigravityTokenRefreshData = sdkauth.AntigravityGrant
 
 func antigravityAuthHasCredits(auth *cliproxyauth.Auth) bool {
 	ok, err := antigravityAuthHasCreditsRequired(context.Background(), auth)
