@@ -1467,6 +1467,11 @@ type OpenAICompatibility struct {
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
 }
 
+// CompatibilityIdentity returns the fields used to select a provider group.
+func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
+	return c.Name, c.BaseURL, c.Disabled
+}
+
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
 	// APIKey is the authentication key for accessing the external API services.

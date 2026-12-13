@@ -1,0 +1,247 @@
+package auth
+
+import (
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+// RefreshPolicy holds provider-specific overrides, independent of a host's refresh lease.
+type RefreshPolicy struct {
+	SkipAntigravityTOS bool
+	mode               string
+	lead               time.Duration
+}
+
+// RefreshPolicyForConfig reads provider refresh settings from the SDK configuration.
+func RefreshPolicyForConfig(cfg *config.Config) RefreshPolicy {
+	if cfg == nil {
+		return RefreshPolicy{}
+	}
+	lead, _ := time.ParseDuration(cfg.Antigravity.RefreshLead)
+	return RefreshPolicy{SkipAntigravityTOS: cfg.Antigravity.SkipRefreshOnTOSViolation, mode: strings.ToLower(strings.TrimSpace(cfg.Antigravity.RefreshMode)), lead: lead}
+}
+
+// Background reports whether proactive refresh should be scheduled for the provider.
+func (p RefreshPolicy) Background(provider string) bool {
+	return !strings.EqualFold(provider, "antigravity") || p.mode != "lazy"
+}
+
+// Lead chooses the configured provider override or the registered provider's default.
+func (p RefreshPolicy) Lead(provider string, fallback *time.Duration) *time.Duration {
+	if p.lead > 0 && strings.EqualFold(provider, "antigravity") {
+		lead := p.lead
+		return &lead
+	}
+	return fallback
+}
+
+// AntigravityRequestTokenSafetyWindow is the minimum remaining token lifetime
+// used at dispatch when no provider-specific lead was configured.
+const AntigravityRequestTokenSafetyWindow = 5 * time.Minute
+
+func (p RefreshPolicy) AntigravityRequestWindow() time.Duration {
+	if p.lead > 0 {
+		return p.lead
+	}
+	return AntigravityRequestTokenSafetyWindow
+}
+
+// AntigravityRequestTokenReady applies the executor's token lifetime check.
+func (p RefreshPolicy) AntigravityRequestTokenReady(a *Auth, now time.Time) bool {
+	if a == nil || AntigravityAccessToken(a) == "" {
+		return false
+	}
+	expiry, ok := a.ExpirationTime()
+	return ok && expiry.After(now.Add(p.AntigravityRequestWindow()))
+}
+
+// NextTokenRefresh returns the next check based on the observed token lifetime.
+func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) (time.Time, bool) {
+	var next time.Time
+	switch {
+	case preferred > 0:
+		if last.IsZero() {
+			return now, true
+		}
+		next = last.Add(preferred)
+		if !expiry.IsZero() && expiry.Add(-preferred).Before(next) {
+			next = expiry.Add(-preferred)
+		}
+	case lead == nil:
+		return time.Time{}, false
+	case !expiry.IsZero():
+		next = expiry.Add(-*lead)
+	case !last.IsZero():
+		next = last.Add(*lead)
+	default:
+		return now, true
+	}
+	if !next.After(now) {
+		return now, true
+	}
+	return next, true
+}
+
+// TokenRefreshDue reports whether acquisition should start on this check.
+func TokenRefreshDue(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) bool {
+	if preferred <= 0 && lead != nil && *lead <= 0 {
+		return !expiry.IsZero() && now.After(expiry)
+	}
+	next, scheduled := NextTokenRefresh(now, last, expiry, preferred, lead)
+	return scheduled && !next.After(now)
+}
+
+// IsAntigravityTOSPayload recognizes a structured suspension in a provider response.
+func IsAntigravityTOSPayload(status int, body string) bool {
+	return isStructuredAntigravityTOSPayload(status, body)
+}
+
+// RefreshCapabilities describes acquisition paths supplied by the host.
+// A partial scheduling projection may omit tokens that exist in the full row.
+type RefreshCapabilities struct {
+	RuntimeEvaluator    bool
+	AcquireMissingToken bool
+	CheckUnknownExpiry  bool
+	QuotaRevalidation   bool
+	RetryBlocked        bool
+}
+
+// CredentialRefreshCheck separates the next timer from a runtime evaluator,
+// which must only run when the caller actually checks whether work is due.
+type CredentialRefreshCheck struct {
+	Next            time.Time
+	EvaluateRuntime bool
+}
+
+// CredentialCheck resolves the next refresh from the credential, config and
+// runtime override. An empty Next removes the credential from the refresh loop.
+func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
+	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
+		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
+		return CredentialRefreshCheck{}
+	}
+	if !caps.RuntimeEvaluator && caps.QuotaRevalidation {
+		if at, ok := DevinQuotaRevalidateAt(a, now); ok {
+			return CredentialRefreshCheck{Next: laterTime(now, laterTime(at, a.NextRefreshAfter))}
+		}
+	}
+	if a.NextRefreshAfter.After(now) {
+		return CredentialRefreshCheck{Next: a.NextRefreshAfter}
+	}
+	if authHasUnchangedRejectedRefreshToken(a) {
+		if a.HasValidAccessToken(now) {
+			if exp, ok := a.AccessTokenExpirationTime(); ok && exp.After(now) {
+				return CredentialRefreshCheck{Next: exp}
+			}
+			return CredentialRefreshCheck{}
+		}
+		if a.Disabled || a.Status == StatusDisabled {
+			return CredentialRefreshCheck{}
+		}
+		return CredentialRefreshCheck{Next: now}
+	}
+	if a.AuthKind() == AuthKindAPIKey {
+		return CredentialRefreshCheck{}
+	}
+	if interval <= 0 {
+		interval = refreshCheckInterval
+	}
+	if caps.RuntimeEvaluator {
+		return CredentialRefreshCheck{Next: now.Add(interval), EvaluateRuntime: true}
+	}
+	if caps.RetryBlocked {
+		return CredentialRefreshCheck{Next: now}
+	}
+	if siwc, ok, _ := CodexSIWCNeedsRefresh(a, now); ok {
+		if outer, has, _ := CodexOuterNeedsRefresh(a, now); has && outer.Before(siwc) {
+			siwc = outer
+		}
+		return CredentialRefreshCheck{Next: laterTime(siwc, now)}
+	}
+	if caps.AcquireMissingToken {
+		return CredentialRefreshCheck{Next: now}
+	}
+	last := a.LastRefreshedAt
+	if last.IsZero() {
+		last, _ = authLastRefreshTimestamp(a)
+	}
+	expiry, _ := a.ExpirationTime()
+	preferred := authPreferredInterval(a)
+	var lead *time.Duration
+	if preferred <= 0 {
+		lead = p.Lead(a.Provider, ProviderRefreshLead(a.Provider, a.Runtime))
+		if caps.CheckUnknownExpiry && expiry.IsZero() && lead != nil {
+			return CredentialRefreshCheck{Next: now.Add(interval)}
+		}
+	}
+	next, _ := NextTokenRefresh(now, last, expiry, preferred, lead)
+	return CredentialRefreshCheck{Next: next}
+}
+
+func standaloneRefreshCapabilities(a *Auth) RefreshCapabilities {
+	if a == nil {
+		return RefreshCapabilities{}
+	}
+	_, custom := a.Runtime.(RefreshEvaluator)
+	return RefreshCapabilities{RuntimeEvaluator: custom, QuotaRevalidation: true, RetryBlocked: refreshRetryBlocked(a)}
+}
+
+func refreshRetryBlocked(a *Auth) bool {
+	return a != nil && !a.Disabled && a.Status != StatusDisabled && a.Unavailable && a.RefreshError != nil &&
+		!a.NextRefreshAfter.IsZero() && !a.RequiresSignIn && !isTerminalRefreshError(a, a.RefreshError)
+}
+
+// IsTerminalCredentialRefresh reports whether the credential needs fresh authorization.
+func IsTerminalCredentialRefresh(a *Auth, err error) bool { return isTerminalRefreshError(a, err) }
+
+// CodexGrantAvailability identifies the partitions a host can acquire. A managed
+// execution node can request an acquisition without possessing the grant itself.
+type CodexGrantAvailability struct {
+	Outer, SIWC                 bool
+	RejectedOuter, RejectedSIWC bool
+}
+
+// CodexGrantRefreshOptions describes the host and changes observed since its first read.
+type CodexGrantRefreshOptions struct {
+	ManagedByHome, Force, Explicit bool
+	RotatedOuter, RotatedSIWC      bool
+}
+
+// CodexGrantRefreshPlan rechecks both partitions after reading authoritative storage.
+// Explicit refreshes honor the SIWC server's earliest renewal time.
+func CodexGrantRefreshPlan(a *Auth, now time.Time, opts CodexGrantRefreshOptions) CodexGrantAvailability {
+	if a == nil {
+		return CodexGrantAvailability{}
+	}
+	_, hasOuter, outer := CodexOuterNeedsRefresh(a, now)
+	if opts.ManagedByHome && !hasOuter {
+		hasOuter = true
+		if exp, ok := a.OuterExpirationTime(); ok && !exp.IsZero() {
+			outer = !exp.After(now.Add(CodexOuterRefreshLead))
+		}
+	}
+	_, hasSIWC, siwc := codexSIWCNeedsRefresh(a, now, opts.ManagedByHome)
+	if opts.Force || (opts.Explicit && !opts.RotatedOuter) {
+		outer = hasOuter
+	}
+	if opts.Force || (opts.Explicit && !opts.RotatedSIWC) {
+		siwc = hasSIWC
+	}
+	if earliest, ok := a.SIWCEarliestRefreshTime(); ok && now.Before(earliest) {
+		siwc = false
+	}
+	plan := CodexGrantAvailability{Outer: outer, SIWC: siwc}
+	if outer && !opts.RotatedOuter && a.RejectedRefreshToken != "" && authRefreshToken(a) == strings.TrimSpace(a.RejectedRefreshToken) {
+		plan.RejectedOuter = true
+		plan.Outer = false
+	}
+	nested, _ := a.Metadata["siwc"].(map[string]any)
+	token, _ := nested["refresh_token"].(string)
+	if siwc && !opts.RotatedSIWC && a.RejectedSIWCRefreshToken != "" && strings.TrimSpace(token) == strings.TrimSpace(a.RejectedSIWCRefreshToken) {
+		plan.RejectedSIWC = true
+		plan.SIWC = false
+	}
+	return plan
+}

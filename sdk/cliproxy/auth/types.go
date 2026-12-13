@@ -18,7 +18,6 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
-
 	"github.com/gin-gonic/gin"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -74,7 +73,7 @@ type Auth struct {
 	Storage baseauth.TokenStorage `json:"-"`
 	// CopilotCatalog holds this account's discovered routes in memory only.
 	CopilotCatalog *copilot.Catalog `json:"-"`
-	// CodexRefreshPatch carries an immutable pending credential update, never configuration.
+	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.
 	Label string `json:"label,omitempty"`
@@ -104,6 +103,10 @@ type Auth struct {
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
 	UpdatedAt time.Time `json:"updated_at"`
+	// CredentialObservedAt orders account feedback independently of model executions.
+	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaResetAt fences quota reports predating an explicit account reset.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -114,6 +117,9 @@ type Auth struct {
 	NextRetryAfter time.Time `json:"next_retry_after"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
+	// Local registrations may publish a bare route independently of the qualified model.
+	// Host projections have their own catalogs and must not consult this process's registry.
+	localModelManager *Manager
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
@@ -402,7 +408,14 @@ type ModelState struct {
 	LastError *Error `json:"last_error,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
-	// UpdatedAt tracks the last update timestamp for this model state.
+	// AccountEventAt dates the enclosing account snapshot for refresh/restore.
+	AccountEventAt time.Time `json:"account_event_at,omitzero"`
+	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
+	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
+	// UpdatedAt is the execution time. An account wrap or release does not advance it.
 	UpdatedAt time.Time `json:"updated_at"`
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current model cooldown was recorded. Successes from executions
@@ -799,6 +812,7 @@ func (m *ModelState) Clone() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
 	}
@@ -815,6 +829,7 @@ func (m *ModelState) cloneShallow() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
@@ -1332,6 +1347,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 
 // CodexSIWCNeedsRefresh evaluates the nested "siwc" credential section refresh due time and whether it needs refresh at now.
 func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
+	return codexSIWCNeedsRefresh(a, now, false)
+}
+
+func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil || a.Metadata == nil {
 		return time.Time{}, false, false
 	}
@@ -1341,7 +1360,7 @@ func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh 
 	}
 	refreshToken, _ := siwcMap["refresh_token"].(string)
 	clientID, _ := siwcMap["client_id"].(string)
-	if strings.TrimSpace(refreshToken) == "" || strings.TrimSpace(clientID) == "" {
+	if (!managedByHome && strings.TrimSpace(refreshToken) == "") || strings.TrimSpace(clientID) == "" {
 		return time.Time{}, false, false
 	}
 	hasRefresh = true
