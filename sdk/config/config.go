@@ -57,6 +57,7 @@ type TLS = internalconfig.TLSConfig
 
 const (
 	DefaultPanelGitHubRepository = internalconfig.DefaultPanelGitHubRepository
+	MaxCredentialWeight          = internalconfig.MaxCredentialWeight
 )
 
 func LoadConfig(configFile string) (*Config, error) { return internalconfig.LoadConfig(configFile) }
@@ -82,6 +83,16 @@ func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []stri
 func NormalizeCommentIndentation(data []byte) []byte {
 	return internalconfig.NormalizeCommentIndentation(data)
 }
+
+type CredentialConfigPath = internalconfig.CredentialConfigPath
+
+// CredentialConfigPaths returns the SDK's ordered OAuth and upstream configuration prefixes.
+func CredentialConfigPaths() []CredentialConfigPath { return internalconfig.CredentialConfigPaths() }
+
+type CredentialKeyFamily = internalconfig.CredentialKeyFamily
+
+// CredentialKeyFamilies lists the families supported by ExpandV8Groups.
+func CredentialKeyFamilies() []CredentialKeyFamily { return internalconfig.CredentialKeyFamilies() }
 
 // ExpandV8Groups applies the server's key validation and group inheritance.
 func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {

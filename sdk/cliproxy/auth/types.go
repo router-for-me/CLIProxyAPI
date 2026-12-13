@@ -299,6 +299,7 @@ func (a *Auth) FileSnapshotMatchesDisk() bool {
 
 const (
 	AttributeAuthIndexSeed   = "auth_index_seed"
+	AttributePluginOwned     = "plugin_owned" // Includes plugins that return a single credential.
 	AttributePluginVirtual   = "plugin_virtual"
 	AttributeVirtualSource   = "virtual_source"
 	pluginVirtualAttrEnabled = "true"
@@ -312,6 +313,7 @@ func MarkPluginVirtualAuth(auth *Auth, sourcePath string, ordinal int) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	auth.Attributes[AttributePluginOwned] = "true"
 	auth.Attributes[AttributePluginVirtual] = pluginVirtualAttrEnabled
 	sourcePath = strings.TrimSpace(sourcePath)
 	if sourcePath != "" {
@@ -554,7 +556,7 @@ func (a *Auth) Clone() *Auth {
 		copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	}
 	if a.Metadata != nil {
-		copyAuth.Metadata = cloneMetadataMap(a.Metadata)
+		copyAuth.Metadata = CloneMetadata(a.Metadata)
 	}
 	if a.ModelStates != nil {
 		copyAuth.ModelStates = make(map[string]*ModelState, len(a.ModelStates))
@@ -612,7 +614,7 @@ func (o *ProxyConnectionPoolOverride) Clone() *ProxyConnectionPoolOverride {
 func cloneMetadataValue(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		return cloneMetadataMap(typed)
+		return CloneMetadata(typed)
 	case []string:
 		s := make([]string, len(typed))
 		copy(s, typed)
@@ -628,7 +630,8 @@ func cloneMetadataValue(value any) any {
 	}
 }
 
-func cloneMetadataMap(src map[string]any) map[string]any {
+// CloneMetadata copies nested credential objects and arrays for independent mutation.
+func CloneMetadata(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
@@ -914,7 +917,9 @@ func (a *Auth) RequestRetryOverride() (int, bool) {
 	return 0, false
 }
 
-func parseBoolAny(val any) (bool, bool) {
+// ParseCredentialBool reads a boolean flag or its legacy string representation.
+// The second result distinguishes explicit false from absent or invalid input.
+func ParseCredentialBool(val any) (bool, bool) {
 	switch typed := val.(type) {
 	case bool:
 		return typed, true
@@ -928,6 +933,13 @@ func parseBoolAny(val any) (bool, bool) {
 			return false, false
 		}
 		return parsed, true
+	default:
+		return false, false
+	}
+}
+
+func parseBoolAny(val any) (bool, bool) {
+	switch typed := val.(type) {
 	case float64:
 		return typed != 0, true
 	case json.Number:
@@ -937,7 +949,7 @@ func parseBoolAny(val any) (bool, bool) {
 		}
 		return parsed != 0, true
 	default:
-		return false, false
+		return ParseCredentialBool(val)
 	}
 }
 

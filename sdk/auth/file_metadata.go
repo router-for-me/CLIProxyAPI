@@ -3,14 +3,67 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
 	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/diff"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
+
+// ErrInvalidOAuthExclusions identifies a partially usable exclusion list.
+// Imports of legacy records may keep the valid entries. New writes must reject it.
+var ErrInvalidOAuthExclusions = errors.New("invalid excluded_models")
+
+// DecodeOAuthFileMetadata decodes an OAuth file for both hosts. A nil map
+// signals a malformed document. Strict writes also validate the original weight
+// token before a float64 conversion could hide a fraction or an exponent.
+func DecodeOAuthFileMetadata(data []byte, strict bool) (map[string]any, []string, error) {
+	var metadata map[string]any
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return nil, nil, fmt.Errorf("invalid JSON payload: %w", err)
+	}
+	if metadata == nil {
+		return nil, nil, errors.New("auth file payload must be a JSON object")
+	}
+	if _, present := metadata[coreauth.AttributeWeight]; strict && present {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, nil, err
+		}
+		weight, err := parseCredentialWeight(raw[coreauth.AttributeWeight])
+		if err != nil {
+			return metadata, nil, err
+		}
+		metadata[coreauth.AttributeWeight] = weight
+	}
+	excluded, err := prepareOAuthFileMetadata(metadata, strict)
+	return metadata, excluded, err
+}
+
+// prepareOAuthFileMetadata normalizes and validates an OAuth file before provider
+// or plugin handling. Existing files can be read with strict=false to keep valid
+// aliases in a mixed list. A malformed weight is never safe for scheduling.
+func prepareOAuthFileMetadata(metadata map[string]any, strict bool) ([]string, error) {
+	coreauth.NormalizeCredentialMetadata(metadata)
+	if err := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); err != nil {
+		return nil, err
+	}
+	if strict {
+		if _, errAliases := DecodeOAuthModelAliases(metadata["model_aliases"]); errAliases != nil {
+			return nil, errAliases
+		}
+	}
+	excluded, err := ExtractExcludedModelsFromMetadata(metadata)
+	if err != nil {
+		return excluded, fmt.Errorf("%w: %w", ErrInvalidOAuthExclusions, err)
+	}
+	return excluded, nil
+}
 
 // OAuthFileProvider returns the canonical parser key and whether a file
 // requires a plugin before it can be used as a credential.
@@ -20,6 +73,28 @@ func OAuthFileProvider(metadata map[string]any) (provider string, pluginRequired
 		provider = "gemini-cli"
 	}
 	return provider, provider == "gemini-cli"
+}
+
+func credentialPrefix(metadata map[string]any, plugin bool) string {
+	prefix := strings.Trim(grantString(metadata, "prefix"), "/")
+	if !plugin && strings.Contains(prefix, "/") {
+		return ""
+	}
+	return prefix
+}
+
+// A nil set means file load. A patch also clears invalidated attributes.
+func syncCredentialBoolAttributes(a *coreauth.Auth, metadata map[string]any, changed map[string]struct{}) {
+	for _, key := range []string{"websockets", "using_api", coreauth.AttributeHTTPToWebsockets} {
+		if _, ok := changed[key]; changed != nil && !ok {
+			continue
+		}
+		if enabled, valid := coreauth.ParseCredentialBool(metadata[key]); valid {
+			a.Attributes[key] = strconv.FormatBool(enabled)
+		} else if changed != nil {
+			delete(a.Attributes, key)
+		}
+	}
 }
 
 // ApplyOAuthFileMetadata projects the file settings shared by standalone and
@@ -35,6 +110,9 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	if a.Attributes == nil {
 		a.Attributes = make(map[string]string)
 	}
+	if plugin {
+		a.Attributes[coreauth.AttributePluginOwned] = "true"
+	}
 	if a.ProxyURL == "" {
 		a.ProxyURL, _ = metadata["proxy_url"].(string)
 		if plugin {
@@ -42,13 +120,9 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 		}
 	}
 	if a.Prefix == "" {
-		raw, _ := metadata["prefix"].(string)
-		prefix := strings.Trim(strings.TrimSpace(raw), "/")
-		if plugin || !strings.Contains(prefix, "/") {
-			a.Prefix = prefix
-		}
+		a.Prefix = credentialPrefix(metadata, plugin)
 	}
-	if disabled, _ := metadata["disabled"].(bool); disabled {
+	if disabled, _ := coreauth.ParseCredentialBool(metadata["disabled"]); disabled {
 		a.Disabled = true
 		a.Status = coreauth.StatusDisabled
 		if plugin {
@@ -62,6 +136,7 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 		return err
 	}
 	coreauth.ApplyAuthPriorityMetadata(a, metadata)
+	syncCredentialBoolAttributes(a, metadata, nil)
 	aliases := ExtractOAuthModelAliasesFromMetadata(metadata)
 	if plugin {
 		if defaults := coreauth.OAuthModelAliasesFromAttributes(a.Attributes); len(defaults) > 0 {
@@ -87,9 +162,23 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	if plugin {
 		return nil
 	}
-	provider := a.Provider
-	// For Kimi auth files, preserve domain and base_url attributes.
-	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
+	syncProviderRouting(a, metadata, nil)
+	return nil
+}
+
+// Rebuild dependent fields together. A domain edit can invalidate a derived
+// endpoint, and a token edit can invalidate a derived plan.
+func syncProviderRouting(a *coreauth.Auth, metadata map[string]any, changed map[string]struct{}) {
+	touched := func(key string) bool { _, ok := changed[key]; return changed == nil || ok }
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+		if !touched("base_url") && !touched("domain") {
+			return
+		}
+		if changed != nil {
+			delete(a.Attributes, "base_url")
+			delete(a.Attributes, "domain")
+		}
 		if bu, ok := metadata["base_url"].(string); ok && strings.TrimSpace(bu) != "" {
 			a.Attributes["base_url"] = strings.TrimSpace(bu)
 		}
@@ -105,12 +194,14 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 		if a.Attributes["base_url"] == "" {
 			a.Attributes["base_url"] = kimiauth.ResolveKimiAPIBaseURL(resolvedDomain)
 		}
+	case "codex":
+		if touched("plan_type") || touched("id_token") {
+			if changed != nil {
+				delete(a.Attributes, "plan_type")
+			}
+			ApplyCodexPlan(metadata, a.Attributes)
+		}
 	}
-	// For codex auth files, extract plan_type from metadata or JWT id_token.
-	if provider == "codex" {
-		ApplyCodexPlan(metadata, a.Attributes)
-	}
-	return nil
 }
 
 // RestoreOAuthRoutingMetadata fills missing file-derived routing attributes on
@@ -123,6 +214,18 @@ func RestoreOAuthRoutingMetadata(a *coreauth.Auth) {
 	coreauth.NormalizeCredentialMetadata(a.Metadata)
 	if legacyProxy && a.ProxyURL == "" {
 		a.ProxyURL, _ = a.Metadata["proxy_url"].(string)
+	}
+	// Older hosts could persist a plan or token edit with stale routing attributes.
+	if a.Provider == "codex" {
+		_, hasPlan := a.Metadata["plan_type"]
+		_, hasToken := a.Metadata["id_token"]
+		if hasPlan || hasToken {
+			if a.Attributes == nil {
+				a.Attributes = make(map[string]string)
+			}
+			delete(a.Attributes, "plan_type")
+			ApplyCodexPlan(a.Metadata, a.Attributes)
+		}
 	}
 	if a.Attributes["model_aliases"] == "" {
 		if aliases := ExtractOAuthModelAliasesFromMetadata(a.Metadata); len(aliases) != 0 {
@@ -184,23 +287,29 @@ func DecodeOAuthModelAliases(raw any) ([]config.OAuthModelAlias, error) {
 // SyncOAuthModelAttributes rebuilds the routing attributes affected by a
 // metadata patch. Unlike restoration, a patch can replace or clear overrides.
 func SyncOAuthModelAttributes(a *coreauth.Auth, touchedRoots map[string]struct{}) {
-	_, aliasesChanged := touchedRoots["model_aliases"]
-	_, modelsChanged := touchedRoots["models"]
-	if a == nil || (!aliasesChanged && !modelsChanged) {
+	if a == nil {
 		return
 	}
-	aliases := ExtractOAuthModelAliasesFromMetadata(a.Metadata)
-	if len(aliases) == 0 {
-		aliases = coreauth.PluginOAuthModelAliasesFromAttributes(a.Attributes)
+	_, aliasesChanged := touchedRoots["model_aliases"]
+	_, modelsChanged := touchedRoots["models"]
+	_, openAPIModelsChanged := touchedRoots["openapi_models"]
+	if aliasesChanged || modelsChanged {
+		aliases := ExtractOAuthModelAliasesFromMetadata(a.Metadata)
+		if len(aliases) == 0 {
+			aliases = coreauth.PluginOAuthModelAliasesFromAttributes(a.Attributes)
+		}
+		coreauth.SetOAuthModelAliasesAttribute(a, aliases)
+		if a.Provider == "vertex" {
+			delete(a.Attributes, "vertex_model_openapi")
+			applyVertexModelOpenAPIAttribute(a, a.Metadata)
+		}
 	}
-	coreauth.SetOAuthModelAliasesAttribute(a, aliases)
-	if modelsChanged {
+	if modelsChanged || openAPIModelsChanged {
 		delete(a.Attributes, "openapi_models")
 		applyOpenAPIModelsAttribute(a, a.Metadata)
 	}
 	if a.Provider == "vertex" {
-		delete(a.Attributes, "vertex_model_openapi")
-		applyVertexModelOpenAPIAttribute(a, a.Metadata)
+		syncVertexSettings(a, a.Metadata, touchedRoots)
 	}
 }
 
@@ -233,24 +342,32 @@ func applyVertexOpenAPISettingsAttribute(auth *coreauth.Auth, metadata map[strin
 	if auth == nil || auth.Provider != "vertex" {
 		return
 	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	switch value := metadata["openapi"].(type) {
-	case bool:
-		auth.Attributes["openapi"] = strconv.FormatBool(value)
-	case string:
-		if parsed, errParse := strconv.ParseBool(strings.TrimSpace(strings.ToLower(value))); errParse == nil {
-			auth.Attributes["openapi"] = strconv.FormatBool(parsed)
-		}
-	}
-	for _, key := range []string{"openapi_location", "openapi-location"} {
-		if location, ok := metadata[key].(string); ok && strings.TrimSpace(location) != "" {
-			auth.Attributes["openapi_location"] = strings.TrimSpace(location)
-			break
-		}
-	}
+	syncVertexSettings(auth, metadata, nil)
 	applyVertexModelOpenAPIAttribute(auth, metadata)
+}
+
+func syncVertexSettings(a *coreauth.Auth, metadata map[string]any, changed map[string]struct{}) {
+	if a.Attributes == nil {
+		a.Attributes = make(map[string]string)
+	}
+	if _, ok := changed["openapi"]; changed == nil || ok {
+		if enabled, valid := coreauth.ParseCredentialBool(metadata["openapi"]); valid {
+			a.Attributes["openapi"] = strconv.FormatBool(enabled)
+		} else if changed != nil {
+			delete(a.Attributes, "openapi")
+		}
+	}
+	if _, ok := changed["openapi_location"]; changed == nil || ok {
+		location := grantString(metadata, "openapi_location")
+		if location == "" {
+			location = grantString(metadata, "openapi-location")
+		}
+		if location != "" {
+			a.Attributes["openapi_location"] = location
+		} else if changed != nil {
+			delete(a.Attributes, "openapi_location")
+		}
+	}
 }
 
 func applyVertexModelOpenAPIAttribute(auth *coreauth.Auth, metadata map[string]any) {
@@ -397,4 +514,78 @@ func ExtractExcludedModelsFromMetadata(metadata map[string]any) ([]string, error
 		}
 	}
 	return result, errInvalid
+}
+
+// ApplyAuthExcludedModelsMeta stores the credential's own excluded models on an auth entry.
+// It computes a hash of excluded models and sets the auth_kind attribute when authKind is set.
+// Existing excluded_models attributes are never cleared, so callers rebuilding them on an
+// existing auth must drop stale values first.
+// Global oauth-excluded-models are intentionally not merged here: they are resolved at
+// model registration time, and a nonempty credential list overrides them.
+func ApplyAuthExcludedModelsMeta(auth *coreauth.Auth, perKey []string, authKind string) {
+	if auth == nil {
+		return
+	}
+	seen := make(map[string]struct{})
+	for _, entry := range perKey {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			seen[strings.ToLower(trimmed)] = struct{}{}
+		}
+	}
+	combined := slices.Sorted(maps.Keys(seen))
+	hash := diff.ComputeExcludedModelsHash(combined)
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	if hash != "" {
+		auth.Attributes["excluded_models_hash"] = hash
+	}
+	// Store only the credential's own rules so global config changes apply without rewriting credentials.
+	if len(combined) > 0 {
+		auth.Attributes["excluded_models"] = strings.Join(combined, ",")
+	}
+	if authKind != "" {
+		auth.Attributes["auth_kind"] = authKind
+	}
+}
+
+// CredentialFields contains non-secret management values shared by credential lists.
+// A nil pointer distinguishes an absent setting from an explicit zero or false.
+type CredentialFields struct {
+	Priority         *int
+	Weight           *int64
+	Note             string
+	Websockets       *bool
+	HTTPToWebsockets *bool
+	UsingAPI         *bool
+}
+
+// ReadCredentialFields uses the same attribute precedence as the scheduler.
+func ReadCredentialFields(a *coreauth.Auth) CredentialFields {
+	var fields CredentialFields
+	if a == nil {
+		return fields
+	}
+	if priority, ok := authFileIntValue(a.Attributes["priority"]); ok {
+		fields.Priority = &priority
+	} else if priority, ok := authFileIntValue(a.Metadata["priority"]); ok {
+		fields.Priority = &priority
+	}
+	if weight, ok := a.RoutingWeight(); ok {
+		fields.Weight = &weight
+	}
+	fields.Note = strings.TrimSpace(a.Attributes["note"])
+	if fields.Note == "" {
+		fields.Note = grantString(a.Metadata, "note")
+	}
+	if enabled, ok := a.BoolOption("websockets"); ok {
+		fields.Websockets = &enabled
+	}
+	if enabled, ok := a.BoolOption(coreauth.AttributeHTTPToWebsockets, "http-to-websockets"); ok {
+		fields.HTTPToWebsockets = &enabled
+	}
+	if enabled, ok := a.BoolOption("using_api", "using-api"); ok {
+		fields.UsingAPI = &enabled
+	}
+	return fields
 }

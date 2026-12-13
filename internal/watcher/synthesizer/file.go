@@ -93,22 +93,18 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		return nil, false, nil
 	}
 	now := ctx.Now
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
+	metadata, perAccountExcluded, errMetadata := sdkauth.DecodeOAuthFileMetadata(data, false)
+	if metadata == nil {
 		if ctx.StrictFileParsing {
-			return nil, false, fmt.Errorf("parse auth file: %w", errUnmarshal)
+			return nil, false, fmt.Errorf("parse auth file: %w", errMetadata)
 		}
 		return nil, false, nil
 	}
-	coreauth.NormalizeCredentialMetadata(metadata)
-	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
-		return nil, false, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
-	}
-	// Invalid per-account rules must not drop an existing credential: keep the valid
-	// entries and warn. Write entry points (upload and PATCH) reject them before persisting.
-	perAccountExcluded, errExcluded := ExtractExcludedModelsFromMetadata(metadata)
-	if errExcluded != nil {
-		log.WithError(errExcluded).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
+	if errMetadata != nil {
+		if !errors.Is(errMetadata, sdkauth.ErrInvalidOAuthExclusions) {
+			return nil, false, fmt.Errorf("auth file %s: %w", filepath.Base(fullPath), errMetadata)
+		}
+		log.WithError(errMetadata).Warnf("ignoring invalid excluded models in auth file %s", filepath.Base(fullPath))
 	}
 	provider, pluginRequired := sdkauth.OAuthFileProvider(metadata)
 	defaultID := fileRelativeAuthID(ctx.AuthDir, fullPath)

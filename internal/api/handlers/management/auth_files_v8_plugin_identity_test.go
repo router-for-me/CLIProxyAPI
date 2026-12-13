@@ -1405,3 +1405,58 @@ func TestUploadAuthFileV8_ConcurrentWithManagementConfigEditsIsRaceFree(t *testi
 	close(stopWriters)
 	writerWG.Wait()
 }
+
+func TestPatchAuthFileFieldsPluginPrefix(t *testing.T) {
+	dir := t.TempDir()
+	host := pluginhost.New()
+	provider := &v8UploadTestAuthProvider{
+		testAuthProvider: testAuthProvider{identifier: "vendor", identifiers: []string{"vendor"}},
+		parseFn: func(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+			return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{
+				ID: "vendor.json", Provider: "vendor", StorageJSON: req.RawJSON,
+				Metadata: map[string]any{"type": "vendor", "prefix": ojson.GetBytes(req.RawJSON, "prefix").String()},
+			}}, nil
+		},
+	}
+	host.RegisterPluginForTest("vendor-plugin", pluginapi.Plugin{Capabilities: pluginapi.Capabilities{AuthProvider: provider}})
+	store := sdkAuth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	manager := coreauth.NewManager(store, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, manager)
+	h.SetPluginHost(host)
+	h.tokenStore = store
+	router := newV8AndV0AuthRouter(h)
+	router.PATCH("/v8/management/credentials/fields", h.PatchAuthFileFields)
+	rec := performUploadRequest(t, router, "/v8/management/credentials", false, map[string]string{"vendor.json": `{"type":"vendor","prefix":"team/project"}`}, []string{"vendor.json"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	initial, found := manager.GetByID("vendor.json")
+	if !found || initial == nil || initial.Prefix != "team/project" || coreauth.IsPluginVirtualAuth(initial) {
+		t.Fatal("missing single plugin credential with original prefix")
+	}
+	for _, prefix := range []string{"team/project", "other/project"} {
+		body := ojson.NewDocString(`{"name":"vendor.json"}`)
+		if errSet := body.Set("prefix", prefix); errSet != nil {
+			t.Fatal(errSet)
+		}
+		req := httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", bytes.NewReader(body.Bytes()))
+		req.Header.Set("Content-Type", "application/json")
+		patched := httptest.NewRecorder()
+		router.ServeHTTP(patched, req)
+		if patched.Code != http.StatusOK {
+			t.Fatalf("PATCH HTTP %d", patched.Code)
+		}
+		current, exists := manager.GetByID(initial.ID)
+		if !exists || current == nil {
+			t.Fatal("credential disappeared after PATCH")
+		}
+		records, err := synthesizer.NewFileSynthesizer().Synthesize(&synthesizer.SynthesisContext{AuthDir: dir, PluginAuthParser: host, Now: time.Now()})
+		if err != nil || len(records) != 1 {
+			t.Fatalf("plugin reload failed: %v", err)
+		}
+		if current.Prefix != prefix || records[0].Prefix != prefix || current.Metadata["prefix"] != prefix {
+			t.Errorf("PATCH %q: runtime=%q metadata=%q reload=%q", prefix, current.Prefix, current.Metadata["prefix"], records[0].Prefix)
+		}
+	}
+}
