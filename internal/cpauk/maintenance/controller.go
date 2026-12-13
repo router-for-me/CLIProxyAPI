@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	log "github.com/sirupsen/logrus"
 )
 
 var (
@@ -229,7 +231,12 @@ func (c *Controller) run(ctx context.Context, current *job, operation Operation,
 		}
 		c.update(current, func(status *model.JobStatus) {
 			status.Progress = percent
+			status.Phase = checkpoint
 			status.Checkpoint = checkpoint
+			if phase, detail, found := strings.Cut(checkpoint, "|"); found {
+				status.Phase = phase
+				status.Checkpoint = detail
+			}
 		})
 	}
 	var result map[string]any
@@ -253,6 +260,9 @@ func (c *Controller) run(ctx context.Context, current *job, operation Operation,
 	}
 	if err == nil {
 		err = attachErr
+	}
+	if err != nil {
+		log.WithError(err).WithField("kind", current.status.Kind).Warn("analytics maintenance job failed")
 	}
 	c.update(current, func(status *model.JobStatus) {
 		now := c.now().UTC()

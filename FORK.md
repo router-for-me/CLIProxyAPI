@@ -4120,3 +4120,7 @@ Merged origin PR #10 before profiling. Reprice checkpoints now remain tied to th
 ### 2026-12-14 - Durable reprice checkpoint progress
 
 Reprice now checkpoints against the durable event ordering timestamp returned by ClickHouse, preserves that ordering key on live rewrites, and trims lookahead rows before checkpointing. This prevents stale or rounded serialized event timestamps from repeatedly selecting the same chunks and makes processed-event progress accurate for dry-run and live jobs.
+
+### 2026-12-14 - Maintenance phase progress and failure diagnostics
+
+All maintenance job statuses now expose a phase alongside percentage/checkpoint progress. Reprice reports raw-event progress and retained-rollup merge separately, including dry-run processing counts. Maintenance failures log the underlying error server-side instead of exposing only the generic API envelope.

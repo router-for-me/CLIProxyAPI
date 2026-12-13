@@ -559,6 +559,7 @@ type JobStatus struct {
 	StartedAt  *time.Time     `json:"started_at"`
 	FinishedAt *time.Time     `json:"finished_at"`
 	Progress   int            `json:"progress_percent"`
+	Phase      string         `json:"phase,omitempty"`
 	Checkpoint string         `json:"checkpoint,omitempty"`
 	Result     map[string]any `json:"result,omitempty"`
 	Error      *ErrorBody     `json:"error,omitempty"`

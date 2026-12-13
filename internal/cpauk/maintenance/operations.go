@@ -111,7 +111,7 @@ func StoreOperations(database Store) map[string]Operation {
 				if matched > 0 {
 					percent = min(95, int(processed*95/matched))
 				}
-				progress(percent, checkpoint)
+				progress(percent, "raw_reprice|"+checkpoint)
 				if result.Completed {
 					summary := map[string]any{
 						"matched": matched, "processed": processed, "updated": updated, "checkpoint": checkpoint,
@@ -124,7 +124,7 @@ func StoreOperations(database Store) map[string]Operation {
 					// Retained rollups have no raw events to reprice, but their
 					// models can still merge under the current aliases.
 					if merger, okMerger := database.(rollupModelMerger); okMerger {
-						progress(97, checkpoint)
+						progress(97, "rollup_merge|"+checkpoint)
 						merge, errMerge := merger.MergeRollupModels(ctx, selected, dryRun)
 						if errMerge != nil {
 							return nil, errMerge
