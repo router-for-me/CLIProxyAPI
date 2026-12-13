@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -53,11 +54,11 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 				t.Fatalf("error.type = %q, want rate_limit_error", got)
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after "+tt.retryAfter+")") {
-				t.Fatalf("error.message = %q, want cooldown message with (retry after %s)", message, tt.retryAfter)
+			if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(reset after "+tt.retryAfter+")") {
+				t.Fatalf("error.message = %q, want cooldown message with (reset after %s)", message, tt.retryAfter)
 			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
+			if strings.Contains(message, "retry after") {
+				t.Fatalf("error.message = %q, must not label proxy cooldown as retry after", message)
 			}
 		})
 	}
@@ -89,11 +90,11 @@ func TestClaudeCooldownMessageInCommittedStream(t *testing.T) {
 	}
 	_, event, _ := strings.Cut(body, "event: error\ndata: ")
 	message := ojson.Get(strings.TrimSpace(event), "error.message").String()
-	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(retry after 2h17m30s)") {
-		t.Fatalf("SSE error.message = %q, want cooldown message with (retry after 2h17m30s)", message)
+	if !strings.Contains(message, "cooling down") || !strings.Contains(message, "(reset after 2h17m30s)") {
+		t.Fatalf("SSE error.message = %q, want cooldown message with (reset after 2h17m30s)", message)
 	}
-	if strings.Contains(message, "reset after") {
-		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as reset after", message)
+	if strings.Contains(message, "retry after") {
+		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as retry after", message)
 	}
 }
 
@@ -130,8 +131,8 @@ func TestClaudeCooldownTrustedRetryAfterWinsOverPassthrough(t *testing.T) {
 	if got := recorder.Header().Get("Retry-After"); got != "61" {
 		t.Fatalf("Retry-After = %q, want trusted 61", got)
 	}
-	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "(retry after 1m1s)") || strings.Contains(got, "reset after") {
-		t.Fatalf("error.message = %q, want trusted retry delay without reset after", got)
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); !strings.Contains(got, "(reset after 1m1s)") || strings.Contains(got, "retry after") {
+		t.Fatalf("error.message = %q, want trusted reset delay without retry after", got)
 	}
 }
 
@@ -225,14 +226,28 @@ func TestClaudeCooldownMessagesRoute(t *testing.T) {
 				t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 			}
 			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(retry after "+(time.Duration(seconds)*time.Second).String()+")") {
+			if !strings.Contains(message, "upstream quota exceeded") || !strings.Contains(message, "(reset after "+(time.Duration(seconds)*time.Second).String()+")") {
 				t.Fatalf("error.message = %q, want upstream cause and retry hint matching Retry-After %d", message, seconds)
 			}
-			if strings.Contains(message, "reset after") {
-				t.Fatalf("error.message = %q, must not label proxy cooldown as reset after", message)
+			if strings.Contains(message, "retry after") {
+				t.Fatalf("error.message = %q, must not label proxy cooldown as retry after", message)
 			}
 		})
 	}
+}
+
+// t3CooldownMessagePattern mirrors the patterns T3 Code applies to the Claude
+// CLI result text ("API Error: Request rejected (429) · " + error.message).
+var t3CooldownMessagePattern = regexp.MustCompile(`^All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)?(?: \(last error: [\s\S]*\))? \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)$`)
+
+func t3CooldownSeconds(match []string) int64 {
+	var total int64
+	for i, unit := range []int64{3600, 60, 1} {
+		if value, errParse := strconv.ParseInt(match[i+1], 10, 64); errParse == nil {
+			total += value * unit
+		}
+	}
+	return total
 }
 
 type cooldownClaudeTestExecutor struct {
@@ -300,6 +315,18 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				seconds, errSeconds := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
 				if errSeconds != nil || seconds <= 0 {
 					t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
+				}
+
+				// T3 Code derives the usage-limit reset time (and auto-resume) by
+				// parsing this exact message shape; keep the "(reset after ...)"
+				// suffix in sync with Retry-After.
+				message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
+				match := t3CooldownMessagePattern.FindStringSubmatch(message)
+				if match == nil {
+					t.Fatalf("error.message = %q, want T3-parsable cooldown message", message)
+				}
+				if got := t3CooldownSeconds(match); got != seconds {
+					t.Fatalf("reset after = %ds, want Retry-After %ds (message %q)", got, seconds, message)
 				}
 
 				// Unified rate-limit headers carry the reset time Claude clients
@@ -402,7 +429,7 @@ func TestClaudeCooldownPreservesUpstreamResetTextWhileAppendingRetryAfter(t *tes
 	if got := recorder.Header().Get("Retry-After"); got != "1024" {
 		t.Fatalf("Retry-After = %q, want 1024", got)
 	}
-	wantMessage := "Rate limit reached. Your quota will reset after 2h. (retry after 17m4s)"
+	wantMessage := "Rate limit reached. Your quota will reset after 2h. (reset after 17m4s)"
 	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String(); got != wantMessage {
 		t.Fatalf("error.message = %q, want %q", got, wantMessage)
 	}
