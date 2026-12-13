@@ -4102,3 +4102,9 @@ Validation: focused CPAUK startup/reload regressions pass and the server build s
 The retention scheduler now keeps hourly retention at least as long as configured hot retention. Long-history analytics configurations no longer fail CPAUK startup with `retention_start` when hot retention exceeds the historical 400-day hourly default.
 
 Validation: maintenance retention tests and the server build pass.
+
+### 2026-12-13 - Online analytics reprocessing
+
+Pricing reprocessing jobs now run online: CPAUK keeps the collector attached, accepts new events, and continues serving Analytics/Usage reads while each reprice chunk executes. Destructive maintenance operations retain the existing detach/drain/attach lifecycle.
+
+Validation: online maintenance lifecycle regression, reprice handler tests, and server build pass.

@@ -59,6 +59,30 @@ func TestControllerExcludesJobsAndCancelsAtOperationBoundary(t *testing.T) {
 	t.Fatal("job did not cancel")
 }
 
+func TestControllerOnlineJobKeepsLifecycleAttached(t *testing.T) {
+	var detached, drained, attached atomic.Int64
+	controller := New(Hooks{
+		Detach: func(context.Context) error { detached.Add(1); return nil },
+		Drain:  func(context.Context) error { drained.Add(1); return nil },
+		Attach: func(context.Context) error { attached.Add(1); return nil },
+	}, map[string]Operation{
+		"reprice": func(context.Context, map[string]any, ProgressFunc) (map[string]any, error) {
+			return map[string]any{"ok": true}, nil
+		},
+	})
+	status, err := controller.Start(context.Background(), Request{Kind: "reprice", Options: map[string]any{"online": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, err := controller.Await(context.Background(), status.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != model.JobSucceeded || detached.Load() != 0 || drained.Load() != 0 || attached.Load() != 0 {
+		t.Fatalf("status=%+v detached=%d drained=%d attached=%d", final, detached.Load(), drained.Load(), attached.Load())
+	}
+}
+
 func TestControllerAwaitShutdownAndPrune(t *testing.T) {
 	started := make(chan struct{})
 	controller := New(Hooks{}, map[string]Operation{

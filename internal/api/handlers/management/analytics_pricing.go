@@ -346,7 +346,7 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 			timeZone = "UTC"
 		}
 		h.startAnalyticsJob(c, "reprice", map[string]any{
-			"range":   model.Range{Start: allHistoryStart, End: allHistoryEnd, TimeZone: timeZone},
+			"range": model.Range{Start: allHistoryStart, End: allHistoryEnd, TimeZone: timeZone}, "online": true,
 			"dry_run": request.DryRun, "resume": request.Resume,
 		})
 		return
@@ -364,7 +364,7 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 		return
 	}
 	h.startAnalyticsJob(c, "reprice", map[string]any{
-		"range":   model.Range{Start: query.Start.UTC(), End: query.End.UTC(), TimeZone: query.TimeZone},
+		"range": model.Range{Start: query.Start.UTC(), End: query.End.UTC(), TimeZone: query.TimeZone}, "online": true,
 		"dry_run": request.DryRun, "resume": request.Resume,
 	})
 }

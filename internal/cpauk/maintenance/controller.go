@@ -233,14 +233,24 @@ func (c *Controller) run(ctx context.Context, current *job, operation Operation,
 		})
 	}
 	var result map[string]any
-	err := call(ctx, c.hooks.Detach)
-	if err == nil {
-		err = call(ctx, c.hooks.Drain)
+	var err error
+	online := false
+	if value, ok := options["online"].(bool); ok {
+		online = value
+	}
+	if !online {
+		err = call(ctx, c.hooks.Detach)
+		if err == nil {
+			err = call(ctx, c.hooks.Drain)
+		}
 	}
 	if err == nil {
 		result, err = invokeOperation(ctx, operation, options, progress)
 	}
-	attachErr := call(context.Background(), c.hooks.Attach)
+	attachErr := error(nil)
+	if !online {
+		attachErr = call(context.Background(), c.hooks.Attach)
+	}
 	if err == nil {
 		err = attachErr
 	}
