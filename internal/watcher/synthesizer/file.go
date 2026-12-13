@@ -198,7 +198,8 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 						setter.SetMetadata(auth.Metadata)
 					}
 				}
-				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, "oauth")
+				coreauth.InheritFileAuthKind(auth, metadata)
+				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, resolveSynthesizedFileAuthKind(auth))
 				auth.BindFileSnapshot(fullPath, data)
 			}
 			return auths, true, nil
@@ -232,9 +233,17 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	if errWeight := sdkauth.ApplyOAuthFileMetadata(a, metadata, false); errWeight != nil {
 		return nil, false, fmt.Errorf("invalid auth weight in %s: %w", filepath.Base(fullPath), errWeight)
 	}
-	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, "oauth")
+	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, resolveSynthesizedFileAuthKind(a))
 	a.BindFileSnapshot(fullPath, data)
 	return []*coreauth.Auth{a}, false, nil
+}
+
+// resolveSynthesizedFileAuthKind resolves the canonical auth_kind for a
+// file-backed credential, defaulting to OAuth when none is detected.
+// Unrecognized non-empty auth_kind attributes (such as setup_token) return
+// empty so ApplyAuthExcludedModelsMeta leaves them intact.
+func resolveSynthesizedFileAuthKind(auth *coreauth.Auth) string {
+	return coreauth.ResolveFileAuthKind(auth)
 }
 
 func fileRelativeAuthID(authDir, fullPath string) string {

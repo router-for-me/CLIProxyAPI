@@ -530,6 +530,17 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
 	baseSuperseded = base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing))
+	// Do not let an in-flight OAuth refresh or prepare overwrite a credential that no longer permits refresh.
+	if mode == updateModeRefresh && authDisallowsRefresh(existing) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, true, false, nil
+	}
+	if mode == updateModePrepare && authDisallowsRefresh(existing) && ((base != nil && !authDisallowsRefresh(base)) || !authDisallowsRefresh(auth)) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, true, false, nil
+	}
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
 	if mode == updateModeRefresh && baseSuperseded {
 		if auth.CodexRefreshPatch == nil || !auth.CodexRefreshPatch.CanApplyTo(existing.Metadata) {

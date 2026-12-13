@@ -52,7 +52,7 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 				}
 			}
 			switch root {
-			case "weight", "request_retry", "excluded_models", "model_aliases":
+			case "weight", "request_retry", "excluded_models", "model_aliases", coreauth.AttributeAuthKind:
 				return nil, fmt.Errorf("%s does not support nested fields", root)
 			}
 		}
@@ -103,6 +103,12 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 			if _, errAliases := DecodeOAuthModelAliases(value); errAliases != nil {
 				return nil, errAliases
 			}
+		case coreauth.AttributeAuthKind:
+			if value != nil {
+				if _, okString := value.(string); !okString {
+					return nil, fmt.Errorf("auth_kind must be a string or null")
+				}
+			}
 		}
 		patch.fields[path] = value
 		patch.roots[root] = struct{}{}
@@ -151,10 +157,11 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 		a.Attributes = make(map[string]string)
 	}
 	coreauth.NormalizeCredentialMetadata(a.Metadata)
+	wasSIWC := coreauth.IsCodexUseSIWC(a)
 	// Nested objects and arrays must not alias a reusable patch.
 	fields := coreauth.CloneMetadata(p.fields)
 	for path, value := range fields {
-		if (path == "weight" || path == "request_retry") && value == nil {
+		if (path == "weight" || path == "request_retry" || path == coreauth.AttributeAuthKind) && value == nil {
 			delete(a.Metadata, path)
 			continue
 		}
@@ -217,9 +224,102 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 			ApplyAuthExcludedModelsMeta(a, p.excluded, "")
 		}
 	}
+	_, authKindTouched := p.roots[coreauth.AttributeAuthKind]
+	_, useSIWCTouched := p.roots["use_siwc"]
+	if useSIWCTouched {
+		delete(a.Attributes, "use_siwc")
+	}
+	if authKindTouched || (useSIWCTouched && strings.EqualFold(strings.TrimSpace(a.Provider), "codex")) {
+		syncAuthFileAuthKindAttributeWithState(a, authKindTouched, wasSIWC)
+	}
 	syncCredentialBoolAttributes(a, a.Metadata, p.roots)
 	syncProviderRouting(a, a.Metadata, p.roots)
 	SyncOAuthModelAttributes(a, p.roots)
+}
+
+const siwcPrevAuthKindAttribute = "siwc_prev_auth_kind"
+
+func syncAuthFileAuthKindAttributeWithState(auth *coreauth.Auth, authKindTouched bool, wasSIWC bool) {
+	if auth == nil {
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	nowSIWC := coreauth.IsCodexUseSIWC(auth)
+	if authKindTouched {
+		delete(auth.Attributes, siwcPrevAuthKindAttribute)
+	} else if wasSIWC == nowSIWC {
+		return
+	}
+	if nowSIWC {
+		if !authKindTouched {
+			if prevAttr := strings.TrimSpace(auth.Attributes[coreauth.AttributeAuthKind]); prevAttr != "" {
+				auth.Attributes[siwcPrevAuthKindAttribute] = prevAttr
+				if !strings.EqualFold(prevAttr, coreauth.AuthKindOAuth) {
+					if auth.Metadata == nil {
+						auth.Metadata = make(map[string]any, 1)
+					}
+					if existingMeta, _ := auth.Metadata[coreauth.AttributeAuthKind].(string); strings.TrimSpace(existingMeta) == "" {
+						auth.Metadata[coreauth.AttributeAuthKind] = prevAttr
+					}
+				}
+			}
+		}
+		auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindOAuth
+		return
+	}
+	if !authKindTouched {
+		if prev := strings.TrimSpace(auth.Attributes[siwcPrevAuthKindAttribute]); prev != "" {
+			delete(auth.Attributes, siwcPrevAuthKindAttribute)
+			auth.Attributes[coreauth.AttributeAuthKind] = prev
+			return
+		}
+	}
+	if auth.Metadata != nil {
+		if raw, ok := auth.Metadata[coreauth.AttributeAuthKind].(string); ok {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				switch strings.ToLower(trimmed) {
+				case coreauth.AuthKindAPIKey, "api_key", "api-key":
+					auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindAPIKey
+				case coreauth.AuthKindOAuth, "oauth2":
+					auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindOAuth
+				default:
+					auth.Attributes[coreauth.AttributeAuthKind] = trimmed
+				}
+				return
+			}
+		}
+	}
+	if !authKindTouched {
+		if prevAttr := strings.TrimSpace(auth.Attributes[coreauth.AttributeAuthKind]); prevAttr != "" && !strings.EqualFold(prevAttr, coreauth.AuthKindOAuth) {
+			return
+		}
+	}
+	delete(auth.Attributes, coreauth.AttributeAuthKind)
+	if isMetaDCAAuth(auth) {
+		auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindOAuth
+		return
+	}
+	if kind := auth.AuthKind(); kind != "" {
+		auth.Attributes[coreauth.AttributeAuthKind] = kind
+		return
+	}
+	auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindOAuth
+}
+
+func isMetaDCAAuth(auth *coreauth.Auth) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
+		return false
+	}
+	if auth.Metadata != nil {
+		for _, key := range []string{"dca_token", "dcaToken", "api_key", "access_token"} {
+			if raw, ok := auth.Metadata[key].(string); ok && strings.HasPrefix(strings.TrimSpace(raw), "dca:") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mergeCredentialHeaders preserves existing keys and treats empty strings as removals.

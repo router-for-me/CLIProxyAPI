@@ -213,10 +213,10 @@ func antigravityTerminalAuthFailureKey(auth *coreauth.Auth, accessToken string) 
 }
 
 func isAntigravityTokenTerminallySuppressed(auth *coreauth.Auth) bool {
-	if !isAntigravityRefreshTerminallyRejected(auth) || auth.Metadata == nil {
+	if !isAntigravityRefreshTerminallyRejected(auth) {
 		return false
 	}
-	token, _ := auth.Metadata["access_token"].(string)
+	token := coreauth.AntigravityAccessToken(auth)
 	terminalKey := antigravityTerminalAuthFailureKey(auth, token)
 	if terminalKey == "" {
 		return false
@@ -237,7 +237,11 @@ func shouldSkipAntigravityModelProbe(auth *coreauth.Auth, now time.Time) bool {
 	if now.IsZero() {
 		now = antigravityNowFunc()
 	}
-	if !auth.HasValidAccessToken(now) {
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		if coreauth.AntigravityAccessToken(auth) == "" {
+			return true
+		}
+	} else if !auth.HasValidAccessToken(now) {
 		return true
 	}
 	return isAntigravityTokenTerminallySuppressed(auth)
@@ -254,7 +258,7 @@ func (s *Service) pruneStaleAntigravityTerminalFailures(candidates []antigravity
 			stale = append(stale, cand)
 			continue
 		}
-		currentToken, _ := currentAuth.Metadata["access_token"].(string)
+		currentToken := coreauth.AntigravityAccessToken(currentAuth)
 		if antigravityTerminalAuthFailureKey(currentAuth, currentToken) != cand.key {
 			stale = append(stale, cand)
 		}
@@ -962,7 +966,7 @@ func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoint, proxy, user
 	project, _ := auth.Metadata["project_id"].(string)
 	identity := auth.ID
 	if identity == "" {
-		token, _ := auth.Metadata["access_token"].(string)
+		token := coreauth.AntigravityAccessToken(auth)
 		identity = fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
 	}
 	return fmt.Sprintf("%q/%d/%q/%q/%q/%q/%q", identity, auth.RegistrationEpoch, coreauth.AntigravityAuthGrantFingerprint(auth), project, endpoint, proxy, userAgent)
@@ -1293,8 +1297,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 	cacheKey := antigravityCapabilityKeyForRouteWithAICode(auth, effectiveEndpoint, proxyURL, userAgent, aicodeMode)
 	routeFingerprint := antigravityCapabilityRouteFingerprintWithAICode(auth, proxyURL, userAgent, aicodeMode)
 	snapshotRouteFingerprint := antigravitySnapshotRouteFingerprint(auth, aicodeMode)
-	accessToken, _ := auth.Metadata["access_token"].(string)
-	accessToken = strings.TrimSpace(accessToken)
+	accessToken := coreauth.AntigravityAccessToken(auth)
 	if accessToken == "" || ctx.Err() != nil {
 		return cacheKey, s.cachedAntigravityHintsForKey(auth, effectiveEndpoint, routeFingerprint, cacheKey, aicodeMode)
 	}
@@ -1412,8 +1415,8 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			if !exists || currentAuth == nil || currentAuth.RegistrationEpoch != auth.RegistrationEpoch {
 				return s.cachedAntigravityHintsForKey(auth, effectiveEndpoint, routeFingerprint, cacheKey, aicodeMode), nil
 			}
-			currentToken, _ := currentAuth.Metadata["access_token"].(string)
-			if strings.TrimSpace(currentToken) != accessToken {
+			currentToken := coreauth.AntigravityAccessToken(currentAuth)
+			if currentToken != accessToken {
 				return s.cachedAntigravityHintsForKey(auth, effectiveEndpoint, routeFingerprint, cacheKey, aicodeMode), nil
 			}
 			probeAuth = currentAuth
@@ -2297,7 +2300,7 @@ func antigravityAutoSelectsAICode(cfg *sdkauth.AICodeConfigResponse) bool {
 }
 
 func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, proxyURL, userAgent string) (*sdkauth.AICodeConfigResponse, *sdkauth.AICodeLicensesResponse, string, antigravityAICodeProbeOutcome, antigravityAICodeLicenseOutcome) {
-	if auth == nil || skipAntigravityAICodeProbeForTOS(auth, cfg) {
+	if auth == nil || auth.AuthKind() == coreauth.AuthKindAPIKey || skipAntigravityAICodeProbeForTOS(auth, cfg) {
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
 	}
 	refreshToken := antigravityProbeRefreshGrant(auth)
@@ -3410,8 +3413,8 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		snapshot := auth.Clone()
 		key := s.antigravityCapabilityKey(snapshot)
 		routeFP := s.antigravitySnapshotRouteFingerprint(snapshot)
-		token, _ := snapshot.Metadata["access_token"].(string)
-		failureKey := antigravityTokenFailureKey(key, strings.TrimSpace(token))
+		token := coreauth.AntigravityAccessToken(snapshot)
+		failureKey := antigravityTokenFailureKey(key, token)
 		epoch := GlobalModelRegistry().ClientRegistrationEpoch(snapshot.ID)
 		antigravityCapabilityMu.RLock()
 		entry := antigravityCapabilityCache[key]
@@ -3448,8 +3451,8 @@ func (s *Service) nextAntigravityModelRefreshDelay() time.Duration {
 			continue
 		}
 		key := s.antigravityCapabilityKey(auth)
-		token, _ := auth.Metadata["access_token"].(string)
-		failureKey := antigravityTokenFailureKey(key, strings.TrimSpace(token))
+		token := coreauth.AntigravityAccessToken(auth)
+		failureKey := antigravityTokenFailureKey(key, token)
 		antigravityCapabilityMu.RLock()
 		retry := antigravityFailureNextRetryLocked(key, failureKey)
 		expiry := antigravityCapabilityCache[key].expiresAt

@@ -9,6 +9,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1044,8 +1045,112 @@ func AccessProviderFromContext(ctx context.Context) string {
 	return ""
 }
 
+func isFileBackedAPIKeyUsageAuth(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindAPIKey || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+		return false
+	}
+	if strings.TrimSpace(auth.FileName) != "" {
+		return true
+	}
+	if auth.Attributes != nil {
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeSourceBackend]), cliproxyauth.AuthSourceFile) {
+			return true
+		}
+		if strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsageSecretKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "api_key", "apikey", "access_token", "accesstoken", "token",
+		"session_token", "sessiontoken", "refresh_token", "refreshtoken",
+		"id_token", "idtoken", "dca_token", "dcatoken", "cookie", "secret", "password":
+		return true
+	default:
+		return strings.HasSuffix(lower, "_token") || strings.HasSuffix(lower, "_key") || strings.HasSuffix(lower, "_secret")
+	}
+}
+
+func containsSecretInMap(candidate string, m map[string]any, depth int) bool {
+	if depth > 4 || len(m) == 0 {
+		return false
+	}
+	for k, v := range m {
+		switch typed := v.(type) {
+		case string:
+			if isUsageSecretKey(k) {
+				if secret := strings.TrimSpace(typed); secret != "" && strings.Contains(candidate, secret) {
+					return true
+				}
+			}
+		case map[string]any:
+			if containsSecretInMap(candidate, typed, depth+1) {
+				return true
+			}
+		case map[string]string:
+			for subK, subV := range typed {
+				if isUsageSecretKey(subK) {
+					if secret := strings.TrimSpace(subV); secret != "" && strings.Contains(candidate, secret) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsFileAPIKeySecret(candidate string, auth *cliproxyauth.Auth) bool {
+	if candidate == "" || auth == nil {
+		return false
+	}
+	for k, v := range auth.Attributes {
+		if isUsageSecretKey(k) {
+			if secret := strings.TrimSpace(v); secret != "" && strings.Contains(candidate, secret) {
+				return true
+			}
+		}
+	}
+	return containsSecretInMap(candidate, auth.Metadata, 0)
+}
+
+func safeFileAPIKeyUsageSource(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	var candidates []string
+	if auth.Metadata != nil {
+		if email, ok := auth.Metadata["email"].(string); ok {
+			candidates = append(candidates, email)
+		}
+	}
+	candidates = append(candidates, auth.FileName)
+	if auth.Attributes != nil {
+		if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+			candidates = append(candidates, filepath.Base(path))
+		}
+	}
+	candidates = append(candidates, auth.ID, auth.Index, auth.Label)
+	for _, candidate := range candidates {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" && !containsFileAPIKeySecret(trimmed, auth) {
+			return trimmed
+		}
+	}
+	if provider := strings.TrimSpace(auth.Provider); provider != "" {
+		return provider + ":apikey"
+	}
+	return "file:apikey"
+}
+
 func resolveUsageSource(auth *cliproxyauth.Auth, ctxAPIKey string) string {
 	if auth != nil {
+		if isFileBackedAPIKeyUsageAuth(auth) {
+			return safeFileAPIKeyUsageSource(auth)
+		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "vertex") {
 			if auth.Metadata != nil {

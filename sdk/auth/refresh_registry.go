@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
@@ -24,6 +25,11 @@ type GrantRefreshResult struct {
 func BuiltInRefreshReason(a *cliproxyauth.Auth) string {
 	if a == nil {
 		return "no_refresh_handler"
+	}
+	if cliproxyauth.IsConfigAPIKeyAuth(a) || cliproxyauth.IsExplicitAPIKeyAuth(a) ||
+		isMetaStaticAPIKeyAuth(a) ||
+		(a.AuthKind() == cliproxyauth.AuthKindAPIKey && !strings.EqualFold(strings.TrimSpace(a.Provider), "meta")) {
+		return "api_key_credential"
 	}
 	provider, _ := LookupOAuthProvider(a.Provider)
 	switch provider.RefreshFamily {
