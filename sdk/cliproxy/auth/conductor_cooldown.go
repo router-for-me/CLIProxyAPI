@@ -3986,6 +3986,9 @@ func resultErrorFromError(err error) *Error {
 	if resultErr.HTTPStatus == 0 {
 		resultErr.HTTPStatus = statusCodeFromError(err)
 	}
+	if resultErr.Code == ErrorCodeCodexDecisionsUnavailable {
+		return resultErr.MarkRequestScoped()
+	}
 	if resultErr.Code == "" && isAlternateTokenUnauthorizedError(err) {
 		resultErr.Code = ErrorCodeAlternateTokenUnauthorized
 	}
@@ -5590,6 +5593,9 @@ func isMissingModelPhrase(value string) bool {
 // errors remain eligible for alternate routing and keep their model-level state.
 func isRequestInvalidError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errorCodeFromError(err) == ErrorCodeCodexDecisionsUnavailable {
 		return false
 	}
 	if isStreamTruncatedError(err) {

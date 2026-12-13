@@ -18,6 +18,9 @@ const ErrorCodeRequestScoped = "request_scoped"
 
 const requestScopedErrorCode = ErrorCodeRequestScoped
 
+// ErrorCodeCodexDecisionsUnavailable allows failover without cooling the shared Responses route.
+const ErrorCodeCodexDecisionsUnavailable = "codex_decisions_unavailable"
+
 // ErrorCodeConnectionLifecycle marks transport/session lifecycle failures that
 // must skip credential cooldown without being treated as request-scoped faults.
 const ErrorCodeConnectionLifecycle = "connection_lifecycle"
