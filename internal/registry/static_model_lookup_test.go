@@ -76,6 +76,8 @@ func TestLookupStaticModelInfoDevinRefreshAndFallback(t *testing.T) {
 	modelsCatalogStore.mu.RUnlock()
 	devinCatalogStore.mu.RLock()
 	originalModels := devinCatalogStore.models
+	originalStatic := devinCatalogStore.static
+	originalLive := devinCatalogStore.live
 	originalJSON := devinCatalogStore.rawJSON
 	originalRevision := devinCatalogStore.revision
 	devinCatalogStore.mu.RUnlock()
@@ -85,6 +87,8 @@ func TestLookupStaticModelInfoDevinRefreshAndFallback(t *testing.T) {
 		modelsCatalogStore.mu.Unlock()
 		devinCatalogStore.mu.Lock()
 		devinCatalogStore.models = originalModels
+		devinCatalogStore.static = originalStatic
+		devinCatalogStore.live = originalLive
 		devinCatalogStore.rawJSON = originalJSON
 		devinCatalogStore.revision = originalRevision
 		devinCatalogStore.mu.Unlock()
@@ -96,6 +100,9 @@ func TestLookupStaticModelInfoDevinRefreshAndFallback(t *testing.T) {
 	modelsCatalogStore.mu.Lock()
 	modelsCatalogStore.data = &general
 	modelsCatalogStore.mu.Unlock()
+	devinCatalogStore.mu.Lock()
+	devinCatalogStore.live = nil
+	devinCatalogStore.mu.Unlock()
 
 	for _, payload := range []string{
 		`{"devin":[{"id":"swe-2","max_completion_tokens":64000,"thinking":{"levels":["medium"]}}]}`,

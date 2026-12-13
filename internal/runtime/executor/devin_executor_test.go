@@ -161,7 +161,7 @@ func TestDevinAuthCredentials(t *testing.T) {
 			"device_seed":   "seed-456",
 		},
 	}
-	apiKey, baseURL, seed := devinAuthCredentials(auth)
+	apiKey, baseURL, seed := helps.DevinAuthCredentials(auth)
 	if apiKey != "token-xyz" {
 		t.Errorf("apiKey = %q, want token-xyz", apiKey)
 	}

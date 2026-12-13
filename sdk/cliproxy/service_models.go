@@ -210,7 +210,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				}
 			}
 		} else {
-			models = registry.GetDevinModels()
+			models = s.devinModelsForAuth(a)
 		}
 		for _, model := range models {
 			if model != nil {

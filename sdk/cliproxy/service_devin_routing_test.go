@@ -39,6 +39,11 @@ func TestDevinPublishedModelRoutes(t *testing.T) {
 	wireRequests := make(chan ojson.Result, 16)
 	var rateLimited atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == helps.DevinCliModelConfigsPath {
+			// Live model discovery fails, so the static catalog stays in use.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		_, wire, errRead := helps.ReadConnectFrame(req.Body)
 		if errRead != nil {
 			t.Errorf("read Devin upstream request: %v", errRead)

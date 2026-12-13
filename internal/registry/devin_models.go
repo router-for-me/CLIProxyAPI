@@ -22,10 +22,37 @@ type devinModelsFilePayload struct {
 }
 
 type devinModelsStore struct {
-	mu       sync.RWMutex
+	mu sync.RWMutex
+	// static is the catalog from devin_models.json plus built-ins.
+	static []*ModelInfo
+	// live holds models Devin's API listed for some account, by ID.
+	live map[string]*ModelInfo
+	// models is static plus the live models static lacks.
 	models   []*ModelInfo
 	rawJSON  []byte
 	revision uint64
+}
+
+// publishLocked rebuilds models from static and live. The caller holds mu.
+func (s *devinModelsStore) publishLocked() {
+	if len(s.live) == 0 {
+		s.models = s.static
+		return
+	}
+	known := make(map[string]struct{}, len(s.static))
+	for _, model := range s.static {
+		if model != nil {
+			known[model.ID] = struct{}{}
+		}
+	}
+	extras := make([]*ModelInfo, 0, len(s.live))
+	for id, model := range s.live {
+		if _, ok := known[id]; !ok {
+			extras = append(extras, model)
+		}
+	}
+	sort.Slice(extras, func(i, j int) bool { return extras[i].ID < extras[j].ID })
+	s.models = append(slices.Clip(s.static), extras...)
 }
 
 var devinCatalogStore = &devinModelsStore{}
@@ -147,7 +174,8 @@ func loadDevinModelsFromBytes(data []byte, source string) (bool, error) {
 		devinCatalogStore.mu.Unlock()
 		return false, nil
 	}
-	devinCatalogStore.models = models
+	devinCatalogStore.static = models
+	devinCatalogStore.publishLocked()
 	devinCatalogStore.rawJSON = clonedData
 	devinCatalogStore.revision++
 	devinCatalogStore.mu.Unlock()

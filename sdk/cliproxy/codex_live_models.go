@@ -95,8 +95,9 @@ func codexLiveModelInfos(entries []map[string]any) []*ModelInfo {
 	return models
 }
 
-// codexLiveModelsContext is canceled when the service shuts down.
-func (s *Service) codexLiveModelsContext() context.Context {
+// liveModelsContext is canceled when the service shuts down. Live model
+// discovery for Codex and Devin runs under it.
+func (s *Service) liveModelsContext() context.Context {
 	s.cfgMu.RLock()
 	ctx := s.antigravityContext
 	s.cfgMu.RUnlock()
@@ -107,7 +108,7 @@ func (s *Service) codexLiveModelsContext() context.Context {
 }
 
 func (s *Service) refreshCodexLiveModels(entry *codexLiveModelsEntry, auth *coreauth.Auth) {
-	ctx := s.codexLiveModelsContext()
+	ctx := s.liveModelsContext()
 	fetchCtx, cancel := context.WithTimeout(ctx, codexLiveModelsFetchTimeout)
 	if s.coreManager != nil {
 		fetchCtx = s.coreManager.WithAuthTransport(fetchCtx, auth)
@@ -167,7 +168,7 @@ func (s *Service) refreshCodexLiveModels(entry *codexLiveModelsEntry, auth *core
 // codexLiveModelsDue refreshes an auth's live models when its timer fires,
 // and forgets auths that were removed or disabled.
 func (s *Service) codexLiveModelsDue(authID string) {
-	if s.codexLiveModelsContext().Err() != nil {
+	if s.liveModelsContext().Err() != nil {
 		return
 	}
 	latest, ok := s.latestAuthForModelRegistration(authID)
