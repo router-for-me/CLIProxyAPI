@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -145,6 +146,64 @@ func RestoreOAuthRoutingMetadata(a *coreauth.Auth) {
 	}
 }
 
+// ErrInvalidOAuthModelAliases identifies a malformed explicit alias list.
+var ErrInvalidOAuthModelAliases = errors.New("invalid model_aliases")
+
+// DecodeOAuthModelAliases decodes an explicit model_aliases value. Writers must
+// reject errors. Readers of existing credentials can still use the valid entries.
+func DecodeOAuthModelAliases(raw any) ([]config.OAuthModelAlias, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	data, errMarshal := json.Marshal(raw)
+	var items []json.RawMessage
+	if errMarshal != nil || json.Unmarshal(data, &items) != nil {
+		return nil, fmt.Errorf("%w: expected an array of objects or null", ErrInvalidOAuthModelAliases)
+	}
+	aliases := make([]config.OAuthModelAlias, 0, len(items))
+	var firstErr error
+	for index, item := range items {
+		var alias *config.OAuthModelAlias
+		errDecode := json.Unmarshal(item, &alias)
+		if errDecode == nil && alias != nil {
+			aliases = append(aliases, *alias)
+			continue
+		}
+		if firstErr != nil {
+			continue
+		}
+		if field, ok := errDecode.(*json.UnmarshalTypeError); ok && field.Field != "" {
+			firstErr = fmt.Errorf("%w[%d].%s: expected %s", ErrInvalidOAuthModelAliases, index, field.Field, field.Type)
+		} else {
+			firstErr = fmt.Errorf("%w[%d]: expected a model alias object", ErrInvalidOAuthModelAliases, index)
+		}
+	}
+	return aliases, firstErr
+}
+
+// SyncOAuthModelAttributes rebuilds the routing attributes affected by a
+// metadata patch. Unlike restoration, a patch can replace or clear overrides.
+func SyncOAuthModelAttributes(a *coreauth.Auth, touchedRoots map[string]struct{}) {
+	_, aliasesChanged := touchedRoots["model_aliases"]
+	_, modelsChanged := touchedRoots["models"]
+	if a == nil || (!aliasesChanged && !modelsChanged) {
+		return
+	}
+	aliases := ExtractOAuthModelAliasesFromMetadata(a.Metadata)
+	if len(aliases) == 0 {
+		aliases = coreauth.PluginOAuthModelAliasesFromAttributes(a.Attributes)
+	}
+	coreauth.SetOAuthModelAliasesAttribute(a, aliases)
+	if modelsChanged {
+		delete(a.Attributes, "openapi_models")
+		applyOpenAPIModelsAttribute(a, a.Metadata)
+	}
+	if a.Provider == "vertex" {
+		delete(a.Attributes, "vertex_model_openapi")
+		applyVertexModelOpenAPIAttribute(a, a.Metadata)
+	}
+}
+
 // ExtractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
 // "model_aliases" is canonical; "model-aliases" remains a legacy alias.
 // Entries under "models" that specify both "name" and "alias" are also accepted.
@@ -154,25 +213,9 @@ func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAut
 	}
 	var combined []config.OAuthModelAlias
 	for _, key := range []string{"model_aliases", "model-aliases", "models"} {
-		raw, ok := metadata[key]
-		if !ok || raw == nil {
-			continue
-		}
-		data, errMarshal := json.Marshal(raw)
-		if errMarshal != nil {
-			continue
-		}
-		var items []json.RawMessage
-		if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
-			continue
-		}
-		for _, item := range items {
-			var alias config.OAuthModelAlias
-			if errUnmarshal := json.Unmarshal(item, &alias); errUnmarshal != nil {
-				continue
-			}
-			combined = append(combined, alias)
-		}
+		// Legacy credentials and mixed "models" lists can contain non-alias entries.
+		aliases, _ := DecodeOAuthModelAliases(metadata[key])
+		combined = append(combined, aliases...)
 	}
 	if len(combined) == 0 {
 		return nil
@@ -207,23 +250,16 @@ func applyVertexOpenAPISettingsAttribute(auth *coreauth.Auth, metadata map[strin
 			break
 		}
 	}
+	applyVertexModelOpenAPIAttribute(auth, metadata)
+}
+
+func applyVertexModelOpenAPIAttribute(auth *coreauth.Auth, metadata map[string]any) {
 	var rules []config.OAuthModelAlias
 	seenAlias := make(map[string]struct{})
 	seenNameOnly := make(map[string]struct{})
 	for _, key := range []string{"model_aliases", "model-aliases", "models"} {
-		data, errMarshal := json.Marshal(metadata[key])
-		if errMarshal != nil {
-			continue
-		}
-		var items []json.RawMessage
-		if errUnmarshal := json.Unmarshal(data, &items); errUnmarshal != nil {
-			continue
-		}
-		for _, item := range items {
-			var rule config.OAuthModelAlias
-			if errUnmarshal := json.Unmarshal(item, &rule); errUnmarshal != nil {
-				continue
-			}
+		items, _ := DecodeOAuthModelAliases(metadata[key])
+		for _, rule := range items {
 			rule.Name = strings.TrimSpace(rule.Name)
 			rule.Alias = strings.TrimSpace(rule.Alias)
 			if rule.Name == "" {
@@ -251,6 +287,9 @@ func applyVertexOpenAPISettingsAttribute(auth *coreauth.Auth, metadata map[strin
 	}
 	if len(rules) > 0 {
 		if data, errMarshal := json.Marshal(rules); errMarshal == nil {
+			if auth.Attributes == nil {
+				auth.Attributes = make(map[string]string)
+			}
 			auth.Attributes["vertex_model_openapi"] = string(data)
 		}
 	}

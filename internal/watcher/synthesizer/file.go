@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -325,11 +324,6 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 		out = append(out, auth)
 	}
 	return out
-}
-
-// ExtractOAuthModelAliasesFromMetadata preserves the synthesizer API for existing management callers.
-func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
-	return sdkauth.ExtractOAuthModelAliasesFromMetadata(metadata)
 }
 
 // ExtractExcludedModelsFromMetadata preserves lenient parsing for existing management callers.
