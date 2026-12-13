@@ -42,6 +42,9 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		if IsAuthTokenPayloadKey(k) {
 			continue
 		}
+		if strings.EqualFold(strings.TrimSpace(k), AttributeAuthKind) && target.AuthKind() != AuthKindAPIKey {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "scope", "aicode_scope_granted":

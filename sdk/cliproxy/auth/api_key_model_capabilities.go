@@ -155,7 +155,7 @@ func homeAPIKeyModelOptions(auth *Auth, model, routeModel string) (internalconfi
 		return empty, true
 	}
 	baseModel := strings.TrimSpace(thinking.ParseSuffix(requested).ModelName)
-	_, routeCandidates := modelAliasLookupCandidates(rewriteModelForAuth(strings.TrimSpace(routeModel), auth))
+	_, routeCandidates := modelAliasLookupCandidates(RewriteModelForAuth(strings.TrimSpace(routeModel), auth))
 	for _, route := range routeCandidates {
 		for _, candidate := range []string{requested, baseModel} {
 			for _, configured := range models {
@@ -335,7 +335,7 @@ func lookupAPIKeyModelCapability(routing *apiKeyModelRoutingSnapshot, auth *Auth
 	if len(byRoute) == 0 {
 		return nil, false
 	}
-	requestedModel := rewriteModelForAuth(strings.TrimSpace(routeModel), auth)
+	requestedModel := RewriteModelForAuth(strings.TrimSpace(routeModel), auth)
 	_, candidates := modelAliasLookupCandidates(requestedModel)
 	routes := make([]apiKeyModelCapabilityRoute, 0)
 	for _, candidate := range candidates {

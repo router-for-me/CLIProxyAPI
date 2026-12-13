@@ -165,8 +165,16 @@ type Capabilities struct {
 	RequestLifecyclePlugin RequestLifecyclePlugin
 	// ResponseInterceptor rewrites successful non-streaming HTTP responses (execution, count_tokens, and model-directory responses) before downstream delivery.
 	ResponseInterceptor ResponseInterceptor
+	// ResponseInterceptorOmitRequestBodies opts out of receiving OriginalRequest and
+	// RequestBody in ResponseInterceptor.InterceptResponse. It is honored only on
+	// schema version 13+; RequestID, Kind, headers, and metadata remain populated.
+	ResponseInterceptorOmitRequestBodies bool
 	// StreamChunkInterceptor rewrites successful HTTP stream chunks before downstream delivery.
 	StreamChunkInterceptor StreamChunkInterceptor
+	// StreamChunkOmitRequestBodiesOnHeaderInit opts out of receiving OriginalRequest and
+	// RequestBody on StreamChunkHeaderInitIndex calls in StreamChunkInterceptor.InterceptStreamChunk.
+	// It is honored only on schema version 13+; RequestID, headers, and metadata remain populated.
+	StreamChunkOmitRequestBodiesOnHeaderInit bool
 	// WebSocketResponseObserver receives upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
 	// CompactionProvider optionally takes over local Responses compaction summary generation,
@@ -1746,10 +1754,14 @@ type ResponseInterceptRequest struct {
 	Stream          bool
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
+	// OriginalRequest contains the raw client request body, or nil on model-list responses
+	// or when the plugin opts out via response_interceptor_omit_request_bodies on schema v13+.
 	OriginalRequest []byte
-	RequestBody     []byte
-	Body            []byte
-	StatusCode      int
+	// RequestBody contains the provider/executed request payload, or nil on model-list responses
+	// or when the plugin opts out via response_interceptor_omit_request_bodies on schema v13+.
+	RequestBody []byte
+	Body        []byte
+	StatusCode  int
 	// Metadata is a best-effort cloned context snapshot. Treat it as read-only, JSON-like,
 	// and an open map: plugins must ignore keys they do not recognize, and the host may add
 	// keys in any release without a schema bump.
@@ -1775,7 +1787,9 @@ type StreamChunkInterceptRequest struct {
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
 	// OriginalRequest contains the raw client request body.
-	// Always populated on header-init (ChunkIndex == StreamChunkHeaderInitIndex), as a fresh clone.
+	// On header-init (ChunkIndex == StreamChunkHeaderInitIndex):
+	//   - schema_version >= 13 with stream_chunk_omit_request_bodies_on_header_init: omitted (nil)
+	//   - otherwise: populated as a fresh clone
 	// On payload chunks (ChunkIndex >= 0):
 	//   - schema_version >= 3: omitted (nil); cache from header-init or request intercept hooks
 	//   - schema_version < 3: populated as a fresh clone each call (legacy compatibility)

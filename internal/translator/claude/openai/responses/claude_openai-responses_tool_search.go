@@ -78,10 +78,13 @@ const claudeToolSearchDefaultSchema = `{"type":"object","properties":{"query":{"
 const responsesDeferredAnchorJSON = `{"name":"` + responsesDeferredAnchorName + `","description":"Placeholder that is never loaded; tool search returns the real tools.","input_schema":{"type":"object","properties":{}},"defer_loading":true}`
 
 // responsesDeferredAnchorTool returns the deferred anchor declaration, unless a
-// converted tool already carries its Claude name (names are normalized during
-// conversion, so the check runs on the final tools[]). On a clash the request
-// keeps the client's tool and simply has no anchor.
-func responsesDeferredAnchorTool(toolItems [][]byte) ([]byte, bool) {
+// converted tool (either in top-level tools[] or emitted inline via
+// tool_addition) already carries its Claude name. On a clash the request keeps
+// the client's tool and simply has no anchor.
+func responsesDeferredAnchorTool(toolItems [][]byte, includedToolNames map[string]struct{}) ([]byte, bool) {
+	if _, exists := includedToolNames[responsesDeferredAnchorName]; exists {
+		return nil, false
+	}
 	for _, tool := range toolItems {
 		if ojson.GetBytesNoCopy(tool, "name").String() == responsesDeferredAnchorName {
 			return nil, false

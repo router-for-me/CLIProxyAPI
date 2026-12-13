@@ -2098,6 +2098,50 @@ func isClaudeSystemDirectiveMessage(message ojson.Result) bool {
 		content.IsArray() && len(content.Array()) == 0
 }
 
+func isClaudeSystemToolChangeMessage(message ojson.Result) bool {
+	if message.Get("role").String() != "system" {
+		return false
+	}
+	content := message.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts := content.Array()
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part.Get("type").String() {
+		case "tool_addition", "tool_removal":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func claudeMidConversationSystemMessagesAtEndBlocks(messageBlocks []ojson.Result, firstUserIdx int) bool {
+	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
+	if insertAt == len(messageBlocks) || insertAt > firstUserIdx+1 {
+		return true
+	}
+	// Pure tool-change system turns (tool_addition/tool_removal) appended after
+	// the leading user run must not force caller system blocks out of top-level
+	// system[] and break the cached prefix on first-party API keys.
+	idx := insertAt
+	for idx < len(messageBlocks) {
+		msg := messageBlocks[idx]
+		if msg.Get("role").String() == "user" {
+			return true
+		}
+		if !isClaudeSystemToolChangeMessage(msg) && !isClaudeSystemDirectiveMessage(msg) {
+			return false
+		}
+		idx++
+	}
+	return true
+}
+
 func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	firstUserIdx := firstClaudeUserMessageIndex(payload)
 	if firstUserIdx < 0 {
@@ -2108,9 +2152,7 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
@@ -2126,9 +2168,7 @@ func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func insertClaudeMidConversationSystemMessages(payload []byte, texts []string) []byte {
@@ -5247,6 +5287,43 @@ func normalizeCacheControlTTLDoc(doc *ojson.Doc) bool {
 			return true
 		}
 		if errDel := doc.Delete(claudeCacheControlTTLPath(path)); errDel == nil {
+			modified = true
+		}
+		return true
+	})
+	return modified
+}
+
+// normalizeCacheControlScopeDoc enforces Anthropic's global cache scope rule:
+// cache_control.scope "global" is valid only when every earlier breakpoint in
+// evaluation order (tools → system → messages) is also global. Cloaking puts
+// its own unscoped breakpoint on the Claude Code identity block and then moves
+// the caller's system blocks after it, so a caller's global scope would be
+// rejected with a 400. Once a non-global breakpoint is seen, later global
+// blocks drop the scope and fall back to the default (organization) scope.
+func normalizeCacheControlScopeDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+
+	seenNarrower := false
+	modified := false
+	forEachClaudeCacheControlPathDoc(doc, func(path string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		if cc.Get("scope").String() != "global" {
+			seenNarrower = true
+			return true
+		}
+		if !seenNarrower {
+			return true
+		}
+		scopePath := "cache_control.scope"
+		if path != "" {
+			scopePath = path + "." + scopePath
+		}
+		if errDel := doc.Delete(scopePath); errDel == nil {
 			modified = true
 		}
 		return true

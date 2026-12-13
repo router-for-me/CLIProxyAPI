@@ -75,6 +75,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	normalizeCodexOutputBudgetDoc(doc)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
@@ -84,19 +88,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	_ = doc.Delete("previous_response_id")
-	_ = doc.Delete("generate")
-	_ = doc.Delete("prompt_cache_retention")
-	_ = doc.Delete("safety_identifier")
-	reasoningSummaryDelivery := doc.Get("stream_options.reasoning_summary_delivery")
-	hasReasoningSummaryDelivery := reasoningSummaryDelivery.Exists()
-	var reasoningSummaryDeliveryVal any
-	if hasReasoningSummaryDelivery {
-		reasoningSummaryDeliveryVal = reasoningSummaryDelivery.Value()
-	}
-	_ = doc.Delete("stream_options")
-	if hasReasoningSummaryDelivery {
-		_ = doc.Set("stream_options.reasoning_summary_delivery", reasoningSummaryDeliveryVal)
-	}
+	normalizeCodexHTTPOptionsDoc(doc, true)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")

@@ -2182,3 +2182,80 @@ func TestConvertInteractionsResponseToOpenAIResponsesNonStreamGeminiThoughtSumma
 		t.Fatalf("output.1.encrypted_content mismatch. Output: %s", string(outDistinct))
 	}
 }
+
+func TestConvertInteractionsResponseToOpenAIResponses_EmptyIDAndNonStreamFunctionCallID(t *testing.T) {
+	t.Run("non_stream_empty_response_id_and_missing_call_id", func(t *testing.T) {
+		raw := []byte(`{"id":"","status":"requires_action","model":"gemini-4-neon","steps":[{"type":"function_call","id":"call_explicit","name":"list_dir","arguments":{"path":"/tmp"}},{"type":"function_call","name":"ping","arguments":{}}]}`)
+		out := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+		if respID := ojson.GetBytesNoCopy(out, "id").String(); !strings.HasPrefix(respID, "resp_") {
+			t.Fatalf("non-stream response id = %q, want non-empty resp_* fallback. Output: %s", respID, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.0.id").String(); got != "call_explicit" {
+			t.Fatalf("output.0.id = %q, want call_explicit. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.0.call_id").String(); got != "call_explicit" {
+			t.Fatalf("output.0.call_id = %q, want call_explicit. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "output.1.id").String(); got == "" {
+			t.Fatalf("output.1.id must not be empty when upstream omits id. Output: %s", string(out))
+		}
+		callID1 := ojson.GetBytesNoCopy(out, "output.1.call_id").String()
+		if callID1 == "" {
+			t.Fatalf("output.1.call_id must not be empty when upstream omits call_id. Output: %s", string(out))
+		}
+		// A second non-stream response omitting id/call_id must generate a distinct fallback call_id to prevent cross-turn collisions.
+		out2 := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+		callID2 := ojson.GetBytesNoCopy(out2, "output.1.call_id").String()
+		if callID2 == "" || callID2 == callID1 {
+			t.Fatalf("cross-turn fallback call_ids collided: first=%q second=%q", callID1, callID2)
+		}
+	})
+
+	t.Run("stream_empty_interaction_id_stability_and_late_id_continuation", func(t *testing.T) {
+		// A: upstream omits ID on both created and completed (e.g. Google Ultra store=false) ->
+		// stable resp_local_* ID is NOT forwarded as previous_interaction_id.
+		var paramEmpty any
+		eventsCreatedA := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon"}}`), &paramEmpty)
+		eventsCompletedA := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"","status":"completed","model":"gemini-4-neon"}}`), &paramEmpty)
+		createdIDA := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCreatedA, "response.created"), "response.id").String()
+		completedIDA := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCompletedA, "response.completed"), "response.id").String()
+		if !strings.HasPrefix(createdIDA, "resp_local_") || completedIDA != createdIDA {
+			t.Fatalf("empty-ID stream ids = (%q, %q), want matching resp_local_*", createdIDA, completedIDA)
+		}
+		turn2Empty, errEmpty := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"`+createdIDA+`","input":"follow up"}`), false)
+		if errEmpty != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(empty) error = %v", errEmpty)
+		}
+		if ojson.GetBytesNoCopy(turn2Empty, "previous_interaction_id").Exists() {
+			t.Fatalf("unmapped synthetic response ID must not become previous_interaction_id. Output: %s", string(turn2Empty))
+		}
+
+		// B: upstream omits ID on created, supplies real ID on completed ->
+		// stream keeps ONE stable resp_local_* ID AND Turn 2 continuation resolves it to the real upstream ID.
+		var paramLate any
+		eventsCreatedB := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.created","interaction":{"id":"","model":"gemini-4-neon"}}`), &paramLate)
+		eventsCompletedB := ConvertInteractionsResponseToOpenAIResponses(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"interaction.completed","interaction":{"id":"int_late_id","status":"completed","model":"gemini-4-neon"}}`), &paramLate)
+		createdIDB := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCreatedB, "response.created"), "response.id").String()
+		completedIDB := ojson.GetBytesNoCopy(findResponsesEventPayload(eventsCompletedB, "response.completed"), "response.id").String()
+		if !strings.HasPrefix(createdIDB, "resp_local_") || completedIDB != createdIDB {
+			t.Fatalf("late-ID stream ids = (%q, %q), want matching resp_local_*", createdIDB, completedIDB)
+		}
+		turn2Late, errLate := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"`+createdIDB+`","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`), false)
+		if errLate != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(late) error = %v", errLate)
+		}
+		if got := ojson.GetBytesNoCopy(turn2Late, "previous_interaction_id").String(); got != "int_late_id" {
+			t.Fatalf("previous_interaction_id = %q, want int_late_id resolved from late completed ID. Output: %s", got, string(turn2Late))
+		}
+
+		// C: if a synthetic local ID is unmapped/evicted and Turn 2 sends an orphan function_call_output
+		// relying on server-side continuation, fail fast with a 400 error instead of forwarding an orphan result.
+		_, errOrphan := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", []byte(`{"model":"gemini-4-neon","previous_response_id":"resp_local_evicted_id","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`), false)
+		if errOrphan == nil {
+			t.Fatalf("expected 400 error for unmapped synthetic previous_response_id with orphan function_call_output, got nil")
+		}
+		if sc, ok := errOrphan.(interface{ StatusCode() int }); !ok || sc.StatusCode() != 400 {
+			t.Fatalf("errOrphan = %T (%v), want 400 status error", errOrphan, errOrphan)
+		}
+	})
+}

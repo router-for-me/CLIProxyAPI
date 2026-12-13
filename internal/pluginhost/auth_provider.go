@@ -1206,15 +1206,32 @@ func (s *pluginTokenStorage) SetMetadata(meta map[string]any) {
 	if s == nil {
 		return
 	}
-	if _, hadPriority := s.meta["priority"]; hadPriority {
-		if _, hasPriority := meta["priority"]; !hasPriority {
-			var raw map[string]any
-			if errUnmarshal := json.Unmarshal(s.rawJSON, &raw); errUnmarshal == nil {
-				delete(raw, "priority")
-				if cleaned, errMarshal := json.Marshal(raw); errMarshal == nil {
-					s.rawJSON = cleaned
+	var raw map[string]any
+	rawChanged := false
+	ensureRaw := func() bool {
+		if raw != nil {
+			return true
+		}
+		if errUnmarshal := json.Unmarshal(s.rawJSON, &raw); errUnmarshal != nil || raw == nil {
+			return false
+		}
+		return true
+	}
+	for _, key := range []string{"priority", coreauth.AttributeAuthKind} {
+		if _, hasNow := meta[key]; !hasNow {
+			if _, hadBefore := s.meta[key]; hadBefore || key == coreauth.AttributeAuthKind {
+				if ensureRaw() {
+					if _, inRaw := raw[key]; inRaw {
+						delete(raw, key)
+						rawChanged = true
+					}
 				}
 			}
+		}
+	}
+	if rawChanged {
+		if cleaned, errMarshal := json.Marshal(raw); errMarshal == nil {
+			s.rawJSON = cleaned
 		}
 	}
 	s.meta = cloneAnyMap(meta)
@@ -1343,10 +1360,37 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 	if provider != "" {
 		metadata["type"] = provider
 	}
+	if len(data.StorageJSON) > 0 {
+		existingKind, _ := metadata[coreauth.AttributeAuthKind].(string)
+		if strings.TrimSpace(existingKind) == "" {
+			if res := ojson.GetBytes(data.StorageJSON, coreauth.AttributeAuthKind); res.Type == ojson.String {
+				if storageKind := strings.TrimSpace(res.Str); storageKind != "" {
+					metadata[coreauth.AttributeAuthKind] = storageKind
+				}
+			}
+		}
+		if _, hasSIWC := metadata["use_siwc"]; !hasSIWC {
+			if res := ojson.GetBytes(data.StorageJSON, "use_siwc"); res.Exists() {
+				switch res.Type {
+				case ojson.True:
+					metadata["use_siwc"] = true
+				case ojson.False:
+					metadata["use_siwc"] = false
+				case ojson.Number:
+					metadata["use_siwc"] = res.Num
+				case ojson.String:
+					if trimmed := strings.TrimSpace(res.Str); trimmed != "" {
+						metadata["use_siwc"] = trimmed
+					}
+				}
+			}
+		}
+	}
 	attributes := cloneStringMap(data.Attributes)
 	if attributes == nil {
 		attributes = make(map[string]string)
 	}
+	attributes[coreauth.AttributePluginOwned] = "true"
 	if hint := authDataPortalHint(&data); hint != "" {
 		metadata["oauth_provider"] = hint
 		attributes["oauth_provider"] = hint
@@ -1385,7 +1429,7 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 		ProxyURL:         strings.TrimSpace(data.ProxyURL),
 		Disabled:         data.Disabled,
 		Status:           status,
-		Storage:          &pluginTokenStorage{provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: metadata},
+		Storage:          &pluginTokenStorage{provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: cloneAnyMap(metadata)},
 		Metadata:         metadata,
 		Attributes:       attributes,
 		CreatedAt:        now,

@@ -1861,6 +1861,18 @@ func setupGitRemoteRepository(t *testing.T, root, defaultBranch string, branches
 	if errInit != nil {
 		t.Fatalf("init bare remote: %v", errInit)
 	}
+	remoteConfig, errRemoteConfig := remoteRepo.Config()
+	if errRemoteConfig != nil {
+		t.Fatalf("get bare remote config: %v", errRemoteConfig)
+	}
+	// Native pushes into this remote run receive-pack, which may start detached
+	// auto-maintenance that repacks objects while go-git reads them. Git strips
+	// -c and GIT_CONFIG_* for local transports, so disable it in the remote.
+	remoteConfig.Raw.Section("receive").SetOption("autogc", "false")
+	remoteConfig.Raw.Section("maintenance").SetOption("auto", "false")
+	if errSetRemoteConfig := remoteRepo.SetConfig(remoteConfig); errSetRemoteConfig != nil {
+		t.Fatalf("disable bare remote auto maintenance: %v", errSetRemoteConfig)
+	}
 	if errClose := remoteRepo.Close(); errClose != nil {
 		t.Fatalf("close initialized bare remote: %v", errClose)
 	}
