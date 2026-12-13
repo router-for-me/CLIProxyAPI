@@ -184,10 +184,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	_ = doc.Delete("previous_response_id")
-	_ = doc.Delete("generate")
-	_ = doc.Delete("prompt_cache_retention")
-	_ = doc.Delete("safety_identifier")
-	_ = doc.Delete("stream_options")
+	normalizeCodexHTTPOptionsDoc(doc, false)
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
