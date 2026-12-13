@@ -88,7 +88,7 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 	}
 	if auth != nil && auth.AuthSourceKind() == coreauth.AuthSourceConfig && auth.Attributes != nil {
 		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex])); errIndex == nil {
-			if entry, ok := c.byIndex[index]; ok && openAICompatMatchesAuth(entry.compatName, entry.baseURL, compatName, auth) {
+			if entry, ok := c.byIndex[index]; ok && coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
 				return entry, true
 			}
 		}
@@ -98,7 +98,7 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 		return nil, false
 	}
 	if auth != nil && auth.Attributes != nil {
-		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !configBaseURLsEqual(entry.baseURL, attrBase) {
+		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
 			return nil, false
 		}
 	}

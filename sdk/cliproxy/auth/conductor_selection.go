@@ -755,7 +755,7 @@ func mergeOrSetModelState(auth *Auth, targetKey string, state *ModelState) {
 	auth.ModelStates[targetKey] = state.Clone()
 }
 
-func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, table *oauthModelAliasTable) {
+func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, table *OAuthModelAliasTable) {
 	if m == nil {
 		return
 	}
@@ -763,7 +763,7 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 		ctx = context.Background()
 	}
 	if table == nil {
-		table = &oauthModelAliasTable{}
+		table = &OAuthModelAliasTable{}
 	}
 
 	globalReg := registry.GetGlobalRegistry()
