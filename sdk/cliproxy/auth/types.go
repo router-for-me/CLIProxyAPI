@@ -18,7 +18,6 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
-
 	"github.com/gin-gonic/gin"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -74,7 +73,7 @@ type Auth struct {
 	Storage baseauth.TokenStorage `json:"-"`
 	// CopilotCatalog holds this account's discovered routes in memory only.
 	CopilotCatalog *copilot.Catalog `json:"-"`
-	// CodexRefreshPatch carries an immutable pending credential update, never configuration.
+	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.
 	Label string `json:"label,omitempty"`

@@ -1,13 +1,17 @@
 package codex
 
-import "reflect"
+import (
+	"reflect"
+	"sync/atomic"
+)
 
 var codexSIWCCredentialKeys = []string{
 	"access_token", "refresh_token", "id_token", "client_id", "device_id",
 	"expired", "expires_at", "earliest_refresh_at", "last_refresh", "scope", "scopes",
 }
 
-// CredentialRefreshPatch is an immutable, partition-specific refresh result.
+// CredentialRefreshPatch shares an immutable partition result and a separate
+// persistence acknowledgement across Auth clones.
 // Its original token identities (both in-memory and on-disk baselines) act as versions,
 // independent of timestamp precision.
 type CredentialRefreshPatch struct {
@@ -22,6 +26,8 @@ type CredentialRefreshPatch struct {
 	upstreamRefreshed    bool
 	outerErr             error
 	siwcErr              error
+	// Auth clones share the result, but may persist it independently.
+	persisted atomic.Bool
 }
 
 // NewCredentialRefreshPatch records only credential partitions actually refreshed.
@@ -140,6 +146,36 @@ func IsCodexCredentialKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// Pending reports whether a rotation still needs to reach the credential store.
+func (p *CredentialRefreshPatch) Pending() bool {
+	return (p.RefreshedOuter() || p.RefreshedSIWC()) && !p.persisted.Load()
+}
+
+// RecordPersistence acknowledges a successful write to all clones. If a
+// concurrent rotation won, only the saved snapshot has the authoritative data;
+// other clones must save or reload before attempting another rotation.
+func (p *CredentialRefreshPatch) RecordPersistence(saved map[string]any) {
+	if !p.Pending() {
+		return
+	}
+	outer, siwc := p.AppliedPartitions(saved)
+	if p.RefreshedOuter() && !outer || p.RefreshedSIWC() && !siwc {
+		return
+	}
+	p.persisted.Store(true)
+}
+
+// AppliedPartitions reports which acquired versions survived a merge, without
+// acknowledging persistence. A concurrent writer may have replaced just one.
+func (p *CredentialRefreshPatch) AppliedPartitions(saved map[string]any) (outer, siwc bool) {
+	if p == nil {
+		return false, false
+	}
+	nested, _ := saved["siwc"].(map[string]any)
+	return p.RefreshedOuter() && sameCredentialVersion(saved, p.outerAfter),
+		p.RefreshedSIWC() && sameCredentialVersion(nested, p.siwcAfter)
 }
 
 // RefreshedOuter reports whether p carries a refreshed outer Codex credential partition.
