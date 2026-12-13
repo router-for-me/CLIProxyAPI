@@ -399,11 +399,11 @@ func TestGitFastForwardRestoresPrunedParentsOnConfigFailure(t *testing.T) {
 
 	// The config CAS fails after the ordinary checkout updates have run.
 	nativeStoreGit(t, bdir, "rm", leaf)
-	writeSeedTestFile(t, b.ConfigPath(), "port: 8317\n# git-rollback-plaintext\n")
+	writeSeedTestFile(t, b.ConfigPath(), "port: [\n")
 	nativeStoreGit(t, bdir, "add", gitConfigPath)
-	nativeStoreGit(t, bdir, "commit", "-m", "Delete tracked directory and orphan config secret")
+	nativeStoreGit(t, bdir, "commit", "-m", "Delete tracked directory and break config syntax")
 	nativeStoreGit(t, bdir, "push", "origin", "master")
-	if errSync := a.EnsureRepository(); errSync == nil || !strings.Contains(errSync.Error(), "without its identifying setting") {
+	if errSync := a.EnsureRepository(); errSync == nil || !strings.Contains(errSync.Error(), "parse config document 1") {
 		t.Fatalf("fast-forward error = %v, want config CAS rejection", errSync)
 	}
 	after, errAfter := os.Stat(parent)
