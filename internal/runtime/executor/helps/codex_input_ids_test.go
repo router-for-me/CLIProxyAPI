@@ -457,3 +457,74 @@ func BenchmarkSanitizeCodexInputItemIDsLargeHistory(b *testing.B) {
 		benchmarkSanitizeCodexInputItemIDsOutput = SanitizeCodexInputItemIDs(body)
 	}
 }
+
+// Synthetic opaque replay IDs with a shared turn/call suffix. The rule is based on
+// the original item's ID length, not a particular provider, item type or prefix.
+var overlongUpstreamItems = []struct {
+	name string
+	item string
+	id   string
+}{
+	{"reasoning", `{"type":"reasoning","id":"%s","summary":[],"encrypted_content":"xai-opaque"}`,
+		"tco_00000000-0000-4000-8000-000000000001_call-00000000-0000-4000-8000-000000000002"},
+	{"custom_tool_call", `{"type":"custom_tool_call","id":"%s","call_id":"xs_call-1","name":"x_keyword_search","input":"{}"}`,
+		"ctc_00000000-0000-4000-8000-000000000001_call-00000000-0000-4000-8000-000000000002"},
+	{"web_search_call", `{"type":"web_search_call","id":"%s","status":"completed"}`,
+		"ws_00000000-0000-4000-8000-000000000001_call-00000000-0000-4000-8000-000000000002c"},
+	{"function_call", `{"type":"function_call","id":"%s","call_id":"call_1","name":"read","arguments":"{}"}`,
+		"fc_00000000-0000-4000-8000-000000000001_call-00000000-0000-4000-8000-000000000002c"},
+	{"message", `{"type":"message","id":"%s","role":"assistant"}`,
+		"msg_00000000-0000-4000-8000-000000000001_call-00000000-0000-4000-8000-000000000002"},
+}
+
+func overlongUpstreamBody(item, id string) []byte {
+	return []byte(`{"input":[` + fmt.Sprintf(item, id) +
+		`,{"type":"function_call","id":"call_2","call_id":"call_2","name":"read","arguments":"{}"}]}`)
+}
+
+func TestSanitizeCodexInputItemIDsWithCompatKeepsUpstreamIDsOverTheLimitVerbatim(t *testing.T) {
+	for _, tc := range overlongUpstreamItems {
+		t.Run(tc.name, func(t *testing.T) {
+			if len([]rune(tc.id)) <= codexInputItemIDLimit {
+				t.Fatalf("fixture ID is %d runes, want over %d", len([]rune(tc.id)), codexInputItemIDLimit)
+			}
+			body := overlongUpstreamBody(tc.item, tc.id)
+
+			got := SanitizeCodexInputItemIDsWithCompat(body, true)
+
+			items := ojson.GetBytes(got, "input").Array()
+			if len(items) != 2 || items[0].Raw != ojson.GetBytes(body, "input.0").Raw {
+				t.Fatalf("upstream item not kept verbatim: %s", got)
+			}
+			// IDs within the limit are normalized as before.
+			if actual := items[1].Get("id").String(); actual != "fc_call_2" {
+				t.Fatalf("short function_call ID = %q, want fc_call_2", actual)
+			}
+		})
+	}
+}
+
+func TestSanitizeCodexInputItemIDsWithoutCompatIsUnchanged(t *testing.T) {
+	for _, tc := range overlongUpstreamItems {
+		t.Run(tc.name, func(t *testing.T) {
+			body := overlongUpstreamBody(tc.item, tc.id)
+
+			got := SanitizeCodexInputItemIDsWithCompat(body, false)
+
+			if string(got) != string(SanitizeCodexInputItemIDs(body)) {
+				t.Fatalf("without compat the result differs from SanitizeCodexInputItemIDs:\n%s\n%s", got, SanitizeCodexInputItemIDs(body))
+			}
+			items := ojson.GetBytes(got, "input").Array()
+			if tc.name == "reasoning" {
+				if len(items) != 1 {
+					t.Fatalf("overlong encrypted reasoning not removed: %s", got)
+				}
+				return
+			}
+			actual := items[0].Get("id").String()
+			if len([]rune(actual)) != codexInputItemIDLimit || actual == tc.id {
+				t.Fatalf("ID = %q, want %q shortened to %d runes", actual, tc.id, codexInputItemIDLimit)
+			}
+		})
+	}
+}
