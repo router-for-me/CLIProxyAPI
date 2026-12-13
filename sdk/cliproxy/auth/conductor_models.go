@@ -919,50 +919,54 @@ func (m *Manager) applyAPIKeyModelAliasWithRouting(routing *apiKeyModelRoutingSn
 	return requestedModel
 }
 
+func isNonConfigSourceAuth(auth *Auth) bool {
+	return auth == nil || (auth.AuthSourceKind() != "" && auth.AuthSourceKind() != AuthSourceConfig)
+}
+
 func resolveGeminiAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.GeminiKey, auth)
 }
 
 func resolveInteractionsAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.InteractionsKey, auth)
 }
 
 func resolveClaudeAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.ClaudeKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.ClaudeKey, auth)
 }
 
 func resolveCodexAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.CodexKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.CodexKey, auth)
 }
 
 func resolveXAIAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.XAIKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.XAIKey, auth)
 }
 
 func resolveVertexAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.VertexCompatKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.VertexCompatAPIKey, auth)
 }
 
 func resolveMetaAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.MetaKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
 	return ResolveAPIKeyConfig(cfg.MetaKey, auth)
@@ -973,6 +977,11 @@ type apiKeyModelAliasTable map[string]map[string]string
 func resolveOpenAICompatConfigForAuth(cfg *internalconfig.Config, auth *Auth, providerKey, compatName string) *internalconfig.OpenAICompatibility {
 	if cfg == nil {
 		return nil
+	}
+	if auth != nil && auth.AuthKind() == AuthKindAPIKey {
+		if src := auth.AuthSourceKind(); src != "" && src != AuthSourceConfig {
+			return nil
+		}
 	}
 	return ResolveOpenAICompatConfig(cfg.OpenAICompatibility, auth, providerKey, compatName)
 }

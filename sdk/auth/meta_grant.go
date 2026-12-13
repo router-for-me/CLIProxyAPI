@@ -70,6 +70,9 @@ func RefreshMeta(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Aut
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	if strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeAuthKind]) == "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = cliproxyauth.AuthKindOAuth
+	}
 	auth.Attributes["base_url"] = baseURL
 	auth.Attributes["dca_token"] = dcaToken
 	auth.Attributes["api_key"] = minted.APIKey
@@ -147,8 +150,24 @@ func MetaCredentials(a *cliproxyauth.Auth) (baseURL, token string) {
 	return baseURL, token
 }
 
+func isMetaStaticAPIKeyAuth(a *cliproxyauth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	if cliproxyauth.IsConfigAPIKeyAuth(a) || cliproxyauth.IsExplicitAPIKeyAuth(a) {
+		return true
+	}
+	// Plugin credentials carrying a custom non-oauth auth_kind (e.g. "setup_token")
+	// alongside a static Attributes["api_key"] classify as API keys and must not
+	// mint DCA grants, while bare legacy Meta OAuth structs with minted api_key
+	// remain refreshable.
+	return a.AuthKind() == cliproxyauth.AuthKindAPIKey &&
+		a.Attributes != nil &&
+		strings.TrimSpace(a.Attributes[cliproxyauth.AttributeAuthKind]) != ""
+}
+
 func MetaDCAToken(a *cliproxyauth.Auth) string {
-	if a == nil || cliproxyauth.IsConfigAPIKeyAuth(a) {
+	if a == nil || isMetaStaticAPIKeyAuth(a) {
 		return ""
 	}
 	if a.Attributes != nil {

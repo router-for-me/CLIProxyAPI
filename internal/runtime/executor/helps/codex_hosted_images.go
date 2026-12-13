@@ -80,6 +80,9 @@ func resolveCodexKeyConfigForAuth(cfg *config.Config, auth *cliproxyauth.Auth) *
 	if cfg == nil || auth == nil || len(cfg.CodexKey) == 0 || auth.Attributes == nil {
 		return nil
 	}
+	if !cliproxyauth.IsConfigAPIKeyAuth(auth) && auth.AuthSourceKind() != "" {
+		return nil
+	}
 	attrKey := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeAPIKey])
 	attrBase := strings.TrimSpace(auth.Attributes["base_url"])
 	if attrKey == "" && attrBase == "" {

@@ -133,7 +133,7 @@ func (e *MetaExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 
 // ShouldPrepareRequestAuth reports true when a Meta auth has a DCA token but no usable API key.
 func (e *MetaExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
-	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+	if auth == nil || cliproxyauth.IsConfigAPIKeyAuth(auth) || cliproxyauth.IsExplicitAPIKeyAuth(auth) {
 		return false
 	}
 	_, token := metaCreds(auth)
@@ -174,6 +174,12 @@ func (e *MetaExecutor) ensureAuth(ctx context.Context, auth *cliproxyauth.Auth) 
 			return nil, statusErr{
 				code: http.StatusUnauthorized,
 				msg:  "meta executor: meta-api-key requires a valid API key (DCA tokens require OAuth storage)",
+			}
+		}
+		if cliproxyauth.IsExplicitAPIKeyAuth(auth) {
+			return nil, statusErr{
+				code: http.StatusUnauthorized,
+				msg:  "meta executor: api-key credential requires a valid API key (DCA tokens require OAuth storage)",
 			}
 		}
 		return nil, statusErr{

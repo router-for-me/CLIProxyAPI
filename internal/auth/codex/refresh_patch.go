@@ -2,7 +2,11 @@ package codex
 
 import (
 	"reflect"
+	"strconv"
+	"strings"
 	"sync/atomic"
+
+	"github.com/MoeForge/moego/json"
 )
 
 var codexSIWCCredentialKeys = []string{
@@ -15,17 +19,18 @@ var codexSIWCCredentialKeys = []string{
 // Its original token identities (both in-memory and on-disk baselines) act as versions,
 // independent of timestamp precision.
 type CredentialRefreshPatch struct {
-	outerBefore          map[string]any
-	outerDiskBefore      map[string]any
-	outerAfter           map[string]any
-	siwcBefore           map[string]any
-	siwcDiskBefore       map[string]any
-	siwcAfter            map[string]any
-	baselineOuterRefresh string
-	baselineSIWCRefresh  string
-	upstreamRefreshed    bool
-	outerErr             error
-	siwcErr              error
+	allowDiskAPIKeyMetadata bool
+	outerBefore             map[string]any
+	outerDiskBefore         map[string]any
+	outerAfter              map[string]any
+	siwcBefore              map[string]any
+	siwcDiskBefore          map[string]any
+	siwcAfter               map[string]any
+	baselineOuterRefresh    string
+	baselineSIWCRefresh     string
+	upstreamRefreshed       bool
+	outerErr                error
+	siwcErr                 error
 	// Auth clones share the result, but may persist it independently.
 	persisted atomic.Bool
 }
@@ -310,9 +315,66 @@ func (e *PartitionRefreshError) SIWCRefreshError() error {
 	return e.siwcErr
 }
 
+// IsAPIKeyOnlyMetadata reports whether a Codex credential metadata snapshot is
+// explicitly configured as API-key auth without Codex SIWC enabled.
+func IsAPIKeyOnlyMetadata(metadata map[string]any) bool {
+	if len(metadata) == 0 {
+		return false
+	}
+	if enabled, ok := parseCodexBoolAny(metadata["use_siwc"]); ok && enabled {
+		return false
+	}
+	rawKind, _ := metadata["auth_kind"].(string)
+	switch strings.ToLower(strings.TrimSpace(rawKind)) {
+	case "apikey", "api_key", "api-key":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCodexBoolAny(val any) (bool, bool) {
+	switch typed := val.(type) {
+	case bool:
+		return typed, true
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			return false, false
+		}
+		parsed, errParse := strconv.ParseBool(trimmed)
+		if errParse != nil {
+			return false, false
+		}
+		return parsed, true
+	case int:
+		return typed != 0, true
+	case int64:
+		return typed != 0, true
+	case float64:
+		return typed != 0, true
+	case json.Number:
+		parsed, errParse := typed.Int64()
+		if errParse != nil {
+			return false, false
+		}
+		return parsed != 0, true
+	default:
+		return false, false
+	}
+}
+
+// SetAllowDiskAPIKeyMetadata allows applying this patch onto disk files whose raw
+// metadata still contains auth_kind=apikey when a plugin explicitly overrode it to oauth.
+func (p *CredentialRefreshPatch) SetAllowDiskAPIKeyMetadata(allow bool) {
+	if p != nil {
+		p.allowDiskAPIKeyMetadata = allow
+	}
+}
+
 // CanApplyTo reports whether at least one refreshed partition in p still matches disk's version.
 func (p *CredentialRefreshPatch) CanApplyTo(disk map[string]any) bool {
-	if p == nil {
+	if p == nil || (!p.allowDiskAPIKeyMetadata && IsAPIKeyOnlyMetadata(disk)) {
 		return false
 	}
 	if p.outerAfter != nil {
@@ -335,6 +397,9 @@ func (p *CredentialRefreshPatch) Apply(disk map[string]any) map[string]any {
 	merged := cloneStringAnyMap(disk)
 	if merged == nil {
 		merged = make(map[string]any)
+	}
+	if p == nil || (!p.allowDiskAPIKeyMetadata && IsAPIKeyOnlyMetadata(disk)) {
+		return merged
 	}
 	if p.outerAfter != nil {
 		if ok, base := matchesBaselineOrAfter(disk, p.outerBefore, p.outerDiskBefore, p.outerAfter); ok {

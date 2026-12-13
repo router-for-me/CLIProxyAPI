@@ -432,6 +432,9 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	if auth == nil {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support AICode OAuth exchange", credentialScoped: true}
+	}
 	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
 		return "", statusErr{
 			code:               http.StatusForbidden,
@@ -836,7 +839,10 @@ func antigravityRequestPolicy(cfgs []*config.Config) cliproxyauth.RefreshPolicy 
 }
 
 func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
-	return auth != nil && !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
+	if auth == nil || auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return false
+	}
+	return !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -921,6 +927,13 @@ func (e *AntigravityExecutor) ensureAccessTokenWithOptions(ctx context.Context, 
 		return "", nil, false, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}
 	if !antigravityNeedsAccessTokenRefresh(auth, e.cfg) {
+		if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+			accessToken := cliproxyauth.AntigravityAccessToken(auth)
+			if accessToken == "" {
+				return "", nil, false, statusErr{code: http.StatusUnauthorized, msg: "missing access token", credentialScoped: true}
+			}
+			return accessToken, nil, false, nil
+		}
 		accessToken := metaStringValue(auth.Metadata, "access_token")
 		if discoverProject {
 			e.maybeRefreshAntigravityCreditsHint(ctx, auth, accessToken)
@@ -1070,7 +1083,7 @@ func isAntigravity401UnsafeUnclassified(contentType string, body []byte, truncat
 }
 
 func (e *AntigravityExecutor) shouldAttemptAntigravity401RefreshRetry(ctx context.Context, auth *cliproxyauth.Auth, contentType string, body []byte, truncated bool) bool {
-	if auth == nil || (ctx != nil && ctx.Err() != nil) {
+	if auth == nil || auth.AuthKind() == cliproxyauth.AuthKindAPIKey || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 	if isAntigravity401UnsafeUnclassified(contentType, body, truncated) {
@@ -1139,6 +1152,9 @@ func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Cont
 	cliproxyauth.LockAntigravityRequestCredential(ctx)
 	if auth == nil {
 		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
+	}
+	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
+		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support token refresh", credentialScoped: true}
 	}
 	rejectedToken = strings.TrimSpace(rejectedToken)
 	if usingAICode {

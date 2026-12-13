@@ -552,7 +552,36 @@ func authRefreshToken(auth *Auth) string {
 	return authMetadataString(auth, "refreshToken")
 }
 
+func authDisallowsRefresh(auth *Auth) bool {
+	if auth == nil {
+		return true
+	}
+	if IsCodexUseSIWC(auth) {
+		return false
+	}
+	if explicitAuthKind(auth) == AuthKindAPIKey {
+		return true
+	}
+	if auth.AuthKind() == AuthKindAPIKey {
+		sourceKind := auth.AuthSourceKind()
+		if sourceKind == AuthSourceFile || sourceKind == AuthSourceConfig {
+			return true
+		}
+		if auth.Attributes != nil {
+			if strings.TrimSpace(auth.Attributes[AttributeSourceBackend]) == AuthSourceFile ||
+				strings.TrimSpace(auth.Attributes[AttributePath]) != "" ||
+				strings.TrimSpace(auth.Attributes[AttributeAuthKind]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func authHasRefreshCredential(auth *Auth) bool {
+	if authDisallowsRefresh(auth) {
+		return false
+	}
 	if authMetadataString(auth, "refresh_token") != "" {
 		return true
 	}
@@ -579,6 +608,9 @@ func CredentialsChanged(existing, incoming *Auth) bool {
 	existingUseSIWC, existingHasUseSIWC := parseBoolAny(existing.Metadata["use_siwc"])
 	incomingUseSIWC, incomingHasUseSIWC := parseBoolAny(incoming.Metadata["use_siwc"])
 	if existingHasUseSIWC != incomingHasUseSIWC || existingUseSIWC != incomingUseSIWC {
+		return true
+	}
+	if existing.AuthKind() != incoming.AuthKind() || explicitAuthKind(existing) != explicitAuthKind(incoming) {
 		return true
 	}
 	return false
@@ -728,6 +760,38 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	}
 	if now.IsZero() {
 		now = time.Now()
+	}
+	// Switching a credential into a non-refreshable classification (such as explicit
+	// API key) invalidates stale OAuth renewal failure/sign-in state from prior runs.
+	if mode != updateModeRefresh && authDisallowsRefresh(updated) {
+		updated.RequiresSignIn = false
+		updated.RefreshError = nil
+		updated.RejectedRefreshToken = ""
+		updated.RejectedSIWCRefreshToken = ""
+		updated.RenewalWarnedRefreshToken = ""
+		updated.RenewalEventAt = time.Time{}
+		updated.NextRefreshAfter = time.Time{}
+		updated.RenewalVerified = false
+		updated.LastRenewalVerifiedAt = time.Time{}
+		if existing == nil || !authDisallowsRefresh(existing) || secretGrantChanged(existing, updated) {
+			updated.AdoptedAt = now
+			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
+			updated.InferenceVerified = false
+			updated.LastInferenceVerifiedAt = time.Time{}
+		} else {
+			updated.AdoptedAt = existing.AdoptedAt
+			if updated.AdoptedAt.IsZero() {
+				updated.AdoptedAt = now
+			}
+			if existing.AdoptedGrantHash != "" {
+				updated.AdoptedGrantHash = existing.AdoptedGrantHash
+			} else {
+				updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
+			}
+			updated.InferenceVerified = existing.InferenceVerified
+			updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+		}
+		return
 	}
 	patch := updated.CodexRefreshPatch
 	unchangedRefresh := existing != nil && patch != nil && !patch.UpstreamRefreshed() &&
@@ -1061,7 +1125,7 @@ func devinActiveModelQuotaNextRecoverAt(a *Auth, now time.Time) (time.Time, bool
 // never be detected. It is scoped strictly to the exhausted state; healthy
 // credentials are unaffected.
 func DevinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
-	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") || authDisallowsRefresh(a) {
 		return time.Time{}, false
 	}
 	var recoverAt time.Time
@@ -2009,6 +2073,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if bulk, _ := ctx.Value(bulkForceRefreshContextKey{}).(bool); bulk && m.shouldSkipAntigravityBulkRefresh(auth) {
 		return nil, errBulkRefreshAntigravityPaused
 	}
+	if authDisallowsRefresh(auth) {
+		return nil, errors.New("auth does not support token refresh")
+	}
 	if exec == nil {
 		return nil, errors.New("auth or executor not found")
 	}
@@ -2232,7 +2299,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		retryAfter := now.Add(backoff)
 		m.mu.Lock()
-		if current := m.auths[id]; current != nil {
+		if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && !authDisallowsRefresh(current) {
 			pendingJob := m.refreshJobs[id]
 			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
 			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
@@ -2477,7 +2544,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	var schedulerSnapshot *Auth
 	m.mu.Lock()
 	if current := m.auths[id]; current != nil {
-		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current) {
+		if current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current) || authDisallowsRefresh(current) {
 			m.mu.Unlock()
 			if credentialVersion != 0 {
 				return errVerifyCredentialSuperseded
@@ -2956,7 +3023,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !authDisallowsRefresh(auth) && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}

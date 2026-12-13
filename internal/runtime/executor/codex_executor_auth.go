@@ -197,6 +197,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 	explicitUnscheduled := !initial.Outer && !initial.SIWC && !initial.RejectedOuter && !initial.RejectedSIWC
 
 	diskRotatedOuter := false
+	pluginOverrodeDiskAPIKey := codexPluginOverrodeDiskAPIKey(auth)
 	diskRotatedSIWC := false
 	var diskBaseline map[string]any
 	if diskPath != "" {
@@ -207,6 +208,9 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		var diskMap map[string]any
 		if errUnmarshal := json.Unmarshal(existingBytes, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
 			return nil, fmt.Errorf("codex executor: invalid credential JSON in %s: %w", diskPath, errUnmarshal)
+		}
+		if !pluginOverrodeDiskAPIKey && codexauth.IsAPIKeyOnlyMetadata(diskMap) {
+			return nil, fmt.Errorf("codex executor: credential %s is configured as api_key auth", diskPath)
 		}
 		diskBaseline = cloneSIWCMap(diskMap)
 		if siwcSub, okSub := diskMap["siwc"].(map[string]any); okSub {
@@ -285,6 +289,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		// A skipped refresh must not verify renewal or clear access-token rejection.
 		patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, diskRotatedOuter, diskRotatedSIWC)
 		patch.SetUpstreamRefreshed(false)
+		patch.SetAllowDiskAPIKeyMetadata(pluginOverrodeDiskAPIKey)
 		auth.CodexRefreshPatch = patch
 		if storage, ok := auth.Storage.(*codexauth.CodexTokenStorage); ok && storage != nil {
 			clonedStorage := *storage
@@ -402,6 +407,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 	patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, outerRefreshed || diskRotatedOuter, siwcRefreshed || diskRotatedSIWC)
 	patch.SetUpstreamRefreshed(outerRefreshed || siwcRefreshed)
 	patch.SetPartitionErrors(outerErr, siwcErr)
+	patch.SetAllowDiskAPIKeyMetadata(pluginOverrodeDiskAPIKey)
 	auth.CodexRefreshPatch = patch
 	if storage, ok := auth.Storage.(*codexauth.CodexTokenStorage); ok && storage != nil {
 		clonedStorage := *storage
@@ -417,6 +423,9 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		if errUnmarshal := json.Unmarshal(latestBytes, &latestDisk); errUnmarshal != nil || len(latestDisk) == 0 {
 			return auth, fmt.Errorf("codex executor: invalid credential JSON in %s before write: %w", diskPath, errUnmarshal)
 		}
+		if !pluginOverrodeDiskAPIKey && codexauth.IsAPIKeyOnlyMetadata(latestDisk) {
+			return nil, fmt.Errorf("codex executor: credential %s switched to api_key auth during refresh", diskPath)
+		}
 		mergedDisk := patch.Apply(latestDisk)
 		if errWrite := codexauth.WriteJSONFileAtomic(diskPath, mergedDisk); errWrite != nil {
 			return auth, fmt.Errorf("codex executor: persist refreshed credentials to %s: %w", diskPath, errWrite)
@@ -427,6 +436,16 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		log.Debug("SIWC token renewal completed")
 	}
 	return auth, nil
+}
+
+func codexPluginOverrodeDiskAPIKey(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindOAuth {
+		return false
+	}
+	if codexauth.IsAPIKeyOnlyMetadata(auth.Metadata) {
+		return true
+	}
+	return auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes["plugin_oauth_override"]), "true")
 }
 
 func codexCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {
@@ -467,6 +486,9 @@ func (e *CodexExecutor) resolveCodexConfig(auth *cliproxyauth.Auth) *config.Code
 
 func resolveCodexKeyConfig(cfg *config.Config, auth *cliproxyauth.Auth) *config.CodexKey {
 	if auth == nil || cfg == nil {
+		return nil
+	}
+	if !cliproxyauth.IsConfigAPIKeyAuth(auth) && auth.AuthSourceKind() != "" {
 		return nil
 	}
 	var attrKey, attrBase string
