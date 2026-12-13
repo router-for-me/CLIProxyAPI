@@ -5,27 +5,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -412,10 +409,11 @@ func antigravityAuthIndex(auth *cliproxyauth.Auth) string {
 // back to observedAccessTokenSHA256 verification instead of sending a locally
 // synthesized grant that cannot match Home's full refresh-token grant.
 func antigravityHomeGrantScope(auth *cliproxyauth.Auth) string {
-	if !antigravityHasValidSignatureGrant(auth) {
+	grant := auth.AntigravitySignatureGrant("")
+	if !grant.Retained {
 		return ""
 	}
-	return strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey))
+	return grant.Identity
 }
 
 func (e *AntigravityExecutor) ensureAICodeAccessToken(ctx context.Context, auth *cliproxyauth.Auth) (string, error) {
@@ -529,8 +527,8 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 				if errExchange != nil {
 					return nil, errExchange
 				}
-				if !tokenResp.requestedAt.IsZero() {
-					reqStart = tokenResp.requestedAt
+				if !tokenResp.RequestedAt.IsZero() {
+					reqStart = tokenResp.RequestedAt
 				}
 				token = strings.TrimSpace(tokenResp.AccessToken)
 				expiresIn = tokenResp.ExpiresIn
@@ -668,12 +666,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	if len(flagSets) > 0 {
 		flags = flagSets[0]
 	}
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
-	form.Set("client_id", antigravityClientID)
-	form.Set("client_secret", antigravityClientSecret)
-	form.Set("scope", antigravity.AICodeScope)
+	form := sdkauth.AntigravityAICodeGrantForm(refreshToken)
 
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, antigravity.TokenEndpoint, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -734,7 +727,7 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	if errGrant != nil {
 		return nil, statusErr{code: http.StatusBadGateway, msg: errGrant.Error(), credentialScoped: true}
 	}
-	return &antigravityTokenRefreshData{AccessToken: token, ExpiresIn: expiresIn, requestedAt: reqStart}, nil
+	return &antigravityTokenRefreshData{AccessToken: token, ExpiresIn: expiresIn, RequestedAt: reqStart}, nil
 }
 
 func isAntigravityAICodeScopeMissingError(err error) bool {
@@ -835,26 +828,15 @@ func (e *AntigravityExecutor) ShouldPrepareHomePluginRequestAuth(auth *cliproxya
 	return e.ShouldPrepareRequestAuth(auth) || (e.cfg != nil && e.cfg.Home.Enabled && antigravityNeedsAccessTokenRefresh(auth, e.cfg))
 }
 
-func antigravityTokenRefreshWindow(cfgs ...*config.Config) time.Duration {
-	window := antigravityRequestTokenSafetyWindow
-	if len(cfgs) > 0 && cfgs[0] != nil {
-		if d, errParse := time.ParseDuration(cfgs[0].Antigravity.RefreshLead); errParse == nil && d > 0 {
-			window = d
-		}
+func antigravityRequestPolicy(cfgs []*config.Config) cliproxyauth.RefreshPolicy {
+	if len(cfgs) != 0 {
+		return cliproxyauth.RefreshPolicyForConfig(cfgs[0])
 	}
-	return window
+	return cliproxyauth.RefreshPolicy{}
 }
 
 func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config.Config) bool {
-	if auth == nil {
-		return false
-	}
-	accessToken := metaStringValue(auth.Metadata, "access_token")
-	if accessToken == "" {
-		return true
-	}
-	expiry, _ := auth.ExpirationTime()
-	return !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(cfgs...)))
+	return auth != nil && !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
 }
 
 // detachedAntigravityCredentialContext preserves non-cancellation context
@@ -897,14 +879,14 @@ func (e *AntigravityExecutor) PrepareRequestAuth(ctx context.Context, auth *clip
 
 	projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(ctx, updated, token)
 	if errProject != nil {
-		var upstreamErr *antigravity.HTTPStatusError
-		if errors.As(errProject, &upstreamErr) {
-			cliproxyauth.ReportHomeAuthPreparationFailure(ctx, updated, upstreamErr.StatusCode(), upstreamErr.ResponseBody())
-		}
 		if ctx != nil && ctx.Err() != nil && antigravityStatusCodeFromError(errProject) == 0 {
 			return nil, errProject
 		}
 		preparedErr := prepareAntigravityProjectIDError(errProject)
+		var upstreamErr *antigravity.HTTPStatusError
+		if errors.As(errProject, &upstreamErr) {
+			cliproxyauth.ReportHomeAuthPreparationError(ctx, updated, preparedErr, e.cfg)
+		}
 		if preparedErr.tosViolation {
 			closeAntigravityAuthIdleTransports(updated)
 			e.applyAntigravityTOSState(e.cfg, updated, antigravityResponseBodyFromError(errProject))
@@ -1299,27 +1281,7 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 	if !ok || tokenResp == nil {
 		return auth, fmt.Errorf("antigravity token refresh failed: invalid single-flight result")
 	}
-	accessToken := strings.TrimSpace(tokenResp.AccessToken)
-	if accessToken == "" {
-		return auth, statusErr{
-			code:             http.StatusUnauthorized,
-			msg:              "antigravity token refresh returned empty access_token",
-			credentialScoped: true,
-		}
-	}
-	expiresIn := tokenResp.ExpiresIn
-	if expiresIn <= 0 {
-		return auth, statusErr{
-			code:             http.StatusUnauthorized,
-			msg:              "antigravity token refresh returned non-positive expires_in",
-			credentialScoped: true,
-		}
-	}
-	if expiresIn > antigravityAICodeMaxExpiresInSeconds {
-		expiresIn = antigravityAICodeMaxExpiresInSeconds
-	}
-	rotatedRefreshToken := strings.TrimSpace(tokenResp.RefreshToken)
-
+	accessToken := tokenResp.AccessToken
 	// Clear any cached downscoped aicode token under both the pre-refresh and
 	// post-refresh grant keys so a broad OAuth refresh cannot leave a stale
 	// aicode token cached under an unchanged refresh_token.
@@ -1328,22 +1290,11 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 		auth.Metadata = make(map[string]any)
 	}
 	beforeRefresh := auth.Clone()
-	grantIdentity := prepareAntigravitySignatureGrantForRefresh(auth)
-	auth.Metadata["access_token"] = accessToken
-	if rotatedRefreshToken != "" {
-		auth.Metadata["refresh_token"] = rotatedRefreshToken
-	}
-	finalizeAntigravitySignatureGrantAfterRefresh(auth, grantIdentity)
+	grant := auth.AntigravitySignatureGrant("")
+	sdkauth.ApplyAntigravityGrant(auth.Metadata, tokenResp)
+	auth.BindAntigravitySignatureGrant(grant.Identity, "")
 	cliproxyauth.RecordAntigravityOAuthRefresh(beforeRefresh, auth)
 	e.invalidateAICodeAccessToken(auth, "")
-	auth.Metadata["expires_in"] = expiresIn
-	mintedAt := tokenResp.requestedAt
-	if mintedAt.IsZero() {
-		mintedAt = antigravityNow()
-	}
-	auth.Metadata["timestamp"] = mintedAt.UnixMilli()
-	auth.Metadata["expired"] = mintedAt.Add(time.Duration(expiresIn) * time.Second).Format(time.RFC3339)
-	auth.Metadata["type"] = antigravityAuthType
 	if discoverProject && !isAntigravityAuthDisabled(auth) {
 		if errProject := e.ensureAntigravityProjectID(ctx, auth, accessToken); errProject != nil {
 			log.Warnf("antigravity executor: ensure project id failed: %v", errProject)
@@ -1351,38 +1302,6 @@ func (e *AntigravityExecutor) refreshTokenWithOptions(ctx context.Context, auth 
 		e.queueAntigravityCreditsRefresh(ctx, auth, accessToken, 0)
 	}
 	return auth, nil
-}
-
-func prepareAntigravitySignatureGrantForRefresh(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	grantIdentity := antigravitySignatureGrantIdentity(auth)
-	if !antigravityHasValidSignatureGrant(auth) {
-		delete(auth.Metadata, antigravitySignatureGrantScopeMetadataKey)
-		delete(auth.Metadata, antigravitySignatureGrantHomeBindingMetadataKey)
-	} else if grantIdentity != "" {
-		auth.Metadata[antigravitySignatureGrantScopeMetadataKey] = grantIdentity
-	}
-	return grantIdentity
-}
-
-func finalizeAntigravitySignatureGrantAfterRefresh(auth *cliproxyauth.Auth, grantIdentity string) {
-	if auth == nil {
-		return
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	binding := antigravitySignatureGrantBinding(auth)
-	if retained := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey)); retained != "" {
-		auth.Metadata[antigravitySignatureGrantBindingMetadataKey] = binding
-		return
-	}
-	if grantIdentity != "" {
-		auth.Metadata[antigravitySignatureGrantScopeMetadataKey] = grantIdentity
-		auth.Metadata[antigravitySignatureGrantBindingMetadataKey] = binding
-	}
 }
 
 // verifyAntigravityHomeRefreshContinuity ensures a Home refresh result still
@@ -1431,84 +1350,14 @@ func verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSH
 }
 
 func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*antigravityTokenRefreshData, error) {
-	form := url.Values{}
-	form.Set("client_id", antigravityClientID)
-	form.Set("client_secret", antigravityClientSecret)
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", refreshToken)
-
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
-	if errReq != nil {
-		return nil, errReq
-	}
-	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	// Leave User-Agent unset so net/http emits Go-http-client/2.0 on HTTP/2
-	// and Go-http-client/1.1 on HTTP/1.1, matching the negotiated wire protocol.
-
-	httpClient, cleanup := newAntigravityOAuthHTTPClient(ctx, e.cfg, auth, 0)
+	client, cleanup := newAntigravityOAuthHTTPClient(ctx, e.cfg, auth, 0)
 	defer cleanup()
-	reqStart := antigravityNow()
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "oauth_refresh").Do(httpReq)
-	if errDo != nil {
-		return nil, errDo
+	grant, err := sdkauth.ExchangeAntigravityGrant(ctx, helps.WithAntigravityHTTPClientTrace(client, auth, "oauth_refresh"), refreshToken, antigravityNow)
+	var upstream *sdkauth.AntigravityGrantError
+	if errors.As(err, &upstream) {
+		return nil, newAntigravityOAuthStatusErr(upstream.Status, upstream.Header, upstream.Body, upstream.Error())
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity executor: close response body error: %v", errClose)
-		}
-	}()
-
-	bodyBytes, errRead := io.ReadAll(io.LimitReader(httpResp.Body, antigravityOAuthTokenMaxResponseBytes+1))
-	if errRead != nil {
-		return nil, errRead
-	}
-	if len(bodyBytes) > antigravityOAuthTokenMaxResponseBytes {
-		return nil, statusErr{
-			code:             http.StatusBadGateway,
-			msg:              "antigravity token refresh response exceeded size limit",
-			credentialScoped: true,
-		}
-	}
-
-	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-		// Token refresh failures are credential-scoped unless a request-terminal
-		// policy detail overrides scope; classify raw bounded policy metadata
-		// before building the strictly allowlisted and redacted public message.
-		fallbackMsg := fmt.Sprintf("antigravity token refresh failed with status %d", httpResp.StatusCode)
-		return nil, newAntigravityOAuthStatusErr(httpResp.StatusCode, httpResp.Header, bodyBytes, fallbackMsg)
-	}
-
-	if rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(bodyBytes); hasRPC {
-		mappedCode := antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
-		return nil, newAntigravityOAuthStatusErr(mappedCode, httpResp.Header, bodyBytes, "antigravity token refresh returned in-band error")
-	}
-
-	var tokenResp antigravityTokenRefreshData
-	if errUnmarshal := json.Unmarshal(bodyBytes, &tokenResp); errUnmarshal != nil {
-		return nil, errUnmarshal
-	}
-	tokenResp.AccessToken = strings.TrimSpace(tokenResp.AccessToken)
-	if tokenResp.AccessToken == "" {
-		return nil, statusErr{
-			code:             http.StatusBadGateway,
-			msg:              "antigravity token refresh returned empty access_token",
-			credentialScoped: true,
-		}
-	}
-	if tokenResp.ExpiresIn <= 0 {
-		return nil, statusErr{
-			code:             http.StatusBadGateway,
-			msg:              "antigravity token refresh returned non-positive expires_in",
-			credentialScoped: true,
-		}
-	}
-	if tokenResp.ExpiresIn > antigravityAICodeMaxExpiresInSeconds {
-		tokenResp.ExpiresIn = antigravityAICodeMaxExpiresInSeconds
-	}
-	tokenResp.RefreshToken = strings.TrimSpace(tokenResp.RefreshToken)
-	tokenResp.requestedAt = reqStart
-
-	return &tokenResp, nil
+	return grant, err
 }
 
 // newAntigravityOAuthStatusErr extracts internal Antigravity policy
@@ -1603,49 +1452,13 @@ func antigravityBodyHasNonValidationStrictDenial(body []byte) bool {
 // Any resolved *http.Transport is cloned with HTTP/2 disabled, ALPN omitted,
 // and MaxIdleConnsPerHost=-1 so distinct credentials never share a TCP/TLS
 // connection and one-off refreshes do not retain idle sockets.
-func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client, cleanup func()) {
-	cleanup = func() {}
-	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
-
+func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (*http.Client, func()) {
 	client := helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, timeout)
-	var base *http.Transport
-	if client.Transport != nil {
-		transport, ok := client.Transport.(*http.Transport)
-		if !ok {
-			// A custom non-*http.Transport RoundTripper owns its own protocol behavior.
-			return client, cleanup
-		}
-		base = transport
+	if client.Transport == nil && antigravityBaseTransport != nil && antigravityBaseTransport != antigravityInitialBaseTransport {
+		client.Transport = antigravityBaseTransport
 	}
-	if base == nil {
-		if antigravityBaseTransport != nil && antigravityBaseTransport != antigravityInitialBaseTransport {
-			base = antigravityBaseTransport
-		} else if defaultTransport, okDefault := http.DefaultTransport.(*http.Transport); okDefault && defaultTransport != nil {
-			base = defaultTransport
-		} else if http.DefaultTransport != nil && !okDefault {
-			// Preserve a custom non-*http.Transport installed on http.DefaultTransport.
-			client.Transport = nil
-			return client, cleanup
-		}
-	}
-
-	var owned *http.Transport
-	if base != nil {
-		owned = cloneTransportWithHTTP11(base)
-	} else {
-		var protocols http.Protocols
-		protocols.SetHTTP1(true)
-		owned = &http.Transport{
-			Protocols:         &protocols,
-			ForceAttemptHTTP2: false,
-			TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
-			TLSClientConfig:   &tls.Config{NextProtos: nil},
-		}
-	}
-	owned.MaxIdleConnsPerHost = -1
-	client.Transport = owned
-	cleanup = owned.CloseIdleConnections
-	return client, cleanup
+	isolated, cleanup := sdkauth.AntigravityOAuthClient(client)
+	return httptransport.Decorate(ctx, isolated), cleanup
 }
 
 // newAntigravityProjectDiscoveryHTTPClient clones the credential's HTTP/1.1
@@ -1791,14 +1604,14 @@ func (e *AntigravityExecutor) discoverProjectIDForV1Internal(ctx context.Context
 		}
 		projectID, paidTierID, errProject := e.fetchAntigravityProjectIDWithTier(callCtx, auth, accessToken)
 		if errProject != nil {
-			var upstreamErr *antigravity.HTTPStatusError
-			if errors.As(errProject, &upstreamErr) {
-				cliproxyauth.ReportHomeAuthPreparationFailure(callCtx, auth, upstreamErr.StatusCode(), upstreamErr.ResponseBody())
-			}
 			if callCtx != nil && callCtx.Err() != nil && antigravityStatusCodeFromError(errProject) == 0 {
 				return "", errProject
 			}
 			preparedErr := prepareAntigravityProjectIDError(errProject)
+			var upstreamErr *antigravity.HTTPStatusError
+			if errors.As(errProject, &upstreamErr) {
+				cliproxyauth.ReportHomeAuthPreparationError(callCtx, auth, preparedErr, e.cfg)
+			}
 			if preparedErr.tosViolation {
 				closeAntigravityAuthIdleTransports(auth)
 				e.applyAntigravityTOSState(e.cfg, auth, antigravityResponseBodyFromError(errProject))

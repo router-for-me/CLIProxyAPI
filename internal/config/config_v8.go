@@ -381,7 +381,7 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 	}
 	for _, family := range v8KeyFamilies {
 		if groups := yamlPath(node, "api-keys."+family.current); groups != nil {
-			keys, err := expandV8Groups(groups, family.current)
+			keys, err := ExpandV8Groups(groups, family.current)
 			if err != nil {
 				return nil, err
 			}
@@ -400,7 +400,8 @@ var sharedKeyFields = map[string]bool{
 	"connection-pool": true,
 }
 
-func isAllowedV8GroupField(provider, field string) bool {
+// IsAllowedV8GroupField identifies inheritable provider defaults.
+func IsAllowedV8GroupField(provider, field string) bool {
 	if sharedKeyFields[field] {
 		return true
 	}
@@ -413,7 +414,8 @@ func isAllowedV8GroupField(provider, field string) bool {
 	return provider == "codex" && field == "disable-image-generation"
 }
 
-func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
+// ExpandV8Groups validates credential groups and merges key overrides.
+func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 	if groups.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("api-keys.%s must be a list", provider)
 	}
@@ -451,7 +453,7 @@ func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 		}
 		for i := 0; i < len(group.Content); i += 2 {
 			field := group.Content[i].Value
-			if field != "name" && field != "base-url" && field != "keys" && !isAllowedV8GroupField(provider, field) {
+			if field != "name" && field != "base-url" && field != "keys" && !IsAllowedV8GroupField(provider, field) {
 				return nil, fmt.Errorf("api-keys.%s: unsupported group field %s", provider, field)
 			}
 		}
@@ -465,7 +467,7 @@ func expandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 			item := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 			for i := 0; i < len(group.Content); i += 2 {
 				field := group.Content[i].Value
-				if field == "base-url" || isAllowedV8GroupField(provider, field) {
+				if field == "base-url" || IsAllowedV8GroupField(provider, field) {
 					setYAMLPath(item, field, group.Content[i+1])
 				}
 			}
@@ -512,9 +514,9 @@ func mergeConnectionPoolNode(base, override *yaml.Node) *yaml.Node {
 	return merged
 }
 
-// groupLegacyKeys deliberately keeps one group per legacy entry: equal endpoints
+// GroupLegacyKeys deliberately keeps one group per legacy entry: equal endpoints
 // do not imply equal routing, headers, models, or credential policies.
-func groupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
+func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 	out := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 	for index, entry := range keys.Content {
 		group := deepCopyNode(entry)
@@ -531,7 +533,7 @@ func groupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 			key := deepCopyNode(entry)
 			for i := 0; i < len(entry.Content); i += 2 {
 				field := entry.Content[i].Value
-				if field == "base-url" || isAllowedV8GroupField(provider, field) {
+				if field == "base-url" || IsAllowedV8GroupField(provider, field) {
 					setYAMLPath(group, field, entry.Content[i+1])
 					deleteYAMLPath(key, field)
 				}
@@ -672,7 +674,7 @@ func normalizeConfigLayout(data []byte, migrate bool, originalSecrets map[string
 			if !migrate {
 				continue
 			}
-			setYAMLPath(root, path, groupLegacyKeys(old, family.current))
+			setYAMLPath(root, path, GroupLegacyKeys(old, family.current))
 		}
 		deleteYAMLPath(root, family.old)
 		changed = true
@@ -1124,7 +1126,7 @@ func restoreV8Layout(root, layout *yaml.Node, original []byte, generated *yaml.N
 			if keys == nil {
 				keys = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 			}
-			groups = groupLegacyKeys(keys, family.current)
+			groups = GroupLegacyKeys(keys, family.current)
 		}
 		deleteYAMLPath(root, family.old)
 		setYAMLPath(root, "api-keys."+family.current, groups)

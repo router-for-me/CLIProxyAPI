@@ -236,6 +236,10 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 }
 
 func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func()) (*Auth, error) {
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
+	}
 	now := time.Now()
 	if auth.Generation == 0 {
 		auth.Generation = 1
@@ -257,7 +261,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.devinModelLevelCoolingEnabled() {
-		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
+		cooldownStateChanged = RescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	auth.EnsureIndex()
 	m.mu.Lock()
@@ -557,6 +561,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			NormalizeCredentialMetadata(auth.Metadata)
 		}
 	}
+	auth.localModelManager = nil
+	if m.usesPublishedModelRoutes(auth) {
+		auth.localModelManager = m
+	}
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
 		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", auth.ID, auth.RegistrationEpoch, m.authEpochs[auth.ID])
@@ -731,7 +739,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// A refresh that confirms quota restoration (issue #6690) releases the
 		// credential-wide cooldown early; otherwise the active credential
 		// quota below is preserved exactly as before.
-		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
+		devinQuotaRestored := mode == updateModeRefresh && ApplyDevinQuotaRestoration(auth, existing, now)
 		if devinQuotaRestored {
 			cooldownStateChanged = true
 		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
@@ -829,7 +837,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else if m.cooldownDisabledForAuth(auth) {
 		cooldownStateChanged = clearDisabledCooldownStateForAuth(auth, now) || cooldownStateChanged
 	} else if m.devinModelLevelCoolingEnabled() {
-		cooldownStateChanged = rescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
+		cooldownStateChanged = RescopeDevinCredentialQuotaForModelCooling(auth, now) || cooldownStateChanged
 	}
 	if existing.Metadata != nil && AntigravityAuthGrantFingerprint(existing) == AntigravityAuthGrantFingerprint(auth) {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {
@@ -1269,6 +1277,10 @@ func (m *Manager) Load(ctx context.Context) error {
 			continue
 		}
 		auth.EnsureIndex()
+		auth.localModelManager = nil
+		if m.usesPublishedModelRoutes(auth) {
+			auth.localModelManager = m
+		}
 		_ = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false)
 		seedInitialForceCooldownDeadlines(auth)
 		if len(auth.ModelStates) > 0 {

@@ -706,7 +706,7 @@ func (m *Manager) retainedHomeSessionSelection(ctx context.Context, opts cliprox
 }
 
 func (m *Manager) predictedHomeConcurrencyModel(auth *Auth, routeModel string) (string, bool) {
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequested(auth, requestedModel)
 	upstreamModel := executionAliasPoolModel(auth, requestedModel, aliasResult)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(auth, upstreamModel); len(pool) != 0 {
@@ -897,7 +897,7 @@ func (m *Manager) bindHomeSelectionRuntimeAuth(ctx context.Context, opts cliprox
 		return nil
 	}
 	selectionAuth := selection.CloneAuth()
-	if selectionAuth == nil || !authWebsocketsEnabled(selectionAuth) {
+	if selectionAuth == nil || !AuthWebsocketsEnabled(selectionAuth) {
 		return nil
 	}
 	sessionID := homeExecutionSessionIDFromMetadata(opts.Metadata)
@@ -1009,7 +1009,7 @@ func (m *Manager) rememberHomeRuntimeAuth(sessionID string, auth *Auth) {
 	if auth != nil {
 		authID = strings.TrimSpace(auth.ID)
 	}
-	if m == nil || auth == nil || sessionID == "" || authID == "" || !authWebsocketsEnabled(auth) {
+	if m == nil || auth == nil || sessionID == "" || authID == "" || !AuthWebsocketsEnabled(auth) {
 		return
 	}
 	m.mu.Lock()
@@ -1035,7 +1035,7 @@ func (m *Manager) homeRuntimeAuthByID(sessionID string, authID string) (*Auth, P
 	sessionAuths := m.homeRuntimeAuths[sessionID]
 	auth := sessionAuths[authID]
 	m.mu.RUnlock()
-	if auth == nil || !authWebsocketsEnabled(auth) {
+	if auth == nil || !AuthWebsocketsEnabled(auth) {
 		return nil, nil, "", false
 	}
 	logicalProvider := strings.ToLower(strings.TrimSpace(auth.Provider))

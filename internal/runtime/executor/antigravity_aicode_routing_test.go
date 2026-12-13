@@ -5504,8 +5504,8 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndScopeDenialE2E(t *
 			"cpa_signature_cache_grant_binding": "",
 		},
 	}
-	auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
-	wantGrantA := antigravitySignatureGrantIdentity(auth)
+	auth.Metadata["cpa_signature_cache_grant_binding"] = auth.AntigravitySignatureGrant("").Binding
+	wantGrantA := auth.AntigravitySignatureGrant("").Identity
 	wantHashA := cliproxyauth.AccessTokenSHA256(auth)
 	if wantGrantA != "home-grant-scope-cred-a" || wantHashA == "" {
 		t.Fatalf("unexpected fixture identity: grant=%q hash=%q", wantGrantA, wantHashA)
@@ -6033,8 +6033,8 @@ func TestAntigravityHomeAICodeTokenVerifiedBindingE2E(t *testing.T) {
 			"cpa_signature_cache_grant_binding": "",
 		},
 	}
-	authStamped.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(authStamped)
-	wantGrant := antigravitySignatureGrantIdentity(authStamped)
+	authStamped.Metadata["cpa_signature_cache_grant_binding"] = authStamped.AntigravitySignatureGrant("").Binding
+	wantGrant := authStamped.AntigravitySignatureGrant("").Identity
 	if wantGrant != "grant-scope-stamped-1" {
 		t.Fatalf("unexpected fixture grant identity = %q", wantGrant)
 	}
@@ -6222,7 +6222,7 @@ func TestAntigravityHomePreRequestRefreshGrantVerification(t *testing.T) {
 		}
 		if grantScope != "" {
 			a.Metadata[antigravitySignatureGrantScopeMetadataKey] = grantScope
-			a.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(a)
+			a.Metadata[antigravitySignatureGrantBindingMetadataKey] = a.AntigravitySignatureGrant("").Binding
 		}
 		return a
 	}
@@ -6236,7 +6236,7 @@ func TestAntigravityHomePreRequestRefreshGrantVerification(t *testing.T) {
 		if grantScope != "" {
 			tmp := &cliproxyauth.Auth{Metadata: map[string]any{"access_token": accessToken}}
 			_ = metaDoc.Set(antigravitySignatureGrantScopeMetadataKey, grantScope)
-			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, antigravitySignatureGrantBinding(tmp))
+			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, tmp.AntigravitySignatureGrant("").Binding)
 		}
 		envDoc := ojson.NewDocString("{}")
 		_ = envDoc.Set("auth.id", "home-prereq-ag")
@@ -6675,7 +6675,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		if grantScope != "" {
 			tmp := &cliproxyauth.Auth{Metadata: map[string]any{"access_token": accessToken}}
 			_ = metaDoc.Set(antigravitySignatureGrantScopeMetadataKey, grantScope)
-			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, antigravitySignatureGrantBinding(tmp))
+			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, tmp.AntigravitySignatureGrant("").Binding)
 		}
 		envDoc := ojson.NewDocString("{}")
 		_ = envDoc.Set("auth.id", "ag-concurrent-replace-home")
@@ -6720,7 +6720,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		},
 	}
 	authA.Metadata[antigravitySignatureGrantScopeMetadataKey] = "grant-G1"
-	authA.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(authA)
+	authA.Metadata[antigravitySignatureGrantBindingMetadataKey] = authA.AntigravitySignatureGrant("").Binding
 
 	registeredA, errReg := manager.Register(context.Background(), authA)
 	if errReg != nil || registeredA == nil {
@@ -6757,7 +6757,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		"expired":      futureAt,
 	}
 	authB.Metadata[antigravitySignatureGrantScopeMetadataKey] = "grant-G2"
-	authB.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(authB)
+	authB.Metadata[antigravitySignatureGrantBindingMetadataKey] = authB.AntigravitySignatureGrant("").Binding
 
 	savedB, errUpdate := manager.Update(context.Background(), authB)
 	if errUpdate != nil || savedB == nil {
