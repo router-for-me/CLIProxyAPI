@@ -3,11 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -140,7 +142,10 @@ func TestCodexAutoExecutorHTTPToWebsocketsDefaultKeepsHTTP(t *testing.T) {
 }
 
 func TestCodexAutoExecutorHTTPToWebsocketsExecuteAndStream(t *testing.T) {
-	srv, wsHits, httpHits := newMockCodexHTTPToWSServer(t, func(raw []byte, _ http.Header) []string {
+	srv, wsHits, httpHits := newMockCodexHTTPToWSServer(t, func(raw []byte, headers http.Header) []string {
+		if got := headers.Get("X-Custom-Session"); got != "pck:pc-999" {
+			t.Errorf("X-Custom-Session = %q, want pck:pc-999", got)
+		}
 		if got := ojson.GetBytesNoCopy(raw, "type").String(); got != "response.create" {
 			t.Errorf("ws frame type = %q, want response.create", got)
 		}
@@ -152,6 +157,7 @@ func TestCodexAutoExecutorHTTPToWebsocketsExecuteAndStream(t *testing.T) {
 		ID:       "codex-http-to-ws",
 		Provider: "codex",
 		Attributes: map[string]string{
+			"header:X-Custom-Session":              "$CPA-SESSION-ID",
 			"api_key":                              "test-key",
 			"base_url":                             srv.URL,
 			cliproxyauth.AttributeHTTPToWebsockets: "true",
@@ -159,7 +165,7 @@ func TestCodexAutoExecutorHTTPToWebsocketsExecuteAndStream(t *testing.T) {
 	}
 	req := cliproxyexecutor.Request{
 		Model:   "gpt-6.3-astra",
-		Payload: []byte(`{"model":"gpt-6.3-astra","store":false,"input":[{"role":"user","content":"hi"}]}`),
+		Payload: []byte(`{"model":"gpt-6.3-astra","store":false,"prompt_cache_key":"pc-999","input":[{"role":"user","content":"hi"}]}`),
 	}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
 
@@ -209,6 +215,112 @@ func TestCodexAutoExecutorHTTPToWebsocketsExecuteAndStream(t *testing.T) {
 	}
 	if !strings.Contains(joined.String(), "data: ") || !strings.Contains(joined.String(), "from-ws") {
 		t.Fatalf("expected SSE output containing from-ws, got: %s", joined.String())
+	}
+}
+
+func TestCodexHTTPToWebsocketsCancelSOCKSHandshake(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			addr, greeting, peerDone := startBlackholeSOCKS5GreetingProxy(t)
+			dialer := newProxyAwareWebsocketDialer(context.Background(), nil, &cliproxyauth.Auth{ProxyURL: scheme + "://" + addr})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				conn, err := dialer.NetDialContext(ctx, "tcp", "example.com:443")
+				if conn != nil {
+					_ = conn.Close()
+				}
+				done <- err
+			}()
+			select {
+			case <-greeting:
+			case <-time.After(2 * time.Second):
+				t.Fatal("missing SOCKS greeting")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("dial error = %v, want cancellation", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SOCKS handshake outlived cancellation")
+			}
+			select {
+			case err := <-peerDone:
+				if !isPeerClosedReadError(err) {
+					t.Fatalf("expected proxy socket close, got %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("proxy socket left open")
+			}
+		})
+	}
+}
+
+func TestCodexHTTPToWebsocketsCancelUpload(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "json", true: "sse"}[stream], func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			upgrader := websocket.Upgrader{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				// Read only the first frame header, then stop draining the upload.
+				if _, _, errRead := conn.NextReader(); errRead != nil {
+					t.Error(errRead)
+					return
+				}
+				close(started)
+				<-release
+			}))
+			defer srv.Close()
+			defer close(release)
+			exec := NewCodexAutoExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{Provider: "codex", ProxyURL: "direct", Attributes: map[string]string{
+				"api_key": "test-key", "base_url": srv.URL, cliproxyauth.AttributeHTTPToWebsockets: "true",
+			}}
+			doc := ojson.NewDocString(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":""}]}`)
+			if err := doc.Set("input.0.content", strings.Repeat("x", 4<<20)); err != nil {
+				t.Fatal(err)
+			}
+			req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: doc.Bytes()}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Stream: stream}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if stream {
+					_, err := exec.ExecuteStream(ctx, auth, req, opts)
+					done <- err
+				} else {
+					_, err := exec.Execute(ctx, auth, req, opts)
+					done <- err
+				}
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("upload did not start: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("upload did not start")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("upload error = %v, want cancellation", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("upload outlived cancellation")
+			}
+		})
 	}
 }
 
