@@ -104,6 +104,10 @@ type Auth struct {
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
 	UpdatedAt time.Time `json:"updated_at"`
+	// CredentialObservedAt orders account feedback independently of model executions.
+	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaResetAt fences quota reports predating an explicit account reset.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -402,7 +406,14 @@ type ModelState struct {
 	LastError *Error `json:"last_error,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
-	// UpdatedAt tracks the last update timestamp for this model state.
+	// AccountEventAt dates the enclosing account snapshot for refresh/restore.
+	AccountEventAt time.Time `json:"account_event_at,omitzero"`
+	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
+	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
+	// UpdatedAt is the execution time. An account wrap or release does not advance it.
 	UpdatedAt time.Time `json:"updated_at"`
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current model cooldown was recorded. Successes from executions
@@ -799,6 +810,7 @@ func (m *ModelState) Clone() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
 	}
@@ -815,6 +827,7 @@ func (m *ModelState) cloneShallow() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
