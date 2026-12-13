@@ -268,6 +268,11 @@ type DevinConfig struct {
 	// rather than cooling down the entire credential across all sibling models.
 	ModelLevelCooling bool `yaml:"model-level-cooling,omitempty" json:"model-level-cooling,omitempty"`
 
+	// BareModelNames also publishes every devin/<model> route as <model>, so
+	// requests for shared names such as claude-opus-5-5 can reach Devin and
+	// credential priority decides between Devin and other providers.
+	BareModelNames bool `yaml:"bare-model-names,omitempty" json:"bare-model-names,omitempty"`
+
 	// SensitiveWords is a list of words to obfuscate with zero-width characters in system prompts and messages.
 	SensitiveWords []string `yaml:"sensitive-words,omitempty" json:"sensitive-words,omitempty"`
 

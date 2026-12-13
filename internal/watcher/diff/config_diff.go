@@ -144,6 +144,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Devin.ModelLevelCooling != newCfg.Devin.ModelLevelCooling {
 		changes = append(changes, fmt.Sprintf("devin.model-level-cooling: %t -> %t", oldCfg.Devin.ModelLevelCooling, newCfg.Devin.ModelLevelCooling))
 	}
+	if oldCfg.Devin.BareModelNames != newCfg.Devin.BareModelNames {
+		changes = append(changes, fmt.Sprintf("devin.bare-model-names: %t -> %t", oldCfg.Devin.BareModelNames, newCfg.Devin.BareModelNames))
+	}
 	if !reflect.DeepEqual(oldCfg.Devin.SensitiveWords, newCfg.Devin.SensitiveWords) {
 		changes = append(changes, fmt.Sprintf("devin.sensitive-words: %d -> %d", len(oldCfg.Devin.SensitiveWords), len(newCfg.Devin.SensitiveWords)))
 	}

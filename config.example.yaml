@@ -1406,6 +1406,10 @@ oauth:
     #   # than cooling down the entire credential across all sibling models (allows unmetered/free
     #   # models to keep serving when metered quota is exhausted). Default: false.
     #   model-level-cooling: false
+    #   # When true, also publish every devin/<model> as <model> (e.g. claude-opus-5-5), so requests
+    #   # without the devin/ prefix can use Devin and credential priority applies across providers.
+    #   # Default: false.
+    #   bare-model-names: false
     #   sensitive-words:             # optional: words to remove matching lines in system prompts
     #     - "API"
     #     - "proxy"

@@ -365,6 +365,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	}
 	models = applyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
+	if provider == "devin" && cfg != nil && cfg.Devin.BareModelNames {
+		models = appendDistinctModels(models, devinBareRoutes(models))
+	}
 	if ctx.Err() != nil {
 		return true
 	}
@@ -776,6 +779,26 @@ func applyModelNamespace(model *ModelInfo, provider, nativeID, routeID string) {
 	model.ID = prefix + routeID
 	model.SourceModelID = prefix + nativeID
 	model.MetadataModelID = nativeID
+}
+
+// devinBareRoutes returns a <model> route for each published devin/<model>
+// route, executing the same Devin model. Excluded models and aliases are
+// already applied, so only routes that survived them get a bare twin.
+func devinBareRoutes(models []*ModelInfo) []*ModelInfo {
+	var out []*ModelInfo
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		bare, ok := strings.CutPrefix(model.ID, "devin/")
+		if !ok || bare == "" {
+			continue
+		}
+		clone := *model
+		clone.ID = bare
+		out = append(out, &clone)
+	}
+	return out
 }
 
 func setCopilotModelDisplayName(model *ModelInfo, nativeID string) {
