@@ -492,3 +492,6 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+// SetHTTPClient supplies a host-owned credential acquisition client.
+func (a *XAIAuth) SetHTTPClient(client *http.Client) { a.httpClient = client }
