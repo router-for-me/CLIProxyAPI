@@ -655,6 +655,19 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
+	if msg != nil && msg.Addon != nil && status == http.StatusTooManyRequests && !handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+		// Claude clients read the reset time of a usage limit from the unified
+		// rate-limit headers, so expose them even when passthrough is disabled.
+		for key, values := range msg.Addon {
+			if len(values) == 0 || !isClaudeUnifiedRateLimitHeader(key) {
+				continue
+			}
+			c.Writer.Header().Del(key)
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
 		for key, values := range msg.Addon {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -682,6 +695,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	}
 	c.Status(status)
 	_, _ = c.Writer.Write(body)
+}
+
+func isClaudeUnifiedRateLimitHeader(key string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "anthropic-ratelimit-unified-")
 }
 
 func claudeErrorText(err error) string {

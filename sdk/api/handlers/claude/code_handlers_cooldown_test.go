@@ -302,13 +302,8 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 					t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 				}
 
-				if !passthrough {
-					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
-					}
-					return
-				}
-
+				// Unified rate-limit headers carry the reset time Claude clients
+				// need to resume, so they are sent regardless of passthrough.
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
 				}
@@ -330,6 +325,47 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				}
 			})
 		}
+	}
+}
+
+func TestClaudeRateLimitHeadersWithoutPassthroughOnlyExposeUnifiedHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	addon := http.Header{
+		"Anthropic-Ratelimit-Unified-Status": {"rejected"},
+		"Anthropic-Ratelimit-Unified-Reset":  {"1900000000"},
+		"Retry-After":                        {"300"},
+		"X-Upstream-Internal":                {"secret"},
+	}
+	for _, tt := range []struct {
+		name        string
+		status      int
+		wantUnified bool
+	}{
+		{name: "429", status: http.StatusTooManyRequests, wantUnified: true},
+		{name: "500", status: http.StatusInternalServerError, wantUnified: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: false}, nil))
+			handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+				StatusCode: tt.status,
+				Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded"}}`),
+				Addon:      addon.Clone(),
+			})
+			gotUnified := recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset") == "1900000000" &&
+				recorder.Header().Get("Anthropic-Ratelimit-Unified-Status") == "rejected"
+			if gotUnified != tt.wantUnified {
+				t.Fatalf("unified headers present = %v, want %v; headers=%v", gotUnified, tt.wantUnified, recorder.Header())
+			}
+			if got := recorder.Header().Get("X-Upstream-Internal"); got != "" {
+				t.Fatalf("X-Upstream-Internal = %q, want hidden without passthrough", got)
+			}
+			if got := recorder.Header().Get("Retry-After"); got != "" {
+				t.Fatalf("Retry-After = %q, want untrusted upstream value hidden without passthrough", got)
+			}
+		})
 	}
 }
 

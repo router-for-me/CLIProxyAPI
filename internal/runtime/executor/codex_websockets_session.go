@@ -84,8 +84,9 @@ type codexWebsocketSession struct {
 	terminalConn *websocket.Conn
 	terminalErr  error
 
-	responseStateConn   *websocket.Conn
-	terminalResponseIDs map[string]struct{}
+	responseStateConn *websocket.Conn
+	// Presence marks a terminal response; the value is its optional effort update.
+	terminalResponseIDs map[string]string
 	// activeResponseID is the newest response known to run, or to have run,
 	// on responseStateConn. The read loop sets it on response.created and on
 	// the terminal event of that same response, before the payload is
@@ -248,7 +249,7 @@ func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
 	s.terminalErr = nil
 	if s.responseStateConn != conn {
 		s.responseStateConn = conn
-		s.terminalResponseIDs = make(map[string]struct{})
+		s.terminalResponseIDs = make(map[string]string)
 	}
 	s.activeMu.Unlock()
 }
@@ -401,6 +402,33 @@ func sendTerminalWebsocketRead(ch chan<- codexWebsocketRead, done <-chan struct{
 	case <-done:
 	}
 	return invalidated
+}
+
+func (s *codexWebsocketSession) parentEffort(id string) string {
+	if s == nil || id == "" {
+		return ""
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.terminalResponseIDs[id]
+}
+
+func (s *codexWebsocketSession) inheritEffort(reporter *helps.UsageReporter, body []byte) string {
+	parent := strings.TrimSpace(ojson.GetBytesNoCopy(body, "previous_response_id").String())
+	return reporter.InheritCodexEffort(s.parentEffort(parent))
+}
+
+func (s *codexWebsocketSession) rememberEffort(payload []byte, update string) {
+	if s == nil || update == "" {
+		return
+	}
+	id := ojson.GetBytesNoCopy(payload, "response.id").String()
+	s.activeMu.Lock()
+	// Only the read loop can mark a response terminal. Do not retain the event buffer.
+	if _, terminal := s.terminalResponseIDs[id]; terminal {
+		s.terminalResponseIDs[strings.Clone(id)] = update
+	}
+	s.activeMu.Unlock()
 }
 
 func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
@@ -1039,7 +1067,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 						if terminalID != "" && effectiveEventType != "error" {
 							// Match the pre-existing terminal-ID recording,
 							// which never covered error events.
-							sess.terminalResponseIDs[terminalID] = struct{}{}
+							sess.terminalResponseIDs[terminalID] = ""
 						}
 						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
 							sess.activeResponseTerminal = true

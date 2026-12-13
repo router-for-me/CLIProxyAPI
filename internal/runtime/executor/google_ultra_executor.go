@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1063,13 +1064,43 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 		return nil, statusErr{code: http.StatusBadGateway, msg: "Google Interactions stream ended before a terminal event"}
 	}
 
+	buildSynthThoughtStep := func(st *synthStep) []byte {
+		thoughtDoc := ojson.NewDocString(`{"type":"thought"}`)
+		if st.signature != "" {
+			_ = thoughtDoc.Set("signature", st.signature)
+		}
+		if st.thought.Len() > 0 {
+			summaryDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = summaryDoc.Set("text", st.thought.String())
+			_ = thoughtDoc.SetRawBytes("summary", helps.JoinRawJSONArray([][]byte{summaryDoc.Bytes()}))
+		}
+		return thoughtDoc.Bytes()
+	}
+
+	readStepSig := func(node ojson.Result) string {
+		for _, field := range []string{"signature", "thought_signature", "thoughtSignature"} {
+			if sig := strings.TrimSpace(node.Get(field).String()); sig != "" {
+				return sig
+			}
+		}
+		return ""
+	}
+
+	readStepCallID := func(node ojson.Result) string {
+		if id := strings.TrimSpace(node.Get("call_id").String()); id != "" {
+			return id
+		}
+		return strings.TrimSpace(node.Get("id").String())
+	}
+
+	indexes := make([]int, 0, len(stepsByIndex))
+	for idx := range stepsByIndex {
+		indexes = append(indexes, idx)
+	}
+	sort.Ints(indexes)
+
 	// If the terminal interaction omitted steps, synthesize them from streamed step state in index order.
 	if steps := ojson.GetBytesNoCopy(completed, "steps"); !steps.Exists() || !steps.IsArray() || len(steps.Array()) == 0 {
-		indexes := make([]int, 0, len(stepsByIndex))
-		for idx := range stepsByIndex {
-			indexes = append(indexes, idx)
-		}
-		sort.Ints(indexes)
 		var synthSteps [][]byte
 		for _, idx := range indexes {
 			st := stepsByIndex[idx]
@@ -1078,16 +1109,7 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 				if st.thought.Len() == 0 && st.signature == "" {
 					continue
 				}
-				thoughtDoc := ojson.NewDocString(`{"type":"thought"}`)
-				if st.signature != "" {
-					_ = thoughtDoc.Set("signature", st.signature)
-				}
-				if st.thought.Len() > 0 {
-					summaryDoc := ojson.NewDocString(`{"type":"text","text":""}`)
-					_ = summaryDoc.Set("text", st.thought.String())
-					_ = thoughtDoc.SetRawBytes("summary", helps.JoinRawJSONArray([][]byte{summaryDoc.Bytes()}))
-				}
-				synthSteps = append(synthSteps, thoughtDoc.Bytes())
+				synthSteps = append(synthSteps, buildSynthThoughtStep(st))
 			case "model_output":
 				if st.text.Len() == 0 {
 					continue
@@ -1119,6 +1141,266 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 			_ = doc.SetRawBytes("steps", helps.JoinRawJSONArray(synthSteps))
 			completed = doc.Bytes()
 		}
+		return completed, nil
+	}
+
+	// When the terminal snapshot includes steps but omits streamed thought signatures,
+	// merge missing signatures back into completed.steps before returning to translators.
+	completedSteps := ojson.GetBytesNoCopy(completed, "steps").Array()
+	existingSigs := make(map[string]bool)
+	type mergedStep struct {
+		raw      []byte
+		stepType string
+		callID   string
+		sig      string
+	}
+	entries := make([]mergedStep, 0, len(completedSteps))
+	for _, step := range completedSteps {
+		sig := readStepSig(step)
+		if sig != "" {
+			existingSigs[sig] = true
+		}
+		entries = append(entries, mergedStep{
+			raw:      []byte(step.Raw),
+			stepType: step.Get("type").String(),
+			callID:   readStepCallID(step),
+			sig:      sig,
+		})
+	}
+
+	hasMissingSig := false
+	for _, idx := range indexes {
+		if st := stepsByIndex[idx]; st != nil && st.signature != "" && !existingSigs[st.signature] {
+			hasMissingSig = true
+			break
+		}
+	}
+	if !hasMissingSig {
+		return completed, nil
+	}
+
+	streamedCallID := func(st *synthStep) string {
+		if st == nil || len(st.rawStep) == 0 {
+			return ""
+		}
+		return readStepCallID(ojson.ParseBytes(st.rawStep))
+	}
+
+	readThoughtSummary := func(raw []byte) string {
+		node := ojson.ParseBytes(raw)
+		summary := node.Get("summary")
+		if !summary.Exists() {
+			summary = node.Get("content")
+		}
+		var b strings.Builder
+		summary.ForEach(func(_, part ojson.Result) bool {
+			b.WriteString(part.Get("text").String())
+			return true
+		})
+		return b.String()
+	}
+
+	streamedNextCallIDByStep := make(map[int]string)
+	for posInIndexes, idx := range indexes {
+		if st := stepsByIndex[idx]; st == nil || st.stepType != "thought" {
+			continue
+		}
+		for _, laterIdx := range indexes[posInIndexes+1:] {
+			later := stepsByIndex[laterIdx]
+			if later == nil {
+				continue
+			}
+			if later.stepType == "thought" {
+				break
+			}
+			if later.stepType == "function_call" {
+				streamedNextCallIDByStep[idx] = streamedCallID(later)
+				break
+			}
+		}
+	}
+
+	entryNextCallID := func(pos int) string {
+		for j := pos + 1; j < len(entries); j++ {
+			if entries[j].stepType == "thought" {
+				break
+			}
+			if entries[j].stepType == "function_call" {
+				return entries[j].callID
+			}
+		}
+		return ""
+	}
+
+	usedStreamed := make(map[int]bool)
+	changed := false
+
+	// Pass 1: attach missing streamed signatures to matching existing completed steps.
+	for i := range entries {
+		if entries[i].sig != "" {
+			continue
+		}
+		switch entries[i].stepType {
+		case "function_call":
+			matchedIdx := -1
+			if entries[i].callID != "" {
+				for _, idx := range indexes {
+					st := stepsByIndex[idx]
+					if usedStreamed[idx] || st == nil || st.stepType != "function_call" || st.signature == "" || existingSigs[st.signature] {
+						continue
+					}
+					if streamedCallID(st) == entries[i].callID {
+						matchedIdx = idx
+						break
+					}
+				}
+			} else if st := stepsByIndex[i]; !usedStreamed[i] && st != nil && st.stepType == "function_call" && st.signature != "" && !existingSigs[st.signature] {
+				matchedIdx = i
+			} else {
+				for _, idx := range indexes {
+					st := stepsByIndex[idx]
+					if !usedStreamed[idx] && st != nil && st.stepType == "function_call" && st.signature != "" && !existingSigs[st.signature] {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				sig := stepsByIndex[matchedIdx].signature
+				stepDoc := ojson.NewDoc(entries[i].raw)
+				_ = stepDoc.Set("signature", sig)
+				entries[i].raw = stepDoc.Bytes()
+				entries[i].sig = sig
+				existingSigs[sig] = true
+				usedStreamed[matchedIdx] = true
+				changed = true
+			}
+		case "thought":
+			matchedIdx := -1
+			wantNextCallID := entryNextCallID(i)
+			wantSummary := readThoughtSummary(entries[i].raw)
+			isUnusedSignedThought := func(idx int) bool {
+				st := stepsByIndex[idx]
+				return !usedStreamed[idx] && st != nil && st.stepType == "thought" && st.signature != "" && !existingSigs[st.signature]
+			}
+			compatibleThought := func(idx int) bool {
+				if !isUnusedSignedThought(idx) {
+					return false
+				}
+				candSummary := stepsByIndex[idx].thought.String()
+				if wantSummary != "" && candSummary != "" && wantSummary != candSummary {
+					return false
+				}
+				candNext := streamedNextCallIDByStep[idx]
+				if wantNextCallID != "" && candNext != "" && wantNextCallID != candNext {
+					return false
+				}
+				return true
+			}
+			// Priority 1: match by exact non-empty summary text (preferring matching following call ID,
+			// while still matching exact summary when an intermediate call was omitted from the snapshot).
+			if wantSummary != "" {
+				fallbackSummaryIdx := -1
+				for _, idx := range indexes {
+					if !isUnusedSignedThought(idx) || stepsByIndex[idx].thought.String() != wantSummary {
+						continue
+					}
+					if wantNextCallID != "" && streamedNextCallIDByStep[idx] == wantNextCallID {
+						matchedIdx = idx
+						break
+					}
+					if fallbackSummaryIdx < 0 {
+						fallbackSummaryIdx = idx
+					}
+				}
+				if matchedIdx < 0 {
+					matchedIdx = fallbackSummaryIdx
+				}
+			}
+			// Priority 2: match by following function_call ID when summary text does not conflict.
+			if matchedIdx < 0 && wantNextCallID != "" {
+				for _, idx := range indexes {
+					if compatibleThought(idx) && streamedNextCallIDByStep[idx] == wantNextCallID {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			// Priority 3: same index if compatible.
+			if matchedIdx < 0 && compatibleThought(i) {
+				matchedIdx = i
+			}
+			// Priority 4: first compatible unused streamed thought (never crossing explicit summary or call IDs).
+			if matchedIdx < 0 {
+				for _, idx := range indexes {
+					if compatibleThought(idx) {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				sig := stepsByIndex[matchedIdx].signature
+				stepDoc := ojson.NewDoc(entries[i].raw)
+				_ = stepDoc.Set("signature", sig)
+				entries[i].raw = stepDoc.Bytes()
+				entries[i].sig = sig
+				existingSigs[sig] = true
+				usedStreamed[matchedIdx] = true
+				changed = true
+			}
+		}
+	}
+
+	// Pass 2: insert any streamed signed thought steps completely omitted from completed.steps.
+	for posInIndexes, idx := range indexes {
+		st := stepsByIndex[idx]
+		if usedStreamed[idx] || st == nil || st.stepType != "thought" || st.signature == "" || existingSigs[st.signature] {
+			continue
+		}
+		insertAt := len(entries)
+		var nextCallID string
+		for _, laterIdx := range indexes[posInIndexes+1:] {
+			if later := stepsByIndex[laterIdx]; later != nil && later.stepType == "function_call" {
+				nextCallID = streamedCallID(later)
+				break
+			}
+		}
+		if nextCallID != "" {
+			for i := range entries {
+				if entries[i].stepType == "function_call" && entries[i].callID == nextCallID {
+					insertAt = i
+					break
+				}
+			}
+		}
+		if insertAt == len(entries) {
+			for i := range entries {
+				if entries[i].stepType == "function_call" && entries[i].sig == "" && (i == 0 || entries[i-1].stepType != "thought" || entries[i-1].sig == "") {
+					insertAt = i
+					break
+				}
+			}
+		}
+		thoughtEntry := mergedStep{
+			raw:      buildSynthThoughtStep(st),
+			stepType: "thought",
+			sig:      st.signature,
+		}
+		entries = slices.Insert(entries, insertAt, thoughtEntry)
+		existingSigs[st.signature] = true
+		usedStreamed[idx] = true
+		changed = true
+	}
+
+	if changed {
+		mergedRaw := make([][]byte, 0, len(entries))
+		for _, entry := range entries {
+			mergedRaw = append(mergedRaw, entry.raw)
+		}
+		doc := ojson.NewDoc(completed)
+		_ = doc.SetRawBytes("steps", helps.JoinRawJSONArray(mergedRaw))
+		completed = doc.Bytes()
 	}
 	return completed, nil
 }
