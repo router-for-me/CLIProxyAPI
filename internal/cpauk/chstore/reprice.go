@@ -65,7 +65,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	if previous != "" && previous != digest {
 		return RepriceResult{}, ErrRepriceCatalogChanged
 	}
-	statement := "SELECT event_json FROM " + s.table("analytics_events") + " FINAL WHERE is_deleted=0 AND requested_at_ns>=? AND requested_at_ns<?"
+	statement := "SELECT requested_at_ns,event_json FROM " + s.table("analytics_events") + " FINAL WHERE is_deleted=0 AND requested_at_ns>=? AND requested_at_ns<?"
 	args := []any{start.UnixNano(), options.Range.End.UnixNano()}
 	if options.ResumeCheckpoint != "" {
 		statement += " AND (requested_at_ns>? OR (requested_at_ns=? AND attempt_id>?))"
@@ -78,9 +78,11 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		return RepriceResult{}, err
 	}
 	events := make([]model.Event, 0, options.ChunkSize+1)
+	requestedAt := make([]int64, 0, options.ChunkSize+1)
 	for rows.Next() {
+		var requestedNS int64
 		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&requestedNS, &raw); err != nil {
 			_ = rows.Close()
 			return RepriceResult{}, err
 		}
@@ -90,6 +92,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 			return RepriceResult{}, err
 		}
 		events = append(events, event)
+		requestedAt = append(requestedAt, requestedNS)
 	}
 	err = rows.Err()
 	_ = rows.Close()
@@ -99,6 +102,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	result.Completed = len(events) <= options.ChunkSize
 	if !result.Completed {
 		events = events[:options.ChunkSize]
+		requestedAt = requestedAt[:options.ChunkSize]
 	}
 	// Intermediate chunks of one run reuse the caller's count; the first and
 	// final chunks recount so the reported total reflects the current range.
@@ -112,8 +116,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	}
 	if len(events) > 0 {
 		result.Processed = int64(len(events))
-		last := events[len(events)-1]
-		result.Checkpoint = formatRepriceCheckpoint(digest, last.RequestedAt.UnixNano(), last.AttemptID)
+		result.Checkpoint = formatRepriceCheckpoint(digest, requestedAt[len(requestedAt)-1], events[len(events)-1].AttemptID)
 	}
 	// Reprocessing resolves the model alias from each event's original model,
 	// then prices the result, exactly as intake would today.
@@ -130,6 +133,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		if options.DryRun {
 			continue
 		}
+		aliased.RequestedAt = time.Unix(0, requestedAt[i]).UTC()
 		events[i] = aliased
 		events[i].KnownCost = priced.KnownCost
 		events[i].UnpricedTokens = priced.UnpricedTokens

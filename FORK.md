@@ -4116,3 +4116,7 @@ Merged origin PR #10 (`7f174ed23da32f75aff5ddfb84a92d602dc143a1`), optimizing Cl
 ### 2026-12-14 - Fix reprice checkpoint advancement and progress
 
 Merged origin PR #10 before profiling. Reprice checkpoints now remain tied to the durable event ordering fields and maintenance progress counts processed chunks for dry-run and live runs instead of reporting a misleading constant 95%. This fixes repeated scans when serialized event timestamps are rounded or stale and enables a 30M-event run to terminate.
+
+### 2026-12-14 - Durable reprice checkpoint progress
+
+Reprice now checkpoints against the durable event ordering timestamp returned by ClickHouse, preserves that ordering key on live rewrites, and trims lookahead rows before checkpointing. This prevents stale or rounded serialized event timestamps from repeatedly selecting the same chunks and makes processed-event progress accurate for dry-run and live jobs.
