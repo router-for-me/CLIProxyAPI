@@ -118,9 +118,14 @@ func TestNextRefreshCheckAt_NextRefreshAfterGate(t *testing.T) {
 func TestNextRefreshCheckAt_PreferredInterval_PicksEarliestCandidate(t *testing.T) {
 	now := time.Date(2026, 4, 12, 0, 0, 0, 0, time.UTC)
 	expiry := now.Add(20 * time.Minute)
+	const provider = "preferred-interval"
+	setRefreshLeadFactory(t, provider, func() *time.Duration {
+		t.Error("provider refresh lead consulted despite an explicit credential interval")
+		return nil
+	})
 	auth := &Auth{
 		ID:              "a1",
-		Provider:        "test",
+		Provider:        provider,
 		LastRefreshedAt: now,
 		Metadata: map[string]any{
 			"email":                    "x@example.com",
