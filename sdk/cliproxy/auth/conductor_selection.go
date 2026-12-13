@@ -199,7 +199,7 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
 	}
-	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
+	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
@@ -1354,7 +1354,8 @@ func schedulerAttributeSensitive(key string) bool {
 	return false
 }
 
-func schedulerSafeAttributes(src map[string]string) map[string]string {
+// SchedulerSafeAttributes copies the credential attributes exposed to scheduling plugins.
+func SchedulerSafeAttributes(src map[string]string) map[string]string {
 	if len(src) == 0 {
 		return nil
 	}
@@ -1410,7 +1411,7 @@ func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
 			Priority:   authPriority(auth),
 			Status:     string(auth.Status),
-			Attributes: schedulerSafeAttributes(auth.Attributes),
+			Attributes: SchedulerSafeAttributes(auth.Attributes),
 		})
 	}
 	return out
@@ -1735,14 +1736,24 @@ func (m *Manager) retrySettings() (int, int, time.Duration) {
 	return int(m.requestRetry.Load()), int(m.maxRetryCredentials.Load()), time.Duration(m.maxRetryInterval.Load())
 }
 
-func effectiveRequestRetryLimit(auth *Auth, defaultRetry int) int {
-	if defaultRetry < 0 {
-		defaultRetry = 0
+// RequestRetrySource supplies a parsed override from a credential or a scheduler index.
+type RequestRetrySource interface {
+	RequestRetryOverride() (int, bool)
+}
+
+// EffectiveRequestRetryLimit returns a credential override or the nonnegative request default.
+func EffectiveRequestRetryLimit(auth RequestRetrySource, defaultRetry int) int {
+	if auth != nil {
+		if override, ok := auth.RequestRetryOverride(); ok {
+			return override
+		}
 	}
-	if override, ok := auth.RequestRetryOverride(); ok {
-		return override
-	}
-	return defaultRetry
+	return max(defaultRetry, 0)
+}
+
+// RequestRetryRoundAllowed admits the initial request and the configured retry rounds.
+func RequestRetryRoundAllowed(auth RequestRetrySource, round, defaultRetry int) bool {
+	return round <= 0 || round <= EffectiveRequestRetryLimit(auth, defaultRetry)
 }
 
 func (m *Manager) requestRetryRoundExclusions(retryRound int, defaultRequestRetry int) map[string]struct{} {
@@ -1759,7 +1770,7 @@ func (m *Manager) requestRetryRoundExclusions(retryRound int, defaultRequestRetr
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
 			continue
 		}
-		if effectiveRequestRetryLimit(auth, defaultRequestRetry) < retryRound {
+		if !RequestRetryRoundAllowed(auth, retryRound, defaultRequestRetry) {
 			excluded[auth.ID] = struct{}{}
 		}
 	}
@@ -1912,7 +1923,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
 			continue
 		}
-		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
+		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
 		if attempt >= effectiveRetry {
 			continue
 		}
@@ -2017,7 +2028,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
 			continue
 		}
-		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
+		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
 		if attempt >= effectiveRetry {
 			continue
 		}
@@ -2173,13 +2184,7 @@ func (m *Manager) observeHomeRetryLimit(auth *Auth, selection *HomeDispatchSelec
 	if auth == nil {
 		return
 	}
-	limit := int(m.requestRetry.Load())
-	if override, ok := auth.RequestRetryOverride(); ok {
-		limit = override
-	}
-	if limit < 0 {
-		limit = 0
-	}
+	limit := EffectiveRequestRetryLimit(auth, int(m.requestRetry.Load()))
 	if *retryLimit < 0 || limit > *retryLimit {
 		*retryLimit = limit
 	}
@@ -2897,8 +2902,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if m != nil && m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if ctx == nil {
@@ -2909,7 +2914,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
-	if selected == nil || !credentialPolicyAllows(policy, selected) {
+	if selected == nil || !CredentialPolicyAllows(policy, selected) {
 		return nil, &Error{Code: "auth_not_found", Message: "selector returned no eligible auth"}
 	}
 	if m.HomeEnabled() {
@@ -2920,8 +2925,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 
 // SelectHomeAuthWithCredentialPolicy selects a policy-constrained Home dispatch while retaining its execution scope.
 func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provider, model, policy string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if m == nil || !m.HomeEnabled() {
@@ -2941,7 +2946,7 @@ func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provid
 			return nil, errSelection
 		}
 		providerMatches := strings.TrimSpace(provider) == "" || strings.EqualFold(strings.TrimSpace(selection.Provider), strings.TrimSpace(provider))
-		policyMatches := credentialPolicyAllows(policy, selection.Auth)
+		policyMatches := CredentialPolicyAllows(policy, selection.Auth)
 		if providerMatches && policyMatches {
 			return selection, nil
 		}
