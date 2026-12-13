@@ -643,6 +643,12 @@ func (m *Manager) resolveMarkResultModelKeyLocked(auth *Auth, modelKey, routeMod
 	if authTarget := authoritativeTargets[lookupKey]; authTarget != "" {
 		return authTarget
 	}
+	if m.usesPublishedModelRoutes(auth) {
+		key := PublishedFeedbackModel(auth.Provider, canonicalModel, auth.ModelStates, supportedModels, func(info *registry.ModelInfo) (string, string) { return info.SourceModelID, info.MetadataModelID })
+		if !sameCanonicalModelKey(key, canonicalModel) {
+			return key
+		}
+	}
 	targetKey := routeToTarget[lookupKey]
 	if targetKey == "" && !isCopilotAuth(auth) && !m.usesPublishedModelRoutes(auth) {
 		targetKey = m.selectionModelKeyForAuth(auth, canonicalModel)

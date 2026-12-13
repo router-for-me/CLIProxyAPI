@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -97,6 +98,104 @@ func TestReleaseCredentialQuotaAfterRestoringPublicProjection(t *testing.T) {
 	state := restored.ModelStates["model"]
 	if !blocked || !next.Equal(at.Add(30*time.Minute)) || state.LastError == nil || state.LastError.HTTPStatus != 403 || state.Quota.Exceeded {
 		t.Fatalf("restored independent failure = %+v, blocked=%v, next=%v", state, blocked, next)
+	}
+}
+
+func TestProjectedModelAvailabilityPublishedLegacyKeys(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, provider := range []string{"copilot", "devin"} {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			observed    time.Time
+			prefixed    *auth.ModelState
+			model       string
+			wantBlocked bool
+		}{
+			{name: "legacy forbidden", status: http.StatusForbidden, observed: at, model: "m", wantBlocked: true},
+			{name: "older legacy quota", status: http.StatusTooManyRequests, observed: at.Add(-time.Minute), model: "m", prefixed: &auth.ModelState{Status: auth.StatusActive, UpdatedAt: at, LastObservedAt: at}},
+			{name: "newer legacy forbidden", status: http.StatusForbidden, observed: at, model: "m", prefixed: &auth.ModelState{Status: auth.StatusActive, UpdatedAt: at.Add(-time.Minute), LastObservedAt: at.Add(-time.Minute)}, wantBlocked: true},
+			{name: "equal observation prefers prefixed", status: http.StatusForbidden, observed: at, model: "m", prefixed: &auth.ModelState{Status: auth.StatusActive, UpdatedAt: at, LastObservedAt: at}},
+			{name: "quota reset fences legacy", status: http.StatusTooManyRequests, observed: at, model: "m", prefixed: &auth.ModelState{Status: auth.StatusActive, UpdatedAt: at, QuotaResetAt: at}},
+			{name: "reset preserves independent forbidden", status: http.StatusForbidden, observed: at.Add(-time.Minute), model: "m", prefixed: &auth.ModelState{Status: auth.StatusActive, UpdatedAt: at, QuotaResetAt: at}, wantBlocked: true},
+			{name: "rebound public alias", status: http.StatusForbidden, observed: at, model: "other"},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				a := &auth.Auth{ID: "key", Provider: provider, Status: auth.StatusActive}
+				retry := time.Hour
+				auth.ApplyCredentialResult(a, auth.Result{AuthID: a.ID, Provider: provider, Model: "m", Error: &auth.Error{HTTPStatus: tc.status, Message: "model failure"}, RetryAfter: &retry}, tc.observed, auth.CredentialResultPolicy{})
+				if tc.prefixed != nil {
+					a.ModelStates[provider+"/m"] = tc.prefixed.Clone()
+				}
+				if tc.model == "other" {
+					// A public alias used to target m, but now resolves to another upstream.
+					a.ModelStates["public"] = a.ModelStates["m"].Clone()
+				}
+				records := auth.CredentialCooldowns(a, at, false)
+				if len(records) == 0 {
+					t.Fatal("missing persisted cooldown records")
+				}
+				raw, err := json.Marshal(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var public auth.Auth
+				if err := json.Unmarshal(raw, &public); err != nil {
+					t.Fatal(err)
+				}
+				model := provider + "/" + tc.model
+				want, reason, deadline := auth.ModelAvailability(a, model, at)
+				if want != tc.wantBlocked {
+					t.Fatalf("full snapshot blocked=%v, want %v", want, tc.wantBlocked)
+				}
+				for _, persisted := range [][]auth.CooldownStateRecord{nil, records} {
+					base := public
+					base.ModelStates = nil
+					got, why, next := auth.ProjectedModelAvailability(&base, public.ModelStates, persisted, (*auth.ModelState).Clone, model, at)
+					if got != want || why != reason || !next.Equal(deadline) {
+						t.Fatalf("records=%d got (%v,%s,%v), want (%v,%s,%v)", len(persisted), got, why, next, want, reason, deadline)
+					}
+				}
+				if public.ModelStates["m"] == nil || len(public.ModelStates) != len(a.ModelStates) {
+					t.Fatal("read projection migrated the source state map")
+				}
+			})
+		}
+	}
+}
+
+func TestProjectedModelAvailabilityPublishedLegacyAccountCooldowns(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, provider := range []string{"copilot", "devin"} {
+		t.Run(provider, func(t *testing.T) {
+			a := &auth.Auth{ID: "key", Provider: provider, Status: auth.StatusActive}
+			auth.ApplyCredentialResult(a, auth.Result{AuthID: a.ID, Provider: provider, Model: "m", Error: &auth.Error{HTTPStatus: http.StatusForbidden, Message: "model forbidden"}}, at, auth.CredentialResultPolicy{})
+			retry := 10 * time.Minute
+			auth.ApplyCredentialResult(a, auth.Result{AuthID: a.ID, Provider: provider, Model: "sibling", CredentialScope: true, Error: &auth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "account quota"}, RetryAfter: &retry}, at.Add(time.Minute), auth.CredentialResultPolicy{})
+			records := auth.CredentialCooldowns(a, at.Add(time.Minute), false)
+			raw, err := json.Marshal(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var public auth.Auth
+			if err := json.Unmarshal(raw, &public); err != nil {
+				t.Fatal(err)
+			}
+			for _, elapsed := range []time.Duration{2 * time.Minute, 12 * time.Minute} {
+				now := at.Add(elapsed)
+				full := public.Clone()
+				auth.RestoreProjectedCredentialCooldowns(full, records, now, false)
+				for _, model := range []string{provider + "/m", provider + "/other"} {
+					base := public
+					base.ModelStates = nil
+					got, why, next := auth.ProjectedModelAvailability(&base, public.ModelStates, records, (*auth.ModelState).Clone, model, now)
+					want, reason, deadline := auth.ModelAvailability(full, model, now)
+					if got != want || why != reason || !next.Equal(deadline) {
+						t.Fatalf("%s at %s got (%v,%s,%v), want (%v,%s,%v)", model, elapsed, got, why, next, want, reason, deadline)
+					}
+				}
+			}
+		})
 	}
 }
 
