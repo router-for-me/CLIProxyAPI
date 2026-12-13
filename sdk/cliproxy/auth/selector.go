@@ -1997,7 +1997,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			isFork = true
 		}
 	}
-	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
+	isSubagent := !isFork && (isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemoryRequest(opts.Headers))
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
@@ -3626,7 +3626,7 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
-	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isFork {
+	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isAuxiliaryMemoryRequest(res.Options.Headers) && !isFork {
 		fallbackKey = sessionAffinityCacheKey(ns, fallbackID, nsModel, callerScope)
 	}
 	if res.Success {
@@ -3789,7 +3789,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		}
 	}
 	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-	if !isFork && !info.IsFork && fallbackID != primaryID && (!isSubagentSession(primaryID, fallbackID) || s.subagentAffinity) {
+	if !isFork && !info.IsFork && fallbackID != primaryID && (!(isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemoryRequest(opts.Headers)) || s.subagentAffinity) {
 		return checkID(fallbackID)
 	}
 	return "", false
@@ -3800,6 +3800,24 @@ func isGuardianRequest(headers http.Header) bool {
 	for key, values := range headers {
 		if strings.EqualFold(key, "X-Openai-Subagent") && len(values) > 0 {
 			return strings.EqualFold(strings.TrimSpace(values[0]), "guardian")
+		}
+	}
+	return false
+}
+
+// isAuxiliaryMemoryRequest matches Codex background memory and Computer History
+// (memgen) requests so they obey session-affinity-subagents instead of
+// inheriting or overwriting the interactive parent thread's credential binding.
+func isAuxiliaryMemoryRequest(headers http.Header) bool {
+	for key, values := range headers {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(key, "X-OpenAI-Memgen-Request") && strings.EqualFold(strings.TrimSpace(values[0]), "true") {
+			return true
+		}
+		if strings.EqualFold(key, "X-Openai-Subagent") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(values[0])), "memory") {
+			return true
 		}
 	}
 	return false
