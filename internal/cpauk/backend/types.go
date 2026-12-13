@@ -108,6 +108,7 @@ type RepriceOptions struct {
 }
 type RepriceResult struct {
 	Matched         int64
+	Processed       int64
 	Updated         int64
 	Checkpoint      string
 	Completed       bool

@@ -111,6 +111,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		result.Matched = int64(matched)
 	}
 	if len(events) > 0 {
+		result.Processed = int64(len(events))
 		last := events[len(events)-1]
 		result.Checkpoint = formatRepriceCheckpoint(digest, last.RequestedAt.UnixNano(), last.AttemptID)
 	}

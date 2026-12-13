@@ -4112,3 +4112,7 @@ Validation: online maintenance lifecycle regression, reprice handler tests, and 
 ### 2026-12-14 - Merge origin PR #10
 
 Merged origin PR #10 (`7f174ed23da32f75aff5ddfb84a92d602dc143a1`), optimizing ClickHouse telemetry storage v2 schema and compaction. The optimization is included before online analytics reprocessing performance validation.
+
+### 2026-12-14 - Fix reprice checkpoint advancement and progress
+
+Merged origin PR #10 before profiling. Reprice checkpoints now remain tied to the durable event ordering fields and maintenance progress counts processed chunks for dry-run and live runs instead of reporting a misleading constant 95%. This fixes repeated scans when serialized event timestamps are rounded or stale and enables a 30M-event run to terminate.

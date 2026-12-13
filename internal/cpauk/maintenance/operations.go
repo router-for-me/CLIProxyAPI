@@ -79,7 +79,7 @@ func StoreOperations(database Store) map[string]Operation {
 				return nil, err
 			}
 			checkpoint, _ := options["checkpoint"].(string)
-			var matched, updated int64
+			var matched, processed, updated int64
 			var effectiveStart time.Time
 			var retainedCutoff *time.Time
 			historyComplete := true
@@ -96,6 +96,7 @@ func StoreOperations(database Store) map[string]Operation {
 					return nil, errReprice
 				}
 				matched = result.Matched
+				processed += result.Processed
 				updated += result.Updated
 				for _, change := range result.Changes {
 					if errDiff := diff.Add(change); errDiff != nil {
@@ -106,14 +107,14 @@ func StoreOperations(database Store) map[string]Operation {
 				effectiveStart = result.EffectiveStart
 				retainedCutoff = result.RetainedCutoff
 				historyComplete = result.HistoryComplete
-				percent := 95
-				if matched > 0 && !dryRun {
-					percent = min(95, int(updated*95/matched))
+				percent := 0
+				if matched > 0 {
+					percent = min(95, int(processed*95/matched))
 				}
 				progress(percent, checkpoint)
 				if result.Completed {
 					summary := map[string]any{
-						"matched": matched, "updated": updated, "checkpoint": checkpoint,
+						"matched": matched, "processed": processed, "updated": updated, "checkpoint": checkpoint,
 						"completed": true, "dry_run": dryRun, "effective_start": effectiveStart,
 						"retained_cutoff": retainedCutoff, "history_complete": historyComplete,
 					}
