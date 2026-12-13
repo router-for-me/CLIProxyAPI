@@ -60,6 +60,10 @@ func TestClaudeCooldownMessageMatchesRetryAfter(t *testing.T) {
 			if strings.Contains(message, "retry after") {
 				t.Fatalf("error.message = %q, must not label proxy cooldown as retry after", message)
 			}
+			wantSeconds, _ := strconv.ParseInt(recorder.Header().Get("Retry-After"), 10, 64)
+			if got, ok := t3ResetSeconds(message); !ok || got != wantSeconds {
+				t.Fatalf("T3 reset = %ds (parsed=%v), want Retry-After %ds (message %q)", got, ok, wantSeconds, message)
+			}
 		})
 	}
 }
@@ -95,6 +99,9 @@ func TestClaudeCooldownMessageInCommittedStream(t *testing.T) {
 	}
 	if strings.Contains(message, "retry after") {
 		t.Fatalf("SSE error.message = %q, must not label proxy cooldown as retry after", message)
+	}
+	if got, ok := t3ResetSeconds(message); !ok || got != 8250 {
+		t.Fatalf("T3 reset = %ds (parsed=%v), want 8250s (message %q)", got, ok, message)
 	}
 }
 
@@ -236,18 +243,72 @@ func TestClaudeCooldownMessagesRoute(t *testing.T) {
 	}
 }
 
-// t3CooldownMessagePattern mirrors the patterns T3 Code applies to the Claude
-// CLI result text ("API Error: Request rejected (429) · " + error.message).
-var t3CooldownMessagePattern = regexp.MustCompile(`^All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)?(?: \(last error: [\s\S]*\))? \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)$`)
+// T3 Code parses the Claude CLI result text for a 429, which is
+// "API Error: Request rejected (429) · " followed by error.message. These are
+// its patterns, verbatim and in the order it applies them.
+const t3CLIResultPrefix = "API Error: Request rejected (429) · All credentials for model "
 
-func t3CooldownSeconds(match []string) int64 {
+var (
+	t3CooldownPattern          = regexp.MustCompile(`^API Error: Request rejected \(429\) \x{00B7} All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)`)
+	t3CooldownLastErrorPattern = regexp.MustCompile(`^API Error: Request rejected \(429\) \x{00B7} All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(last error: [\s\S]*\) \(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)$`)
+	t3GenericResetPattern      = regexp.MustCompile(`\(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)`)
+)
+
+// t3ResetSeconds returns the reset delay T3 Code derives from error.message.
+func t3ResetSeconds(message string) (int64, bool) {
+	result := "API Error: Request rejected (429) · " + message
+	var match []string
+	if strings.HasPrefix(result, t3CLIResultPrefix) {
+		if match = t3CooldownPattern.FindStringSubmatch(result); match == nil {
+			match = t3CooldownLastErrorPattern.FindStringSubmatch(result)
+		}
+	} else {
+		match = t3GenericResetPattern.FindStringSubmatch(result)
+	}
+	if match == nil {
+		return 0, false
+	}
 	var total int64
 	for i, unit := range []int64{3600, 60, 1} {
 		if value, errParse := strconv.ParseInt(match[i+1], 10, 64); errParse == nil {
 			total += value * unit
 		}
 	}
-	return total
+	return total, total > 0
+}
+
+func TestClaudeCooldownMessageIsT3ParsableForAnyModelName(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name      string
+		model     string
+		provider  string
+		wantModel string
+	}{
+		{name: "plain", model: "claude-opus-5-5", wantModel: "claude-opus-5-5"},
+		{name: "thinking suffix", model: "claude-opus-5-5(high)", wantModel: "claude-opus-5-5[high]"},
+		{name: "alias with spaces", model: "my opus alias", wantModel: "my_opus_alias"},
+		{name: "empty model", model: "", wantModel: "requested_model"},
+		{name: "via provider", model: "claude-opus-5-5(8192)", provider: "claude", wantModel: "claude-opus-5-5[8192]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			handler := NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{})
+			handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+				StatusCode: http.StatusTooManyRequests,
+				Error:      coreauth.NewModelCooldownError(tt.model, tt.provider, 3*time.Hour+16*time.Minute+16*time.Second),
+			})
+			message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
+			if !strings.HasPrefix(message, "All credentials for model "+tt.wantModel+" are cooling down") {
+				t.Fatalf("error.message = %q, want model shown as %q", message, tt.wantModel)
+			}
+			if got, ok := t3ResetSeconds(message); !ok || got != 11776 {
+				t.Fatalf("T3 reset = %ds (parsed=%v), want 11776s (message %q)", got, ok, message)
+			}
+		})
+	}
 }
 
 type cooldownClaudeTestExecutor struct {
@@ -318,19 +379,20 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				}
 
 				// T3 Code derives the usage-limit reset time (and auto-resume) by
-				// parsing this exact message shape; keep the "(reset after ...)"
-				// suffix in sync with Retry-After.
+				// parsing this message; keep the "(reset after ...)" suffix in
+				// sync with Retry-After.
 				message := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.message").String()
-				match := t3CooldownMessagePattern.FindStringSubmatch(message)
-				if match == nil {
-					t.Fatalf("error.message = %q, want T3-parsable cooldown message", message)
-				}
-				if got := t3CooldownSeconds(match); got != seconds {
-					t.Fatalf("reset after = %ds, want Retry-After %ds (message %q)", got, seconds, message)
+				if got, ok := t3ResetSeconds(message); !ok || got != seconds {
+					t.Fatalf("T3 reset = %ds (parsed=%v), want Retry-After %ds (message %q)", got, ok, seconds, message)
 				}
 
-				// Unified rate-limit headers carry the reset time Claude clients
-				// need to resume, so they are sent regardless of passthrough.
+				if !passthrough {
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
+						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
+					}
+					return
+				}
+
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
 				}
@@ -352,47 +414,6 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 				}
 			})
 		}
-	}
-}
-
-func TestClaudeRateLimitHeadersWithoutPassthroughOnlyExposeUnifiedHeaders(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	addon := http.Header{
-		"Anthropic-Ratelimit-Unified-Status": {"rejected"},
-		"Anthropic-Ratelimit-Unified-Reset":  {"1900000000"},
-		"Retry-After":                        {"300"},
-		"X-Upstream-Internal":                {"secret"},
-	}
-	for _, tt := range []struct {
-		name        string
-		status      int
-		wantUnified bool
-	}{
-		{name: "429", status: http.StatusTooManyRequests, wantUnified: true},
-		{name: "500", status: http.StatusInternalServerError, wantUnified: false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-			handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: false}, nil))
-			handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
-				StatusCode: tt.status,
-				Error:      errors.New(`{"error":{"type":"rate_limit_error","message":"upstream quota exceeded"}}`),
-				Addon:      addon.Clone(),
-			})
-			gotUnified := recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset") == "1900000000" &&
-				recorder.Header().Get("Anthropic-Ratelimit-Unified-Status") == "rejected"
-			if gotUnified != tt.wantUnified {
-				t.Fatalf("unified headers present = %v, want %v; headers=%v", gotUnified, tt.wantUnified, recorder.Header())
-			}
-			if got := recorder.Header().Get("X-Upstream-Internal"); got != "" {
-				t.Fatalf("X-Upstream-Internal = %q, want hidden without passthrough", got)
-			}
-			if got := recorder.Header().Get("Retry-After"); got != "" {
-				t.Fatalf("Retry-After = %q, want untrusted upstream value hidden without passthrough", got)
-			}
-		})
 	}
 }
 

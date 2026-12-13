@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -598,7 +599,7 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (reset after " + delay + ")"
+				message = claudeCooldownMessageWithClientSafeModel(message) + " (reset after " + delay + ")"
 			}
 		}
 	}
@@ -655,19 +656,6 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && msg.Addon != nil && status == http.StatusTooManyRequests && !handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
-		// Claude clients read the reset time of a usage limit from the unified
-		// rate-limit headers, so expose them even when passthrough is disabled.
-		for key, values := range msg.Addon {
-			if len(values) == 0 || !isClaudeUnifiedRateLimitHeader(key) {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
-		}
-	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
 		for key, values := range msg.Addon {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -697,8 +685,36 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	_, _ = c.Writer.Write(body)
 }
 
-func isClaudeUnifiedRateLimitHeader(key string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "anthropic-ratelimit-unified-")
+const (
+	claudeCooldownMessagePrefix = "All credentials for model "
+	claudeCooldownMessageMarker = " are cooling down"
+)
+
+// claudeCooldownMessageWithClientSafeModel rewrites parentheses and whitespace
+// in the model name of a cooldown message. Clients such as T3 Code parse the
+// reset time from this message and expect the model name to be a single token
+// without parentheses, which thinking suffixes like "model(high)" would break.
+func claudeCooldownMessageWithClientSafeModel(message string) string {
+	rest, ok := strings.CutPrefix(message, claudeCooldownMessagePrefix)
+	if !ok {
+		return message
+	}
+	end := strings.Index(rest, claudeCooldownMessageMarker)
+	if end <= 0 {
+		return message
+	}
+	model := strings.Map(func(r rune) rune {
+		switch {
+		case r == '(':
+			return '['
+		case r == ')':
+			return ']'
+		case unicode.IsSpace(r):
+			return '_'
+		}
+		return r
+	}, rest[:end])
+	return claudeCooldownMessagePrefix + model + rest[end:]
 }
 
 func claudeErrorText(err error) string {
