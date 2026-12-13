@@ -544,3 +544,43 @@ func TestGitRejectedPushPreservesStageWithoutBranchChange(t *testing.T) {
 	assertRemoteTreePath(t, remote, "master", gitConfigPath, false)
 	assertRemoteTreePath(t, remote, "master", "auths/peer.json", true)
 }
+
+func TestSetupGitRemoteRepositoryDisablesAutoMaintenance(t *testing.T) {
+	remoteDir := setupGitRemoteRepository(t, t.TempDir(), "master", testBranchSpec{name: "master", contents: "base\n"})
+
+	remoteRepo, errOpen := git.PlainOpen(remoteDir)
+	if errOpen != nil {
+		t.Fatalf("open bare remote: %v", errOpen)
+	}
+	defer func() {
+		if errClose := remoteRepo.Close(); errClose != nil {
+			t.Errorf("close bare remote: %v", errClose)
+		}
+	}()
+
+	remoteConfig, errConfig := remoteRepo.Config()
+	if errConfig != nil {
+		t.Fatalf("get bare remote config: %v", errConfig)
+	}
+	if got := remoteConfig.Raw.Section("receive").Option("autogc"); got != "false" {
+		t.Fatalf("bare remote receive.autogc = %q, want %q", got, "false")
+	}
+	if got := remoteConfig.Raw.Section("maintenance").Option("auto"); got != "false" {
+		t.Fatalf("bare remote maintenance.auto = %q, want %q", got, "false")
+	}
+
+	gitPath, errLookup := exec.LookPath("git")
+	if errLookup != nil {
+		return
+	}
+	for _, key := range []string{"receive.autogc", "maintenance.auto"} {
+		cmd := exec.Command(gitPath, "-C", remoteDir, "config", "--local", "--bool", "--get", key)
+		out, errRun := cmd.CombinedOutput()
+		if errRun != nil {
+			t.Fatalf("git config --local --bool --get %s: %v\n%s", key, errRun, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "false" {
+			t.Fatalf("native git %s = %q, want %q", key, got, "false")
+		}
+	}
+}

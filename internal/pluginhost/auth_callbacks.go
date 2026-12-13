@@ -435,75 +435,7 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 			}
 			out = append(out, auth)
 		}
-		for index, auth := range out {
-			coreauth.NormalizeCredentialMetadata(auth.Metadata)
-			if len(out) == 1 {
-				if auth.Metadata == nil {
-					auth.Metadata = make(map[string]any, len(metadata))
-				}
-				for key, value := range metadata {
-					if _, exists := auth.Metadata[key]; !exists {
-						auth.Metadata[key] = value
-					}
-				}
-				if pts, ok := auth.Storage.(*pluginTokenStorage); ok && pts != nil && len(bytes.TrimSpace(pts.rawJSON)) == 0 {
-					pts.rawJSON = bytes.Clone(data)
-				}
-			}
-			if len(out) > 1 {
-				coreauth.MarkPluginVirtualAuth(auth, path, index)
-			}
-			if strings.TrimSpace(auth.FileName) == "" {
-				auth.FileName = fileName
-			}
-			if len(out) == 1 && (strings.TrimSpace(auth.ID) == "" || auth.ID == defaultAuthID) {
-				if existing := h.findExistingAuthForSave(auth.ID, path, true); existing != nil && strings.TrimSpace(existing.ID) != "" {
-					auth.ID = strings.TrimSpace(existing.ID)
-				}
-			}
-			if strings.TrimSpace(auth.ID) == "" {
-				auth.ID = defaultAuthID
-			}
-			auth.CreatedAt = now
-			auth.UpdatedAt = now
-			if auth.Attributes == nil {
-				auth.Attributes = make(map[string]string)
-			}
-			auth.Attributes[coreauth.AttributePath] = path
-			auth.Attributes[coreauth.AttributeSource] = path
-			auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
-			if okDisabled && disabled {
-				auth.Disabled = true
-				auth.Status = coreauth.StatusDisabled
-				if auth.Metadata == nil {
-					auth.Metadata = make(map[string]any)
-				}
-				auth.Metadata["disabled"] = true
-			}
-			if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
-				auth.ProxyURL = strings.TrimSpace(p)
-			}
-			if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-				auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
-			}
-			if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-				return nil, fmt.Errorf("invalid auth weight: %w", errWeight)
-			}
-			coreauth.ApplyAuthPriorityMetadata(auth, metadata)
-			if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
-				if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
-					setter.SetMetadata(auth.Metadata)
-				}
-			}
-			if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
-				coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
-			}
-			coreauth.ApplyCustomHeadersFromMetadata(auth)
-			if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
-				preserveExistingAuthState(auth, existing)
-			}
-		}
-		return out, nil
+		return h.finalizePluginParsedAuths(out, metadata, path, fileName, defaultAuthID, data, disabled, okDisabled, now)
 	}
 
 	if provider == "" {
@@ -548,7 +480,99 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 	}
 	coreauth.ApplyAuthPriorityMetadata(auth, metadata)
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
+	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+	}
 	return []*coreauth.Auth{auth}, nil
+}
+
+func (h *Host) clockNow() time.Time {
+	return time.Now().UTC()
+}
+
+func (h *Host) finalizePluginParsedAuths(out []*coreauth.Auth, metadata map[string]any, path, fileName, defaultAuthID string, data []byte, disabled, okDisabled bool, now time.Time) ([]*coreauth.Auth, error) {
+	for index, auth := range out {
+		coreauth.NormalizeCredentialMetadata(auth.Metadata)
+		if len(out) == 1 {
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any, len(metadata))
+			}
+			for key, value := range metadata {
+				if key == coreauth.AttributeAuthKind {
+					if existingKind, _ := auth.Metadata[coreauth.AttributeAuthKind].(string); strings.TrimSpace(existingKind) != "" {
+						continue
+					}
+					if rawKind, ok := value.(string); ok && strings.TrimSpace(rawKind) != "" {
+						auth.Metadata[coreauth.AttributeAuthKind] = strings.TrimSpace(rawKind)
+					}
+					continue
+				}
+				if _, exists := auth.Metadata[key]; !exists {
+					auth.Metadata[key] = value
+				}
+			}
+			if pts, ok := auth.Storage.(*pluginTokenStorage); ok && pts != nil && len(bytes.TrimSpace(pts.rawJSON)) == 0 {
+				pts.rawJSON = bytes.Clone(data)
+			}
+		}
+		if len(out) > 1 {
+			coreauth.MarkPluginVirtualAuth(auth, path, index)
+		}
+		if strings.TrimSpace(auth.FileName) == "" {
+			auth.FileName = fileName
+		}
+		if len(out) == 1 && (strings.TrimSpace(auth.ID) == "" || auth.ID == defaultAuthID) {
+			if existing := h.findExistingAuthForSave(auth.ID, path, true); existing != nil && strings.TrimSpace(existing.ID) != "" {
+				auth.ID = strings.TrimSpace(existing.ID)
+			}
+		}
+		if strings.TrimSpace(auth.ID) == "" {
+			auth.ID = defaultAuthID
+		}
+		auth.CreatedAt = now
+		auth.UpdatedAt = now
+		if auth.Attributes == nil {
+			auth.Attributes = make(map[string]string)
+		}
+		auth.Attributes[coreauth.AttributePath] = path
+		auth.Attributes[coreauth.AttributeSource] = path
+		auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
+		coreauth.InheritFileAuthKind(auth, metadata)
+		if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+			auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+		}
+		if okDisabled && disabled {
+			auth.Disabled = true
+			auth.Status = coreauth.StatusDisabled
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any)
+			}
+			auth.Metadata["disabled"] = true
+		}
+		if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
+			auth.ProxyURL = strings.TrimSpace(p)
+		}
+		if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
+			auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
+		}
+		if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
+			return nil, fmt.Errorf("invalid auth weight: %w", errWeight)
+		}
+		coreauth.ApplyAuthPriorityMetadata(auth, metadata)
+		if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
+			if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+				setter.SetMetadata(auth.Metadata)
+			}
+		}
+		if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
+			coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
+		}
+		coreauth.ApplyCustomHeadersFromMetadata(auth)
+		if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
+			preserveExistingAuthState(auth, existing)
+		}
+	}
+	return out, nil
 }
 
 func preserveExistingAuthState(dst, existing *coreauth.Auth) {
@@ -737,7 +761,9 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 	}
 	if accountType, account := auth.AccountInfo(); accountType != "" || account != "" {
 		entry.AccountType = accountType
-		entry.Account = account
+		if accountType != "api_key" {
+			entry.Account = account
+		}
 	}
 	if !auth.CreatedAt.IsZero() {
 		entry.CreatedAt = auth.CreatedAt

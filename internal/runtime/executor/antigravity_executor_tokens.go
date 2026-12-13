@@ -57,6 +57,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	e.obfuscateSensitiveWordsDoc(doc)
 	helps.PrepareAntigravityClaudeStructuredOutputDoc(selection.ID, doc)
 	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+	antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(selection.ID, doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
 	changedReplay, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
@@ -168,6 +169,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	)
 	for {
 		attemptReq := httpReq
+		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 		var errDo error
 		httpResp, errDo = helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(attemptReq)
 		if errDo != nil {

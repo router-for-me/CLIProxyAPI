@@ -799,19 +799,12 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 				manager := NewManager(nil, nil, hook)
 
 				barrier := "issue8816-home-barrier-" + uuid.NewString()
-				var recMu sync.Mutex
-				var records []coreusage.Record
+				enableHomeFeedbackQueue(t)
 				arrived := make(chan struct{})
 				pluginName := t.Name() + "-" + uuid.NewString()
 				coreusage.RegisterNamedPlugin(pluginName, homeResultCapture(func(record coreusage.Record) {
 					if record.Provider == barrier {
 						close(arrived)
-						return
-					}
-					if record.AuthID == auth.ID {
-						recMu.Lock()
-						records = append(records, record)
-						recMu.Unlock()
 					}
 				}))
 				t.Cleanup(func() { coreusage.RegisterNamedPlugin(pluginName, homeResultCapture(func(coreusage.Record) {})) })
@@ -865,13 +858,8 @@ func TestIssue8816_PostTerminalSuccessAndLateCanceledErrorRecordSingleOutcome(t 
 				if len(results) != 1 || !results[0].Success || results[0].ExecutionSeq != execSeq {
 					t.Fatalf("Home OnResult outcomes = %+v, want exactly 1 success(seq=%d)", results, execSeq)
 				}
-				recMu.Lock()
-				gotRecords := append([]coreusage.Record(nil), records...)
-				recMu.Unlock()
-				if len(gotRecords) != 1 {
-					t.Fatalf("Home credential failure records = %d (%+v), want 1", len(gotRecords), gotRecords)
-				}
-				if rec := gotRecords[0]; !rec.Failed || rec.ExecutorType != homeResultExecutorType || rec.Fail.StatusCode != ltc.wantStatus || rec.Generate == nil || *rec.Generate {
+				rec := readHomeFeedback(t)
+				if rec.AuthID != auth.ID || !rec.Failed || !rec.Fail.StateOnly || rec.ExecutorType != homeResultExecutorType || rec.Fail.StatusCode != ltc.wantStatus || rec.Generate == nil || *rec.Generate {
 					t.Fatalf("Home credential failure record = %+v, want Failed=true ExecutorType=%q StatusCode=%d Generate=false",
 						rec, homeResultExecutorType, ltc.wantStatus)
 				}

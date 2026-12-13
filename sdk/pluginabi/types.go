@@ -45,7 +45,13 @@ const (
 	// Version 12 adds plugin compaction takeover via capabilities.compaction_provider
 	// and compaction.compact / compaction.seal / compaction.expand, and includes
 	// Alt on model.route requests.
-	SchemaVersion uint32 = 12
+	// Version 13 lets response interceptors opt out of receiving OriginalRequest and
+	// RequestBody via response_interceptor_omit_request_bodies and lets stream chunk
+	// interceptors opt out on StreamChunkHeaderInitIndex via
+	// stream_chunk_omit_request_bodies_on_header_init; RequestID, Kind, headers, and
+	// metadata remain populated. Plugins that declare the flags on schema_version < 13
+	// (or do not declare them) still receive the request bodies.
+	SchemaVersion uint32 = 13
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -79,6 +85,13 @@ const (
 	// SchemaVersionCompaction is the first schema version that supports plugin
 	// compaction summary takeover, sealing, and replay expansion.
 	SchemaVersionCompaction uint32 = 12
+	// SchemaVersionResponseInterceptorOmitRequestBodies is the first schema version where
+	// response interceptors may opt out of receiving OriginalRequest and RequestBody.
+	SchemaVersionResponseInterceptorOmitRequestBodies uint32 = 13
+	// SchemaVersionStreamChunkHeaderInitOmitRequestBodies is the first schema version where
+	// stream chunk interceptors may opt out of receiving OriginalRequest and RequestBody
+	// on StreamChunkHeaderInitIndex calls.
+	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
 )
 
 const (

@@ -26,7 +26,9 @@ import (
 type convertGeminiResponseToOpenAIChatParams struct {
 	UnixTimestamp int64
 	// FunctionIndex tracks tool call indices per candidate index to support multiple candidates.
-	FunctionIndex            map[int]int
+	FunctionIndex map[int]int
+	// ImageIndex tracks emitted image indices per candidate index across streaming chunks.
+	ImageIndex               map[int]int
 	SawToolCall              map[int]bool
 	SawFinishReason          map[int]bool
 	UpstreamFinishReason     map[int]string
@@ -139,6 +141,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 		*param = &convertGeminiResponseToOpenAIChatParams{
 			UnixTimestamp:            0,
 			FunctionIndex:            make(map[int]int),
+			ImageIndex:               make(map[int]int),
 			SawToolCall:              make(map[int]bool),
 			SawFinishReason:          make(map[int]bool),
 			UpstreamFinishReason:     make(map[int]string),
@@ -151,6 +154,9 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 	p := (*param).(*convertGeminiResponseToOpenAIChatParams)
 	if p.FunctionIndex == nil {
 		p.FunctionIndex = make(map[int]int)
+	}
+	if p.ImageIndex == nil {
+		p.ImageIndex = make(map[int]int)
 	}
 	if p.SawToolCall == nil {
 		p.SawToolCall = make(map[int]bool)
@@ -512,7 +518,8 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 						if imagesCount == 0 {
 							_ = templateDoc.SetRaw("choices.0.delta.images", `[]`)
 						}
-						imageIndex := imagesCount
+						imageIndex := p.ImageIndex[candidateIndex]
+						p.ImageIndex[candidateIndex]++
 						imagesCount++
 						imageDoc := ojson.NewDocString(`{"type":"image_url","image_url":{"url":""}}`)
 						_ = imageDoc.Set("index", imageIndex)

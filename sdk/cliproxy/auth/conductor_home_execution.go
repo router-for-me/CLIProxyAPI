@@ -308,10 +308,18 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			roundTiming.Observe(noModelsErr)
 			continue
 		}
-		crossAccountFailover := selection.crossAccount || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID)
+		priorAttempted := requestAttemptedAuthsFromContext(ctx)
+		crossAccountFailover := selection.crossAccount ||
+			isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, priorAttempted, auth.ID) ||
+			(canonicalSchedulingProvider(selection.Provider) == "antigravity" && priorAttempted != nil && priorAttempted.hasSignedRequestMaterial() && priorAttempted.hasDispatchedOtherThan(auth.ID))
 		if crossAccountFailover {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
 		}
+		var scrubExec ProviderExecutor
+		if strings.TrimSpace(selection.ExecutorPlugin) == "" {
+			scrubExec = selection.Executor
+		}
+		recordRequestDispatchedAuth(ctx, selection.Provider, scrubExec, auth.ID)
 		preparedAuth, errPrepare := m.prepareHomeRequestAuth(execCtx, selection, models[0])
 		if errPrepare != nil {
 			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
@@ -352,7 +360,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			m.reportHomeResult(execCtx, result, auth)
 			releaseAttempt()
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(selection.Provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+			if shouldWrapRequestScopedContinueError(selection.Provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
@@ -483,6 +491,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				preparedAuth = currentAuth
 			}
 			errExecute = markUpstreamExecutionAttemptFromContext(execCtx, errExecute)
+			if errIntercept == nil && !executorReportsAntigravityBusinessAttempt(executor) && (errExecute == nil || hasUpstreamExecutionAttempt(errExecute)) {
+				recordRequestExecutedAuth(ctx, attemptedAuthID)
+			}
 			durationHomeExec := time.Since(startHomeExec)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				releaseAttempt()
@@ -534,6 +545,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			m.reportHomeResult(execCtx, result, preparedAuth)
 			roundTiming.Observe(errExecute)
+			if shouldWrapRequestScopedContinueError(selection.Provider, errExecute, action, okAction) {
+				errExecute = wrapRequestScopedContinueError(errExecute)
+			}
 			if isRequestStopError(errExecute) {
 				errExecute = annotateTrustedRetryAfterByHint(errExecute)
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
@@ -656,7 +670,7 @@ func wrapHomeStream(ctx context.Context, result *cliproxyexecutor.StreamResult, 
 }
 
 func sanitizeDownstreamWebsocketFallbackRequest(ctx context.Context, auth *Auth, req cliproxyexecutor.Request) cliproxyexecutor.Request {
-	if !cliproxyexecutor.DownstreamWebsocket(ctx) || authWebsocketsEnabled(auth) || len(req.Payload) == 0 {
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) || AuthWebsocketsEnabled(auth) || len(req.Payload) == 0 {
 		return req
 	}
 	updated, errDelete := ojson.DeleteBytes(req.Payload, "generate")

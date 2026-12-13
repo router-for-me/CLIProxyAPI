@@ -1,8 +1,10 @@
 package responses
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -37,7 +39,9 @@ const (
 //   - input[].type==message with input_text/output_text -> user/assistant messages
 //   - function_call/custom_tool_call -> assistant tool_use
 //   - function_call_output/custom_tool_call_output -> user tool_result
-//   - top-level tools and input[].additional_tools -> Claude tools[].input_schema
+//   - top-level tools and leading input[].additional_tools -> Claude tools[].input_schema;
+//     mid-conversation input[].additional_tools -> in-place role=system tool_addition
+//     blocks when WithInlineAdditionalTools opts in
 //   - max_output_tokens -> max_tokens
 //   - stream passthrough via parameter
 func ConvertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
@@ -178,10 +182,50 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	if instr := root.Get("instructions"); instr.Type == ojson.String {
 		appendSystemText(instr.String())
 	}
+	names := buildClaudeToolNames(root, toolSearch)
+	allDescriptors := responsesToolDescriptors(root, toolSearch)
+	inlineAdditionalTools := inlineAdditionalToolsFor(ctx)
+	firstConversationItemIndex := responsesFirstConversationItemIndex(root)
+	var winners map[string]responsesToolDescriptor
+	if inlineAdditionalTools {
+		winners = responsesChronologicalToolWinners(allDescriptors, firstConversationItemIndex)
+	} else {
+		winners = responsesToolWinners(root, toolSearch)
+	}
+	declWinners := winners
+	// Native tool search declares discovered tools as deferred and replays
+	// search results as tool_reference blocks, which keeps the cached prefix.
+	nativeToolSearch := responsesClientToolSearchWins(allDescriptors)
+	// Resolve allowed_tools before input processing so historical
+	// tool_search_output tool_reference blocks, inline tool_addition blocks,
+	// and final tools[] use the exact same allowed tool set.
+	allowedToolsActive, allowedToolsMode, allowedToolsModeValid, allowedWinners, allowedEntries, allowedToolNameMap := resolveResponsesAllowedToolsFilterWithWinners(root, allDescriptors, winners)
+	if allowedToolsActive {
+		winners = allowedWinners
+	}
+
+	inlineBlocksByInputIndex := map[int]responsesInlineToolAdditionItem{}
+	if inlineAdditionalTools {
+		inlineBlocksByInputIndex = buildResponsesInlineToolAdditions(
+			allDescriptors,
+			declWinners,
+			winners,
+			names,
+			firstConversationItemIndex,
+			allowedToolsActive,
+			allowedEntries,
+			allowedToolNameMap,
+		)
+	}
+
 	type responsesSystemInputEntry struct {
-		blocks   [][]byte
-		eligible bool
-		emitted  bool
+		blocks         [][]byte
+		eligible       bool
+		emitted        bool
+		isToolAddition bool
+		toolOrders     []int
+		toolNames      [][2]string
+		descriptors    []responsesToolDescriptor
 	}
 	topLevelSystemItems := topLevelSystemItemsFor(ctx, modelName)
 	var systemInputEntries []responsesSystemInputEntry
@@ -191,6 +235,22 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		itemIndex := -1
 		input.ForEach(func(_, item ojson.Result) bool {
 			itemIndex++
+			if item.Get("type").String() == "additional_tools" {
+				if inlineAdditionalTools && conversationStarted {
+					if inlineItem, ok := inlineBlocksByInputIndex[itemIndex]; ok && len(inlineItem.blocks) > 0 {
+						systemInputEntryByIndex[itemIndex] = len(systemInputEntries)
+						systemInputEntries = append(systemInputEntries, responsesSystemInputEntry{
+							blocks:         inlineItem.blocks,
+							eligible:       true,
+							isToolAddition: true,
+							toolOrders:     inlineItem.toolOrders,
+							toolNames:      inlineItem.toolNames,
+							descriptors:    inlineItem.descriptors,
+						})
+					}
+				}
+				return true
+			}
 			if !isResponsesSystemLevelRole(item.Get("role").String()) {
 				conversationStarted = true
 				return true
@@ -206,18 +266,33 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		})
 	}
 
-	names := buildClaudeToolNames(root, toolSearch)
-	allDescriptors := responsesToolDescriptors(root, toolSearch)
-	winners := responsesToolWinners(root, toolSearch)
-	// Native tool search declares discovered tools as deferred and replays
-	// search results as tool_reference blocks, which keeps the cached prefix.
-	nativeToolSearch := responsesClientToolSearchWins(allDescriptors)
-	// Resolve allowed_tools before input processing so historical
-	// tool_search_output tool_reference blocks and final tools[] use the exact
-	// same allowed tool set.
-	allowedToolsActive, allowedToolsMode, allowedToolsModeValid, allowedWinners := resolveResponsesAllowedToolsFilter(root, winners, toolSearch)
-	if allowedToolsActive {
-		winners = allowedWinners
+	type emittedInlineToolOccurrence struct {
+		msgIdx     int
+		order      int
+		claudeName string
+	}
+	includedToolNames := map[string]struct{}{}
+	emittedInlineToolOrders := map[int]struct{}{}
+	emittedInlineOccurrencesByName := map[string][]emittedInlineToolOccurrence{}
+	promotedInlineToolOverrides := map[string]responsesToolDescriptor{}
+
+	// Track declarations visible up to the current input item in inline mode so
+	// later tool declarations cannot rewrite bare historical tool calls.
+	var visibleDeclWinners map[string]responsesToolDescriptor
+	var midDeclDescriptorsByInputIndex map[int][]responsesToolDescriptor
+	if inlineAdditionalTools {
+		visibleDeclWinners = map[string]responsesToolDescriptor{}
+		midDeclDescriptorsByInputIndex = map[int][]responsesToolDescriptor{}
+		for _, d := range allDescriptors {
+			if isResponsesTopLevelToolDescriptor(d, firstConversationItemIndex) {
+				current, exists := visibleDeclWinners[d.name]
+				if !exists || responsesToolDescriptorPrecedes(d, current) {
+					visibleDeclWinners[d.name] = d
+				}
+			} else if d.inputIndex >= firstConversationItemIndex {
+				midDeclDescriptorsByInputIndex[d.inputIndex] = append(midDeclDescriptorsByInputIndex[d.inputIndex], d)
+			}
+		}
 	}
 
 	// input array processing
@@ -229,9 +304,10 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	pendingThinkingBlockIndex := -1
 	var turnHasEmptyWebSearchResult bool
 	// Anthropic accepts a role=system turn only after a user message and before
-	// an assistant message or the end of messages. Mid-session system items are
-	// therefore queued until a user message is emitted, which may be the user
-	// message still being accumulated or a later one, and placed right after it.
+	// an assistant message or the end of messages. Mid-session system items and
+	// inline additional_tools items are therefore queued until a user message is
+	// emitted, which may be the user message still being accumulated or a later
+	// one, and placed right after it.
 	var pendingSystemEntryIndices []int
 	appendMessage := func(msg []byte) {
 		messageBlocks = append(messageBlocks, msg)
@@ -239,10 +315,30 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			return
 		}
 		for _, entryIdx := range pendingSystemEntryIndices {
+			entry := &systemInputEntries[entryIdx]
 			systemDoc := ojson.NewDoc([]byte(`{"role":"system","content":[]}`))
-			_ = systemDoc.SetRawBytes("content", common.JoinRawArray(systemInputEntries[entryIdx].blocks))
+			_ = systemDoc.SetRawBytes("content", common.JoinRawArray(entry.blocks))
+			systemMsgIdx := len(messageBlocks)
 			messageBlocks = append(messageBlocks, systemDoc.Bytes())
-			systemInputEntries[entryIdx].emitted = true
+			entry.emitted = true
+			if entry.isToolAddition {
+				for i, order := range entry.toolOrders {
+					emittedInlineToolOrders[order] = struct{}{}
+					if i < len(entry.toolNames) && entry.toolNames[i][0] != "" {
+						emittedInlineOccurrencesByName[entry.toolNames[i][0]] = append(emittedInlineOccurrencesByName[entry.toolNames[i][0]], emittedInlineToolOccurrence{
+							msgIdx:     systemMsgIdx,
+							order:      order,
+							claudeName: entry.toolNames[i][1],
+						})
+					}
+				}
+				for _, pair := range entry.toolNames {
+					if pair[1] != "" {
+						includedToolNames[pair[0]] = struct{}{}
+						includedToolNames[pair[1]] = struct{}{}
+					}
+				}
+			}
 		}
 		pendingSystemEntryIndices = nil
 	}
@@ -429,7 +525,62 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	unmappedItemTypes := map[string]int{}
 	webSearchHistory := scanResponsesWebSearchHistory(inputItems)
 
+	promotePendingInlineToolToTopLevel := func(toolName string) {
+		if !inlineAdditionalTools || toolName == "" || len(pendingSystemEntryIndices) == 0 {
+			return
+		}
+		keptPending := pendingSystemEntryIndices[:0]
+		for _, entryIdx := range pendingSystemEntryIndices {
+			entry := &systemInputEntries[entryIdx]
+			if !entry.isToolAddition {
+				keptPending = append(keptPending, entryIdx)
+				continue
+			}
+			keptBlocks := make([][]byte, 0, len(entry.blocks))
+			keptOrders := make([]int, 0, len(entry.toolOrders))
+			keptNames := make([][2]string, 0, len(entry.toolNames))
+			keptDescs := make([]responsesToolDescriptor, 0, len(entry.descriptors))
+			for i := range entry.blocks {
+				if i < len(entry.descriptors) && entry.descriptors[i].name == toolName {
+					promotedInlineToolOverrides[toolName] = entry.descriptors[i]
+					continue
+				}
+				keptBlocks = append(keptBlocks, entry.blocks[i])
+				if i < len(entry.toolOrders) {
+					keptOrders = append(keptOrders, entry.toolOrders[i])
+				}
+				if i < len(entry.toolNames) {
+					keptNames = append(keptNames, entry.toolNames[i])
+				}
+				if i < len(entry.descriptors) {
+					keptDescs = append(keptDescs, entry.descriptors[i])
+				}
+			}
+			entry.blocks = keptBlocks
+			entry.toolOrders = keptOrders
+			entry.toolNames = keptNames
+			entry.descriptors = keptDescs
+			if len(entry.blocks) > 0 {
+				keptPending = append(keptPending, entryIdx)
+			}
+		}
+		pendingSystemEntryIndices = keptPending
+	}
+
 	for itemIndex, item := range inputItems {
+		if inlineAdditionalTools {
+			if midDescs := midDeclDescriptorsByInputIndex[itemIndex]; len(midDescs) > 0 {
+				applyResponsesVisibleToolDescriptors(visibleDeclWinners, midDescs, firstConversationItemIndex)
+			}
+		}
+		// Mid-conversation additional_tools items may carry role="developer", so
+		// intercept them before system-level text handling.
+		if item.Get("type").String() == "additional_tools" {
+			if entryIdx, ok := systemInputEntryByIndex[itemIndex]; ok && systemInputEntries[entryIdx].eligible {
+				pendingSystemEntryIndices = append(pendingSystemEntryIndices, entryIdx)
+			}
+			continue
+		}
 		// System-level items are top-level blocks unless queued as in-place turns.
 		if isResponsesSystemLevelRole(item.Get("role").String()) {
 			if entryIdx, ok := systemInputEntryByIndex[itemIndex]; ok && systemInputEntries[entryIdx].eligible {
@@ -601,11 +752,28 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			rawCallID := common.ExtractResponsesCallID(item)
 			callID := allocateClaudeToolUseID(rawCallID)
 			name := item.Get("name").String()
+			callDeclWinners := declWinners
+			if inlineAdditionalTools {
+				callDeclWinners = visibleDeclWinners
+			}
 			if namespaceName := strings.TrimSpace(item.Get("namespace").String()); namespaceName != "" {
 				// Rebuild the qualified name emitted by the previous Responses turn.
 				name = qualifyResponsesNamespaceToolName(namespaceName, name)
+			} else if d, ok := uniqueNamespaceChildWinner(callDeclWinners, name); ok {
+				// Repair historical tool calls missing namespace (e.g. bare "exec"
+				// when "functions__exec" is the sole declared namespace child) so
+				// Claude sees the declared qualified name.
+				name = d.name
 			}
 			isCustomToolCall := typ == "custom_tool_call"
+
+			// Flush any preceding user turn before inspecting pending inline tools so
+			// declarations queued after a user turn emit ahead of this tool_use, while
+			// declarations trapped inside an assistant turn promote to top-level tools[].
+			if pendingRole != "" && pendingRole != "assistant" {
+				flushPendingMessage()
+			}
+			promotePendingInlineToolToTopLevel(name)
 
 			toolUseDoc := ojson.NewDoc([]byte(`{"type":"tool_use","id":"","name":"","input":{}}`))
 			_ = toolUseDoc.Set("id", callID)
@@ -730,12 +898,56 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// Every system-level input item that was not emitted as an in-place turn
 	// (leading items, ineligible items, and queued items with no following user
 	// message) becomes a top-level system block in its original source order.
+	// Un-emitted additional_tools entries fall back to top-level tools[] below.
+	unemittedInlineOverrides := map[string]responsesToolDescriptor{}
+	for name, desc := range promotedInlineToolOverrides {
+		unemittedInlineOverrides[name] = desc
+	}
 	for _, entry := range systemInputEntries {
-		if !entry.emitted {
+		if entry.emitted {
+			continue
+		}
+		if !entry.isToolAddition {
 			systemBlocks = append(systemBlocks, entry.blocks...)
+			continue
+		}
+		for _, desc := range entry.descriptors {
+			// Keep the latest un-emitted declaration for each tool name.
+			if prev, exists := unemittedInlineOverrides[desc.name]; !exists || desc.order > prev.order {
+				unemittedInlineOverrides[desc.name] = desc
+			}
 		}
 	}
 	pendingSystemEntryIndices = nil
+	if len(unemittedInlineOverrides) > 0 {
+		// Strip only inline tool_addition blocks declared earlier than a promoted
+		// or trailing un-emitted definition (order < overrideDesc.order), keeping
+		// any later valid inline redefinitions intact.
+		stripTargets := map[int]map[string]struct{}{}
+		for name, overrideDesc := range unemittedInlineOverrides {
+			occurrences, wasInline := emittedInlineOccurrencesByName[name]
+			if !wasInline {
+				continue
+			}
+			for _, occ := range occurrences {
+				if occ.order >= overrideDesc.order {
+					continue
+				}
+				delete(emittedInlineToolOrders, occ.order)
+				if stripTargets[occ.msgIdx] == nil {
+					stripTargets[occ.msgIdx] = map[string]struct{}{}
+				}
+				stripName := occ.claudeName
+				if stripName == "" {
+					stripName = names.claudeName(name)
+				}
+				stripTargets[occ.msgIdx][stripName] = struct{}{}
+			}
+		}
+		if len(stripTargets) > 0 {
+			messageBlocks = stripClaudeInlineToolAdditionBlocks(messageBlocks, stripTargets)
+		}
+	}
 	// The structured-output instruction stays the last system block.
 	formatResult := root.Get("text.format")
 	if !formatResult.Exists() {
@@ -777,23 +989,31 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		_ = outDoc.SetRawBytes("system", common.JoinRawArray(systemBlocks))
 	}
 
-	includedToolNames := map[string]struct{}{}
 	toolNameMap := map[string]string{}
 
 	// Responses Lite puts tool definitions in input[].additional_tools. Select
 	// one winner for each final name, while keeping the original order for the
-	// tools that survive conversion.
+	// tools that survive conversion. Mid-conversation additions already emitted
+	// as inline tool_addition blocks stay out of top-level tools[].
 	var toolItems [][]byte
+	emittedTopLevelNames := map[string]struct{}{}
 	// The deferred anchor goes between declared and discovered tools, so each
 	// discovery only appends to tools[].
 	anchorIndex := -1
 	for _, descriptor := range allDescriptors {
+		if _, emittedInline := emittedInlineToolOrders[descriptor.order]; emittedInline {
+			continue
+		}
 		winner, ok := winners[descriptor.name]
 		if !ok || winner.order != descriptor.order {
 			continue
 		}
-		claudeName := names.claudeName(descriptor.name)
-		tJSON, ok := convertResponsesToolDescriptorToClaude(descriptor, claudeName)
+		emitDescriptor := descriptor
+		if overrideDesc, hasOverride := unemittedInlineOverrides[descriptor.name]; hasOverride {
+			emitDescriptor = overrideDesc
+		}
+		claudeName := names.claudeName(emitDescriptor.name)
+		tJSON, ok := convertResponsesToolDescriptorToClaude(emitDescriptor, claudeName)
 		if !ok {
 			continue
 		}
@@ -809,23 +1029,54 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		}
 		toolName := ojson.GetBytesNoCopy(tJSON, "name").String()
 		if toolName != "" {
-			includedToolNames[descriptor.name] = struct{}{}
+			includedToolNames[emitDescriptor.name] = struct{}{}
 			includedToolNames[toolName] = struct{}{}
 		}
+		emittedTopLevelNames[emitDescriptor.name] = struct{}{}
 		toolItems = append(toolItems, tJSON)
+	}
+	if len(unemittedInlineOverrides) > 0 {
+		var extraOverrides []responsesToolDescriptor
+		for name, desc := range unemittedInlineOverrides {
+			if _, already := emittedTopLevelNames[name]; already {
+				continue
+			}
+			extraOverrides = append(extraOverrides, desc)
+		}
+		sort.Slice(extraOverrides, func(i, j int) bool {
+			return extraOverrides[i].order < extraOverrides[j].order
+		})
+		for _, desc := range extraOverrides {
+			claudeName := names.claudeName(desc.name)
+			tJSON, ok := convertResponsesToolDescriptorToClaude(desc, claudeName)
+			if !ok {
+				continue
+			}
+			toolName := ojson.GetBytesNoCopy(tJSON, "name").String()
+			if toolName != "" {
+				includedToolNames[desc.name] = struct{}{}
+				includedToolNames[toolName] = struct{}{}
+			}
+			toolItems = append(toolItems, tJSON)
+		}
 	}
 	if nativeToolSearch && (!allowedToolsActive || anchorIndex >= 0) {
 		if anchorIndex < 0 {
 			anchorIndex = len(toolItems)
 		}
-		if anchor, ok := responsesDeferredAnchorTool(toolItems); ok {
+		if anchor, ok := responsesDeferredAnchorTool(toolItems, includedToolNames); ok {
 			toolItems = append(toolItems[:anchorIndex], append([][]byte{anchor}, toolItems[anchorIndex:]...)...)
 		}
 	}
-	toolNameMap = responsesToolNameMap(root, includedToolNames, toolSearch)
+	toolNameMapWinners := winners
+	if inlineAdditionalTools {
+		toolNameMapWinners = responsesActiveToolWinnersForRequest(root, allDescriptors, firstConversationItemIndex)
+	}
+	toolNameMap = responsesToolNameMapWithWinners(allDescriptors, toolNameMapWinners, includedToolNames)
 	if len(toolItems) > 0 {
 		_ = outDoc.SetRawBytes("tools", common.JoinRawArray(toolItems))
 	}
+	hasTools := len(toolItems) > 0 || len(emittedInlineToolOrders) > 0
 
 	// Map tool_choice similar to Chat Completions translator (optional in docs, safe to handle)
 	toolChoiceNone := false
@@ -835,12 +1086,12 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 		case ojson.String:
 			switch toolChoice.String() {
 			case "auto":
-				if len(toolItems) > 0 {
+				if hasTools {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
 				}
 			case "none":
 				toolChoiceNone = true
-				if len(toolItems) > 0 {
+				if hasTools {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
 				}
 			case "required":
@@ -855,15 +1106,15 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 			switch choiceType {
 			case "none":
 				toolChoiceNone = true
-				if len(toolItems) > 0 {
+				if hasTools {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
 				}
 			case "auto":
-				if len(toolItems) > 0 {
+				if hasTools {
 					_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
 				}
 			case "allowed_tools":
-				if !allowedToolsModeValid || len(toolItems) == 0 {
+				if !allowedToolsModeValid || !hasTools {
 					// Fail closed when allowed_tools has an unknown mode or no matching tools.
 					toolChoiceNone = true
 				} else {
@@ -921,7 +1172,7 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 	// mirroring the Chat Completions translator. It is not added when the
 	// effective choice is none, when no tool survived conversion, or when a
 	// forced tool was filtered out (no tool_choice was produced for it).
-	if parallelToolCalls := root.Get("parallel_tool_calls"); parallelToolCalls.Type == ojson.False && !toolChoiceNone && !forcedToolFilteredOut && len(toolItems) > 0 {
+	if parallelToolCalls := root.Get("parallel_tool_calls"); parallelToolCalls.Type == ojson.False && !toolChoiceNone && !forcedToolFilteredOut && hasTools {
 		if choice := outDoc.Get("tool_choice"); choice.Exists() {
 			if choice.Get("type").String() != "none" {
 				_ = outDoc.Set("tool_choice.disable_parallel_tool_use", true)
@@ -992,6 +1243,29 @@ func topLevelSystemItemsFor(ctx context.Context, modelName string) bool {
 		}
 	}
 	return util.IsClaudeLegacySystemReminderModel(modelName)
+}
+
+type inlineAdditionalToolsContextKey struct{}
+
+// WithInlineAdditionalTools pins, for one request, whether mid-conversation
+// input[].additional_tools items are emitted in place as role=system
+// tool_addition blocks (inline-tools-2026-09-15) instead of being merged into
+// top-level tools[]. It defaults to false so callers and executors without
+// inline-tools support keep the top-level fallback.
+func WithInlineAdditionalTools(ctx context.Context, enabled bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, inlineAdditionalToolsContextKey{}, enabled)
+}
+
+func inlineAdditionalToolsFor(ctx context.Context) bool {
+	if ctx != nil {
+		if enabled, ok := ctx.Value(inlineAdditionalToolsContextKey{}).(bool); ok {
+			return enabled
+		}
+	}
+	return false
 }
 
 // responsesSystemItemToClaudeBlocks converts one system-level input item into
@@ -2014,30 +2288,35 @@ func convertResponsesToolDescriptorToClaude(descriptor responsesToolDescriptor, 
 const responsesDiscoveredToolPriority = 2
 
 type responsesToolSource struct {
-	tools    ojson.Result
-	priority int // Top-level tools use 0, additional_tools 1, tool_search_output results 2.
+	tools      ojson.Result
+	priority   int // Top-level tools use 0, additional_tools 1, tool_search_output results 2.
+	inputIndex int // Index into input[] for additional_tools items; -1 otherwise.
 }
 
 func responsesToolSources(root ojson.Result, toolSearch bool) []responsesToolSource {
 	var sources []responsesToolSource
-	appendSource := func(tools ojson.Result, priority int) {
+	appendSource := func(tools ojson.Result, priority, inputIndex int) {
 		if tools.Exists() && tools.IsArray() {
-			sources = append(sources, responsesToolSource{tools: tools, priority: priority})
+			sources = append(sources, responsesToolSource{tools: tools, priority: priority, inputIndex: inputIndex})
 		}
 	}
 
-	appendSource(root.Get("tools"), 0)
+	appendSource(root.Get("tools"), 0, -1)
 	if input := root.Get("input"); input.Exists() && input.IsArray() {
+		itemIndex := -1
 		input.ForEach(func(_, item ojson.Result) bool {
+			itemIndex++
 			if item.Get("type").String() == "additional_tools" {
-				appendSource(item.Get("tools"), 1)
+				appendSource(item.Get("tools"), 1, itemIndex)
 			}
 			return true
 		})
 		if toolSearch {
+			searchIdx := -1
 			input.ForEach(func(_, item ojson.Result) bool {
+				searchIdx++
 				if item.Get("type").String() == "tool_search_output" {
-					appendSource(item.Get("tools"), responsesDiscoveredToolPriority)
+					appendSource(item.Get("tools"), responsesDiscoveredToolPriority, searchIdx)
 				}
 				return true
 			})
@@ -2053,6 +2332,7 @@ type responsesToolDescriptor struct {
 	toolType       string
 	tool           ojson.Result
 	sourcePriority int
+	inputIndex     int
 	direct         bool
 	order          int
 	// clientSearch marks the Codex client tool_search declaration, which only
@@ -2060,10 +2340,355 @@ type responsesToolDescriptor struct {
 	clientSearch bool
 }
 
+func isResponsesInlineToolAdditionEligible(descriptor responsesToolDescriptor) bool {
+	return descriptor.sourcePriority == 1 &&
+		!descriptor.clientSearch &&
+		(descriptor.toolType == "function" || descriptor.toolType == "custom")
+}
+
+func responsesFirstConversationItemIndex(root ojson.Result) int {
+	input := root.Get("input")
+	if !input.IsArray() {
+		return int(^uint(0) >> 1)
+	}
+	firstIdx := int(^uint(0) >> 1)
+	itemIndex := -1
+	input.ForEach(func(_, item ojson.Result) bool {
+		itemIndex++
+		if item.Get("type").String() == "additional_tools" || isResponsesSystemLevelRole(item.Get("role").String()) {
+			return true
+		}
+		firstIdx = itemIndex
+		return false
+	})
+	return firstIdx
+}
+
+func isResponsesTopLevelToolDescriptor(descriptor responsesToolDescriptor, firstConversationItemIndex int) bool {
+	if descriptor.sourcePriority == 0 {
+		return true
+	}
+	if descriptor.sourcePriority == 1 {
+		return descriptor.inputIndex < 0 ||
+			descriptor.inputIndex < firstConversationItemIndex ||
+			!isResponsesInlineToolAdditionEligible(descriptor)
+	}
+	return false
+}
+
+func responsesInlineDescriptorPrecedes(left, right responsesToolDescriptor, firstConversationItemIndex int) bool {
+	leftTop := isResponsesTopLevelToolDescriptor(left, firstConversationItemIndex)
+	rightTop := isResponsesTopLevelToolDescriptor(right, firstConversationItemIndex)
+	if leftTop != rightTop {
+		return leftTop
+	}
+	if leftTop {
+		return responsesToolDescriptorPrecedes(left, right)
+	}
+	if left.inputIndex != right.inputIndex {
+		return left.inputIndex < right.inputIndex
+	}
+	return responsesToolDescriptorPrecedes(left, right)
+}
+
+func responsesChronologicalToolWinners(descriptors []responsesToolDescriptor, firstConversationItemIndex int) map[string]responsesToolDescriptor {
+	winners := map[string]responsesToolDescriptor{}
+	for _, descriptor := range descriptors {
+		current, exists := winners[descriptor.name]
+		if !exists || responsesInlineDescriptorPrecedes(descriptor, current, firstConversationItemIndex) {
+			winners[descriptor.name] = descriptor
+		}
+	}
+	return winners
+}
+
+// responsesActiveDescriptorPrecedes selects the declaration that is active at
+// the end of the request when mid-conversation inline tool_addition blocks are
+// enabled. Static top-level declarations keep priority over mid-conversation
+// items; among mid-conversation declarations, later additional_tools redefinitions
+// supersede earlier ones while tool_search_output never overrides an earlier
+// additional_tools declaration.
+func responsesActiveDescriptorPrecedes(left, right responsesToolDescriptor, firstConversationItemIndex int) bool {
+	leftTop := isResponsesTopLevelToolDescriptor(left, firstConversationItemIndex)
+	rightTop := isResponsesTopLevelToolDescriptor(right, firstConversationItemIndex)
+	if leftTop != rightTop {
+		return leftTop
+	}
+	if leftTop {
+		return responsesToolDescriptorPrecedes(left, right)
+	}
+	if left.sourcePriority != right.sourcePriority {
+		return left.sourcePriority < right.sourcePriority
+	}
+	if left.inputIndex != right.inputIndex {
+		if left.sourcePriority == responsesDiscoveredToolPriority {
+			return left.inputIndex < right.inputIndex
+		}
+		return left.inputIndex > right.inputIndex
+	}
+	return responsesToolDescriptorPrecedes(left, right)
+}
+
+func responsesActiveToolWinners(descriptors []responsesToolDescriptor, firstConversationItemIndex int) map[string]responsesToolDescriptor {
+	winners := map[string]responsesToolDescriptor{}
+	for _, descriptor := range descriptors {
+		current, exists := winners[descriptor.name]
+		if !exists || responsesActiveDescriptorPrecedes(descriptor, current, firstConversationItemIndex) {
+			winners[descriptor.name] = descriptor
+		}
+	}
+	return winners
+}
+
+// responsesActiveToolWinnersForRequest returns the active tool winners at the
+// end of a request with inline additional_tools enabled, applying the same
+// allowed_tools filter and static top-level precedence used by request
+// translation.
+func responsesActiveToolWinnersForRequest(root ojson.Result, descriptors []responsesToolDescriptor, firstConversationItemIndex int) map[string]responsesToolDescriptor {
+	chronWinners := responsesChronologicalToolWinners(descriptors, firstConversationItemIndex)
+	allowedActive, _, modeValid, _, allowedEntries, allowedToolNameMap := resolveResponsesAllowedToolsFilterWithWinners(root, descriptors, chronWinners)
+	if !allowedActive {
+		return responsesActiveToolWinners(descriptors, firstConversationItemIndex)
+	}
+	if !modeValid {
+		return map[string]responsesToolDescriptor{}
+	}
+	// Match request translation order: resolve static top-level collisions and
+	// intra-item mid-conversation collisions first, then apply allowed_tools so
+	// a filtered intra-item winner cannot resurrect a losing sibling declaration.
+	topLevelWinners := map[string]responsesToolDescriptor{}
+	midItemWinners := map[int]map[string]responsesToolDescriptor{}
+	for _, d := range descriptors {
+		if isResponsesTopLevelToolDescriptor(d, firstConversationItemIndex) {
+			current, exists := topLevelWinners[d.name]
+			if !exists || responsesToolDescriptorPrecedes(d, current) {
+				topLevelWinners[d.name] = d
+			}
+			continue
+		}
+		if midItemWinners[d.inputIndex] == nil {
+			midItemWinners[d.inputIndex] = map[string]responsesToolDescriptor{}
+		}
+		current, exists := midItemWinners[d.inputIndex][d.name]
+		if !exists || responsesToolDescriptorPrecedes(d, current) {
+			midItemWinners[d.inputIndex][d.name] = d
+		}
+	}
+	filtered := make([]responsesToolDescriptor, 0, len(descriptors))
+	for _, d := range topLevelWinners {
+		if matchesResponsesAllowedTools(d, allowedEntries, allowedToolNameMap) {
+			filtered = append(filtered, d)
+		}
+	}
+	for _, itemWinners := range midItemWinners {
+		for name, d := range itemWinners {
+			if _, ownedTop := topLevelWinners[name]; ownedTop {
+				continue
+			}
+			if matchesResponsesAllowedTools(d, allowedEntries, allowedToolNameMap) {
+				filtered = append(filtered, d)
+			}
+		}
+	}
+	return responsesActiveToolWinners(filtered, firstConversationItemIndex)
+}
+
+func applyResponsesVisibleToolDescriptors(visible map[string]responsesToolDescriptor, descriptors []responsesToolDescriptor, firstConversationItemIndex int) {
+	itemWinners := map[string]responsesToolDescriptor{}
+	for _, d := range descriptors {
+		current, exists := itemWinners[d.name]
+		if !exists || responsesToolDescriptorPrecedes(d, current) {
+			itemWinners[d.name] = d
+		}
+	}
+	for name, d := range itemWinners {
+		current, exists := visible[name]
+		if !exists || responsesActiveDescriptorPrecedes(d, current, firstConversationItemIndex) {
+			visible[name] = d
+		}
+	}
+}
+
+func stripClaudeInlineToolAdditionBlocks(messageBlocks [][]byte, stripTargets map[int]map[string]struct{}) [][]byte {
+	if len(stripTargets) == 0 || len(messageBlocks) == 0 {
+		return messageBlocks
+	}
+	keptMessages := make([][]byte, 0, len(messageBlocks))
+	for msgIdx, msg := range messageBlocks {
+		strippedClaudeNames := stripTargets[msgIdx]
+		if len(strippedClaudeNames) == 0 || ojson.GetBytesNoCopy(msg, "role").String() != "system" {
+			keptMessages = append(keptMessages, msg)
+			continue
+		}
+		content := ojson.GetBytesNoCopy(msg, "content")
+		if !content.IsArray() {
+			keptMessages = append(keptMessages, msg)
+			continue
+		}
+		parts := content.Array()
+		keptParts := make([][]byte, 0, len(parts))
+		modified := false
+		for _, part := range parts {
+			if part.Get("type").String() == "tool_addition" && part.Get("tool.type").String() == "tool_definition" {
+				if _, strip := strippedClaudeNames[part.Get("tool.definition.name").String()]; strip {
+					modified = true
+					continue
+				}
+			}
+			keptParts = append(keptParts, []byte(part.Raw))
+		}
+		if !modified {
+			keptMessages = append(keptMessages, msg)
+			continue
+		}
+		if len(keptParts) == 0 {
+			continue
+		}
+		msgDoc := ojson.NewDoc(msg)
+		_ = msgDoc.SetRawBytes("content", common.JoinRawArray(keptParts))
+		keptMessages = append(keptMessages, msgDoc.Bytes())
+	}
+	return keptMessages
+}
+
+type responsesInlineToolAdditionItem struct {
+	blocks      [][]byte
+	toolOrders  []int
+	toolNames   [][2]string
+	descriptors []responsesToolDescriptor
+}
+
+func normalizedClaudeInlineToolDefinition(descriptor responsesToolDescriptor, claudeName string) ([]byte, string, bool) {
+	tJSON, ok := convertResponsesToolDescriptorToClaude(descriptor, claudeName)
+	if !ok {
+		return nil, "", false
+	}
+	if ojson.GetBytesNoCopy(tJSON, "cache_control").Exists() {
+		tDoc := ojson.NewDoc(tJSON)
+		_ = tDoc.Delete("cache_control")
+		tJSON = tDoc.Bytes()
+	}
+	return tJSON, ojson.GetBytesNoCopy(tJSON, "name").String(), true
+}
+
+func buildClaudeInlineToolAdditionBlock(descriptor responsesToolDescriptor, claudeName string) ([]byte, []byte, string, bool) {
+	tJSON, toolName, ok := normalizedClaudeInlineToolDefinition(descriptor, claudeName)
+	if !ok {
+		return nil, nil, "", false
+	}
+	blockDoc := ojson.NewDocString(`{"type":"tool_addition","tool":{"type":"tool_definition","definition":{}}}`)
+	_ = blockDoc.SetRawBytes("tool.definition", tJSON)
+	return blockDoc.Bytes(), tJSON, toolName, true
+}
+
+// buildResponsesInlineToolAdditions resolves mid-conversation additional_tools
+// chronologically so later declarations never delete or alter earlier inline
+// tool_addition or tool_search_output history. Identical re-declarations are
+// deduplicated, while changed definitions emit an inline redefinition under
+// the same upstream Claude tool name.
+func buildResponsesInlineToolAdditions(
+	allDescriptors []responsesToolDescriptor,
+	declWinners map[string]responsesToolDescriptor,
+	winners map[string]responsesToolDescriptor,
+	names claudeToolNames,
+	firstConversationItemIndex int,
+	allowedToolsActive bool,
+	allowedEntries []ojson.Result,
+	allowedToolNameMap map[string]string,
+) map[int]responsesInlineToolAdditionItem {
+	// Index eligible mid-conversation descriptors by inputIndex while tracking
+	// static top-level ownership and chronological first-declared definitions.
+	topLevelOwned := map[string]bool{}
+	for name, winner := range declWinners {
+		if isResponsesTopLevelToolDescriptor(winner, firstConversationItemIndex) {
+			topLevelOwned[name] = true
+		}
+	}
+
+	midByInputIndex := map[int][]responsesToolDescriptor{}
+	maxInputIndex := -1
+	for _, d := range allDescriptors {
+		if d.inputIndex < firstConversationItemIndex {
+			continue
+		}
+		if d.sourcePriority == 1 && !isResponsesInlineToolAdditionEligible(d) {
+			continue
+		}
+		midByInputIndex[d.inputIndex] = append(midByInputIndex[d.inputIndex], d)
+		if d.inputIndex > maxInputIndex {
+			maxInputIndex = d.inputIndex
+		}
+	}
+
+	result := map[int]responsesInlineToolAdditionItem{}
+	declaredDefByName := map[string][]byte{}
+	for idx := firstConversationItemIndex; idx <= maxInputIndex; idx++ {
+		descs := midByInputIndex[idx]
+		if len(descs) == 0 {
+			continue
+		}
+		if descs[0].sourcePriority == responsesDiscoveredToolPriority {
+			for _, d := range descs {
+				if winner, ok := winners[d.name]; !ok || winner.order != d.order {
+					continue
+				}
+				if defJSON, _, ok := normalizedClaudeInlineToolDefinition(d, names.claudeName(d.name)); ok {
+					declaredDefByName[d.name] = defJSON
+				}
+			}
+			continue
+		}
+
+		// Resolve collisions within this single additional_tools item so direct
+		// declarations still win over namespace children in the same entry.
+		itemWinners := map[string]responsesToolDescriptor{}
+		for _, d := range descs {
+			current, exists := itemWinners[d.name]
+			if !exists || responsesToolDescriptorPrecedes(d, current) {
+				itemWinners[d.name] = d
+			}
+		}
+
+		var entry responsesInlineToolAdditionItem
+		for _, d := range descs {
+			itemWinner, ok := itemWinners[d.name]
+			if !ok || itemWinner.order != d.order {
+				continue
+			}
+			if topLevelOwned[d.name] {
+				continue
+			}
+			if allowedToolsActive && !matchesResponsesAllowedTools(d, allowedEntries, allowedToolNameMap) {
+				continue
+			}
+			block, defJSON, toolName, ok := buildClaudeInlineToolAdditionBlock(d, names.claudeName(d.name))
+			if !ok {
+				continue
+			}
+			if prevDef, exists := declaredDefByName[d.name]; exists && bytes.Equal(prevDef, defJSON) {
+				continue
+			}
+			declaredDefByName[d.name] = defJSON
+			entry.blocks = append(entry.blocks, block)
+			entry.toolOrders = append(entry.toolOrders, d.order)
+			entry.toolNames = append(entry.toolNames, [2]string{d.name, toolName})
+			entry.descriptors = append(entry.descriptors, d)
+		}
+		if len(entry.blocks) > 0 {
+			result[idx] = entry
+		}
+	}
+	return result
+}
+
 func responsesToolDescriptors(root ojson.Result, toolSearch bool) []responsesToolDescriptor {
 	var descriptors []responsesToolDescriptor
 	for _, source := range responsesToolSources(root, toolSearch) {
+		start := len(descriptors)
 		descriptors = appendResponsesToolDescriptors(descriptors, source.tools, source.priority, toolSearch)
+		for i := start; i < len(descriptors); i++ {
+			descriptors[i].inputIndex = source.inputIndex
+		}
 	}
 	if !responsesClientToolSearchWins(descriptors) {
 		return descriptors
@@ -2106,6 +2731,7 @@ func appendResponsesToolDescriptors(descriptors []responsesToolDescriptor, tools
 			toolType:       toolType,
 			tool:           tool,
 			sourcePriority: sourcePriority,
+			inputIndex:     -1,
 			direct:         direct,
 			order:          len(descriptors),
 		})
@@ -2185,34 +2811,34 @@ func responsesToolDescriptorPrecedes(left, right responsesToolDescriptor) bool {
 	return left.order < right.order
 }
 
-func resolveResponsesAllowedToolsFilter(root ojson.Result, winners map[string]responsesToolDescriptor, toolSearch bool) (active bool, mode string, modeValid bool, allowedWinners map[string]responsesToolDescriptor) {
+func resolveResponsesAllowedToolsFilterWithWinners(root ojson.Result, descriptors []responsesToolDescriptor, winners map[string]responsesToolDescriptor) (active bool, mode string, modeValid bool, allowedWinners map[string]responsesToolDescriptor, entries []ojson.Result, toolNameMap map[string]string) {
 	toolChoice := root.Get("tool_choice")
 	if !toolChoice.Exists() || toolChoice.Type != ojson.JSON {
-		return false, "", false, nil
+		return false, "", false, nil, nil, nil
 	}
 	if strings.TrimSpace(toolChoice.Get("type").String()) != "allowed_tools" {
-		return false, "", false, nil
+		return false, "", false, nil, nil, nil
 	}
 	mode, toolsArr := extractResponsesAllowedToolsChoice(toolChoice)
 	switch mode {
 	case "", "auto", "required", "any", "none":
 		modeValid = true
 	default:
-		return true, mode, false, map[string]responsesToolDescriptor{}
+		return true, mode, false, map[string]responsesToolDescriptor{}, nil, nil
 	}
 	acceptedNames := make(map[string]struct{}, len(winners))
 	for name := range winners {
 		acceptedNames[name] = struct{}{}
 	}
-	toolNameMap := responsesToolNameMap(root, acceptedNames, toolSearch)
-	entries := toolsArr.Array()
+	toolNameMap = responsesToolNameMapWithWinners(descriptors, winners, acceptedNames)
+	entries = toolsArr.Array()
 	allowedWinners = make(map[string]responsesToolDescriptor, len(winners))
 	for name, descriptor := range winners {
 		if matchesResponsesAllowedTools(descriptor, entries, toolNameMap) {
 			allowedWinners[name] = descriptor
 		}
 	}
-	return true, mode, true, allowedWinners
+	return true, mode, true, allowedWinners, entries, toolNameMap
 }
 
 func extractResponsesAllowedToolsChoice(toolChoice ojson.Result) (string, ojson.Result) {
@@ -2308,10 +2934,35 @@ func responsesToolWinners(root ojson.Result, toolSearch bool) map[string]respons
 	return winners
 }
 
-func responsesToolNameMap(root ojson.Result, acceptedToolNames map[string]struct{}, toolSearch bool) map[string]string {
+// uniqueNamespaceChildWinner resolves an unqualified tool name (e.g. "exec")
+// to its sole winning namespace descriptor (e.g. "functions__exec") when no
+// winning tool already owns name directly and exactly one winning namespace
+// child has childName == name.
+func uniqueNamespaceChildWinner(winners map[string]responsesToolDescriptor, name string) (responsesToolDescriptor, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return responsesToolDescriptor{}, false
+	}
+	if _, exists := winners[name]; exists {
+		return responsesToolDescriptor{}, false
+	}
+	var match responsesToolDescriptor
+	found := false
+	for _, d := range winners {
+		if d.direct || d.childName != name {
+			continue
+		}
+		if found {
+			return responsesToolDescriptor{}, false
+		}
+		match = d
+		found = true
+	}
+	return match, found
+}
+
+func responsesToolNameMapWithWinners(descriptors []responsesToolDescriptor, winners map[string]responsesToolDescriptor, acceptedToolNames map[string]struct{}) map[string]string {
 	toolNameMap := map[string]string{}
-	descriptors := responsesToolDescriptors(root, toolSearch)
-	winners := responsesToolWinners(root, toolSearch)
 
 	// Direct tool names are canonical aliases and must win over namespace
 	// child aliases, regardless of declaration order.
@@ -2558,6 +3209,9 @@ func splitResponsesQualifiedFunctionCallFromRequest(requestRawJSON []byte, quali
 	identity := toolNames.identity(qualifiedName)
 
 	descriptor, ok := winners[identity]
+	if !ok {
+		descriptor, ok = uniqueNamespaceChildWinner(winners, identity)
+	}
 	if !ok {
 		return identity, ""
 	}
