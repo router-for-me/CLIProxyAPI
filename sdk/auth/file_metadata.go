@@ -110,6 +110,9 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	if a.Attributes == nil {
 		a.Attributes = make(map[string]string)
 	}
+	if plugin {
+		a.Attributes[coreauth.AttributePluginOwned] = "true"
+	}
 	if a.ProxyURL == "" {
 		a.ProxyURL, _ = metadata["proxy_url"].(string)
 		if plugin {
