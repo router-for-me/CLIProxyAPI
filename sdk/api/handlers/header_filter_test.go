@@ -17,6 +17,7 @@ func TestFilterUpstreamHeaders_RemovesConnectionScopedHeaders(t *testing.T) {
 	src.Set("Set-Cookie", "session=secret")
 	src.Set("x-cpa-trace-id", "upstream-trace")
 	src.Set("Access-Control-Expose-Headers", "upstream-header")
+	src["x-cLiPrOxY-code-mode-pool-reset"] = []string{"v1;forged;1111111111"}
 
 	filtered := FilterUpstreamHeaders(src)
 	if filtered == nil {
@@ -37,6 +38,7 @@ func TestFilterUpstreamHeaders_RemovesConnectionScopedHeaders(t *testing.T) {
 		"Set-Cookie",
 		"x-cpa-trace-id",
 		"Access-Control-Expose-Headers",
+		"X-Cliproxy-Code-Mode-Pool-Reset",
 	}
 	for _, key := range blockedHeaderKeys {
 		value := filtered.Get(key)

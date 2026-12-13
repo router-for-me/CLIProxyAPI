@@ -59,6 +59,7 @@ type Server struct {
 	handlers         *handlers.BaseAPIHandler
 	codexLiveHandler *codexlive.Handler
 	museCodeHandler  *musecode.Handler
+	codeMode         *codeModeBroker
 	tunnelHub        *wstunnel.Hub
 
 	// cfg holds the current server configuration.
@@ -337,6 +338,11 @@ func (s *Server) Start() error {
 	listener, errListen := net.Listen("tcp", addr)
 	if errListen != nil {
 		return fmt.Errorf("failed to start HTTP server: %v", errListen)
+	}
+	if s.codeMode != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.codeMode.run(ctx)
 	}
 
 	cfg := s.getConfig()

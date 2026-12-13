@@ -161,6 +161,12 @@ func (h *BaseAPIHandler) ExecuteImageStreamWithAuthManager(ctx context.Context, 
 }
 
 func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
+	if coreauth.CodeModeRestricted(ctx) {
+		errs := make(chan *interfaces.ErrorMessage, 1)
+		errs <- codeModePluginRouteError()
+		close(errs)
+		return nil, nil, errs
+	}
 	grant := execOptions.homeLocalExecutor
 	if h.AuthManager != nil && h.AuthManager.HomeEnabled() && grant == nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
