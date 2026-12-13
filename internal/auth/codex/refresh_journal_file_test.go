@@ -64,6 +64,40 @@ func TestFileRefreshClaimCreatesDurableAncestorDirectories(t *testing.T) {
 	}
 }
 
+func TestFileRefreshClaimSyncsFilesystemForDeniedAncestors(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("filesystem sync fallback is Linux-only")
+	}
+	// Like "/" in a sandbox, an ancestor above the auth directory that cannot
+	// be opened is made durable through syncfs, whether or not it is writable.
+	for _, mode := range []os.FileMode{0o100, 0o300} {
+		outer := filepath.Join(t.TempDir(), "outer")
+		dir := filepath.Join(outer, "auths")
+		if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
+			t.Fatal(errMkdir)
+		}
+		if errChmod := os.Chmod(outer, mode); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		t.Cleanup(func() {
+			if errChmod := os.Chmod(outer, 0o700); errChmod != nil {
+				t.Error(errChmod)
+			}
+		})
+		if handle, errOpen := os.Open(outer); errOpen == nil {
+			if errClose := handle.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			t.Skip("test requires directory read permissions to be enforced")
+		}
+		journal := &FileRefreshJournal{Dir: dir}
+		claimed, errClaim := journal.RefreshClaim(context.Background(), strings.Repeat("a", 64))
+		if !claimed || errClaim != nil {
+			t.Fatalf("ancestor mode %o: claimed=%v, error=%v", mode, claimed, errClaim)
+		}
+	}
+}
+
 type failingClaimJournal struct {
 	memoryRefreshJournal
 	claimErr error

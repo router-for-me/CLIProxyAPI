@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -131,9 +132,16 @@ func (j *FileRefreshJournal) RefreshRelease(ctx context.Context, key string) err
 	return syncRefreshDirectory(filepath.Dir(path))
 }
 
+// refreshClaimDirectSyncs counts the claim, the journal directory and the auth
+// directory, which must always be synced directly.
+const refreshClaimDirectSyncs = 3
+
 // Sync every directory entry that can have been created by MkdirAll before
 // permitting an exchange. Canonicalize symlinks so newly-created target
 // ancestors, rather than just the spelling of the configured path, are durable.
+// Sandboxes may forbid opening ancestors such as "/". Above the auth
+// directory, such an ancestor is made durable by syncing its whole filesystem
+// through the last directory opened, where the platform supports that.
 func syncRefreshClaimDirectories(path string) error {
 	canonical, errCanonical := filepath.EvalSymlinks(path)
 	if errCanonical != nil {
@@ -143,9 +151,19 @@ func syncRefreshClaimDirectories(path string) error {
 	if errAbs != nil {
 		return errAbs
 	}
-	for {
-		if errSync := syncRefreshDirectory(dir); errSync != nil {
-			return errSync
+	opened := ""
+	for synced := 0; ; synced++ {
+		if errSync := syncRefreshDirectory(dir); errSync == nil {
+			opened = dir
+		} else {
+			var errPath *fs.PathError
+			if synced < refreshClaimDirectSyncs || opened == "" || !errors.As(errSync, &errPath) ||
+				errPath.Op != "open" || !errors.Is(errSync, fs.ErrPermission) {
+				return errSync
+			}
+			if errFilesystem := syncRefreshFilesystem(opened, dir); errFilesystem != nil {
+				return errors.Join(errSync, errFilesystem)
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
