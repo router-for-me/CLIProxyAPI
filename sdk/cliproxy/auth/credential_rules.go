@@ -106,26 +106,34 @@ func ApplyCredentialResult(auth *Auth, result Result, now time.Time, policy Cred
 // RestoreCredentialCooldowns restores the SDK-private layers onto the host's current
 // scheduling projection. Apply model records before the enclosing account record.
 func RestoreCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled bool) {
-	restoreSelectedCooldowns(auth, records, now, coolingDisabled, false, nil)
+	restoreSelectedCooldowns(auth, records, now, coolingDisabled, false, false, nil)
 }
 
 // RestoreRefreshedCredentialCooldowns reinstates only layers that survive a
 // successful grant rotation, including independent model and account forces.
 func RestoreRefreshedCredentialCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time) {
-	restoreSelectedCooldowns(auth, records, now, false, true, nil)
+	restoreSelectedCooldowns(auth, records, now, false, true, true, nil)
 }
 
-func restoreSelectedCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled, refreshed bool, matches func(string) bool) {
+func restoreSelectedCooldowns(auth *Auth, records []CooldownStateRecord, now time.Time, coolingDisabled, refreshed, projection bool, matches func(string) bool) {
+	expiredWrap := projection && auth != nil && auth.Quota.Reason == "credential_quota" && !auth.Quota.NextRecoverAt.After(now)
 	for i := range records {
 		record := &records[i]
 		if record.Model != "" && (matches == nil || matches(record.Model)) {
-			restoreCredentialCooldown(auth, *record, now, refreshed, coolingDisabled, true)
+			if projection {
+				restoreProjectedModel(auth, *record, now, refreshed, coolingDisabled)
+			} else {
+				restoreCredentialCooldown(auth, *record, now, refreshed, coolingDisabled, true)
+			}
 		}
 	}
 	for i := range records {
 		if records[i].Model == "" {
 			restoreCredentialCooldown(auth, records[i], now, refreshed, coolingDisabled, true)
 		}
+	}
+	if expiredWrap {
+		releaseCredentialQuota(auth, auth.Clone(), now, false)
 	}
 }
 
@@ -173,7 +181,7 @@ func ProjectedModelAvailability[T any](base *Auth, states map[string]*T, records
 	if all {
 		matches = nil
 	}
-	restoreSelectedCooldowns(base, records, now, false, false, matches)
+	restoreSelectedCooldowns(base, records, now, false, false, true, matches)
 	return ModelAvailability(base, model, now)
 }
 
@@ -267,6 +275,7 @@ func CloneCredentialCooldowns(records []CooldownStateRecord) []CooldownStateReco
 	}
 	out := make([]CooldownStateRecord, len(records))
 	for i, rec := range records {
+		rec.NonQuota = rec.NonQuota.clone()
 		rec.LastError = cloneError(rec.LastError)
 		rec.NonAuthCredentialLastError = cloneError(rec.NonAuthCredentialLastError)
 		rec.IndependentState = rec.IndependentState.Clone()
