@@ -3173,7 +3173,7 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 	}
 	if result.stateOnly {
 		if result.Error != nil {
-			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.Error.HTTPStatus, result.Error.Error())
+			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.UsageFailure())
 		}
 	} else {
 		m.hook.OnResult(ctx, result)
