@@ -69,3 +69,28 @@ func TestRetentionSchedulerRunsDefaultPolicyAndReconfigures(t *testing.T) {
 		t.Fatalf("reconfigured cutoffs=%+v", database.calls[1])
 	}
 }
+
+func TestRetentionSchedulerAllowsHotRetentionBeyondHourlyDefault(t *testing.T) {
+	database := &recordingRetentionStore{ready: make(chan struct{}, 1)}
+	scheduler, err := NewRetentionScheduler(database, 3650)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler.now = func() time.Time { return time.Date(2026, 8, 31, 12, 0, 0, 0, time.UTC) }
+	if err := scheduler.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.Close(context.Background())
+	select {
+	case <-database.ready:
+	case <-time.After(time.Second):
+		t.Fatal("retention did not run")
+	}
+	database.mu.Lock()
+	call := database.calls[0]
+	database.mu.Unlock()
+	midnight := time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC)
+	if call.raw != midnight.AddDate(0, 0, -3650) || call.hourly != midnight.AddDate(0, 0, -3650) {
+		t.Fatalf("retention cutoffs=%+v", call)
+	}
+}

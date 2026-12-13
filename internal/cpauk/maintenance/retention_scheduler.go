@@ -54,7 +54,7 @@ func NewRetentionScheduler(database retentionStore, hotDays int) (*RetentionSche
 	}
 	scheduler := &RetentionScheduler{database: database, batchSize: 1000, interval: 24 * time.Hour,
 		now: time.Now, wake: make(chan struct{}, 1)}
-	if err := scheduler.setPolicy(hotDays, DefaultHourlyRetentionDays); err != nil {
+	if err := scheduler.setPolicy(hotDays, hourlyRetentionDays(hotDays)); err != nil {
 		return nil, err
 	}
 	return scheduler, nil
@@ -75,7 +75,7 @@ func (s *RetentionScheduler) Start(ctx context.Context) error {
 
 func (s *RetentionScheduler) Reconfigure(hotDays int) error {
 	s.mu.Lock()
-	if err := s.setPolicy(hotDays, DefaultHourlyRetentionDays); err != nil {
+	if err := s.setPolicy(hotDays, hourlyRetentionDays(hotDays)); err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -85,6 +85,13 @@ func (s *RetentionScheduler) Reconfigure(hotDays int) error {
 	default:
 	}
 	return nil
+}
+
+func hourlyRetentionDays(hotDays int) int {
+	if hotDays > DefaultHourlyRetentionDays {
+		return hotDays
+	}
+	return DefaultHourlyRetentionDays
 }
 
 func (s *RetentionScheduler) RunOnce(ctx context.Context) (backenddto.RetentionResult, error) {

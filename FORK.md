@@ -4096,3 +4096,9 @@ The integration resolved content conflicts in `internal/api/server.go`, `interna
 Prevented asynchronous configuration synchronization from canceling or reconfiguring an in-flight CPAUK startup generation. Startup now consumes the latest accepted configuration across retries and defers transient reloads while teardown is pending, avoiding closed-store analytics health states during boot.
 
 Validation: focused CPAUK startup/reload regressions pass and the server build succeeds.
+
+### 2026-12-13 - Retention scheduler supports long hot history
+
+The retention scheduler now keeps hourly retention at least as long as configured hot retention. Long-history analytics configurations no longer fail CPAUK startup with `retention_start` when hot retention exceeds the historical 400-day hourly default.
+
+Validation: maintenance retention tests and the server build pass.
