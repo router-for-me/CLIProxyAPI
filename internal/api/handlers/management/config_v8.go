@@ -232,10 +232,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	data = normalized
-	if errArchive := config.ValidateV8ConfigArchives(data, commentedSections); errArchive != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
-		return
-	}
 	// Save the validated canonical tree directly: projecting runtime defaults
 	// back onto it loses explicit nulls, empty maps, and opaque plugin settings.
 	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, data)
