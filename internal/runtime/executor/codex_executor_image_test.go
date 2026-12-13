@@ -992,6 +992,45 @@ func TestParseCodexImageRequestAcceptsArbitraryPositiveDimensions(t *testing.T) 
 	}
 }
 
+// Codex Desktop's built-in image generation sends size "auto" by default, the
+// same default the OpenAI Images API documents. This path has no upstream size
+// parameter, so "auto" is accepted as "no hint" instead of being rejected.
+func TestParseCodexImageRequestAcceptsAutoSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size string
+	}{
+		{name: "lowercase auto", size: "auto"},
+		{name: "uppercase auto", size: "AUTO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := parseCodexImageRequest([]byte(`{
+				"model":"gpt-image-2",
+				"prompt":"draw a fox",
+				"size":"` + tc.size + `"
+			}`))
+			if err != nil {
+				t.Fatalf("parseCodexImageRequest(size=%s) error = %v", tc.size, err)
+			}
+			if parsed.Size != "" {
+				t.Fatalf("size = %q, want it cleared so it stays out of the prompt hint", parsed.Size)
+			}
+			prompt := buildCodexImagePrompt(parsed, 0)
+			if strings.Contains(prompt, "Preferred image size") {
+				t.Fatalf("prompt = %q, want no size hint", prompt)
+			}
+		})
+	}
+
+	if _, err := parseCodexImageRequest([]byte(`{
+		"model":"gpt-image-2",
+		"prompt":"draw a fox",
+		"size":"big"
+	}`)); err == nil {
+		t.Fatal("parseCodexImageRequest(size=big) error = nil, want rejection")
+	}
+}
+
 func TestParseCodexImageRequestAcceptsImageEditsPayload(t *testing.T) {
 	parsed, err := parseCodexImageRequest([]byte(`{
 		"model":"gpt-image-2",

@@ -76,6 +76,13 @@ func parseCodexImageRequest(body []byte) (*codexImageRequest, error) {
 		return nil, fmt.Errorf("only response_format=b64_json is supported for Codex OAuth image generation")
 	}
 	parsed.Size = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "size").String()))
+	// "auto" is what the OpenAI Images API and Codex Desktop's built-in image
+	// generation send by default. This path has no upstream size parameter — the
+	// value only becomes a prompt hint — so an explicit "auto" means "no hint"
+	// and is cleared rather than rejected as a malformed WIDTHxHEIGHT.
+	if parsed.Size == "auto" {
+		parsed.Size = ""
+	}
 	if parsed.Size != "" && !isValidCodexImageSize(parsed.Size) {
 		return nil, fmt.Errorf("size must be WIDTHxHEIGHT using positive integers")
 	}
