@@ -166,7 +166,11 @@ func CompleteBrowserLogin(ctx context.Context, cfg *config.Config, session, stat
 		if redirect == "" {
 			redirect = xaiBrowserRedirect
 		}
-		return CompleteXAIBrowserCode(ctx, NewXAIBrowserLogin(cfg), code, redirect, verifier, grantString(data, "token_endpoint"))
+		svc := NewXAIBrowserLogin(cfg)
+		if client != nil {
+			svc.SetHTTPClient(client)
+		}
+		return CompleteXAIBrowserCode(ctx, svc, code, redirect, verifier, grantString(data, "token_endpoint"))
 	case "devin":
 		svc := NewDevinLogin(client)
 		token, err := svc.ExchangeCodeForToken(ctx, code, verifier)
