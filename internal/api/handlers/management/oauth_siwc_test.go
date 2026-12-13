@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1256,4 +1257,243 @@ func TestSIWCBindProxyEndToEndAndValidation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCodexWebUICallbackForwarderRoutesSIWCToV8Callback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalNewCodexOAuthService := newCodexOAuthService
+	newCodexOAuthService = func(cfg *config.Config) codexOAuthService {
+		return &fakeCodexOAuthService{}
+	}
+	t.Cleanup(func() {
+		newCodexOAuthService = originalNewCodexOAuthService
+	})
+
+	originalCodexCallbackPort := codexCallbackPort
+	codexCallbackPort = 0
+	t.Cleanup(func() {
+		codexCallbackPort = originalCodexCallbackPort
+	})
+
+	f := setupSIWCFlow(t, false)
+	f.router.GET("/v8/management/oauth/auth-url", f.h.StartOAuthV8)
+	f.router.GET("/v8/management/oauth/callback", f.h.GetOAuthCallbackV8)
+
+	mgmtServer := httptest.NewServer(f.router)
+	t.Cleanup(mgmtServer.Close)
+	srvPort := mgmtServer.Listener.Addr().(*net.TCPAddr).Port
+	f.h.cfg.Port = srvPort
+
+	startReq := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=codex&is_webui=true", nil)
+	startRec := httptest.NewRecorder()
+	f.router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start codex webui oauth: status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var codexStart struct {
+		State string `json:"state"`
+	}
+	if errJSON := json.Unmarshal(startRec.Body.Bytes(), &codexStart); errJSON != nil {
+		t.Fatalf("decode codex start response: %v", errJSON)
+	}
+	if codexStart.State == "" {
+		t.Fatalf("missing codex state: %s", startRec.Body.String())
+	}
+
+	callbackForwardersMu.Lock()
+	forwarder := callbackForwarders[0]
+	callbackForwardersMu.Unlock()
+	if forwarder == nil || forwarder.port <= 0 {
+		t.Fatalf("expected active codex callback forwarder, got %+v", forwarder)
+	}
+	t.Cleanup(func() {
+		CancelOAuthSession(codexStart.State)
+		select {
+		case <-forwarder.done:
+		case <-time.After(3 * time.Second):
+			stopCallbackForwarderInstance(0, forwarder)
+			t.Errorf("timed out waiting for codex callback forwarder shutdown")
+		}
+	})
+
+	siwcState, flow := f.start(t)
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	forwarderBase := fmt.Sprintf("http://127.0.0.1:%d/auth/callback", forwarder.port)
+	expectedHost := fmt.Sprintf("127.0.0.1:%d", srvPort)
+
+	// 1. Pending SIWC state must be redirected to /v8/management/oauth/callback and complete the bind.
+	siwcQuery := url.Values{
+		"code":      {"issued-code"},
+		"scope":     {"chatgpt.tokens.use.direct email offline_access openid profile resource.invoke"},
+		"state":     {siwcState},
+		"iss":       {"https://auth.openai.com"},
+		"client_id": {"oaiapp_issued"},
+	}
+	siwcResp, errGetSIWC := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetSIWC != nil {
+		t.Fatalf("GET forwarder with SIWC state: %v", errGetSIWC)
+	}
+	defer func() {
+		if errClose := siwcResp.Body.Close(); errClose != nil {
+			t.Errorf("close siwc forwarder response body: %v", errClose)
+		}
+	}()
+	if siwcResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC forwarder status = %d, want 302", siwcResp.StatusCode)
+	}
+	if gotCC := siwcResp.Header.Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("SIWC forwarder Cache-Control = %q, want no-store", gotCC)
+	}
+	locRaw := siwcResp.Header.Get("Location")
+	loc, errParseLoc := url.Parse(locRaw)
+	if errParseLoc != nil {
+		t.Fatalf("parse Location %q: %v", locRaw, errParseLoc)
+	}
+	if loc.Scheme != "http" || loc.Host != expectedHost || loc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC forwarder Location = %q, want http://%s/v8/management/oauth/callback", locRaw, expectedHost)
+	}
+	if loc.Query().Get("state") != siwcState || loc.Query().Get("code") != "issued-code" || loc.Query().Get("client_id") != "oaiapp_issued" {
+		t.Fatalf("SIWC forwarder dropped callback parameters in Location %q", locRaw)
+	}
+
+	// Follow the redirect to /v8/management/oauth/callback and verify SIWC bind succeeds.
+	cbResp, errFollow := http.Get(locRaw)
+	if errFollow != nil {
+		t.Fatalf("follow SIWC redirect %q: %v", locRaw, errFollow)
+	}
+	defer func() {
+		if errClose := cbResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC callback response body: %v", errClose)
+		}
+	}()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("v8 callback status = %d, want 200", cbResp.StatusCode)
+	}
+	waitSIWCExchange(t, flow)
+	if status := performOAuthStatusRequest(t, f.router, siwcState); status.Status != "ok" {
+		t.Fatalf("SIWC status after forwarded callback = %#v, want ok", status)
+	}
+	gotAuth, okGot := f.manager.GetByID(f.auth.ID)
+	if !okGot || gotAuth == nil || gotAuth.Metadata["use_siwc"] != true {
+		t.Fatalf("SIWC binding was not persisted after forwarded callback")
+	}
+
+	// 2. Duplicate/completed SIWC callback must still route to /v8/management/oauth/callback, not /codex/callback.
+	dupResp, errGetDup := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetDup != nil {
+		t.Fatalf("GET forwarder with completed SIWC state: %v", errGetDup)
+	}
+	defer func() {
+		if errClose := dupResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate forwarder response body: %v", errClose)
+		}
+	}()
+	if dupResp.StatusCode != http.StatusFound {
+		t.Fatalf("duplicate SIWC forwarder status = %d, want 302", dupResp.StatusCode)
+	}
+	dupLoc, errParseDup := url.Parse(dupResp.Header.Get("Location"))
+	if errParseDup != nil {
+		t.Fatalf("parse duplicate Location: %v", errParseDup)
+	}
+	if dupLoc.Scheme != "http" || dupLoc.Host != expectedHost || dupLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("duplicate SIWC forwarder Location = %q, want /v8/management/oauth/callback", dupResp.Header.Get("Location"))
+	}
+	dupFollowResp, errFollowDup := http.Get(dupResp.Header.Get("Location"))
+	if errFollowDup != nil {
+		t.Fatalf("follow duplicate SIWC redirect: %v", errFollowDup)
+	}
+	defer func() {
+		if errClose := dupFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate callback response body: %v", errClose)
+		}
+	}()
+	if dupFollowResp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate SIWC callback status = %d, want 409", dupFollowResp.StatusCode)
+	}
+
+	// 3. SIWC error callback must also route to /v8/management/oauth/callback and fail the SIWC session.
+	errSIWCState, _ := f.start(t)
+	errSIWCQuery := url.Values{
+		"error":             {"access_denied"},
+		"error_description": {"User denied"},
+		"state":             {errSIWCState},
+	}
+	errSIWCResp, errGetSIWCErr := noRedirectClient.Get(forwarderBase + "?" + errSIWCQuery.Encode())
+	if errGetSIWCErr != nil {
+		t.Fatalf("GET forwarder with SIWC error state: %v", errGetSIWCErr)
+	}
+	defer func() {
+		if errClose := errSIWCResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error forwarder response body: %v", errClose)
+		}
+	}()
+	if errSIWCResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC error forwarder status = %d, want 302", errSIWCResp.StatusCode)
+	}
+	errSIWCLoc, errParseSIWCErr := url.Parse(errSIWCResp.Header.Get("Location"))
+	if errParseSIWCErr != nil {
+		t.Fatalf("parse SIWC error Location: %v", errParseSIWCErr)
+	}
+	if errSIWCLoc.Scheme != "http" || errSIWCLoc.Host != expectedHost || errSIWCLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC error forwarder Location = %q, want http://%s/v8/management/oauth/callback", errSIWCResp.Header.Get("Location"), expectedHost)
+	}
+	errFollowResp, errFollowSIWCErr := http.Get(errSIWCResp.Header.Get("Location"))
+	if errFollowSIWCErr != nil {
+		t.Fatalf("follow SIWC error redirect: %v", errFollowSIWCErr)
+	}
+	defer func() {
+		if errClose := errFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error callback response body: %v", errClose)
+		}
+	}()
+	if errFollowResp.StatusCode != http.StatusOK {
+		t.Fatalf("SIWC error callback status = %d, want 200", errFollowResp.StatusCode)
+	}
+	if errStatus := performOAuthStatusRequest(t, f.router, errSIWCState); errStatus.Status != "error" {
+		t.Fatalf("SIWC status after forwarded error = %#v, want error", errStatus)
+	}
+
+	// 4. Regular Codex WebUI OAuth state, foreign-handler SIWC state, and unknown/empty state must redirect to /codex/callback.
+	foreignState := "foreign-siwc-state"
+	foreignCtx, foreignCancel := context.WithCancel(context.Background())
+	t.Cleanup(foreignCancel)
+	if !f.store.registerSIWC(foreignState, &siwcBindSession{owner: &Handler{}, manager: f.manager, targetID: "foreign.json", ctx: foreignCtx, cancel: foreignCancel}) {
+		t.Fatal("register foreign SIWC session failed")
+	}
+	for _, tc := range []struct {
+		name  string
+		query url.Values
+	}{
+		{name: "regular_codex_state", query: url.Values{"code": {"codex-code"}, "state": {codexStart.State}}},
+		{name: "foreign_handler_siwc_state", query: url.Values{"code": {"issued-code"}, "state": {foreignState}, "client_id": {"oaiapp_issued"}}},
+		{name: "unknown_state", query: url.Values{"code": {"codex-code"}, "state": {"unknown-state"}}},
+		{name: "empty_state", query: url.Values{"code": {"codex-code"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, errGet := noRedirectClient.Get(forwarderBase + "?" + tc.query.Encode())
+			if errGet != nil {
+				t.Fatalf("GET forwarder (%s): %v", tc.name, errGet)
+			}
+			defer func() {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Errorf("close forwarder response body (%s): %v", tc.name, errClose)
+				}
+			}()
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("forwarder (%s) status = %d, want 302", tc.name, resp.StatusCode)
+			}
+			gotLoc, errParse := url.Parse(resp.Header.Get("Location"))
+			if errParse != nil {
+				t.Fatalf("parse Location (%s): %v", tc.name, errParse)
+			}
+			if gotLoc.Scheme != "http" || gotLoc.Host != expectedHost || gotLoc.Path != "/codex/callback" {
+				t.Fatalf("forwarder (%s) Location = %q, want http://%s/codex/callback", tc.name, resp.Header.Get("Location"), expectedHost)
+			}
+		})
+	}
 }
