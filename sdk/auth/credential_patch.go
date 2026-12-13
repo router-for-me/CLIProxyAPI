@@ -179,7 +179,7 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 	for root := range p.roots {
 		switch root {
 		case "prefix":
-			a.Prefix = credentialPrefix(a.Metadata, coreauth.IsPluginVirtualAuth(a))
+			a.Prefix = credentialPrefix(a.Metadata, a.Attributes[coreauth.AttributePluginOwned] == "true")
 		case "proxy_url":
 			a.ProxyURL = grantString(a.Metadata, "proxy_url")
 		case "headers":

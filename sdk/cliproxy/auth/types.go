@@ -299,6 +299,7 @@ func (a *Auth) FileSnapshotMatchesDisk() bool {
 
 const (
 	AttributeAuthIndexSeed   = "auth_index_seed"
+	AttributePluginOwned     = "plugin_owned" // Includes plugins that return a single credential.
 	AttributePluginVirtual   = "plugin_virtual"
 	AttributeVirtualSource   = "virtual_source"
 	pluginVirtualAttrEnabled = "true"
@@ -312,6 +313,7 @@ func MarkPluginVirtualAuth(auth *Auth, sourcePath string, ordinal int) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	auth.Attributes[AttributePluginOwned] = "true"
 	auth.Attributes[AttributePluginVirtual] = pluginVirtualAttrEnabled
 	sourcePath = strings.TrimSpace(sourcePath)
 	if sourcePath != "" {

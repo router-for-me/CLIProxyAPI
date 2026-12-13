@@ -214,3 +214,35 @@ func TestCredentialPatchProviderSettingsMatchReload(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialPatchPrefixMatchesReload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		plugin bool
+		want   string
+	}{
+		{"single plugin", true, "team/project"},
+		{"builtin", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			load := func(metadata map[string]any) *coreauth.Auth {
+				a := &coreauth.Auth{Provider: "fixture", Metadata: metadata}
+				if err := ApplyOAuthFileMetadata(a, metadata, tc.plugin); err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			a := load(map[string]any{"prefix": "original"})
+			// A metadata field cannot establish plugin ownership.
+			credentialPatchForTest(t, `{"prefix":"/team/project/","plugin_owned":true}`).Apply(a)
+			reloaded := load(coreauth.CloneMetadata(a.Metadata))
+			if a.Prefix != tc.want || a.Prefix != reloaded.Prefix || coreauth.IsPluginVirtualAuth(a) {
+				t.Fatalf("patched prefix=%q reloaded=%q virtual=%t, want %q and non-virtual", a.Prefix, reloaded.Prefix, coreauth.IsPluginVirtualAuth(a), tc.want)
+			}
+			credentialPatchForTest(t, `{"prefix":null}`).Apply(a)
+			if a.Prefix != "" {
+				t.Fatalf("cleared prefix = %q", a.Prefix)
+			}
+		})
+	}
+}
