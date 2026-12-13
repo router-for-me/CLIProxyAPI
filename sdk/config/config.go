@@ -4,7 +4,13 @@
 // embed CLIProxyAPI without importing internal packages.
 package config
 
-import internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+import (
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+type RequestScopedErrorRule = internalconfig.RequestScopedErrorRule
+type CloakConfig = internalconfig.CloakConfig
 
 type SDKConfig = internalconfig.SDKConfig
 
@@ -75,4 +81,19 @@ func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []stri
 
 func NormalizeCommentIndentation(data []byte) []byte {
 	return internalconfig.NormalizeCommentIndentation(data)
+}
+
+// ExpandV8Groups applies the server's key validation and group inheritance.
+func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
+	return internalconfig.ExpandV8Groups(groups, provider)
+}
+
+// GroupLegacyKeys restores flat credentials to their V8 group representation.
+func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
+	return internalconfig.GroupLegacyKeys(keys, provider)
+}
+
+// IsAllowedV8GroupField reports whether a provider accepts this inherited field.
+func IsAllowedV8GroupField(provider, field string) bool {
+	return internalconfig.IsAllowedV8GroupField(provider, field)
 }
