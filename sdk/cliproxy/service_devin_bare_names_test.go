@@ -78,8 +78,10 @@ func TestDevinBareModelNamesRouteToDevin(t *testing.T) {
 	for _, entry := range ojson.GetBytesNoCopy(list.Body.Bytes(), "data").Array() {
 		listed = append(listed, entry.Get("id").String())
 	}
-	if !slices.Contains(listed, "swe-2") || !slices.Contains(listed, "devin/swe-2") {
-		t.Fatalf("listed models = %v, want both swe-2 and devin/swe-2", listed)
+	for _, want := range []string{"swe-2", "devin/swe-2", "swe-2-high"} {
+		if !slices.Contains(listed, want) {
+			t.Fatalf("listed models = %v, want %q", listed, want)
+		}
 	}
 	for _, excludedID := range []string{"gpt-6-astra", "devin/gpt-6-astra"} {
 		if slices.Contains(listed, excludedID) {
@@ -87,10 +89,11 @@ func TestDevinBareModelNamesRouteToDevin(t *testing.T) {
 		}
 	}
 
-	for _, id := range []string{"swe-2", "devin/swe-2"} {
+	// An effort variant name, as Antigravity clients send it, runs that effort on Devin.
+	for _, id := range []string{"swe-2(high)", "devin/swe-2(high)", "swe-2-high"} {
 		recorder := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
-			strings.NewReader(`{"model":"`+id+`(high)","messages":[{"role":"user","content":"hello"}]}`))
+			strings.NewReader(`{"model":"`+id+`","messages":[{"role":"user","content":"hello"}]}`))
 		req.Header.Set("Content-Type", "application/json")
 		router.ServeHTTP(recorder, req)
 		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "hello from Devin") {
@@ -103,6 +106,37 @@ func TestDevinBareModelNamesRouteToDevin(t *testing.T) {
 			}
 		default:
 			t.Fatalf("request to %q did not reach Devin", id)
+		}
+	}
+}
+
+func TestDevinBareRoutesPublishOnlyResolvableEffortVariants(t *testing.T) {
+	var models []*ModelInfo
+	for _, model := range registry.GetDevinModels() {
+		switch model.ID {
+		case "gemini-4-neon", "claude-opus-5-5", "claude-opus-4-6":
+			clone := *model
+			clone.ID = "devin/" + model.ID
+			models = append(models, &clone)
+		}
+	}
+	routes := map[string]*ModelInfo{}
+	for _, route := range devinBareRoutes(models) {
+		routes[route.ID] = route
+	}
+	for _, want := range []string{"gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-xhigh", "claude-opus-5-5-high", "claude-opus-4-6"} {
+		if routes[want] == nil {
+			t.Errorf("missing route %q", want)
+		}
+	}
+	if got := routes["gemini-4-neon-xhigh"]; got != nil && got.SourceModelID != "devin/gemini-4-neon-xhigh" {
+		t.Errorf("gemini-4-neon-xhigh source = %q", got.SourceModelID)
+	}
+	// Devin runs claude-opus-4-6 with effort as claude-opus-4-6-thinking, so a -high name would lie.
+	// "max" names distinct models elsewhere (gpt-5.1-codex-max), so it gets no variant.
+	for _, unwanted := range []string{"claude-opus-4-6-high", "claude-opus-5-5-max"} {
+		if routes[unwanted] != nil {
+			t.Errorf("unexpected route %q", unwanted)
 		}
 	}
 }

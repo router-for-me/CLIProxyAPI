@@ -331,9 +331,15 @@ func (s *Store) Snapshot() Snapshot {
 	return out
 }
 
+// effortSuffixes are the reasoning-effort variants Antigravity appends to its
+// model ids ("gemini-4-neon-xhigh"). "max" is left out because it names
+// distinct models such as gpt-5.1-codex-max.
+var effortSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh"}
+
 // NormalizeModel maps provider-specific model ids to a comparable form:
-// lowercase, provider prefix ("devin/") and thinking suffixes ("(high)",
-// "-thinking") removed, and ".", "_", spaces turned into "-".
+// lowercase, provider prefix ("devin/"), thinking suffixes ("(high)",
+// "-thinking") and effort suffixes ("-xhigh") removed, and ".", "_", spaces
+// turned into "-".
 func NormalizeModel(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if i := strings.LastIndex(m, "/"); i >= 0 {
@@ -356,6 +362,12 @@ func NormalizeModel(model string) string {
 		lastDash = false
 	}
 	out := strings.Trim(b.String(), "-")
+	for _, suffix := range effortSuffixes {
+		if trimmed, ok := strings.CutSuffix(out, suffix); ok {
+			out = trimmed
+			break
+		}
+	}
 	return strings.TrimSuffix(out, "-thinking")
 }
 

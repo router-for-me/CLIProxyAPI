@@ -67,6 +67,9 @@ describe('model groups', () => {
     expect(normalizeModelId('claude-opus-5-5-thinking')).toBe('claude-opus-5-5');
     expect(normalizeModelId('claude_opus_5.5(high)')).toBe('claude-opus-5-5');
     expect(normalizeModelId('--gpt..5--')).toBe('gpt-5');
+    expect(normalizeModelId('gemini-4-neon-xhigh')).toBe('gemini-4-neon');
+    expect(normalizeModelId('claude-opus-5-5-low')).toBe('claude-opus-5-5');
+    expect(normalizeModelId('gpt-5.1-codex-max')).toBe('gpt-5-1-codex-max');
   });
 });
 
@@ -102,7 +105,8 @@ describe('selectGroupMembers', () => {
   const claude = loaded('claude.json', 'claude', [lane('claude', 'claude')]);
   const failed: QuotaEntry = { key: 'cc2.json', file: { name: 'cc2.json' }, type: 'claude', status: 'error', error: 'HTTP 401' };
   const served = {
-    'ag.json': ['claude-opus-5-5-thinking', 'gemini-4-neon', 'gemini-3-pro-high'],
+    // Antigravity serves only effort variants, never the bare model id.
+    'ag.json': ['claude-opus-5-5-high', 'claude-opus-5-5-low', 'gemini-4-neon-xhigh', 'gemini-4-neon-low', 'gemini-3-pro-high'],
     'devin.json': ['devin/gemini-4-neon', 'devin/claude-opus-5-5'],
     'kiro.json': ['claude-opus-5.5', 'claude-sonnet-5'],
     'claude.json': ['claude-opus-5-5'],

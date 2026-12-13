@@ -784,6 +784,12 @@ func applyModelNamespace(model *ModelInfo, provider, nativeID, routeID string) {
 // devinBareRoutes returns a <model> route for each published devin/<model>
 // route, executing the same Devin model. Excluded models and aliases are
 // already applied, so only routes that survived them get a bare twin.
+//
+// It also returns <model>-<effort> routes ("gemini-4-neon-high") for each
+// effort the model supports, because clients such as Antigravity's request
+// those names and would otherwise never reach Devin. A variant is published
+// only when Devin's own resolver maps <model>(<effort>) to that exact
+// upstream UID, so the route runs the effort its name promises.
 func devinBareRoutes(models []*ModelInfo) []*ModelInfo {
 	var out []*ModelInfo
 	for _, model := range models {
@@ -797,9 +803,34 @@ func devinBareRoutes(models []*ModelInfo) []*ModelInfo {
 		clone := *model
 		clone.ID = bare
 		out = append(out, &clone)
+		if model.Thinking == nil {
+			continue
+		}
+		for _, level := range model.Thinking.Levels {
+			if !devinVariantEfforts[level] {
+				continue
+			}
+			variantID := bare + "-" + level
+			if helps.ResolveDevinChatModelUID(bare, level, 0) != variantID {
+				continue
+			}
+			variant := *model
+			variant.ID = variantID
+			variant.SourceModelID = "devin/" + variantID
+			variant.MetadataModelID = variantID
+			// The name fixes the effort, so the variant takes no thinking config of its own.
+			variant.Thinking = nil
+			if variant.DisplayName != "" {
+				variant.DisplayName += " (" + strings.ToUpper(level[:1]) + level[1:] + ")"
+			}
+			out = append(out, &variant)
+		}
 	}
 	return out
 }
+
+// devinVariantEfforts are the efforts other providers put in model names.
+var devinVariantEfforts = map[string]bool{"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true}
 
 func setCopilotModelDisplayName(model *ModelInfo, nativeID string) {
 	displayName := strings.TrimSpace(model.DisplayName)

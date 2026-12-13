@@ -42,6 +42,11 @@ func TestNormalizeModel(t *testing.T) {
 		"claude-opus-5":             "claude-opus-5",
 		"claude-opus-5-5-1m":        "claude-opus-5-5-1m",
 		"claude-sonnet-5--thinking": "claude-sonnet-5",
+		"gemini-4-neon-xhigh":       "gemini-4-neon",
+		"claude-opus-5-5-high":      "claude-opus-5-5",
+		"claude-opus-5-5-low":       "claude-opus-5-5",
+		"gemini-3.8-flash-medium":   "gemini-3-8-flash",
+		"gpt-5.1-codex-max":         "gpt-5-1-codex-max",
 	}
 	for in, want := range cases {
 		if got := NormalizeModel(in); got != want {

@@ -20,8 +20,15 @@ export const parseModelPatterns = (text: string): string[] => {
 };
 
 /**
- * Mirrors the backend's modelusage.NormalizeModel: lowercase, provider prefix ("devin/") and
- * thinking suffixes ("(high)", "-thinking") removed, and ".", "_", spaces turned into "-".
+ * Reasoning-effort variants Antigravity appends to its model ids ("gemini-4-neon-xhigh"). "max"
+ * is left out because it names distinct models such as gpt-5.1-codex-max.
+ */
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh)$/;
+
+/**
+ * Mirrors the backend's modelusage.NormalizeModel: lowercase, provider prefix ("devin/"),
+ * thinking suffixes ("(high)", "-thinking") and effort suffixes ("-xhigh") removed, and ".",
+ * "_", spaces turned into "-".
  */
 export const normalizeModelId = (model: string): string => {
   let value = model.trim().toLowerCase();
@@ -29,7 +36,7 @@ export const normalizeModelId = (model: string): string => {
   if (slash >= 0) value = value.slice(slash + 1);
   const paren = value.indexOf('(');
   if (paren >= 0) value = value.slice(0, paren);
-  const dashed = value.replace(/[._ -]+/g, '-').replace(/^-+|-+$/g, '');
+  const dashed = value.replace(/[._ -]+/g, '-').replace(/^-+|-+$/g, '').replace(EFFORT_SUFFIX, '');
   return dashed.endsWith('-thinking') ? dashed.slice(0, -'-thinking'.length) : dashed;
 };
 
