@@ -477,7 +477,7 @@ func TestRebuildFetchesContentInOneQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n uint64
-	err = db.Conn().QueryRow(ctx, "SELECT count() FROM system.query_log WHERE type='QueryFinish' AND startsWith(query,'SELECT ') AND position(query, ?) > 0", "FROM `"+db.Database()+"`.transcript_content FINAL").Scan(&n)
+	err = db.Conn().QueryRow(ctx, "SELECT count() FROM system.query_log WHERE type='QueryFinish' AND startsWith(query,'SELECT ') AND position(query, ?) > 0 AND query NOT LIKE '%query_log%'", "SELECT content_id,raw,blob_ids,blob_offsets FROM `"+db.Database()+"`.transcript_content WHERE content_id IN").Scan(&n)
 	if err != nil || n != 1 {
 		t.Fatalf("content fetch used %d queries, expected one: %v", n, err)
 	}
@@ -544,5 +544,58 @@ func TestToolsRetentionAndReconstruction(t *testing.T) {
 	}
 	if err = db.Conn().QueryRow(ctx, "SELECT count() FROM "+table+"transcript_content WHERE content_id=?", ids[2]).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("orphan tools %d: %v", n, err)
+	}
+}
+
+func TestStorageV2RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	db := chtest.New(t)
+	s, err := store.Open(ctx, db, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := strings.Repeat("A", 512)
+	body := []byte(fmt.Sprintf(`{"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}},{"type":"thinking","thinking":"consider","signature":"sig","encrypted_content":"opaque"}]}]}`, image))
+	toolPadding := strings.Repeat("x", 5000)
+	response := []byte(fmt.Sprintf("data: {\"response\":{\"tools\":[{\"name\":\"read\",\"description\":%q}],\"metadata\":{\"id\":\"resp-v2\",\"encrypted_content\":\"opaque\"}}}\n\n", toolPadding))
+	response = append(response, []byte(strings.Repeat("z", 5000))...)
+	attemptResponse := bytes.ReplaceAll(response, []byte("\n"), nil)
+	attemptResponse = append(attemptResponse, []byte("response.metadata")...)
+	r := &record.Request{
+		RequestID: "storage-v2", StartedAt: time.Now().UTC(), URL: "/v1/messages", ClientFormat: "claude", ActorKeyID: "actor", SessionID: "session",
+		Body: body, Response: response, Streaming: true, Headers: nil, ResponseHeaders: map[string][]string{},
+		Attempts: []record.Attempt{
+			{Index: 1, URL: "/upstream", UpstreamFormat: "claude", Body: body, Response: attemptResponse, Headers: map[string][]string{"X-Test": {"one"}}, ResponseHeaders: nil},
+			{Index: 2, URL: "/upstream-retry", UpstreamFormat: "claude", Body: body, Response: []byte(`{"id":"retry","role":"assistant","content":[{"type":"text","text":"inline retry"}]}`), Headers: map[string][]string{}, ResponseHeaders: map[string][]string{"X-Retry": {"two"}}},
+		},
+	}
+	if err = New(s, t.TempDir(), 0, 30).IngestRecords(ctx, []*record.Request{r}); err != nil {
+		t.Fatal(err)
+	}
+	table := "`" + db.Database() + "`."
+	var blobs, tools uint64
+	if err = db.Conn().QueryRow(ctx, "SELECT count() FROM "+table+"transcript_blobs").Scan(&blobs); err != nil || blobs == 0 {
+		t.Fatalf("blobs %d: %v", blobs, err)
+	}
+	if err = db.Conn().QueryRow(ctx, "SELECT count() FROM "+table+"transcript_content WHERE kind='tools'").Scan(&tools); err != nil || tools == 0 {
+		t.Fatalf("tools %d: %v", tools, err)
+	}
+	var base string
+	var version uint8
+	if err = db.Conn().QueryRow(ctx, "SELECT response_base,storage_version FROM "+table+"attempts WHERE request_id='storage-v2' AND attempt_index=1").Scan(&base, &version); err != nil {
+		t.Fatal(err)
+	}
+	if base != "request_without_lf" || version != 1 {
+		t.Fatalf("attempt storage %q v%d", base, version)
+	}
+	got, err := store.Request(ctx, db, "storage-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Body, r.Body) || !bytes.Equal(got.Response, r.Response) || len(got.Attempts) != 2 || !bytes.Equal(got.Attempts[0].Response, r.Attempts[0].Response) || !bytes.Equal(got.Attempts[1].Response, r.Attempts[1].Response) {
+		t.Fatalf("response round trip mismatch")
+	}
+	if got.Headers != nil || got.ResponseHeaders == nil || len(got.ResponseHeaders) != 0 || !reflect.DeepEqual(got.Attempts[0].Headers, r.Attempts[0].Headers) || got.Attempts[0].ResponseHeaders != nil || got.Attempts[1].Headers == nil || len(got.Attempts[1].Headers) != 0 || !reflect.DeepEqual(got.Attempts[1].ResponseHeaders, r.Attempts[1].ResponseHeaders) {
+		t.Fatalf("headers did not preserve nil and empty values: %#v %#v %#v %#v", got.Headers, got.ResponseHeaders, got.Attempts[0].Headers, got.Attempts[0].ResponseHeaders)
 	}
 }

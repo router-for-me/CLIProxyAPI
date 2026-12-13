@@ -39,17 +39,28 @@ Queries use a separate read-only ClickHouse account with SELECT on the configure
 
 | Table | Grain and relationships |
 | --- | --- |
-| `requests` | One captured client request per `request_id`. Includes method/path/model/stream, final `status`, client `session_id`, masked headers and captured response. `proxy_request_id` joins analytics. |
-| `attempts` | Upstream attempts keyed by `request_id`, one-based `attempt_index`. Provider, `auth_id`, label, request and response bodies/status; a client request can have many attempts. |
+| `requests` | One captured client request per `request_id`. Includes method/path/model/stream, final `status`, client `session_id`, masked structured headers (`request_header_map`, `response_header_map`), captured response (`response_body`, `response_body_bytes`, `response_ref_ids`, `response_ref_offsets`), and `storage_version`. `proxy_request_id` joins analytics. |
+| `attempts` | Upstream attempts keyed by `request_id`, one-based `attempt_index`. Provider, `auth_id`, label, request and response bodies/status, structured headers (`request_header_map`, `response_header_map`), response metadata (`response_body_bytes`, `response_ref_ids`, `response_ref_offsets`, `response_base`, `response_base_prefix`, `response_base_suffix`), and `storage_version`; a client request can have many attempts. |
 | `request_contexts` | Ordered transcript references per request, view and attempt. `attempt_index=0` is the client; positive values are upstream attempts. Parallel `entry_ids` and `content_ids` preserve positions; a trailing tools item has an empty entry ID. |
 | `transcript_entries` | Distinct semantic occurrences keyed by `entry_id`, with role, tool names/call IDs, `content_id`, `occurred_at`, `first_attempt_index`. `session_id` is where first observed, not every session that reused it. |
-| `transcript_content` | Content-addressed raw JSON and searchable `text`, keyed by `content_id`. Join entries for occurrence search. Rebuild exact request elements using context `content_ids`, not entry content IDs. |
+| `transcript_content` | Content-addressed raw JSON and searchable `text`, keyed by `content_id`, with first-observed `session_id`, `blob_ids`, and `blob_offsets`. Join entries for occurrence search. Rebuild exact request elements using context `content_ids`, not entry content IDs. |
+| `transcript_blobs` | Content-addressed binary payloads keyed by `blob_id`, with `encoding`, binary `data`, decoded `bytes`, and `first_observed_at`. Stores extracted base64 payloads referenced by `transcript_content.blob_ids`. |
 | `analytics_events` | Versioned upstream usage attempts keyed by attempt identity. `proxy_request_id` groups retries. Includes tokens, cost, endpoint class, session display ID/digest, credential pseudonym and nullable `routing_trace_json`. |
 | `analytics_outcomes` | Client completion patches. Apply only to listed `attempt_ids`, ordered by `sequence`, joined by `proxy_request_id`. Event detail/query API applies these overlays for you; raw event client status may predate them. |
 | `analytics_rollups`, `analytics_request_rollups`, `analytics_retention_heads` | Retained aggregate generations and publication heads. Use the structured analytics API for totals across retention; summing all physical generations double-counts data. |
 | `analytics_quota_history` | Append-only quota observations; current cooldown is runtime state, queried through credentials and dry run. |
 | `cpa_jobs` | Durable one-time import jobs and migration state. Inspect `state`, `detail`, `updated_at` for incomplete imports. |
 | `analytics_metadata`, `analytics_control`, `analytics_control_heads` | Internal analytics metadata and revisioned control state; use management APIs to interpret or modify it. |
+
+## Stored payload placeholders
+
+Storage v2 replaces large inline base64 payloads and repeated SSE `response.tools` blocks with fixed-width placeholders, and stores masked headers as structured maps.
+
+- `$cpa_blob_v1:<blob_id>` (45 bytes) in `transcript_content.raw` and `{"$cpa_tools_v1":"<content_id>"}` (52 bytes) in `requests.response_body` or `attempts.response_body` are authoritative only at the byte offsets recorded in `blob_offsets` or `response_ref_offsets`. Identical strings elsewhere in the payload are literal content, not placeholders.
+- To inspect an extracted blob in SQL, join `transcript_blobs` on `blob_id` and re-encode `data` using `base64Encode(data)` for standard base64 or `base64URLEncode(data)` for URL-safe base64; raw encoding variants omit trailing `=` padding. To inspect extracted SSE tools, join `transcript_content` on `content_id` from `response_ref_ids`.
+- For `attempts` rows where `response_base != 'inline'`, the shared base body is `requests.response_body` (with LF bytes stripped when `response_base = 'request_without_lf'`), wrapped by `response_base_prefix` and `response_base_suffix`.
+- Exact byte-for-byte reconstruction is performed by the request-log download endpoint (`/v8/management/request-log-by-id/:id`), not raw SQL.
+- Masked headers live in `request_header_map` and `response_header_map` (`Map(LowCardinality(String), Array(String))`). Read values with `request_header_map['User-Agent']` or inspect present headers with `mapKeys(request_header_map)`. Map keys preserve their captured case. Legacy rows with `storage_version = 0` keep JSON strings in `request_headers` and `response_headers` until compaction completes.
 
 ## Avoid wrong answers
 

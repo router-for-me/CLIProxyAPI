@@ -44,6 +44,35 @@ func TestClickHouseStorageGroupsTablesAndPartitionsDisk(t *testing.T) {
 	}
 }
 
+func TestClickHouseStorageClassifiesV2RequestLogTables(t *testing.T) {
+	v2Tables := []string{
+		"transcript_blobs",
+		"transcript_content_next",
+		"transcript_entries_next",
+		"transcript_content_sessions_tmp",
+	}
+	parts := make([]clickHousePartRecord, 0, len(v2Tables))
+	for _, table := range v2Tables {
+		if got := classifyClickHouseTable("cpa", "cpa", table); got != ClickHouseRequestLogs {
+			t.Errorf("classifyClickHouseTable(%q) = %q, want %q", table, got, ClickHouseRequestLogs)
+		}
+		parts = append(parts, clickHousePartRecord{database: "cpa", table: table, disk: "main", bytes: 25})
+	}
+	disk := clickHouseDiskRecord{name: "main", path: "/data/", capacity: 500, free: 200, unreserved: 180, keepFree: 20}
+	queries := clickHouseQueries{
+		disks: func(context.Context) ([]clickHouseDiskRecord, error) { return []clickHouseDiskRecord{disk}, nil },
+		parts: func(context.Context) ([]clickHousePartRecord, error) { return parts, nil },
+	}
+	result := measureClickHouse(context.Background(), "cpa", queries)
+	if !result.Reachable || result.Partial || len(result.Disks) != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	got := result.Disks[0]
+	if got.RequestLogsBytes != 100 || got.OtherCPABytes != 0 {
+		t.Fatalf("RequestLogsBytes = %d, OtherCPABytes = %d, want 100 and 0", got.RequestLogsBytes, got.OtherCPABytes)
+	}
+}
+
 func TestClickHouseStorageHandlesInconsistentSnapshots(t *testing.T) {
 	queries := clickHouseQueries{
 		disks: func(context.Context) ([]clickHouseDiskRecord, error) {

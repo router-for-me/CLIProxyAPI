@@ -30,23 +30,25 @@ type RequestHeaderDetail struct {
 func RequestHeaders(ctx context.Context, db *clickhouse.DB, proxyID, hop string) (RequestHeaderDetail, error) {
 	result := RequestHeaderDetail{Blocks: []HeaderBlock{}}
 	column := "request_headers"
+	mapColumn := "request_header_map"
 	upstream := false
 	switch hop {
 	case "client_to_cpa":
 	case "cpa_to_client":
-		column = "response_headers"
+		column, mapColumn = "response_headers", "response_header_map"
 	case "cpa_to_provider":
 		upstream = true
 	case "provider_to_cpa":
-		upstream, column = true, "response_headers"
+		upstream, column, mapColumn = true, "response_headers", "response_header_map"
 	default:
 		return result, fmt.Errorf("invalid header hop")
 	}
 	var id, transport string
 	var block HeaderBlock
 	var raw string
-	query := "SELECT request_id,transport,started_at,method,url," + column + " FROM " + table(db, "requests") + " FINAL WHERE proxy_request_id=? ORDER BY started_at DESC LIMIT 1 SETTINGS use_skip_indexes_if_final=1"
-	err := db.Conn().QueryRow(ctx, query, proxyID).Scan(&id, &transport, &block.StartedAt, &block.Method, &block.URL, &raw)
+	var hdrMap map[string][]string
+	query := "SELECT request_id,transport,started_at,method,url," + column + "," + mapColumn + " FROM " + table(db, "requests") + " FINAL WHERE proxy_request_id=? ORDER BY started_at DESC LIMIT 1 SETTINGS use_skip_indexes_if_final=1"
+	err := db.Conn().QueryRow(ctx, query, proxyID).Scan(&id, &transport, &block.StartedAt, &block.Method, &block.URL, &raw, &hdrMap)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
 	}
@@ -57,13 +59,13 @@ func RequestHeaders(ctx context.Context, db *clickhouse.DB, proxyID, hop string)
 		return result, nil
 	}
 	if !upstream {
-		block.Headers = headers(raw)
+		block.Headers = PickHeaders(hdrMap, raw)
 		if block.Headers != nil {
 			result.Blocks = append(result.Blocks, block)
 		}
 		return result, nil
 	}
-	rows, err := db.Conn().Query(ctx, "SELECT attempt_index,started_at,method,url,"+column+" FROM "+table(db, "attempts")+" FINAL WHERE request_id=? AND transport != ? ORDER BY attempt_index", id, record.TransportWebsocket)
+	rows, err := db.Conn().Query(ctx, "SELECT attempt_index,started_at,method,url,"+column+","+mapColumn+" FROM "+table(db, "attempts")+" FINAL WHERE request_id=? AND transport != ? ORDER BY attempt_index", id, record.TransportWebsocket)
 	if err != nil {
 		return result, err
 	}
@@ -75,10 +77,11 @@ func RequestHeaders(ctx context.Context, db *clickhouse.DB, proxyID, hop string)
 	for rows.Next() {
 		var item HeaderBlock
 		var index uint32
-		if err = rows.Scan(&index, &item.StartedAt, &item.Method, &item.URL, &raw); err != nil {
+		var itemMap map[string][]string
+		if err = rows.Scan(&index, &item.StartedAt, &item.Method, &item.URL, &raw, &itemMap); err != nil {
 			return result, err
 		}
-		item.AttemptIndex, item.Headers = int(index), headers(raw)
+		item.AttemptIndex, item.Headers = int(index), PickHeaders(itemMap, raw)
 		if item.Headers != nil {
 			result.Blocks = append(result.Blocks, item)
 		}

@@ -3860,6 +3860,20 @@ model test verifies that a 0.177.3 Codex response advertises 1,050,000 for both 
 
 **Last updated:** 2026-12-12
 
+### DL094 — ClickHouse telemetry storage v2
+
+ClickHouse request-log telemetry uses a v2 storage layout that cuts on-disk footprint and speeds up point lookups without losing byte-for-byte request-log fidelity. Base64 binary payloads are extracted into content-addressed `transcript_blobs` rows compressed with `ZSTD(3)`, and repeated SSE `response.tools` blocks are replaced with content-addressed `transcript_content` references via an offset-indexed lossless splice codec in `internal/telemetry/splice`. Placeholders are only authoritative at the recorded `blob_offsets` and `response_ref_offsets`, so literal user text matching a marker shape passes through unchanged.
+
+Upstream `attempts` deduplicate responses against the parent `requests.response_body` through unified `Derive(attempt, client)` matching (`inline`, `request`, or `request_without_lf` with `response_base_prefix` and `response_base_suffix`). Masked request and response headers move from JSON strings into `Map(LowCardinality(String), Array(String))` columns (`request_header_map`, `response_header_map`) compressed with `ZSTD(6)`, preserving captured key casing while keeping legacy `storage_version = 0` rows readable until compaction finishes. `transcript_content` and `transcript_entries` are clustered by session and partitioned monthly with `bloom_filter(0.001)` skip indexes, and `request_contexts` uses `ZSTD(6)` with 8 MiB compression blocks.
+
+An online resumable compaction job (`telemetry-storage-v2`) migrates existing v1 data in place using shadow tables (`transcript_content_next`, `transcript_entries_next`, `transcript_content_sessions_tmp`), all classified under `request_logs_bytes` in storage-usage accounting. The agent SQL guide and telemetry query examples document the v2 columns, placeholder semantics, and header maps.
+
+**Implementation evidence:** `internal/telemetry/splice/`, `internal/telemetry/store/`, `internal/telemetry/ingest/`, `internal/telemetry/compact/`, `internal/api/telemetry.go`, `internal/storageusage/{clickhouse.go,clickhouse_test.go}`, `internal/agentdocs/{sql.md,sql_test.go}`, and `internal/api/handlers/management/{telemetry_query_examples.json,telemetry_query_test.go}`.
+
+**Recorded validation:** End-to-end `store.Open` + `compact.RunJob` against a 5% production ClickHouse clone measured 45.1% direct storage reduction (2.39 GB to 1.31 GB; 45.2% / 18.6 GiB projected on the 41.2 GiB production DB), 4.9x faster warm median `store.Request()` latency (2,125 ms to 434 ms), and 0 byte mismatches across 200 reconstructed requests (1.39 GB serialized output) and 800 header-hop checks. Unit, fuzz, crash-recovery, and ClickHouse integration tests pass across all affected packages.
+
+**Last updated:** 2026-12-13
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

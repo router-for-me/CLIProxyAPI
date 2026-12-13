@@ -22,11 +22,15 @@ const (
 )
 
 var requestLogTables = map[string]struct{}{
-	"requests":           {},
-	"attempts":           {},
-	"request_contexts":   {},
-	"transcript_entries": {},
-	"transcript_content": {},
+	"requests":                        {},
+	"attempts":                        {},
+	"request_contexts":                {},
+	"transcript_entries":              {},
+	"transcript_content":              {},
+	"transcript_blobs":                {},
+	"transcript_content_next":         {},
+	"transcript_entries_next":         {},
+	"transcript_content_sessions_tmp": {},
 }
 
 // ClickHouseDisk is one storage device reported by ClickHouse, partitioned the

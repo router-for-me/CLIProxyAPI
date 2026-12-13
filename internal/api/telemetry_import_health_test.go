@@ -2,12 +2,13 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse/chtest"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/compact"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/store"
 )
 
@@ -35,6 +36,21 @@ func TestTelemetryHealthLegacyImport(t *testing.T) {
 	}
 	if _, present := read()["legacy_import"]; present {
 		t.Fatal("missing job must omit legacy_import")
+	}
+	if _, present := read()["storage_compaction"]; present {
+		t.Fatal("missing job must omit storage_compaction")
+	}
+	detail := `{"step":"entries","partitions_done":["202611","202612"],"bucket":17,"phase":"copy","rows":42,"verify_fallbacks":1,"error":"telemetry compaction waiting for disk: need 10 bytes free, have 5","attempts":3}`
+	if err := db.SetJob(context.Background(), store.CompactionJob, "running", detail); err != nil {
+		t.Fatal(err)
+	}
+	var compaction compact.Status
+	if err := json.Unmarshal(read()["storage_compaction"], &compaction); err != nil {
+		t.Fatal(err)
+	}
+	want := compact.Status{State: "running", Step: "entries", Phase: "copy", PartitionsDone: 2, Bucket: 17, Rows: 42, VerifyFallbacks: 1, Attempts: 3, Reason: "telemetry compaction waiting for disk: need 10 bytes free, have 5"}
+	if compaction != want {
+		t.Fatalf("storage_compaction = %+v, want %+v", compaction, want)
 	}
 	for _, state := range []string{"pending", "running", "done", "failed"} {
 		detail := `{"files_seen":10,"imported":8,"skipped_unparseable":2,"records":9,"last":"file.log","last_at":"2026-10-28T00:00:00Z"}`

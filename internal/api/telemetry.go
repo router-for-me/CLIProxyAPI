@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/compact"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/ingest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/legacylog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/telemetry/outbox"
@@ -92,7 +94,10 @@ func (s *Server) startTelemetry(logDir string) {
 			for ctx.Err() == nil {
 				db := ing.Store().DB()
 				err := legacylog.RunJob(ctx, db, ing, logDir)
-				if err == nil || ctx.Err() != nil {
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil {
 					return
 				}
 				log.WithError(err).Warn("legacy request log import delayed; retrying")
@@ -100,6 +105,30 @@ func (s *Server) startTelemetry(logDir string) {
 				case <-ctx.Done():
 					return
 				case <-time.After(5 * time.Second):
+				}
+			}
+			// Storage-v2 compaction starts after legacy rows are imported. Disk
+			// waits retry hourly; other failures back off up to an hour.
+			delay := 5 * time.Second
+			for ctx.Err() == nil {
+				s.cfgMu.RLock()
+				days, free := s.cfg.ClickHouse.TelemetryRetentionDays, s.cfg.Analytics.MinFreeBytes
+				s.cfgMu.RUnlock()
+				err := compact.RunJob(ctx, ing.Store(), compact.Options{RetentionDays: days, MinFreeBytes: uint64(max(free, 0))})
+				if err == nil || ctx.Err() != nil {
+					return
+				}
+				wait := delay
+				if errors.Is(err, compact.ErrWaitingForDisk) {
+					wait = time.Hour
+				} else {
+					delay = min(delay*2, time.Hour)
+				}
+				log.WithError(err).Warnf("telemetry storage compaction delayed; retrying in %s", wait)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
 				}
 			}
 		}()
@@ -243,6 +272,15 @@ func (s *Server) telemetryHealth(c *gin.Context) {
 	response := gin.H{"backlog_files": status.Backlog, "oldest_age_seconds": status.OldestAge.Seconds(), "last_error": status.LastError, "paused_reason": status.PausedReason, "last_success": status.LastSuccess}
 	if legacy := legacyImportJobStatus(c.Request.Context(), s.clickHouse.handle, store.LegacyJob); legacy != nil {
 		response["legacy_import"] = legacy
+	}
+	if s.clickHouse.handle != nil && s.clickHouse.handle.Configured() {
+		if db, err := s.clickHouse.handle.Get(c.Request.Context()); err == nil {
+			if status, errStatus := compact.JobStatus(c.Request.Context(), db); errStatus != nil {
+				response["storage_compaction"] = compact.Status{State: "failed", Reason: errStatus.Error()}
+			} else if status != nil {
+				response["storage_compaction"] = status
+			}
+		}
 	}
 	c.JSON(http.StatusOK, response)
 }
