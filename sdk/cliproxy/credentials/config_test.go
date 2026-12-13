@@ -45,6 +45,7 @@ func TestReprojectExplicitFalseClearsLegacyAttributes(t *testing.T) {
 		{"claude", "experimental-cch-signing", "experimental_cch_signing"},
 		{"codex", "alpha-search", "codex_alpha_search"},
 		{"codex", "websockets", "websockets"},
+		{"codex", "http-to-websockets", "http_to_websockets"},
 	} {
 		t.Run(tt.field, func(t *testing.T) {
 			old := map[string]any{tt.field: true}
