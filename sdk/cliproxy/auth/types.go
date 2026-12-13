@@ -1347,6 +1347,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 
 // CodexSIWCNeedsRefresh evaluates the nested "siwc" credential section refresh due time and whether it needs refresh at now.
 func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
+	return codexSIWCNeedsRefresh(a, now, false)
+}
+
+func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil || a.Metadata == nil {
 		return time.Time{}, false, false
 	}
@@ -1356,7 +1360,7 @@ func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh 
 	}
 	refreshToken, _ := siwcMap["refresh_token"].(string)
 	clientID, _ := siwcMap["client_id"].(string)
-	if strings.TrimSpace(refreshToken) == "" || strings.TrimSpace(clientID) == "" {
+	if (!managedByHome && strings.TrimSpace(refreshToken) == "") || strings.TrimSpace(clientID) == "" {
 		return time.Time{}, false, false
 	}
 	hasRefresh = true

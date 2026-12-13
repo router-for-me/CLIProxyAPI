@@ -644,11 +644,23 @@ func isSIWCRefreshFailure(err error) bool {
 }
 
 func recordRejectedRefreshTokens(auth *Auth, err error) {
-	if auth == nil {
+	if auth == nil || err == nil {
 		return
 	}
 	outerRT := authRefreshToken(auth)
 	siwcRT := authSIWCTokenField(auth, "refresh_token")
+	// A cloned credential may still carry the previous refresh's patch.
+	// Only attribute errors from this acquisition to its recorded partitions.
+	if patch := auth.CodexRefreshPatch; patch != nil && (errors.Is(err, patch.OuterError()) || errors.Is(err, patch.SIWCError())) {
+		outerErr, siwcErr := auth.codexRefreshErrors(nil)
+		if outerErr != nil && isTerminalRefreshError(auth, outerErr) {
+			auth.RejectedRefreshToken = outerRT
+		}
+		if siwcErr != nil && isTerminalRefreshError(auth, siwcErr) {
+			auth.RejectedSIWCRefreshToken = siwcRT
+		}
+		return
+	}
 	var partErr interface {
 		OuterRefreshError() error
 		SIWCRefreshError() error
@@ -717,21 +729,17 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if mode == updateModeRefresh {
-		var outerErr, siwcErr error
-		var failedOuterRT, failedSIWCRT string
-		if updated.CodexRefreshPatch != nil {
-			outerErr = updated.CodexRefreshPatch.OuterError()
-			siwcErr = updated.CodexRefreshPatch.SIWCError()
-			failedOuterRT = updated.CodexRefreshPatch.FailedOuterRefreshToken()
-			failedSIWCRT = updated.CodexRefreshPatch.FailedSIWCRefreshToken()
-		}
+	patch := updated.CodexRefreshPatch
+	unchangedRefresh := existing != nil && patch != nil && !patch.UpstreamRefreshed() &&
+		!patch.RefreshedOuter() && !patch.RefreshedSIWC() && patch.OuterError() == nil && patch.SIWCError() == nil &&
+		!secretGrantChanged(existing, updated)
+	// Unchanged refreshes follow the existing-grant path below, not disk adoption.
+	if mode == updateModeRefresh && !unchangedRefresh {
+		outerErr, siwcErr := updated.codexRefreshErrors(existing)
 		currentOuterRT := authRefreshToken(updated)
 		currentSIWCRT := authSIWCTokenField(updated, "refresh_token")
-		outerStillMatchesFailed := failedOuterRT == "" || (currentOuterRT == failedOuterRT && (existing == nil || authRefreshToken(existing) == failedOuterRT))
-		siwcStillMatchesFailed := failedSIWCRT == "" || (currentSIWCRT == failedSIWCRT && (existing == nil || authSIWCTokenField(existing, "refresh_token") == failedSIWCRT))
-		outerTerminal := outerErr != nil && outerStillMatchesFailed && isTerminalRefreshError(updated, outerErr)
-		siwcTerminal := siwcErr != nil && siwcStillMatchesFailed && isTerminalRefreshError(updated, siwcErr)
+		outerTerminal := outerErr != nil && isTerminalRefreshError(updated, outerErr)
+		siwcTerminal := siwcErr != nil && isTerminalRefreshError(updated, siwcErr)
 		preservedRejectedOuter := existing != nil && existing.RejectedRefreshToken != "" && currentOuterRT == existing.RejectedRefreshToken
 		preservedRejectedSIWC := existing != nil && existing.RejectedSIWCRefreshToken != "" && currentSIWCRT == existing.RejectedSIWCRefreshToken
 		if outerTerminal || siwcTerminal || preservedRejectedOuter || preservedRejectedSIWC {
