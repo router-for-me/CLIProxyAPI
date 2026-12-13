@@ -872,7 +872,7 @@ func (m *Manager) evaluatePreOutputStreamQuotaGate(
 		}
 	}
 	if unpin {
-		clonedMeta := cloneMetadataMap(opts.Metadata)
+		clonedMeta := CloneMetadata(opts.Metadata)
 		delete(clonedMeta, cliproxyexecutor.PinnedAuthMetadataKey)
 		opts.Metadata = clonedMeta
 		if strings.TrimSpace(failedAuthID) != "" {
