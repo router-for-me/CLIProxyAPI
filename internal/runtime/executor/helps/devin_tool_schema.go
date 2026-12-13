@@ -42,7 +42,12 @@ func isAnthropicBackedDevinModel(rawModel string) bool {
 	if info := registry.LookupDevinModel(baseModel); info != nil && info.OwnedBy != "" {
 		return strings.EqualFold(info.OwnedBy, "anthropic")
 	}
-	return strings.HasPrefix(baseModel, "claude-")
+	if strings.HasPrefix(baseModel, "claude-") {
+		return true
+	}
+	// Match the special Opus UID spelling accepted by ResolveDevinChatModelUID.
+	alias := strings.ReplaceAll(baseModel, "-", "_")
+	return alias == "model_claude_4_5_opus" || alias == "model_claude_4_5_opus_thinking"
 }
 
 func foldDevinCUARootUnion(schema []byte) ([]byte, bool) {

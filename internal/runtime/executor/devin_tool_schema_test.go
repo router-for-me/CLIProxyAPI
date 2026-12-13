@@ -60,6 +60,12 @@ func TestDevinPrepareHTTPRequest_FoldsCUARootOneOfOnlyForClaudeBackedModels(t *t
 		folded bool
 	}{
 		{model: "devin/claude-opus-5-5", folded: true},
+		{model: "devin/MODEL_CLAUDE_4_5_OPUS", folded: true},
+		{model: "devin/MODEL_CLAUDE_4_5_OPUS_THINKING", folded: true},
+		{model: "devin/MODEL_CLAUDE_4_5_OPUS(high)", folded: true},
+		{model: "devin/MODEL_CLAUDE_4_5_OPUS_THINKING(high)", folded: true},
+		{model: "devin/model-claude-4-5-opus:high", folded: true},
+		{model: "devin/MODEL_CLAUDE_4_5_OPUS_OTHER", folded: false},
 		{model: "devin/swe-2", folded: false},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
