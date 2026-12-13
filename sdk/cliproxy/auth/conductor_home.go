@@ -706,7 +706,7 @@ func (m *Manager) retainedHomeSessionSelection(ctx context.Context, opts cliprox
 }
 
 func (m *Manager) predictedHomeConcurrencyModel(auth *Auth, routeModel string) (string, bool) {
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequested(auth, requestedModel)
 	upstreamModel := executionAliasPoolModel(auth, requestedModel, aliasResult)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(auth, upstreamModel); len(pool) != 0 {

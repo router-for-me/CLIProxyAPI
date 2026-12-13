@@ -99,7 +99,7 @@ func providerCoolingOverrideForAuth(auth *Auth, cfg *internalconfig.Config) (boo
 	if providerKey == "" {
 		providerKey = provider
 	}
-	entry := resolveOpenAICompatConfig(cfg, providerKey, compatName, provider)
+	entry := resolveNamedCompatibility(cfg.OpenAICompatibility, providerKey, compatName, provider)
 	if entry == nil || entry.DisableCooling == nil {
 		return false, false
 	}
