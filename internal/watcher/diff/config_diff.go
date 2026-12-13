@@ -472,6 +472,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if o.Websockets != n.Websockets {
 				changes = append(changes, fmt.Sprintf("codex[%d].websockets: %t -> %t", i, o.Websockets, n.Websockets))
 			}
+			if o.HTTPToWebsockets != n.HTTPToWebsockets {
+				changes = append(changes, fmt.Sprintf("codex[%d].http-to-websockets: %t -> %t", i, o.HTTPToWebsockets, n.HTTPToWebsockets))
+			}
 			if o.AlphaSearch != n.AlphaSearch {
 				changes = append(changes, fmt.Sprintf("codex[%d].alpha-search: %t -> %t", i, o.AlphaSearch, n.AlphaSearch))
 			}

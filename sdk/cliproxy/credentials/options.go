@@ -47,6 +47,9 @@ func ApplyCodexOptions(provider string, entry config.CodexKey, attrs map[string]
 	if entry.Websockets {
 		attrs["websockets"] = "true"
 	}
+	if provider == "codex" && entry.HTTPToWebsockets {
+		attrs[auth.AttributeHTTPToWebsockets] = "true"
+	}
 	if provider == "codex" && entry.AlphaSearch {
 		attrs[auth.AttributeCodexAlphaSearch] = "true"
 	}
@@ -191,7 +194,7 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 	for field, value := range options {
 		if enabled, ok := value.(bool); ok && !enabled {
 			switch field {
-			case "websockets", "allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search",
+			case "websockets", "http-to-websockets", "allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search",
 				"experimental-cch-signing", "stream-function-call-arguments", "interactions":
 				delete(attrs, strings.ReplaceAll(field, "-", "_"))
 			case "alpha-search":
