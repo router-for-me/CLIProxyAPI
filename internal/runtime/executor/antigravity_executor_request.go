@@ -1911,77 +1911,10 @@ func antigravityAuthID(auth *cliproxyauth.Auth) string {
 }
 
 const (
-	antigravitySignatureGrantScopeMetadataKey       = "cpa_signature_cache_grant"
-	antigravitySignatureGrantBindingMetadataKey     = "cpa_signature_cache_grant_binding"
-	antigravitySignatureGrantHomeBindingMetadataKey = "cpa_signature_cache_grant_home_binding"
+	antigravitySignatureGrantScopeMetadataKey       = cliproxyauth.AntigravitySignatureGrantScopeMetadataKey
+	antigravitySignatureGrantBindingMetadataKey     = cliproxyauth.AntigravitySignatureGrantBindingMetadataKey
+	antigravitySignatureGrantHomeBindingMetadataKey = cliproxyauth.AntigravitySignatureGrantHomeBindingMetadataKey
 )
-
-func antigravitySignatureGrantBinding(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-	refresh := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token"))
-	access := strings.TrimSpace(metaStringValue(auth.Metadata, "access_token"))
-	if refresh == "" && access == "" {
-		return ""
-	}
-	return antigravityCredentialScope("grant:", refresh+"\x00"+access)
-}
-
-func antigravitySignatureGrantHomeBinding(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Attributes == nil || strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")) != "" {
-		return ""
-	}
-	homeScope := strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute])
-	if homeScope == "" {
-		return ""
-	}
-	return antigravityCredentialScope("home-bind:", homeScope)
-}
-
-func antigravityHasValidSignatureGrant(auth *cliproxyauth.Auth) bool {
-	if auth == nil || auth.Metadata == nil {
-		return false
-	}
-	retained := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey))
-	if retained == "" {
-		return false
-	}
-	tokenBinding := antigravitySignatureGrantBinding(auth)
-	if tokenBinding == "" {
-		return false
-	}
-	binding := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantBindingMetadataKey))
-	if binding != "" && binding == tokenBinding {
-		return true
-	}
-	homeBinding := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantHomeBindingMetadataKey))
-	if homeBinding != "" {
-		if expected := antigravitySignatureGrantHomeBinding(auth); expected != "" && homeBinding == expected {
-			return true
-		}
-	}
-	return false
-}
-
-func antigravitySignatureGrantIdentity(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	binding := antigravitySignatureGrantBinding(auth)
-	if binding == "" {
-		return ""
-	}
-	if antigravityHasValidSignatureGrant(auth) {
-		return strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey))
-	}
-	if auth.Attributes != nil && strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")) == "" {
-		if homeScope := strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute]); homeScope != "" {
-			return antigravityCredentialScope("home-grant:", homeScope)
-		}
-	}
-	return binding
-}
 
 func antigravitySignatureCacheScope(auth *cliproxyauth.Auth) string {
 	if auth == nil {
@@ -1997,7 +1930,7 @@ func antigravitySignatureCacheScope(auth *cliproxyauth.Auth) string {
 			scope = "source:" + source
 		}
 	}
-	grantIdentity := antigravitySignatureGrantIdentity(auth)
+	grantIdentity := auth.AntigravitySignatureGrant("").Identity
 	if grantIdentity == "" {
 		return ""
 	}

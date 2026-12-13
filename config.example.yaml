@@ -585,6 +585,14 @@ upstream:
     # for Responses).
     server-side-fallback: false
 
+    # Compress request bodies of 4096 bytes or more sent to https://api.anthropic.com
+    # with gzip, matching Claude Code; gzip is the only request encoding Anthropic
+    # accepts (zstd is rejected with 400, br with 415). Custom base URLs (Kimi,
+    # gateways) are never compressed, and payloads that do not shrink stay plaintext.
+    # A 415, or a 400 whose error names the encoding, is retried once uncompressed.
+    # Default: false.
+    upstream-request-compression: false
+
     # Days to retain the cloaked currentDate pin per session in in-memory mode
     # (server.kv-store.disabled: true without Home), so an idle gap or a credential
     # switch cannot re-anchor the date and invalidate earlier thinking signatures and the
@@ -808,6 +816,8 @@ upstream:
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
+#       # stream-function-call-arguments: true      # optional (default false): Vertex streamGenerateContent argument deltas for Responses and native Gemini.
+#                                                  # For service accounts, set "stream_function_call_arguments": true at the root of the auth JSON file.
 #       # interactions: true                        # optional: opt into native Vertex Interactions API routing (/v1beta1/interactions). For service account JSON files under auths/, add "interactions": true at the root of the file.
 #       headers:
 #         X-Custom-Header: "custom-value"
@@ -822,6 +832,7 @@ upstream:
 #             levels: ["high", "medium", "low", "none", "auto"]
 #         - name: "gemini-2.5-pro"
 #           alias: "vertex-pro"
+#           max-context-length: 400000 # optional: override Codex client context window metadata
 #       excluded-models:                            # optional: models to exclude from listing
 #         - "imagen-3.0-generate-002"
 #         - "imagen-*"
@@ -888,7 +899,8 @@ upstream:
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
-#           websockets: false # optional: use the Codex upstream WebSocket transport
+#           websockets: false # optional: use the Codex upstream WebSocket transport for downstream WebSocket requests
+#           http-to-websockets: false # optional: convert downstream HTTP requests to the Codex upstream WebSocket transport
 #
 #   # Claude API keys
 #
@@ -1315,6 +1327,8 @@ oauth:
     #   oauth-include-create-api-key: true
 
     # Codex provider behavior.
+    # Per-account transport flags belong in the OAuth JSON file, not in this section:
+    # "websockets": true for downstream WebSockets, "http_to_websockets": true for HTTP.
     codex:
       # Terminate and relay Codex Live WebRTC audio and DataChannel traffic in this process.
       # This requires inbound UDP reachability. Keep disabled to preserve direct media behavior.

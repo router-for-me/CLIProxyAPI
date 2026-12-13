@@ -67,6 +67,7 @@ func CompleteCopilotDeviceLogin(ctx context.Context, client *http.Client, device
 	return &coreauth.Auth{
 		ID: id, FileName: id, Provider: copilot.Provider, Label: account.Login, Status: coreauth.StatusActive,
 		CreatedAt: now, UpdatedAt: now, LastRefreshedAt: now,
-		Metadata: map[string]any{"type": copilot.Provider, "account_id": fmt.Sprint(account.ID), "username": account.Login, "access_token": token.Value, "refresh_token": githubToken, "base_url": base, "expired": time.Unix(token.ExpiresAt, 0).UTC().Format(time.RFC3339)},
+		Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth},
+		Metadata:   map[string]any{"type": copilot.Provider, coreauth.AttributeAuthKind: coreauth.AuthKindOAuth, "account_id": fmt.Sprint(account.ID), "username": account.Login, "access_token": token.Value, "refresh_token": githubToken, "base_url": base, "expired": time.Unix(token.ExpiresAt, 0).UTC().Format(time.RFC3339)},
 	}, nil
 }

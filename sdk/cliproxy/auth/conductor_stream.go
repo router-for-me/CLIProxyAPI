@@ -475,10 +475,12 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 					poolModel = resultModel
 				}
 				chunk.Err = m.AnnotateMidStreamOverloadRetryAfter(ctx, poolProviders, poolModel, opts, active.ID, chunk.Err)
-				if okAction && !isRequestTerminatedError(chunk.Err) && !isRequestStopError(chunk.Err) && !isAntigravityTerminalPolicyStopError(provider, chunk.Err) {
+				if okAction && !isRequestTerminatedError(chunk.Err) {
 					if isRequestScopedStop(action, okAction) {
-						chunk.Err = wrapRequestStopError(chunk.Err)
-					} else {
+						if !isRequestStopError(chunk.Err) && !isAntigravityTerminalPolicyStopError(provider, chunk.Err) {
+							chunk.Err = wrapRequestStopError(chunk.Err)
+						}
+					} else if shouldWrapRequestScopedContinueError(provider, chunk.Err, action, okAction) {
 						chunk.Err = wrapRequestScopedContinueError(chunk.Err)
 					}
 				}
@@ -1228,7 +1230,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			applyRequestScopedActionToResult(errStream, action, okAction, &result)
 			m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
 			errStream = annotateTrustedRetryAfterByHint(errStream)
-			if okAction && !isRequestStopError(errStream) && !isAntigravityTerminalPolicyStopError(provider, errStream) && !isRequestScopedStop(action, okAction) {
+			if shouldWrapRequestScopedContinueError(provider, errStream, action, okAction) {
 				errStream = wrapRequestScopedContinueError(errStream)
 			}
 			if hasUpstreamExecutionAttempt(errStream) {
@@ -1357,6 +1359,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				applyRequestScopedActionToResult(bootstrapErr, action, okAction, &result)
 				m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
 				bootstrapErr = annotateTrustedRetryAfterByHint(bootstrapErr)
+				if shouldWrapRequestScopedContinueError(provider, bootstrapErr, action, okAction) {
+					bootstrapErr = wrapRequestScopedContinueError(bootstrapErr)
+				}
 				if isRequestStopError(bootstrapErr) {
 					headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
 					syncPreferredUpstreamError(&upstreamErr, headerErr)
