@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -298,26 +299,328 @@ func (e *errorWithCause) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.base)
 }
 
+// unavailableReasonCounts tracks aggregate, account-agnostic blocking reasons
+// across all unavailable candidates when credential selection fails.
+type unavailableReasonCounts struct {
+	temporaryOverload int
+	quotaCooldown     int
+	unauthorized      int
+	other             int
+}
+
+func (c *unavailableReasonCounts) add(other unavailableReasonCounts) {
+	if c == nil {
+		return
+	}
+	c.temporaryOverload += other.temporaryOverload
+	c.quotaCooldown += other.quotaCooldown
+	c.unauthorized += other.unauthorized
+	c.other += other.other
+}
+
+func (c *unavailableReasonCounts) recordCandidate(ctx context.Context, candidate *Auth, model string, now time.Time, clientHeaders ...http.Header) {
+	if c == nil || candidate == nil {
+		return
+	}
+	if UsesPublishedCredentialModels(candidate.Provider) {
+		model = resolveAuthModelKeys(candidate, model, candidate.ModelStates, identityModelState).Current
+	}
+	if candidate.Disabled || candidate.Status == StatusDisabled {
+		return
+	}
+	if codexRefreshMissingAccessForRequest(ctx, candidate, clientHeaders...) {
+		c.other++
+		return
+	}
+	if hasUnauthorizedAuthFailure(candidate) {
+		c.unauthorized++
+		return
+	}
+	if exp, ok := candidate.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+		c.other++
+		return
+	}
+
+	if authForce := effectiveAuthForceUntil(candidate); authForce.After(now) && candidate.NextRetryAfter.After(now) {
+		if isActiveAuthForceQuotaCooldown(candidate, model, now) {
+			c.quotaCooldown++
+			return
+		}
+		if isTemporaryOverloadError(authBlockingError(candidate)) {
+			c.temporaryOverload++
+			return
+		}
+		c.other++
+		return
+	}
+
+	if candidate.Quota.Exceeded && candidate.Quota.Reason == "credential_quota" && candidate.Quota.NextRecoverAt.After(now) {
+		if candidate.NextRetryAfter.After(candidate.Quota.NextRecoverAt) && candidate.LastError != nil && !isQuotaCooldownLastError(candidate.LastError) {
+			if isTemporaryOverloadError(authBlockingError(candidate)) {
+				c.temporaryOverload++
+				return
+			}
+			c.other++
+			return
+		}
+		c.quotaCooldown++
+		return
+	}
+
+	if !candidate.credentialRetryAfter.IsZero() && candidate.credentialRetryAfter.After(now) {
+		if isTemporaryOverloadError(authBlockingError(candidate)) {
+			c.temporaryOverload++
+			return
+		}
+		c.other++
+		return
+	}
+
+	unavailable := codexRefreshUnavailableForRequest(ctx, candidate, now, clientHeaders...)
+	if unavailable && isOrphanedAuthUnavailable(candidate, now) {
+		unavailable = false
+	}
+
+	if model != "" && len(candidate.ModelStates) > 0 {
+		modelKey := canonicalModelLookupKey(model)
+		var winningState *ModelState
+		var winningReason blockReason
+		var winningNext time.Time
+		matched := false
+		for stateModel, state := range candidate.ModelStates {
+			if state == nil || modelStateLookupKey(candidate, stateModel) != modelKey {
+				continue
+			}
+			matched = true
+			if state.Status == StatusDisabled {
+				return
+			}
+			stateBlocked, reason, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+			if !stateBlocked {
+				continue
+			}
+			if next.IsZero() {
+				winningState = state
+				winningReason = reason
+				winningNext = time.Time{}
+				break
+			}
+			if winningState == nil || next.After(winningNext) || (next.Equal(winningNext) && reason == blockReasonCooldown && winningReason != blockReasonCooldown) {
+				winningState = state
+				winningReason = reason
+				winningNext = next
+			}
+		}
+		if matched {
+			if winningState == nil {
+				return
+			}
+			if isActiveModelStateQuotaCooldown(winningState, now) {
+				c.quotaCooldown++
+				return
+			}
+			if !winningNext.IsZero() && winningNext.After(now) && isTemporaryOverloadError(modelStateBlockingError(winningState, candidate)) {
+				c.temporaryOverload++
+				return
+			}
+			c.other++
+			return
+		}
+	}
+
+	quotaExceeded := candidate.Quota.Exceeded
+	if model == "" && len(candidate.ModelStates) > 0 && candidate.Quota.Reason != "credential_quota" && !unavailable {
+		quotaExceeded = false
+	}
+	authBlocked, _, authNext := availabilityBlock(unavailable, quotaExceeded, candidate.NextRetryAfter, candidate.Quota.NextRecoverAt, now)
+	if !authBlocked {
+		return
+	}
+	if isActiveAuthQuotaCooldown(candidate, quotaExceeded, now) {
+		c.quotaCooldown++
+		return
+	}
+	if !authNext.IsZero() && authNext.After(now) && isTemporaryOverloadError(authBlockingError(candidate)) {
+		c.temporaryOverload++
+		return
+	}
+	c.other++
+}
+
+func (c unavailableReasonCounts) summary() string {
+	parts := make([]string, 0, 4)
+	if c.temporaryOverload > 0 {
+		parts = append(parts, fmt.Sprintf("temporary overload (%d)", c.temporaryOverload))
+	}
+	if c.quotaCooldown > 0 {
+		parts = append(parts, fmt.Sprintf("quota cooldown (%d)", c.quotaCooldown))
+	}
+	if c.unauthorized > 0 {
+		parts = append(parts, fmt.Sprintf("unauthorized (%d)", c.unauthorized))
+	}
+	if c.other > 0 {
+		parts = append(parts, fmt.Sprintf("other (%d)", c.other))
+	}
+	// Only emit an aggregate breakdown when multiple distinct blocking reasons coexist.
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.Join(parts, ", ")
+}
+
+func isActiveAuthForceQuotaCooldown(candidate *Auth, model string, now time.Time) bool {
+	if candidate == nil {
+		return false
+	}
+	if !isQuotaCooldownBlock(candidate, model, now) {
+		return false
+	}
+	if candidate.quotaForceCooldownUntil.After(now) {
+		return true
+	}
+	if candidate.Quota.Exceeded && !isNonQuotaChallengeReason(candidate.Quota.Reason) && candidate.Quota.NextRecoverAt.After(now) {
+		return true
+	}
+	return false
+}
+
+func isActiveModelStateQuotaCooldown(state *ModelState, now time.Time) bool {
+	if state == nil || state.Status == StatusDisabled {
+		return false
+	}
+	if !isModelStateQuotaCooldown(state, now) {
+		return false
+	}
+	if state.quotaForceCooldownUntil.After(now) {
+		return true
+	}
+	if !state.Quota.Exceeded || isNonQuotaChallengeReason(state.Quota.Reason) {
+		return false
+	}
+	if !state.Quota.NextRecoverAt.IsZero() {
+		return state.Quota.NextRecoverAt.After(now)
+	}
+	return state.NextRetryAfter.After(now)
+}
+
+func isActiveAuthQuotaCooldown(candidate *Auth, quotaExceeded bool, now time.Time) bool {
+	if candidate == nil || !quotaExceeded || isNonQuotaChallengeReason(candidate.Quota.Reason) {
+		return false
+	}
+	if candidate.nonQuotaCooldownUntil.After(now) {
+		return false
+	}
+	if !candidate.Quota.NextRecoverAt.IsZero() {
+		if !candidate.Quota.NextRecoverAt.After(now) {
+			return false
+		}
+		if candidate.NextRetryAfter.After(candidate.Quota.NextRecoverAt) && candidate.LastError != nil && !isQuotaCooldownLastError(candidate.LastError) {
+			return false
+		}
+		return true
+	}
+	return candidate.NextRetryAfter.After(now)
+}
+
+func modelStateBlockingError(state *ModelState, candidate *Auth) error {
+	if state != nil {
+		if state.LastError != nil {
+			return state.LastError
+		}
+		if msg := strings.TrimSpace(state.StatusMessage); msg != "" {
+			return errors.New(msg)
+		}
+	}
+	return authBlockingError(candidate)
+}
+
+func authBlockingError(candidate *Auth) error {
+	if candidate == nil {
+		return nil
+	}
+	if candidate.LastError != nil {
+		return candidate.LastError
+	}
+	if msg := strings.TrimSpace(candidate.StatusMessage); msg != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func isTemporaryOverloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(errorCodeFromError(err)))
+	switch code {
+	case "server_is_overloaded", "overloaded_error", "service_unavailable_error", transientRateLimitErrorCode:
+		return true
+	case ErrorCodeAntigravityTOSPoolPaused:
+		return false
+	}
+	status := statusCodeFromError(err)
+	if status == 529 {
+		return true
+	}
+	if status != 0 &&
+		status != http.StatusTooManyRequests &&
+		status != http.StatusInternalServerError &&
+		status != http.StatusBadGateway &&
+		status != http.StatusServiceUnavailable &&
+		status != http.StatusGatewayTimeout {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, signal := range []string{
+		"server_is_overloaded",
+		"overloaded_error",
+		"service_unavailable_error",
+		"model_capacity_exhausted",
+		"overloaded",
+		"at capacity",
+		"no capacity available",
+	} {
+		if strings.Contains(lower, signal) {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep Error's public four-field layout unchanged for downstream unkeyed literals.
 type authUnavailableError struct {
-	cause      error
-	base       *Error
-	retryAfter time.Duration
+	cause           error
+	base            *Error
+	retryAfter      time.Duration
+	blockingSummary string
 }
 
 func newAuthUnavailableError(next, now time.Time) error {
-	return newAuthUnavailableErrorWithCause(next, now, nil)
+	return newAuthUnavailableErrorWithCauseAndSummary(next, now, nil, "")
 }
 
 func newAuthUnavailableErrorWithCause(next, now time.Time, cause error) error {
+	return newAuthUnavailableErrorWithCauseAndSummary(next, now, cause, "")
+}
+
+func newAuthUnavailableErrorWithCauseAndSummary(next, now time.Time, cause error, blockingSummary string) error {
 	err := &Error{Code: "auth_unavailable", Message: "no auth available"}
+	blockingSummary = strings.TrimSpace(blockingSummary)
 	if next.After(now) {
 		err.HTTPStatus = http.StatusServiceUnavailable
 		err.Retryable = true
 		return &authUnavailableError{
-			cause:      cause,
-			base:       err,
-			retryAfter: next.Sub(now),
+			cause:           cause,
+			base:            err,
+			retryAfter:      next.Sub(now),
+			blockingSummary: blockingSummary,
+		}
+	}
+	if blockingSummary != "" {
+		return &authUnavailableError{
+			cause:           cause,
+			base:            err,
+			blockingSummary: blockingSummary,
 		}
 	}
 	if cause != nil {
@@ -326,17 +629,36 @@ func newAuthUnavailableErrorWithCause(next, now time.Time, cause error) error {
 	return err
 }
 
+// AuthUnavailableBlockingSummary returns the aggregate blocking reason summary
+// attached to an auth_unavailable error when multiple blocking causes coexist.
+func AuthUnavailableBlockingSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	var unavailable *authUnavailableError
+	if errors.As(err, &unavailable) && unavailable != nil {
+		return strings.TrimSpace(unavailable.blockingSummary)
+	}
+	return ""
+}
+
 func (e *authUnavailableError) Error() string {
 	if e == nil || e.base == nil {
 		return ""
 	}
 	baseText := e.base.Error()
-	if e.cause == nil {
-		return baseText
+	var parts []string
+	if e.blockingSummary != "" && !strings.Contains(baseText, e.blockingSummary) {
+		parts = append(parts, "blocked: "+e.blockingSummary)
 	}
-	summary := ExtractUpstreamErrorSummary(e.cause.Error())
-	if summary != "" && !strings.Contains(baseText, summary) {
-		return fmt.Sprintf("%s (last upstream error: %s)", baseText, summary)
+	if e.cause != nil {
+		summary := ExtractUpstreamErrorSummary(e.cause.Error())
+		if summary != "" && !strings.Contains(baseText, summary) {
+			parts = append(parts, "last upstream error: "+summary)
+		}
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("%s (%s)", baseText, strings.Join(parts, "; "))
 	}
 	return baseText
 }
@@ -403,15 +725,16 @@ func (e *authUnavailableError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.base)
 }
 
-// WithAuthError retains the trusted deadline when the handler enriches context.
+// WithAuthError retains the trusted deadline and aggregate blocking summary when the handler enriches context.
 func (e *authUnavailableError) WithAuthError(cause *Error) error {
 	if e == nil {
 		return cause
 	}
 	return &authUnavailableError{
-		cause:      e.cause,
-		base:       cause,
-		retryAfter: e.retryAfter,
+		cause:           e.cause,
+		base:            cause,
+		retryAfter:      e.retryAfter,
+		blockingSummary: e.blockingSummary,
 	}
 }
 

@@ -76,16 +76,27 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	}
 
 	cause := errors.Unwrap(err)
+	for cause != nil {
+		var innerAuthErr *coreauth.Error
+		if !errors.As(cause, &innerAuthErr) || innerAuthErr != authErr {
+			break
+		}
+		cause = errors.Unwrap(cause)
+	}
 	var upstreamSummary string
 	if cause != nil {
 		upstreamSummary = coreauth.ExtractUpstreamErrorSummary(cause.Error())
 	}
-	var detail string
-	if upstreamSummary != "" && !strings.Contains(baseMessage, upstreamSummary) {
-		detail = fmt.Sprintf("%s (providers=%s, model=%s; last upstream error: %s)", baseMessage, providerText, modelText, upstreamSummary)
-	} else {
-		detail = fmt.Sprintf("%s (providers=%s, model=%s)", baseMessage, providerText, modelText)
+	blockingSummary := coreauth.AuthUnavailableBlockingSummary(err)
+	contextParts := make([]string, 0, 3)
+	contextParts = append(contextParts, fmt.Sprintf("providers=%s, model=%s", providerText, modelText))
+	if blockingSummary != "" && !strings.Contains(baseMessage, blockingSummary) {
+		contextParts = append(contextParts, "blocked: "+blockingSummary)
 	}
+	if upstreamSummary != "" && !strings.Contains(baseMessage, upstreamSummary) {
+		contextParts = append(contextParts, "last upstream error: "+upstreamSummary)
+	}
+	detail := fmt.Sprintf("%s (%s)", baseMessage, strings.Join(contextParts, "; "))
 
 	// Clarify the most common alias confusion between Anthropic route names and internal provider keys.
 	if strings.Contains(","+providerText+",", ",claude,") {
