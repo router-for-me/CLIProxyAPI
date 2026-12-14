@@ -17,9 +17,9 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
 			byID := make(map[string]*ModelInfo)
@@ -70,6 +70,47 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				t.Errorf("capability = %v, want %v", info.SupportConfigurationUpdate, tt.want)
 			}
 		})
+	}
+}
+
+// Codex sends configuration_update items for models whose client catalog entry
+// supports reasoning effort updates, so the OAuth tiers must not strip them.
+func TestCodexConfigurationUpdateCoversClientEffortUpdates(t *testing.T) {
+	var client struct {
+		Models []struct {
+			Slug                           string `json:"slug"`
+			SupportsReasoningEffortUpdates bool   `json:"supports_reasoning_effort_updates"`
+		} `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(GetCodexClientModelsJSON(), &client); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	updates := make(map[string]bool, len(client.Models))
+	for _, model := range client.Models {
+		updates[model.Slug] = model.SupportsReasoningEffortUpdates
+	}
+	checked := 0
+	for _, tier := range []struct {
+		name   string
+		models func() []*ModelInfo
+	}{
+		{name: "free", models: GetCodexFreeModels},
+		{name: "team", models: GetCodexTeamModels},
+		{name: "plus", models: GetCodexPlusModels},
+		{name: "pro", models: GetCodexProModels},
+	} {
+		for _, info := range tier.models() {
+			if info == nil || !updates[info.ID] {
+				continue
+			}
+			checked++
+			if !info.SupportConfigurationUpdate {
+				t.Errorf("%s: %s supports reasoning effort updates in the Codex client catalog but lacks support_configuration_update", tier.name, info.ID)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no Codex tier model supports reasoning effort updates in the Codex client catalog")
 	}
 }
 
