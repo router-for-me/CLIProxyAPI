@@ -364,6 +364,7 @@ func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
 // AntigravityModelCatalogCapabilities holds optional per-model capability
 // hints persisted alongside credential-scoped model enums in KV snapshots.
 type AntigravityModelCatalogCapabilities struct {
+	CatalogModelIDs                              map[string]struct{}
 	AdaptiveThinkingModelIDs                     map[string]struct{}
 	ThoughtCirculationModelIDs                   map[string]struct{}
 	DeferredToolLoadingModelIDs                  map[string]struct{}
@@ -374,7 +375,8 @@ type AntigravityModelCatalogCapabilities struct {
 
 // IsEmpty reports whether no model capability hints are populated.
 func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
-	return len(c.AdaptiveThinkingModelIDs) == 0 &&
+	return len(c.CatalogModelIDs) == 0 &&
+		len(c.AdaptiveThinkingModelIDs) == 0 &&
 		len(c.ThoughtCirculationModelIDs) == 0 &&
 		len(c.DeferredToolLoadingModelIDs) == 0 &&
 		len(c.MidConversationDeveloperInstructionsModelIDs) == 0 &&
@@ -385,6 +387,7 @@ func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
 // Clone returns a deep copy of the catalog capabilities.
 func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapabilities {
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              maps.Clone(c.CatalogModelIDs),
 		AdaptiveThinkingModelIDs:                     maps.Clone(c.AdaptiveThinkingModelIDs),
 		ThoughtCirculationModelIDs:                   maps.Clone(c.ThoughtCirculationModelIDs),
 		DeferredToolLoadingModelIDs:                  maps.Clone(c.DeferredToolLoadingModelIDs),
@@ -395,6 +398,7 @@ func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapa
 }
 
 type normalizedAntigravityModelCatalogCapabilities struct {
+	catalogModelIDs                              []string
 	adaptiveThinkingModelIDs                     []string
 	thoughtCirculationModelIDs                   []string
 	deferredToolLoadingModelIDs                  []string
@@ -484,6 +488,7 @@ func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogC
 		}
 	}
 	return normalizedAntigravityModelCatalogCapabilities{
+		catalogModelIDs:                              normalizeAntigravityModelIDSet(caps.CatalogModelIDs),
 		adaptiveThinkingModelIDs:                     normalizeAntigravityModelIDSet(caps.AdaptiveThinkingModelIDs),
 		thoughtCirculationModelIDs:                   normalizeAntigravityModelIDSet(caps.ThoughtCirculationModelIDs),
 		deferredToolLoadingModelIDs:                  normalizeAntigravityModelIDSet(caps.DeferredToolLoadingModelIDs),
@@ -498,6 +503,7 @@ type antigravityModelEnumSnapshot struct {
 	Registration                                 string                          `json:"registration"`
 	RouteFingerprint                             string                          `json:"routeFingerprint,omitempty"`
 	Models                                       map[string]string               `json:"models"`
+	CatalogModelIDs                              []string                        `json:"catalogModelIds,omitempty"`
 	ThinkingGroups                               map[string]map[string]int       `json:"thinkingGroups,omitempty"`
 	ThinkingWebSearch                            map[string]bool                 `json:"thinkingWebSearch,omitempty"`
 	DeprecatedReroutes                           map[string]string               `json:"deprecatedReroutes,omitempty"`
@@ -1290,6 +1296,11 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 				return false
 			}
 		}
+		if len(normCaps.catalogModelIDs) > 0 {
+			if errSet := doc.Set("catalogModelIds", normCaps.catalogModelIDs); errSet != nil {
+				return false
+			}
+		}
 		if len(normCaps.adaptiveThinkingModelIDs) > 0 {
 			if errSet := doc.Set("adaptiveThinkingModelIds", normCaps.adaptiveThinkingModelIDs); errSet != nil {
 				return false
@@ -1375,6 +1386,7 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 			Registration:                auth.antigravityEnumRegistration,
 			RouteFingerprint:            aicode.RouteFingerprint,
 			Models:                      maps.Clone(models),
+			CatalogModelIDs:             normCaps.catalogModelIDs,
 			ThinkingGroups:              clonedGroups,
 			ThinkingWebSearch:           maps.Clone(webSearch),
 			DeprecatedReroutes:          maps.Clone(deprecatedReroutes),
@@ -1780,6 +1792,7 @@ type AntigravityModelSelection struct {
 	ID                                           string
 	Enum                                         string
 	MaxOutputTokens                              int
+	BareGeminiResolved                           bool
 	WebSearch                                    bool
 	WebSearchExplicit                            bool
 	AdaptiveThinking                             bool
@@ -1899,8 +1912,9 @@ func lookupAntigravityAICodeExperience(experiences map[string]string, modelID, m
 	return ""
 }
 
-// SelectAntigravityModel resolves a thinking variant and its enum from a single
-// credential-scoped catalog snapshot. An empty or unmatched level keeps the original ID.
+// SelectAntigravityModel resolves a thinking variant (or bare Gemini family ID
+// to a concrete suffixed variant) and its enum from a single credential-scoped
+// catalog snapshot. An unmatched non-family model keeps the original ID.
 func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, level string, cfg *config.Config) AntigravityModelSelection {
 	selection := AntigravityModelSelection{ID: upstreamModelID}
 	if upstreamModelID == "" || len(upstreamModelID) > antigravityModelEnumMaxBytes {
@@ -1953,9 +1967,9 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					selection.Enum = lookupEnum(selection.ID)
 				}
 				groups := snapshot.Get("thinkingGroups")
-				var matchedGroup string
-				if level != "" && groups.IsObject() {
-					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+				var lookupGroupLimit func(group, level string) (int, bool)
+				if groups.IsObject() {
+					lookupGroupLimit = func(group, level string) (int, bool) {
 						levels := groups.Get(ojson.Escape(group))
 						if !levels.IsObject() {
 							return -1, false
@@ -1967,7 +1981,27 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 							}
 						}
 						return -1, true
-					})
+					}
+				}
+				caps := parseAntigravityModelCatalogCapabilitiesFromResult(snapshot)
+				hasModel := func(id string) bool {
+					if lookupEnum(id) != "" {
+						return true
+					}
+					if len(caps.CatalogModelIDs) == 0 {
+						return false
+					}
+					_, okCatalog := caps.CatalogModelIDs[strings.ToLower(strings.TrimSpace(id))]
+					return okCatalog
+				}
+				var matchedGroup string
+				if level != "" && lookupGroupLimit != nil {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, lookupGroupLimit)
+				}
+				if selection.Enum == "" && !hasModel(selection.ID) {
+					if group := selection.selectBareGeminiFamilyVariant(level, excluded, lookupEnum, hasModel, lookupGroupLimit); group != "" {
+						matchedGroup = group
+					}
 				}
 				if explicit, ok := lookupExplicitAntigravityThinkingWebSearchFromResult(snapshot.Get("thinkingWebSearch"), selection.ID); ok {
 					selection.WebSearch = explicit
@@ -1982,7 +2016,7 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
-				selection.applyCatalogCapabilities(parseAntigravityModelCatalogCapabilitiesFromResult(snapshot))
+				selection.applyCatalogCapabilities(caps)
 			}
 		}
 	} else if homeScope == "" {
@@ -2007,15 +2041,35 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				if selection.Enum == "" {
 					selection.Enum = lookupEnum(selection.ID)
 				}
-				var matchedGroup string
-				if level != "" && len(snapshot.ThinkingGroups) > 0 {
-					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+				var lookupGroupLimit func(group, level string) (int, bool)
+				if len(snapshot.ThinkingGroups) > 0 {
+					lookupGroupLimit = func(group, level string) (int, bool) {
 						levels, isGroup := snapshot.ThinkingGroups[group]
 						if limit, listed := levels[level]; listed && limit >= 0 {
 							return limit, true
 						}
 						return -1, isGroup
-					})
+					}
+				}
+				caps := snapshot.catalogCapabilities()
+				hasModel := func(id string) bool {
+					if lookupEnum(id) != "" {
+						return true
+					}
+					if len(caps.CatalogModelIDs) == 0 {
+						return false
+					}
+					_, okCatalog := caps.CatalogModelIDs[strings.ToLower(strings.TrimSpace(id))]
+					return okCatalog
+				}
+				var matchedGroup string
+				if level != "" && lookupGroupLimit != nil {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, lookupGroupLimit)
+				}
+				if selection.Enum == "" && !hasModel(selection.ID) {
+					if group := selection.selectBareGeminiFamilyVariant(level, excluded, lookupEnum, hasModel, lookupGroupLimit); group != "" {
+						matchedGroup = group
+					}
 				}
 				if explicit, ok := snapshot.ThinkingWebSearch[selection.ID]; ok {
 					selection.WebSearch = explicit
@@ -2030,17 +2084,27 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
-				selection.applyCatalogCapabilities(snapshot.catalogCapabilities())
+				selection.applyCatalogCapabilities(caps)
 			}
 		}
 	}
 	if !matchedSnapshot && canReadPersisted && homeScope == "" && home.Current() == nil && !suppressedBefore && !isAntigravityAICodeMetadataSuppressedForAuth(auth) && ctx.Err() == nil {
 		if doc, aicodeEndpoint, ok := matchedPersistedAntigravityCatalog(auth, cfg); ok {
 			models := parseAntigravityModelIDSetFromResult(doc, "model_ids", "")
+			unavailable := parseAntigravityModelIDSetFromResult(doc, "unavailable_model_ids", "unavailableModelIds")
 			selection.applyDeprecatedRerouteFromResult(doc.Get("deprecated_model_reroutes"), doc.Get("deprecated_model_enums"), excluded, func(id string) string { return "" })
-			if _, allowed := models[strings.ToLower(strings.TrimSpace(selection.ID))]; !allowed {
-				selection = AntigravityModelSelection{ID: upstreamModelID}
-				return selection
+			normSelectionID := strings.ToLower(strings.TrimSpace(selection.ID))
+			if _, allowed := models[normSelectionID]; !allowed {
+				if _, blocked := unavailable[normSelectionID]; blocked {
+					return AntigravityModelSelection{ID: upstreamModelID}
+				}
+				if resolved, okResolved := resolveBareGeminiFamilyFromModelSet(selection.ID, level, models, unavailable, excluded); okResolved {
+					selection.ID = resolved
+					selection.BareGeminiResolved = true
+				} else {
+					selection = AntigravityModelSelection{ID: upstreamModelID}
+					return selection
+				}
 			}
 			if AntigravityModelExcluded(selection.ID, excluded) {
 				return AntigravityModelSelection{ID: upstreamModelID}
@@ -2097,6 +2161,7 @@ func (snapshot *antigravityModelEnumSnapshot) catalogCapabilities() AntigravityM
 		return AntigravityModelCatalogCapabilities{}
 	}
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              antigravityModelIDSetFromSlice(snapshot.CatalogModelIDs),
 		AdaptiveThinkingModelIDs:                     antigravityModelIDSetFromSlice(snapshot.AdaptiveThinkingModelIDs),
 		ThoughtCirculationModelIDs:                   antigravityModelIDSetFromSlice(snapshot.ThoughtCirculationModelIDs),
 		DeferredToolLoadingModelIDs:                  antigravityModelIDSetFromSlice(snapshot.DeferredToolLoadingModelIDs),
@@ -2179,6 +2244,7 @@ func parseAntigravityTieredModelConfigFromResult(snapshot ojson.Result) *Antigra
 }
 
 func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) AntigravityModelCatalogCapabilities {
+	catalogModelIDs := parseAntigravityModelIDSetFromResult(snapshot, "catalogModelIds", "catalog_model_ids")
 	adaptive := parseAntigravityModelIDSetFromResult(snapshot, "adaptiveThinkingModelIds", "adaptive_thinking_model_ids")
 	thoughtCirc := parseAntigravityModelIDSetFromResult(snapshot, "thoughtCirculationModelIds", "thought_circulation_model_ids")
 	deferredTool := parseAntigravityModelIDSetFromResult(snapshot, "deferredToolLoadingModelIds", "deferred_tool_loading_model_ids")
@@ -2216,6 +2282,7 @@ func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) A
 	}
 
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              catalogModelIDs,
 		AdaptiveThinkingModelIDs:                     adaptive,
 		ThoughtCirculationModelIDs:                   thoughtCirc,
 		DeferredToolLoadingModelIDs:                  deferredTool,
@@ -2676,6 +2743,106 @@ func (selection *AntigravityModelSelection) selectThinkingVariant(level string, 
 		return group
 	}
 	return ""
+}
+
+// selectBareGeminiFamilyVariant resolves a bare Gemini family ID (such as
+// "gemini-4-neon" or "gemini-3.8-flash") that is not directly present in the
+// upstream catalog to a concrete suffixed variant using the requested thinking
+// level or the deterministic default variant priority.
+func (selection *AntigravityModelSelection) selectBareGeminiFamilyVariant(level string, excluded []string, lookupEnum func(string) string, hasModel func(string) bool, lookupLimit func(group, level string) (int, bool)) string {
+	if !antigravitycatalog.IsBareGeminiFamilyID(selection.ID) {
+		return ""
+	}
+	if hasModel == nil {
+		hasModel = func(id string) bool { return lookupEnum(id) != "" }
+	}
+	if selection.Enum != "" || hasModel(selection.ID) {
+		return ""
+	}
+	family := strings.ToLower(strings.TrimSpace(selection.ID))
+	hasGroup := false
+	if lookupLimit != nil {
+		_, hasGroup = lookupLimit(family, "")
+	}
+	tryCandidate := func(suffix string, captureLimit bool) (string, bool) {
+		if suffix == "" || len(family)+1+len(suffix) > antigravityModelEnumMaxBytes {
+			return "", false
+		}
+		target := family + "-" + suffix
+		if AntigravityModelExcluded(target, excluded) {
+			return "", false
+		}
+		limit := 0
+		if hasGroup {
+			// Respect explicit thinking-group declarations: undeclared or
+			// zero-limit members are not eligible target variants.
+			groupLimit, _ := lookupLimit(family, suffix)
+			if groupLimit <= 0 {
+				return "", false
+			}
+			limit = groupLimit
+		}
+		if !hasModel(target) {
+			return "", false
+		}
+		selection.ID, selection.Enum, selection.BareGeminiResolved = target, lookupEnum(target), true
+		if captureLimit && limit > 0 {
+			selection.MaxOutputTokens = limit
+		}
+		if hasGroup {
+			return family, true
+		}
+		return "", true
+	}
+	if level != "" {
+		// Ungrouped inference only accepts canonical thinking levels; custom
+		// suffixes must be backed by an explicit thinking group declaration.
+		if hasGroup || antigravitycatalog.NormalizeThinkingLevelString(level) == level {
+			if group, ok := tryCandidate(level, true); ok {
+				return group
+			}
+		}
+	}
+	for _, suffix := range antigravitycatalog.DefaultBareGeminiVariantSuffixes() {
+		if group, ok := tryCandidate(suffix, false); ok {
+			return group
+		}
+	}
+	return ""
+}
+
+func resolveBareGeminiFamilyFromModelSet(modelID, level string, models, unavailable map[string]struct{}, excluded []string) (string, bool) {
+	if len(models) == 0 || !antigravitycatalog.IsBareGeminiFamilyID(modelID) {
+		return "", false
+	}
+	family := strings.ToLower(strings.TrimSpace(modelID))
+	trySuffix := func(suffix string) (string, bool) {
+		if suffix == "" || len(family)+1+len(suffix) > antigravityModelEnumMaxBytes {
+			return "", false
+		}
+		target := family + "-" + suffix
+		if _, blocked := unavailable[target]; blocked {
+			return "", false
+		}
+		if AntigravityModelExcluded(target, excluded) {
+			return "", false
+		}
+		if _, ok := models[target]; ok {
+			return target, true
+		}
+		return "", false
+	}
+	if level != "" && antigravitycatalog.NormalizeThinkingLevelString(level) == level {
+		if target, ok := trySuffix(level); ok {
+			return target, true
+		}
+	}
+	for _, suffix := range antigravitycatalog.DefaultBareGeminiVariantSuffixes() {
+		if target, ok := trySuffix(suffix); ok {
+			return target, true
+		}
+	}
+	return "", false
 }
 
 func lookupExplicitAntigravityThinkingWebSearchFromResult(webSearch ojson.Result, modelID string) (bool, bool) {
