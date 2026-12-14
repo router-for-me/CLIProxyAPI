@@ -223,34 +223,8 @@ func (a *Auth) recordReset(s resetSample) {
 		return
 	}
 	next.Observed = laterTime(next.Observed, s.at)
-	start := 0
-	for start < len(next.history) && next.Observed.Sub(next.history[start].at) > 2*resetFreshness {
-		start++
-	}
-	next.history = next.history[start:]
 	if len(next.history) >= maxResetSamples {
-		// Keep original receipts behind the older windows, including their
-		// source models. Late counters and corrections then use normal replay.
-		old, recent := next.history[:maxResetSamples/2], next.history[maxResetSamples/2:]
-		var base resetBook
-		keep := make(map[time.Time]bool)
-		for _, frame := range old {
-			if frame.model != "" {
-				frame.windows = slices.Clone(frame.windows)
-				frame.scopeModel(frame.model)
-			}
-			if base.apply(frame) {
-				keep[frame.at] = true
-			}
-		}
-		for _, w := range base.Windows {
-			keep[w.usedAt], keep[w.resetAt], keep[w.periodAt], keep[w.policyAt] = true, true, true, true
-		}
-		next.history = slices.DeleteFunc(slices.Clone(old), func(frame resetSample) bool { return !keep[frame.at] })
-		next.history = append(next.history, recent...)
-		if len(next.history) >= maxResetSamples {
-			next.history = next.history[1:]
-		}
+		next.history = compactResetHistory(next.history)
 	}
 	// Tied timestamps retain publication order, including during replay.
 	i := sort.Search(len(next.history), func(i int) bool { return next.history[i].at.After(s.at) })
@@ -269,9 +243,31 @@ func (a *Auth) recordReset(s resetSample) {
 	a.resets = &next
 }
 
-// apply reports a recovery because a removed denial leaves no timestamp
-// in the surviving windows for history compaction to retain.
-func (b *resetBook) apply(s resetSample) bool {
+// Keep the edges of repeated updates. Dropping whole receipts based on
+// surviving windows can undo a recovery or an expiry in another window.
+func compactResetHistory(history []resetSample) []resetSample {
+	same := func(a, b resetSample) bool {
+		return a.model == b.model && a.success == b.success && slices.EqualFunc(a.windows, b.windows, func(x, y resetWindow) bool {
+			if x.Left != nil && y.Left != nil && (*x.Left == 0) == (*y.Left == 0) {
+				x.Left, y.Left = nil, nil
+			}
+			return x == y
+		})
+	}
+	out := make([]resetSample, 0, maxResetSamples)
+	for i, frame := range history {
+		if i > 0 && i+1 < len(history) {
+			prev, next := out[len(out)-1], history[i+1]
+			if next.at.Sub(prev.at) < resetFreshness && same(prev, frame) && same(frame, next) {
+				continue
+			}
+		}
+		out = append(out, frame)
+	}
+	return out[max(0, len(out)-maxResetSamples+1):]
+}
+
+func (b *resetBook) apply(s resetSample) {
 	at := s.at
 	// Plugin polls replace the whole plugin snapshot. Bucket positions and
 	// display names are not stable identifiers across polls.
@@ -284,7 +280,7 @@ func (b *resetBook) apply(s resetSample) bool {
 			w.usedAt = at
 			b.Windows = append(b.Windows, w)
 		}
-		return false
+		return
 	}
 	for _, w := range s.windows {
 		if w.Model != "" && !at.After(b.verified[w.Model]) {
@@ -346,13 +342,10 @@ func (b *resetBook) apply(s resetSample) bool {
 		}
 	}
 	if s.success {
-		before := len(b.Windows)
 		b.Windows = slices.DeleteFunc(b.Windows, func(w resetWindow) bool {
 			return w.policy < 0 && at.After(w.policyAt) && b.recovered(w, at)
 		})
-		return len(b.Windows) < before
 	}
-	return false
 }
 
 func (w resetWindow) newerThanProbe(probe resetWindow, at time.Time) bool {

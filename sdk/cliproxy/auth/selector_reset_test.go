@@ -854,15 +854,34 @@ func TestResetPartialCompaction(t *testing.T) {
 func TestResetCompactedRecovery(t *testing.T) {
 	a := &Auth{}
 	at := time.Now().Add(-11 * time.Minute)
-	a.recordReset(resetSample{at: at, windows: []resetWindow{{Name: "Primary", Reset: at.Add(time.Hour)}, {policy: -1}}})
-	a.recordReset(resetSample{at: at.Add(time.Second), success: true, windows: []resetWindow{{Name: "Primary", Left: fraction(1)}}})
-	a.recordReset(resetSample{at: at.Add(2 * time.Second), windows: []resetWindow{{Name: "Primary", Left: fraction(0.5)}}})
-	for i := 3; i <= 602; i++ {
+	a.recordReset(resetSample{at: at, model: "a", windows: []resetWindow{{Name: "Primary", Reset: at.Add(time.Hour)}, {policy: -1}}})
+	a.recordReset(resetSample{at: at.Add(time.Second), model: "b", success: true, windows: []resetWindow{{Name: "Primary", Left: fraction(1)}}})
+	a.recordReset(resetSample{at: at.Add(2 * time.Second), model: "b", windows: []resetWindow{{Name: "Primary", Left: fraction(0.5)}}})
+	a.recordReset(resetSample{at: at.Add(3 * time.Second), windows: []resetWindow{{Model: "expired", Name: "Primary", Left: fraction(0), Reset: at.Add(time.Hour)}, {Model: "expired", Name: "Secondary", Reset: at.Add(time.Hour)}}})
+	a.recordReset(resetSample{at: at.Add(4 * time.Second), windows: []resetWindow{{Model: "expired", Name: "Primary", Reset: at.Add(2 * time.Minute)}}})
+	for i := 5; i <= 604; i++ {
 		a.recordReset(resetSample{at: at.Add(time.Duration(i) * time.Second), windows: []resetWindow{{Name: "Primary", Pool: "spark", Left: fraction(1)}}})
 	}
 	a.recordReset(resetSample{at: at.Add(time.Minute), windows: []resetWindow{{Name: "Secondary", Left: fraction(1)}}})
 	if !a.resets.choice("gpt", time.Now()).blockedUntil.IsZero() {
 		t.Error("replay revived a recovered denial")
+	}
+	if !a.resets.choice("expired", time.Now()).blockedUntil.IsZero() {
+		t.Error("replay revived an expired window")
+	}
+}
+
+func TestResetCounterContinuity(t *testing.T) {
+	a := &Auth{}
+	now := time.Now()
+	deadline := now.Add(10 * time.Minute)
+	a.recordReset(resetSample{at: now.Add(-100 * time.Minute), windows: []resetWindow{{Name: "Primary", Reset: deadline}}})
+	for i := 80; i >= 0; i -= 20 {
+		a.recordReset(resetSample{at: now.Add(-time.Duration(i) * time.Minute), windows: []resetWindow{{Name: "Primary", Left: fraction(0)}}})
+	}
+	a.recordReset(resetSample{at: now.Add(-time.Minute), windows: []resetWindow{{Pool: "spark", Name: "Primary", Left: fraction(1)}}})
+	if !a.resets.choice("gpt", now).blockedUntil.Equal(deadline) {
+		t.Error("late response lost a calendar supported by continuous counters")
 	}
 }
 
