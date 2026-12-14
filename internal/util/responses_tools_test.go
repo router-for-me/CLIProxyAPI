@@ -1,6 +1,7 @@
 package util
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -416,6 +417,54 @@ func TestBuildGeminiApplyPatchDeclaration(t *testing.T) {
 	if !reverse[declaration.Get("name").String()].Custom {
 		t.Fatal("custom client identity was lost")
 	}
+}
+
+func TestBuildGeminiCustomGrammarToolDeclaration(t *testing.T) {
+	root := ojson.Parse(`{"tools":[
+		{"type":"custom","name":"codemode","description":"Run JS in sandbox.","format":{"type":"grammar","syntax":"lark","definition":"start: CODE"}},
+		{"type":"custom","name":"plain_exec","description":"Run shell command."}
+	]}`)
+	declarations, _, reverse := BuildGeminiFunctionDeclarations(root)
+	if len(declarations) != 2 {
+		t.Fatalf("declarations: %d", len(declarations))
+	}
+	codemode := ojson.ParseBytes(declarations[0])
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Run JS in sandbox.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parametersJsonSchema.properties.input.type").String() != "string" {
+		t.Fatalf("codemode schema = %s, want string input", codemode.Get("parametersJsonSchema").Raw)
+	}
+	if !reverse["codemode"].Custom || reverse["codemode"].ApplyPatch {
+		t.Fatalf("codemode identity = %+v, want Custom=true ApplyPatch=false", reverse["codemode"])
+	}
+
+	plain := ojson.ParseBytes(declarations[1])
+	if got := plain.Get("description").String(); got != "Run shell command." {
+		t.Errorf("plain custom tool description = %q, want unchanged %q", got, "Run shell command.")
+	}
+
+	t.Run("preserves leading trailing and whitespace-only regex grammar definitions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			def  string
+		}{
+			{"padded regex", " [a-z]+ "},
+			{"whitespace only regex", "   "},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tool := ojson.Parse(fmt.Sprintf(`{"type":"custom","name":"matcher","description":"Match text.","format":{"type":"grammar","syntax":"regex","definition":%q}}`, tc.def))
+				got := ResponsesCustomToolDescription(tool)
+				wantSuffix := "Input grammar (regex):\n" + tc.def
+				if !strings.HasSuffix(got, wantSuffix) {
+					t.Fatalf("ResponsesCustomToolDescription() = %q, want suffix %q", got, wantSuffix)
+				}
+			})
+		}
+	})
 }
 
 func TestBuildGeminiApplyPatchIdentityUsesWinningOriginalDeclaration(t *testing.T) {

@@ -3120,12 +3120,11 @@ func convertResponsesCustomToolToClaude(tool ojson.Result, overrideName string) 
 
 	tDoc := ojson.NewDoc([]byte(`{"name":"","description":"","input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}`))
 	_ = tDoc.Set("name", name)
-	if description := responsesToolDescription(tool); description != "" {
-		_ = tDoc.Set("description", description)
-	}
 	if applypatch.IsCustomTool(tool) {
 		_ = tDoc.Set("description", applypatch.Description(tool))
 		_ = tDoc.SetRawBytes("input_schema", applypatch.Parameters())
+	} else if description := util.ResponsesCustomToolDescription(tool); description != "" {
+		_ = tDoc.Set("description", description)
 	}
 	tJSON := common.AttachCacheControl(tDoc.Bytes(), tool)
 	return tJSON, true

@@ -3011,3 +3011,32 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesJSONStrin
 		}
 	})
 }
+
+func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "gpt-5",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "lark", "definition": "start: CODE"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", req, false)
+	if errConvert != nil {
+		t.Fatalf("unexpected error: %v", errConvert)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0.function")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("chat codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parameters.properties.input.type").String() != "string" {
+		t.Fatalf("chat codemode parameters = %s", codemode.Get("parameters").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1.function")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("chat plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
+}
