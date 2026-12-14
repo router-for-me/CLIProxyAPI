@@ -220,7 +220,7 @@ func (a *Auth) recordReset(s resetSample) {
 	if a.resets != nil {
 		next = *a.resets
 	}
-	if !s.at.After(laterTime(next.floor, next.checkpoint)) || s.at.Before(next.Observed.Add(-2*resetFreshness)) {
+	if !s.at.After(next.floor) || s.at.Before(next.Observed.Add(-2*resetFreshness)) {
 		return
 	}
 	next.Observed = laterTime(next.Observed, s.at)
@@ -239,9 +239,17 @@ func (a *Auth) recordReset(s resetSample) {
 			base.apply(frame)
 		}
 		next.baseline = base.Windows
-		next.checkpoint = next.history[start-1].at
+		next.checkpoint = laterTime(next.checkpoint, next.history[start-1].at)
 		next.history = next.history[start:]
-		if !s.at.After(next.checkpoint) {
+	}
+	if !s.at.After(next.checkpoint) {
+		// Compaction orders only the scopes captured in the checkpoint.
+		s.windows = slices.DeleteFunc(slices.Clone(s.windows), func(w resetWindow) bool {
+			return slices.ContainsFunc(next.baseline, func(x resetWindow) bool {
+				return x.sameScope(w) && !s.at.After(latestWindowTime(x))
+			})
+		})
+		if len(s.windows) == 0 {
 			return
 		}
 	}
@@ -296,6 +304,13 @@ func (b *resetBook) apply(s resetSample) {
 			i = len(b.Windows) - 1
 		}
 		dst := &b.Windows[i]
+		// An older poll can fill a missing deadline, never rewind the window.
+		if dst.newerThanProbe(w, dst.usedAt) {
+			if dst.Reset.IsZero() && w.Reset.After(dst.usedAt) {
+				dst.Reset, dst.resetAt = w.Reset, at
+			}
+			continue
+		}
 		if w.Period > 0 && dst.Period > 0 && w.Period != dst.Period {
 			*dst = w
 		}
@@ -323,11 +338,6 @@ func (b *resetBook) apply(s resetSample) {
 					}
 				}
 			}
-		}
-		// Keep a direct counter received after poll dispatch. The poll
-		// can still supply missing reset metadata for that window.
-		if dst.newerThanProbe(w, dst.usedAt) {
-			continue
 		}
 		if w.Left != nil || w.allowed {
 			dst.Left, dst.allowed = w.Left, w.allowed
