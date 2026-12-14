@@ -24,7 +24,7 @@ type resetAttempt struct {
 // Capture only bounded quota fields, at receipt rather than stream completion.
 // The conductor will decide whether the attempt still belongs to this account.
 func (m *Manager) captureReset(ctx context.Context, a *Auth, model string) context.Context {
-	if a == nil || (a.Provider != "codex" && a.Provider != "claude") || !resetEnabled(m.Selector()) {
+	if a == nil || (a.Provider != "codex" && a.Provider != "claude") {
 		return ctx
 	}
 	return captureReset(ctx, a.Provider, canonicalModelLookupKey(model))
@@ -33,10 +33,16 @@ func (m *Manager) captureReset(ctx context.Context, a *Auth, model string) conte
 func captureReset(ctx context.Context, provider, model string) context.Context {
 	r := &resetAttempt{model: model, provider: provider, started: time.Now()}
 	ctx = context.WithValue(ctx, resetAttemptKey{}, r)
+	if provider != "codex" && provider != "claude" {
+		return ctx
+	}
 	return logging.WithHeaderObserver(ctx, func(h http.Header, at time.Time) {
 		windows := nativeWindows(provider, collectQuotaSignals(provider, h), at)
 		if len(windows) > 0 {
 			r.mu.Lock()
+			if len(r.samples) == maxResetSamples {
+				r.samples = slices.Delete(r.samples, 0, maxResetSamples/2)
+			}
 			r.samples = append(r.samples, resetSample{at: at, windows: windows})
 			r.mu.Unlock()
 		}
@@ -53,30 +59,6 @@ func (s resetSample) scopeModel(model string) {
 			s.windows[i].Model = model
 		}
 	}
-}
-
-// A combined websocket snapshot can contain counters and deadlines from
-// distinct events. Restore each event at its own receipt time.
-func nativeSamples(provider string, signals map[string]string, at time.Time, times map[string]time.Time) []resetSample {
-	if len(times) == 0 {
-		return []resetSample{{at: at, windows: nativeWindows(provider, signals, at)}}
-	}
-	events := make(map[time.Time]map[string]string)
-	for k, v := range signals {
-		t := times[k]
-		if t.IsZero() {
-			t = at
-		}
-		if events[t] == nil {
-			events[t] = make(map[string]string)
-		}
-		events[t][k] = v
-	}
-	var out []resetSample
-	for t, fields := range events {
-		out = append(out, resetSample{at: t, windows: nativeWindows(provider, fields, t)})
-	}
-	return out
 }
 
 func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
@@ -107,10 +89,15 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 		}
 	}
 	add := func(q *QuotaState, floor time.Time, model string) {
-		for _, s := range nativeSamples(a.Provider, q.Signals, q.ObservedAt, q.observation.times) {
+		events := q.observation.events
+		if len(events) == 0 {
+			events = []resetSample{{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)}}
+		}
+		for _, s := range events {
 			if retained[s.at] || len(s.windows) == 0 || !s.at.After(floor) || s.at.After(now) || now.Sub(s.at) >= resetFreshness {
 				continue
 			}
+			s.windows = slices.Clone(s.windows)
 			s.success, s.model = q.observation.success, model
 			s.scopeModel(model)
 			seeds = append(seeds, s)
@@ -164,15 +151,12 @@ func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.He
 	}
 	model := m.resetModel(a, route)
 	started := now
-	var samples []resetSample
+	samples := r.quotaSamples
 	if attempt, ok := ctx.Value(resetAttemptKey{}).(*resetAttempt); ok {
 		model, started = attempt.model, attempt.started
-		attempt.mu.Lock()
-		samples = attempt.samples
-		attempt.samples = nil
-		attempt.mu.Unlock()
 	} else if len(h) > 0 {
-		samples = nativeSamples(a.Provider, collectQuotaSignals(a.Provider, h), r.quotaReceivedAt, r.quotaFieldTimes)
+		at := r.quotaReceivedAt
+		samples = []resetSample{{at: at, windows: nativeWindows(a.Provider, collectQuotaSignals(a.Provider, h), at)}}
 	}
 	scoped := !r.CredentialScope && modelScopedResets(m.runtimeConfigSnapshot(), a.Provider)
 	for _, sample := range samples {

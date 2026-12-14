@@ -139,8 +139,14 @@ func TestResetExactAlias(t *testing.T) {
 		}
 	}
 	m.SetSelector(&RoundRobinSelector{})
+	logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
 	m.MarkResult(ctx, Result{Provider: "codex", AuthID: a.ID, Model: "public", RouteModel: "public", Success: true})
 	m.SetSelector(&EarliestResetSelector{})
+	if current, _ := m.GetByID(a.ID); !m.ResetBlocked(current, "public(low)", time.Now()) {
+		t.Fatal("passive response cleared an unrelated upstream model")
+	}
+	logging.SetResponseHeaders(ctx, resetHeaders(0, time.Now().Add(time.Hour)))
+	m.MarkResult(ctx, Result{Provider: "codex", AuthID: a.ID, Model: "public(low)", Success: true})
 	current, _ := m.GetByID(a.ID)
 	if !m.ResetBlocked(current, "public", time.Now()) || m.ResetBlocked(current, "public(low)", time.Now()) {
 		t.Error("API-key route lost its upstream scope after switching strategies")
@@ -267,6 +273,30 @@ func TestResetPollSingleFlight(t *testing.T) {
 	})
 }
 
+func TestResetPluginVerify(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "zcode", Status: StatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &issue7737VerifyExecutor{id: a.Provider}
+	e.onStream = func(context.Context, *Auth, executor.Request, executor.Options) (*executor.StreamResult, error) {
+		m.mu.Lock()
+		now := time.Now()
+		m.auths[a.ID].recordReset(resetSample{at: now, windows: []resetWindow{{plugin: true, Left: fraction(0), probeStarted: now}}})
+		m.mu.Unlock()
+		ch := make(chan executor.StreamChunk, 1)
+		ch <- executor.StreamChunk{Payload: []byte(`data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n")}
+		close(ch)
+		return &executor.StreamResult{Chunks: ch}, nil
+	}
+	m.RegisterExecutor(e)
+	current, err := m.VerifyInference(t.Context(), a.ID, "glm")
+	if err == nil || !m.ResetBlocked(current, "glm", time.Now()) {
+		t.Fatalf("verification cleared a more recent plugin denial: %v", err)
+	}
+}
+
 func TestResetPluginWindows(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	windows := pluginWindows(pluginapi.QuotaFetchResponse{ServerTimeOffsetMs: 60000, Groups: []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{
@@ -306,7 +336,7 @@ func TestResetPluginWindows(t *testing.T) {
 		t.Error("passive native update discarded plugin quota")
 	}
 	snapshot(now.Add(time.Minute), weekly, pluginapi.QuotaBucket{Window: "5h", RemainingFraction: 0.5})
-	if len(a.resets.Windows) != 2 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
+	if len(a.resets.Windows) != 3 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
 		t.Fatal("reordered snapshot retained an exhausted plugin window")
 	}
 }
@@ -450,7 +480,12 @@ func TestResetPartialReload(t *testing.T) {
 		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "a", Success: true})
 	}
 	report(resetHeaders(100, time.Now().Add(time.Hour)))
+	m.SetSelector(&RoundRobinSelector{})
 	report(http.Header{"X-Codex-Bengalfox-Primary-Used-Percent": {"10"}})
+	m.SetSelector(&EarliestResetSelector{})
+	if current, _ := m.GetByID(a.ID); !m.ResetBlocked(current, "a", time.Now()) {
+		t.Error("passive Spark update dropped the main quota")
+	}
 	cfg := &config.Config{}
 	for _, scoped := range []bool{true, false, true} {
 		cfg.Codex.ModelLevelCooling = scoped
@@ -514,6 +549,28 @@ func TestResetPassiveReceipt(t *testing.T) {
 		time.Sleep(34 * time.Minute)
 		if m.resetChoice(current, "gpt", time.Now()).weekly {
 			t.Error("a Spark event extended the main quota freshness")
+		}
+	})
+}
+
+func TestResetPassiveRollover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(nil, &RoundRobinSelector{}, nil)
+		a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+		h := resetHeaders(100, time.Now().Add(time.Hour))
+		h.Set("X-Codex-Allowed", "false")
+		logging.SetResponseHeaders(ctx, h)
+		time.Sleep(11 * time.Minute)
+		logging.MergeResponseHeaders(ctx, resetHeaders(20, time.Now().Add(time.Hour)))
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Error: &Error{HTTPStatus: 500, Message: "failed"}})
+		m.SetSelector(&EarliestResetSelector{})
+		current, _ := m.GetByID(a.ID)
+		if m.ResetBlocked(current, "gpt", time.Now()) {
+			t.Error("a later reset extended the previous denial")
 		}
 	})
 }

@@ -2378,8 +2378,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders, receivedAt, fields := internallogging.GetResponseHeadersWithTime(ctx)
-		result.quotaReceivedAt, result.quotaFieldTimes = receivedAt, fields
+		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		result.quotaReceivedAt = receivedAt
+		if attempt, ok := ctx.Value(resetAttemptKey{}).(*resetAttempt); ok {
+			attempt.mu.Lock()
+			result.quotaSamples, attempt.samples = attempt.samples, nil
+			attempt.mu.Unlock()
+		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2403,24 +2408,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
 		var verifyModel string
 		var started time.Time
-		trackResets := resetEnabled(m.selector) && !m.HomeEnabled()
-		if !result.SkipQuotaObservation && trackResets {
+		// Once routing has observed an account, keep its independent pools in
+		// sync across strategy switches. Other accounts only keep passive data.
+		trackResets := resetEnabled(m.selector)
+		if !result.SkipQuotaObservation && !m.HomeEnabled() && (trackResets || auth.resets != nil) {
 			feedback := result
 			feedback.Model = modelKey
 			if !policy.FeedbackStale(auth, feedback, nil) {
 				verifyModel, started = m.observeReset(ctx, auth, result, responseHeaders, now)
-				if result.OperatorVerify && auth.resets != nil && auth.resets.choice(verifyModel, now).deniedAt.After(started) {
+				if trackResets && result.OperatorVerify && auth.resets != nil && auth.resets.choice(verifyModel, now).deniedAt.After(started) {
 					result.CompletedResponse = false
 				}
 			}
 		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
-		// A passive observation made under another strategy supersedes the
-		// old replay buffer. Bootstrap from the updated snapshot on re-enable.
-		if !trackResets && effect.quotaObserved && auth.resets != nil && len(auth.resets.history) > 0 {
-			auth.resets = auth.resets.pluginBaseline()
-		}
-		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
+		if trackResets && result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
 			auth.resets = m.resetSnapshot(auth, now)
 			auth.verifyReset(verifyModel, started)
 		}
@@ -2482,7 +2484,6 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 }
 
 type credentialResultEffect struct {
-	quotaObserved               bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
@@ -3262,10 +3263,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if at.IsZero() {
 			at = now
 		}
-		observation := quotaObservation{success: result.Success, times: result.quotaFieldTimes}
-		effect.quotaObserved = auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
-		if modelState != nil && modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation) {
-			effect.quotaObserved = true
+		observation := quotaObservation{success: result.Success}
+		if len(result.quotaSamples) > 1 {
+			observation.events = result.quotaSamples
+		}
+		auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
+		if modelState != nil {
+			modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
 		}
 	}
 
