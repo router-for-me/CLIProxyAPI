@@ -199,6 +199,7 @@ func StoreOperations(database Store) map[string]Operation {
 			if err := database.Restore(ctx, path, manifest); err != nil {
 				return nil, err
 			}
+			progress(90, "restore")
 			return map[string]any{"backup_id": backupID, "restored": true}, nil
 		},
 		"purge_key": func(ctx context.Context, options map[string]any, progress ProgressFunc) (map[string]any, error) {
@@ -213,6 +214,7 @@ func StoreOperations(database Store) map[string]Operation {
 			batchID := purgePreviewBatchID(database.IdentityKeyArray(), keyID, previewRows)
 			preview, _ := options["preview"].(bool)
 			if preview {
+				progress(90, "purge_preview_complete")
 				return map[string]any{"batch_id": batchID, "preview": true, "rows": previewRows}, nil
 			}
 			confirmed, _ := options["confirmed"].(bool)
@@ -235,6 +237,9 @@ func StoreOperations(database Store) map[string]Operation {
 			}
 			progress(60, "purge")
 			removed, err := database.PurgeByKeyID(ctx, keyID)
+			if err == nil {
+				progress(90, "purge_complete")
+			}
 			return map[string]any{"batch_id": batchID, "backup_id": backupID, "removed_rows": removed}, err
 		},
 		"rollback_import": func(ctx context.Context, options map[string]any, progress ProgressFunc) (map[string]any, error) {
@@ -244,6 +249,9 @@ func StoreOperations(database Store) map[string]Operation {
 			}
 			progress(50, "rollback_import")
 			removed, err := database.RollbackImport(ctx, batchID)
+			if err == nil {
+				progress(90, "rollback_complete")
+			}
 			return map[string]any{"removed_rows": removed, "reconciled": err == nil}, err
 		},
 		"import_cpauk": func(ctx context.Context, options map[string]any, progress ProgressFunc) (map[string]any, error) {
@@ -319,6 +327,9 @@ func StoreOperations(database Store) map[string]Operation {
 			}
 			progress(10, "hourly_rollup")
 			result, err := database.ApplyRetentionPolicy(ctx, cutoff.UTC(), hourlyCutoff, 1000)
+			if err == nil {
+				progress(90, "retention_complete")
+			}
 			return map[string]any{"deleted_rows": result.DeletedRows, "rolled_up_rows": result.RolledUpRows,
 				"daily_rolled_up_rows": result.DailyRolledUpRows, "deleted_hourly_rows": result.DeletedHourlyRows}, err
 		},
@@ -353,6 +364,7 @@ func StoreOperations(database Store) map[string]Operation {
 			if err != nil {
 				return nil, err
 			}
+			progress(90, "identity_epoch_complete")
 			return map[string]any{"identity_epoch": result.IdentityEpoch,
 				"archived_database": result.ArchivedDB, "archived_identity_key": result.ArchivedKey}, nil
 		},

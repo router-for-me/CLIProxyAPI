@@ -345,6 +345,10 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 		if timeZone == "" {
 			timeZone = "UTC"
 		}
+		if _, err := time.LoadLocation(timeZone); err != nil {
+			writeAnalyticsInvalid(c, fmt.Errorf("invalid IANA range time zone %q", timeZone))
+			return
+		}
 		h.startAnalyticsJob(c, "reprice", map[string]any{
 			"range": model.Range{Start: allHistoryStart, End: allHistoryEnd, TimeZone: timeZone}, "online": true,
 			"dry_run": request.DryRun, "resume": request.Resume,

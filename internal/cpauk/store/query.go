@@ -648,7 +648,7 @@ func (s *SQLiteStore) Dimensions(ctx context.Context, query model.Query) (model.
 }
 
 const eventSelect = `schema_version, attempt_id, proxy_request_id, request_id_quality, key_id,
-requested_at_ns, provider, executor_type, model, requested_alias, endpoint_class, auth_type,
+requested_at_ns, provider, executor_type, model, (SELECT original_model FROM event_model_aliases WHERE attempt_id=events.attempt_id), requested_alias, endpoint_class, auth_type,
 credential_id, credential_id_algorithm, succeeded, upstream_status_code, error_class,
 latency_ms, time_to_first_token_ms, service_tier_requested, service_tier_used, generated,
 input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_read_tokens,
@@ -1186,7 +1186,7 @@ func scanEvent(rows eventScanner) (model.Event, error) {
 	var event model.Event
 	var requestedNS int64
 	var requestQuality, tokenQuality string
-	var requestedAlias, authType, credentialID, credentialAlgorithm, sessionDigest sql.NullString
+	var modelOriginal, requestedAlias, authType, credentialID, credentialAlgorithm, sessionDigest sql.NullString
 	var status sql.NullInt64
 	var errorClass, tierRequested, tierUsed, priceRuleID, priceSource, importBatchID sql.NullString
 	var ttft, generation, firstTokenLatency, providerLatency, routingTime sql.NullInt64
@@ -1198,7 +1198,7 @@ func scanEvent(rows eventScanner) (model.Event, error) {
 	var credits, breakdown, sessionID, outcome, failureHop, cancellationSource sql.NullString
 	var creditRate sql.NullInt64
 	err := rows.Scan(&event.SchemaVersion, &event.AttemptID, &event.ProxyRequestID, &requestQuality,
-		&event.KeyID, &requestedNS, &event.Provider, &event.ExecutorType, &event.Model, &requestedAlias,
+		&event.KeyID, &requestedNS, &event.Provider, &event.ExecutorType, &event.Model, &modelOriginal, &requestedAlias,
 		&event.EndpointClass, &authType, &credentialID, &credentialAlgorithm, &event.Succeeded,
 		&status, &errorClass, &event.LatencyMS, &ttft, &tierRequested, &tierUsed, &event.Generated,
 		&event.Tokens.Input, &event.Tokens.Output, &event.Tokens.Reasoning, &event.Tokens.Cached,
@@ -1269,6 +1269,7 @@ func scanEvent(rows eventScanner) (model.Event, error) {
 	event.RespondedAt = scanNullableTime(respondedNS)
 	event.RequestIDQuality = model.RequestIDQuality(requestQuality)
 	event.RequestedAt = time.Unix(0, requestedNS).UTC()
+	event.ModelOriginal = scanNullableString(modelOriginal)
 	event.RequestedAlias = scanNullableString(requestedAlias)
 	event.AuthType = scanNullableString(authType)
 	event.CredentialID = scanNullableString(credentialID)

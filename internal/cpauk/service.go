@@ -360,16 +360,6 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 		return ReconfigureResult{Error: ErrClosed}
 	}
 	previous := s.config
-	if (s.starting || s.teardownPending > 0) && s.backend == nil && s.collector == nil && config.Enabled {
-		// Startup owns the backend generation. Absorb reloads that arrive while
-		// the factory is opening so they cannot cancel or reconfigure a
-		// not-yet-published store.
-		s.config = config
-		s.invalidatePricingDemandLocked()
-		s.mu.Unlock()
-		s.snapshots.setConfig(config)
-		return ReconfigureResult{Applied: true}
-	}
 	if !s.validConfig {
 		s.config = config
 		s.validConfig = true
@@ -459,16 +449,6 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 	currentCollector := s.collector
 	currentRetention := s.retention
 	if config.Enabled && backend == nil && currentCollector == nil {
-		if s.starting {
-			// Keep the in-flight startup generation alive. It will consume this
-			// config on its next factory attempt instead of being canceled by the
-			// asynchronous server config sync.
-			s.config = config
-			s.invalidatePricingDemandLocked()
-			s.mu.Unlock()
-			s.snapshots.setConfig(config)
-			return ReconfigureResult{Applied: true}
-		}
 		if s.startCancel != nil {
 			s.startCancel()
 			s.startCancel = nil

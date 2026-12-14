@@ -413,6 +413,17 @@ func TestPostAnalyticsRepriceAllHistoryUsesStableUnboundedRange(t *testing.T) {
 	}
 }
 
+func TestPostAnalyticsRepriceAllHistoryRejectsInvalidTimezone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	maintenance := &analyticsV2MaintenanceFake{}
+	handler := v2HandlerWithReader(&analyticsV2ReaderFake{analyticsHandlerReader: &analyticsHandlerReader{}}, maintenance)
+	ctx, recorder := v2Request(http.MethodPost, "/v8/management/analytics/pricing/reprice", `{"all_history":true,"time_zone":"Not/AZone"}`)
+	handler.PostAnalyticsReprice(ctx)
+	if recorder.Code != http.StatusBadRequest || maintenance.request.Kind != "" {
+		t.Fatalf("status=%d body=%s request=%+v", recorder.Code, recorder.Body.String(), maintenance.request)
+	}
+}
+
 type analyticsV2ProviderQuotaService struct {
 	*analyticsV2ServiceFake
 	snapshots []store.ProviderQuotaSnapshot

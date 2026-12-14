@@ -4124,3 +4124,7 @@ Reprice now checkpoints against the durable event ordering timestamp returned by
 ### 2026-12-14 - Maintenance phase progress and failure diagnostics
 
 All maintenance job statuses now expose a phase alongside percentage/checkpoint progress. Reprice reports raw-event progress and retained-rollup merge separately, including dry-run processing counts. Maintenance failures log the underlying error server-side instead of exposing only the generic API envelope.
+
+### 2026-12-14 - Audit fixes before deployment
+
+Addressed independent Astra 6.3 and Sol audit findings: SQLite now persists analytics model aliases and original observed-model identities across restart; SQLite intake/reprice applies aliases; all-history reprice validates IANA time zones; maintenance jobs publish completion phases for long-running restore, import, retention, purge, rollback, and identity recovery operations; controller phase/checkpoint reporting has regression coverage. Reproducible CPAUK teardown regressions were corrected by allowing enable-after-teardown to start once ownership is released.

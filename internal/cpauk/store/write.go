@@ -78,13 +78,15 @@ func (s *SQLiteStore) writeBatch(ctx context.Context, events []model.Event, batc
 	var inserted int64
 	bucketStarts := make(map[int64]struct{}, len(events))
 	for index := range events {
+		event := events[index]
 		var price aggregate.PriceResult
 		var recorded bool
 		if batchID != "" {
 			price, recorded = aggregate.RecordedPrice(events[index])
 		}
 		if !recorded {
-			price, err = s.price(events[index])
+			event = s.config.PriceBook.ApplyModelAlias(event)
+			price, err = s.price(event)
 			if err != nil {
 				_ = tx.Rollback()
 				return 0, fmt.Errorf("price event %d: %w", index, err)
@@ -94,7 +96,7 @@ func (s *SQLiteStore) writeBatch(ctx context.Context, events []model.Event, batc
 		if price.KnownCost != nil {
 			knownCost = int64(*price.KnownCost)
 		}
-		result, err := statement.ExecContext(ctx, eventArguments(events[index], knownCost, price.UnpricedTokens, price.RuleID, price.Source, nullString(batchID), price.PriceUSDPerCredit, price.Breakdown)...)
+		result, err := statement.ExecContext(ctx, eventArguments(event, knownCost, price.UnpricedTokens, price.RuleID, price.Source, nullString(batchID), price.PriceUSDPerCredit, price.Breakdown)...)
 		if err != nil {
 			_ = tx.Rollback()
 			return 0, fmt.Errorf("insert analytics event %d: %w", index, err)
@@ -106,7 +108,13 @@ func (s *SQLiteStore) writeBatch(ctx context.Context, events []model.Event, batc
 		}
 		inserted += count
 		if count == 1 {
-			bucketStarts[materialized15mBucketStart(events[index].RequestedAt.UnixNano())] = struct{}{}
+			bucketStarts[materialized15mBucketStart(event.RequestedAt.UnixNano())] = struct{}{}
+			if event.ModelOriginal != nil {
+				if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO event_model_aliases(attempt_id,original_model) VALUES (?,?)`, event.AttemptID, *event.ModelOriginal); err != nil {
+					_ = tx.Rollback()
+					return 0, fmt.Errorf("store original model %d: %w", index, err)
+				}
+			}
 		}
 	}
 	if len(bucketStarts) != 0 {

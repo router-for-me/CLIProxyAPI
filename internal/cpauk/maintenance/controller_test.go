@@ -83,6 +83,31 @@ func TestControllerOnlineJobKeepsLifecycleAttached(t *testing.T) {
 	}
 }
 
+func TestControllerPublishesPhaseSeparatelyFromCheckpoint(t *testing.T) {
+	controller := New(Hooks{}, map[string]Operation{
+		"phase": func(context.Context, map[string]any, ProgressFunc) (map[string]any, error) {
+			return nil, nil
+		},
+	})
+	controller = New(Hooks{}, map[string]Operation{
+		"phase": func(ctx context.Context, _ map[string]any, progress ProgressFunc) (map[string]any, error) {
+			progress(42, "raw_reprice|checkpoint-1")
+			return nil, nil
+		},
+	})
+	status, err := controller.Start(context.Background(), Request{Kind: "phase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, err := controller.Await(context.Background(), status.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != model.JobSucceeded || final.Progress != 100 || final.Phase != "raw_reprice" || final.Checkpoint != "checkpoint-1" {
+		t.Fatalf("status=%+v", final)
+	}
+}
+
 func TestControllerAwaitShutdownAndPrune(t *testing.T) {
 	started := make(chan struct{})
 	controller := New(Hooks{}, map[string]Operation{

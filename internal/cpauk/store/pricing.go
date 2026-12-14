@@ -87,7 +87,7 @@ func (s *SQLiteStore) UpdatePriceBook(ctx context.Context, book aggregate.PriceB
 	provenance.CatalogRetryAt = currentProvenance.CatalogRetryAt
 	provenance.CatalogLastError = currentProvenance.CatalogLastError
 	provenance.CatalogBindingsDigest = currentProvenance.CatalogBindingsDigest
-	if err := replaceManualPricingRules(ctx, s.db, manual, provenance, book.KiroUSDPerCredit); err != nil {
+	if err := replaceManualPricingRules(ctx, s.db, manual, provenance, book.KiroUSDPerCredit, book.ModelAliases); err != nil {
 		return aggregate.PriceBook{}, err
 	}
 	// Re-read after the transaction so ordering and pointer ownership stay
@@ -143,7 +143,7 @@ func (s *SQLiteStore) PricingSnapshot(ctx context.Context) (PricingSnapshot, err
 			overrides = append(overrides, rule)
 		}
 	}
-	return PricingSnapshot{KiroUSDPerCredit: book.KiroUSDPerCredit, Rules: clonePricingRules(book.Rules), Overrides: overrides, Catalog: catalog, Provenance: provenance}, nil
+	return PricingSnapshot{KiroUSDPerCredit: book.KiroUSDPerCredit, Rules: clonePricingRules(book.Rules), ModelAliases: append([]aggregate.ModelAlias(nil), book.ModelAliases...), Overrides: overrides, Catalog: catalog, Provenance: provenance}, nil
 }
 
 func (s *SQLiteStore) PricingMissing(ctx context.Context, selected model.Range) ([]model.PricingMissing, error) {
@@ -297,7 +297,7 @@ func replacePricingRules(ctx context.Context, database *sql.DB, rules []aggregat
 	return nil
 }
 
-func replaceManualPricingRules(ctx context.Context, database *sql.DB, rules []aggregate.PricingRule, provenance PricingProvenance, rate *model.NanoUSD) error {
+func replaceManualPricingRules(ctx context.Context, database *sql.DB, rules []aggregate.PricingRule, provenance PricingProvenance, rate *model.NanoUSD, aliases []aggregate.ModelAlias) error {
 	tx, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin pricing overrides update: %w", err)
@@ -325,6 +325,18 @@ func replaceManualPricingRules(ctx context.Context, database *sql.DB, rules []ag
 			_ = tx.Rollback()
 			return fmt.Errorf("save credit rate: %w", err)
 		}
+	}
+	// Model aliases are analytics pricing state, not routing aliases. Keep them
+	// in the existing metadata table so older SQLite databases upgrade without
+	// a destructive schema change.
+	aliasesJSON, err := json.Marshal(aliases)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("encode model aliases: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO analytics_metadata(key,value) VALUES ('model_aliases',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(aliasesJSON)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("save model aliases: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit pricing overrides: %w", err)
@@ -380,6 +392,17 @@ func unixNanoOrZero(value time.Time) int64 {
 
 func loadPricingRules(ctx context.Context, database *sql.DB) (aggregate.PriceBook, PricingProvenance, error) {
 	book := aggregate.PriceBook{}
+	var aliasesJSON string
+	if err := database.QueryRowContext(ctx, "SELECT value FROM analytics_metadata WHERE key='model_aliases'").Scan(&aliasesJSON); err == nil {
+		if err := json.Unmarshal([]byte(aliasesJSON), &book.ModelAliases); err != nil {
+			return aggregate.PriceBook{}, PricingProvenance{}, fmt.Errorf("decode stored model aliases: %w", err)
+		}
+		if err := aggregate.ValidateModelAliases(book.ModelAliases); err != nil {
+			return aggregate.PriceBook{}, PricingProvenance{}, fmt.Errorf("validate stored model aliases: %w", err)
+		}
+	} else if err != sql.ErrNoRows {
+		return aggregate.PriceBook{}, PricingProvenance{}, fmt.Errorf("load stored model aliases: %w", err)
+	}
 	var rateText string
 	rateErr := database.QueryRowContext(ctx, "SELECT value FROM analytics_metadata WHERE key='kiro_usd_per_credit'").Scan(&rateText)
 	if rateErr != nil && rateErr != sql.ErrNoRows {

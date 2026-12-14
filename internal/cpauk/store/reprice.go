@@ -114,11 +114,12 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 	if options.DryRun {
 		var diff backend.RepriceDiff
 		for index, event := range events {
-			priced, errPrice := s.price(event)
+			aliased := s.config.PriceBook.ApplyModelAlias(event)
+			priced, errPrice := s.price(aliased)
 			if errPrice != nil {
 				return RepriceResult{}, fmt.Errorf("dry-run reprice event %d: %w", index, errPrice)
 			}
-			if errDiff := diff.Observe(event, event, priced); errDiff != nil {
+			if errDiff := diff.Observe(event, aliased, priced); errDiff != nil {
 				return RepriceResult{}, errDiff
 			}
 		}
@@ -143,12 +144,13 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 	}
 	var diff backend.RepriceDiff
 	for index, event := range events {
-		priced, errPrice := s.price(event)
+		aliased := s.config.PriceBook.ApplyModelAlias(event)
+		priced, errPrice := s.price(aliased)
 		if errPrice != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", index, errPrice)
 		}
-		if errDiff := diff.Observe(event, event, priced); errDiff != nil {
+		if errDiff := diff.Observe(event, aliased, priced); errDiff != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, errDiff
 		}
@@ -156,8 +158,25 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 		if priced.KnownCost != nil {
 			knownCost = int64(*priced.KnownCost)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE events SET known_cost_nano=?,unpriced_tokens=?,price_rule_id=?,price_source=?,price_usd_per_credit_nano=?,pricing_breakdown=?
-WHERE attempt_id=?`, knownCost, priced.UnpricedTokens, nullString(priced.RuleID), nullString(priced.Source), priced.PriceUSDPerCredit, nullPricingBreakdown(priced.Breakdown), event.AttemptID); err != nil {
+		aliased.ModelOriginal = func() *string {
+			if aliased.Model == event.Model {
+				return nil
+			}
+			value := event.Model
+			return &value
+		}()
+		if _, err = tx.ExecContext(ctx, `DELETE FROM event_model_aliases WHERE attempt_id=?`, event.AttemptID); err != nil {
+			_ = tx.Rollback()
+			return RepriceResult{}, fmt.Errorf("clear original model %d: %w", index, err)
+		}
+		if aliased.ModelOriginal != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO event_model_aliases(attempt_id,original_model) VALUES (?,?)`, event.AttemptID, *aliased.ModelOriginal); err != nil {
+				_ = tx.Rollback()
+				return RepriceResult{}, fmt.Errorf("store original model %d: %w", index, err)
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE events SET model=?,known_cost_nano=?,unpriced_tokens=?,price_rule_id=?,price_source=?,price_usd_per_credit_nano=?,pricing_breakdown=?
+WHERE attempt_id=?`, aliased.Model, knownCost, priced.UnpricedTokens, nullString(priced.RuleID), nullString(priced.Source), priced.PriceUSDPerCredit, nullPricingBreakdown(priced.Breakdown), event.AttemptID); err != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, fmt.Errorf("update repriced event %d: %w", index, err)
 		}
