@@ -912,3 +912,26 @@ func statusCodeFromTestErr(err error) int {
 	}
 	return 0
 }
+
+func TestGoogleUltraExecutorHomeOnlyNeedsAttribution(t *testing.T) {
+	cfg := testGoogleUltraExecutorConfig()
+	cfg.GoogleUltra.ClientID = ""
+	cfg.GoogleUltra.ClientSecret = ""
+	request := httptest.NewRequest(http.MethodPost, "https://example.invalid/", nil)
+	auth := &cliproxyauth.Auth{Provider: "google-ultra", Metadata: map[string]any{"access_token": "fixture"}}
+	executor := NewGoogleUltraExecutor(cfg)
+	if err := executor.PrepareRequest(request, auth); err == nil {
+		t.Fatal("standalone executor accepted missing client settings")
+	}
+	cfg.Home.Enabled = true
+	if err := executor.PrepareRequest(request, auth); err != nil {
+		t.Fatal(err)
+	}
+	if request.Header.Get("Authorization") != "Bearer fixture" || request.Header.Get("x-goog-api-client") != cfg.GoogleUltra.ClientVersion || request.Header.Get("DPoP") != "" {
+		t.Fatal("incorrect execution headers on Home node")
+	}
+	cfg.GoogleUltra.ClientVersion = "bad\nversion"
+	if err := executor.PrepareRequest(request, auth); err == nil {
+		t.Fatal("Home executor accepted invalid client version")
+	}
+}

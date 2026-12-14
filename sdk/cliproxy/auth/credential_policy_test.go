@@ -3,9 +3,9 @@ package auth
 import "testing"
 
 func TestCredentialPolicyCodexModelsV1AllowsOnlyCodexOAuth(t *testing.T) {
-	policy := normalizeCredentialPolicy(" CODEX_MODELS_V1 ")
-	if policy != CredentialPolicyCodexModelsV1 {
-		t.Fatalf("normalized policy = %q, want %q", policy, CredentialPolicyCodexModelsV1)
+	policy, valid := NormalizeCredentialPolicy(" CODEX_MODELS_V1 ")
+	if !valid || policy != CredentialPolicyCodexModelsV1 {
+		t.Fatalf("normalized policy = %q, %v, want %q, true", policy, valid, CredentialPolicyCodexModelsV1)
 	}
 	tests := []struct {
 		name string
@@ -20,8 +20,8 @@ func TestCredentialPolicyCodexModelsV1AllowsOnlyCodexOAuth(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := credentialPolicyAllows(policy, tt.auth); got != tt.want {
-				t.Fatalf("credentialPolicyAllows() = %v, want %v", got, tt.want)
+			if got := CredentialPolicyAllows(policy, tt.auth); got != tt.want {
+				t.Fatalf("CredentialPolicyAllows() = %v, want %v", got, tt.want)
 			}
 		})
 	}

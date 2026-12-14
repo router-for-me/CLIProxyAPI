@@ -365,3 +365,114 @@ func startGoogleUltraCallbackServer(port int, expectedState string) (*http.Serve
 
 	return srv, actualPort, resultCh, nil
 }
+
+// GoogleUltraRefreshToken resolves the device grant from metadata or login storage.
+func GoogleUltraRefreshToken(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Metadata != nil {
+		if token, ok := auth.Metadata["refresh_token"].(string); ok && strings.TrimSpace(token) != "" {
+			return strings.TrimSpace(token)
+		}
+	}
+	if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil {
+		return strings.TrimSpace(ts.RefreshToken)
+	}
+	return ""
+}
+
+// RefreshGoogleUltra rotates the device-bound grant, preserving the key and
+// adopting the new server nonce. An empty tokenURL uses the provider default.
+func RefreshGoogleUltra(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, httpClient *http.Client, tokenURL string) (*coreauth.Auth, error) {
+	if auth == nil {
+		return nil, errors.New("google-ultra: missing credential")
+	}
+	refreshToken := GoogleUltraRefreshToken(auth)
+	dpopCfg := googleultra.ExtractDPoPConfig(auth.Metadata)
+	if dpopCfg == nil {
+		if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil && ts.DPoP != nil {
+			dpopCfg = ts.DPoP
+		}
+	}
+
+	authSvc := googleultra.NewGoogleUltraAuth(cfg, httpClient)
+	if strings.TrimSpace(tokenURL) != "" {
+		authSvc.SetTokenURL(tokenURL)
+	}
+	tokenResp, errRefresh := authSvc.RefreshTokens(ctx, refreshToken, dpopCfg)
+	if errRefresh != nil {
+		return nil, errRefresh
+	}
+
+	updated := auth.Clone()
+	if updated.Metadata == nil {
+		updated.Metadata = make(map[string]any)
+	}
+	now := time.Now()
+	expiredAt := now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	nextRefreshToken := refreshToken
+	if tokenResp.RefreshToken != "" {
+		nextRefreshToken = tokenResp.RefreshToken
+	}
+
+	updated.Metadata["type"] = constant.GoogleUltra
+	updated.Metadata["access_token"] = tokenResp.AccessToken
+	updated.Metadata["refresh_token"] = nextRefreshToken
+	updated.Metadata["expires_in"] = tokenResp.ExpiresIn
+	updated.Metadata["timestamp"] = now.UnixMilli()
+	updated.Metadata["expired"] = expiredAt.Format(time.RFC3339)
+	updated.Metadata["last_refresh"] = now.Format(time.RFC3339)
+	if tokenResp.TokenType != "" {
+		updated.Metadata["token_type"] = tokenResp.TokenType
+	}
+	if tokenResp.Scope != "" {
+		updated.Metadata["scope"] = tokenResp.Scope
+	}
+	var refreshExpiresAt int64
+	if tokenResp.RefreshTokenExpiresIn > 0 {
+		refreshExpiresAt = now.Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).UnixMilli()
+		updated.Metadata["refresh_expires_at"] = refreshExpiresAt
+	}
+	nextDPoP := &googleultra.DPoPConfig{
+		JWK:   dpopCfg.JWK,
+		Nonce: strings.TrimSpace(tokenResp.DPoPNonce),
+	}
+	updated.Metadata["dpop"] = googleultra.DPoPToMetadataMap(nextDPoP)
+
+	if prevStorage, ok := updated.Storage.(*googleultra.GoogleUltraTokenStorage); ok && prevStorage != nil {
+		// Clone into a fresh storage instance so auth.Clone() never mutates the caller's snapshot.
+		nextStorage := *prevStorage
+		nextStorage.AccessToken = tokenResp.AccessToken
+		nextStorage.RefreshToken = nextRefreshToken
+		nextStorage.ExpiresIn = tokenResp.ExpiresIn
+		nextStorage.Timestamp = now.UnixMilli()
+		nextStorage.Expired = expiredAt.Format(time.RFC3339)
+		nextStorage.LastRefresh = now.Format(time.RFC3339)
+		if tokenResp.TokenType != "" {
+			nextStorage.TokenType = tokenResp.TokenType
+		}
+		if tokenResp.Scope != "" {
+			nextStorage.Scope = tokenResp.Scope
+		}
+		if refreshExpiresAt > 0 {
+			nextStorage.RefreshExpiresAt = refreshExpiresAt
+		}
+		nextStorage.DPoP = &googleultra.DPoPConfig{
+			JWK: &googleultra.DPoPJWK{
+				Kty: nextDPoP.JWK.Kty,
+				Crv: nextDPoP.JWK.Crv,
+				X:   nextDPoP.JWK.X,
+				Y:   nextDPoP.JWK.Y,
+				D:   nextDPoP.JWK.D,
+			},
+			Nonce: nextDPoP.Nonce,
+		}
+		nextStorage.SetMetadata(updated.Metadata)
+		updated.Storage = &nextStorage
+	}
+
+	updated.LastRefreshedAt = now
+	updated.UpdatedAt = now
+	return updated, nil
+}

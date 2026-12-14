@@ -996,7 +996,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
-					isTOSViolationErrorForProvider("antigravity", errCredits) || isAntigravityValidationRequiredError(errCredits) {
+					isTOSViolationErrorForProvider("antigravity", errCredits) ||
+					(!IsRequestScopedContinueError(errCredits) && isAntigravityValidationRequiredError(errCredits)) {
 					return nil, unwrapStoppedStreamError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
@@ -2036,6 +2037,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
+				errPrepare = wrapRequestScopedContinueError(errPrepare)
+			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
 			if isRequestStopError(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
@@ -2192,7 +2196,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
@@ -2390,6 +2394,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
+				errPrepare = wrapRequestScopedContinueError(errPrepare)
+			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
 			if isRequestStopError(errPrepare) {
 				return cliproxyexecutor.Response{}, errPrepare
@@ -2542,7 +2549,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				if shouldWrapRequestScopedContinueError(provider, errExec, action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
@@ -2982,7 +2989,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				m.MarkResult(execCtx, result)
 			}
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)

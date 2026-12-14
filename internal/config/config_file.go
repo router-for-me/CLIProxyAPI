@@ -58,8 +58,7 @@ func readConfigFileSnapshot(location configFileLocation) (snapshot *ConfigFileSn
 // WriteConfigFileCAS replaces an existing file in place under an exclusive lock.
 // It compares both the identity and ALL bytes with expected and never retries on
 // conflict. The returned snapshot reflects the committed bytes; it is safe to
-// use for a response ETag without reopening the file. It guards against
-// orphaned plaintext but does not otherwise validate or normalize replacement.
+// use for a response ETag without reopening the file. Callers own general replacement validation.
 func WriteConfigFileCAS(path string, expected *ConfigFileSnapshot, replacement []byte) (snapshot *ConfigFileSnapshot, err error) {
 	return writeConfigFileCAS(configFileLocation{path: path}, expected, replacement)
 }
