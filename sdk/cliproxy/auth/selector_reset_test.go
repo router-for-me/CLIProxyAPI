@@ -265,6 +265,13 @@ func TestResetPollReceipt(t *testing.T) {
 	if !got.resets.choice("verified", time.Now()).blockedUntil.Equal(got.Quota.ObservedAt.Add(10 * time.Minute)) {
 		t.Error("older poll lost the newer counter or its missing reset time")
 	}
+	now := time.Now()
+	direct := &Auth{}
+	direct.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "Primary", Left: fraction(0), Reset: now.Add(time.Minute)}}})
+	direct.recordReset(resetSample{at: now.Add(time.Second), windows: []resetWindow{{Name: "Primary", Left: fraction(1), probeStarted: now.Add(-time.Minute), Reset: now.Add(-time.Second)}}})
+	if !direct.resets.choice("gpt", now.Add(time.Second)).blockedUntil.Equal(now.Add(time.Minute)) {
+		t.Error("old poll replaced a newer direct deadline")
+	}
 }
 
 func TestResetPollSingleFlight(t *testing.T) {
@@ -774,6 +781,10 @@ func TestResetCheckpoint(t *testing.T) {
 	got := a.resets.choice("", now.Add(11*time.Minute))
 	if len(a.resets.history) > 512 || !got.weekly || !got.deadline.Equal(now.Add(time.Hour)) || !got.blockedUntil.IsZero() {
 		t.Fatalf("replayed decision %+v", got)
+	}
+	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "weekly", Model: "late", Left: fraction(0), Reset: now.Add(time.Hour)}}})
+	if a.resets.choice("late", time.Now()).blockedUntil.IsZero() || !a.resets.choice("", time.Now()).blockedUntil.IsZero() {
+		t.Error("checkpoint lost independent late usage or changed another scope")
 	}
 	m := NewManager(nil, &EarliestResetSelector{}, nil)
 	a.Provider = "codex"
