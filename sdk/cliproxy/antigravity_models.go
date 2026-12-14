@@ -12,8 +12,6 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -855,55 +853,26 @@ func isCrossRouteAICodePersistedHints(persisted antigravityModelCapabilityHints,
 }
 
 func resolveAntigravityModelUserAgent(auth *coreauth.Auth, cfgs ...*config.Config) string {
-	configured := ""
-	if auth != nil {
-		if auth.Attributes != nil {
-			if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
-				configured = ua
-			}
-		}
-		if configured == "" && auth.Metadata != nil {
-			if ua, ok := auth.Metadata["user_agent"].(string); ok {
-				configured = strings.TrimSpace(ua)
-			}
-		}
+	var platform string
+	if len(cfgs) > 0 && cfgs[0] != nil {
+		platform = cfgs[0].Antigravity.UserAgentPlatform
 	}
-	if configured != "" {
-		return misc.AntigravityRequestUserAgent(configured)
-	}
-	if len(cfgs) > 0 && cfgs[0] != nil && cfgs[0].Antigravity.UserAgentPlatform != "" {
-		return misc.AntigravityUserAgentForPlatform(cfgs[0].Antigravity.UserAgentPlatform)
+	if ua := coreauth.AntigravityUserAgentOverride(auth, platform); ua != "" {
+		return ua
 	}
 	return antigravityModelUserAgent()
 }
 
 func resolveAntigravityAICodeModeWithConfig(cfg *config.Config) string {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return internalconfig.AntigravityAICodeEndpointModeV1Alpha
-			}
-			return internalconfig.AntigravityAICodeEndpointModeV1Internal
-		}
-	}
+	var mode string
 	if cfg != nil {
-		if norm, ok := internalconfig.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			if norm == internalconfig.AntigravityAICodeEndpointModeAuto || norm == internalconfig.AntigravityAICodeEndpointModeV1Alpha {
-				return norm
-			}
-		}
+		mode = cfg.Antigravity.AICodeEndpointMode
 	}
-	return internalconfig.AntigravityAICodeEndpointModeV1Internal
+	return coreauth.ResolveAntigravityAICodeMode(mode)
 }
 
 func resolveAntigravityAICodeProbeBaseURL(auth *coreauth.Auth) (baseURL string, hasExplicitBaseURL bool) {
-	if trimmedEnv := coreauth.NormalizeAntigravityAdminEndpoint(os.Getenv("AICODE_ENDPOINT_URL")); trimmedEnv != "" {
-		return trimmedEnv, true
-	}
-	if validated, ok := coreauth.ResolveAntigravityCustomAICodeBaseURL(auth); ok {
-		return validated, true
-	}
-	return strings.TrimRight(strings.TrimSpace(antigravityAICodeProdEndpoint), "/"), false
+	return coreauth.ResolveAntigravityAICodeEndpoint(auth, antigravityAICodeProdEndpoint)
 }
 
 // antigravityCapabilityKey isolates catalogs by account, project, route and client
@@ -963,7 +932,7 @@ func antigravityCapabilityKeyForRouteWithAICode(auth *coreauth.Auth, endpoint, p
 }
 
 func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoint, proxy, userAgent string) string {
-	project, _ := auth.Metadata["project_id"].(string)
+	project := coreauth.AntigravityProjectID(auth)
 	identity := auth.ID
 	if identity == "" {
 		token := coreauth.AntigravityAccessToken(auth)
@@ -973,12 +942,8 @@ func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoint, proxy, user
 }
 
 func antigravityCapabilityRouteFingerprintWithAICode(auth *coreauth.Auth, proxyURL, userAgent, aicodeMode string) string {
-	if aicodeMode == "" || aicodeMode == internalconfig.AntigravityAICodeEndpointModeV1Internal {
-		return sdkauth.AntigravityCapabilityRouteFingerprint(proxyURL, userAgent)
-	}
-	aicodeBaseURL, explicit := resolveAntigravityAICodeProbeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
-	return sdkauth.AntigravityCapabilityRouteFingerprint(fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxyURL, aicodeMode, aicodeBaseURL, explicit, quotaProject), userAgent)
+	route, _ := coreauth.AntigravityProbeRoute(auth, proxyURL, userAgent, aicodeMode, antigravityAICodeProdEndpoint)
+	return route
 }
 
 func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCapabilityHints {
@@ -1143,7 +1108,7 @@ func (s *Service) persistedAntigravityHintsForAuth(auth *coreauth.Auth, endpoint
 		}
 		auth = current
 	}
-	project, _ := auth.Metadata["project_id"].(string)
+	project := coreauth.AntigravityProjectID(auth)
 	matches := func(hints antigravityModelCapabilityHints) bool {
 		if activeGrantFP == "" || hints.grantFingerprint != activeGrantFP || isCrossRouteAICodePersistedHints(hints, expectedRouteFingerprint, aicodeMode) ||
 			persistedAntigravityHintsExpiresAt(hints, expectedRouteFingerprint, antigravityNowFunc()).IsZero() {
@@ -1179,7 +1144,7 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 	if stale {
 		return false
 	}
-	project, _ := auth.Metadata["project_id"].(string)
+	project := coreauth.AntigravityProjectID(auth)
 	if strings.TrimSpace(hints.grantFingerprint) == "" {
 		hints.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(auth)
 	}
@@ -2221,28 +2186,19 @@ func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshTo
 		}
 		defer cleanup()
 
-		form := url.Values{}
-		form.Set("grant_type", "refresh_token")
-		form.Set("refresh_token", refreshToken)
-		form.Set("client_id", antigravity.ClientID)
-		form.Set("client_secret", antigravity.ClientSecret)
-		form.Set("scope", antigravity.AICodeScope)
-
 		// Detach caller cancellation so one caller timing out or canceling does not
 		// abort other singleflight waiters sharing this credential acquisition.
 		tokenCtx, cancelToken := context.WithTimeout(context.WithoutCancel(ctx), antigravityAICodeTokenRequestTimeout)
 		defer cancelToken()
 
-		httpReq, errReq := http.NewRequestWithContext(tokenCtx, http.MethodPost, antigravityAICodeTokenEndpoint, strings.NewReader(form.Encode()))
+		var ua string
+		if len(userAgents) > 0 {
+			ua = userAgents[0]
+		}
+		httpReq, errReq := sdkauth.NewAntigravityAICodeGrantRequest(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, ua)
 		if errReq != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 		}
-		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		ua := misc.AntigravityUserAgent()
-		if len(userAgents) > 0 && userAgents[0] != "" {
-			ua = userAgents[0]
-		}
-		httpReq.Header.Set("User-Agent", ua)
 
 		reqStart := antigravityNowFunc()
 		resp, errHTTP := client.Do(httpReq)
@@ -2590,10 +2546,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	if helps.HasAntigravityAICodeBareDenial(helps.AntigravityAICodeCacheKey(auth, ""), antigravityNowFunc()) {
 		return antigravityModelCapabilityProbeResult{hints: antigravityModelCapabilityHints{strictAICodeDenial: true}, status: antigravityProbeStatusForbidden}
 	}
-	project := ""
-	if auth != nil && auth.Metadata != nil {
-		project, _ = auth.Metadata["project_id"].(string)
-	}
+	project := coreauth.AntigravityProjectID(auth)
 	aicodeTargetBaseURL, _ := resolveAntigravityAICodeProbeBaseURL(auth)
 	v1internalURLs := filterNonAICodeProbeBaseURLs(baseURLs, aicodeTargetBaseURL)
 	var (
