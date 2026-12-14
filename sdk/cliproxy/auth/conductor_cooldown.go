@@ -177,14 +177,24 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	} else {
 		cfg = cfg.CloneForRuntime()
 	}
-	m.mu.RLock()
-	oldCooldownStore := m.cooldownStore
-	m.mu.RUnlock()
-	previousCfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	previousCfg := m.runtimeConfigSnapshot()
 	if homeSessionAliasTTL(previousCfg) != homeSessionAliasTTL(cfg) {
 		m.homeSessionAliases.clear()
 	}
+	m.mu.Lock()
+	oldCooldownStore := m.cooldownStore
 	m.runtimeConfig.Store(cfg)
+	// Publish the new scope and its routing state together.
+	for _, a := range m.auths {
+		if a == nil || a.resets == nil || modelScopedResets(previousCfg, a.Provider) == modelScopedResets(cfg, a.Provider) {
+			continue
+		}
+		a.resets = &resetBook{verified: a.resets.verified, floor: a.resets.floor}
+		for _, seed := range m.resetSeeds(a, time.Now()) {
+			a.recordReset(seed)
+		}
+	}
+	m.mu.Unlock()
 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || RefreshPolicyForConfig(previousCfg) != RefreshPolicyForConfig(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
@@ -2371,7 +2381,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		result.quotaReceivedAt = receivedAt
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2409,7 +2420,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		// A passive observation made under another strategy supersedes the
 		// old replay buffer. Bootstrap from the updated snapshot on re-enable.
-		if !trackResets && auth.resets != nil && auth.Quota.ObservedAt.Equal(now) {
+		if !trackResets && auth.resets != nil && effect.quotaObserved {
 			auth.resets = nil
 		}
 		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
@@ -2473,6 +2484,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 }
 
 type credentialResultEffect struct {
+	quotaObserved               bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
@@ -3248,9 +3260,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	auth.UpdatedAt = now
 
 	if !result.SkipQuotaObservation {
-		auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, now, result.Success)
-		if modelState != nil {
-			modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, now, result.Success)
+		at := result.quotaReceivedAt
+		if at.IsZero() {
+			at = now
+		}
+		effect.quotaObserved = auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, result.Success)
+		if modelState != nil && modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, result.Success) {
+			effect.quotaObserved = true
 		}
 	}
 

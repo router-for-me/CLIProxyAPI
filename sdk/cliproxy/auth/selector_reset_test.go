@@ -402,6 +402,11 @@ func TestResetStrategySwitch(t *testing.T) {
 					t.Error("another model's response lost the bootstrapped quota")
 				}
 				report("one", "target", 100)
+				cfg.Codex.ModelLevelCooling, cfg.Claude.ModelLevelCooling = !scoped, !scoped
+				m.SetConfig(cfg)
+				if !blocked("one") || blocked("two") != scoped || blocked("") != scoped {
+					t.Error("cooling scope change kept stale quota windows")
+				}
 				m.SetSelector(&RoundRobinSelector{})
 				report("one", "target", 0)
 				m.SetSelector(&EarliestResetSelector{})
@@ -411,6 +416,26 @@ func TestResetStrategySwitch(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestResetPassiveReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(nil, &RoundRobinSelector{}, nil)
+		a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+		at := time.Now()
+		logging.SetResponseHeaders(ctx, resetHeaders(100, at.Add(time.Hour)))
+		time.Sleep(11 * time.Minute)
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: true})
+		m.SetSelector(&EarliestResetSelector{})
+		current, _ := m.GetByID(a.ID)
+		if choice := m.resetChoice(current, "gpt", time.Now()); !choice.blockedUntil.IsZero() || !choice.weekly {
+			t.Fatalf("stream completion shifted a relative deadline: %+v", choice)
+		}
+	})
 }
 
 func TestResetSharedPoolRecovery(t *testing.T) {
