@@ -41,7 +41,7 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 
 type quotaObservation struct {
 	success bool
-	events  []resetSample // Only for incremental quota updates in one response.
+	events  []resetSample // Native quota events from one response.
 }
 
 func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, observation quotaObservation) bool {

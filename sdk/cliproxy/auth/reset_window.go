@@ -326,7 +326,7 @@ func (b *resetBook) apply(s resetSample) {
 		}
 		// Keep a direct counter received after poll dispatch. The poll
 		// can still supply missing reset metadata for that window.
-		if !w.probeStarted.IsZero() && dst.probeStarted.IsZero() && dst.usedAt.After(w.probeStarted) {
+		if dst.newerThanProbe(w, dst.usedAt) {
 			continue
 		}
 		if w.Left != nil || w.allowed {
@@ -339,6 +339,10 @@ func (b *resetBook) apply(s resetSample) {
 			return w.policy < 0 && at.After(w.policyAt) && b.recovered(w, at)
 		})
 	}
+}
+
+func (w resetWindow) newerThanProbe(probe resetWindow, at time.Time) bool {
+	return !probe.probeStarted.IsZero() && w.probeStarted.IsZero() && at.After(probe.probeStarted)
 }
 
 func (w resetWindow) sameScope(x resetWindow) bool {
@@ -364,6 +368,11 @@ func (b *resetBook) recovered(w resetWindow, at time.Time) bool {
 // Bind the decision once to the windows that explain it. Later counters
 // have independent lifetimes. Only calendar corrections move these anchors.
 func (b *resetBook) applyPolicy(w resetWindow, at time.Time) {
+	if !w.probeStarted.IsZero() && slices.ContainsFunc(b.Windows, func(x resetWindow) bool {
+		return x.policy != 0 && x.sameScope(w) && x.newerThanProbe(w, x.policyAt)
+	}) {
+		return
+	}
 	b.Windows = slices.DeleteFunc(b.Windows, func(x resetWindow) bool { return x.policy != 0 && x.sameScope(w) })
 	w.policyAt = at
 	start, best := len(b.Windows), 3
