@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -66,7 +67,7 @@ func (e *GoogleUltraExecutor) PrepareRequest(req *http.Request, auth *cliproxyau
 	if req == nil {
 		return nil
 	}
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -100,7 +101,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return resp, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -200,7 +201,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -416,7 +417,7 @@ func (e *GoogleUltraExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Aut
 // Refresh renews the Google AI Ultra OAuth access token using the credential device-bound DPoP key
 // and persists any rotated DPoP nonce.
 func (e *GoogleUltraExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
-	if _, errCfg := googleultra.ResolveClientSettings(e.cfg); errCfg != nil {
+	if _, errCfg := googleultra.ResolveExecutionSettings(e.cfg); errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
 	if refreshed, handled, errHome := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {
@@ -426,101 +427,15 @@ func (e *GoogleUltraExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Au
 		return nil, statusErr{code: http.StatusInternalServerError, msg: "google-ultra executor: auth is nil"}
 	}
 
-	refreshToken := googleUltraRefreshToken(auth)
-	dpopCfg := googleultra.ExtractDPoPConfig(auth.Metadata)
-	if dpopCfg == nil {
-		if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil && ts.DPoP != nil {
-			dpopCfg = ts.DPoP
-		}
-	}
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, googleultra.TokenTimeout)
-	authSvc := googleultra.NewGoogleUltraAuth(e.cfg, httpClient)
-	if strings.TrimSpace(e.tokenURL) != "" {
-		authSvc.SetTokenURL(e.tokenURL)
-	}
-	tokenResp, errRefresh := authSvc.RefreshTokens(ctx, refreshToken, dpopCfg)
-	if errRefresh != nil {
-		return nil, errRefresh
-	}
-
-	updated := auth.Clone()
-	if updated.Metadata == nil {
-		updated.Metadata = make(map[string]any)
-	}
-	now := time.Now()
-	expiredAt := now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	nextRefreshToken := refreshToken
-	if tokenResp.RefreshToken != "" {
-		nextRefreshToken = tokenResp.RefreshToken
-	}
-
-	updated.Metadata["type"] = constant.GoogleUltra
-	updated.Metadata["access_token"] = tokenResp.AccessToken
-	updated.Metadata["refresh_token"] = nextRefreshToken
-	updated.Metadata["expires_in"] = tokenResp.ExpiresIn
-	updated.Metadata["timestamp"] = now.UnixMilli()
-	updated.Metadata["expired"] = expiredAt.Format(time.RFC3339)
-	updated.Metadata["last_refresh"] = now.Format(time.RFC3339)
-	if tokenResp.TokenType != "" {
-		updated.Metadata["token_type"] = tokenResp.TokenType
-	}
-	if tokenResp.Scope != "" {
-		updated.Metadata["scope"] = tokenResp.Scope
-	}
-	var refreshExpiresAt int64
-	if tokenResp.RefreshTokenExpiresIn > 0 {
-		refreshExpiresAt = now.Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).UnixMilli()
-		updated.Metadata["refresh_expires_at"] = refreshExpiresAt
-	}
-	nextDPoP := &googleultra.DPoPConfig{
-		JWK:   dpopCfg.JWK,
-		Nonce: strings.TrimSpace(tokenResp.DPoPNonce),
-	}
-	updated.Metadata["dpop"] = googleultra.DPoPToMetadataMap(nextDPoP)
-
-	if prevStorage, ok := updated.Storage.(*googleultra.GoogleUltraTokenStorage); ok && prevStorage != nil {
-		// Clone into a fresh storage instance so auth.Clone() never mutates the caller's snapshot.
-		nextStorage := *prevStorage
-		nextStorage.AccessToken = tokenResp.AccessToken
-		nextStorage.RefreshToken = nextRefreshToken
-		nextStorage.ExpiresIn = tokenResp.ExpiresIn
-		nextStorage.Timestamp = now.UnixMilli()
-		nextStorage.Expired = expiredAt.Format(time.RFC3339)
-		nextStorage.LastRefresh = now.Format(time.RFC3339)
-		if tokenResp.TokenType != "" {
-			nextStorage.TokenType = tokenResp.TokenType
-		}
-		if tokenResp.Scope != "" {
-			nextStorage.Scope = tokenResp.Scope
-		}
-		if refreshExpiresAt > 0 {
-			nextStorage.RefreshExpiresAt = refreshExpiresAt
-		}
-		nextStorage.DPoP = &googleultra.DPoPConfig{
-			JWK: &googleultra.DPoPJWK{
-				Kty: nextDPoP.JWK.Kty,
-				Crv: nextDPoP.JWK.Crv,
-				X:   nextDPoP.JWK.X,
-				Y:   nextDPoP.JWK.Y,
-				D:   nextDPoP.JWK.D,
-			},
-			Nonce: nextDPoP.Nonce,
-		}
-		nextStorage.SetMetadata(updated.Metadata)
-		updated.Storage = &nextStorage
-	}
-
-	updated.LastRefreshedAt = now
-	updated.UpdatedAt = now
-	return updated, nil
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, googleultra.TokenTimeout)
+	return sdkauth.RefreshGoogleUltra(ctx, e.cfg, auth, client, e.tokenURL)
 }
 
 func (e *GoogleUltraExecutor) prepareThoughtReplay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, targetName, endpointURL, accessToken string) *helps.GoogleUltraThoughtReplay {
 	if auth == nil {
 		return nil
 	}
-	credential := googleUltraRefreshToken(auth)
+	credential := sdkauth.GoogleUltraRefreshToken(auth)
 	if credential == "" {
 		credential = accessToken
 	}
@@ -638,21 +553,6 @@ func googleUltraAccessToken(auth *cliproxyauth.Auth) string {
 	}
 	if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil {
 		return strings.TrimSpace(ts.AccessToken)
-	}
-	return ""
-}
-
-func googleUltraRefreshToken(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Metadata != nil {
-		if token, ok := auth.Metadata["refresh_token"].(string); ok && strings.TrimSpace(token) != "" {
-			return strings.TrimSpace(token)
-		}
-	}
-	if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil {
-		return strings.TrimSpace(ts.RefreshToken)
 	}
 	return ""
 }

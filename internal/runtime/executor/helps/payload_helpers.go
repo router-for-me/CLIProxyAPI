@@ -713,10 +713,10 @@ func codexConfiguredPayloadIncompatibleWithAutoImageGenDoc(doc *ojson.Doc, root,
 		configuredModel = strings.TrimSpace(fallbackModel)
 	}
 	modelName := strings.TrimSpace(thinking.ParseSuffix(configuredModel).ModelName)
-	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
+	if CodexModelSkipsAutoImageGeneration(modelName) {
 		return true
 	}
-	if strings.HasSuffix(strings.ToLower(modelName), "spark") {
+	if CodexResponsesLiteRequestForAuthDoc(doc, modelName, auth, headers) {
 		return true
 	}
 	return CodexModelUsesResponsesLite(modelName) && CodexRequestHasReasoningForHostedImageDoc(doc, configuredModel)

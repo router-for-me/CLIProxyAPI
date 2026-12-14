@@ -286,6 +286,13 @@ func PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc *ojson.Doc, mod
 	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, false, summaryPrompt)
 }
 
+// PrepareCompactionSummaryPayloadWithToolsDocWithPrompt prepares doc in place
+// for non-stream summary generation while keeping top-level and input-level
+// tool declarations in their original order.
+func PrepareCompactionSummaryPayloadWithToolsDocWithPrompt(doc *ojson.Doc, modelName, summaryPrompt string) {
+	prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, true, summaryPrompt)
+}
+
 func prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc *ojson.Doc, modelName string, keepToolDeclarations bool, customPrompt string) {
 	if doc == nil || doc.Len() == 0 {
 		return
