@@ -88,22 +88,14 @@ func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice 
 	}
 	b := a.resets
 	if b == nil || a.Provider == "devin" && a.Quota.ObservedAt.After(b.Observed) {
-		var state *ModelState
-		if m.modelScopedResets(a.Provider) {
-			state = existingModelState(a, m.selectionModelKeyForAuth(a, route))
-			if state == nil {
-				return resetChoice{}
-			}
-		}
-		sample := a.passiveReset(state, now)
-		if len(sample.windows) == 0 {
-			return resetChoice{}
-		}
-		view := &resetBook{Observed: sample.at}
+		view := &resetBook{}
 		if b != nil {
 			view.verified = b.verified
 		}
-		view.apply(sample)
+		for _, seed := range m.resetSeeds(a, now) {
+			view.Observed = seed.at
+			view.apply(seed)
+		}
 		b = view
 	}
 	if now.Sub(b.Observed) >= resetFreshness {

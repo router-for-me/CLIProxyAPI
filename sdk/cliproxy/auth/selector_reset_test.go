@@ -312,6 +312,8 @@ func TestResetStrategySwitch(t *testing.T) {
 					h := resetHeaders(used, time.Now().Add(time.Hour))
 					if provider == "claude" {
 						h = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {fmt.Sprint(used / 100)}}
+					} else if model == "one" {
+						h.Set("X-Codex-Bengalfox-Primary-Used-Percent", fmt.Sprint(used))
 					}
 					logging.SetResponseHeaders(ctx, h)
 					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Model: model, Success: true})
@@ -321,12 +323,21 @@ func TestResetStrategySwitch(t *testing.T) {
 					return m.ResetBlocked(a, model, time.Now())
 				}
 				report("one", 100)
+				if scoped && provider == "codex" {
+					report("other", 0) // The account's latest snapshot no longer mentions Spark.
+				}
 				m.SetSelector(&EarliestResetSelector{})
 				wantBothBlocked := !scoped
 				if !blocked("one") || blocked("two") != wantBothBlocked {
 					t.Error("wrong quota scope after enabling")
 				}
+				if provider == "codex" && !blocked("gpt-spark") {
+					t.Error("missed shared Spark quota before its first request")
+				}
 				report("two", 0)
+				if provider == "codex" && !blocked("gpt-spark") {
+					t.Error("unrelated response cleared shared Spark quota")
+				}
 				if blocked("one") != scoped || blocked("two") {
 					t.Error("another model's response lost the bootstrapped quota")
 				}
@@ -334,7 +345,7 @@ func TestResetStrategySwitch(t *testing.T) {
 				m.SetSelector(&RoundRobinSelector{})
 				report("one", 0)
 				m.SetSelector(&EarliestResetSelector{})
-				if blocked("one") || blocked("two") {
+				if blocked("one") || blocked("two") || provider == "codex" && blocked("gpt-spark") {
 					t.Error("stale denial after re-enabling")
 				}
 			})
