@@ -84,6 +84,22 @@ func TestResetManagerSelection(t *testing.T) {
 		observe("codex", resetHeaders(20, now.Add(24*time.Hour)))
 		observe("claude", http.Header{"Anthropic-Ratelimit-Unified-7d-Reset": {now.Add(time.Hour).Format(time.RFC3339)}})
 		pick("claude", opts)
+		// A Fable-only rejection can report both shared windows as full but allowed.
+		observe("claude", http.Header{
+			"Anthropic-Ratelimit-Unified-Status":         {"rejected"},
+			"Anthropic-Ratelimit-Unified-Overage-Status": {"rejected"},
+			"Anthropic-Ratelimit-Unified-5h-Status":      {"allowed_warning"},
+			"Anthropic-Ratelimit-Unified-5h-Utilization": {"1.0"},
+			"Anthropic-Ratelimit-Unified-7d-Status":      {"allowed"},
+			"Anthropic-Ratelimit-Unified-7d-Utilization": {"1.0"},
+		})
+		pick("claude", opts)
+		current, _ := m.GetByID("claude")
+		for _, w := range current.resets.Windows {
+			if w.Left == nil || *w.Left != 0 {
+				t.Fatal("allowance changed the reported remaining fraction")
+			}
+		}
 		pick("codex", executor.Options{Metadata: map[string]any{executor.PinnedAuthMetadataKey: "codex"}})
 		observe("claude", http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}})
 		pick("codex", opts)
@@ -187,11 +203,42 @@ type resetProbeExecutor struct {
 }
 
 func (e *resetProbeExecutor) FetchResetHeaders(ctx context.Context, a *Auth) (http.Header, error) {
-
 	if e.calls.Add(1) == 1 {
 		<-ctx.Done()
 	}
 	return resetHeaders(100, time.Now().Add(time.Hour)), nil
+}
+
+func TestResetPollReceipt(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &resetProbeExecutor{}
+	e.calls.Store(1)
+	started := time.Now().Add(-11 * time.Minute)
+	m.mu.Lock()
+	m.auths[a.ID].verifyReset("verified", time.Now().Add(-time.Minute))
+	m.mu.Unlock()
+	before := time.Now()
+	m.fetchReset(t.Context(), a, e, nil, started)
+	got, _ := m.GetByID(a.ID)
+	if got.Quota.ObservedAt.Before(before) || got.resets == nil || !got.resets.Observed.Equal(got.Quota.ObservedAt) ||
+		!got.resets.choice("gpt", time.Now()).blockedUntil.Equal(got.Quota.ObservedAt.Add(10*time.Minute)) {
+		t.Error("poll backdated usage or its relative deadline")
+	}
+	if m.ResetBlocked(got, "verified", time.Now()) || !m.ResetBlocked(got, "gpt", time.Now()) {
+		t.Error("poll launched before verification used the wrong model scope")
+	}
+	if _, _, err = m.ResetQuota(t.Context(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.fetchReset(t.Context(), a, e, nil, started)
+	got, _ = m.GetByID(a.ID)
+	if m.ResetBlocked(got, "gpt", time.Now()) || !got.Quota.ObservedAt.IsZero() {
+		t.Fatal("poll launched before a manual reset republished quota")
+	}
 }
 
 func TestResetPollSingleFlight(t *testing.T) {
