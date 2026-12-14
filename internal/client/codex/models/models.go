@@ -10,8 +10,11 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
+
+const codexClientCatalogMaxBytes = 1 << 20
 
 type codexClientModelsPayload struct {
 	Models []map[string]any `json:"models"`
@@ -111,7 +114,35 @@ func MarshalCompact(payload any) ([]byte, error) {
 	if errEncode := encoder.Encode(payload); errEncode != nil {
 		return nil, errEncode
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	body := bytes.TrimRight(buf.Bytes(), "\n")
+	if len(body) < codexClientCatalogMaxBytes {
+		return body, nil
+	}
+	return deduplicateCodexCatalogBaseInstructions(body)
+}
+
+func deduplicateCodexCatalogBaseInstructions(body []byte) ([]byte, error) {
+	doc := ojson.NewDoc(body)
+	models := doc.Get("models")
+	if !models.IsArray() {
+		return body, nil
+	}
+	changed := false
+	for idx, entry := range models.Array() {
+		base := entry.Get("base_instructions")
+		tmpl := entry.Get("model_messages.instructions_template")
+		if base.Type != ojson.String || tmpl.Type != ojson.String || base.String() == "" || base.String() != tmpl.String() {
+			continue
+		}
+		if errSet := doc.Set("models."+strconv.Itoa(idx)+".base_instructions", ""); errSet != nil {
+			return nil, errSet
+		}
+		changed = true
+	}
+	if !changed {
+		return body, nil
+	}
+	return doc.Bytes(), nil
 }
 
 func buildCodexClientModels(models []map[string]any, providersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
@@ -1141,7 +1172,8 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 	}
 
 	levels := make([]any, 0, len(rawLevels))
-	allowedDefaults := make(map[string]struct{}, len(rawLevels))
+	preferred := normalizeCodexClientReasoningLevel(stringModelValue(entry, "default_reasoning_level"), clientVersion)
+	defaultLevel := ""
 	for _, rawLevelEntry := range rawLevels {
 		levelEntry, ok := rawLevelEntry.(map[string]any)
 		if !ok {
@@ -1162,32 +1194,21 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		clonedEntry := cloneCodexClientModelMap(levelEntry)
 		clonedEntry["effort"] = level
 		levels = append(levels, clonedEntry)
-		allowedDefaults[level] = struct{}{}
-	}
-
-	if len(levels) == 0 {
-		entry["supported_reasoning_levels"] = levels
-		delete(entry, "default_reasoning_level")
-		return
-	}
-
-	defaultLevel := normalizeCodexClientReasoningLevel(stringModelValue(entry, "default_reasoning_level"), clientVersion)
-	if _, ok := allowedDefaults[defaultLevel]; !ok || defaultLevel == "ultra" || defaultLevel == "persistent" {
-		defaultLevel = stringModelValue(levels[0].(map[string]any), "effort")
+		if level != "ultra" && level != "persistent" && (defaultLevel == "" || level == preferred) {
+			defaultLevel = level
+		}
 	}
 
 	entry["supported_reasoning_levels"] = levels
-	entry["default_reasoning_level"] = defaultLevel
+	if defaultLevel == "" {
+		delete(entry, "default_reasoning_level")
+	} else {
+		entry["default_reasoning_level"] = defaultLevel
+	}
 }
 
 func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) string {
 	level := strings.ToLower(strings.TrimSpace(rawLevel))
-	// Codex 0.177 introduced persistent_turn_budget in the model catalog.
-	if level == "persistent" {
-		if cmp, ok := compareDottedVersions(clientVersion, "0.177.0"); ok && cmp < 0 {
-			return ""
-		}
-	}
 	if !supportsExtendedReasoningLevels(clientVersion) {
 		if _, ok := codexClientLegacyAllowedReasoningLevels[level]; !ok {
 			return ""
@@ -1197,6 +1218,9 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 	if _, ok := codexClientAllowedReasoningLevels[level]; !ok {
 		return ""
 	}
+	if level == "persistent" && !supportsPersistentReasoningLevel(clientVersion) {
+		return ""
+	}
 	return level
 }
 
@@ -1204,11 +1228,19 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 // extended reasoning effort levels ("max" and "ultra"), which require Codex CLI >= 0.144.0.
 // If the version is empty or unparseable, it returns true to preserve modern features.
 func supportsExtendedReasoningLevels(clientVersion string) bool {
+	return codexClientVersionAtLeast(clientVersion, "0.144.0")
+}
+
+func supportsPersistentReasoningLevel(clientVersion string) bool {
+	return codexClientVersionAtLeast(clientVersion, "0.177.1")
+}
+
+func codexClientVersionAtLeast(clientVersion string, minimum string) bool {
 	clientVersion = strings.TrimSpace(clientVersion)
 	if clientVersion == "" {
 		return true
 	}
-	cmp, ok := compareDottedVersions(clientVersion, "0.144.0")
+	cmp, ok := compareDottedVersions(clientVersion, minimum)
 	if !ok {
 		return true
 	}
