@@ -438,6 +438,54 @@ func TestResetStrategySwitch(t *testing.T) {
 	}
 }
 
+func TestResetPartialReload(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Metadata: map[string]any{"account_id": "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(h http.Header) {
+		ctx := logging.WithResponseHeadersHolder(t.Context())
+		logging.SetResponseHeaders(ctx, h)
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "a", Success: true})
+	}
+	report(resetHeaders(100, time.Now().Add(time.Hour)))
+	report(http.Header{"X-Codex-Bengalfox-Primary-Used-Percent": {"10"}})
+	cfg := &config.Config{}
+	for _, scoped := range []bool{true, false, true} {
+		cfg.Codex.ModelLevelCooling = scoped
+		m.SetConfig(cfg)
+	}
+	current, _ := m.GetByID(a.ID)
+	if len(current.resets.history) != 2 {
+		t.Error("scope changes duplicated observations")
+	}
+	if !m.ResetBlocked(current, "a", time.Now()) || m.ResetBlocked(current, "b", time.Now()) {
+		t.Error("partial Spark update lost or widened the main quota on reload")
+	}
+}
+
+func TestResetPassiveReplacement(t *testing.T) {
+	m := NewManager(nil, &RoundRobinSelector{}, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Metadata: map[string]any{"account_id": "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: true})
+	current, _ := m.GetByID(a.ID)
+	current.Metadata["account_id"] = "second"
+	if _, err = m.Update(t.Context(), current); err != nil {
+		t.Fatal(err)
+	}
+	m.SetSelector(&EarliestResetSelector{})
+	current, _ = m.GetByID(a.ID)
+	if m.ResetBlocked(current, "gpt", time.Now()) {
+		t.Error("passive quota leaked across owners")
+	}
+}
+
 func TestResetPassiveReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := NewManager(nil, &RoundRobinSelector{}, nil)
@@ -462,6 +510,10 @@ func TestResetPassiveReceipt(t *testing.T) {
 		}
 		if choice := m.resetChoice(current, "gpt", time.Now()); !choice.blockedUntil.IsZero() || !choice.weekly {
 			t.Fatalf("stream completion shifted a relative deadline: %+v", choice)
+		}
+		time.Sleep(34 * time.Minute)
+		if m.resetChoice(current, "gpt", time.Now()).weekly {
+			t.Error("a Spark event extended the main quota freshness")
 		}
 	})
 }

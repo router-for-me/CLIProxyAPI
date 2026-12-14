@@ -34,6 +34,7 @@ type resetWindow struct {
 }
 
 type resetSample struct {
+	model   string // Original route, independent of the current cooling scope.
 	at      time.Time
 	windows []resetWindow
 	success bool
@@ -63,33 +64,6 @@ func (b *resetBook) pluginBaseline() *resetBook {
 	}
 	next.baseline = next.Windows
 	return next
-}
-
-// Resolve relative timers on the detached quota snapshot before another
-// pool's event can shift their origin. An explicit deadline wins on ties.
-func normalizeMergedResets(h http.Header, fields map[string]time.Time) {
-	for key, values := range h {
-		key = http.CanonicalHeaderKey(key)
-		prefix, ok := strings.CutSuffix(key, "-Reset-After-Seconds")
-		if !ok || len(values) == 0 || !strings.HasPrefix(prefix, "X-Codex-") {
-			continue
-		}
-		at := fields[key]
-		absolute := prefix + "-Reset-At"
-		if !at.After(fields[absolute]) && !parseDeadline(h.Get(absolute)).IsZero() {
-			continue
-		}
-		if deadline := relativeReset(strings.TrimSpace(values[len(values)-1]), at); !deadline.IsZero() {
-			h.Set(absolute, deadline.UTC().Format(time.RFC3339Nano))
-		}
-	}
-}
-
-func relativeReset(value string, at time.Time) time.Time {
-	if n, err := strconv.ParseInt(value, 10, 32); err == nil && n >= 0 && n <= 31*86400 {
-		return at.Add(time.Duration(n) * time.Second)
-	}
-	return time.Time{}
 }
 
 func parseDeadline(s string) time.Time {
@@ -158,8 +132,8 @@ func nativeWindows(provider string, signals map[string]string, at time.Time) []r
 				if n, err := strconv.ParseInt(signals[p+"Window-Minutes"], 10, 32); err == nil && n > 0 {
 					w.Period = n * 60
 				}
-				if w.Reset.IsZero() {
-					w.Reset = relativeReset(signals[p+"Reset-After-Seconds"], at)
+				if n, err := strconv.ParseInt(signals[p+"Reset-After-Seconds"], 10, 32); w.Reset.IsZero() && err == nil && n >= 0 && n <= 31*86400 {
+					w.Reset = at.Add(time.Duration(n) * time.Second)
 				}
 				if n, err := strconv.ParseFloat(signals[p+"Used-Percent"], 64); err == nil && n >= 0 && !math.IsInf(n, 0) {
 					w.Left = fraction(max(0, 1-n/100))

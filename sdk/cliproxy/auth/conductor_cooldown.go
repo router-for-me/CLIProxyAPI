@@ -2379,10 +2379,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		now = time.Now()
 		responseHeaders, receivedAt, fields := internallogging.GetResponseHeadersWithTime(ctx)
-		result.quotaReceivedAt = receivedAt
-		if auth.Provider == "codex" && fields != nil {
-			normalizeMergedResets(responseHeaders, fields)
-		}
+		result.quotaReceivedAt, result.quotaFieldTimes = receivedAt, fields
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -3265,8 +3262,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if at.IsZero() {
 			at = now
 		}
-		effect.quotaObserved = auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, result.Success)
-		if modelState != nil && modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, result.Success) {
+		observation := quotaObservation{success: result.Success, times: result.quotaFieldTimes}
+		effect.quotaObserved = auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
+		if modelState != nil && modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation) {
 			effect.quotaObserved = true
 		}
 	}

@@ -33,8 +33,7 @@ func (m *Manager) captureReset(ctx context.Context, a *Auth, model string) conte
 func captureReset(ctx context.Context, provider, model string) context.Context {
 	r := &resetAttempt{model: model, provider: provider, started: time.Now()}
 	ctx = context.WithValue(ctx, resetAttemptKey{}, r)
-	return logging.WithHeaderObserver(ctx, func(h http.Header) {
-		at := time.Now()
+	return logging.WithHeaderObserver(ctx, func(h http.Header, at time.Time) {
 		windows := nativeWindows(provider, collectQuotaSignals(provider, h), at)
 		if len(windows) > 0 {
 			r.mu.Lock()
@@ -56,48 +55,82 @@ func (s resetSample) scopeModel(model string) {
 	}
 }
 
-// Use the same freshness and manual reset boundaries for selection and the
-// first live update after switching strategies.
-func (a *Auth) passiveReset(state *ModelState, now time.Time) resetSample {
-	q, floor := &a.Quota, a.QuotaResetAt
-	if state != nil {
-		q, floor = &state.Quota, laterTime(floor, state.QuotaResetAt)
+// A combined websocket snapshot can contain counters and deadlines from
+// distinct events. Restore each event at its own receipt time.
+func nativeSamples(provider string, signals map[string]string, at time.Time, times map[string]time.Time) []resetSample {
+	if len(times) == 0 {
+		return []resetSample{{at: at, windows: nativeWindows(provider, signals, at)}}
 	}
-	at := q.ObservedAt
-	if !at.After(floor) || at.After(now) || now.Sub(at) >= resetFreshness {
-		return resetSample{}
+	events := make(map[time.Time]map[string]string)
+	for k, v := range signals {
+		t := times[k]
+		if t.IsZero() {
+			t = at
+		}
+		if events[t] == nil {
+			events[t] = make(map[string]string)
+		}
+		events[t][k] = v
 	}
-	return resetSample{at: at, windows: nativeWindows(a.Provider, q.Signals, at), success: q.observationSucceeded}
+	var out []resetSample
+	for t, fields := range events {
+		out = append(out, resetSample{at: t, windows: nativeWindows(provider, fields, t)})
+	}
+	return out
 }
 
-// A response for one model can also report shared pools such as Spark.
-// Fold the same snapshots in receipt order for selection and the first update.
 func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
-	if !modelScopedResets(m.runtimeConfigSnapshot(), a.Provider) {
-		sample := a.passiveReset(nil, now)
-		if len(sample.windows) == 0 {
-			return nil
-		}
-		return []resetSample{sample}
-	}
+	scoped := modelScopedResets(m.runtimeConfigSnapshot(), a.Provider)
 	var seeds []resetSample
-	for key, state := range a.ModelStates {
-		if state == nil {
-			continue
+	// A partial response may have replaced the passive snapshot. Prefer
+	// the retained events, including shared pools only observed by polling.
+	retained := map[time.Time]bool{}
+	if a.resets != nil && a.Provider != "devin" {
+		for _, s := range a.resets.history {
+			if now.Sub(s.at) >= resetFreshness || s.windows[0].plugin {
+				continue
+			}
+			s.windows = slices.Clone(s.windows)
+			switch {
+			case !scoped:
+				s.scopeModel("")
+			case s.model != "":
+				s.scopeModel(s.model)
+			default:
+				s.windows = slices.DeleteFunc(s.windows, func(w resetWindow) bool { return w.Pool == "" })
+				if len(s.windows) == 0 {
+					continue
+				}
+			}
+			retained[s.at] = true
+			seeds = append(seeds, s)
 		}
-		sample := a.passiveReset(state, now)
-		if len(sample.windows) == 0 {
-			continue
-		}
-		// OAuth state keys are already resolved. API-key states can still use the public route.
-		model := canonicalModelLookupKey(key)
-		if a.AuthKind() == AuthKindAPIKey {
-			model = m.resetModel(a, key)
-		}
-		sample.scopeModel(model)
-		seeds = append(seeds, sample)
 	}
-	slices.SortFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })
+	add := func(q *QuotaState, floor time.Time, model string) {
+		for _, s := range nativeSamples(a.Provider, q.Signals, q.ObservedAt, q.observation.times) {
+			if retained[s.at] || len(s.windows) == 0 || !s.at.After(floor) || s.at.After(now) || now.Sub(s.at) >= resetFreshness {
+				continue
+			}
+			s.success, s.model = q.observation.success, model
+			s.scopeModel(model)
+			seeds = append(seeds, s)
+		}
+	}
+	if !scoped {
+		add(&a.Quota, a.QuotaResetAt, "")
+	} else {
+		for key, state := range a.ModelStates {
+			if state == nil {
+				continue
+			}
+			model := canonicalModelLookupKey(key)
+			if a.AuthKind() == AuthKindAPIKey {
+				model = m.resetModel(a, key)
+			}
+			add(&state.Quota, laterTime(a.QuotaResetAt, state.QuotaResetAt), model)
+		}
+	}
+	slices.SortStableFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })
 	return seeds
 }
 
@@ -139,11 +172,13 @@ func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.He
 		attempt.samples = nil
 		attempt.mu.Unlock()
 	} else if len(h) > 0 {
-		at := r.quotaReceivedAt
-		samples = []resetSample{{at: at, windows: nativeWindows(a.Provider, collectQuotaSignals(a.Provider, h), at)}}
+		samples = nativeSamples(a.Provider, collectQuotaSignals(a.Provider, h), r.quotaReceivedAt, r.quotaFieldTimes)
 	}
 	scoped := !r.CredentialScope && modelScopedResets(m.runtimeConfigSnapshot(), a.Provider)
 	for _, sample := range samples {
+		if !r.CredentialScope {
+			sample.model = model
+		}
 		if scoped {
 			sample.scopeModel(model)
 		}

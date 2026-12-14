@@ -16,14 +16,16 @@ type headerObserverKey struct{}
 
 // WithHeaderObserver lets a consumer timestamp incremental metadata without
 // retaining entire responses. The observer must not modify the headers.
-func WithHeaderObserver(ctx context.Context, observe func(http.Header)) context.Context {
+func WithHeaderObserver(ctx context.Context, observe func(http.Header, time.Time)) context.Context {
 	return context.WithValue(ctx, headerObserverKey{}, observe)
 }
 
-func observeHeaders(ctx context.Context, h http.Header) {
-	if f, ok := ctx.Value(headerObserverKey{}).(func(http.Header)); ok {
-		f(h)
+func observeHeaders(ctx context.Context, h http.Header) time.Time {
+	at := time.Now()
+	if f, ok := ctx.Value(headerObserverKey{}).(func(http.Header, time.Time)); ok {
+		f(h, at)
 	}
+	return at
 }
 
 type clientRequestMetadataKey struct{}
@@ -138,12 +140,12 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
-	observeHeaders(ctx, headers)
+	receivedAt := observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
 	holder.fieldTimes = nil
-	holder.receivedAt = time.Now()
+	holder.receivedAt = receivedAt
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
@@ -156,7 +158,7 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
-	observeHeaders(ctx, headers)
+	receivedAt := observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	if holder.fieldTimes == nil {
@@ -165,7 +167,7 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 			holder.fieldTimes[http.CanonicalHeaderKey(key)] = holder.receivedAt
 		}
 	}
-	holder.receivedAt = time.Now()
+	holder.receivedAt = receivedAt
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
 	}
