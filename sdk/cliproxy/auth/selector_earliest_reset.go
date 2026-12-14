@@ -415,7 +415,7 @@ func routingBlockingWindows(snapshot *RoutingQuotaSnapshot, models ...string) []
 		return nil
 	}
 	explicit := func(w RoutingQuotaWindow) bool {
-		return !w.deniedAt.IsZero() || w.RemainingFraction != nil && *w.RemainingFraction == 0 && !w.observedAt.Before(w.windowStartedAt)
+		return !w.deniedAt.IsZero() || !w.explicitlyAllowed && w.RemainingFraction != nil && *w.RemainingFraction == 0 && !w.observedAt.Before(w.windowStartedAt)
 	}
 	windows := applicableRoutingWindows(snapshot, models...)
 	blocked := make([]RoutingQuotaWindow, 0, len(windows))

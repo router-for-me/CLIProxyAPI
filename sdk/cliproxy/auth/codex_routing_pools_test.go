@@ -8,6 +8,7 @@ import (
 	"time"
 
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func poolTestHeaders(prefix string, used int, reset time.Time) http.Header {
@@ -110,5 +111,92 @@ func TestRoutingPoolsAliasesDoNotEvictIndependentPool(t *testing.T) {
 	}
 	if len(q.routingPools) != 2 {
 		t.Fatalf("pool count=%d want 2 independent scopes", len(q.routingPools))
+	}
+}
+
+func TestCodexExplicitAllowOverridesFullUsageWindow(t *testing.T) {
+	type observation struct {
+		allowed      string
+		limitReached string
+	}
+	for _, tc := range []struct {
+		name         string
+		observations []observation
+		wantBlocked  bool
+	}{
+		{
+			name:         "allowed with full window",
+			observations: []observation{{allowed: "true", limitReached: "false"}},
+		},
+		{
+			name: "recovered from denial",
+			observations: []observation{
+				{allowed: "false", limitReached: "true"},
+				{allowed: "true", limitReached: "false"},
+			},
+		},
+		{
+			name:         "allowed limit flag",
+			observations: []observation{{limitReached: "false"}},
+		},
+		{
+			name:         "full window without policy status",
+			observations: []observation{{}},
+			wantBlocked:  true,
+		},
+		{
+			name:         "allowed false",
+			observations: []observation{{allowed: "false"}},
+			wantBlocked:  true,
+		},
+		{
+			name: "fresh denial after recovery",
+			observations: []observation{
+				{allowed: "true", limitReached: "false"},
+				{allowed: "false", limitReached: "true"},
+			},
+			wantBlocked: true,
+		},
+		{
+			name:         "conflicting policy status",
+			observations: []observation{{allowed: "true", limitReached: "true"}},
+			wantBlocked:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+			reset := now.Add(24 * time.Hour)
+			m := NewManager(nil, &EarliestResetSelector{}, nil)
+			a, err := m.Register(context.Background(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, observation := range tc.observations {
+				headers := poolTestHeaders("X-Codex-", 100, reset)
+				if observation.allowed != "" {
+					headers.Set("X-Codex-Allowed", observation.allowed)
+				}
+				if observation.limitReached != "" {
+					headers.Set("X-Codex-Limit-Reached", observation.limitReached)
+				}
+				m.applyRoutingQuota(a, headers, now.Add(time.Duration(i)*time.Second))
+			}
+			current, _ := m.GetByID(a.ID)
+			at := time.Now()
+			if got := routingQuotaExhausted(current, at, "gpt-6.1-sol"); got != tc.wantBlocked {
+				t.Fatalf("exhausted=%v want %v", got, tc.wantBlocked)
+			}
+			if got := routingQuotaRetryAt(context.Background(), current, at, "gpt-6.1-sol"); !got.IsZero() != tc.wantBlocked {
+				t.Fatalf("retry=%v want blocked reset=%v", got, tc.wantBlocked)
+			}
+			selected, errSelect := (&EarliestResetSelector{}).Pick(context.Background(), "codex", "gpt-6.1-sol", cliproxyexecutor.Options{}, []*Auth{current})
+			if tc.wantBlocked {
+				if errSelect == nil {
+					t.Fatalf("selection succeeded for blocked credential: %v", selected)
+				}
+			} else if errSelect != nil || selected == nil || selected.ID != current.ID {
+				t.Fatalf("selection got %v, err=%v, want auth %s", selected, errSelect, current.ID)
+			}
+		})
 	}
 }

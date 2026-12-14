@@ -39,6 +39,9 @@ type RoutingQuotaWindow struct {
 	windowStartedAt    time.Time
 	nativeWindow       bool
 	healthyStatus      bool
+	// explicitlyAllowed prevents a full usage window from becoming a blocker
+	// when the provider explicitly allows the credential to exceed that window.
+	explicitlyAllowed bool
 }
 
 // RoutingQuotaSnapshotFetcher lets any executor supply normalized quota windows.
@@ -414,7 +417,10 @@ func routingEvidenceWithinWindow(at, reset, competing time.Time) bool {
 
 func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 	snapshot := &RoutingQuotaSnapshot{ObservedAt: auth.Quota.ObservedAt}
-	snapshot.Denied = strings.EqualFold(quotaSignal(auth, pool+"Allowed"), "false") || strings.EqualFold(quotaSignal(auth, pool+"Limit-Reached"), "true")
+	allowed := quotaSignal(auth, pool+"Allowed")
+	limitReached := quotaSignal(auth, pool+"Limit-Reached")
+	snapshot.Denied = strings.EqualFold(allowed, "false") || strings.EqualFold(limitReached, "true")
+	explicitlyAllowed := !snapshot.Denied && (strings.EqualFold(allowed, "true") || strings.EqualFold(limitReached, "false"))
 	snapshot.deniedAt = routingQuotaComponentAt(auth.Quota, pool)
 	snapshot.denialBasis = auth.Quota.codexDenialBasis
 	if auth.Quota.poolObservedAt[pool+"Denial-Recovered"].After(snapshot.deniedAt) {
@@ -436,7 +442,7 @@ func codexRoutingSnapshot(auth *Auth, pool string) *RoutingQuotaSnapshot {
 		if period == 0 && remaining == nil && reset.IsZero() {
 			continue
 		}
-		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), evidenceHistory: routingQuotaWindowHistory(auth.Quota, prefix), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
+		snapshot.Windows = append(snapshot.Windows, RoutingQuotaWindow{Name: name, PeriodSeconds: period, ResetAt: reset, RemainingFraction: remaining, observedAt: routingQuotaWindowAt(auth.Quota, prefix), nativeWindow: true, explicitlyAllowed: explicitlyAllowed, resetObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Reset"), evidenceHistory: routingQuotaWindowHistory(auth.Quota, prefix), durationObservedAt: routingQuotaMetadataReceipt(auth.Quota, prefix, "Duration"), windowStartedAt: auth.Quota.poolObservedAt[prefix+"Window-Boundary"]})
 	}
 	return snapshot
 }
