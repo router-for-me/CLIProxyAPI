@@ -2410,7 +2410,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		// Once routing has observed an account, keep its independent pools in
 		// sync across strategy switches. Other accounts only keep passive data.
 		trackResets := resetEnabled(m.selector)
-		if !result.SkipQuotaObservation && !m.HomeEnabled() && (trackResets || auth.resets != nil) {
+		if !result.SkipQuotaObservation && !m.HomeEnabled() && (trackResets || auth.resets != nil || result.OperatorVerify) {
 			feedback := result
 			feedback.Model = modelKey
 			if !policy.FeedbackStale(auth, feedback, nil) {
