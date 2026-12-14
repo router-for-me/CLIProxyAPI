@@ -97,6 +97,12 @@ func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice 
 }
 
 func (b *resetBook) choice(model string, now time.Time) resetChoice {
+	return b.choiceSince(model, now, time.Time{})
+}
+
+// A successful verification supersedes probes launched before it began,
+// even when those probes finish during verification.
+func (b *resetBook) choiceSince(model string, now, started time.Time) resetChoice {
 	pool := ""
 	if poolName(model) == "spark" {
 		pool = "spark"
@@ -109,7 +115,7 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 	}
 	var out resetChoice
 	var allow time.Time
-	verified := b.verified[model]
+	verified := laterTime(b.verified[model], started)
 	applies := func(w resetWindow) bool {
 		return (w.plugin || w.Pool == pool) && (w.Model == "" || w.Model == model) &&
 			(w.Reset.IsZero() || w.Reset.After(now)) && (w.probeStarted.IsZero() || w.probeStarted.After(verified))
@@ -146,7 +152,6 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 			}
 			if until.After(now) {
 				out.blockedUntil = laterTime(out.blockedUntil, until)
-				out.deniedAt = laterTime(out.deniedAt, denied)
 			}
 		}
 	}

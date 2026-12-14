@@ -2416,7 +2416,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			feedback.Model = modelKey
 			if !policy.FeedbackStale(auth, feedback, nil) {
 				verifyModel, started = m.observeReset(ctx, auth, result, responseHeaders, now)
-				if trackResets && result.OperatorVerify && auth.resets != nil && auth.resets.choice(verifyModel, now).deniedAt.After(started) {
+				if trackResets && result.OperatorVerify && auth.resets != nil && auth.resets.choiceSince(verifyModel, now, started).blockedUntil.After(now) {
 					result.CompletedResponse = false
 				}
 			}

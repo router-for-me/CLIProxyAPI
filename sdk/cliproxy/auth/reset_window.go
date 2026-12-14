@@ -391,8 +391,8 @@ func latestWindowTime(w resetWindow) time.Time {
 }
 
 type resetChoice struct {
-	deadline, blockedUntil, deniedAt time.Time
-	weekly                           bool
+	deadline, blockedUntil time.Time
+	weekly                 bool
 }
 
 func (c resetChoice) compare(o resetChoice) int {
