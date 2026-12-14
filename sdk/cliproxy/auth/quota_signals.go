@@ -41,7 +41,7 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 
 type quotaObservation struct {
 	success bool
-	times   map[string]time.Time // Immutable, restricted to retained signals.
+	events  []resetSample // Only for incremental quota updates in one response.
 }
 
 func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, observation quotaObservation) bool {
@@ -63,13 +63,6 @@ func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header
 	}
 	q.Signals = next
 	q.ObservedAt = observedAt
-	if observation.times != nil {
-		times := make(map[string]time.Time, len(next))
-		for k := range next {
-			times[k] = observation.times[k]
-		}
-		observation.times = times
-	}
 	q.observation = observation
 	return true
 }

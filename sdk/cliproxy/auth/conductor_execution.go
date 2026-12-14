@@ -5099,7 +5099,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, errCtx
 	}
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
-	baseCtx = m.captureReset(baseCtx, auth, verifyModel)
+	baseCtx = captureReset(baseCtx, provider, canonicalModelLookupKey(verifyModel))
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
 

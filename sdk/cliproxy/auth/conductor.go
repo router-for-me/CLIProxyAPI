@@ -115,7 +115,7 @@ type Result struct {
 	// emitting a duplicate OnResult hook.
 	stateOnly       bool
 	quotaReceivedAt time.Time
-	quotaFieldTimes map[string]time.Time
+	quotaSamples    []resetSample
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,

@@ -16,6 +16,7 @@ const (
 	resetFreshness  = 45 * time.Minute
 	weekSeconds     = 7 * 24 * 3600
 	maxResetWindows = 128
+	maxResetSamples = 512
 )
 
 // Windows are immutable after publication. A receipt can contain just a
@@ -229,8 +230,8 @@ func (a *Auth) recordReset(s resetSample) {
 	}
 	// Keep a checkpoint so a busy account cannot accumulate unbounded
 	// history and replay still starts with the correct partial counters.
-	if len(next.history) >= 512 {
-		start = max(start, 256)
+	if len(next.history) >= maxResetSamples {
+		start = max(start, maxResetSamples/2)
 	}
 	if start > 0 {
 		base := resetBook{Windows: slices.Clone(next.baseline), verified: next.verified}
