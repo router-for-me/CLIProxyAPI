@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -311,6 +312,56 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
 		if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
 			t.Fatalf("completeAntigravityLogin = (%v, %v), want a licence verification error", record, errLogin)
+		}
+	})
+}
+
+// A login that names no account type verifies a consumer project. Saving it
+// over a stored enterprise credential would keep the enterprise route for a
+// project whose licence was never checked, so the save is refused.
+func TestSaveAntigravityLoginRefusesConsumerProjectOverEnterpriseCredential(t *testing.T) {
+	const subject = "10001"
+	token := &antigravity.TokenResponse{AccessToken: "new-access", RefreshToken: "new-refresh", ExpiresIn: 3600}
+	stored := func() *coreauth.Auth {
+		return BuildAntigravityLoginAuth(token, "admin@acme.example", subject, antigravity.LoginProject{
+			ID: "acme-gemini-prod", PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise,
+		})
+	}
+	save := func(t *testing.T, project antigravity.LoginProject) (*antigravityLoginTestStore, error) {
+		t.Helper()
+		store := &antigravityLoginTestStore{previous: stored()}
+		record := BuildAntigravityLoginAuth(token, "admin@acme.example", subject, project)
+		_, _, errSave := NewManager(store).saveAntigravityLogin(t.Context(), &config.Config{AuthDir: t.TempDir()}, record, "")
+		return store, errSave
+	}
+
+	t.Run("unspecified mode is refused", func(t *testing.T) {
+		store, errSave := save(t, antigravity.LoginProject{ID: "consumer-project"})
+		if !errors.Is(errSave, ErrAntigravityEnterpriseLoginRequired) {
+			t.Fatalf("save error = %v, want ErrAntigravityEnterpriseLoginRequired", errSave)
+		}
+		if store.saved != nil {
+			t.Fatal("a refused login must not replace the stored enterprise credential")
+		}
+	})
+
+	t.Run("explicit consumer mode replaces the route", func(t *testing.T) {
+		store, errSave := save(t, antigravity.LoginProject{ID: "consumer-project", AuthMode: antigravity.AuthModePersonalConsumer})
+		if errSave != nil || store.saved == nil {
+			t.Fatalf("save error = %v, saved = %v", errSave, store.saved != nil)
+		}
+		if mode, project := store.saved.Metadata["auth_mode"], store.saved.Metadata["project_id"]; mode != antigravity.AuthModePersonalConsumer || project != "consumer-project" {
+			t.Fatalf("saved (auth_mode, project_id) = (%v, %v), want the verified consumer route", mode, project)
+		}
+	})
+
+	t.Run("enterprise mode keeps the verified project", func(t *testing.T) {
+		store, errSave := save(t, antigravity.LoginProject{ID: "other-licensed-project", PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise})
+		if errSave != nil || store.saved == nil {
+			t.Fatalf("save error = %v, saved = %v", errSave, store.saved != nil)
+		}
+		if mode, project := store.saved.Metadata["auth_mode"], store.saved.Metadata["project_id"]; mode != antigravity.AuthModeBusinessLicensedEnterprise || project != "other-licensed-project" {
+			t.Fatalf("saved (auth_mode, project_id) = (%v, %v), want the newly verified enterprise project", mode, project)
 		}
 	})
 }

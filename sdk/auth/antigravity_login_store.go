@@ -19,6 +19,12 @@ import (
 // cannot be safely reused without explicit targeted recovery.
 var ErrAntigravityLoginRecovery = errors.New("antigravity: existing credential identity is ambiguous or cannot be verified; use explicit credential recovery")
 
+// ErrAntigravityEnterpriseLoginRequired indicates that a login which named no
+// account type verified a consumer project for an account whose stored
+// credential is an enterprise subscription. Saving it would keep the enterprise
+// route but point it at a project whose licence was never checked.
+var ErrAntigravityEnterpriseLoginRequired = errors.New("antigravity: this account is stored as an enterprise subscription; sign in again with the enterprise auth mode and its project")
+
 var (
 	antigravityLoginSaveMu      sync.Mutex
 	errAntigravityLoginRecovery = ErrAntigravityLoginRecovery
@@ -260,6 +266,12 @@ func prepareAntigravityLoginSaveWithConfig(ctx context.Context, store coreauth.S
 			if _, ok := value.(bool); !ok {
 				return ctx, errAntigravityLoginRecovery
 			}
+		}
+		// The merge below restores the stored auth_mode when the login named
+		// none. For an enterprise credential that would route the consumer
+		// project this login verified to Business AICode.
+		if metadataStringValue(record.Metadata, "auth_mode") == "" && coreauth.IsAntigravityEnterpriseAuth(previous) {
+			return ctx, ErrAntigravityEnterpriseLoginRequired
 		}
 		record.ID, record.FileName = previous.ID, previous.FileName
 		if record.FileName == "" {

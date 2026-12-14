@@ -974,8 +974,7 @@ func antigravityCapabilityKeyForRouteWithAICode(auth *coreauth.Auth, endpoint, p
 		return baseKey
 	}
 	aicodeBaseURL, explicit := resolveAntigravityAICodeProbeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
-	return fmt.Sprintf("%s|aicode=%s|%q|%t|%q", baseKey, aicodeMode, aicodeBaseURL, explicit, quotaProject)
+	return fmt.Sprintf("%s|aicode=%s|%q|%t|%q", baseKey, aicodeMode, aicodeBaseURL, explicit, coreauth.AntigravityAICodeRouteResource(auth))
 }
 
 func antigravityCapabilityKeyForRoute(auth *coreauth.Auth, endpoint, proxy, userAgent string) string {
@@ -993,8 +992,7 @@ func antigravityCapabilityRouteFingerprintWithAICode(auth *coreauth.Auth, proxyU
 		return sdkauth.AntigravityCapabilityRouteFingerprint(proxyURL, userAgent)
 	}
 	aicodeBaseURL, explicit := resolveAntigravityAICodeProbeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
-	return sdkauth.AntigravityCapabilityRouteFingerprint(fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxyURL, aicodeMode, aicodeBaseURL, explicit, quotaProject), userAgent)
+	return sdkauth.AntigravityCapabilityRouteFingerprint(fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxyURL, aicodeMode, aicodeBaseURL, explicit, coreauth.AntigravityAICodeRouteResource(auth)), userAgent)
 }
 
 func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCapabilityHints {
@@ -2331,6 +2329,28 @@ func antigravityAutoSelectsAICode(cfg *sdkauth.AICodeConfigResponse) bool {
 	return jetski || migrate || preprod
 }
 
+// antigravityBusinessProbeLicenses reads the licences of a Business AICode
+// credential and returns them with the tier its catalog request must send. The
+// live tier of the credential's project outranks the tier stored at login, and
+// an operator's tier attribute outranks both. Other hosts, and a failed lookup,
+// keep the stored tier and return no licences.
+func antigravityBusinessProbeLicenses(
+	ctx context.Context,
+	auth *coreauth.Auth,
+	req sdkauth.AICodeProbeRequest,
+	fetch func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error),
+) (*sdkauth.AICodeLicensesResponse, string) {
+	if !helps.IsAntigravityBusinessAICodeHost(req.BaseURL) {
+		return nil, req.UserTier
+	}
+	licenses, status, errFetch := fetch(ctx, req)
+	if errFetch != nil || status != sdkauth.AntigravityProbeStatusSuccess || licenses == nil {
+		log.Debugf("antigravity aicode probe: licence lookup before fetchConfig failed (%v); using the stored tier: %v", status, errFetch)
+		return nil, req.UserTier
+	}
+	return licenses, helps.AntigravityAICodeUserTierWithSelection(auth, coreauth.AntigravityModelSelection{AICodeUserTier: licenses.PrimaryUserTier()})
+}
+
 func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, mode, proxyURL, userAgent string) (*sdkauth.AICodeConfigResponse, *sdkauth.AICodeLicensesResponse, string, antigravityAICodeProbeOutcome, antigravityAICodeLicenseOutcome) {
 	if auth == nil || auth.AuthKind() == coreauth.AuthKindAPIKey || skipAntigravityAICodeProbeForTOS(auth, cfg) {
 		return nil, nil, "", antigravityAICodeProbeSkipped, antigravityAICodeLicenseNotAttempted
@@ -2413,6 +2433,12 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 			return antigravityAICodeProbeTransientError
 		}
 	}
+
+	// Business AICode requires the licence tier on fetchConfig. Read the licence
+	// first, so a tier that changed since the login does not deny the catalog
+	// with no way to discover the new one.
+	businessLicenses, liveTier := antigravityBusinessProbeLicenses(ctx, auth, probeReq, sdkauth.FetchAICodeLicenses)
+	probeReq.UserTier = liveTier
 
 	retried401 := false
 	refreshTokenOn401 := func(failedToken string, flags map[string]bool) (retried bool, failureOutcome antigravityAICodeProbeOutcome) {
@@ -2507,7 +2533,11 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	licenseOutcome := antigravityAICodeLicenseNotAttempted
 	fetchLicensesFlag, _ := cfgResp.BoolFlag(antigravityAICodeFlagUseFetchLicenses)
 	if mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || (fetchLicensesFlag && antigravityAutoSelectsAICode(cfgResp)) {
-		licResp, licStatus, errLic := sdkauth.FetchAICodeLicenses(ctx, probeReq)
+		// A Business probe already read the licence it sent the tier of.
+		licResp, licStatus, errLic := businessLicenses, sdkauth.AntigravityProbeStatusSuccess, error(nil)
+		if licResp == nil {
+			licResp, licStatus, errLic = sdkauth.FetchAICodeLicenses(ctx, probeReq)
+		}
 		if (errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil) &&
 			licStatus == sdkauth.AntigravityProbeStatusUnauthorized {
 			retried, failureOutcome := refreshTokenOn401(probeReq.AccessToken, cfgResp.BoolFlags)

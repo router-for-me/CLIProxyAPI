@@ -32,6 +32,20 @@ func IsAntigravityEnterpriseAuth(auth *Auth) bool {
 	return strings.EqualFold(AntigravityAuthMode(auth), antigravity.AuthModeBusinessLicensedEnterprise)
 }
 
+// AntigravityAICodeRouteResource identifies the AICode resource a credential's
+// catalog and inference requests address, for cache and snapshot route
+// identity. Business AICode binds the licence location in the request path, so
+// a location change is a route change there. Every other host is identified by
+// the quota project alone, which leaves its existing identities unchanged.
+func AntigravityAICodeRouteResource(auth *Auth) string {
+	project := ResolveAntigravityAICodeQuotaProject(auth)
+	base, _ := resolveAntigravityExplicitAICodeBaseURL(auth)
+	if !antigravity.IsBusinessAICodeBaseURL(base) {
+		return project
+	}
+	return project + "/locations/" + AntigravityLicenseLocation(auth)
+}
+
 // AntigravityLicenseLocation returns the location of the credential's enterprise
 // licence from attributes first, then metadata, defaulting to the global
 // location. Business AICode binds it in the request path.

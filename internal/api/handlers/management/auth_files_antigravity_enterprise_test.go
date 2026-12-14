@@ -399,6 +399,47 @@ func TestAntigravityEnterpriseUntargetedReloginReplacesStaleQuotaProject(t *test
 	assertEnterpriseQuotaProject(t, manager, filePath, fileName, "new-project")
 }
 
+// An untargeted login that names no account type keeps the enterprise mode of
+// the credential already stored for the account, so it must verify the licence
+// for the stored project instead of onboarding a consumer project.
+func TestAntigravityUntargetedLoginWithoutModeKeepsStoredEnterpriseProject(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+
+	if status := startAntigravityEnterpriseLogin(t, router, authDir,
+		`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"acme-gemini-prod"}`, "first-code"); status.Status != "ok" {
+		t.Fatalf("enterprise login status = %#v, want ok", status)
+	}
+	fileName := "antigravity-" + antigravity.LoginAccountBinding("10001") + ".json"
+	filePath := filepath.Join(authDir, fileName)
+
+	// Consumer onboarding now fails, proving the second login never runs it.
+	stub.mu.Lock()
+	stub.projectErr = errors.New("consumer onboarding must not run")
+	stub.gotRefresh, stub.gotProjectID = "", ""
+	stub.mu.Unlock()
+
+	if status := startAntigravityEnterpriseLogin(t, router, authDir, `{"provider":"antigravity"}`, "second-code"); status.Status != "ok" {
+		t.Fatalf("untargeted re-login status = %#v, want ok", status)
+	}
+	stub.mu.Lock()
+	consumerCalls, gotRefresh, gotProjectID := stub.consumerCalls, stub.gotRefresh, stub.gotProjectID
+	stub.mu.Unlock()
+	if consumerCalls != 0 {
+		t.Fatalf("consumer onboarding ran %d times, want 0", consumerCalls)
+	}
+	if gotRefresh != "ag-refresh-second-code" || gotProjectID != "acme-gemini-prod" {
+		t.Fatalf("licence check got (refresh=%q, project=%q), want the new refresh token and the stored project", gotRefresh, gotProjectID)
+	}
+	stored := readAuthFileJSON(t, filePath)
+	if mode, project := stored["auth_mode"], stored["project_id"]; mode != antigravity.AuthModeBusinessLicensedEnterprise || project != "acme-gemini-prod" {
+		t.Fatalf("stored (auth_mode, project_id) = (%v, %v), want the verified enterprise route", mode, project)
+	}
+	if registered, ok := manager.GetByID(fileName); !ok || coreauth.ResolveAntigravityAICodeQuotaProject(registered) != "acme-gemini-prod" {
+		t.Fatalf("registered credential does not resolve to the verified enterprise project")
+	}
+}
+
 // An untargeted login learns which credential it replaces only after sign-in.
 // A conflicting quota_project attribute on that credential fails the session.
 func TestAntigravityEnterpriseUntargetedLoginRejectsConflictingQuotaProjectAttribute(t *testing.T) {

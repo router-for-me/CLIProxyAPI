@@ -120,3 +120,42 @@ func TestAntigravityLicenseLocationReadsAttributesBeforeMetadata(t *testing.T) {
 		t.Fatalf("AntigravityLicenseLocation = %q, want %q for an unsafe value", got, antigravity.DefaultBusinessLicenseLocation)
 	}
 }
+
+// Business AICode binds the licence location in the request path. A persisted
+// catalog of one location must not be accepted for another, while credentials
+// on other hosts keep the identity they had before the location existed.
+func TestAntigravityRouteIdentityIncludesBusinessLicenseLocation(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const mode = config.AntigravityAICodeEndpointModeV1Alpha
+	enterprise := func(location string) *Auth {
+		return &Auth{Provider: "antigravity", Metadata: map[string]any{
+			"auth_mode":        antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id":       "acme-gemini-prod",
+			"license_location": location,
+		}}
+	}
+	consumer := func(location string) *Auth {
+		return &Auth{Provider: "antigravity", Metadata: map[string]any{"project_id": "consumer-proj-1", "license_location": location}}
+	}
+
+	if got, want := AntigravityAICodeRouteResource(enterprise("Europe")), "acme-gemini-prod/locations/europe"; got != want {
+		t.Fatalf("enterprise route resource = %q, want %q", got, want)
+	}
+	if got, want := AntigravityAICodeRouteResource(enterprise("")), "acme-gemini-prod/locations/global"; got != want {
+		t.Fatalf("enterprise route resource without a location = %q, want %q", got, want)
+	}
+	if got := AntigravityAICodeRouteResource(consumer("europe")); got != "consumer-proj-1" {
+		t.Fatalf("consumer route resource = %q, want the bare quota project", got)
+	}
+
+	if AntigravitySnapshotRouteFingerprintForMode(enterprise("global"), mode) == AntigravitySnapshotRouteFingerprintForMode(enterprise("europe"), mode) {
+		t.Fatal("snapshot route fingerprint is the same for two licence locations")
+	}
+	if AntigravitySnapshotRouteFingerprintForMode(enterprise(""), mode) != AntigravitySnapshotRouteFingerprintForMode(enterprise("global"), mode) {
+		t.Fatal("an unset licence location must identify the global route")
+	}
+	if AntigravitySnapshotRouteFingerprintForMode(consumer(""), mode) != AntigravitySnapshotRouteFingerprintForMode(consumer("europe"), mode) {
+		t.Fatal("a licence location must not change the route identity of a consumer credential")
+	}
+}

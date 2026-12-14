@@ -608,6 +608,9 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
 				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
 			}
+			if errors.Is(errSave, sdkAuth.ErrAntigravityEnterpriseLoginRequired) {
+				sessionErr = fmt.Sprintf("%s: this account is stored as an enterprise subscription; sign in again with auth_mode business_licensed_enterprise and its project_id", failSaveMessage)
+			}
 			FailOAuthSessionCommit(state, sessionErr)
 			return "", false
 		}
@@ -1079,6 +1082,30 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	c.JSON(200, respPayload)
 }
 
+// inheritStoredAntigravityEnterpriseLogin gives an untargeted login that named
+// no account type the enterprise mode and project of the credential already
+// stored for the signed-in account, as a targeted re-login does. Without it the
+// login would verify a consumer project while the save keeps the stored
+// enterprise route.
+func (h *Handler) inheritStoredAntigravityEnterpriseLogin(opts antigravityLoginOptions, subject string) antigravityLoginOptions {
+	if opts.authMode != "" || h == nil || h.authManager == nil {
+		return opts
+	}
+	id := sdkAuth.AntigravityLoginCredentialID(subject)
+	if id == "" {
+		return opts
+	}
+	existing, ok := h.authManager.GetByID(id)
+	if !ok || existing == nil || !strings.EqualFold(strings.TrimSpace(existing.Provider), "antigravity") || !coreauth.IsAntigravityEnterpriseAuth(existing) {
+		return opts
+	}
+	projectID := antigravity.NormalizeQuotaProjectID(coreauth.ResolveAntigravityAICodeQuotaProject(existing))
+	if !antigravity.ValidLoginProjectID(projectID) {
+		return opts
+	}
+	return antigravityLoginOptions{authMode: antigravity.AuthModeBusinessLicensedEnterprise, projectID: projectID}
+}
+
 func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string, opts antigravityLoginOptions) {
 	service, ok := authSvc.(antigravityLoginOAuthService)
 	if !ok {
@@ -1091,6 +1118,7 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Failed to verify Google account identity")
 		return
 	}
+	opts = h.inheritStoredAntigravityEnterpriseLogin(opts, subject)
 	var project antigravity.LoginProject
 	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
 		enterpriseSvc, okEnterprise := authSvc.(antigravityEnterpriseLoginOAuthService)

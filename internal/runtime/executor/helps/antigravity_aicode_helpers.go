@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"unicode"
 
@@ -374,5 +375,12 @@ func AntigravityAICodeCacheKey(auth *cliproxyauth.Auth, sigGrantIdentity string)
 	if identity == "" {
 		identity = "anon"
 	}
-	return fmt.Sprintf("%s|%s|epoch:%d", identity, bindingScope, auth.RegistrationEpoch)
+	key := fmt.Sprintf("%s|%s|epoch:%d", identity, bindingScope, auth.RegistrationEpoch)
+	// Tokens, scope cooldowns and exchange guards recorded for one token scope
+	// must not gate another: a credential switched to Business AICode needs
+	// cloud-platform, and a denial of the AICode scope says nothing about it.
+	if _, business := ResolveAntigravityAICodeBaseURLForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth); business {
+		key = antigravity.AICodeTokenFlightKey(key, antigravity.AICodeTokenScope(true))
+	}
+	return key
 }

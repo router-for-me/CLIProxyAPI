@@ -499,6 +499,16 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	return record, nil
 }
 
+// AntigravityLoginCredentialID returns the ID a login stores the credential of
+// the Google account subject under, or "" when the subject is unusable.
+func AntigravityLoginCredentialID(subject string) string {
+	binding := antigravity.LoginAccountBinding(subject)
+	if binding == "" {
+		return ""
+	}
+	return "antigravity-" + binding + ".json"
+}
+
 // BuildAntigravityLoginAuth builds a credential using an already verified Google account.
 func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject string, project antigravity.LoginProject) *coreauth.Auth {
 	binding := antigravity.LoginAccountBinding(subject)
@@ -510,7 +520,7 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	if record == nil {
 		return nil
 	}
-	record.FileName = "antigravity-" + binding + ".json"
+	record.FileName = AntigravityLoginCredentialID(subject)
 	record.ID = record.FileName
 	record.Label = "antigravity"
 	record.Metadata[antigravity.LoginAccountBindingKey] = binding

@@ -1,6 +1,8 @@
 package cliproxy
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -8,8 +10,10 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // Business AICode rejects a token limited to the AICode scope, so the catalog
@@ -102,4 +106,121 @@ func TestAcquireAntigravityAICodeAccessTokenIgnoresTokenCachedForAnotherScope(t 
 	if cached, _, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", antigravity.BusinessAICodeScope); cached != "minted-for-route" || len(requestedScopes) != 1 {
 		t.Fatalf("second business acquire = %q after %d mints, want the cached business token", cached, len(requestedScopes))
 	}
+}
+
+// Business fetchConfig requires the licence tier. The probe reads the licence
+// first so a tier that changed after login does not deny the catalog.
+func TestAntigravityBusinessProbeLicensesUseLiveTier(t *testing.T) {
+	enterprise := func(attrs map[string]string) *coreauth.Auth {
+		return &coreauth.Auth{Provider: "antigravity", Attributes: attrs, Metadata: map[string]any{
+			"auth_mode":  antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id": "acme-gemini-prod",
+			"paid_tier":  "tier-at-login",
+		}}
+	}
+	request := func(baseURL string) sdkauth.AICodeProbeRequest {
+		return sdkauth.AICodeProbeRequest{BaseURL: baseURL, QuotaProject: "acme-gemini-prod", UserTier: "tier-at-login"}
+	}
+	live := &sdkauth.AICodeLicensesResponse{Licenses: []sdkauth.AICodeLicense{{ProjectID: "acme-gemini-prod", UserTier: "tier-after-change"}}}
+	fetchLive := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
+		return live, sdkauth.AntigravityProbeStatusSuccess, nil
+	}
+
+	licenses, tier := antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.BusinessAICodeAPIEndpoint), fetchLive)
+	if licenses != live || tier != "tier-after-change" {
+		t.Fatalf("business probe = (%v, %q), want the live licences and tier-after-change", licenses, tier)
+	}
+
+	// An operator's tier attribute still outranks the live licence.
+	pinned := enterprise(map[string]string{"paid_tier": "tier-pinned"})
+	if _, tier = antigravityBusinessProbeLicenses(t.Context(), pinned, request(antigravity.BusinessAICodeAPIEndpoint), fetchLive); tier != "tier-pinned" {
+		t.Fatalf("tier with an operator attribute = %q, want tier-pinned", tier)
+	}
+
+	// A failed lookup keeps the stored tier and lets fetchConfig report its own error.
+	fetchDenied := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
+		return nil, sdkauth.AntigravityProbeStatusForbidden, errors.New("denied")
+	}
+	if licenses, tier = antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.BusinessAICodeAPIEndpoint), fetchDenied); licenses != nil || tier != "tier-at-login" {
+		t.Fatalf("failed lookup = (%v, %q), want no licences and the stored tier", licenses, tier)
+	}
+
+	// Consumer hosts never spend a licence request before fetchConfig.
+	fetchUnexpected := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
+		t.Fatal("licences fetched before fetchConfig on a consumer host")
+		return nil, sdkauth.AntigravityProbeStatusTransientError, nil
+	}
+	if licenses, tier = antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.AICodeAPIEndpoint), fetchUnexpected); licenses != nil || tier != "tier-at-login" {
+		t.Fatalf("consumer host = (%v, %q), want no licences and the stored tier", licenses, tier)
+	}
+}
+
+// Business AICode binds the licence location in the request path, so a catalog
+// cached or in flight for one location must not be accepted for another.
+func TestAntigravityCapabilityRouteIdentityIncludesBusinessLicenseLocation(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const mode = internalconfig.AntigravityAICodeEndpointModeV1Alpha
+	enterprise := func(location string) *coreauth.Auth {
+		return &coreauth.Auth{ID: "enterprise-location", Provider: "antigravity", Metadata: map[string]any{
+			"auth_mode":        antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id":       "acme-gemini-prod",
+			"refresh_token":    "rt-location",
+			"license_location": location,
+		}}
+	}
+	key := func(auth *coreauth.Auth) string {
+		return antigravityCapabilityKeyForRouteWithAICode(auth, "https://endpoint.example", "direct", "antigravity/2.36.0", mode)
+	}
+	fingerprint := func(auth *coreauth.Auth) string {
+		return antigravityCapabilityRouteFingerprintWithAICode(auth, "direct", "antigravity/2.36.0", mode)
+	}
+	if key(enterprise("global")) == key(enterprise("europe")) {
+		t.Fatal("capability key is the same for two licence locations")
+	}
+	if fingerprint(enterprise("global")) == fingerprint(enterprise("europe")) {
+		t.Fatal("capability route fingerprint is the same for two licence locations")
+	}
+	if antigravitySnapshotRouteFingerprint(enterprise("global"), mode) == antigravitySnapshotRouteFingerprint(enterprise("europe"), mode) {
+		t.Fatal("snapshot route fingerprint is the same for two licence locations")
+	}
+	// An unset location is the global location, not a third route.
+	if key(enterprise("")) != key(enterprise("global")) || fingerprint(enterprise("")) != fingerprint(enterprise("global")) {
+		t.Fatal("an unset licence location must identify the global route")
+	}
+}
+
+// A denial of the consumer AICode scope must not block the cloud-platform token
+// of the same credential once it routes to Business AICode.
+func TestAntigravityAICodeProbeCredentialKeyPartitionsBusinessScope(t *testing.T) {
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	resetAntigravityAICodeProbeCaches()
+	t.Cleanup(resetAntigravityAICodeProbeCaches)
+
+	credential := func(mode string) *coreauth.Auth {
+		meta := map[string]any{"refresh_token": "rt-shared", "project_id": "acme-gemini-prod"}
+		if mode != "" {
+			meta["auth_mode"] = mode
+		}
+		return &coreauth.Auth{ID: "route-switch", Provider: "antigravity", RegistrationEpoch: 3, Metadata: meta}
+	}
+	consumerKey := antigravityAICodeProbeCredentialKey(credential(""), "rt-shared")
+	businessKey := antigravityAICodeProbeCredentialKey(credential(antigravity.AuthModeBusinessLicensedEnterprise), "rt-shared")
+	if consumerKey == "" || businessKey == "" || consumerKey == businessKey {
+		t.Fatalf("keys = (%q, %q), want two distinct non-empty keys", consumerKey, businessKey)
+	}
+
+	now := antigravityNowFunc()
+	markAntigravityAICodeScopeInsufficient(consumerKey, now)
+	if !isAntigravityAICodeScopeCooldown(consumerKey, now) {
+		t.Fatal("consumer scope denial did not start its cooldown")
+	}
+	if isAntigravityAICodeScopeCooldown(businessKey, now) {
+		t.Fatal("consumer scope denial started the Business scope cooldown")
+	}
+	guard, cooldownActive := helps.BeginAntigravityAICodeTokenExchange(businessKey, now)
+	if cooldownActive {
+		t.Fatal("Business token exchange was blocked by the consumer scope cooldown")
+	}
+	guard.Finish()
 }

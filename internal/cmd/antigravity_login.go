@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,6 +33,10 @@ func DoAntigravityLogin(cfg *config.Config, options *LoginOptions) {
 	manager := newAuthManager()
 
 	_, savedPath, err := manager.Login(context.Background(), "antigravity", cfg, authOpts)
+	if errors.Is(err, sdkAuth.ErrAntigravityEnterpriseLoginRequired) {
+		log.Errorf("Antigravity authentication failed: %v (pass -antigravity-auth-mode %s and -antigravity-project-id)", err, antigravity.AuthModeBusinessLicensedEnterprise)
+		return
+	}
 	if err != nil {
 		log.Errorf("Antigravity authentication failed: %v", err)
 		return

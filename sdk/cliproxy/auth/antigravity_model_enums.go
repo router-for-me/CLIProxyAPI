@@ -1051,7 +1051,7 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 		if base == "" {
 			base = antigravity.AICodeAPIEndpoint
 		}
-		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, ResolveAntigravityAICodeQuotaProject(auth))
+		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, AntigravityAICodeRouteResource(auth))
 		endpoint = base
 	}
 	return AntigravityCatalogRouteFingerprint(proxy, ua), endpoint
@@ -1076,8 +1076,8 @@ func AntigravitySnapshotRouteFingerprintForMode(auth *Auth, aicodeMode string) s
 		return fmt.Sprintf("%x", sum)
 	}
 	explicitBase, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeQuotaProjectForSnapshot(auth)
-	sum := sha256.Sum256([]byte(fmt.Sprintf("mode=%q|base=%q|explicit=%t|quota=%q", mode, explicitBase, explicit, quotaProject)))
+	routeResource := AntigravityAICodeRouteResource(auth)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("mode=%q|base=%q|explicit=%t|quota=%q", mode, explicitBase, explicit, routeResource)))
 	return fmt.Sprintf("%x", sum)
 }
 
