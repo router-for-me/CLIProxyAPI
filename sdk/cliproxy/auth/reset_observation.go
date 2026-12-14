@@ -59,20 +59,38 @@ func (s resetSample) scopeModel(model string) {
 	}
 }
 
-// Bootstrap once, before the first live observation replaces the passive
-// per-model view. A poll or response for B must not evict A's fresh quota.
+// Use the same freshness and manual reset boundaries for selection and the
+// first live update after switching strategies.
+func (a *Auth) passiveReset(state *ModelState, now time.Time) resetSample {
+	q, floor := &a.Quota, a.QuotaResetAt
+	if state != nil {
+		q, floor = &state.Quota, laterTime(floor, state.QuotaResetAt)
+	}
+	at := q.ObservedAt
+	if !at.After(floor) || at.After(now) || now.Sub(at) >= resetFreshness {
+		return resetSample{}
+	}
+	return resetSample{at: at, windows: nativeWindows(a.Provider, q.Signals, at)}
+}
+
 func (m *Manager) recordReset(a *Auth, s resetSample) {
-	if a.resets == nil && m.modelScopedResets(a.Provider) {
+	if a.resets != nil {
+		a.recordReset(s)
+		return
+	}
+	now := time.Now()
+	if !m.modelScopedResets(a.Provider) {
+		a.recordReset(a.passiveReset(nil, now))
+	} else {
 		var seeds []resetSample
 		for key, state := range a.ModelStates {
-			if state == nil || state.Quota.ObservedAt.IsZero() {
+			if state == nil {
 				continue
 			}
-			q := &state.Quota
-			if s.at.Sub(q.ObservedAt) >= resetFreshness {
+			sample := a.passiveReset(state, now)
+			if len(sample.windows) == 0 {
 				continue
 			}
-			sample := resetSample{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)}
 			sample.scopeModel(m.resetModel(a, key))
 			seeds = append(seeds, sample)
 		}
