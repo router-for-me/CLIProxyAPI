@@ -85,18 +85,7 @@ func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice 
 	if m != nil && a.Provider == "devin" && m.devinModelLevelCoolingEnabled() {
 		return resetChoice{}
 	}
-	b := a.resets
-	if b == nil || a.Provider == "devin" && a.Quota.ObservedAt.After(b.Observed) {
-		view := &resetBook{}
-		if b != nil {
-			view.verified = b.verified
-		}
-		for _, seed := range m.resetSeeds(a, now) {
-			view.Observed = seed.at
-			view.apply(seed)
-		}
-		b = view
-	}
+	b := m.resetSnapshot(a, now)
 	if now.Sub(b.Observed) >= resetFreshness {
 		return resetChoice{}
 	}

@@ -40,16 +40,20 @@ type resetSample struct {
 }
 
 type resetBook struct {
-	Observed time.Time     `json:"observed_at"`
-	Windows  []resetWindow `json:"windows,omitempty"`
-	history  []resetSample
-	baseline []resetWindow
-	floor    time.Time
-	verified map[string]time.Time
+	Observed   time.Time     `json:"observed_at"`
+	Windows    []resetWindow `json:"windows,omitempty"`
+	history    []resetSample
+	baseline   []resetWindow
+	floor      time.Time // Manual reset or change of owner.
+	checkpoint time.Time // Applies only to this replay history.
+	verified   map[string]time.Time
 }
 
 // A native scope change must not drop the independent plugin snapshot.
 func (b *resetBook) pluginBaseline() *resetBook {
+	if b == nil {
+		return &resetBook{}
+	}
 	next := &resetBook{verified: b.verified, floor: b.floor}
 	for _, w := range b.Windows {
 		if w.plugin {
@@ -241,7 +245,7 @@ func (a *Auth) recordReset(s resetSample) {
 	if a.resets != nil {
 		next = *a.resets
 	}
-	if !s.at.After(next.floor) || s.at.Before(next.Observed.Add(-2*resetFreshness)) {
+	if !s.at.After(laterTime(next.floor, next.checkpoint)) || s.at.Before(next.Observed.Add(-2*resetFreshness)) {
 		return
 	}
 	next.Observed = laterTime(next.Observed, s.at)
@@ -260,9 +264,9 @@ func (a *Auth) recordReset(s resetSample) {
 			base.apply(frame)
 		}
 		next.baseline = base.Windows
-		next.floor = next.history[start-1].at
+		next.checkpoint = next.history[start-1].at
 		next.history = next.history[start:]
-		if !s.at.After(next.floor) {
+		if !s.at.After(next.checkpoint) {
 			return
 		}
 	}

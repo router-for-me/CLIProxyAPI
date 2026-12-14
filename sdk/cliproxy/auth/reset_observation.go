@@ -101,12 +101,26 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 	return seeds
 }
 
-func (m *Manager) recordReset(a *Auth, s resetSample) {
-	if a.resets == nil {
-		for _, seed := range m.resetSeeds(a, time.Now()) {
-			a.recordReset(seed)
-		}
+// A plugin snapshot or verification alone does not mean passive native
+// observations have been loaded. Use the same view for reads and writes.
+func (m *Manager) resetSnapshot(a *Auth, now time.Time) *resetBook {
+	b := a.resets
+	if b != nil && len(b.history) > 0 && !(a.Provider == "devin" && a.Quota.ObservedAt.After(b.Observed)) {
+		return b
 	}
+	return m.rebuildResets(a, now)
+}
+
+func (m *Manager) rebuildResets(a *Auth, now time.Time) *resetBook {
+	view := Auth{resets: a.resets.pluginBaseline()}
+	for _, seed := range m.resetSeeds(a, now) {
+		view.recordReset(seed)
+	}
+	return view.resets
+}
+
+func (m *Manager) recordReset(a *Auth, s resetSample) {
+	a.resets = m.resetSnapshot(a, time.Now())
 	a.recordReset(s)
 }
 
