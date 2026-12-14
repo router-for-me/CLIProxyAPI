@@ -283,8 +283,11 @@ func TestResetPluginWindows(t *testing.T) {
 	snapshot := func(at time.Time, buckets ...pluginapi.QuotaBucket) {
 		a.recordReset(resetSample{at: at, windows: pluginWindows(pluginapi.QuotaFetchResponse{Groups: []pluginapi.QuotaGroup{{Buckets: buckets}}})})
 	}
-	weekly := pluginapi.QuotaBucket{Window: "weekly", RemainingFraction: 0.2}
+	weekly := pluginapi.QuotaBucket{Window: "weekly", RemainingFraction: 0.2, ResetTime: now.Add(time.Hour).Format(time.RFC3339)}
 	snapshot(now.Add(time.Second), pluginapi.QuotaBucket{Window: "5h"}, weekly)
+	if spark := a.resets.choice("muse-spark-1.3", now.Add(time.Second)); spark.blockedUntil.IsZero() || !spark.weekly {
+		t.Errorf("Spark-named plugin route lost its account quota: %+v", spark)
+	}
 	snapshot(now.Add(time.Minute), weekly, pluginapi.QuotaBucket{Window: "5h", RemainingFraction: 0.5})
 	if len(a.resets.Windows) != 2 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
 		t.Fatal("reordered snapshot retained an exhausted plugin window")
