@@ -1213,6 +1213,7 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
+		UnavailableModelIDs:                          hints.unavailableModelIDs,
 		WebSearchModelIDs:                            persistedAntigravityWebSearchModelIDs(hints),
 		ThinkingWebSearch:                            persistedAntigravityThinkingWebSearch(hints),
 		DeprecatedModelReroutes:                      hints.deprecatedModelReroutes,
@@ -1244,6 +1245,7 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	}
 	return antigravityModelCapabilityHints{
 		ModelIDs:                                     hints.ModelIDs,
+		unavailableModelIDs:                          hints.UnavailableModelIDs,
 		WebSearchModelIDs:                            hints.WebSearchModelIDs,
 		thinkingGroupWebSearch:                       maps.Clone(hints.ThinkingWebSearch),
 		explicitThinkingWebSearch:                    persistedDisabledThinkingWebSearch(hints.ThinkingWebSearch),
@@ -1901,7 +1903,38 @@ func convertCoreTieredModelConfigToSDK(cfg *coreauth.AntigravityTieredModelConfi
 }
 
 func buildCoreModelCatalogCapabilities(hints antigravityModelCapabilityHints) *coreauth.AntigravityModelCatalogCapabilities {
-	if len(hints.adaptiveThinkingModelIDs) == 0 &&
+	var catalogModelIDs map[string]struct{}
+	if len(hints.ModelIDs) > 0 {
+		enumIDs := make(map[string]struct{}, len(hints.modelEnums))
+		for id, enum := range hints.modelEnums {
+			if strings.TrimSpace(enum) != "" {
+				if norm := normalizeAntigravityFetchedModelID(id); norm != "" {
+					enumIDs[norm] = struct{}{}
+				}
+			}
+		}
+		for id := range hints.ModelIDs {
+			norm := normalizeAntigravityFetchedModelID(id)
+			if norm == "" {
+				continue
+			}
+			if _, hasEnum := enumIDs[norm]; hasEnum {
+				continue
+			}
+			if _, denied := hints.unavailableModelIDs[norm]; denied {
+				continue
+			}
+			if _, _, isGeminiVariant := antigravitycatalog.BareGeminiFamilyID(norm); !isGeminiVariant && !antigravitycatalog.IsBareGeminiFamilyID(norm) {
+				continue
+			}
+			if catalogModelIDs == nil {
+				catalogModelIDs = make(map[string]struct{})
+			}
+			catalogModelIDs[norm] = struct{}{}
+		}
+	}
+	if len(catalogModelIDs) == 0 &&
+		len(hints.adaptiveThinkingModelIDs) == 0 &&
 		len(hints.thoughtCirculationModelIDs) == 0 &&
 		len(hints.deferredToolLoadingModelIDs) == 0 &&
 		len(hints.midConversationDeveloperInstructionsModelIDs) == 0 &&
@@ -1910,6 +1943,7 @@ func buildCoreModelCatalogCapabilities(hints antigravityModelCapabilityHints) *c
 		return nil
 	}
 	return &coreauth.AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              catalogModelIDs,
 		AdaptiveThinkingModelIDs:                     maps.Clone(hints.adaptiveThinkingModelIDs),
 		ThoughtCirculationModelIDs:                   maps.Clone(hints.thoughtCirculationModelIDs),
 		DeferredToolLoadingModelIDs:                  maps.Clone(hints.deferredToolLoadingModelIDs),
@@ -3203,6 +3237,252 @@ func synthesizeAntigravityDeprecatedModelInfos(models, staticModels []*ModelInfo
 	return models
 }
 
+type antigravityBareGeminiFamilyCandidate struct {
+	base         *ModelInfo
+	basePriority int
+	levels       map[string]struct{}
+}
+
+var antigravityVariantDisplaySuffixes = [...]string{
+	" (Minimal)",
+	" (Low)",
+	" (Medium)",
+	" (High)",
+	" (XHigh)",
+	" (Extra High)",
+	" (Max)",
+	" (Tiered)",
+}
+
+func stripAntigravityVariantDisplaySuffix(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, suffix := range antigravityVariantDisplaySuffixes {
+		if strings.HasSuffix(lower, strings.ToLower(suffix)) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(suffix)])
+		}
+	}
+	return trimmed
+}
+
+// synthesizeAntigravityBareGeminiFamilyModels publishes bare Gemini family IDs
+// (for example "gemini-4-neon" from "gemini-4-neon-low|medium|high|xhigh", or
+// "gemini-3.8-flash" from "gemini-3.8-flash-tiered") so Gemini-API clients such
+// as agy that strip effort suffixes and send thinkingConfig.thinkingLevel can
+// route natively without manual oauth.model-alias entries.
+func explicitOAuthAliasTargets(cfg *config.Config, provider, authKind string, attributes map[string]string) map[string]struct{} {
+	channel := coreauth.OAuthModelAliasChannel(provider, authKind)
+	if channel == "" {
+		return nil
+	}
+	aliases := oauthModelAliasesForAuth(cfg, channel, attributes)
+	if len(aliases) == 0 {
+		return nil
+	}
+	var reserved map[string]struct{}
+	for _, entry := range aliases {
+		alias := normalizeAntigravityFetchedModelID(entry.Alias)
+		name := normalizeAntigravityFetchedModelID(entry.Name)
+		if alias == "" || alias == name {
+			continue
+		}
+		if reserved == nil {
+			reserved = make(map[string]struct{}, len(aliases))
+		}
+		reserved[alias] = struct{}{}
+	}
+	return reserved
+}
+
+func synthesizeAntigravityBareGeminiFamilyModels(models []*ModelInfo, hints antigravityModelCapabilityHints, excluded []string, reservedAliases map[string]struct{}) []*ModelInfo {
+	// Only synthesize bare Gemini families when the account has an authoritative
+	// catalog (live or persisted); without hints.ModelIDs runtime selection has
+	// no credential snapshot to resolve bare IDs to concrete variants.
+	if len(hints.ModelIDs) == 0 {
+		return models
+	}
+	existing := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		if m != nil {
+			if norm := normalizeAntigravityFetchedModelID(m.ID); norm != "" {
+				existing[norm] = struct{}{}
+			}
+		}
+	}
+	var normalizedGroups map[string]map[string]int
+	if len(hints.thinkingGroups) > 0 {
+		normalizedGroups = make(map[string]map[string]int, len(hints.thinkingGroups))
+		for group, levels := range hints.thinkingGroups {
+			normGroup := normalizeAntigravityFetchedModelID(group)
+			if normGroup == "" {
+				continue
+			}
+			normLevels := normalizedGroups[normGroup]
+			if normLevels == nil {
+				normLevels = make(map[string]int, len(levels))
+				normalizedGroups[normGroup] = normLevels
+			}
+			for lvl, limit := range levels {
+				normLevels[strings.ToLower(strings.TrimSpace(lvl))] = limit
+			}
+		}
+	}
+	families := make(map[string]*antigravityBareGeminiFamilyCandidate)
+	addCandidate := func(normID string, base *ModelInfo) {
+		family, variant, ok := antigravitycatalog.BareGeminiFamilyID(normID)
+		if !ok {
+			return
+		}
+		if _, alreadyPresent := existing[family]; alreadyPresent {
+			return
+		}
+		if _, reserved := reservedAliases[family]; reserved {
+			return
+		}
+		if _, blocked := hints.unavailableModelIDs[family]; blocked {
+			return
+		}
+		if coreauth.AntigravityModelExcluded(family, excluded) {
+			return
+		}
+		if groupLevels, hasGroup := normalizedGroups[family]; hasGroup {
+			// Mirror runtime ThinkingGroups eligibility: undeclared or zero-limit
+			// members cannot serve as bare-family switch targets.
+			if limit, listed := groupLevels[variant]; !listed || limit <= 0 {
+				return
+			}
+		}
+		priority := antigravitycatalog.BareGeminiVariantPriority(variant)
+		if priority < 0 {
+			return
+		}
+		cand := families[family]
+		if cand == nil {
+			cand = &antigravityBareGeminiFamilyCandidate{
+				base:         base,
+				basePriority: priority,
+			}
+			families[family] = cand
+		} else if priority < cand.basePriority {
+			cand.base = base
+			cand.basePriority = priority
+		}
+		if variant != "tiered" {
+			if cand.levels == nil {
+				cand.levels = make(map[string]struct{})
+			}
+			cand.levels[variant] = struct{}{}
+		}
+	}
+	for _, m := range models {
+		if m == nil {
+			continue
+		}
+		normID := normalizeAntigravityFetchedModelID(m.ID)
+		if normID == "" {
+			continue
+		}
+		// Only synthesize bare families from variants genuinely present in the
+		// account catalog, never from synthetic deprecated-reroute aliases.
+		if _, present := hints.ModelIDs[normID]; !present {
+			continue
+		}
+		addCandidate(normID, m)
+	}
+	// On persisted cold-start (no live catalog descriptors yet), dynamic suffixed
+	// Gemini IDs may only exist in hints.ModelIDs. Synthesize minimal family models
+	// so registration matches persisted runtime resolution.
+	if len(hints.catalogModels) == 0 && len(hints.ModelIDs) > 0 {
+		groupWebSearch := resolvedAntigravityThinkingGroupWebSearch(hints)
+		explicitWS := resolvedAntigravityExplicitThinkingWebSearch(hints)
+		for _, id := range slices.Sorted(maps.Keys(hints.ModelIDs)) {
+			normID := normalizeAntigravityFetchedModelID(id)
+			if normID == "" {
+				continue
+			}
+			if _, alreadyModel := existing[normID]; alreadyModel {
+				continue
+			}
+			if _, denied := hints.unavailableModelIDs[normID]; denied || coreauth.AntigravityModelExcluded(normID, excluded) {
+				continue
+			}
+			if _, _, ok := antigravitycatalog.BareGeminiFamilyID(normID); !ok {
+				continue
+			}
+			placeholder := &ModelInfo{
+				ID:          normID,
+				Name:        normID,
+				Object:      "model",
+				Type:        "antigravity",
+				OwnedBy:     "antigravity",
+				DisplayName: normID,
+			}
+			ws := false
+			if explicit, hasExplicit := explicitWS[normID]; hasExplicit {
+				ws = explicit
+			} else if _, hasWS := hints.WebSearchModelIDs[normID]; hasWS {
+				ws = true
+			} else if inherited, hasGroup := groupWebSearch[normID]; hasGroup {
+				ws = inherited
+			} else if registry.AntigravityStaticModelOrVariantSupportsWebSearch(normID) {
+				ws = true
+			}
+			if ws {
+				placeholder.SupportsWebSearch = true
+				placeholder.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+			}
+			addCandidate(normID, placeholder)
+		}
+	}
+	if len(families) == 0 {
+		return models
+	}
+	levelOrder := antigravitycatalog.CanonicalThinkingLevelOrder()
+	for _, family := range slices.Sorted(maps.Keys(families)) {
+		cand := families[family]
+		if cand == nil || cand.base == nil {
+			continue
+		}
+		created := cloneAntigravityModelInfo(cand.base)
+		created.ID = family
+		created.Name = family
+		created.SourceModelID = ""
+		created.MetadataModelID = ""
+		created.OAuthAlias = ""
+		created.OAuthAliasSource = ""
+		if strings.EqualFold(strings.TrimSpace(created.DisplayName), strings.TrimSpace(cand.base.ID)) {
+			created.DisplayName = family
+		} else if displayName := stripAntigravityVariantDisplaySuffix(created.DisplayName); displayName != "" {
+			created.DisplayName = displayName
+		} else {
+			created.DisplayName = family
+		}
+		if strings.EqualFold(strings.TrimSpace(created.Description), strings.TrimSpace(cand.base.ID)) {
+			created.Description = family
+		} else if desc := stripAntigravityVariantDisplaySuffix(created.Description); desc != "" {
+			created.Description = desc
+		}
+		if len(cand.levels) > 0 {
+			orderedLevels := make([]string, 0, len(cand.levels))
+			for _, lvl := range levelOrder {
+				if _, has := cand.levels[lvl]; has {
+					orderedLevels = append(orderedLevels, lvl)
+				}
+			}
+			if created.Thinking == nil {
+				created.Thinking = &registry.ThinkingSupport{Levels: orderedLevels}
+			} else {
+				created.Thinking.Levels = orderedLevels
+			}
+		}
+		models = append(models, created)
+	}
+	return models
+}
+
 func filterAntigravityModels(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
 	if hints.ModelIDs == nil {
 		return models
@@ -3246,13 +3526,16 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	candidates = addAntigravityCatalogModelInfos(candidates, hints, nil, business)
 	candidates = synthesizeAntigravityDeprecatedModelInfos(candidates, staticModels, hints)
 	candidates = applyAntigravityFetchedModelCapabilities(candidates, hints)
+	candidates = synthesizeAntigravityBareGeminiFamilyModels(candidates, hints, nil, nil)
 	candidates = appendDistinctModels(candidates, s.pluginModelsForProvider("antigravity"))
 	candidates = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), candidates)
 
+	reservedAliases := explicitOAuthAliasTargets(cfg, "antigravity", auth.AuthKind(), auth.Attributes)
 	models := addAntigravityCatalogModelInfos(baseModels, hints, excluded, business)
 	models = synthesizeAntigravityDeprecatedModelInfos(models, staticModels, hints, excluded...)
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
 	models = applyExcludedModels(models, excluded)
+	models = synthesizeAntigravityBareGeminiFamilyModels(models, hints, excluded, reservedAliases)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)

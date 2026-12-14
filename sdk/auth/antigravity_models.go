@@ -978,6 +978,22 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 	value := map[string]any{
 		"model_ids": modelItems,
 	}
+	if len(hints.UnavailableModelIDs) > 0 {
+		unavailableIDs := make([]string, 0, len(hints.UnavailableModelIDs))
+		for id := range hints.UnavailableModelIDs {
+			if normalized := NormalizeAntigravityModelID(id); normalized != "" {
+				unavailableIDs = append(unavailableIDs, normalized)
+			}
+		}
+		slices.Sort(unavailableIDs)
+		if len(unavailableIDs) > 0 {
+			unavailableItems := make([]any, len(unavailableIDs))
+			for i, id := range unavailableIDs {
+				unavailableItems[i] = id
+			}
+			value["unavailable_model_ids"] = unavailableItems
+		}
+	}
 	if project = strings.TrimSpace(project); project != "" {
 		value["project_id"] = project
 	}
@@ -1196,6 +1212,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 			thinkingWebSearch = nil
 		}
 	}
+	unavailableModelIDs := parsePersistedOptionalAntigravityModelSet(rawMap, "unavailableModelIds", "unavailable_model_ids")
 	deprecatedReroutes := parsePersistedAntigravityStringMap(rawMap["deprecated_model_reroutes"], true)
 	deprecatedEnums := parsePersistedAntigravityStringMap(rawMap["deprecated_model_enums"], false)
 	adaptiveThinking := parsePersistedOptionalAntigravityModelSet(rawMap, "adaptiveThinkingModelIds", "adaptive_thinking_model_ids")
@@ -1221,6 +1238,7 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	persistedAICodeCatalogEndpoint, _ := rawMap["aicode_catalog_endpoint"].(string)
 	return AntigravityModelCapabilityHints{
 		ModelIDs:                                     modelIDs,
+		UnavailableModelIDs:                          unavailableModelIDs,
 		WebSearchModelIDs:                            webSearchModels,
 		ThinkingWebSearch:                            thinkingWebSearch,
 		DeprecatedModelReroutes:                      deprecatedReroutes,
