@@ -40,8 +40,10 @@ func RunLegacyImport(ctx context.Context, s *Store, sqlitePath string) (err erro
 	if s == nil {
 		return ErrClosed
 	}
+	s.repriceMu.Lock()
 	s.mu.Lock()
 	locked, jobStarted := true, false
+	transitionReleased := false
 	defer func() {
 		if !locked {
 			s.mu.Lock()
@@ -52,6 +54,12 @@ func RunLegacyImport(ctx context.Context, s *Store, sqlitePath string) (err erro
 			err = errors.Join(err, s.db.SetJob(context.WithoutCancel(ctx), c4bLegacyJob, "failed", err.Error()))
 		}
 		s.mu.Unlock()
+		if transitionReleased {
+			s.repriceMu.Lock()
+			s.repriceMu.Unlock()
+		} else {
+			s.repriceMu.Unlock()
+		}
 	}()
 	if s.db == nil {
 		return ErrClosed
@@ -68,6 +76,10 @@ func RunLegacyImport(ctx context.Context, s *Store, sqlitePath string) (err erro
 	}
 	jobStarted = true
 	s.historyImporting = true
+	s.mu.Unlock()
+	locked = false
+	transitionReleased = true
+	s.repriceMu.Unlock()
 	progress := c4bLegacyProgress{Tables: map[string]bool{}, Counts: map[string]int64{}, SessionSince: time.Now().UTC().UnixNano()}
 	controls, err := s.loadControl(ctx, "retention")
 	if err != nil {
@@ -112,9 +124,6 @@ func RunLegacyImport(ctx context.Context, s *Store, sqlitePath string) (err erro
 		return fmt.Errorf("legacy analytics database is unreadable: %w", err)
 	}
 	defer func() { _ = source.Close() }()
-	// Reading and migrating the private SQLite source does not hold up CH intake.
-	s.mu.Unlock()
-	locked = false
 	var version int
 	if err = source.QueryRowContext(ctx, "SELECT coalesce(max(version),0) FROM schema_migrations").Scan(&version); err != nil {
 		return fmt.Errorf("legacy analytics database is unreadable: %w", err)
