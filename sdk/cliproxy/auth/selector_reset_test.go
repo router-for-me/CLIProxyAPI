@@ -272,6 +272,12 @@ func TestResetPollReceipt(t *testing.T) {
 	if !direct.resets.choice("gpt", now.Add(time.Second)).blockedUntil.Equal(now.Add(time.Minute)) {
 		t.Error("old poll replaced a newer direct deadline")
 	}
+	corrected := now.Add(20 * time.Minute)
+	direct.recordReset(resetSample{at: now.Add(3 * time.Second), windows: []resetWindow{{Name: "Primary", Reset: corrected}}})
+	direct.recordReset(resetSample{at: now.Add(4 * time.Second), windows: []resetWindow{{Name: "Primary", Left: fraction(0), probeStarted: now.Add(2 * time.Second), Reset: now.Add(10 * time.Minute)}}})
+	if !direct.resets.choice("gpt", now.Add(5*time.Second)).blockedUntil.Equal(corrected) {
+		t.Error("poll rewound a newer calendar correction")
+	}
 }
 
 func TestResetPollSingleFlight(t *testing.T) {
@@ -774,6 +780,7 @@ func TestResetCheckpoint(t *testing.T) {
 	now := time.Now().Add(-11 * time.Minute)
 	a := &Auth{}
 	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "weekly", Period: weekSeconds, Reset: now.Add(time.Hour)}}})
+	a.recordReset(resetSample{at: now, model: "quiet", windows: []resetWindow{{Name: "Primary", Model: "quiet", Left: fraction(0), Reset: now.Add(time.Hour)}}})
 	for i := 1; i <= 600; i++ {
 		a.recordReset(resetSample{at: now.Add(time.Duration(i) * time.Second), windows: []resetWindow{{Name: "weekly", Left: fraction(0.5)}}})
 	}
@@ -786,6 +793,10 @@ func TestResetCheckpoint(t *testing.T) {
 	if a.resets.choice("late", time.Now()).blockedUntil.IsZero() || !a.resets.choice("", time.Now()).blockedUntil.IsZero() {
 		t.Error("checkpoint lost independent late usage or changed another scope")
 	}
+	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "Primary", Left: fraction(0), Reset: now.Add(time.Hour)}}})
+	if a.resets.choice("", time.Now()).blockedUntil.IsZero() {
+		t.Error("a weekly checkpoint suppressed an independent primary window")
+	}
 	m := NewManager(nil, &EarliestResetSelector{}, nil)
 	a.Provider = "codex"
 	state := &ModelState{}
@@ -797,6 +808,9 @@ func TestResetCheckpoint(t *testing.T) {
 	m.SetConfig(cfg)
 	if !m.ResetBlocked(a, "other", time.Now()) {
 		t.Error("history compaction hid a fresh passive observation")
+	}
+	if !m.ResetBlocked(a, "quiet", time.Now()) {
+		t.Error("scope rebuild discarded a compacted model quota")
 	}
 }
 
