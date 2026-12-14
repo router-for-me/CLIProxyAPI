@@ -26,7 +26,7 @@ func (m *Manager) captureReset(ctx context.Context, a *Auth, model string) conte
 	if a == nil || (a.Provider != "codex" && a.Provider != "claude") || !resetEnabled(m.Selector()) {
 		return ctx
 	}
-	return captureReset(ctx, a.Provider, strings.ToLower(canonicalModelKey(model)))
+	return captureReset(ctx, a.Provider, canonicalModelLookupKey(model))
 }
 
 func captureReset(ctx context.Context, provider, model string) context.Context {
@@ -92,7 +92,12 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 		if len(sample.windows) == 0 {
 			continue
 		}
-		sample.scopeModel(m.resetModel(a, key))
+		// OAuth state keys are already resolved. API-key states can still use the public route.
+		model := canonicalModelLookupKey(key)
+		if a.AuthKind() == AuthKindAPIKey {
+			model = m.resetModel(a, key)
+		}
+		sample.scopeModel(model)
 		seeds = append(seeds, sample)
 	}
 	slices.SortFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })

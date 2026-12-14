@@ -122,6 +122,13 @@ func TestResetExactAlias(t *testing.T) {
 			t.Fatalf("%s: %v", model, err)
 		}
 	}
+	m.SetSelector(&RoundRobinSelector{})
+	m.MarkResult(ctx, Result{Provider: "codex", AuthID: a.ID, Model: "public", RouteModel: "public", Success: true})
+	m.SetSelector(&EarliestResetSelector{})
+	current, _ := m.GetByID(a.ID)
+	if !m.ResetBlocked(current, "public", time.Now()) || m.ResetBlocked(current, "public(low)", time.Now()) {
+		t.Error("API-key route lost its upstream scope after switching strategies")
+	}
 }
 
 func TestResetDenialScope(t *testing.T) {
@@ -304,27 +311,30 @@ func TestResetStrategySwitch(t *testing.T) {
 				cfg := &config.Config{}
 				cfg.Codex.ModelLevelCooling, cfg.Claude.ModelLevelCooling = scoped, scoped
 				m.SetConfig(cfg)
+				m.SetOAuthModelAlias(map[string][]config.OAuthModelAlias{
+					provider: {{Name: "target", Alias: "one"}, {Name: "two", Alias: "target"}},
+				})
 				if _, err := m.Register(t.Context(), &Auth{ID: provider, Provider: provider, Status: StatusActive}); err != nil {
 					t.Fatal(err)
 				}
-				report := func(model string, used int) {
+				report := func(route, model string, used int) {
 					ctx := logging.WithResponseHeadersHolder(t.Context())
 					h := resetHeaders(used, time.Now().Add(time.Hour))
 					if provider == "claude" {
 						h = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {fmt.Sprint(used / 100)}}
-					} else if model == "one" {
+					} else if route == "one" {
 						h.Set("X-Codex-Bengalfox-Primary-Used-Percent", fmt.Sprint(used))
 					}
 					logging.SetResponseHeaders(ctx, h)
-					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Model: model, Success: true})
+					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, RouteModel: route, Model: model, Success: true})
 				}
 				blocked := func(model string) bool {
 					a, _ := m.GetByID(provider)
 					return m.ResetBlocked(a, model, time.Now())
 				}
-				report("one", 100)
+				report("one", "target", 100)
 				if scoped && provider == "codex" {
-					report("other", 0) // The account's latest snapshot no longer mentions Spark.
+					report("other", "other", 0) // The account's latest snapshot no longer mentions Spark.
 				}
 				m.SetSelector(&EarliestResetSelector{})
 				wantBothBlocked := !scoped
@@ -334,16 +344,16 @@ func TestResetStrategySwitch(t *testing.T) {
 				if provider == "codex" && !blocked("gpt-spark") {
 					t.Error("missed shared Spark quota before its first request")
 				}
-				report("two", 0)
+				report("two", "two", 0)
 				if provider == "codex" && !blocked("gpt-spark") {
 					t.Error("unrelated response cleared shared Spark quota")
 				}
 				if blocked("one") != scoped || blocked("two") {
 					t.Error("another model's response lost the bootstrapped quota")
 				}
-				report("one", 100)
+				report("one", "target", 100)
 				m.SetSelector(&RoundRobinSelector{})
-				report("one", 0)
+				report("one", "target", 0)
 				m.SetSelector(&EarliestResetSelector{})
 				if blocked("one") || blocked("two") || provider == "codex" && blocked("gpt-spark") {
 					t.Error("stale denial after re-enabling")
