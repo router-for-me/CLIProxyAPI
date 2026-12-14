@@ -27,25 +27,22 @@ func ExecutionOptionsFromConfig(provider string, source map[string]any, stored a
 	if source == nil {
 		return options, nil
 	}
-	var entry any
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "gemini", "interactions", "gemini-interactions":
-		entry = &config.GeminiKey{}
-	case "vertex":
-		entry = &config.VertexCompatKey{}
-	case "codex", "xai", "meta":
-		entry = &config.CodexKey{}
-	case "claude":
-		entry = &config.ClaudeKey{}
-	default:
-		entry = &config.OpenAICompatibility{}
-	}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	entry := credentialSchema(provider)
 	var node yaml.Node
 	if err := node.Encode(source); err != nil {
 		return nil, fmt.Errorf("encode credential configuration: %w", err)
 	}
 	if err := node.Decode(entry); err != nil {
 		return nil, fmt.Errorf("decode credential configuration: %w", err)
+	}
+	switch key := entry.(type) {
+	case *config.VertexCompatKey:
+		key.NormalizeProviderFields()
+	case *config.ClaudeKey:
+		key.NormalizeProviderFields()
+	case *config.CodexKey:
+		key.NormalizeProviderFields(provider)
 	}
 	var key *config.OpenAICompatibilityAPIKey
 	if group, ok := entry.(*config.OpenAICompatibility); ok {
@@ -96,6 +93,47 @@ func ExecutionOptionsFromConfig(provider string, source map[string]any, stored a
 		options = MergeExecutionOptions(options, overrides)
 	}
 	return options, nil
+}
+
+func credentialSchema(provider string) any {
+	switch provider {
+	case "gemini", "interactions", "gemini-interactions":
+		return &config.GeminiKey{}
+	case "vertex":
+		return &config.VertexCompatKey{}
+	case "codex", "xai", "meta":
+		return &config.CodexKey{}
+	case "claude":
+		return &config.ClaudeKey{}
+	case "openai-compatibility-key":
+		return &config.OpenAICompatibilityAPIKey{}
+	default:
+		return &config.OpenAICompatibility{}
+	}
+}
+
+// ConfigFromStoredOptions restores a legacy JSON projection using the same
+// schema as the current execution path, with the host's recovered fields as defaults.
+func ConfigFromStoredOptions(provider string, base, options any) (map[string]any, error) {
+	entry := credentialSchema(strings.ToLower(strings.TrimSpace(provider)))
+	for _, fields := range []any{base, options} {
+		data, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		if errDecode := json.Unmarshal(data, entry); errDecode != nil {
+			return nil, errDecode
+		}
+	}
+	var node yaml.Node
+	if err := node.Encode(entry); err != nil {
+		return nil, err
+	}
+	var source map[string]any
+	if err := node.Decode(&source); err != nil {
+		return nil, err
+	}
+	return source, nil
 }
 
 func executionFields(entry any) (map[string]any, error) {

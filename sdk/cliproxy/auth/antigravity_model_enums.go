@@ -887,15 +887,19 @@ func antigravityCredentialField(auth *Auth, keys ...string) string {
 	if auth == nil {
 		return ""
 	}
-	nested, _ := auth.Metadata["token"].(map[string]any)
-	for _, source := range []map[string]any{auth.Metadata, nested} {
+	for _, source := range []any{auth.Metadata, auth.Metadata["token"], auth.Metadata["Token"]} {
 		for _, key := range keys {
 			var raw string
-			switch v := source[key].(type) {
-			case string:
-				raw = v
-			case []byte:
-				raw = string(v)
+			switch values := source.(type) {
+			case map[string]any:
+				switch v := values[key].(type) {
+				case string:
+					raw = v
+				case []byte:
+					raw = string(v)
+				}
+			case map[string]string:
+				raw = values[key]
 			}
 			if token := strings.TrimSpace(raw); token != "" {
 				return token
@@ -903,6 +907,38 @@ func antigravityCredentialField(auth *Auth, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// ProjectAntigravityTokens exposes legacy token aliases to top-level readers.
+// Only the SDK view is changed. Its original metadata map remains untouched.
+func ProjectAntigravityTokens(view *Auth) {
+	if view == nil || len(view.Metadata) == 0 {
+		return
+	}
+	access, _ := view.Metadata["access_token"].(string)
+	refresh, _ := view.Metadata["refresh_token"].(string)
+	raw := antigravityCredentialField(view, "access_token", "accessToken")
+	grant := AntigravityRefreshGrant(view)
+	var key string
+	if view.AuthKind() == AuthKindAPIKey && raw == "" && strings.TrimSpace(view.Attributes[AttributeAPIKey]) == "" {
+		key = antigravityCredentialField(view, "api_key", "apiKey")
+		if key == view.Metadata[AttributeAPIKey] {
+			key = ""
+		}
+	}
+	if (raw == "" || raw == access) && (grant == "" || grant == refresh) && key == "" {
+		return
+	}
+	view.Metadata = maps.Clone(view.Metadata)
+	if raw != "" {
+		view.Metadata["access_token"] = raw
+	}
+	if grant != "" {
+		view.Metadata["refresh_token"] = grant
+	}
+	if key != "" {
+		view.Metadata[AttributeAPIKey] = key
+	}
 }
 
 // AntigravityAuthGrantFingerprint returns the unified credential grant fingerprint for auth,
@@ -914,23 +950,124 @@ func AntigravityAuthGrantFingerprint(auth *Auth) string {
 	return AntigravityCredentialGrantFingerprint(AntigravityRefreshGrant(auth), AntigravityAccessToken(auth))
 }
 
-func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha
+// AntigravityAuthMode resolves a credential's account mode, preferring administrator attributes.
+func AntigravityAuthMode(auth *Auth) string {
+	if auth != nil {
+		for _, key := range []string{"auth_mode", "authMode"} {
+			if mode := strings.TrimSpace(auth.Attributes[key]); mode != "" {
+				return mode
 			}
-			return config.AntigravityAICodeEndpointModeV1Internal
+		}
+		for _, key := range []string{"auth_mode", "authMode"} {
+			if mode, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(mode) != "" {
+				return strings.TrimSpace(mode)
+			}
 		}
 	}
-	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			if norm == config.AntigravityAICodeEndpointModeAuto || norm == config.AntigravityAICodeEndpointModeV1Alpha {
-				return norm
-			}
+	return ""
+}
+
+// AntigravityProjectID returns the project used for catalog lookup and storage.
+// A local placeholder is still part of the identity but is not sent upstream.
+func AntigravityProjectID(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	keys := [...]string{"project_id", "projectId", "project"}
+	for _, key := range keys {
+		if raw, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
 		}
+	}
+	for _, key := range keys {
+		if raw := strings.TrimSpace(auth.Attributes[key]); raw != "" {
+			return raw
+		}
+	}
+	return ""
+}
+
+// AntigravityUserAgentOverride resolves a credential or platform override.
+// An empty result uses the host's current client version.
+func AntigravityUserAgentOverride(auth *Auth, platform string) string {
+	if auth != nil {
+		ua := strings.TrimSpace(auth.Attributes["user_agent"])
+		if ua == "" {
+			ua = authMetadataString(auth, "user_agent")
+		}
+		if ua != "" {
+			return misc.AntigravityRequestUserAgent(ua)
+		}
+	}
+	if platform != "" {
+		return misc.AntigravityUserAgentForPlatform(platform)
+	}
+	return ""
+}
+
+// ResolveAntigravityUserAgent returns the effective User-Agent for probes and cache keys.
+func ResolveAntigravityUserAgent(auth *Auth, platform string) string {
+	if ua := AntigravityUserAgentOverride(auth, platform); ua != "" {
+		return ua
+	}
+	return misc.AntigravityUserAgent()
+}
+
+// ResolveAntigravityAICodeMode resolves the live environment override and provider setting.
+func ResolveAntigravityAICodeMode(configured string) string {
+	// Preserve the boolean spellings accepted by older Home quota collectors.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("USE_AICODE"))) {
+	case "1", "t", "true", "yes", "on":
+		return config.AntigravityAICodeEndpointModeV1Alpha
+	case "0", "f", "false", "no", "off":
+		return config.AntigravityAICodeEndpointModeV1Internal
+	}
+	if mode, ok := config.NormalizeAntigravityAICodeEndpointMode(configured); ok && mode != "" {
+		return mode
 	}
 	return config.AntigravityAICodeEndpointModeV1Internal
+}
+
+func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
+	var mode string
+	if cfg != nil {
+		mode = cfg.Antigravity.AICodeEndpointMode
+	}
+	return ResolveAntigravityAICodeMode(mode)
+}
+
+// NormalizeAntigravityQuotaProjectID validates a single candidate without falling back to other fields.
+func NormalizeAntigravityQuotaProjectID(raw string) string {
+	return antigravity.NormalizeQuotaProjectID(raw)
+}
+
+var antigravityQuotaProjectFields = [...]string{"quota_project", "project_id", "quotaProject", "projectId", "project"}
+
+// SanitizeAntigravityProjects validates each project field independently on an
+// owned dispatch view. Older nodes can read different aliases, so a valid
+// fallback must not hide an invalid value in another field.
+func SanitizeAntigravityProjects(view *Auth) {
+	if view == nil {
+		return
+	}
+	if raw, exists := view.Attributes["quota_project"]; exists {
+		if project := NormalizeAntigravityQuotaProjectID(raw); project != "" {
+			view.Attributes["quota_project"] = project
+		} else {
+			delete(view.Attributes, "quota_project")
+		}
+	}
+	for _, key := range antigravityQuotaProjectFields {
+		raw, ok := view.Metadata[key].(string)
+		if !ok {
+			continue
+		}
+		if project := NormalizeAntigravityQuotaProjectID(raw); project == "" {
+			delete(view.Metadata, key)
+		} else if key == "quota_project" {
+			view.Metadata[key] = project
+		}
+	}
 }
 
 // ResolveAntigravityAICodeQuotaProject resolves the normalized quota project ID
@@ -948,7 +1085,7 @@ func ResolveAntigravityAICodeQuotaProject(auth *Auth) string {
 		}
 	}
 	if auth.Metadata != nil {
-		for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
+		for _, key := range antigravityQuotaProjectFields {
 			if raw, ok := auth.Metadata[key].(string); ok {
 				if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
 					return qp
@@ -1027,34 +1164,39 @@ func AntigravityCatalogRouteFingerprint(proxyURL, userAgent string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%q", strings.TrimSpace(proxyURL), userAgent))))
 }
 
-func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, endpoint string) {
-	proxy := strings.TrimSpace(auth.ProxyURL)
-	if proxy == "" && cfg != nil {
-		proxy = strings.TrimSpace(cfg.ProxyURL)
+// ResolveAntigravityAICodeEndpoint selects the administrator override, credential
+// override, or the host's default endpoint, in that order.
+func ResolveAntigravityAICodeEndpoint(auth *Auth, fallback string) (string, bool) {
+	if base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth); explicit {
+		return base, true
 	}
-	ua := strings.TrimSpace(auth.Attributes["user_agent"])
-	if ua == "" {
-		ua = authMetadataString(auth, "user_agent")
+	if base := strings.TrimRight(strings.TrimSpace(fallback), "/"); base != "" {
+		return base, false
 	}
-	if ua == "" {
-		if cfg != nil {
-			ua = misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
-		} else {
-			ua = misc.AntigravityUserAgent()
-		}
-	} else {
-		ua = misc.AntigravityRequestUserAgent(ua)
-	}
-	mode := resolveAntigravityAICodeModeForSnapshot(cfg)
-	if mode != config.AntigravityAICodeEndpointModeV1Internal {
-		base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
-		if base == "" {
-			base = antigravity.AICodeAPIEndpoint
-		}
+	return antigravity.AICodeAPIEndpoint, false
+}
+
+// AntigravityProbeRoute binds persisted hints to the exact proxy, client,
+// endpoint and quota project used to probe the account.
+func AntigravityProbeRoute(auth *Auth, proxy, ua, mode, fallback string) (route, endpoint string) {
+	if mode != "" && mode != config.AntigravityAICodeEndpointModeV1Internal {
+		base, explicit := ResolveAntigravityAICodeEndpoint(auth, fallback)
 		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, ResolveAntigravityAICodeQuotaProject(auth))
 		endpoint = base
 	}
 	return AntigravityCatalogRouteFingerprint(proxy, ua), endpoint
+}
+
+func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, endpoint string) {
+	proxy := strings.TrimSpace(auth.ProxyURL)
+	var platform string
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+		if proxy == "" {
+			proxy = strings.TrimSpace(cfg.ProxyURL)
+		}
+	}
+	return AntigravityProbeRoute(auth, proxy, ResolveAntigravityUserAgent(auth, platform), resolveAntigravityAICodeModeForSnapshot(cfg), "")
 }
 
 // AntigravitySnapshotRouteFingerprint computes the canonical route fingerprint for
@@ -1084,7 +1226,7 @@ func AntigravitySnapshotRouteFingerprintForMode(auth *Auth, aicodeMode string) s
 func antigravityLocalModelEnumScope(auth *Auth) string {
 	// File Synthesizer and FileTokenStore can assign different CreatedAt values
 	// to the same OAuth grant. Local epochs also have no meaning after restart.
-	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", AntigravityAuthGrantFingerprint(auth), authMetadataString(auth, "project_id"), AntigravityEffectiveModelProbeBaseURLs(auth)[0]))
+	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", AntigravityAuthGrantFingerprint(auth), AntigravityProjectID(auth), AntigravityEffectiveModelProbeBaseURLs(auth)[0]))
 }
 
 // antigravityLegacyLocalModelEnumScope computes the pre-domain-separation local KV scope
@@ -1107,7 +1249,7 @@ func antigravityLegacyLocalModelEnumScope(auth *Auth) string {
 	if rawFirst == "" || rawFirst != effectiveFirst {
 		return ""
 	}
-	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", grant, authMetadataString(auth, "project_id"), effectiveFirst))
+	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", grant, AntigravityProjectID(auth), effectiveFirst))
 }
 
 func antigravityModelEnumSnapshotLocation(auth *Auth) (key, scope, legacyScope, registration, homeScope string, ok bool) {
@@ -2548,7 +2690,7 @@ func matchedPersistedAntigravityCatalog(auth *Auth, cfg *config.Config) (ojson.R
 	expiry, errExpiry := time.Parse(time.RFC3339, catalog.Get("expires_at").Str)
 	if grant == "" || catalog.Get("grant_fingerprint").Str != grant ||
 		route == "" || catalog.Get("route_fingerprint").Str != route ||
-		catalog.Get("project_id").Str != authMetadataString(auth, "project_id") ||
+		catalog.Get("project_id").Str != AntigravityProjectID(auth) ||
 		catalog.Get("endpoint").Str != AntigravityEffectiveModelProbeBaseURLs(auth)[0] ||
 		!catalog.Get("model_ids").IsArray() || errExpiry != nil || !antigravityCatalogNow().Before(expiry) {
 		return ojson.Result{}, "", false

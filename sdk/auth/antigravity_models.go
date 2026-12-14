@@ -26,11 +26,15 @@ import (
 
 const (
 	// AntigravityModelBaseURLDaily is the default Cloud Code endpoint for Antigravity model discovery.
-	AntigravityModelBaseURLDaily = "https://daily-cloudcode-pa.googleapis.com"
+	AntigravityModelBaseURLDaily = antigravity.DailyAPIEndpoint
 	// AntigravityModelsPath is the upstream path for per-account model capability discovery.
-	AntigravityModelsPath = "/v1internal:fetchAvailableModels"
+	AntigravityModelsPath         = antigravity.AvailableModelsPath
+	AntigravityLoadCodeAssistPath = antigravity.LoadCodeAssistPath
+	AntigravityQuotaSummaryPath   = antigravity.QuotaSummaryPath
 	// AntigravityAICodeBaseURL is the default endpoint for aicode.googleapis.com v1alpha probes.
 	AntigravityAICodeBaseURL = antigravity.AICodeAPIEndpoint
+	// AntigravityAICodePreprodBaseURL is selected by the preproduction experiment.
+	AntigravityAICodePreprodBaseURL = antigravity.AICodePreprodAPIEndpoint
 	// AntigravityAICodeFetchLicensesPath is the GET path for v1alpha license/tier discovery.
 	AntigravityAICodeFetchLicensesPath = "/v1alpha:fetchLicenses"
 	// AntigravityAICodeFetchQuotaStatusPath is the GET path for v1alpha quota and credit discovery.
@@ -281,6 +285,9 @@ func AntigravityCapabilityGrantFingerprint(refreshGrant, accessToken string) str
 	return coreauth.AntigravityCredentialGrantFingerprint(refreshGrant, accessToken)
 }
 
+// AntigravityCloudCodeProbeRequest builds Cloud Code requests for custom probe transports.
+type AntigravityCloudCodeProbeRequest = antigravity.CloudCodeProbeRequest
+
 // AntigravityModelProbeRequest configures a single-shot fetchAvailableModels probe.
 type AntigravityModelProbeRequest struct {
 	HTTPClient  *http.Client
@@ -291,9 +298,9 @@ type AntigravityModelProbeRequest struct {
 	UserAgent   string
 }
 
-// FetchAntigravityAvailableModels performs a single-shot POST /v1internal:fetchAvailableModels request
-// and parses the returned per-account model catalog and webSearchModelIds.
-func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelProbeRequest) (AntigravityModelCapabilityHints, AntigravityProbeStatus) {
+// NewRequest creates the catalog POST without sending it. The caller controls
+// transport and response handling and must not forward credentials on redirects.
+func (req AntigravityModelProbeRequest) NewRequest(ctx context.Context) (*http.Request, error) {
 	baseURL := ""
 	for _, candidate := range req.BaseURLs {
 		if trimmed := strings.TrimRight(strings.TrimSpace(candidate), "/"); trimmed != "" {
@@ -302,16 +309,22 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 		}
 	}
 	if baseURL == "" {
+		return nil, errors.New("antigravity: missing model endpoint")
+	}
+	probe := AntigravityCloudCodeProbeRequest{AccessToken: req.AccessToken, ProjectID: req.ProjectID, UserAgent: req.UserAgent}
+	return probe.NewRequest(ctx, AntigravityModelsPath, baseURL+AntigravityModelsPath)
+}
+
+// FetchAntigravityAvailableModels performs a single-shot POST /v1internal:fetchAvailableModels request
+// and parses the returned per-account model catalog and webSearchModelIds.
+func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelProbeRequest) (AntigravityModelCapabilityHints, AntigravityProbeStatus) {
+	httpReq, errReq := req.NewRequest(ctx)
+	if errReq != nil {
+		if strings.TrimSpace(req.AccessToken) == "" {
+			return AntigravityModelCapabilityHints{}, AntigravityProbeStatusAuthError
+		}
 		return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
 	}
-	accessToken := strings.TrimSpace(req.AccessToken)
-	if accessToken == "" {
-		return AntigravityModelCapabilityHints{}, AntigravityProbeStatusAuthError
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -331,22 +344,6 @@ func FetchAntigravityAvailableModels(ctx context.Context, req AntigravityModelPr
 			defer transport.CloseIdleConnections()
 		}
 	}
-
-	doc := ojson.NewDoc([]byte("{}"))
-	if projectID := strings.TrimSpace(req.ProjectID); projectID != "" && !antigravity.IsLocalAntigravityProjectID(projectID) {
-		doc.Set("project", projectID)
-	}
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+AntigravityModelsPath, bytes.NewReader(doc.Bytes()))
-	if errReq != nil {
-		return AntigravityModelCapabilityHints{}, AntigravityProbeStatusTransientError
-	}
-	userAgent := strings.TrimSpace(req.UserAgent)
-	if userAgent == "" {
-		userAgent = AntigravityUserAgent()
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
-	httpReq.Header.Set("User-Agent", userAgent)
 
 	resp, errDo := client.Do(httpReq)
 	if errDo != nil {
@@ -1375,6 +1372,7 @@ func parsePersistedAntigravityModelSet(raw any) (map[string]struct{}, bool) {
 // AICodeProbeRequest configures a single-shot GET /v1alpha:fetch* control-plane probe
 // against aicode.googleapis.com using a downscoped auth/aicode Bearer token.
 type AICodeProbeRequest struct {
+	EndpointURL   string // Optional complete target URL, overriding BaseURL and the operation path.
 	BaseURL       string
 	ProxyURL      string
 	AccessToken   string
@@ -1723,21 +1721,80 @@ func (r *AICodeConfigResponse) ExperimentBoolFlags() map[string]bool {
 	return maps.Clone(flags)
 }
 
-func doAICodeProbeGET(ctx context.Context, req AICodeProbeRequest, path string) ([]byte, AntigravityProbeStatus, error) {
-	return doAICodeProbeRequest(ctx, req, http.MethodGet, path, nil, false)
+func (req AICodeProbeRequest) endpointURL(path string) string {
+	if target := strings.TrimSpace(req.EndpointURL); target != "" {
+		return target
+	}
+	base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if base == "" {
+		base = AntigravityAICodeBaseURL
+	}
+	return base + path
 }
 
-func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, path string, body []byte, includeAPIClient bool) ([]byte, AntigravityProbeStatus, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = AntigravityAICodeBaseURL
+// NewRequest builds the selected AICode operation without sending it. A full
+// endpoint override is useful for hosts with separate per-operation routes.
+func (req AICodeProbeRequest) NewRequest(ctx context.Context, path string, body []byte) (*http.Request, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	accessToken := strings.TrimSpace(req.AccessToken)
 	if accessToken == "" {
-		return nil, AntigravityProbeStatusUnauthorized, fmt.Errorf("aicode probe %s: missing access token", path)
+		return nil, errors.New("aicode: missing access token")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	method := http.MethodGet
+	switch path {
+	case AntigravityAICodeFetchConfigPath, AntigravityAICodeFetchLicensesPath, AntigravityAICodeFetchQuotaStatusPath:
+	case AntigravityAICodeClaimBankedQuotaResetPath:
+		method = http.MethodPost
+	default:
+		return nil, errors.New("aicode: unknown operation")
+	}
+	target := req.endpointURL(path)
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	httpReq, errReq := http.NewRequestWithContext(ctx, method, target, bodyReader)
+	if errReq != nil {
+		return nil, errReq
+	}
+	userAgent := strings.TrimSpace(req.UserAgent)
+	if userAgent == "" {
+		userAgent = AntigravityUserAgent()
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
+	httpReq.Header.Set("User-Agent", userAgent)
+	if method == http.MethodPost {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if path == AntigravityAICodeClaimBankedQuotaResetPath {
+		httpReq.Header.Set("X-Goog-Api-Client", antigravity.AICodeGoogAPIClientHeader())
+	}
+	if project := antigravity.NormalizeQuotaProjectID(req.QuotaProject); project != "" {
+		if path == AntigravityAICodeFetchQuotaStatusPath && IsBusinessAICodeBaseURL(target) {
+			query := httpReq.URL.Query()
+			query.Set("parent", "projects/"+project)
+			httpReq.URL.RawQuery = query.Encode()
+		}
+		if !antigravity.ShouldOmitAntigravityUserProjectHeader(req.AuthMode, target) {
+			httpReq.Header.Set("X-Goog-User-Project", project)
+		}
+	}
+	if reason := strings.TrimSpace(req.RequestReason); reason != "" && !strings.ContainsAny(reason, "\r\n") {
+		httpReq.Header.Set("X-Goog-Request-Reason", reason)
+	}
+
+	return httpReq, nil
+}
+
+func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, path string, body []byte) ([]byte, AntigravityProbeStatus, error) {
+	httpReq, errReq := req.NewRequest(ctx, path, body)
+	if errReq != nil {
+		if strings.TrimSpace(req.AccessToken) == "" {
+			return nil, AntigravityProbeStatusUnauthorized, fmt.Errorf("aicode probe %s: missing access token", path)
+		}
+		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: create request: %w", path, errReq)
 	}
 
 	client := req.HTTPClient
@@ -1762,34 +1819,6 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 		client = &copyClient
 	}
 
-	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
-	}
-	httpReq, errReq := http.NewRequestWithContext(ctx, method, baseURL+path, bodyReader)
-	if errReq != nil {
-		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: create request: %w", path, errReq)
-	}
-	userAgent := strings.TrimSpace(req.UserAgent)
-	if userAgent == "" {
-		userAgent = AntigravityUserAgent()
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
-	httpReq.Header.Set("User-Agent", userAgent)
-	if method == http.MethodPost {
-		httpReq.Header.Set("Content-Type", "application/json")
-	}
-	if includeAPIClient {
-		httpReq.Header.Set("X-Goog-Api-Client", antigravity.AICodeGoogAPIClientHeader())
-	}
-	if quotaProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); quotaProject != "" &&
-		!antigravity.ShouldOmitAntigravityUserProjectHeader(req.AuthMode, baseURL+path) {
-		httpReq.Header.Set("X-Goog-User-Project", quotaProject)
-	}
-	if reason := strings.TrimSpace(req.RequestReason); reason != "" && !strings.ContainsAny(reason, "\r\n") {
-		httpReq.Header.Set("X-Goog-Request-Reason", reason)
-	}
-
 	resp, errDo := client.Do(httpReq)
 	if errDo != nil {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: execute request: %w", path, errDo)
@@ -1807,7 +1836,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 			return nil, classifyGoogleRPCProbeStatus(resp.StatusCode, 0, "", false), fmt.Errorf("aicode probe %s: read error response: %w", path, errRead)
 		}
 		rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError(errBody)
-		status := classifyAICodeProbeStatus(resp.StatusCode, rpcErr, hasRPC, errBody)
+		status := ClassifyAntigravityAICodeProbe(resp.StatusCode, rpcErr, hasRPC, errBody)
 		return nil, status, &antigravity.HTTPStatusError{
 			StatusCodeValue: resp.StatusCode,
 			Message:         fmt.Sprintf("aicode probe %s failed with status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(errBody))),
@@ -1821,7 +1850,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode probe %s: read response body failed", path)
 	}
 	if rpcErr, hasErr := antigravity.ParseGoogleInBandRPCError(data); hasErr {
-		status := classifyAICodeProbeStatus(0, rpcErr, true, data)
+		status := ClassifyAntigravityAICodeProbe(0, rpcErr, true, data)
 		return nil, status, &antigravity.HTTPStatusError{
 			StatusCodeValue: antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient),
 			Message:         fmt.Sprintf("aicode probe %s returned in-band RPC error (%s)", path, rpcErr.Summary()),
@@ -1833,7 +1862,7 @@ func doAICodeProbeRequest(ctx context.Context, req AICodeProbeRequest, method, p
 
 // FetchAICodeLicenses invokes GET /v1alpha:fetchLicenses to discover the account's userTier and licenses.
 func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
-	data, status, errGet := doAICodeProbeGET(ctx, req, AntigravityAICodeFetchLicensesPath)
+	data, status, errGet := doAICodeProbeRequest(ctx, req, AntigravityAICodeFetchLicensesPath, nil)
 	if errGet != nil {
 		return nil, status, errGet
 	}
@@ -1897,11 +1926,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 
 // FetchAICodeQuotaStatus invokes GET /v1alpha:fetchQuotaStatus to retrieve quota summary and credit balances.
 func FetchAICodeQuotaStatus(ctx context.Context, req AICodeProbeRequest) (*AICodeQuotaStatusResponse, AntigravityProbeStatus, error) {
-	path := AntigravityAICodeFetchQuotaStatusPath
-	if bareProject := antigravity.NormalizeQuotaProjectID(req.QuotaProject); bareProject != "" && isBusinessAICodeBaseURL(req.BaseURL) {
-		path += "?parent=" + url.QueryEscape("projects/"+bareProject)
-	}
-	data, status, errGet := doAICodeProbeGET(ctx, req, path)
+	data, status, errGet := doAICodeProbeRequest(ctx, req, AntigravityAICodeFetchQuotaStatusPath, nil)
 	if errGet != nil {
 		return nil, status, errGet
 	}
@@ -1916,7 +1941,7 @@ func FetchAICodeQuotaStatus(ctx context.Context, req AICodeProbeRequest) (*AICod
 			break
 		}
 	}
-	hasBusinessOverage := isBusinessAICodeBaseURL(req.BaseURL) && parsed.OverageInfo != nil
+	hasBusinessOverage := parsed.OverageInfo != nil && IsBusinessAICodeBaseURL(req.endpointURL(AntigravityAICodeFetchQuotaStatusPath))
 	if parsed.QuotaSummary == nil && !hasBusinessBuckets && !hasBusinessOverage {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("AICode FetchQuotaStatus response is missing quotaSummary")
 	}
@@ -2190,7 +2215,7 @@ func ClaimAICodeBankedQuotaReset(ctx context.Context, req AICodeProbeRequest, re
 	if trimmedReqID := strings.TrimSpace(requestID); trimmedReqID != "" {
 		_ = doc.Set("requestId", trimmedReqID)
 	}
-	data, status, errPost := doAICodeProbeRequest(ctx, req, http.MethodPost, AntigravityAICodeClaimBankedQuotaResetPath, doc.Bytes(), true)
+	data, status, errPost := doAICodeProbeRequest(ctx, req, AntigravityAICodeClaimBankedQuotaResetPath, doc.Bytes())
 	if errPost != nil {
 		return nil, status, errPost
 	}
@@ -2223,7 +2248,7 @@ func ParseAICodeClaimBankedQuotaReset(body []byte) (*AICodeClaimBankedQuotaReset
 // FetchAICodeConfig invokes GET /v1alpha:fetchConfig to discover available experiences,
 // models, and Mendel experiment flags.
 func FetchAICodeConfig(ctx context.Context, req AICodeProbeRequest) (*AICodeConfigResponse, AntigravityProbeStatus, error) {
-	data, status, errGet := doAICodeProbeGET(ctx, req, AntigravityAICodeFetchConfigPath)
+	data, status, errGet := doAICodeProbeRequest(ctx, req, AntigravityAICodeFetchConfigPath, nil)
 	if errGet != nil {
 		return nil, status, errGet
 	}
@@ -3157,7 +3182,8 @@ func parseStrictBoolString(raw string) (bool, bool) {
 	return false, false
 }
 
-func isBusinessAICodeBaseURL(rawBaseURL string) bool {
+// IsBusinessAICodeBaseURL reports whether quota status uses the business API.
+func IsBusinessAICodeBaseURL(rawBaseURL string) bool {
 	base := strings.TrimSpace(rawBaseURL)
 	if base == "" {
 		base = AntigravityAICodeBaseURL
@@ -3292,14 +3318,16 @@ func effectiveGoogleRPCProbeHTTPStatus(httpStatus, rpcCode int, rpcStatus string
 
 func classifyStrictDenialProbeStatus(httpStatus int, rpcErr antigravity.GoogleInBandRPCError) AntigravityProbeStatus {
 	effectiveStatus := effectiveGoogleRPCProbeHTTPStatus(httpStatus, rpcErr.Code, rpcErr.Status, false)
-	if effectiveStatus == http.StatusUnauthorized &&
+	if effectiveStatus == http.StatusUnauthorized && !rpcErr.HasUntypedDenial &&
 		hasOnlyAccessTokenExpiredStrictDenial(rpcErr.ErrorInfoReasons) {
 		return AntigravityProbeStatusUnauthorized
 	}
 	return AntigravityProbeStatusForbidden
 }
 
-func classifyAICodeProbeStatus(httpStatus int, rpcErr antigravity.GoogleInBandRPCError, hasRPC bool, body []byte) AntigravityProbeStatus {
+// ClassifyAntigravityAICodeProbe classifies an observed response without
+// controlling the host's transport, retries, caching or persistence.
+func ClassifyAntigravityAICodeProbe(httpStatus int, rpcErr AntigravityRPCError, hasRPC bool, body []byte) AntigravityProbeStatus {
 	// 1. Strict structured ErrorInfo denials (ACCOUNT_SUSPENDED, USER_DISABLED,
 	// TOS_VIOLATION, AI_POLICY_REQUIRED, VALIDATION_REQUIRED, hard-billing and
 	// terminal account/policy denials) ALWAYS take highest precedence — even over

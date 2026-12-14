@@ -948,14 +948,14 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			}, now, clientHeaders...)
 			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
 		}
-		var blockingReasons unavailableReasonCounts
+		var blockingReasons CredentialBlockingSummary
 		for _, candidate := range auths {
 			blocked, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, clientHeaders...)
 			if blocked && reason != blockReasonDisabled {
-				blockingReasons.recordCandidate(ctx, candidate, model, now, clientHeaders...)
+				blockingReasons.RecordCandidate(ctx, candidate, model, now, clientHeaders...)
 			}
 		}
-		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, nil, blockingReasons.summary())
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, nil, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil

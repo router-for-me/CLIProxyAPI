@@ -374,6 +374,15 @@ func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 	}(snapshot)
 }
 
+// HasDevinCredentialQuota reports an active account quota that can be
+// reconsidered when model-level cooling is enabled. Forced layers are
+// checked after restoring the full cooldown snapshot.
+func HasDevinCredentialQuota(auth *Auth, now time.Time) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+		!auth.Disabled && auth.Status != StatusDisabled && !hasUnauthorizedAuthFailure(auth) &&
+		auth.Quota.Exceeded && strings.TrimSpace(auth.Quota.Reason) == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+}
+
 // RescopeDevinCredentialQuotaForModelCooling converts an active Devin
 // credential-wide quota cooldown into model-scoped cooldowns when
 // devin.model-level-cooling is enabled (issue #8682). Models whose own error
@@ -381,13 +390,7 @@ func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 // cooldown; propagated sibling blocks reinstate any live independent shadow or
 // release immediately so unmetered models are not stuck behind a stale wrap.
 func RescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
-		return false
-	}
-	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
-		return false
-	}
-	if !auth.Quota.Exceeded || strings.TrimSpace(auth.Quota.Reason) != "credential_quota" || !auth.Quota.NextRecoverAt.After(now) {
+	if !HasDevinCredentialQuota(auth, now) {
 		return false
 	}
 	seedInitialForceCooldownDeadlines(auth)
@@ -2853,11 +2856,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								state.credentialQuotaPropagated = true
 							}
 						}
-					case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-						state.NextRetryAfter = transientRetryDeadline(now, result.RetryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
-						state.Unavailable = !state.NextRetryAfter.IsZero()
 					default:
-						state.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, policy.TransientErrorCooldownSeconds)
+						var retryAfter *time.Duration
+						if isTransientCooldownStatus(statusCode) {
+							retryAfter = result.RetryAfter
+						}
+						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
 						state.Unavailable = !state.NextRetryAfter.IsZero()
 					}
 					if !isQuotaCooldownResultError(result.Error) {
@@ -5897,15 +5901,15 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			}
 			auth.Quota.NextRecoverAt = next
 			auth.NextRetryAfter = next
-		case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-			auth.StatusMessage = "transient upstream error"
-			auth.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, seconds)
-			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		default:
-			if auth.StatusMessage == "" {
+			var transientRetry *time.Duration
+			if isTransientCooldownStatus(statusCode) {
+				auth.StatusMessage = "transient upstream error"
+				transientRetry = retryAfter
+			} else if auth.StatusMessage == "" {
 				auth.StatusMessage = "request failed"
 			}
-			auth.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, seconds)
+			auth.NextRetryAfter = transientRetryDeadline(now, transientRetry, disableCooling, seconds)
 			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		}
 	}
