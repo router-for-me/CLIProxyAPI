@@ -42,6 +42,14 @@ func captureReset(ctx context.Context, a *Auth, model string) context.Context {
 	})
 }
 
+func (m *Manager) modelScopedResets(provider string) bool {
+	if m == nil {
+		return false
+	}
+	cfg := m.runtimeConfigSnapshot()
+	return cfg != nil && (provider == "codex" && cfg.Codex.ModelLevelCooling || provider == "claude" && cfg.Claude.ModelLevelCooling)
+}
+
 func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.Header, now time.Time) (string, time.Time) {
 	route := r.RouteModel
 	if route == "" {
@@ -59,8 +67,7 @@ func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.He
 	} else if len(h) > 0 {
 		samples = []resetSample{{at: now, windows: nativeWindows(a.Provider, collectQuotaSignals(a.Provider, h), now)}}
 	}
-	cfg := m.runtimeConfigSnapshot()
-	scoped := !r.CredentialScope && cfg != nil && (a.Provider == "codex" && cfg.Codex.ModelLevelCooling || a.Provider == "claude" && cfg.Claude.ModelLevelCooling)
+	scoped := !r.CredentialScope && m.modelScopedResets(a.Provider)
 	for _, sample := range samples {
 		if scoped {
 			for i := range sample.windows {
