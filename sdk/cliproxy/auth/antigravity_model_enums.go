@@ -857,12 +857,24 @@ func AntigravityCredentialGrantFingerprint(refreshGrant, accessToken string) str
 
 // AntigravityRefreshGrant reads the standard authentication field aliases without modifying the credential.
 func AntigravityRefreshGrant(auth *Auth) string {
+	if auth == nil || auth.AuthKind() == AuthKindAPIKey {
+		return ""
+	}
 	return antigravityCredentialField(auth, "refresh_token", "refreshToken")
 }
 
 // AntigravityAccessToken returns the access token stored for catalog authentication.
 func AntigravityAccessToken(auth *Auth) string {
-	return antigravityCredentialField(auth, "access_token", "accessToken")
+	if token := antigravityCredentialField(auth, "access_token", "accessToken"); token != "" {
+		return token
+	}
+	if auth != nil && auth.AuthKind() == AuthKindAPIKey {
+		if key := strings.TrimSpace(auth.Attributes[AttributeAPIKey]); key != "" {
+			return key
+		}
+		return antigravityCredentialField(auth, "api_key", "apiKey")
+	}
+	return ""
 }
 
 func antigravityCredentialField(auth *Auth, keys ...string) string {

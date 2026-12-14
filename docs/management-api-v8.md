@@ -199,6 +199,16 @@ retain the corresponding business operation's fields.
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
+`openapi`. Invalid types and nested alias patches are rejected before saving
+the credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models`, plugin defaults and global rules can still apply.
+
 ## OAuth
 
 The login URL is shared by all providers. Set the required `provider` query

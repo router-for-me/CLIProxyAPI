@@ -29,19 +29,75 @@ func buildClaudeToolNames(root ojson.Result, toolSearch bool) claudeToolNames {
 func buildClaudeToolNamesWithWinners(root ojson.Result, winners map[string]responsesToolDescriptor, toolSearch bool) claudeToolNames {
 	m := claudeToolNames{toClaude: map[string]string{}, fromClaude: map[string]string{}}
 	taken := map[string]bool{}
-	var declared []string
-	for _, d := range responsesToolDescriptors(root, toolSearch) {
-		if w, ok := winners[d.name]; !ok || w.order != d.order {
+	// Allocate top-level tools first, then input-level declarations grouped by
+	// chronological input index (earliest appearance per name), so later
+	// additional_tools or tool_search_output items never rename earlier tools.
+	descriptors := responsesToolDescriptors(root, toolSearch)
+	var topLevel []string
+	var detachedAdditional []string
+	type inputToolEntry struct {
+		inputIndex int
+		order      int
+		name       string
+	}
+	var inputEntries []inputToolEntry
+	seenScheduled := map[string]bool{}
+	for _, d := range descriptors {
+		w, ok := winners[d.name]
+		if !ok {
 			continue
 		}
-		switch d.toolType {
-		case "function", "custom":
-			declared = append(declared, d.name)
-		default:
-			m.assign(d.name, d.name, taken)
+		if w.toolType != "function" && w.toolType != "custom" {
+			if w.order == d.order {
+				m.assign(d.name, d.name, taken)
+			}
+			continue
+		}
+		if d.sourcePriority == 0 {
+			if !seenScheduled[d.name] {
+				seenScheduled[d.name] = true
+				topLevel = append(topLevel, d.name)
+			}
 		}
 	}
-	m.allocate(declared, taken)
+	for _, d := range descriptors {
+		w, ok := winners[d.name]
+		if !ok || (w.toolType != "function" && w.toolType != "custom") || seenScheduled[d.name] {
+			continue
+		}
+		if d.inputIndex < 0 {
+			seenScheduled[d.name] = true
+			detachedAdditional = append(detachedAdditional, d.name)
+			continue
+		}
+		inputEntries = append(inputEntries, inputToolEntry{
+			inputIndex: d.inputIndex,
+			order:      d.order,
+			name:       d.name,
+		})
+	}
+	sort.Slice(inputEntries, func(i, j int) bool {
+		if inputEntries[i].inputIndex != inputEntries[j].inputIndex {
+			return inputEntries[i].inputIndex < inputEntries[j].inputIndex
+		}
+		return inputEntries[i].order < inputEntries[j].order
+	})
+	m.allocate(topLevel, taken)
+	m.allocate(detachedAdditional, taken)
+	for i := 0; i < len(inputEntries); {
+		idx := inputEntries[i].inputIndex
+		var group []string
+		for i < len(inputEntries) && inputEntries[i].inputIndex == idx {
+			name := inputEntries[i].name
+			i++
+			if seenScheduled[name] {
+				continue
+			}
+			seenScheduled[name] = true
+			group = append(group, name)
+		}
+		m.allocate(group, taken)
+	}
 	m.allocate(responsesHistoryToolIdentities(root), taken)
 	return m
 }

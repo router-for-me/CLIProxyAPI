@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2974,6 +2975,83 @@ func TestHomeCodexModels_MaxContextLength(t *testing.T) {
 	}
 }
 
+func TestHomeCodexModels_InputModalities(t *testing.T) {
+	entries, errDecode := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "partial-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"}
+		],
+		"copilot": [
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image"]},
+			{"id": "partial-astra"},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"},
+			{"id": "copilot-only-undeclared-astra", "name": "gpt-6.3-astra"}
+		]
+	}`))
+	if errDecode != nil {
+		t.Fatalf("decodeHomeModels error = %v", errDecode)
+	}
+
+	formatted := make(map[string]map[string]any, len(entries))
+	for _, entry := range entries {
+		formatted[entry.id] = formatHomeCodexModel(entry)
+	}
+
+	if got, ok := formatted["gpt-6.3-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image", "audio"}) {
+		t.Fatalf("gpt-6.3-astra supportedInputModalities = %#v, want [text image audio]", formatted["gpt-6.3-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["shared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("shared-astra supportedInputModalities = %#v, want [text image]", formatted["shared-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["partial-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("partial-astra supportedInputModalities = %#v, want [text image]", formatted["partial-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["undeclared-mixed-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("undeclared-mixed-astra supportedInputModalities = %#v, want [text image]", formatted["undeclared-mixed-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["copilot-only-undeclared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("copilot-only-undeclared-astra supportedInputModalities = %#v, want [text image]", formatted["copilot-only-undeclared-astra"]["supportedInputModalities"])
+	}
+
+	aliasedEntries, errAliased := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "name": "custom-unknown-model"}
+		]
+	}`))
+	if errAliased != nil || len(aliasedEntries) != 1 {
+		t.Fatalf("decodeHomeModels aliased = %+v, err = %v", aliasedEntries, errAliased)
+	}
+	aliasedFormatted := formatHomeCodexModel(aliasedEntries[0])
+	if got, ok := aliasedFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("aliased undeclared codex supportedInputModalities = %#v, want [text image]", aliasedFormatted["supportedInputModalities"])
+	}
+
+	crossChannelEntries, errCross := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gemini-2.5-pro"}
+		]
+	}`))
+	if errCross != nil || len(crossChannelEntries) != 1 {
+		t.Fatalf("decodeHomeModels crossChannel = %+v, err = %v", crossChannelEntries, errCross)
+	}
+	crossFormatted := formatHomeCodexModel(crossChannelEntries[0])
+	if got, ok := crossFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("cross-channel undeclared codex supportedInputModalities = %#v, want [text image]", crossFormatted["supportedInputModalities"])
+	}
+
+	resp := codexmodels.BuildResponseForClient([]map[string]any{formatted["gpt-6.3-astra"]}, nil, false, "0.177.4")
+	models, okModels := resp["models"].([]map[string]any)
+	if !okModels || len(models) != 1 {
+		t.Fatalf("models = %#v, want 1 model", resp["models"])
+	}
+	mods, okMods := models[0]["input_modalities"].([]any)
+	if !okMods || len(mods) != 3 || mods[0] != "text" || mods[1] != "image" || mods[2] != "audio" {
+		t.Fatalf("gpt-6.3-astra input_modalities = %#v, want [text image audio]", models[0]["input_modalities"])
+	}
+}
+
 func TestHomeCodexModels_OAuthSettingsChannelIsolation(t *testing.T) {
 	cfg := &proxyconfig.Config{
 		OAuthSettings: map[string][]proxyconfig.OAuthModelSetting{
@@ -3119,6 +3197,58 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
 
 	if got := executor.AntigravityTransportsLen(); got != 0 {
 		t.Fatalf("AntigravityTransportsLen() after reload = %d, want 0", got)
+	}
+}
+
+func TestUpdateClientsContext_MetaConnectionPoolPurgesTransports(t *testing.T) {
+	server := newTestServer(t)
+
+	enabled := true
+	disabled := false
+
+	cfg1 := *server.cfg
+	cfg1.Meta.ConnectionPool.Enabled = &enabled
+	cfg1.Meta.ConnectionPool.IdleConnTimeout = "90s"
+	server.oldConfigYaml, _ = yaml.Marshal(&cfg1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	testAuth := &auth.Auth{
+		ID:       "hot-reload-meta-auth",
+		Provider: "meta",
+		Attributes: map[string]string{
+			"base_url": srv.URL,
+			"api_key":  "LLM|hot-reload-meta-token",
+		},
+	}
+	exec := executor.NewMetaExecutor(&cfg1)
+	req, errReq := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/muse-code/config", nil)
+	if errReq != nil {
+		t.Fatalf("NewRequestWithContext() error = %v", errReq)
+	}
+	resp, errDo := exec.HttpRequest(context.Background(), testAuth, req)
+	if errDo != nil {
+		t.Fatalf("HttpRequest() error = %v", errDo)
+	}
+	_ = resp.Body.Close()
+
+	if runtimehelps.MetaTransportsLen() == 0 {
+		t.Fatal("expected Meta transports to be cached before hot reload")
+	}
+
+	cfg2 := cfg1
+	cfg2.Meta.ConnectionPool.Enabled = &disabled
+	cfg2.Meta.ConnectionPool.IdleConnTimeout = "30s"
+
+	if ok := server.UpdateClientsContext(context.Background(), &cfg2); !ok {
+		t.Fatal("UpdateClientsContext returned false")
+	}
+
+	if got := runtimehelps.MetaTransportsLen(); got != 0 {
+		t.Fatalf("MetaTransportsLen() after reload = %d, want 0", got)
 	}
 }
 

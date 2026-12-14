@@ -654,6 +654,39 @@ func (e *ClaudeExecutor) pinResponsesSystemItemPlacement(ctx context.Context, au
 	return responsesclaude.WithTopLevelSystemItems(ctx, !inPlace)
 }
 
+// pinResponsesInlineAdditionalTools decides, before translation, whether
+// mid-conversation Responses additional_tools items become in-place role=system
+// tool_addition blocks (inline-tools-2026-09-15) instead of mutating Claude's
+// top-level tools[]. It requires first-party Anthropic, a cloaked CLI wire that
+// emits both mid-conversation-tool-changes and inline-tools betas, and a model
+// that accepts them.
+func (e *ClaudeExecutor) pinResponsesInlineAdditionalTools(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, baseURL, upstreamModel string, policy claudeWirePolicy) context.Context {
+	if from != sdktranslator.FormatOpenAIResponse {
+		return ctx
+	}
+	inline := isAnthropicUpstreamBase(baseURL) &&
+		policy.Cloak &&
+		!policy.Uncloak &&
+		!util.IsClaudeLegacySystemReminderModel(upstreamModel) &&
+		!isClaudeSonnet5Model(upstreamModel) &&
+		!rebuildMidSystemMessageEnabled(e.cfg, auth) &&
+		!e.claudeBetaStripped(claudeInlineToolsBeta) &&
+		!e.claudeBetaStripped(claudeMidConvToolChangesBeta)
+	return responsesclaude.WithInlineAdditionalTools(ctx, inline)
+}
+
+func (e *ClaudeExecutor) claudeBetaStripped(beta string) bool {
+	if e == nil || e.cfg == nil {
+		return false
+	}
+	for _, entry := range e.cfg.ClaudeHeaderDefaults.AnthropicBetaStrip {
+		if strings.EqualFold(strings.TrimSpace(entry), beta) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *ClaudeExecutor) modelLevelCooling() bool {
 	return e != nil && e.cfg != nil && e.cfg.Claude.ModelLevelCooling
 }

@@ -1014,3 +1014,32 @@ func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
 		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
 	}
 }
+
+func TestBuildConfigChangeDetails_MetaConnectionPool(t *testing.T) {
+	disabled := false
+	enabled := true
+	maxOld := 2
+	maxNew := 4
+	oldCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &disabled,
+				IdleConnTimeout:     "90s",
+				MaxIdleConnsPerHost: &maxOld,
+			},
+		},
+	}
+	newCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &enabled,
+				IdleConnTimeout:     "120s",
+				MaxIdleConnsPerHost: &maxNew,
+			},
+		},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "meta.connection-pool.enabled: false -> true")
+	expectContains(t, changes, `meta.connection-pool.idle-conn-timeout: "90s" -> "120s"`)
+	expectContains(t, changes, "meta.connection-pool.max-idle-conns-per-host: 2 -> 4")
+}

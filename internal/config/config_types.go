@@ -129,6 +129,8 @@ type ClaudeConfig struct {
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
 	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
+	// UpstreamRequestCompression enables gzip request bodies for https://api.anthropic.com.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
 	// this many days in in-memory mode (server.kv-store.disabled: true without
 	// Home), independently of continuity expiry and credential switches. A nil
@@ -162,6 +164,10 @@ type ClaudeCloakDefaults struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+	// CallerSystemAsReminder places cloaked caller system prompts inside the first user message
+	// as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	// This keeps the first-turn prefix stable for prompt caching across turns 1 and 2.
+	CallerSystemAsReminder bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
@@ -369,6 +375,29 @@ type AntigravityConnectionPoolConfig struct {
 	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
 
 	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential.
+	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
+	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
+// MetaConfig configures provider-wide Meta (Muse Code) request behavior.
+type MetaConfig struct {
+	// ConnectionPool controls upstream HTTP/1.1 connection pooling across all Meta OAuth
+	// and meta-api-key credentials, matching the official Muse Code CLI transport.
+	ConnectionPool MetaConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+}
+
+// MetaConnectionPoolConfig controls upstream HTTP/1.1 keep-alive connection pooling
+// for Meta credentials, matching official Muse Code CLI (ALPN=[http/1.1], HTTP/1.1).
+type MetaConnectionPoolConfig struct {
+	// Enabled controls whether upstream connection pooling is active for all Meta credentials.
+	// Defaults to false (short-lived HTTP/1.1 connections). Set to true to enable credential-scoped pooling.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// IdleConnTimeout specifies how long an idle connection stays in the pool before expiring.
+	// Defaults to "60s" (10s safety margin below Meta edge's observed ~70s idle disconnect).
+	IdleConnTimeout string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
+
+	// MaxIdleConnsPerHost specifies the maximum number of idle connections to retain per host per credential lane.
 	// Defaults to 2. Zero or negative values disable idle pooling (short-lived connection mode).
 	MaxIdleConnsPerHost *int `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
 }
@@ -1035,6 +1064,11 @@ type CloakConfig struct {
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Overrides upstream.claude.cloak.cache-ttl for this credential.
 	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+
+	// CallerSystemAsReminder optionally overrides upstream.claude.cloak.caller-system-as-reminder
+	// for this credential. When true, cloaked caller system prompts are prepended to the first user
+	// message as <system-reminder> blocks instead of a mid-conversation role=system turn.
+	CallerSystemAsReminder *bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,
@@ -1185,6 +1219,9 @@ type CodexKey struct {
 
 	// Websockets enables the Responses API websocket transport for this credential.
 	Websockets bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+
+	// HTTPToWebsockets routes non-websocket (HTTP) downstream requests through the Codex upstream websocket transport.
+	HTTPToWebsockets bool `yaml:"http-to-websockets,omitempty" json:"http-to-websockets,omitempty"`
 
 	// AlphaSearch allows this Codex API key to serve the Alpha Search endpoint.
 	AlphaSearch bool `yaml:"alpha-search,omitempty" json:"alpha-search,omitempty"`
@@ -1433,6 +1470,11 @@ type OpenAICompatibility struct {
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+}
+
+// CompatibilityIdentity returns the fields used to select a provider group.
+func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
+	return c.Name, c.BaseURL, c.Disabled
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
