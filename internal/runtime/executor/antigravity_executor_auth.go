@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -749,7 +750,7 @@ func invalidAntigravityAICodeTokenError() statusErr {
 }
 
 // newAntigravityAICodeOAuthHTTPClient builds an isolated per-credential HTTP/1.1
-// no-ALPN client for downscoped scope=auth/aicode token minting, sharing the
+// client (ALPN as newAntigravityOAuthHTTPClient) for downscoped scope=auth/aicode token minting, sharing the
 // unified Antigravity OAuth refresh transport.
 func newAntigravityAICodeOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
 	return newAntigravityOAuthHTTPClient(ctx, cfg, auth, 0)
@@ -1463,9 +1464,9 @@ func antigravityBodyHasNonValidationStrictDenial(body []byte) bool {
 }
 
 // newAntigravityOAuthHTTPClient creates an isolated per-refresh HTTP/1.1
-// no-ALPN client for Antigravity OAuth token refresh on oauth2.googleapis.com,
+// client, offering the ALPN of the credential's platform, for Antigravity OAuth token refresh on oauth2.googleapis.com,
 // matching native Antigravity Hub 2.35.2's withCloudCodeOAuthHTTPClient.
-// Any resolved *http.Transport is cloned with HTTP/2 disabled, ALPN omitted,
+// Any resolved *http.Transport is cloned with HTTP/2 disabled, that ALPN set,
 // and MaxIdleConnsPerHost=-1 so distinct credentials never share a TCP/TLS
 // connection and one-off refreshes do not retain idle sockets.
 func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (*http.Client, func()) {
@@ -1473,7 +1474,10 @@ func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth
 	if client.Transport == nil && antigravityBaseTransport != nil && antigravityBaseTransport != antigravityInitialBaseTransport {
 		client.Transport = antigravityBaseTransport
 	}
-	isolated, cleanup := sdkauth.AntigravityOAuthClient(client)
+	// Refresh and token minting send no Hub User-Agent and the quota probe sends
+	// resolveLoadCodeAssistUserAgent; none applies custom headers, so the connection
+	// offers the ALPN of resolveUserAgent's platform.
+	isolated, cleanup := sdkauth.AntigravityOAuthClientWithALPN(client, antigravityALPNProtocols(auth, cfg))
 	return httptransport.Decorate(ctx, isolated), cleanup
 }
 
@@ -1496,6 +1500,15 @@ func newAntigravityProjectDiscoveryHTTPClient(ctx context.Context, cfg *config.C
 	}
 	owned := transport.Clone()
 	owned.MaxIdleConnsPerHost = -1
+	// Discovery sends the Hub User-Agent of the configured platform (antigravity.NewAntigravityAuth), not the
+	// credential's own, so its connection offers that platform's ALPN.
+	if owned.TLSClientConfig != nil {
+		platform := ""
+		if cfg != nil {
+			platform = cfg.Antigravity.UserAgentPlatform
+		}
+		owned.TLSClientConfig.NextProtos = misc.AntigravityALPNProtocolsForPlatform(misc.AntigravityEffectivePlatform(platform))
+	}
 	clone := *client
 	clone.Transport = owned
 	cleanup = owned.CloseIdleConnections
@@ -1561,7 +1574,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
+	projectID, paidTierID, errFetch := antigravity.NewAntigravityPlatformAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch

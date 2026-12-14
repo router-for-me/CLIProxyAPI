@@ -9,6 +9,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -54,6 +55,10 @@ func (s *Service) Run(ctx context.Context) error {
 		s.homeMu.Unlock()
 	}()
 
+	// Embedders run without the server's startup, so set the Antigravity platform here, before anything sends.
+	if startCfg := s.currentConfig(); startCfg != nil {
+		misc.SetAntigravityDefaultPlatform(startCfg.Antigravity.UserAgentPlatform)
+	}
 	s.startModelCatalogUpdaters(ctx)
 
 	usage.StartDefault(ctx)

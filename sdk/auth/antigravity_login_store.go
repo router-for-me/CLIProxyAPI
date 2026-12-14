@@ -163,7 +163,7 @@ func saveAntigravityLoginRecord(
 }
 
 func (m *Manager) saveAntigravityLogin(ctx context.Context, cfg *config.Config, record *coreauth.Auth, proxy string) (*coreauth.Auth, string, error) {
-	identity := antigravity.NewAntigravityAuth(cfg, nil)
+	identity := antigravity.NewAntigravityPlatformAuth(cfg, nil)
 	return saveAntigravityLoginRecord(ctx, m.store, cfg, record, proxy, identity.FetchLoginIdentity, nil)
 }
 

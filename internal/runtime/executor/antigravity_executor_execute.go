@@ -274,6 +274,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
+	ctx = withAntigravityTurnUserAgent(ctx, auth, e.cfg)
 	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
 	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)
@@ -1012,6 +1013,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
+	ctx = withAntigravityTurnUserAgent(ctx, auth, e.cfg)
 	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
 	defer releaseTurn()
 	httpClient = reporter.TrackHTTPClient(httpClient)

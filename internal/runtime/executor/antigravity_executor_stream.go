@@ -84,6 +84,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
 	baseURL := resolveAntigravityRequestBaseURL(auth)
+	ctx = withAntigravityTurnUserAgent(ctx, auth, e.cfg)
 	httpClient, releaseTurn := newAntigravityTurnClient(ctx, e.cfg, auth)
 	handedOff := false
 	defer func() {

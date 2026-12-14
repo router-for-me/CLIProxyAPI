@@ -171,6 +171,12 @@ func ParseAntigravityAICodeGrant(body []byte, requestedAt time.Time) (string, ti
 // AntigravityOAuthClient isolates an OAuth exchange from shared idle pools.
 // Preserve custom transports and the caller's proxy, cookies and timeout.
 func AntigravityOAuthClient(client *http.Client) (*http.Client, func()) {
+	return AntigravityOAuthClientWithALPN(client, nil)
+}
+
+// AntigravityOAuthClientWithALPN is AntigravityOAuthClient with the ALPN protocols
+// the connection offers (none, or http/1.1 for a Linux x64 credential).
+func AntigravityOAuthClientWithALPN(client *http.Client, alpn []string) (*http.Client, func()) {
 	var isolated http.Client
 	if client != nil {
 		isolated = *client
@@ -187,7 +193,7 @@ func AntigravityOAuthClient(client *http.Client) (*http.Client, func()) {
 	if base != nil {
 		owned = base.Clone()
 	}
-	configureAntigravityHTTP11Transport(owned)
+	configureAntigravityHTTP11Transport(owned, alpn)
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	owned.Protocols = &protocols
