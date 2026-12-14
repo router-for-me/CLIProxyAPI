@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type codexModelsCaptureExecutor struct {
@@ -157,12 +160,68 @@ func TestCodexModelsPassesThroughNotModified(t *testing.T) {
 	}
 }
 
+func TestCodexModelsDecodesCompressedCatalog(t *testing.T) {
+	const catalog = `{"models":[{"slug":"gpt-upstream"}]}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write([]byte(catalog)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	server := newTestServer(t)
+	executor := &codexModelsCaptureExecutor{
+		header: http.Header{"Content-Type": []string{"application/json"}, "Content-Encoding": []string{"gzip"}},
+		body:   compressed.String(),
+	}
+	server.handlers.AuthManager.RegisterExecutor(executor)
+	registerCodexModelsAuth(t, server, codexOAuthCredential())
+
+	rr := serveCodexModels(server, nil)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	if got := rr.Body.String(); got != catalog {
+		t.Fatalf("body = %q, want decoded catalog %q", got, catalog)
+	}
+	if got := rr.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("Content-Encoding = %q, want none", got)
+	}
+}
+
+// responseInterceptingHost is a plugin host whose response interceptors are active.
+type responseInterceptingHost struct{}
+
+func (responseInterceptingHost) InterceptRequestBeforeAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{}
+}
+
+func (responseInterceptingHost) InterceptRequestAfterAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{}
+}
+
+func (responseInterceptingHost) InterceptResponse(context.Context, pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+	return pluginapi.ResponseInterceptResponse{}
+}
+
+func (responseInterceptingHost) InterceptStreamChunk(context.Context, pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+	return pluginapi.StreamChunkInterceptResponse{}
+}
+
+func (responseInterceptingHost) HasResponseInterceptors() bool { return true }
+
 func TestCodexModelsFallsBackToLocalCatalog(t *testing.T) {
+	prefixed := codexOAuthCredential()
+	prefixed.Prefix = "team"
 	tests := []struct {
-		name       string
-		credential *auth.Auth
-		executor   *codexModelsCaptureExecutor
-		wantCalls  int
+		name        string
+		credential  *auth.Auth
+		executor    *codexModelsCaptureExecutor
+		forcePrefix bool
+		intercept   bool
+		wantCalls   int
 	}{
 		{name: "no credential", executor: &codexModelsCaptureExecutor{}},
 		{
@@ -177,10 +236,16 @@ func TestCodexModelsFallsBackToLocalCatalog(t *testing.T) {
 		},
 		{name: "upstream error status", credential: codexOAuthCredential(), executor: &codexModelsCaptureExecutor{status: http.StatusUnauthorized, body: `{"detail":"expired"}`}, wantCalls: 1},
 		{name: "upstream transport error", credential: codexOAuthCredential(), executor: &codexModelsCaptureExecutor{httpErr: io.ErrUnexpectedEOF}, wantCalls: 1},
+		{name: "prefixed credential with forced prefixes", credential: prefixed, executor: &codexModelsCaptureExecutor{}, forcePrefix: true},
+		{name: "model list interceptors", credential: codexOAuthCredential(), executor: &codexModelsCaptureExecutor{}, intercept: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newTestServer(t)
+			server.cfg.ForceModelPrefix = tt.forcePrefix
+			if tt.intercept {
+				server.handlers.SetPluginHost(responseInterceptingHost{})
+			}
 			server.handlers.AuthManager.RegisterExecutor(tt.executor)
 			if tt.credential != nil {
 				registerCodexModelsAuth(t, server, tt.credential)

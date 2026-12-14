@@ -42,10 +42,20 @@ func (s *Server) forwardCodexModels(c *gin.Context) bool {
 	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil || s.handlers.AuthManager.HomeEnabled() {
 		return false
 	}
+	// Plugins may rewrite model lists; the local catalog passes through their interceptors.
+	if s.handlers.HasResponseInterceptors() {
+		return false
+	}
 	manager := s.handlers.AuthManager
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
 	selected, err := manager.SelectAuthWithCredentialPolicy(ctx, "codex", "", auth.CredentialPolicyCodexModelsV1, coreexecutor.Options{Headers: c.Request.Header.Clone()})
 	if err != nil || selected == nil {
+		return false
+	}
+	cfg := s.getConfig()
+	// With force-model-prefix, a prefixed credential serves only <prefix>/<model> IDs,
+	// which the upstream catalog does not list.
+	if cfg != nil && cfg.ForceModelPrefix && strings.TrimSpace(selected.Prefix) != "" {
 		return false
 	}
 
@@ -70,7 +80,6 @@ func (s *Server) forwardCodexModels(c *gin.Context) bool {
 		return false
 	}
 
-	cfg := s.getConfig()
 	authType, authValue := selected.AccountInfo()
 	helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{
 		URL:       upstreamURL,
@@ -88,13 +97,20 @@ func (s *Server) forwardCodexModels(c *gin.Context) bool {
 		log.WithError(err).Warn("codex models: upstream request failed, serving local catalog")
 		return false
 	}
+	helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, resp.Header.Clone())
+	// A credential may request compression through custom headers; forward plain JSON.
+	decoded, err := helps.DecodeResponseBody(resp.Body, resp.Header)
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, cfg, err)
+		log.WithError(err).Warn("codex models: failed to decode upstream response, serving local catalog")
+		return false
+	}
 	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
+		if errClose := decoded.Close(); errClose != nil {
 			log.Errorf("codex models: close response body error: %v", errClose)
 		}
 	}()
-	helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, resp.Header.Clone())
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	body, err := io.ReadAll(io.LimitReader(decoded, 32<<20))
 	helps.AppendAPIResponseChunk(ctx, cfg, body)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, cfg, err)
