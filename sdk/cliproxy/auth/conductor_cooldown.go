@@ -3263,10 +3263,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if at.IsZero() {
 			at = now
 		}
-		observation := quotaObservation{success: result.Success}
-		if len(result.quotaSamples) > 1 {
-			observation.events = result.quotaSamples
-		}
+		observation := quotaObservation{success: result.Success, events: result.quotaSamples}
 		auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
 		if modelState != nil {
 			modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)

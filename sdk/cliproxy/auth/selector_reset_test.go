@@ -47,6 +47,14 @@ func TestResetProviderDecision(t *testing.T) {
 			}
 		})
 	}
+	now := time.Now()
+	a := &Auth{}
+	a.verifyReset("gpt", now)
+	a.recordReset(resetSample{at: now.Add(time.Second), windows: []resetWindow{{policy: -1}}})
+	a.recordReset(resetSample{at: now.Add(2 * time.Second), windows: []resetWindow{{policy: 1, probeStarted: now.Add(-time.Second)}}})
+	if a.resets.choice("gpt", now.Add(3*time.Second)).blockedUntil.IsZero() {
+		t.Error("older poll replaced a direct denial")
+	}
 }
 
 func TestResetManagerSelection(t *testing.T) {
@@ -552,7 +560,15 @@ func TestResetPassiveReceipt(t *testing.T) {
 		ctx := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
 		at := time.Now()
 		logging.SetResponseHeaders(ctx, resetHeaders(100, at.Add(time.Hour)))
+		credits := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+		logging.SetResponseHeaders(credits, resetHeaders(100, at.Add(time.Hour)))
 		time.Sleep(11 * time.Minute)
+		logging.MergeResponseHeaders(credits, http.Header{"X-Codex-Credits-Balance": {"20"}})
+		m.MarkResult(credits, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: true})
+		passive, _ := m.GetByID(a.ID)
+		if !m.resetChoice(passive, "gpt", time.Now()).blockedUntil.IsZero() {
+			t.Error("credits shifted the original deadline")
+		}
 		logging.MergeResponseHeaders(ctx, http.Header{
 			"X-Codex-Bengalfox-Primary-Used-Percent":        {"100"},
 			"X-Codex-Bengalfox-Primary-Reset-After-Seconds": {"600"},
@@ -699,6 +715,15 @@ func TestResetWindowExpiry(t *testing.T) {
 	a.verifyReset("gpt", now.Add(48*time.Minute))
 	if !a.resets.choice("gpt", now.Add(49*time.Minute)).blockedUntil.IsZero() || a.resets.choice("other", now.Add(49*time.Minute)).blockedUntil.IsZero() {
 		t.Fatal("verification crossed model scope")
+	}
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a = &Auth{Provider: "codex"}
+	reset := now.Add(50 * time.Minute)
+	a.recordReset(resetSample{at: now, model: "gpt", windows: []resetWindow{{Name: "Primary", Reset: reset}}})
+	a.recordReset(resetSample{at: now.Add(44 * time.Minute), model: "gpt", windows: []resetWindow{{Name: "Primary", Left: fraction(0)}}})
+	at := now.Add(46 * time.Minute)
+	if !m.rebuildResets(a, at).choice("gpt", at).blockedUntil.Equal(reset) {
+		t.Error("rebuild lost the deadline for a fresh counter")
 	}
 }
 

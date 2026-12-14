@@ -69,7 +69,9 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 	retained := map[time.Time]bool{}
 	if a.resets != nil && a.Provider != "devin" {
 		for _, s := range a.resets.history {
-			if now.Sub(s.at) >= resetFreshness || s.windows[0].plugin {
+			// Replay the same history horizon as recordReset. Older calendars
+			// can still support fresh counters; choice checks eligibility.
+			if now.Sub(s.at) >= 2*resetFreshness || s.windows[0].plugin {
 				continue
 			}
 			s.windows = slices.Clone(s.windows)
