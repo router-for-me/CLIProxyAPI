@@ -931,7 +931,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.ClearFileSnapshot()
 	auth.resets, auth.resetOwnerVersion = existing.resets, existing.resetOwnerVersion
 	if (auth.resets != nil || resetEnabled(m.selector)) && !sameResetOwner(existing, auth, mode) {
-		auth.resets = &resetBook{floor: now}
 		// Identity can change independently of the token used by in-flight requests.
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion+1)
 		auth.resetOwnerVersion = auth.CredentialVersion
@@ -943,6 +942,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				state.Quota.ClearObservationSignals()
 			}
 		}
+		// A refresh can supply the new owner's quota just before publication.
+		auth.resets = nil
+		auth.resets = m.rebuildResets(auth, now)
+		auth.resets.floor = now
 	}
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone

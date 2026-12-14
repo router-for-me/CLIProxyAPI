@@ -289,13 +289,21 @@ func TestResetPluginWindows(t *testing.T) {
 		t.Errorf("Spark-named plugin route lost its account quota: %+v", spark)
 	}
 	m := NewManager(nil, &EarliestResetSelector{}, nil)
-	a.Provider = "claude"
-	m.auths["plugin"] = a
+	a.ID, a.Provider, a.Status = "plugin", "claude", StatusActive
+	m.auths[a.ID] = a
 	cfg := &config.Config{}
 	cfg.Claude.ModelLevelCooling = true
 	m.SetConfig(cfg)
 	if m.resetChoice(a, "model", now.Add(time.Second)).blockedUntil.IsZero() {
 		t.Error("cooling scope change discarded plugin quota")
+	}
+	m.SetSelector(&RoundRobinSelector{})
+	ctx := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(ctx, http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {"0.2"}})
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "model", Success: true})
+	m.SetSelector(&EarliestResetSelector{})
+	if !m.ResetBlocked(a, "model", time.Now()) {
+		t.Error("passive native update discarded plugin quota")
 	}
 	snapshot(now.Add(time.Minute), weekly, pluginapi.QuotaBucket{Window: "5h", RemainingFraction: 0.5})
 	if len(a.resets.Windows) != 2 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
@@ -396,6 +404,9 @@ func TestResetStrategySwitch(t *testing.T) {
 					report("other", "other", 0) // The account's latest snapshot no longer mentions Spark.
 				}
 				m.SetSelector(&EarliestResetSelector{})
+				if scoped {
+					m.MarkResult(t.Context(), Result{AuthID: provider, Provider: provider, Model: "two", Success: true, CompletedResponse: true, OperatorVerify: true})
+				}
 				wantBothBlocked := !scoped
 				if !blocked("one") || blocked("two") != wantBothBlocked {
 					t.Error("wrong quota scope after enabling")
@@ -598,7 +609,7 @@ func TestResetPollInterval(t *testing.T) {
 }
 
 func TestResetCheckpoint(t *testing.T) {
-	now := time.Now()
+	now := time.Now().Add(-11 * time.Minute)
 	a := &Auth{}
 	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "weekly", Period: weekSeconds, Reset: now.Add(time.Hour)}}})
 	for i := 1; i <= 600; i++ {
@@ -608,6 +619,18 @@ func TestResetCheckpoint(t *testing.T) {
 	got := a.resets.choice("", now.Add(11*time.Minute))
 	if len(a.resets.history) > 512 || !got.weekly || !got.deadline.Equal(now.Add(time.Hour)) || !got.blockedUntil.IsZero() {
 		t.Fatalf("replayed decision %+v", got)
+	}
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a.Provider = "codex"
+	state := &ModelState{}
+	state.Quota.ObserveResponseHeadersForProvider("codex", http.Header{"X-Codex-Primary-Used-Percent": {"100"}}, now)
+	a.ModelStates = map[string]*ModelState{"other": state}
+	m.auths["busy"] = a
+	cfg := &config.Config{}
+	cfg.Codex.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	if !m.ResetBlocked(a, "other", time.Now()) {
+		t.Error("history compaction hid a fresh passive observation")
 	}
 }
 

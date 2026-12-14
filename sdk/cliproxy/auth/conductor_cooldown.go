@@ -189,10 +189,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		if a == nil || a.resets == nil || modelScopedResets(previousCfg, a.Provider) == modelScopedResets(cfg, a.Provider) {
 			continue
 		}
-		a.resets = a.resets.pluginBaseline()
-		for _, seed := range m.resetSeeds(a, time.Now()) {
-			a.recordReset(seed)
-		}
+		a.resets = m.rebuildResets(a, time.Now())
 	}
 	m.mu.Unlock()
 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || RefreshPolicyForConfig(previousCfg) != RefreshPolicyForConfig(cfg) {
@@ -2423,10 +2420,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		// A passive observation made under another strategy supersedes the
 		// old replay buffer. Bootstrap from the updated snapshot on re-enable.
-		if !trackResets && auth.resets != nil && effect.quotaObserved {
-			auth.resets = nil
+		if !trackResets && effect.quotaObserved && auth.resets != nil && len(auth.resets.history) > 0 {
+			auth.resets = auth.resets.pluginBaseline()
 		}
 		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
+			auth.resets = m.resetSnapshot(auth, now)
 			auth.verifyReset(verifyModel, started)
 		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
