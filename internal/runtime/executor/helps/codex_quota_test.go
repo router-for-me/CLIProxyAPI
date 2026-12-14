@@ -338,3 +338,13 @@ func TestMergeWebsocketQuotaHeaders(t *testing.T) {
 		t.Fatalf("merged response headers = %#v", headers)
 	}
 }
+
+func TestCodexUsageAndStreamAgree(t *testing.T) {
+	usage := ParseCodexUsageHeaders([]byte(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1800000000}}}`))
+	stream := ParseCodexQuotaEventHeaders([]byte(`{"type":"codex.rate_limits","rate_limits":{"allowed":true,"limit_reached":false,"primary":{"used_percent":100,"window_minutes":10080,"reset_at":1800000000}}}`))
+	for key, want := range map[string]string{"Allowed": "true", "Limit-Reached": "false", "Primary-Used-Percent": "100", "Primary-Window-Minutes": "10080", "Primary-Reset-At": "1800000000"} {
+		if usage.Get("X-Codex-"+key) != want || stream.Get("X-Codex-"+key) != want {
+			t.Fatalf("%s: usage=%v stream=%v", key, usage, stream)
+		}
+	}
+}

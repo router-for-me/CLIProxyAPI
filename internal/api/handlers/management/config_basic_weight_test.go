@@ -10,3 +10,9 @@ func TestNormalizeRoutingStrategyWeightedRoundRobin(t *testing.T) {
 		}
 	}
 }
+
+func TestResetStrategyManagement(t *testing.T) {
+	if strategy, ok := normalizeRoutingStrategy(" Earliest-Reset "); !ok || strategy != "earliest-reset" {
+		t.Fatalf("strategy %q, ok %v", strategy, ok)
+	}
+}
