@@ -441,3 +441,59 @@ func TestIsClientCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDevinContentPolicyError(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		err    error
+		want   bool
+	}{
+		{
+			name:   "devin content policy 403",
+			status: http.StatusForbidden,
+			err:    errors.New("devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."),
+			want:   true,
+		},
+		{
+			name: "devin content policy from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "devin upstream error (permission_denied): Your request was blocked by our content policy.",
+			},
+			want: true,
+		},
+		{
+			name:   "devin MCP config 403 is not content policy",
+			status: http.StatusForbidden,
+			err:    errors.New("devin upstream error (permission_denied): Unable to process request due to an MCP configuration issue."),
+			want:   false,
+		},
+		{
+			name:   "non-403 status returns false",
+			status: http.StatusBadRequest,
+			err:    errors.New("devin upstream error (permission_denied): Your request was blocked by our content policy."),
+			want:   false,
+		},
+		{
+			name:   "non-devin content policy 403 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("permission_denied: Your request was blocked by our content policy."),
+			want:   false,
+		},
+		{
+			name:   "generic 403 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden"),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsDevinContentPolicyError(tc.status, tc.err); got != tc.want {
+				t.Fatalf("IsDevinContentPolicyError(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
+			}
+		})
+	}
+}
