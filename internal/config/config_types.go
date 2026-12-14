@@ -852,23 +852,6 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
-// NormalizedStrategy keeps management writes and runtime selection in sync.
-func (r RoutingConfig) NormalizedStrategy() (string, bool) {
-	normalized := strings.ToLower(strings.TrimSpace(r.Strategy))
-	switch normalized {
-	case "", "round-robin", "roundrobin", "rr":
-		return "round-robin", true
-	case "weighted-round-robin", "weightedroundrobin", "wrr":
-		return "weighted-round-robin", true
-	case "earliest-reset":
-		return "earliest-reset", true
-	case "fill-first", "fillfirst", "ff":
-		return "fill-first", true
-	default:
-		return "", false
-	}
-}
-
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// Strategy selects the credential selection strategy.
