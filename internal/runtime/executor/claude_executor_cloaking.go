@@ -2206,7 +2206,7 @@ func insertClaudeMidConversationSystemBlocksDoc(doc *ojson.Doc, blocks []forward
 		matches := true
 		for idx, block := range blocks {
 			message := messageBlocks[insertAt+idx]
-			if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+			if !claudeMidSystemMessageMatchesForwardedBlock(message, block, isExplicit) {
 				matches = false
 				break
 			}
@@ -2296,6 +2296,49 @@ func claudeMidConversationSystemRelocationInvertsTTLDoc(
 		}
 	}
 	return false
+}
+
+func claudeMidSystemMessageMatchesForwardedBlock(message ojson.Result, block forwardedClaudeSystemPromptBlock, isExplicit bool) bool {
+	if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+		return false
+	}
+	gotCC, gotHasCC := claudeMessageLastCacheControl(message.Get("content"))
+	if block.RawCC != "" {
+		if !gotHasCC {
+			return false
+		}
+		wantCC := ojson.Parse(block.RawCC)
+		if gotCC.Raw == wantCC.Raw {
+			return true
+		}
+		return len(gotCC.Map()) == len(wantCC.Map()) &&
+			gotCC.Get("type").String() == wantCC.Get("type").String() &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(wantCC.Get("ttl").String()) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == strings.TrimSpace(wantCC.Get("scope").String())
+	}
+	if !isExplicit {
+		if !gotHasCC {
+			return false
+		}
+		return gotCC.Get("type").String() == claudeCodeCacheControl.Type &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(claudeCodeCacheControl.TTL) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == ""
+	}
+	return !gotHasCC
+}
+
+func claudeMessageLastCacheControl(content ojson.Result) (ojson.Result, bool) {
+	if !content.IsArray() {
+		return ojson.Result{}, false
+	}
+	blocks := content.Array()
+	for i := len(blocks) - 1; i >= 0; i-- {
+		cc := blocks[i].Get("cache_control")
+		if isValidClaudeCacheControl(cc) {
+			return cc, true
+		}
+	}
+	return ojson.Result{}, false
 }
 
 func claudeMessageContentText(content ojson.Result) string {
