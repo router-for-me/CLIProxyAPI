@@ -2,6 +2,7 @@ package logging
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ type responseHeadersHolder struct {
 	mu         sync.RWMutex
 	headers    http.Header
 	receivedAt time.Time
+	fieldTimes map[string]time.Time // Only allocated for incremental responses.
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -140,6 +142,7 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
+	holder.fieldTimes = nil
 	holder.receivedAt = time.Now()
 }
 
@@ -156,6 +159,12 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
+	if holder.fieldTimes == nil {
+		holder.fieldTimes = make(map[string]time.Time, len(holder.headers)+len(headers))
+		for key := range holder.headers {
+			holder.fieldTimes[http.CanonicalHeaderKey(key)] = holder.receivedAt
+		}
+	}
 	holder.receivedAt = time.Now()
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
@@ -165,6 +174,7 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 		if canonicalKey == "" {
 			continue
 		}
+		holder.fieldTimes[canonicalKey] = holder.receivedAt
 		holder.headers[canonicalKey] = append([]string(nil), values...)
 	}
 }
@@ -181,22 +191,22 @@ func GetResponseStatus(ctx context.Context) int {
 }
 
 func GetResponseHeaders(ctx context.Context) http.Header {
-	headers, _ := GetResponseHeadersWithTime(ctx)
+	headers, _, _ := GetResponseHeadersWithTime(ctx)
 	return headers
 }
 
-// GetResponseHeadersWithTime returns the snapshot and the receipt time of its latest update.
-func GetResponseHeadersWithTime(ctx context.Context) (http.Header, time.Time) {
+// GetResponseHeadersWithTime returns a snapshot, its latest update and per-field times for merged events.
+func GetResponseHeadersWithTime(ctx context.Context) (http.Header, time.Time, map[string]time.Time) {
 	if ctx == nil {
-		return nil, time.Time{}
+		return nil, time.Time{}, nil
 	}
 	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
 	if !ok || holder == nil {
-		return nil, time.Time{}
+		return nil, time.Time{}, nil
 	}
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
-	return cloneHTTPHeader(holder.headers), holder.receivedAt
+	return cloneHTTPHeader(holder.headers), holder.receivedAt, maps.Clone(holder.fieldTimes)
 }
 
 func cloneHTTPHeader(src http.Header) http.Header {

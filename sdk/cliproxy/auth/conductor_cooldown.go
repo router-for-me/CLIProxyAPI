@@ -189,7 +189,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		if a == nil || a.resets == nil || modelScopedResets(previousCfg, a.Provider) == modelScopedResets(cfg, a.Provider) {
 			continue
 		}
-		a.resets = &resetBook{verified: a.resets.verified, floor: a.resets.floor}
+		a.resets = a.resets.pluginBaseline()
 		for _, seed := range m.resetSeeds(a, time.Now()) {
 			a.recordReset(seed)
 		}
@@ -2381,8 +2381,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		responseHeaders, receivedAt, fields := internallogging.GetResponseHeadersWithTime(ctx)
 		result.quotaReceivedAt = receivedAt
+		if auth.Provider == "codex" && fields != nil {
+			normalizeMergedResets(responseHeaders, fields)
+		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
