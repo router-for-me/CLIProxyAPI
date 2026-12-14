@@ -73,30 +73,35 @@ func (a *Auth) passiveReset(state *ModelState, now time.Time) resetSample {
 	return resetSample{at: at, windows: nativeWindows(a.Provider, q.Signals, at)}
 }
 
-func (m *Manager) recordReset(a *Auth, s resetSample) {
-	if a.resets != nil {
-		a.recordReset(s)
-		return
-	}
-	now := time.Now()
+// A response for one model can also report shared pools such as Spark.
+// Fold the same snapshots in receipt order for selection and the first update.
+func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 	if !m.modelScopedResets(a.Provider) {
-		a.recordReset(a.passiveReset(nil, now))
-	} else {
-		var seeds []resetSample
-		for key, state := range a.ModelStates {
-			if state == nil {
-				continue
-			}
-			sample := a.passiveReset(state, now)
-			if len(sample.windows) == 0 {
-				continue
-			}
-			sample.scopeModel(m.resetModel(a, key))
-			seeds = append(seeds, sample)
+		sample := a.passiveReset(nil, now)
+		if len(sample.windows) == 0 {
+			return nil
 		}
-		// Keep the initial fold chronological to avoid replaying the entire history for each model.
-		slices.SortFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })
-		for _, seed := range seeds {
+		return []resetSample{sample}
+	}
+	var seeds []resetSample
+	for key, state := range a.ModelStates {
+		if state == nil {
+			continue
+		}
+		sample := a.passiveReset(state, now)
+		if len(sample.windows) == 0 {
+			continue
+		}
+		sample.scopeModel(m.resetModel(a, key))
+		seeds = append(seeds, sample)
+	}
+	slices.SortFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })
+	return seeds
+}
+
+func (m *Manager) recordReset(a *Auth, s resetSample) {
+	if a.resets == nil {
+		for _, seed := range m.resetSeeds(a, time.Now()) {
 			a.recordReset(seed)
 		}
 	}
