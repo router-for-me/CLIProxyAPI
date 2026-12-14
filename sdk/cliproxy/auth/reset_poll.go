@@ -105,19 +105,23 @@ func (m *Manager) fetchReset(ctx context.Context, a *Auth, native resetProbe, ho
 	ctx = m.WithAuthTransport(ctx, a)
 	var windows []resetWindow
 	var headers http.Header
+	var received time.Time
 	if native != nil {
 		var err error
 		headers, err = native.FetchResetHeaders(ctx, a)
 		if err != nil {
 			return
 		}
-		windows = nativeWindows(a.Provider, collectQuotaSignals(a.Provider, headers), started)
+		received = time.Now()
+		windows = nativeWindows(a.Provider, collectQuotaSignals(a.Provider, headers), received)
 	}
 	if len(windows) == 0 && host != nil {
 		q, ok, err := host.FetchRoutingBuckets(ctx, a)
 		if err != nil || !ok {
 			return
 		}
+		received = time.Now()
+		headers = nil
 		windows = pluginWindows(q)
 	}
 	if len(windows) == 0 {
@@ -129,7 +133,7 @@ func (m *Manager) fetchReset(ctx context.Context, a *Auth, native resetProbe, ho
 	if ctx.Err() != nil || current == nil || current.Disabled || current.Status == StatusDisabled || current.RequiresSignIn || current.RegistrationEpoch != a.RegistrationEpoch || current.CredentialVersion != a.CredentialVersion || !resetEnabled(m.selector) || m.HomeEnabled() {
 		return
 	}
-	if current.resets != nil && !started.After(current.resets.floor) {
+	if !started.After(current.QuotaResetAt) || current.resets != nil && !started.After(current.resets.floor) {
 		return
 	}
 	if cfg := m.runtimeConfigSnapshot(); len(headers) > 0 && cfg != nil && cfg.Codex.ModelLevelCooling {
@@ -139,8 +143,12 @@ func (m *Manager) fetchReset(ctx context.Context, a *Auth, native resetProbe, ho
 			return
 		}
 	}
-	m.recordReset(current, resetSample{at: started, windows: windows})
-	if len(headers) > 0 && started.After(current.Quota.ObservedAt) {
-		current.Quota.ObserveResponseHeadersForProvider(a.Provider, headers, started)
+	// A verification after launch can supersede this poll for one model.
+	for i := range windows {
+		windows[i].probeStarted = started
+	}
+	m.recordReset(current, resetSample{at: received, windows: windows})
+	if len(headers) > 0 && received.After(current.Quota.ObservedAt) {
+		current.Quota.ObserveResponseHeadersForProvider(a.Provider, headers, received)
 	}
 }

@@ -21,7 +21,8 @@ const (
 // Windows are immutable after publication. A receipt can contain just a
 // counter, just a calendar correction, or an explicit provider decision.
 type resetWindow struct {
-	plugin                              bool
+	plugin, allowed                     bool
+	probeStarted                        time.Time // Only for the per-model verification barrier.
 	Name                                string    `json:"name"`
 	Period                              int64     `json:"period_seconds,omitempty"`
 	Reset                               time.Time `json:"reset_at,omitzero"`
@@ -78,7 +79,7 @@ func poolName(name string) string {
 func nativeWindows(provider string, signals map[string]string, at time.Time) []resetWindow {
 	var out []resetWindow
 	add := func(w resetWindow) {
-		if w.Left != nil || !w.Reset.IsZero() || w.policy != 0 || w.Period > 0 && provider == "codex" {
+		if w.Left != nil || w.allowed || !w.Reset.IsZero() || w.policy != 0 || w.Period > 0 && provider == "codex" {
 			out = append(out, w)
 		}
 	}
@@ -136,9 +137,7 @@ func nativeWindows(provider string, signals map[string]string, at time.Time) []r
 			case "rejected":
 				w.Left = fraction(0)
 			case "allowed", "allowed_warning":
-				if w.Left == nil {
-					w.Left = fraction(1)
-				}
+				w.allowed = true // An explicit grant applies only to this window, even at 100% usage.
 			}
 			add(w)
 		}
@@ -294,7 +293,7 @@ func (b *resetBook) apply(s resetSample) {
 		if !w.Reset.IsZero() {
 			dst.Reset = w.Reset
 			dst.resetAt = at
-			if w.Left == nil {
+			if w.Left == nil && !w.allowed {
 				// A correction predating the last counter cannot release it.
 				if !w.Reset.After(dst.usedAt) {
 					dst.Reset = time.Time{}
@@ -306,9 +305,9 @@ func (b *resetBook) apply(s resetSample) {
 				}
 			}
 		}
-		if w.Left != nil {
-			dst.Left = w.Left
-			dst.usedAt = at
+		if w.Left != nil || w.allowed {
+			dst.Left, dst.allowed = w.Left, w.allowed
+			dst.usedAt, dst.probeStarted = at, w.probeStarted
 		}
 	}
 	if s.success {
