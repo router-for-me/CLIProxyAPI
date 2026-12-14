@@ -140,7 +140,7 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 		if w.policy < 0 && !w.policyAt.Before(allow) {
 			denied = w.policyAt
 		}
-		if w.Left != nil && *w.Left == 0 && w.usedAt.After(allow) {
+		if w.Left != nil && *w.Left == 0 && allow.IsZero() {
 			denied = laterTime(denied, w.usedAt)
 		}
 		if denied.After(verified) && !denied.After(now) {

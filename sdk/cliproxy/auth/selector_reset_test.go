@@ -353,11 +353,17 @@ func TestResetCheckpoint(t *testing.T) {
 func TestResetAllowanceExpiry(t *testing.T) {
 	now := time.Now()
 	a := &Auth{Provider: "codex"}
-	h := resetHeaders(10, now.Add(24*time.Hour))
+	h := resetHeaders(100, now.Add(24*time.Hour))
 	h.Set("X-Codex-Allowed", "true")
 	a.recordReset(resetSample{at: now, windows: nativeWindows("codex", collectQuotaSignals("codex", h), now)})
-	at := now.Add(46 * time.Minute)
+	// Streaming counter updates can omit the decision from the usage probe.
+	at := now.Add(time.Minute)
 	h = resetHeaders(100, now.Add(24*time.Hour))
+	a.recordReset(resetSample{at: at, windows: nativeWindows("codex", collectQuotaSignals("codex", h), at)})
+	if a.resets.choice("gpt", at).blockedUntil.After(at) {
+		t.Fatal("partial counter update discarded fresh permission")
+	}
+	at = now.Add(46 * time.Minute)
 	a.recordReset(resetSample{at: at, windows: nativeWindows("codex", collectQuotaSignals("codex", h), at)})
 	if !a.resets.choice("gpt", at).blockedUntil.After(at) {
 		t.Fatal("stale allowance masked a full window")
