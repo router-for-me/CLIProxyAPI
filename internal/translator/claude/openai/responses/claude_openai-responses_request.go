@@ -1219,8 +1219,6 @@ func isResponsesSystemLevelRole(role string) bool {
 	}
 }
 
-type topLevelSystemItemsContextKey struct{}
-
 // WithTopLevelSystemItems pins, for one request, whether every system-level
 // input item becomes a top-level system block. The executor sets it before
 // translation for upstreams where an in-place role=system turn cannot be used:
@@ -1228,21 +1226,13 @@ type topLevelSystemItemsContextKey struct{}
 // instruction) and requests whose mid-conversation system turns are rebuilt
 // into the system field.
 func WithTopLevelSystemItems(ctx context.Context, topLevel bool) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, topLevelSystemItemsContextKey{}, topLevel)
+	return common.WithClaudeTopLevelSystemItems(ctx, topLevel)
 }
 
 // topLevelSystemItemsFor returns the value pinned in ctx or, when ctx carries
 // none, whether modelName rejects mid-conversation role=system turns.
 func topLevelSystemItemsFor(ctx context.Context, modelName string) bool {
-	if ctx != nil {
-		if topLevel, ok := ctx.Value(topLevelSystemItemsContextKey{}).(bool); ok {
-			return topLevel
-		}
-	}
-	return util.IsClaudeLegacySystemReminderModel(modelName)
+	return common.ClaudeTopLevelSystemItemsFor(ctx, modelName)
 }
 
 type inlineAdditionalToolsContextKey struct{}
