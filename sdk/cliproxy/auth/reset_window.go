@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	resetFreshness = 45 * time.Minute
-	weekSeconds    = 7 * 24 * 3600
+	resetFreshness  = 45 * time.Minute
+	weekSeconds     = 7 * 24 * 3600
+	maxResetWindows = 128
 )
 
 // Windows are immutable after publication. A receipt can contain just a
@@ -92,7 +94,9 @@ func nativeWindows(provider string, signals map[string]string, at time.Time) []r
 		}
 		for prefix := range prefixes {
 			pool := signals[prefix+"Limit-Name"]
-			if prefix != "X-Codex-" && pool == "" {
+			if prefix == "X-Codex-" {
+				pool = "" // The main namespace can omit its display name on partial updates.
+			} else if pool == "" {
 				pool = strings.TrimPrefix(strings.TrimSuffix(strings.TrimPrefix(prefix, "X-Codex-"), "-"), "Additional-")
 			}
 			pool = poolName(pool)
@@ -112,8 +116,8 @@ func nativeWindows(provider string, signals map[string]string, at time.Time) []r
 				if n, err := strconv.ParseInt(signals[p+"Reset-After-Seconds"], 10, 32); w.Reset.IsZero() && err == nil && n >= 0 && n <= 31*86400 {
 					w.Reset = at.Add(time.Duration(n) * time.Second)
 				}
-				if n, err := strconv.ParseFloat(signals[p+"Used-Percent"], 64); err == nil {
-					w.Left = fraction(1 - n/100)
+				if n, err := strconv.ParseFloat(signals[p+"Used-Percent"], 64); err == nil && n >= 0 && !math.IsInf(n, 0) {
+					w.Left = fraction(max(0, 1-n/100))
 				}
 				add(w)
 			}
@@ -223,7 +227,8 @@ func (a *Auth) recordReset(s resetSample) {
 			return
 		}
 	}
-	i, _ := slices.BinarySearchFunc(next.history, s, func(x, y resetSample) int { return x.at.Compare(y.at) })
+	// Tied timestamps retain publication order, including during replay.
+	i := sort.Search(len(next.history), func(i int) bool { return next.history[i].at.After(s.at) })
 	if i == len(next.history) {
 		// The backing array can be shared by reader snapshots, never their visible elements.
 		next.history = append(next.history, s)
@@ -248,11 +253,15 @@ func (b *resetBook) apply(s resetSample) {
 		if w.Model != "" && !at.After(b.verified[w.Model]) {
 			continue
 		}
+		if w.policy != 0 {
+			b.applyPolicy(w, at)
+			continue
+		}
 		i := slices.IndexFunc(b.Windows, func(x resetWindow) bool {
-			return x.bucket == w.bucket && x.Name == w.Name && x.Pool == w.Pool && x.Model == w.Model
+			return x.policy == 0 && x.bucket == w.bucket && x.Name == w.Name && x.sameScope(w)
 		})
 		if i < 0 {
-			if len(b.Windows) >= 128 {
+			if len(b.Windows) >= maxResetWindows {
 				continue
 			}
 			b.Windows = append(b.Windows, w)
@@ -275,43 +284,56 @@ func (b *resetBook) apply(s resetSample) {
 		if !w.Reset.IsZero() {
 			dst.Reset = w.Reset
 			dst.resetAt = at
+			if w.Left == nil {
+				// A correction predating the last counter cannot release it.
+				if !w.Reset.After(dst.usedAt) {
+					dst.Reset = time.Time{}
+				}
+				for j, x := range b.Windows {
+					if x.policy != 0 && x.sameScope(w) && x.Name == w.Name && w.Reset.After(x.policyAt) {
+						b.Windows[j].Reset = w.Reset
+					}
+				}
+			}
 		}
 		if w.Left != nil {
 			dst.Left = w.Left
 			dst.usedAt = at
 		}
-		if w.policy != 0 {
-			dst.policy = w.policy
-			dst.policyAt = at
-		}
-		if s.success && w.Left != nil && *w.Left > 0 {
-			for j, x := range b.Windows {
-				if x.Pool == w.Pool && x.Model == w.Model && x.policy < 0 && at.After(x.policyAt) {
-					b.Windows[j].policy = 0
-				}
-			}
-		}
 	}
-	// Calendar-only updates can move a denial without refreshing its age.
-	for i, decision := range b.Windows {
-		if decision.policy == 0 {
-			continue
-		}
-		for _, w := range s.windows {
-			if w.Pool == decision.Pool && w.Model == decision.Model && (w.policy != 0 || !w.Reset.IsZero()) {
-				b.Windows[i].Reset = b.policyDeadline(decision, at)
-				break
-			}
-		}
+	if s.success {
+		b.Windows = slices.DeleteFunc(b.Windows, func(w resetWindow) bool {
+			return w.policy < 0 && at.After(w.policyAt) && b.recovered(w, at)
+		})
 	}
 }
 
-func (b *resetBook) policyDeadline(w resetWindow, at time.Time) time.Time {
-	// A provider decision applies to this pool and its current calendar.
-	// Prefer full counters, then unknown windows, then the remaining ones.
-	var basis [3]time.Time
+func (w resetWindow) sameScope(x resetWindow) bool { return x.Model == w.Model && x.Pool == w.Pool }
+
+// Only a successful observation with current, positive counters across
+// the pool can retire an explicit denial early.
+func (b *resetBook) recovered(w resetWindow, at time.Time) bool {
+	updated := false
 	for _, x := range b.Windows {
-		if x.Pool != w.Pool || x.Model != w.Model || x.Name == "policy" {
+		if x.policy != 0 || !x.sameScope(w) {
+			continue
+		}
+		if x.Left == nil || *x.Left == 0 || at.Sub(x.usedAt) >= resetFreshness {
+			return false
+		}
+		updated = updated || x.usedAt.Equal(at)
+	}
+	return updated
+}
+
+// Bind the decision once to the windows that explain it. Later counters
+// have independent lifetimes. Only calendar corrections move these anchors.
+func (b *resetBook) applyPolicy(w resetWindow, at time.Time) {
+	b.Windows = slices.DeleteFunc(b.Windows, func(x resetWindow) bool { return x.policy != 0 && x.sameScope(w) })
+	w.policyAt = at
+	start, best := len(b.Windows), 3
+	for _, x := range b.Windows {
+		if !x.sameScope(w) || x.Name != "Primary" && x.Name != "Secondary" {
 			continue
 		}
 		tier := 2
@@ -320,15 +342,18 @@ func (b *resetBook) policyDeadline(w resetWindow, at time.Time) time.Time {
 		} else if *x.Left == 0 {
 			tier = 0
 		}
-		basis[tier] = laterTime(basis[tier], x.Reset)
-	}
-
-	for _, t := range basis {
-		if !t.IsZero() {
-			return t
+		if tier < best {
+			b.Windows = b.Windows[:start]
+			best = tier
+		}
+		if tier == best && len(b.Windows) < maxResetWindows {
+			w.Name, w.Reset = x.Name, x.Reset
+			b.Windows = append(b.Windows, w)
 		}
 	}
-	return time.Time{}
+	if len(b.Windows) == start && start < maxResetWindows {
+		b.Windows = append(b.Windows, w)
+	}
 }
 
 func latestWindowTime(w resetWindow) time.Time {

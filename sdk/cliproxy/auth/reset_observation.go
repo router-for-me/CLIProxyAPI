@@ -14,23 +14,23 @@ import (
 
 type resetAttemptKey struct{}
 type resetAttempt struct {
-	mu      sync.Mutex
-	model   string
-	started time.Time
-	samples []resetSample
+	mu              sync.Mutex
+	model, provider string
+	started         time.Time
+	samples         []resetSample
 }
 
 // Capture only bounded quota fields, at receipt rather than stream completion.
 // The conductor will decide whether the attempt still belongs to this account.
-func captureReset(ctx context.Context, a *Auth, model string) context.Context {
-	if a == nil {
+func (m *Manager) captureReset(ctx context.Context, a *Auth, model string) context.Context {
+	if a == nil || (a.Provider != "codex" && a.Provider != "claude") || !resetEnabled(m.Selector()) {
 		return ctx
 	}
-	r := &resetAttempt{model: strings.ToLower(canonicalModelKey(model)), started: time.Now()}
-	provider := a.Provider
-	if provider != "codex" && provider != "claude" {
-		return ctx
-	}
+	return captureReset(ctx, a.Provider, strings.ToLower(canonicalModelKey(model)))
+}
+
+func captureReset(ctx context.Context, provider, model string) context.Context {
+	r := &resetAttempt{model: model, provider: provider, started: time.Now()}
 	ctx = context.WithValue(ctx, resetAttemptKey{}, r)
 	return logging.WithHeaderObserver(ctx, func(h http.Header) {
 		at := time.Now()
@@ -162,10 +162,9 @@ func (a *Auth) RoutingQuota() any {
 	if a.resets == nil || len(a.resets.Windows) == 0 {
 		return nil
 	}
-	b := *a.resets
-	b.Windows = nil
+	b := resetBook{Observed: a.resets.Observed}
 	for _, w := range a.resets.Windows {
-		if w.policy != 0 || w.Name == "policy" {
+		if w.policy != 0 {
 			continue
 		}
 		if w.Left != nil {
@@ -173,8 +172,5 @@ func (a *Auth) RoutingQuota() any {
 		}
 		b.Windows = append(b.Windows, w)
 	}
-	b.history = nil
-	b.baseline = nil
-	b.verified = nil
 	return &b
 }

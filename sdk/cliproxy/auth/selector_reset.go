@@ -99,12 +99,12 @@ func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice 
 		if q.ObservedAt.IsZero() || q.ObservedAt.After(now) {
 			return resetChoice{}
 		}
-		tmp := &Auth{}
+		view := &resetBook{Observed: q.ObservedAt}
 		if b != nil {
-			tmp.resets = &resetBook{floor: b.floor, verified: b.verified}
+			view.verified = b.verified
 		}
-		tmp.recordReset(resetSample{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)})
-		b = tmp.resets
+		view.apply(resetSample{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)})
+		b = view
 	}
 	if b == nil || now.Sub(b.Observed) >= resetFreshness {
 		return resetChoice{}
@@ -142,7 +142,7 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 		if w.Pool != pool || w.Model != "" && w.Model != model || !w.Reset.IsZero() && !w.Reset.After(now) {
 			continue
 		}
-		if w.Name != "policy" && w.Reset.After(now) && laterTime(w.usedAt, w.resetAt).After(verified) && now.Sub(laterTime(w.usedAt, w.resetAt)) < resetFreshness {
+		if w.policy == 0 && w.Reset.After(now) && laterTime(w.usedAt, w.resetAt).After(verified) && now.Sub(laterTime(w.usedAt, w.resetAt)) < resetFreshness {
 			candidate := resetChoice{deadline: w.Reset, weekly: w.Period == weekSeconds}
 			if candidate.compare(out) < 0 {
 				out.deadline, out.weekly = w.Reset, candidate.weekly
