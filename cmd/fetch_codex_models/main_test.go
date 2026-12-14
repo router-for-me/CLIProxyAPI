@@ -264,4 +264,64 @@ func TestEnsureBaselineModel(t *testing.T) {
 			t.Fatalf("models[2].visibility = %q, want list", got)
 		}
 	})
+
+	t.Run("strips unsupported input modalities when cloning baseline model", func(t *testing.T) {
+		raw := []byte(`{"models":[
+			{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","supported_in_api":true,"service_tiers":[{"id":"priority"}],"input_modalities":["text","image","audio"],"supports_image_detail_original":true}
+		]}`)
+		out, count, errEnsure := ensureBaselineModel(raw)
+		if errEnsure != nil {
+			t.Fatalf("ensureBaselineModel: %v", errEnsure)
+		}
+		if count != 2 {
+			t.Fatalf("count = %d, want 2", count)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.0.input_modalities").Raw; got != `["text","image","audio"]` {
+			t.Fatalf("models[0].input_modalities = %s, want [text image audio]", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.1.slug").String(); got != "gpt-5.5" {
+			t.Fatalf("models[1].slug = %q, want gpt-5.5", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.1.input_modalities").Raw; got != `["text","image"]` {
+			t.Fatalf("models[1].input_modalities = %s, want [text image]", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.1.supports_image_detail_original"); got.Type != ojson.True {
+			t.Fatalf("models[1].supports_image_detail_original = %v (%s), want true", got.Value(), got.Type)
+		}
+	})
+
+	t.Run("drops supports_image_detail_original when cloned baseline model has no image modality", func(t *testing.T) {
+		raw := []byte(`{"models":[
+			{"slug":"gpt-audio-text","visibility":"list","supported_in_api":true,"input_modalities":["text","audio"],"supports_image_detail_original":true}
+		]}`)
+		out, count, errEnsure := ensureBaselineModel(raw)
+		if errEnsure != nil {
+			t.Fatalf("ensureBaselineModel: %v", errEnsure)
+		}
+		if count != 2 {
+			t.Fatalf("count = %d, want 2", count)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.1.input_modalities").Raw; got != `["text"]` {
+			t.Fatalf("models[1].input_modalities = %s, want [text]", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.1.supports_image_detail_original"); got.Exists() {
+			t.Fatalf("models[1].supports_image_detail_original = %v, want absent", got.Value())
+		}
+	})
+
+	t.Run("strips unsupported input modalities on existing gpt-5.5 entry", func(t *testing.T) {
+		raw := []byte(`{"models":[
+			{"slug":"gpt-5.5","visibility":"list","input_modalities":["text","image","audio"],"supports_image_detail_original":true}
+		]}`)
+		out, count, errEnsure := ensureBaselineModel(raw)
+		if errEnsure != nil {
+			t.Fatalf("ensureBaselineModel: %v", errEnsure)
+		}
+		if count != 1 {
+			t.Fatalf("count = %d, want 1", count)
+		}
+		if got := ojson.GetBytesNoCopy(out, "models.0.input_modalities").Raw; got != `["text","image"]` {
+			t.Fatalf("models[0].input_modalities = %s, want [text image]", got)
+		}
+	})
 }

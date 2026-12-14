@@ -747,13 +747,13 @@ func TestScheduledSuccessorIndex_WrapsAndSkipsFilteredCandidates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := scheduledSuccessorIndex(entries, tt.lastID); got != tt.want {
+			if got := PickReadyIndex(len(entries), tt.lastID, func(i int) string { return entries[i].auth.ID }, nil); got != tt.want {
 				t.Fatalf("scheduledSuccessorIndex(%q) = %d, want %d", tt.lastID, got, tt.want)
 			}
 		})
 	}
-	if got := scheduledSuccessorIndex(nil, "aaa"); got != 0 {
-		t.Fatalf("scheduledSuccessorIndex(nil, aaa) = %d, want 0", got)
+	if got := PickReadyIndex(0, "aaa", nil, nil); got != -1 {
+		t.Fatalf("empty ready view = %d, want -1", got)
 	}
 }
 

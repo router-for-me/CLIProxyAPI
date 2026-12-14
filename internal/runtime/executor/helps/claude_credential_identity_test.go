@@ -440,3 +440,118 @@ func TestApplyClaudeCredentialMetadataDocMutatesInPlace(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeDatePinSessionIDIsolatesOpenCodeChildSessions(t *testing.T) {
+	payload := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"hello"}]}`)
+	auth := &cliproxyauth.Auth{ID: "cred-opencode-test"}
+
+	parentHeaders := http.Header{
+		"X-Session-Id": {"ses_parent_001"},
+	}
+	parentWithMatchingHeader := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_parent_001"},
+	}
+	child1Headers := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_child_001"},
+	}
+	child1CanonicalHeaders := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"X-Opencode-Session-Id": {"ses_child_001"},
+	}
+	child2Headers := http.Header{
+		"X-Session-Id":          {"ses_parent_001"},
+		"x-opencode-session-id": {"ses_child_002"},
+	}
+
+	parentPinID := ClaudeDatePinSessionIDForRequest(parentHeaders, payload, payload, false)
+	parentMatchingPinID := ClaudeDatePinSessionIDForRequest(parentWithMatchingHeader, payload, payload, false)
+	child1PinID := ClaudeDatePinSessionIDForRequest(child1Headers, payload, payload, false)
+	child1CanonicalPinID := ClaudeDatePinSessionIDForRequest(child1CanonicalHeaders, payload, payload, false)
+	child2PinID := ClaudeDatePinSessionIDForRequest(child2Headers, payload, payload, false)
+
+	if parentPinID == "" {
+		t.Fatal("parent date-pin session ID is empty")
+	}
+	if parentMatchingPinID != parentPinID {
+		t.Fatalf("matching x-opencode-session-id changed parent key: got %q, want %q", parentMatchingPinID, parentPinID)
+	}
+	if child1PinID == "" || child1PinID == parentPinID {
+		t.Fatalf("child 1 date-pin session ID = %q, must differ from parent %q", child1PinID, parentPinID)
+	}
+	if child1CanonicalPinID != child1PinID {
+		t.Fatalf("canonical header key produced %q, want %q", child1CanonicalPinID, child1PinID)
+	}
+	if child2PinID == "" || child2PinID == parentPinID || child2PinID == child1PinID {
+		t.Fatalf("child 2 date-pin session ID = %q, must differ from parent %q and child 1 %q", child2PinID, parentPinID, child1PinID)
+	}
+
+	// Resuming a child session directly as a root session keeps the same date-pin key.
+	resumedChild1PinID := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-Id": {"ses_child_001"}}, payload, payload, false)
+	if resumedChild1PinID != child1PinID {
+		t.Fatalf("resumed child 1 date-pin key = %q, want %q", resumedChild1PinID, child1PinID)
+	}
+
+	// Routing affinity and outbound session UUID must stay anchored to X-Session-Id.
+	if gotAffinity := cliproxyauth.ExtractSessionID(child1Headers, payload, nil); gotAffinity != "header:ses_parent_001" {
+		t.Fatalf("ExtractSessionID(child1) = %q, want parent affinity header:ses_parent_001", gotAffinity)
+	}
+	parentOutbound := ClaudeAgentSessionUUIDForRequestWithCredential(parentHeaders, payload, payload, false, auth, "token-1")
+	child1Outbound := ClaudeAgentSessionUUIDForRequestWithCredential(child1Headers, payload, payload, false, auth, "token-1")
+	if child1Outbound != parentOutbound {
+		t.Fatalf("child 1 outbound session UUID = %q, want unchanged parent UUID %q", child1Outbound, parentOutbound)
+	}
+
+	// Invalid x-opencode-session-id values must fall back to the legacy X-Session-Id key.
+	for _, bad := range []string{"", "   ", "bad\nvalue", strings.Repeat("a", 257)} {
+		badHeaders := http.Header{
+			"X-Session-Id":          {"ses_parent_001"},
+			"x-opencode-session-id": {bad},
+		}
+		if got := ClaudeDatePinSessionIDForRequest(badHeaders, payload, payload, false); got != parentPinID {
+			t.Fatalf("invalid x-opencode-session-id (%q) = %q, want fallback parent key %q", bad, got, parentPinID)
+		}
+	}
+
+	// Confirmed native Claude Code callers ignore x-opencode-session-id.
+	const nativeUUID = "11111111-2222-4333-8444-555555555555"
+	nativeHeaders := http.Header{
+		"X-Claude-Code-Session-Id": {nativeUUID},
+		"x-opencode-session-id":    {"ses_child_001"},
+	}
+	if got := ClaudeDatePinSessionIDForRequest(nativeHeaders, payload, payload, true); got != nativeUUID {
+		t.Fatalf("confirmed native caller date-pin key = %q, want native UUID %q", got, nativeUUID)
+	}
+
+	// X-Session-Affinity matching preserves legacy affinity key; distinct child gets its own key.
+	affinityParentPin := ClaudeDatePinSessionIDForRequest(http.Header{"X-Session-Affinity": {"ses_aff_parent"}}, payload, payload, false)
+	affinitySamePin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_parent"},
+		"x-opencode-session-id": {"ses_aff_parent"},
+	}, payload, payload, false)
+	affinityChildPin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_parent"},
+		"x-opencode-session-id": {"ses_aff_child"},
+	}, payload, payload, false)
+	if affinitySamePin != affinityParentPin {
+		t.Fatalf("matching X-Session-Affinity key = %q, want legacy %q", affinitySamePin, affinityParentPin)
+	}
+	if affinityChildPin == "" || affinityChildPin == affinityParentPin {
+		t.Fatalf("distinct x-opencode-session-id with X-Session-Affinity = %q, must differ from %q", affinityChildPin, affinityParentPin)
+	}
+	// Resuming an X-Session-Affinity child directly as a root session keeps the same affinity-prefixed date-pin key.
+	affinityResumedChildPin := ClaudeDatePinSessionIDForRequest(http.Header{
+		"X-Session-Affinity":    {"ses_aff_child"},
+		"x-opencode-session-id": {"ses_aff_child"},
+	}, payload, payload, false)
+	if affinityResumedChildPin != affinityChildPin {
+		t.Fatalf("resumed X-Session-Affinity child date-pin key = %q, want %q", affinityResumedChildPin, affinityChildPin)
+	}
+
+	// Standalone x-opencode-session-id without X-Session-Id produces a stable key.
+	soloPin := ClaudeDatePinSessionIDForRequest(http.Header{"x-opencode-session-id": {"ses_solo_001"}}, payload, payload, false)
+	if soloPin == "" || soloPin == parentPinID {
+		t.Fatalf("standalone x-opencode-session-id key = %q, want distinct non-empty key", soloPin)
+	}
+}

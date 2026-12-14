@@ -75,6 +75,7 @@ func TestLoadConfig_V8ClaudeCloakDefaultsAndKeyOptions(t *testing.T) {
 		"      system-prompt-prefix: \"Global prefix text\"\n" +
 		"      system-prompt-prefix-file: \"  /tmp/global-prefix.txt  \"\n" +
 		"      cache-ttl: \" 5M \"\n" +
+		"      caller-system-as-reminder: true\n" +
 		"api-keys:\n" +
 		"  claude:\n" +
 		"    - base-url: \"https://api.anthropic.com\"\n" +
@@ -85,7 +86,8 @@ func TestLoadConfig_V8ClaudeCloakDefaultsAndKeyOptions(t *testing.T) {
 		"            entrypoint: \"CLI\"\n" +
 		"            system-prompt-prefix: \"Key prefix text\"\n" +
 		"            system-prompt-prefix-file: \" /tmp/key-prefix.txt \"\n" +
-		"            cache-ttl: \" 1H \"\n"
+		"            cache-ttl: \" 1H \"\n" +
+		"            caller-system-as-reminder: false\n"
 	if errWrite := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); errWrite != nil {
 		t.Fatalf("write config: %v", errWrite)
 	}
@@ -105,6 +107,9 @@ func TestLoadConfig_V8ClaudeCloakDefaultsAndKeyOptions(t *testing.T) {
 	if cfg.Claude.Cloak.CacheTTL != ClaudeCloakCacheTTL5m {
 		t.Errorf("cfg.Claude.Cloak.CacheTTL = %q, want %q", cfg.Claude.Cloak.CacheTTL, ClaudeCloakCacheTTL5m)
 	}
+	if !cfg.Claude.Cloak.CallerSystemAsReminder {
+		t.Errorf("cfg.Claude.Cloak.CallerSystemAsReminder = false, want true")
+	}
 	if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Cloak == nil {
 		t.Fatalf("expected 1 ClaudeKey with Cloak config, got %+v", cfg.ClaudeKey)
 	}
@@ -120,6 +125,61 @@ func TestLoadConfig_V8ClaudeCloakDefaultsAndKeyOptions(t *testing.T) {
 	}
 	if kc.CacheTTL != ClaudeCloakCacheTTL1h {
 		t.Errorf("key cloak.CacheTTL = %q, want %q", kc.CacheTTL, ClaudeCloakCacheTTL1h)
+	}
+	if kc.CallerSystemAsReminder == nil || *kc.CallerSystemAsReminder {
+		t.Errorf("key cloak.CallerSystemAsReminder = %v, want explicit false", kc.CallerSystemAsReminder)
+	}
+
+	// CloneForRuntime must deep-copy the pointer-backed boolean independently.
+	cloned := cfg.CloneForRuntime()
+	*cloned.ClaudeKey[0].Cloak.CallerSystemAsReminder = true
+	if *cfg.ClaudeKey[0].Cloak.CallerSystemAsReminder {
+		t.Errorf("mutating cloned Cloak.CallerSystemAsReminder mutated original config")
+	}
+}
+
+func TestSaveConfigPreserveComments_PreservesPerKeyCallerSystemAsReminderFalse(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	initial := "upstream:\n  claude:\n    cloak:\n      caller-system-as-reminder: true\napi-keys:\n  claude:\n    - base-url: \"https://api.anthropic.com\"\n      keys:\n        - api-key: \"sk-ant-api03-test\"\n          cloak:\n            mode: \"always\"\n"
+	if errWrite := os.WriteFile(cfgPath, []byte(initial), 0o600); errWrite != nil {
+		t.Fatalf("write config: %v", errWrite)
+	}
+	cfg, errLoad := LoadConfig(cfgPath)
+	if errLoad != nil {
+		t.Fatalf("LoadConfig() error = %v", errLoad)
+	}
+	explicitFalse := false
+	cfg.ClaudeKey[0].Cloak.CallerSystemAsReminder = &explicitFalse
+	if errSave := SaveConfigPreserveComments(cfgPath, cfg); errSave != nil {
+		t.Fatalf("SaveConfigPreserveComments() error = %v", errSave)
+	}
+	reloaded, errReload := LoadConfig(cfgPath)
+	if errReload != nil {
+		t.Fatalf("reload LoadConfig() error = %v", errReload)
+	}
+	if !reloaded.Claude.Cloak.CallerSystemAsReminder {
+		t.Fatalf("reloaded global CallerSystemAsReminder = false, want true")
+	}
+	if reloaded.ClaudeKey[0].Cloak == nil || reloaded.ClaudeKey[0].Cloak.CallerSystemAsReminder == nil || *reloaded.ClaudeKey[0].Cloak.CallerSystemAsReminder {
+		t.Fatalf("reloaded per-key CallerSystemAsReminder = %v, want explicit false", reloaded.ClaudeKey[0].Cloak)
+	}
+
+	// Toggling global back to false and clearing the per-key override must persist cleanly.
+	reloaded.Claude.Cloak.CallerSystemAsReminder = false
+	reloaded.ClaudeKey[0].Cloak.CallerSystemAsReminder = nil
+	if errSave2 := SaveConfigPreserveComments(cfgPath, reloaded); errSave2 != nil {
+		t.Fatalf("second SaveConfigPreserveComments() error = %v", errSave2)
+	}
+	reloaded2, errReload2 := LoadConfig(cfgPath)
+	if errReload2 != nil {
+		t.Fatalf("second reload LoadConfig() error = %v", errReload2)
+	}
+	if reloaded2.Claude.Cloak.CallerSystemAsReminder {
+		t.Fatalf("reloaded2 global CallerSystemAsReminder = true, want false")
+	}
+	if reloaded2.ClaudeKey[0].Cloak == nil || reloaded2.ClaudeKey[0].Cloak.CallerSystemAsReminder != nil {
+		t.Fatalf("reloaded2 per-key CallerSystemAsReminder = %v, want nil", reloaded2.ClaudeKey[0].Cloak)
 	}
 }
 
@@ -140,7 +200,7 @@ func TestSaveConfigPreserveComments_OmitsEmptyClaudeCloakDefaults(t *testing.T) 
 	if errRead != nil {
 		t.Fatalf("read config: %v", errRead)
 	}
-	if strings.Contains(string(raw), "system-prompt-prefix") || strings.Contains(string(raw), "entrypoint") || strings.Contains(string(raw), "cache-ttl") {
+	if strings.Contains(string(raw), "system-prompt-prefix") || strings.Contains(string(raw), "entrypoint") || strings.Contains(string(raw), "cache-ttl") || strings.Contains(string(raw), "caller-system-as-reminder") {
 		t.Fatalf("unset claude cloak defaults must not pollute saved config:\n%s", string(raw))
 	}
 }
