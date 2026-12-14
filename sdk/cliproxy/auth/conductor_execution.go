@@ -37,15 +37,19 @@ import (
 )
 
 func (m *Manager) newUpstreamAttemptContext(ctx context.Context) context.Context {
-	ctx = logging.WithFreshResponseHeadersHolder(ctx)
+	ctx = newUpstreamAttemptContext(ctx)
 	if RequestScopedErrorConfigFromContext(ctx) == nil {
 		ctx = WithRequestScopedErrorConfig(ctx, m.runtimeConfigSnapshot())
 	}
-	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
+	return ctx
 }
 
 func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
+	// A retry can use another account. Keep the route but discard all prior headers.
+	if r, ok := ctx.Value(resetAttemptKey{}).(*resetAttempt); ok {
+		ctx = captureReset(ctx, r.provider, r.model)
+	}
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 }
 
@@ -2102,9 +2106,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				return cliproxyexecutor.Response{}, errIntercept
 			}
-			if resetEnabled(m.Selector()) {
-				execCtx = captureReset(execCtx, auth, upstreamModel)
-			}
+			execCtx = m.captureReset(execCtx, auth, upstreamModel)
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			var activeAuth atomic.Pointer[Auth]
 			activeAuth.Store(auth)
@@ -2461,9 +2463,6 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					break
 				}
 				return cliproxyexecutor.Response{}, errIntercept
-			}
-			if resetEnabled(m.Selector()) {
-				execCtx = captureReset(execCtx, auth, upstreamModel)
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
 			var activeAuth atomic.Pointer[Auth]
@@ -5100,9 +5099,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, errCtx
 	}
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
-	if resetEnabled(m.Selector()) {
-		baseCtx = captureReset(baseCtx, auth, verifyModel)
-	}
+	baseCtx = m.captureReset(baseCtx, auth, verifyModel)
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
 

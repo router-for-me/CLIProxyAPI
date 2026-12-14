@@ -124,6 +124,25 @@ func TestResetExactAlias(t *testing.T) {
 	}
 }
 
+func TestResetDenialScope(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	a := &Auth{Provider: "codex"}
+	send := func(sec int, h http.Header) {
+		at := now.Add(time.Duration(sec) * time.Second)
+		a.recordReset(resetSample{at: at, windows: nativeWindows("codex", collectQuotaSignals("codex", h), at), success: true})
+	}
+	send(0, http.Header{"X-Codex-Allowed": {"false"}, "X-Codex-Secondary-Reset-After-Seconds": {"60"}})
+	send(5, http.Header{"X-Codex-Primary-Used-Percent": {"20"}, "X-Codex-Primary-Reset-After-Seconds": {"600"}})
+	if until := a.resets.choice("gpt", now.Add(6*time.Second)).blockedUntil; !until.Equal(now.Add(time.Minute)) {
+		t.Fatalf("healthy primary changed denial for unknown secondary: %v", until)
+	}
+	send(10, http.Header{"X-Codex-Secondary-Used-Percent": {"150"}})
+	send(10, http.Header{"X-Codex-Secondary-Used-Percent": {"20"}})
+	if a.resets.choice("gpt", now.Add(11*time.Second)).blockedUntil.After(now) {
+		t.Fatal("newer receipt at equal timestamp did not recover")
+	}
+}
+
 func TestResetCalendar(t *testing.T) {
 	at := time.Unix(1800000000, 0)
 	a := &Auth{Provider: "codex"}
@@ -219,7 +238,7 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "gpt", Success: true, CredentialVersion: a.CredentialVersion})
 	}
 	snapshot := func() *Auth { v, _ := m.GetByID(a.ID); return v }
-	ctx := captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+	ctx := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
 	logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
 	logging.MergeResponseHeaders(ctx, http.Header{"X-Codex-Bengalfox-Primary-Used-Percent": {"10"}})
 	observe(ctx)
@@ -227,7 +246,7 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 	if !m.ResetBlocked(current, "gpt", time.Now()) || m.ResetBlocked(current, "gpt-spark", time.Now()) {
 		t.Fatal("independent pools were conflated")
 	}
-	before := captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+	before := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
 	logging.SetResponseHeaders(before, resetHeaders(100, time.Now().Add(time.Hour)))
 	if _, _, err = m.ResetQuota(t.Context(), a.ID); err != nil {
 		t.Fatal(err)
@@ -239,8 +258,12 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 	if !m.ResetBlocked(current, "gpt", time.Now()) {
 		t.Fatal("prior snapshot mutated")
 	}
-	h := logging.WithResponseHeadersHolder(t.Context())
+	h := m.captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
 	logging.SetResponseHeaders(h, resetHeaders(100, time.Now().Add(time.Hour)))
+	observe(m.newUpstreamAttemptContext(h))
+	if m.ResetBlocked(snapshot(), "gpt", time.Now()) {
+		t.Fatal("retry inherited failed attempt headers")
+	}
 	observe(h)
 	rotated := snapshot()
 	rotated.Metadata["access_token"] = "rotated"
@@ -256,7 +279,9 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 	if _, err = m.Update(t.Context(), replacement); err != nil {
 		t.Fatal(err)
 	}
-	observe(h)
+	late := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(late, resetHeaders(100, time.Now().Add(time.Hour)))
+	observe(late)
 	if m.ResetBlocked(snapshot(), "gpt", time.Now()) {
 		t.Fatal("replacement inherited old owner's quota")
 	}
