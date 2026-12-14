@@ -226,6 +226,15 @@ func TestResetPluginWindows(t *testing.T) {
 	if !got.deadline.Equal(now.Add(time.Hour)) || !got.blockedUntil.IsZero() {
 		t.Fatalf("plugin decision %+v", got)
 	}
+	snapshot := func(at time.Time, buckets ...pluginapi.QuotaBucket) {
+		a.recordReset(resetSample{at: at, windows: pluginWindows(pluginapi.QuotaFetchResponse{Groups: []pluginapi.QuotaGroup{{Buckets: buckets}}})})
+	}
+	weekly := pluginapi.QuotaBucket{Window: "weekly", RemainingFraction: 0.2}
+	snapshot(now.Add(time.Second), pluginapi.QuotaBucket{Window: "5h"}, weekly)
+	snapshot(now.Add(time.Minute), weekly, pluginapi.QuotaBucket{Window: "5h", RemainingFraction: 0.5})
+	if len(a.resets.Windows) != 2 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
+		t.Fatal("reordered snapshot retained an exhausted plugin window")
+	}
 }
 
 func TestResetScopeAndLifecycle(t *testing.T) {
@@ -329,6 +338,35 @@ func TestResetStrategySwitch(t *testing.T) {
 					t.Error("stale denial after re-enabling")
 				}
 			})
+		}
+	}
+}
+
+func TestResetBootstrapBoundary(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		m := NewManager(nil, &RoundRobinSelector{}, nil)
+		a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := logging.WithResponseHeadersHolder(t.Context())
+		logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Error: &Error{HTTPStatus: 429, Message: "quota exhausted"}})
+		if reset {
+			if _, _, err := m.ResetQuota(t.Context(), a.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.SetSelector(&EarliestResetSelector{})
+		current, _ := m.GetByID(a.ID)
+		if reset && m.ResetBlocked(current, "gpt", time.Now()) {
+			t.Error("quota predating manual reset was reused")
+		}
+		logging.SetResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"10"}})
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: true})
+		current, _ = m.GetByID(a.ID)
+		if m.resetChoice(current, "gpt", time.Now()).weekly == reset {
+			t.Errorf("wrong weekly deadline after partial update (reset=%t)", reset)
 		}
 	}
 }

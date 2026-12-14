@@ -21,7 +21,7 @@ const (
 // Windows are immutable after publication. A receipt can contain just a
 // counter, just a calendar correction, or an explicit provider decision.
 type resetWindow struct {
-	bucket                              [2]int
+	plugin                              bool
 	Name                                string    `json:"name"`
 	Period                              int64     `json:"period_seconds,omitempty"`
 	Reset                               time.Time `json:"reset_at,omitzero"`
@@ -157,9 +157,9 @@ func nativeWindows(provider string, signals map[string]string, at time.Time) []r
 
 func pluginWindows(q pluginapi.QuotaFetchResponse) []resetWindow {
 	var recurring, other []resetWindow
-	for group, g := range q.Groups {
-		for index, b := range g.Buckets {
-			w := resetWindow{bucket: [2]int{group, index}, Name: b.Window, Left: fraction(b.RemainingFraction), Reset: parseDeadline(b.ResetTime)}
+	for _, g := range q.Groups {
+		for _, b := range g.Buckets {
+			w := resetWindow{plugin: true, Name: b.Window, Left: fraction(b.RemainingFraction), Reset: parseDeadline(b.ResetTime)}
 			if w.Left == nil {
 				continue
 			}
@@ -195,7 +195,7 @@ func pluginWindows(q pluginapi.QuotaFetchResponse) []resetWindow {
 // Replay only when a response arrives out of order. An ordinary update
 // folds into the published view without replaying previous requests.
 func (a *Auth) recordReset(s resetSample) {
-	if len(s.windows) == 0 {
+	if len(s.windows) == 0 || !s.at.After(a.QuotaResetAt) {
 		return
 	}
 	var next resetBook
@@ -246,9 +246,19 @@ func (a *Auth) recordReset(s resetSample) {
 
 func (b *resetBook) apply(s resetSample) {
 	at := s.at
+	// Plugin polls replace the whole plugin snapshot. Bucket positions and
+	// display names are not stable identifiers across polls.
+	replacePlugin := len(s.windows) > 0 && s.windows[0].plugin
 	b.Windows = slices.DeleteFunc(b.Windows, func(w resetWindow) bool {
-		return !w.Reset.IsZero() && !w.Reset.After(at) || at.Sub(latestWindowTime(w)) > resetFreshness
+		return replacePlugin && w.plugin || !w.Reset.IsZero() && !w.Reset.After(at) || at.Sub(latestWindowTime(w)) > resetFreshness
 	})
+	if replacePlugin {
+		for _, w := range s.windows[:min(len(s.windows), maxResetWindows-len(b.Windows))] {
+			w.usedAt = at
+			b.Windows = append(b.Windows, w)
+		}
+		return
+	}
 	for _, w := range s.windows {
 		if w.Model != "" && !at.After(b.verified[w.Model]) {
 			continue
@@ -258,7 +268,7 @@ func (b *resetBook) apply(s resetSample) {
 			continue
 		}
 		i := slices.IndexFunc(b.Windows, func(x resetWindow) bool {
-			return x.policy == 0 && x.bucket == w.bucket && x.Name == w.Name && x.sameScope(w)
+			return x.policy == 0 && x.Name == w.Name && x.sameScope(w)
 		})
 		if i < 0 {
 			if len(b.Windows) >= maxResetWindows {
@@ -308,7 +318,9 @@ func (b *resetBook) apply(s resetSample) {
 	}
 }
 
-func (w resetWindow) sameScope(x resetWindow) bool { return x.Model == w.Model && x.Pool == w.Pool }
+func (w resetWindow) sameScope(x resetWindow) bool {
+	return x.plugin == w.plugin && x.Model == w.Model && x.Pool == w.Pool
+}
 
 // Only a successful observation with current, positive counters across
 // the pool can retire an explicit denial early.
