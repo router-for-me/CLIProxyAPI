@@ -42,13 +42,12 @@ type resetSample struct {
 }
 
 type resetBook struct {
-	Observed   time.Time     `json:"observed_at"`
-	Windows    []resetWindow `json:"windows,omitempty"`
-	history    []resetSample
-	baseline   []resetWindow
-	floor      time.Time // Manual reset or change of owner.
-	checkpoint time.Time // Applies only to this replay history.
-	verified   map[string]time.Time
+	Observed time.Time     `json:"observed_at"`
+	Windows  []resetWindow `json:"windows,omitempty"`
+	history  []resetSample
+	baseline []resetWindow
+	floor    time.Time // Manual reset or change of owner.
+	verified map[string]time.Time
 }
 
 // A native scope change must not drop the independent plugin snapshot.
@@ -228,35 +227,27 @@ func (a *Auth) recordReset(s resetSample) {
 	for start < len(next.history) && next.Observed.Sub(next.history[start].at) > 2*resetFreshness {
 		start++
 	}
-	// Keep a checkpoint so a busy account cannot accumulate unbounded
-	// history and replay still starts with the correct partial counters.
+	next.history = next.history[start:]
 	if len(next.history) >= maxResetSamples {
-		start = max(start, maxResetSamples/2)
-	}
-	if start > 0 {
-		base := resetBook{Windows: slices.Clone(next.baseline), verified: next.verified}
-		for _, frame := range next.history[:start] {
+		// Keep original receipts behind the older windows, including their
+		// source models. Late counters and corrections then use normal replay.
+		old, recent := next.history[:maxResetSamples/2], next.history[maxResetSamples/2:]
+		var base resetBook
+		for _, frame := range old {
+			if frame.model != "" {
+				frame.windows = slices.Clone(frame.windows)
+				frame.scopeModel(frame.model)
+			}
 			base.apply(frame)
 		}
-		next.baseline = base.Windows
-		next.checkpoint = laterTime(next.checkpoint, next.history[start-1].at)
-		next.history = next.history[start:]
-	}
-	if !s.at.After(next.checkpoint) {
-		// Compaction orders only the scopes captured in the checkpoint.
-		s.windows = slices.DeleteFunc(slices.Clone(s.windows), func(w resetWindow) bool {
-			return slices.ContainsFunc(next.baseline, func(x resetWindow) bool {
-				if !x.sameScope(w) {
-					return false
-				}
-				if w.policy != 0 {
-					return x.policy != 0 && !s.at.After(x.policyAt)
-				}
-				return x.policy == 0 && x.Name == w.Name && !s.at.After(latestWindowTime(x))
-			})
-		})
-		if len(s.windows) == 0 {
-			return
+		keep := make(map[time.Time]bool)
+		for _, w := range base.Windows {
+			keep[w.usedAt], keep[w.resetAt], keep[w.periodAt], keep[w.policyAt] = true, true, true, true
+		}
+		next.history = slices.DeleteFunc(slices.Clone(old), func(frame resetSample) bool { return !keep[frame.at] })
+		next.history = append(next.history, recent...)
+		if len(next.history) >= maxResetSamples {
+			next.history = next.history[1:]
 		}
 	}
 	// Tied timestamps retain publication order, including during replay.

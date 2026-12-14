@@ -66,24 +66,12 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 	var seeds []resetSample
 	// A partial response may have replaced the passive snapshot. Prefer
 	// the retained events, including shared pools only observed by polling.
-	retained := map[time.Time]bool{}
+	type receipt struct {
+		at    time.Time
+		model string
+	}
+	retained := map[receipt]bool{}
 	if a.resets != nil && a.Provider != "devin" {
-		// Compacted windows may be the only remaining record for a quiet
-		// model. Keep the counter's original age when changing scope.
-		for _, w := range a.resets.baseline {
-			if w.plugin || scoped && w.Model == "" && w.Pool == "" {
-				continue
-			}
-			at := laterTime(w.usedAt, w.policyAt)
-			if at.IsZero() {
-				at = latestWindowTime(w)
-			}
-			s := resetSample{at: at, model: w.Model, windows: []resetWindow{w}}
-			if !scoped {
-				s.scopeModel("")
-			}
-			seeds = append(seeds, s)
-		}
 		for _, s := range a.resets.history {
 			// Replay the same history horizon as recordReset. Older calendars
 			// can still support fresh counters; choice checks eligibility.
@@ -91,10 +79,12 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 				continue
 			}
 			s.windows = slices.Clone(s.windows)
+			key := receipt{at: s.at}
 			switch {
 			case !scoped:
 				s.scopeModel("")
 			case s.model != "":
+				key.model = s.model
 				s.scopeModel(s.model)
 			default:
 				s.windows = slices.DeleteFunc(s.windows, func(w resetWindow) bool { return w.Pool == "" })
@@ -102,7 +92,7 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 					continue
 				}
 			}
-			retained[s.at] = true
+			retained[key] = true
 			seeds = append(seeds, s)
 		}
 	}
@@ -112,7 +102,7 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 			events = []resetSample{{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)}}
 		}
 		for _, s := range events {
-			if retained[s.at] || len(s.windows) == 0 || !s.at.After(floor) || s.at.After(now) || now.Sub(s.at) >= resetFreshness {
+			if retained[receipt{s.at, model}] || len(s.windows) == 0 || !s.at.After(floor) || s.at.After(now) || now.Sub(s.at) >= resetFreshness {
 				continue
 			}
 			s.windows = slices.Clone(s.windows)

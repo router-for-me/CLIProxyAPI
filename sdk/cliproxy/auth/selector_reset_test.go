@@ -814,6 +814,32 @@ func TestResetCheckpoint(t *testing.T) {
 	}
 }
 
+func TestResetPartialCompaction(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive}
+	m.auths[a.ID] = a
+	now := time.Now().Add(-11 * time.Minute)
+	report := func(at time.Time, model string, w resetWindow) {
+		a.recordReset(resetSample{at: at, model: model, success: true, windows: []resetWindow{w}})
+	}
+	report(now, "a", resetWindow{Name: "Secondary", Left: fraction(0), Reset: now.Add(15 * time.Minute)})
+	report(now.Add(time.Second), "b", resetWindow{Name: "Primary", Reset: now.Add(30 * time.Minute)})
+	report(now.Add(2*time.Second), "c", resetWindow{Name: "Secondary", Left: fraction(0.9), Reset: now.Add(15 * time.Minute)})
+	for i := 3; i <= 602; i++ {
+		report(now.Add(time.Duration(i)*time.Second), "a", resetWindow{Name: "Primary", Pool: "spark", Left: fraction(0.5)})
+	}
+	report(now, "b", resetWindow{Name: "Primary", Left: fraction(0), Reset: now.Add(20 * time.Minute)})
+	if !a.resets.choice("b", time.Now()).blockedUntil.Equal(now.Add(30 * time.Minute)) {
+		t.Error("late counter did not use the newer calendar")
+	}
+	cfg := &config.Config{}
+	cfg.Codex.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	if !m.ResetBlocked(a, "a", time.Now()) || !m.ResetBlocked(a, "b", time.Now()) || m.ResetBlocked(a, "c", time.Now()) {
+		t.Error("reloading after compaction lost the source model")
+	}
+}
+
 func TestResetAllowanceExpiry(t *testing.T) {
 	now := time.Now()
 	a := &Auth{Provider: "codex"}
