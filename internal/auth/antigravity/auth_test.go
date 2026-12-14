@@ -16,6 +16,8 @@ import (
 	"testing/synctest"
 	"time"
 	"unicode/utf8"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -2586,4 +2588,60 @@ func TestContactSupportTOSViolationReasons(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFetchProjectIDCLIProfileOmitsEligibilityMode(t *testing.T) {
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli"}}
+	auth := NewAntigravityAuth(cfg, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if strings.Contains(string(body), `"mode"`) {
+			t.Fatalf("CLI runtime loadCodeAssist must not send mode: %s", body)
+		}
+		return jsonResponse(`{"cloudaicompanionProject":"proj-cli-mode"}`), nil
+	})})
+	projectID, err := auth.FetchProjectID(context.Background(), "access-token")
+	if err != nil {
+		t.Fatalf("FetchProjectID error: %v", err)
+	}
+	if projectID != "proj-cli-mode" {
+		t.Fatalf("projectID = %q, want proj-cli-mode", projectID)
+	}
+}
+
+func TestFetchLoginProjectCLIProfileKeepsEligibilityMode(t *testing.T) {
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli"}}
+	auth := NewAntigravityAuth(cfg, &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		// Login must request eligibility even under the CLI profile: the default
+		// onboarding tier is only returned with FULL_ELIGIBILITY_CHECK.
+		assertJSONContains(t, req, `"mode":"FULL_ELIGIBILITY_CHECK"`)
+		return jsonResponse(`{"cloudaicompanionProject":"proj-login-123","allowedTiers":[{"id":"free-tier","isDefault":true}]}`), nil
+	})})
+	project, err := auth.FetchLoginProject(context.Background(), "access-token")
+	if err != nil {
+		t.Fatalf("FetchLoginProject error: %v", err)
+	}
+	if project.ID != "proj-login-123" {
+		t.Fatalf("project.ID = %q, want proj-login-123", project.ID)
+	}
+}
+
+func TestShortUserAgentConcurrentWithSetClientProfile(t *testing.T) {
+	auth := NewAntigravityAuth(nil, &http.Client{})
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = auth.shortUserAgent() }()
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				auth.SetClientProfile("cli")
+			} else {
+				auth.SetClientProfile("hub")
+			}
+		}(i)
+	}
+	wg.Wait()
 }

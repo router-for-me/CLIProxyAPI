@@ -800,3 +800,14 @@ func TestResolveAntigravityGroundingURLsHeadFallbackSetsUserAgentAndUsesCache(t 
 		}
 	}
 }
+
+func TestAntigravityGroundingUserAgentFollowsCLIProfile(t *testing.T) {
+	cfg := &config.Config{Antigravity: config.AntigravityConfig{ClientProfile: "cli", UserAgentPlatform: "linux/amd64"}}
+	if got := antigravityGroundingUserAgent(nil, cfg); !strings.HasPrefix(got, "antigravity/cli/1.5.28") {
+		t.Fatalf("grounding UA = %q, want the CLI family", got)
+	}
+	hub := &config.Config{Antigravity: config.AntigravityConfig{UserAgentPlatform: "linux/amd64"}}
+	if got := antigravityGroundingUserAgent(nil, hub); !strings.HasPrefix(got, "antigravity/hub/") {
+		t.Fatalf("default grounding UA = %q, want the Hub family", got)
+	}
+}
