@@ -68,6 +68,22 @@ func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
 	// the retained events, including shared pools only observed by polling.
 	retained := map[time.Time]bool{}
 	if a.resets != nil && a.Provider != "devin" {
+		// Compacted windows may be the only remaining record for a quiet
+		// model. Keep the counter's original age when changing scope.
+		for _, w := range a.resets.baseline {
+			if w.plugin || scoped && w.Model == "" && w.Pool == "" {
+				continue
+			}
+			at := laterTime(w.usedAt, w.policyAt)
+			if at.IsZero() {
+				at = latestWindowTime(w)
+			}
+			s := resetSample{at: at, model: w.Model, windows: []resetWindow{w}}
+			if !scoped {
+				s.scopeModel("")
+			}
+			seeds = append(seeds, s)
+		}
 		for _, s := range a.resets.history {
 			// Replay the same history horizon as recordReset. Older calendars
 			// can still support fresh counters; choice checks eligibility.

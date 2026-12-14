@@ -246,7 +246,13 @@ func (a *Auth) recordReset(s resetSample) {
 		// Compaction orders only the scopes captured in the checkpoint.
 		s.windows = slices.DeleteFunc(slices.Clone(s.windows), func(w resetWindow) bool {
 			return slices.ContainsFunc(next.baseline, func(x resetWindow) bool {
-				return x.sameScope(w) && !s.at.After(latestWindowTime(x))
+				if !x.sameScope(w) {
+					return false
+				}
+				if w.policy != 0 {
+					return x.policy != 0 && !s.at.After(x.policyAt)
+				}
+				return x.policy == 0 && x.Name == w.Name && !s.at.After(latestWindowTime(x))
 			})
 		})
 		if len(s.windows) == 0 {
@@ -324,7 +330,7 @@ func (b *resetBook) apply(s resetSample) {
 			dst.Period = w.Period
 			dst.periodAt = at
 		}
-		if !w.Reset.IsZero() {
+		if !w.Reset.IsZero() && (w.probeStarted.IsZero() || !dst.resetAt.After(w.probeStarted)) {
 			dst.Reset = w.Reset
 			dst.resetAt = at
 			if w.Left == nil && !w.allowed {
