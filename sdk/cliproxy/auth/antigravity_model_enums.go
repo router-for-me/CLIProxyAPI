@@ -364,6 +364,7 @@ func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
 // AntigravityModelCatalogCapabilities holds optional per-model capability
 // hints persisted alongside credential-scoped model enums in KV snapshots.
 type AntigravityModelCatalogCapabilities struct {
+	CatalogModelIDs                              map[string]struct{}
 	AdaptiveThinkingModelIDs                     map[string]struct{}
 	ThoughtCirculationModelIDs                   map[string]struct{}
 	DeferredToolLoadingModelIDs                  map[string]struct{}
@@ -374,7 +375,8 @@ type AntigravityModelCatalogCapabilities struct {
 
 // IsEmpty reports whether no model capability hints are populated.
 func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
-	return len(c.AdaptiveThinkingModelIDs) == 0 &&
+	return len(c.CatalogModelIDs) == 0 &&
+		len(c.AdaptiveThinkingModelIDs) == 0 &&
 		len(c.ThoughtCirculationModelIDs) == 0 &&
 		len(c.DeferredToolLoadingModelIDs) == 0 &&
 		len(c.MidConversationDeveloperInstructionsModelIDs) == 0 &&
@@ -385,6 +387,7 @@ func (c AntigravityModelCatalogCapabilities) IsEmpty() bool {
 // Clone returns a deep copy of the catalog capabilities.
 func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapabilities {
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              maps.Clone(c.CatalogModelIDs),
 		AdaptiveThinkingModelIDs:                     maps.Clone(c.AdaptiveThinkingModelIDs),
 		ThoughtCirculationModelIDs:                   maps.Clone(c.ThoughtCirculationModelIDs),
 		DeferredToolLoadingModelIDs:                  maps.Clone(c.DeferredToolLoadingModelIDs),
@@ -395,6 +398,7 @@ func (c AntigravityModelCatalogCapabilities) Clone() AntigravityModelCatalogCapa
 }
 
 type normalizedAntigravityModelCatalogCapabilities struct {
+	catalogModelIDs                              []string
 	adaptiveThinkingModelIDs                     []string
 	thoughtCirculationModelIDs                   []string
 	deferredToolLoadingModelIDs                  []string
@@ -484,6 +488,7 @@ func normalizeAntigravityModelCatalogCapabilities(caps *AntigravityModelCatalogC
 		}
 	}
 	return normalizedAntigravityModelCatalogCapabilities{
+		catalogModelIDs:                              normalizeAntigravityModelIDSet(caps.CatalogModelIDs),
 		adaptiveThinkingModelIDs:                     normalizeAntigravityModelIDSet(caps.AdaptiveThinkingModelIDs),
 		thoughtCirculationModelIDs:                   normalizeAntigravityModelIDSet(caps.ThoughtCirculationModelIDs),
 		deferredToolLoadingModelIDs:                  normalizeAntigravityModelIDSet(caps.DeferredToolLoadingModelIDs),
@@ -498,6 +503,7 @@ type antigravityModelEnumSnapshot struct {
 	Registration                                 string                          `json:"registration"`
 	RouteFingerprint                             string                          `json:"routeFingerprint,omitempty"`
 	Models                                       map[string]string               `json:"models"`
+	CatalogModelIDs                              []string                        `json:"catalogModelIds,omitempty"`
 	ThinkingGroups                               map[string]map[string]int       `json:"thinkingGroups,omitempty"`
 	ThinkingWebSearch                            map[string]bool                 `json:"thinkingWebSearch,omitempty"`
 	DeprecatedReroutes                           map[string]string               `json:"deprecatedReroutes,omitempty"`
@@ -881,15 +887,19 @@ func antigravityCredentialField(auth *Auth, keys ...string) string {
 	if auth == nil {
 		return ""
 	}
-	nested, _ := auth.Metadata["token"].(map[string]any)
-	for _, source := range []map[string]any{auth.Metadata, nested} {
+	for _, source := range []any{auth.Metadata, auth.Metadata["token"], auth.Metadata["Token"]} {
 		for _, key := range keys {
 			var raw string
-			switch v := source[key].(type) {
-			case string:
-				raw = v
-			case []byte:
-				raw = string(v)
+			switch values := source.(type) {
+			case map[string]any:
+				switch v := values[key].(type) {
+				case string:
+					raw = v
+				case []byte:
+					raw = string(v)
+				}
+			case map[string]string:
+				raw = values[key]
 			}
 			if token := strings.TrimSpace(raw); token != "" {
 				return token
@@ -897,6 +907,38 @@ func antigravityCredentialField(auth *Auth, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// ProjectAntigravityTokens exposes legacy token aliases to top-level readers.
+// Only the SDK view is changed. Its original metadata map remains untouched.
+func ProjectAntigravityTokens(view *Auth) {
+	if view == nil || len(view.Metadata) == 0 {
+		return
+	}
+	access, _ := view.Metadata["access_token"].(string)
+	refresh, _ := view.Metadata["refresh_token"].(string)
+	raw := antigravityCredentialField(view, "access_token", "accessToken")
+	grant := AntigravityRefreshGrant(view)
+	var key string
+	if view.AuthKind() == AuthKindAPIKey && raw == "" && strings.TrimSpace(view.Attributes[AttributeAPIKey]) == "" {
+		key = antigravityCredentialField(view, "api_key", "apiKey")
+		if key == view.Metadata[AttributeAPIKey] {
+			key = ""
+		}
+	}
+	if (raw == "" || raw == access) && (grant == "" || grant == refresh) && key == "" {
+		return
+	}
+	view.Metadata = maps.Clone(view.Metadata)
+	if raw != "" {
+		view.Metadata["access_token"] = raw
+	}
+	if grant != "" {
+		view.Metadata["refresh_token"] = grant
+	}
+	if key != "" {
+		view.Metadata[AttributeAPIKey] = key
+	}
 }
 
 // AntigravityAuthGrantFingerprint returns the unified credential grant fingerprint for auth,
@@ -908,23 +950,124 @@ func AntigravityAuthGrantFingerprint(auth *Auth) string {
 	return AntigravityCredentialGrantFingerprint(AntigravityRefreshGrant(auth), AntigravityAccessToken(auth))
 }
 
-func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha
+// AntigravityAuthMode resolves a credential's account mode, preferring administrator attributes.
+func AntigravityAuthMode(auth *Auth) string {
+	if auth != nil {
+		for _, key := range []string{"auth_mode", "authMode"} {
+			if mode := strings.TrimSpace(auth.Attributes[key]); mode != "" {
+				return mode
 			}
-			return config.AntigravityAICodeEndpointModeV1Internal
+		}
+		for _, key := range []string{"auth_mode", "authMode"} {
+			if mode, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(mode) != "" {
+				return strings.TrimSpace(mode)
+			}
 		}
 	}
-	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			if norm == config.AntigravityAICodeEndpointModeAuto || norm == config.AntigravityAICodeEndpointModeV1Alpha {
-				return norm
-			}
+	return ""
+}
+
+// AntigravityProjectID returns the project used for catalog lookup and storage.
+// A local placeholder is still part of the identity but is not sent upstream.
+func AntigravityProjectID(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	keys := [...]string{"project_id", "projectId", "project"}
+	for _, key := range keys {
+		if raw, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
 		}
+	}
+	for _, key := range keys {
+		if raw := strings.TrimSpace(auth.Attributes[key]); raw != "" {
+			return raw
+		}
+	}
+	return ""
+}
+
+// AntigravityUserAgentOverride resolves a credential or platform override.
+// An empty result uses the host's current client version.
+func AntigravityUserAgentOverride(auth *Auth, platform string) string {
+	if auth != nil {
+		ua := strings.TrimSpace(auth.Attributes["user_agent"])
+		if ua == "" {
+			ua = authMetadataString(auth, "user_agent")
+		}
+		if ua != "" {
+			return misc.AntigravityRequestUserAgent(ua)
+		}
+	}
+	if platform != "" {
+		return misc.AntigravityUserAgentForPlatform(platform)
+	}
+	return ""
+}
+
+// ResolveAntigravityUserAgent returns the effective User-Agent for probes and cache keys.
+func ResolveAntigravityUserAgent(auth *Auth, platform string) string {
+	if ua := AntigravityUserAgentOverride(auth, platform); ua != "" {
+		return ua
+	}
+	return misc.AntigravityUserAgent()
+}
+
+// ResolveAntigravityAICodeMode resolves the live environment override and provider setting.
+func ResolveAntigravityAICodeMode(configured string) string {
+	// Preserve the boolean spellings accepted by older Home quota collectors.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("USE_AICODE"))) {
+	case "1", "t", "true", "yes", "on":
+		return config.AntigravityAICodeEndpointModeV1Alpha
+	case "0", "f", "false", "no", "off":
+		return config.AntigravityAICodeEndpointModeV1Internal
+	}
+	if mode, ok := config.NormalizeAntigravityAICodeEndpointMode(configured); ok && mode != "" {
+		return mode
 	}
 	return config.AntigravityAICodeEndpointModeV1Internal
+}
+
+func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
+	var mode string
+	if cfg != nil {
+		mode = cfg.Antigravity.AICodeEndpointMode
+	}
+	return ResolveAntigravityAICodeMode(mode)
+}
+
+// NormalizeAntigravityQuotaProjectID validates a single candidate without falling back to other fields.
+func NormalizeAntigravityQuotaProjectID(raw string) string {
+	return antigravity.NormalizeQuotaProjectID(raw)
+}
+
+var antigravityQuotaProjectFields = [...]string{"quota_project", "project_id", "quotaProject", "projectId", "project"}
+
+// SanitizeAntigravityProjects validates each project field independently on an
+// owned dispatch view. Older nodes can read different aliases, so a valid
+// fallback must not hide an invalid value in another field.
+func SanitizeAntigravityProjects(view *Auth) {
+	if view == nil {
+		return
+	}
+	if raw, exists := view.Attributes["quota_project"]; exists {
+		if project := NormalizeAntigravityQuotaProjectID(raw); project != "" {
+			view.Attributes["quota_project"] = project
+		} else {
+			delete(view.Attributes, "quota_project")
+		}
+	}
+	for _, key := range antigravityQuotaProjectFields {
+		raw, ok := view.Metadata[key].(string)
+		if !ok {
+			continue
+		}
+		if project := NormalizeAntigravityQuotaProjectID(raw); project == "" {
+			delete(view.Metadata, key)
+		} else if key == "quota_project" {
+			view.Metadata[key] = project
+		}
+	}
 }
 
 // ResolveAntigravityAICodeQuotaProject resolves the normalized quota project ID
@@ -942,7 +1085,7 @@ func ResolveAntigravityAICodeQuotaProject(auth *Auth) string {
 		}
 	}
 	if auth.Metadata != nil {
-		for _, key := range []string{"quota_project", "project_id", "quotaProject", "projectId", "project"} {
+		for _, key := range antigravityQuotaProjectFields {
 			if raw, ok := auth.Metadata[key].(string); ok {
 				if qp := antigravity.NormalizeQuotaProjectID(raw); qp != "" {
 					return qp
@@ -1021,34 +1164,39 @@ func AntigravityCatalogRouteFingerprint(proxyURL, userAgent string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%q", strings.TrimSpace(proxyURL), userAgent))))
 }
 
-func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, endpoint string) {
-	proxy := strings.TrimSpace(auth.ProxyURL)
-	if proxy == "" && cfg != nil {
-		proxy = strings.TrimSpace(cfg.ProxyURL)
+// ResolveAntigravityAICodeEndpoint selects the administrator override, credential
+// override, or the host's default endpoint, in that order.
+func ResolveAntigravityAICodeEndpoint(auth *Auth, fallback string) (string, bool) {
+	if base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth); explicit {
+		return base, true
 	}
-	ua := strings.TrimSpace(auth.Attributes["user_agent"])
-	if ua == "" {
-		ua = authMetadataString(auth, "user_agent")
+	if base := strings.TrimRight(strings.TrimSpace(fallback), "/"); base != "" {
+		return base, false
 	}
-	if ua == "" {
-		if cfg != nil {
-			ua = misc.AntigravityUserAgentForPlatform(cfg.Antigravity.UserAgentPlatform)
-		} else {
-			ua = misc.AntigravityUserAgent()
-		}
-	} else {
-		ua = misc.AntigravityRequestUserAgent(ua)
-	}
-	mode := resolveAntigravityAICodeModeForSnapshot(cfg)
-	if mode != config.AntigravityAICodeEndpointModeV1Internal {
-		base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
-		if base == "" {
-			base = antigravity.AICodeAPIEndpoint
-		}
+	return antigravity.AICodeAPIEndpoint, false
+}
+
+// AntigravityProbeRoute binds persisted hints to the exact proxy, client,
+// endpoint and quota project used to probe the account.
+func AntigravityProbeRoute(auth *Auth, proxy, ua, mode, fallback string) (route, endpoint string) {
+	if mode != "" && mode != config.AntigravityAICodeEndpointModeV1Internal {
+		base, explicit := ResolveAntigravityAICodeEndpoint(auth, fallback)
 		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, ResolveAntigravityAICodeQuotaProject(auth))
 		endpoint = base
 	}
 	return AntigravityCatalogRouteFingerprint(proxy, ua), endpoint
+}
+
+func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, endpoint string) {
+	proxy := strings.TrimSpace(auth.ProxyURL)
+	var platform string
+	if cfg != nil {
+		platform = cfg.Antigravity.UserAgentPlatform
+		if proxy == "" {
+			proxy = strings.TrimSpace(cfg.ProxyURL)
+		}
+	}
+	return AntigravityProbeRoute(auth, proxy, ResolveAntigravityUserAgent(auth, platform), resolveAntigravityAICodeModeForSnapshot(cfg), "")
 }
 
 // AntigravitySnapshotRouteFingerprint computes the canonical route fingerprint for
@@ -1078,7 +1226,7 @@ func AntigravitySnapshotRouteFingerprintForMode(auth *Auth, aicodeMode string) s
 func antigravityLocalModelEnumScope(auth *Auth) string {
 	// File Synthesizer and FileTokenStore can assign different CreatedAt values
 	// to the same OAuth grant. Local epochs also have no meaning after restart.
-	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", AntigravityAuthGrantFingerprint(auth), authMetadataString(auth, "project_id"), AntigravityEffectiveModelProbeBaseURLs(auth)[0]))
+	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", AntigravityAuthGrantFingerprint(auth), AntigravityProjectID(auth), AntigravityEffectiveModelProbeBaseURLs(auth)[0]))
 }
 
 // antigravityLegacyLocalModelEnumScope computes the pre-domain-separation local KV scope
@@ -1101,7 +1249,7 @@ func antigravityLegacyLocalModelEnumScope(auth *Auth) string {
 	if rawFirst == "" || rawFirst != effectiveFirst {
 		return ""
 	}
-	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", grant, authMetadataString(auth, "project_id"), effectiveFirst))
+	return kvstore.HashKeyPart(fmt.Sprintf("%q/%q/%q", grant, AntigravityProjectID(auth), effectiveFirst))
 }
 
 func antigravityModelEnumSnapshotLocation(auth *Auth) (key, scope, legacyScope, registration, homeScope string, ok bool) {
@@ -1290,6 +1438,11 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 				return false
 			}
 		}
+		if len(normCaps.catalogModelIDs) > 0 {
+			if errSet := doc.Set("catalogModelIds", normCaps.catalogModelIDs); errSet != nil {
+				return false
+			}
+		}
 		if len(normCaps.adaptiveThinkingModelIDs) > 0 {
 			if errSet := doc.Set("adaptiveThinkingModelIds", normCaps.adaptiveThinkingModelIDs); errSet != nil {
 				return false
@@ -1375,6 +1528,7 @@ func StoreAntigravityModelCatalogWithCapabilities(ctx context.Context, auth *Aut
 			Registration:                auth.antigravityEnumRegistration,
 			RouteFingerprint:            aicode.RouteFingerprint,
 			Models:                      maps.Clone(models),
+			CatalogModelIDs:             normCaps.catalogModelIDs,
 			ThinkingGroups:              clonedGroups,
 			ThinkingWebSearch:           maps.Clone(webSearch),
 			DeprecatedReroutes:          maps.Clone(deprecatedReroutes),
@@ -1780,6 +1934,7 @@ type AntigravityModelSelection struct {
 	ID                                           string
 	Enum                                         string
 	MaxOutputTokens                              int
+	BareGeminiResolved                           bool
 	WebSearch                                    bool
 	WebSearchExplicit                            bool
 	AdaptiveThinking                             bool
@@ -1899,8 +2054,9 @@ func lookupAntigravityAICodeExperience(experiences map[string]string, modelID, m
 	return ""
 }
 
-// SelectAntigravityModel resolves a thinking variant and its enum from a single
-// credential-scoped catalog snapshot. An empty or unmatched level keeps the original ID.
+// SelectAntigravityModel resolves a thinking variant (or bare Gemini family ID
+// to a concrete suffixed variant) and its enum from a single credential-scoped
+// catalog snapshot. An unmatched non-family model keeps the original ID.
 func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, level string, cfg *config.Config) AntigravityModelSelection {
 	selection := AntigravityModelSelection{ID: upstreamModelID}
 	if upstreamModelID == "" || len(upstreamModelID) > antigravityModelEnumMaxBytes {
@@ -1953,9 +2109,9 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					selection.Enum = lookupEnum(selection.ID)
 				}
 				groups := snapshot.Get("thinkingGroups")
-				var matchedGroup string
-				if level != "" && groups.IsObject() {
-					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+				var lookupGroupLimit func(group, level string) (int, bool)
+				if groups.IsObject() {
+					lookupGroupLimit = func(group, level string) (int, bool) {
 						levels := groups.Get(ojson.Escape(group))
 						if !levels.IsObject() {
 							return -1, false
@@ -1967,7 +2123,27 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 							}
 						}
 						return -1, true
-					})
+					}
+				}
+				caps := parseAntigravityModelCatalogCapabilitiesFromResult(snapshot)
+				hasModel := func(id string) bool {
+					if lookupEnum(id) != "" {
+						return true
+					}
+					if len(caps.CatalogModelIDs) == 0 {
+						return false
+					}
+					_, okCatalog := caps.CatalogModelIDs[strings.ToLower(strings.TrimSpace(id))]
+					return okCatalog
+				}
+				var matchedGroup string
+				if level != "" && lookupGroupLimit != nil {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, lookupGroupLimit)
+				}
+				if selection.Enum == "" && !hasModel(selection.ID) {
+					if group := selection.selectBareGeminiFamilyVariant(level, excluded, lookupEnum, hasModel, lookupGroupLimit); group != "" {
+						matchedGroup = group
+					}
 				}
 				if explicit, ok := lookupExplicitAntigravityThinkingWebSearchFromResult(snapshot.Get("thinkingWebSearch"), selection.ID); ok {
 					selection.WebSearch = explicit
@@ -1982,7 +2158,7 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
-				selection.applyCatalogCapabilities(parseAntigravityModelCatalogCapabilitiesFromResult(snapshot))
+				selection.applyCatalogCapabilities(caps)
 			}
 		}
 	} else if homeScope == "" {
@@ -2007,15 +2183,35 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				if selection.Enum == "" {
 					selection.Enum = lookupEnum(selection.ID)
 				}
-				var matchedGroup string
-				if level != "" && len(snapshot.ThinkingGroups) > 0 {
-					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, func(group, level string) (int, bool) {
+				var lookupGroupLimit func(group, level string) (int, bool)
+				if len(snapshot.ThinkingGroups) > 0 {
+					lookupGroupLimit = func(group, level string) (int, bool) {
 						levels, isGroup := snapshot.ThinkingGroups[group]
 						if limit, listed := levels[level]; listed && limit >= 0 {
 							return limit, true
 						}
 						return -1, isGroup
-					})
+					}
+				}
+				caps := snapshot.catalogCapabilities()
+				hasModel := func(id string) bool {
+					if lookupEnum(id) != "" {
+						return true
+					}
+					if len(caps.CatalogModelIDs) == 0 {
+						return false
+					}
+					_, okCatalog := caps.CatalogModelIDs[strings.ToLower(strings.TrimSpace(id))]
+					return okCatalog
+				}
+				var matchedGroup string
+				if level != "" && lookupGroupLimit != nil {
+					matchedGroup = selection.selectThinkingVariant(level, excluded, lookupEnum, lookupGroupLimit)
+				}
+				if selection.Enum == "" && !hasModel(selection.ID) {
+					if group := selection.selectBareGeminiFamilyVariant(level, excluded, lookupEnum, hasModel, lookupGroupLimit); group != "" {
+						matchedGroup = group
+					}
 				}
 				if explicit, ok := snapshot.ThinkingWebSearch[selection.ID]; ok {
 					selection.WebSearch = explicit
@@ -2030,17 +2226,27 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					}
 				}
 				selection.AICodeExperience = lookupAntigravityAICodeExperience(aicodeMeta.Experiences, selection.ID, selection.Enum)
-				selection.applyCatalogCapabilities(snapshot.catalogCapabilities())
+				selection.applyCatalogCapabilities(caps)
 			}
 		}
 	}
 	if !matchedSnapshot && canReadPersisted && homeScope == "" && home.Current() == nil && !suppressedBefore && !isAntigravityAICodeMetadataSuppressedForAuth(auth) && ctx.Err() == nil {
 		if doc, aicodeEndpoint, ok := matchedPersistedAntigravityCatalog(auth, cfg); ok {
 			models := parseAntigravityModelIDSetFromResult(doc, "model_ids", "")
+			unavailable := parseAntigravityModelIDSetFromResult(doc, "unavailable_model_ids", "unavailableModelIds")
 			selection.applyDeprecatedRerouteFromResult(doc.Get("deprecated_model_reroutes"), doc.Get("deprecated_model_enums"), excluded, func(id string) string { return "" })
-			if _, allowed := models[strings.ToLower(strings.TrimSpace(selection.ID))]; !allowed {
-				selection = AntigravityModelSelection{ID: upstreamModelID}
-				return selection
+			normSelectionID := strings.ToLower(strings.TrimSpace(selection.ID))
+			if _, allowed := models[normSelectionID]; !allowed {
+				if _, blocked := unavailable[normSelectionID]; blocked {
+					return AntigravityModelSelection{ID: upstreamModelID}
+				}
+				if resolved, okResolved := resolveBareGeminiFamilyFromModelSet(selection.ID, level, models, unavailable, excluded); okResolved {
+					selection.ID = resolved
+					selection.BareGeminiResolved = true
+				} else {
+					selection = AntigravityModelSelection{ID: upstreamModelID}
+					return selection
+				}
 			}
 			if AntigravityModelExcluded(selection.ID, excluded) {
 				return AntigravityModelSelection{ID: upstreamModelID}
@@ -2097,6 +2303,7 @@ func (snapshot *antigravityModelEnumSnapshot) catalogCapabilities() AntigravityM
 		return AntigravityModelCatalogCapabilities{}
 	}
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              antigravityModelIDSetFromSlice(snapshot.CatalogModelIDs),
 		AdaptiveThinkingModelIDs:                     antigravityModelIDSetFromSlice(snapshot.AdaptiveThinkingModelIDs),
 		ThoughtCirculationModelIDs:                   antigravityModelIDSetFromSlice(snapshot.ThoughtCirculationModelIDs),
 		DeferredToolLoadingModelIDs:                  antigravityModelIDSetFromSlice(snapshot.DeferredToolLoadingModelIDs),
@@ -2179,6 +2386,7 @@ func parseAntigravityTieredModelConfigFromResult(snapshot ojson.Result) *Antigra
 }
 
 func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) AntigravityModelCatalogCapabilities {
+	catalogModelIDs := parseAntigravityModelIDSetFromResult(snapshot, "catalogModelIds", "catalog_model_ids")
 	adaptive := parseAntigravityModelIDSetFromResult(snapshot, "adaptiveThinkingModelIds", "adaptive_thinking_model_ids")
 	thoughtCirc := parseAntigravityModelIDSetFromResult(snapshot, "thoughtCirculationModelIds", "thought_circulation_model_ids")
 	deferredTool := parseAntigravityModelIDSetFromResult(snapshot, "deferredToolLoadingModelIds", "deferred_tool_loading_model_ids")
@@ -2216,6 +2424,7 @@ func parseAntigravityModelCatalogCapabilitiesFromResult(snapshot ojson.Result) A
 	}
 
 	return AntigravityModelCatalogCapabilities{
+		CatalogModelIDs:                              catalogModelIDs,
 		AdaptiveThinkingModelIDs:                     adaptive,
 		ThoughtCirculationModelIDs:                   thoughtCirc,
 		DeferredToolLoadingModelIDs:                  deferredTool,
@@ -2481,7 +2690,7 @@ func matchedPersistedAntigravityCatalog(auth *Auth, cfg *config.Config) (ojson.R
 	expiry, errExpiry := time.Parse(time.RFC3339, catalog.Get("expires_at").Str)
 	if grant == "" || catalog.Get("grant_fingerprint").Str != grant ||
 		route == "" || catalog.Get("route_fingerprint").Str != route ||
-		catalog.Get("project_id").Str != authMetadataString(auth, "project_id") ||
+		catalog.Get("project_id").Str != AntigravityProjectID(auth) ||
 		catalog.Get("endpoint").Str != AntigravityEffectiveModelProbeBaseURLs(auth)[0] ||
 		!catalog.Get("model_ids").IsArray() || errExpiry != nil || !antigravityCatalogNow().Before(expiry) {
 		return ojson.Result{}, "", false
@@ -2676,6 +2885,106 @@ func (selection *AntigravityModelSelection) selectThinkingVariant(level string, 
 		return group
 	}
 	return ""
+}
+
+// selectBareGeminiFamilyVariant resolves a bare Gemini family ID (such as
+// "gemini-4-neon" or "gemini-3.8-flash") that is not directly present in the
+// upstream catalog to a concrete suffixed variant using the requested thinking
+// level or the deterministic default variant priority.
+func (selection *AntigravityModelSelection) selectBareGeminiFamilyVariant(level string, excluded []string, lookupEnum func(string) string, hasModel func(string) bool, lookupLimit func(group, level string) (int, bool)) string {
+	if !antigravitycatalog.IsBareGeminiFamilyID(selection.ID) {
+		return ""
+	}
+	if hasModel == nil {
+		hasModel = func(id string) bool { return lookupEnum(id) != "" }
+	}
+	if selection.Enum != "" || hasModel(selection.ID) {
+		return ""
+	}
+	family := strings.ToLower(strings.TrimSpace(selection.ID))
+	hasGroup := false
+	if lookupLimit != nil {
+		_, hasGroup = lookupLimit(family, "")
+	}
+	tryCandidate := func(suffix string, captureLimit bool) (string, bool) {
+		if suffix == "" || len(family)+1+len(suffix) > antigravityModelEnumMaxBytes {
+			return "", false
+		}
+		target := family + "-" + suffix
+		if AntigravityModelExcluded(target, excluded) {
+			return "", false
+		}
+		limit := 0
+		if hasGroup {
+			// Respect explicit thinking-group declarations: undeclared or
+			// zero-limit members are not eligible target variants.
+			groupLimit, _ := lookupLimit(family, suffix)
+			if groupLimit <= 0 {
+				return "", false
+			}
+			limit = groupLimit
+		}
+		if !hasModel(target) {
+			return "", false
+		}
+		selection.ID, selection.Enum, selection.BareGeminiResolved = target, lookupEnum(target), true
+		if captureLimit && limit > 0 {
+			selection.MaxOutputTokens = limit
+		}
+		if hasGroup {
+			return family, true
+		}
+		return "", true
+	}
+	if level != "" {
+		// Ungrouped inference only accepts canonical thinking levels; custom
+		// suffixes must be backed by an explicit thinking group declaration.
+		if hasGroup || antigravitycatalog.NormalizeThinkingLevelString(level) == level {
+			if group, ok := tryCandidate(level, true); ok {
+				return group
+			}
+		}
+	}
+	for _, suffix := range antigravitycatalog.DefaultBareGeminiVariantSuffixes() {
+		if group, ok := tryCandidate(suffix, false); ok {
+			return group
+		}
+	}
+	return ""
+}
+
+func resolveBareGeminiFamilyFromModelSet(modelID, level string, models, unavailable map[string]struct{}, excluded []string) (string, bool) {
+	if len(models) == 0 || !antigravitycatalog.IsBareGeminiFamilyID(modelID) {
+		return "", false
+	}
+	family := strings.ToLower(strings.TrimSpace(modelID))
+	trySuffix := func(suffix string) (string, bool) {
+		if suffix == "" || len(family)+1+len(suffix) > antigravityModelEnumMaxBytes {
+			return "", false
+		}
+		target := family + "-" + suffix
+		if _, blocked := unavailable[target]; blocked {
+			return "", false
+		}
+		if AntigravityModelExcluded(target, excluded) {
+			return "", false
+		}
+		if _, ok := models[target]; ok {
+			return target, true
+		}
+		return "", false
+	}
+	if level != "" && antigravitycatalog.NormalizeThinkingLevelString(level) == level {
+		if target, ok := trySuffix(level); ok {
+			return target, true
+		}
+	}
+	for _, suffix := range antigravitycatalog.DefaultBareGeminiVariantSuffixes() {
+		if target, ok := trySuffix(suffix); ok {
+			return target, true
+		}
+	}
+	return "", false
 }
 
 func lookupExplicitAntigravityThinkingWebSearchFromResult(webSearch ojson.Result, modelID string) (bool, bool) {

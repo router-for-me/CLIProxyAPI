@@ -158,15 +158,17 @@ type homeErrorEnvelope struct {
 }
 
 type homeErrorDetail struct {
-	Type         string `json:"type"`
-	Message      string `json:"message"`
-	Code         string `json:"code,omitempty"`
-	Retryable    bool   `json:"retryable,omitempty"`
-	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
-	RequestRetry *int   `json:"request_retry,omitempty"`
+	BlockingReasons CredentialBlockingSummary `json:"blocking_reasons,omitempty"`
+	Type            string                    `json:"type"`
+	Message         string                    `json:"message"`
+	Code            string                    `json:"code,omitempty"`
+	Retryable       bool                      `json:"retryable,omitempty"`
+	RetryAfterMS    int64                     `json:"retry_after_ms,omitempty"`
+	RequestRetry    *int                      `json:"request_retry,omitempty"`
 }
 
 type homeDispatchRetryAfterError struct {
+	CredentialBlockingSummary
 	cause           *Error
 	retryAfter      time.Duration
 	requestRetry    int

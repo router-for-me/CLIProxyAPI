@@ -189,6 +189,9 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 	if err = json.Unmarshal(data, &common); err != nil {
 		return err
 	}
+	if errWeight := internalconfig.ValidateCredentialWeight(common.Weight); errWeight != nil {
+		return errWeight
+	}
 	// The previous SDK may have stored enabled-only attributes. Explicit
 	// false in the current source must clear those before reprojection.
 	for field, value := range options {

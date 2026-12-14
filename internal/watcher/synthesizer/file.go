@@ -208,10 +208,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	if provider == "" || pluginRequired {
 		return nil, false, nil
 	}
-	label := provider
-	if email, _ := metadata["email"].(string); email != "" {
-		label = email
-	}
+	provider, label := sdkauth.OAuthFileIdentity(provider, metadata)
 	// Use relative path under authDir as ID to stay consistent with the file-based token store.
 	id := defaultID
 

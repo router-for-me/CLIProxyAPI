@@ -486,7 +486,7 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 		t.Fatalf("first default display_name = %q, want First", got)
 	}
 
-	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second","supports_decisions":true}]}`)
+	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second","supports_decisions":true,"supports_openai_grammar_tools":true}]}`)
 	templates, defaultTemplate, err = loadCodexClientModelTemplatesSnapshot(second, 101)
 	if err != nil {
 		t.Fatalf("load second snapshot: %v", err)
@@ -500,6 +500,9 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 	for _, template := range []map[string]any{templates["gpt-5.5"], defaultTemplate} {
 		if _, exists := template["supports_decisions"]; exists {
 			t.Fatal("template supplied route-dependent supports_decisions")
+		}
+		if _, exists := template["supports_openai_grammar_tools"]; exists {
+			t.Fatal("template supplied route-dependent supports_openai_grammar_tools")
 		}
 	}
 

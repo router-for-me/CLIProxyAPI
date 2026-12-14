@@ -133,24 +133,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		if entry.APIKey == "" {
 			continue
 		}
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-		entry.RequestScopedErrors = sanitizeRequestScopedErrorRules(entry.RequestScopedErrors)
-
-		// Sanitize models: remove entries without valid model name
-		sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
-		for _, model := range entry.Models {
-			model.Alias = strings.TrimSpace(model.Alias)
-			model.Name = strings.TrimSpace(model.Name)
-			if model.Name != "" {
-				sanitizedModels = append(sanitizedModels, model)
-			}
-		}
-		entry.Models = sanitizedModels
+		entry.NormalizeProviderFields()
 
 		// Use API key + base URL + connection-pool settings as uniqueness key
 		uniqueKey := entry.APIKey + "|" + entry.BaseURL + "\x00" + FormatConnectionPoolDedupID(entry.ConnectionPool)
@@ -161,4 +144,27 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		out = append(out, entry)
 	}
 	cfg.VertexCompatAPIKey = out
+}
+
+// NormalizeProviderFields normalizes Vertex routing and model options even
+// when the API key itself is held outside the option tree.
+func (entry *VertexCompatKey) NormalizeProviderFields() {
+	entry.Prefix = normalizeModelPrefix(entry.Prefix)
+	entry.BaseURL = strings.TrimSpace(entry.BaseURL)
+	entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
+	entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
+	entry.Headers = NormalizeHeaders(entry.Headers)
+	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+	entry.RequestScopedErrors = sanitizeRequestScopedErrorRules(entry.RequestScopedErrors)
+
+	// Sanitize models: remove entries without valid model name
+	sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
+	for _, model := range entry.Models {
+		model.Alias = strings.TrimSpace(model.Alias)
+		model.Name = strings.TrimSpace(model.Name)
+		if model.Name != "" {
+			sanitizedModels = append(sanitizedModels, model)
+		}
+	}
+	entry.Models = sanitizedModels
 }

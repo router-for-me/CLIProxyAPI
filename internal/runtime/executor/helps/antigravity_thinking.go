@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -225,21 +226,73 @@ func escapeAntigravityOJSONKey(key string) string {
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
 	level := strings.TrimSpace(string(model.Level))
-	if model.MaxOutputTokens <= 0 || level == "" {
+	effectiveLevel := ""
+	switch {
+	case model.MaxOutputTokens > 0 && level != "":
+		effectiveLevel = level
+	case model.BareGeminiResolved && level != "":
+		if _, variant, ok := antigravitycatalog.BareGeminiFamilyID(model.ID); ok && variant != "" {
+			if variant != "tiered" {
+				// Validate against this credential's resolved variant level rather than
+				// the shared global registry entry (covers ungrouped/persisted catalogs,
+				// multi-account level skew, and fallback to a different variant).
+				effectiveLevel = variant
+			} else if modelLevel := antigravitycatalog.NormalizeThinkingLevelString(model.ModelThinkingLevel); modelLevel != "" {
+				effectiveLevel = modelLevel
+			} else if staticInfo := antigravityStaticModelInfoByID(model.ID); staticInfo != nil && staticInfo.Thinking != nil && len(staticInfo.Thinking.Levels) > 0 {
+				// Validate tiered variants against their static declared thinking levels
+				// (e.g. gemini-3.8-flash-tiered supports low/medium/high) so unsupported
+				// levels are rejected rather than bypassing capability validation.
+				if from == "" {
+					from = "antigravity"
+				}
+				originalSource := opts.OriginalRequest
+				if len(originalSource) == 0 {
+					originalSource = req.Payload
+				}
+				targetModel := model.ID
+				if parsed := thinking.ParseSuffix(req.Model); parsed.HasSuffix && parsed.RawSuffix != "" {
+					targetModel = model.ID + "(" + parsed.RawSuffix + ")"
+				}
+				summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
+				errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, targetModel, from, "antigravity", "antigravity", staticInfo, summary)
+				if errApply == nil {
+					_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+				}
+				return errApply
+			} else if normLevel := antigravitycatalog.NormalizeThinkingLevelString(level); normLevel != "" {
+				effectiveLevel = normLevel
+			}
+		}
+	}
+	if effectiveLevel == "" {
 		return ApplyRequestThinkingDoc(doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {
 		from = "antigravity"
 	}
-	modelInfo := &registry.ModelInfo{ID: model.ID, Thinking: &registry.ThinkingSupport{Levels: []string{level}}}
+	modelInfo := &registry.ModelInfo{ID: model.ID, Thinking: &registry.ThinkingSupport{Levels: []string{effectiveLevel}}}
 	originalSource := opts.OriginalRequest
 	if len(originalSource) == 0 {
 		originalSource = req.Payload
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
-	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+level+")", from, "antigravity", "antigravity", modelInfo, summary)
+	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+effectiveLevel+")", from, "antigravity", "antigravity", modelInfo, summary)
 	if errApply == nil {
 		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
 	}
 	return errApply
+}
+
+func antigravityStaticModelInfoByID(modelID string) *registry.ModelInfo {
+	norm := strings.ToLower(strings.TrimSpace(modelID))
+	if norm == "" {
+		return nil
+	}
+	for _, info := range registry.GetAntigravityModels() {
+		if info != nil && strings.EqualFold(strings.TrimSpace(info.ID), norm) {
+			return info
+		}
+	}
+	return nil
 }

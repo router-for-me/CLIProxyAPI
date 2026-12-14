@@ -14,7 +14,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const AntigravityOAuthTokenMaxResponseBytes = 1 << 20
+const (
+	AntigravityOAuthTokenMaxResponseBytes = 1 << 20
+	AntigravityOAuthTokenURL              = antigravity.TokenEndpoint
+)
 
 type AntigravityGrant struct {
 	AccessToken  string    `json:"access_token"`
@@ -152,6 +155,28 @@ func AntigravityAICodeGrantForm(grant string) url.Values {
 	form := antigravityRefreshForm(grant)
 	form.Set("scope", antigravity.AICodeScope)
 	return form
+}
+
+// NewAntigravityAICodeGrantRequest creates the restricted OAuth exchange. Hosts
+// retain their own token cache, timeouts, transport and redirect policy.
+func NewAntigravityAICodeGrantRequest(ctx context.Context, endpoint, grant, userAgent string) (*http.Request, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(grant) == "" {
+		return nil, fmt.Errorf("antigravity: missing refresh grant")
+	}
+	form := AntigravityAICodeGrantForm(grant)
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if errReq != nil {
+		return nil, errReq
+	}
+	if userAgent = strings.TrimSpace(userAgent); userAgent == "" {
+		userAgent = AntigravityUserAgent()
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", userAgent)
+	return req, nil
 }
 
 const AntigravityAICodeGrantMaxBytes = antigravity.AICodeTokenMaxResponseBytes

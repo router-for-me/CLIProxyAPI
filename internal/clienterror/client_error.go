@@ -444,6 +444,37 @@ func IsDevinRequestPermissionDenied(status int, err error) bool {
 	return false
 }
 
+// IsDevinContentPolicyError reports whether a 403 error from Devin is a
+// prompt content-policy rejection rather than a quota or credential failure.
+func IsDevinContentPolicyError(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsDevinContentPolicyText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsDevinContentPolicyText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsDevinContentPolicyText reports whether text describes a Devin
+// permission_denied content-policy rejection.
+func IsDevinContentPolicyText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return lower != "" &&
+		strings.Contains(lower, "devin upstream error (permission_denied):") &&
+		strings.Contains(lower, "blocked by our content policy")
+}
+
 func isDevinRequestPermissionDeniedText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" || !strings.Contains(lower, "permission_denied") {
