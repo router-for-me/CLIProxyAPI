@@ -70,7 +70,7 @@ func (a *Auth) passiveReset(state *ModelState, now time.Time) resetSample {
 	if !at.After(floor) || at.After(now) || now.Sub(at) >= resetFreshness {
 		return resetSample{}
 	}
-	return resetSample{at: at, windows: nativeWindows(a.Provider, q.Signals, at)}
+	return resetSample{at: at, windows: nativeWindows(a.Provider, q.Signals, at), success: q.observationSucceeded}
 }
 
 // A response for one model can also report shared pools such as Spark.
