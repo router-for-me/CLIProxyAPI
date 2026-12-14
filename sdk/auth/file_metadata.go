@@ -75,6 +75,29 @@ func OAuthFileProvider(metadata map[string]any) (provider string, pluginRequired
 	return provider, provider == "gemini-cli"
 }
 
+// OAuthFileIdentity resolves the native provider and display label after the
+// plugin parser has had a chance to claim the original file type.
+func OAuthFileIdentity(provider string, metadata map[string]any) (string, string) {
+	switch provider {
+	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+		if KimiCredentialDomain(provider, nil, metadata) == KimiAIDomain {
+			provider = "kimi-ai"
+		} else {
+			provider = "kimi"
+		}
+	}
+	label := provider
+	if provider == "copilot" {
+		if username, _ := metadata["username"].(string); username != "" {
+			label = username
+		}
+	}
+	if email, _ := metadata["email"].(string); email != "" {
+		label = email
+	}
+	return provider, label
+}
+
 func credentialPrefix(metadata map[string]any, plugin bool) string {
 	prefix := strings.Trim(grantString(metadata, "prefix"), "/")
 	if !plugin && strings.Contains(prefix, "/") {

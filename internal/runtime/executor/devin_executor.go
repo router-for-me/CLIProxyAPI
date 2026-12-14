@@ -3338,16 +3338,8 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		return "", helps.DevinDefaultBaseURL, ""
 	}
 	baseURL = helps.DevinDefaultBaseURL
+	apiKey = cliproxyauth.DevinSessionToken(auth)
 	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["api_key"]); v != "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["session_token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
 		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
 			baseURL = v
 		}
@@ -3356,12 +3348,6 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		}
 	}
 	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["api_key"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
-		if v, ok := auth.Metadata["session_token"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
 		if v, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(v) != "" && baseURL == helps.DevinDefaultBaseURL {
 			baseURL = strings.TrimSpace(v)
 		}

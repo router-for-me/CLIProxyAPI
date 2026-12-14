@@ -10,6 +10,28 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+func TestOAuthFileIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		provider                string
+		metadata                map[string]any
+		wantProvider, wantLabel string
+	}{
+		{"kimi.ai", nil, "kimi-ai", "kimi-ai"},
+		{"kimi", map[string]any{"domain": "kimi.ai", "email": "user@example.invalid"}, "kimi-ai", "user@example.invalid"},
+		{"kimi.com", nil, "kimi", "kimi"},
+		{"copilot", map[string]any{"username": "user"}, "copilot", "user"},
+		{"copilot", map[string]any{"username": "user", "email": "mail@example.invalid"}, "copilot", "mail@example.invalid"},
+		{"other", map[string]any{"username": "ignored"}, "other", "other"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			provider, label := OAuthFileIdentity(tc.provider, tc.metadata)
+			if provider != tc.wantProvider || label != tc.wantLabel {
+				t.Fatalf("unexpected provider or label: %q, %q", provider, label)
+			}
+		})
+	}
+}
+
 func TestDecodeOAuthModelAliases(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, wantError string
