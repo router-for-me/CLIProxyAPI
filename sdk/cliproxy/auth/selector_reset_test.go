@@ -245,6 +245,18 @@ func TestResetPollReceipt(t *testing.T) {
 	if m.ResetBlocked(got, "gpt", time.Now()) || !got.Quota.ObservedAt.IsZero() {
 		t.Fatal("poll launched before a manual reset republished quota")
 	}
+	started = time.Now()
+	m.mu.Lock()
+	m.auths[a.ID].verifyReset("verified", time.Now())
+	m.mu.Unlock()
+	ctx := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(ctx, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "verified", Success: true})
+	m.fetchReset(t.Context(), a, e, nil, started)
+	got, _ = m.GetByID(a.ID)
+	if !got.resets.choice("verified", time.Now()).blockedUntil.Equal(got.Quota.ObservedAt.Add(10 * time.Minute)) {
+		t.Error("older poll lost the newer counter or its missing reset time")
+	}
 }
 
 func TestResetPollSingleFlight(t *testing.T) {
