@@ -26,8 +26,9 @@ type config struct {
 }
 
 type window struct {
-	used  float64
-	reset int64
+	used      float64
+	reset     int64
+	estimated bool
 }
 
 type account struct {
@@ -91,7 +92,7 @@ func readWindow(u *pluginapi.UsageRecord, prefix string, now int64) window {
 	if err != nil || reset <= now || reset > now+maxWindowSeconds {
 		return window{}
 	}
-	return window{used: used, reset: reset}
+	return window{used: used, reset: reset, estimated: text == ""}
 }
 
 func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
@@ -118,12 +119,28 @@ func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
 		a = &account{}
 		p.accounts[u.AuthIndex] = a
 	}
-	// Asynchronous usage events can arrive out of order.
 	for i, sample := range samples {
-		old := a.windows[i]
-		if sample.reset > old.reset || (sample.reset == old.reset && sample.used > old.used) {
-			a.windows[i] = sample
+		a.windows[i].merge(sample, now)
+	}
+}
+
+// Absolute resets identify windows. Relative resets drift with completion
+// latency, so keep the peak and prefer an exact reset or the earliest estimate.
+func (w *window) merge(sample window, now int64) {
+	if sample.reset == 0 {
+		return
+	}
+	switch {
+	case w.reset <= now:
+		*w = sample
+	case w.estimated || sample.estimated:
+		peak := max(w.used, sample.used)
+		if !sample.estimated || (w.estimated && sample.reset < w.reset) {
+			*w = sample
 		}
+		w.used = peak
+	case sample.reset > w.reset || (sample.reset == w.reset && sample.used > w.used):
+		*w = sample
 	}
 }
 

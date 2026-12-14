@@ -116,16 +116,29 @@ func TestReconfigureValidatesBeforeReplacingPolicy(t *testing.T) {
 	}
 }
 
-func TestCodexRelativeResetUsesCompletionTime(t *testing.T) {
+func TestCodexRelativeReset(t *testing.T) {
 	p := newPolicy(t)
-	u := pluginapi.UsageRecord{Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0), Latency: 5 * time.Second,
-		ResponseHeaders: http.Header{"X-Codex-Primary-Reset-After-Seconds": {"60"}, "X-Codex-Primary-Used-Percent": {"85"}}}
-	p.observe(u, 140)
-	if got := p.admit("shared", "", "req", 140); got.ResponseHeaders.Get("Retry-After") != "25" {
-		t.Fatalf("unexpected reset: %+v", got)
+	u := pluginapi.UsageRecord{
+		Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0),
+		ResponseHeaders: http.Header{"X-Codex-Primary-Reset-After-Seconds": {"400"}},
 	}
-	p.observe(u, 170)
-	if p.admit("shared", "", "req", 170).Terminate {
+	report := func(used string, latency time.Duration) {
+		u.Latency = latency
+		u.ResponseHeaders.Set("X-Codex-Primary-Used-Percent", used)
+		p.observe(u, 140)
+	}
+	report("50", 30*time.Second)
+	report("90", time.Second)
+	if got := p.admit("shared", "", "req", 150).ResponseHeaders.Get("Retry-After"); got != "351" {
+		t.Fatalf("estimated reset: Retry-After = %q, want 351", got)
+	}
+	p.observe(sample("codex", "X-Codex-Primary", "50", 500), 140)
+	report("10", 30*time.Second)
+	if got := p.admit("shared", "", "req", 150).ResponseHeaders.Get("Retry-After"); got != "350" {
+		t.Fatalf("absolute reset: Retry-After = %q, want 350", got)
+	}
+	p.observe(u, 540)
+	if p.admit("shared", "", "req", 540).Terminate {
 		t.Fatal("late callback resurrected expired quota")
 	}
 }
