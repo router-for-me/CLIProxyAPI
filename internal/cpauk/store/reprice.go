@@ -158,13 +158,6 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 		if priced.KnownCost != nil {
 			knownCost = int64(*priced.KnownCost)
 		}
-		aliased.ModelOriginal = func() *string {
-			if aliased.Model == event.Model {
-				return nil
-			}
-			value := event.Model
-			return &value
-		}()
 		if _, err = tx.ExecContext(ctx, `DELETE FROM event_model_aliases WHERE attempt_id=?`, event.AttemptID); err != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, fmt.Errorf("clear original model %d: %w", index, err)
@@ -226,9 +219,10 @@ func pricingCatalogDigest(book aggregate.PriceBook) (string, error) {
 		return strings.Compare(left.ID, right.ID)
 	})
 	canonical, err := json.Marshal(struct {
-		Rules []aggregate.PricingRule
-		Rate  model.NanoUSD
-	}{rules, book.EffectiveKiroRate()})
+		Rules   []aggregate.PricingRule
+		Rate    model.NanoUSD
+		Aliases []aggregate.ModelAlias `json:",omitempty"`
+	}{rules, book.EffectiveKiroRate(), book.ModelAliases})
 	if err != nil {
 		return "", fmt.Errorf("encode reprice catalog: %w", err)
 	}

@@ -384,13 +384,6 @@ func (s *service) Reconfigure(config Config) ReconfigureResult {
 		}
 		return ReconfigureResult{Applied: true}
 	}
-	if s.starting && s.backend == nil && s.collector == nil && previous.Enabled && !config.Enabled {
-		// The server's initial asynchronous sync can briefly expose a partial
-		// config before analytics fields are loaded. Do not tear down a valid
-		// startup generation for that transient disabled view.
-		s.mu.Unlock()
-		return ReconfigureResult{Applied: true}
-	}
 	restartFields := restartRequiredFields(previous, config)
 	if len(restartFields) != 0 {
 		s.mu.Unlock()

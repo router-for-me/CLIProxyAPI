@@ -67,6 +67,8 @@ func (s *Store) PriceBook(ctx context.Context) (aggregate.PriceBook, error) {
 	return book, err
 }
 func (s *Store) UpdatePriceBook(ctx context.Context, book aggregate.PriceBook) (aggregate.PriceBook, error) {
+	s.repriceMu.Lock()
+	defer s.repriceMu.Unlock()
 	manual := clonePricingRules(book.Rules)
 	for i := range manual {
 		manual[i].Catalog = false

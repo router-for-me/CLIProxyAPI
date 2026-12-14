@@ -336,7 +336,7 @@ func (s *SQLiteStore) replacePricingCatalog(ctx context.Context, catalog Pricing
 		}
 	}
 	rules = append(rules, catalog.Rules...)
-	s.config.PriceBook = aggregate.PriceBook{Rules: clonePricingRules(rules), KiroUSDPerCredit: manualBook.KiroUSDPerCredit}
+	s.config.PriceBook = aggregate.PriceBook{Rules: clonePricingRules(rules), KiroUSDPerCredit: manualBook.KiroUSDPerCredit, ModelAliases: append([]aggregate.ModelAlias(nil), manualBook.ModelAliases...)}
 	return nil
 }
 

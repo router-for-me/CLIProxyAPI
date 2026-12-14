@@ -3,8 +3,10 @@ package chstore
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -26,9 +28,14 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	if options.ChunkSize < 1 || options.ChunkSize > 10000 {
 		return RepriceResult{}, fmt.Errorf("invalid reprice chunk size")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.repriceMu.Lock()
+	defer s.repriceMu.Unlock()
+	s.mu.RLock()
+	db := s.db
+	book := clonePriceBook(s.config.PriceBook)
+	retentionCutoff := s.retentionCutoff
+	s.mu.RUnlock()
+	if db == nil {
 		return RepriceResult{}, ErrClosed
 	}
 	if err := s.requireLegacyImportDone(ctx); err != nil {
@@ -36,8 +43,8 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	}
 	start := options.Range.Start
 	result := RepriceResult{EffectiveStart: start, HistoryComplete: true}
-	if !s.retentionCutoff.IsZero() && start.Before(s.retentionCutoff) {
-		cutoff := s.retentionCutoff
+	if !retentionCutoff.IsZero() && start.Before(retentionCutoff) {
+		cutoff := retentionCutoff
 		result.RetainedCutoff = &cutoff
 		result.HistoryComplete = false
 		start = cutoff
@@ -46,14 +53,14 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		}
 		result.EffectiveStart = start
 	}
-	digest, err := pricingCatalogDigest(s.config.PriceBook)
+	digest, err := pricingCatalogDigest(book)
 	if err != nil {
 		return RepriceResult{}, err
 	}
 	key := repriceCheckpointKey(options.Range)
 	if options.Resume && options.ResumeCheckpoint == "" {
-		stored, _, err := s.metadata(ctx, key)
-		if err != nil {
+		var stored string
+		if err := db.Conn().QueryRow(ctx, "SELECT value FROM "+s.table("analytics_metadata")+" FINAL WHERE key=? AND is_deleted=0", key).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return RepriceResult{}, err
 		}
 		options.ResumeCheckpoint = stored
@@ -73,7 +80,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	}
 	statement += " ORDER BY requested_at_ns,attempt_id LIMIT ?"
 	args = append(args, options.ChunkSize+1)
-	rows, err := s.db.Conn().Query(ctx, statement, args...)
+	rows, err := db.Conn().Query(ctx, statement, args...)
 	if err != nil {
 		return RepriceResult{}, err
 	}
@@ -109,7 +116,7 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	result.Matched = options.Matched
 	if options.Matched <= 0 || result.Completed {
 		var matched uint64
-		if err := s.db.Conn().QueryRow(ctx, "SELECT count() FROM "+s.table("analytics_events")+" FINAL WHERE is_deleted=0 AND requested_at_ns>=? AND requested_at_ns<?", start.UnixNano(), options.Range.End.UnixNano()).Scan(&matched); err != nil {
+		if err := db.Conn().QueryRow(ctx, "SELECT count() FROM "+s.table("analytics_events")+" FINAL WHERE is_deleted=0 AND requested_at_ns>=? AND requested_at_ns<?", start.UnixNano(), options.Range.End.UnixNano()).Scan(&matched); err != nil {
 			return RepriceResult{}, err
 		}
 		result.Matched = int64(matched)
@@ -122,8 +129,8 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	// then prices the result, exactly as intake would today.
 	var diff backend.RepriceDiff
 	for i := range events {
-		aliased := s.config.PriceBook.ApplyModelAlias(events[i])
-		priced, err := s.config.PriceBook.Price(aliased)
+		aliased := book.ApplyModelAlias(events[i])
+		priced, err := book.Price(aliased)
 		if err != nil {
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", i, err)
 		}
@@ -146,7 +153,14 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	if options.DryRun {
 		return result, nil
 	}
-	if _, err := s.insertEvents(ctx, events, "", true); err != nil {
+	s.mu.Lock()
+	if s.db == nil {
+		s.mu.Unlock()
+		return RepriceResult{}, ErrClosed
+	}
+	_, err = s.insertEvents(ctx, events, "", true)
+	s.mu.Unlock()
+	if err != nil {
 		return RepriceResult{}, err
 	}
 	result.Updated = int64(len(events))
@@ -156,10 +170,10 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		}
 	}
 	if result.Completed {
-		if err := s.db.Conn().Exec(synchronousWriteContext(ctx), "INSERT INTO "+s.table("analytics_metadata")+" (key,value,version,is_deleted) VALUES (?,?,?,?)", key, "", s.nextVersion(), uint8(1)); err != nil {
+		if err := db.Conn().Exec(synchronousWriteContext(ctx), "INSERT INTO "+s.table("analytics_metadata")+" (key,value,version,is_deleted) VALUES (?,?,?,?)", key, "", s.nextVersion(), uint8(1)); err != nil {
 			return RepriceResult{}, err
 		}
-	} else if err := s.setMetadata(ctx, key, result.Checkpoint); err != nil {
+	} else if err := db.Conn().Exec(synchronousWriteContext(ctx), "INSERT INTO "+s.table("analytics_metadata")+" (key,value,version,is_deleted) VALUES (?,?,?,?)", key, result.Checkpoint, s.nextVersion(), uint8(0)); err != nil {
 		return RepriceResult{}, err
 	}
 	return result, nil

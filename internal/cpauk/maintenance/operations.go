@@ -288,7 +288,7 @@ func StoreOperations(database Store) map[string]Operation {
 			}
 			worker := importer.Importer{Destination: database,
 				Transform: importer.NewCPAUKV115Transformer(database.IdentityKeyArray(), storeCredential)}
-			progress(20, "verified_backup")
+			progress(20, "prepare_import")
 			result, err := worker.RunWithBackup(ctx, source, importer.Options{
 				BatchID: batchID, DryRun: dryRun, Resume: resume, ChunkSize: chunkSize,
 			}, backupPath)

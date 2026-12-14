@@ -353,6 +353,10 @@ func (s *SQLiteStore) PurgeByKeyID(ctx context.Context, keyID string) (int64, er
 	}
 	bucketStarts = append(bucketStarts, mutationBuckets...)
 	var removed int64
+	if _, err := tx.ExecContext(ctx, "DELETE FROM event_model_aliases WHERE attempt_id IN (SELECT attempt_id FROM events WHERE key_id = ?)", keyID); err != nil {
+		_ = tx.Rollback()
+		return 0, fmt.Errorf("purge analytics model aliases: %w", err)
+	}
 	for _, statement := range []string{
 		"DELETE FROM events WHERE key_id = ?",
 		"DELETE FROM rollups WHERE key_id = ?",
@@ -431,6 +435,10 @@ func (s *SQLiteStore) RollbackImport(ctx context.Context, batchID string) (int64
 	}
 	bucketStarts = append(bucketStarts, mutationBuckets...)
 	var removed int64
+	if _, err := tx.ExecContext(ctx, "DELETE FROM event_model_aliases WHERE attempt_id IN (SELECT attempt_id FROM events WHERE import_batch_id = ?)", batchID); err != nil {
+		_ = tx.Rollback()
+		return 0, fmt.Errorf("remove imported model aliases: %w", err)
+	}
 	for _, statement := range []string{
 		"DELETE FROM events WHERE import_batch_id = ?",
 		"DELETE FROM rollups WHERE import_batch_id = ?",
@@ -713,6 +721,10 @@ FROM events WHERE attempt_id IN (
 `+selector+`)`, append([]any{bucketStart.UnixNano(), bucketEnd.UnixNano()}, selectorArgs...)...); err != nil {
 		_ = tx.Rollback()
 		return 0, 0, nil, fmt.Errorf("build hourly request identities: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM event_model_aliases WHERE attempt_id IN (`+selector+`)`, selectorArgs...); err != nil {
+		_ = tx.Rollback()
+		return 0, 0, nil, fmt.Errorf("delete retained model aliases: %w", err)
 	}
 	deleteResult, err := tx.ExecContext(ctx, `DELETE FROM events WHERE attempt_id IN (`+selector+`)`, selectorArgs...)
 	if err != nil {

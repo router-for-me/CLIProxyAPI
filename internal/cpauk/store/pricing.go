@@ -62,6 +62,9 @@ func (s *SQLiteStore) UpdatePriceBook(ctx context.Context, book aggregate.PriceB
 	if book.KiroUSDPerCredit != nil && *book.KiroUSDPerCredit < 0 {
 		return aggregate.PriceBook{}, fmt.Errorf("negative credit rate")
 	}
+	if err := aggregate.ValidateModelAliases(book.ModelAliases); err != nil {
+		return aggregate.PriceBook{}, err
+	}
 	if err := validatePricingRules(manual); err != nil {
 		return aggregate.PriceBook{}, err
 	}

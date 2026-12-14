@@ -101,6 +101,28 @@ func TestRepriceResumeRejectsChangedPricingCatalog(t *testing.T) {
 	}
 }
 
+func TestRepriceResumeRejectsChangedModelAliases(t *testing.T) {
+	ctx := context.Background()
+	database, events := openV2FixtureStore(t)
+	selected := model.Range{Start: events[0].RequestedAt.Add(-time.Minute), End: events[len(events)-1].RequestedAt.Add(time.Minute), TimeZone: "UTC"}
+	first, err := database.Reprice(ctx, RepriceOptions{Range: selected, ChunkSize: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := database.PriceBook(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book.ModelAliases = []aggregate.ModelAlias{{Pattern: "model-*", Target: "model-target"}}
+	if _, err := database.UpdatePriceBook(ctx, book); err != nil {
+		t.Fatal(err)
+	}
+	_, err = database.Reprice(ctx, RepriceOptions{Range: selected, ChunkSize: 1, ResumeCheckpoint: first.Checkpoint}, nil)
+	if !errors.Is(err, ErrRepriceCatalogChanged) {
+		t.Fatalf("resume after alias change error = %v, want ErrRepriceCatalogChanged", err)
+	}
+}
+
 func TestRepriceAppliesRawSuffixAndReportsRetainedCutoff(t *testing.T) {
 	ctx := context.Background()
 	start := time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)

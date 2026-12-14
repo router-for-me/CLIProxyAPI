@@ -25,6 +25,7 @@ var migrationFiles embed.FS
 // Store borrows the process connection pool. mu serializes analytics mutations.
 type Store struct {
 	mu                sync.RWMutex
+	repriceMu         sync.Mutex
 	historyCache      backend.HistoryResultCache
 	historyRevision   uint64
 	historyGeneration uint64
