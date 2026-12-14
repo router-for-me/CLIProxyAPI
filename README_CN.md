@@ -154,6 +154,8 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 
 ## 新手入门
 
+迁移本仓库的定制分支时，请先阅读[云端迁移与发布指南](./CLOUD_MIGRATION_CN.md)。在云端按提交构建和回滚，禁止使用 iCloud 更新镜像。
+
 CLIProxyAPI 用户手册： [https://help.router-for.me/](https://help.router-for.me/cn/)
 
 ## 管理 API 文档
