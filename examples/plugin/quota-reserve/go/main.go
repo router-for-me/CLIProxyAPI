@@ -35,6 +35,7 @@ import "C"
 
 import (
 	"fmt"
+	"math"
 	"time"
 	"unsafe"
 
@@ -65,55 +66,40 @@ func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api)
 
 //export cliproxyPluginCall
 func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
-	if response != nil {
-		response.ptr = nil
-		response.len = 0
-	}
-	if method == nil {
-		writeResponse(response, errorEnvelope("invalid_method", "method is required"))
+	if response == nil {
 		return 1
 	}
-	var requestBytes []byte
-	if request != nil && requestLen > 0 {
-		requestBytes = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
-	}
-	raw, errHandle := handleMethod(C.GoString(method), requestBytes)
-	if errHandle != nil {
-		writeResponse(response, errorEnvelope("plugin_error", errHandle.Error()))
+	*response = C.cliproxy_buffer{}
+	if method == nil || requestLen > math.MaxInt32 || (request == nil && requestLen != 0) {
 		return 1
 	}
-	writeResponse(response, raw)
+	payload := C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
+	raw, err := guard.handleMethod(C.GoString(method), payload, time.Now().Unix())
+	if err != nil {
+		raw, _ = pluginabi.NewErrorEnvelope("plugin_error", err.Error())
+	}
+	response.ptr = C.CBytes(raw)
+	response.len = C.size_t(len(raw))
+	if err != nil {
+		return 1
+	}
 	return 0
 }
 
 //export cliproxyPluginFree
 func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
-	if ptr != nil {
-		C.free(ptr)
-	}
+	C.free(ptr)
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() { guard.clear() }
-
-func writeResponse(response *C.cliproxy_buffer, raw []byte) {
-	if response == nil || len(raw) == 0 {
-		return
-	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return
-	}
-	response.ptr = ptr
-	response.len = C.size_t(len(raw))
+func cliproxyPluginShutdown() {
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	clear(guard.accounts)
+	guard.sweepAt = 0
 }
 
-func errorEnvelope(code, message string) []byte {
-	raw, _ := pluginabi.NewErrorEnvelope(code, message)
-	return raw
-}
-
-func handleMethod(method string, raw []byte) ([]byte, error) {
+func (p *policy) handleMethod(method string, raw []byte, now int64) ([]byte, error) {
 	var result any = struct{}{}
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
@@ -131,7 +117,7 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 		if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
 			return nil, fmt.Errorf("invalid quota-reserve configuration")
 		}
-		if err := guard.configure(cfg); err != nil {
+		if err := p.configure(cfg); err != nil {
 			return nil, err
 		}
 		result = registration()
@@ -140,7 +126,7 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 		if err := json.Unmarshal(raw, &usage); err != nil {
 			return nil, err
 		}
-		guard.observe(usage, time.Now().Unix())
+		p.observe(usage, now)
 	case pluginabi.MethodRequestInterceptBefore:
 		// The host has not selected a credential yet.
 	case pluginabi.MethodRequestInterceptAfter:
@@ -149,22 +135,23 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		index, _ := req.Metadata["selected_auth_index"].(string)
-		result = guard.admit(index, req.CallerScope, req.RequestID, time.Now().Unix())
+		result = p.admit(index, req.CallerScope, req.RequestID, now)
 	default:
 		return pluginabi.NewErrorEnvelope("unknown_method", "unsupported quota-reserve method")
 	}
-	data, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(pluginabi.Envelope{OK: true, Result: data})
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{true, result})
 }
 
 func registration() map[string]any {
 	return map[string]any{
 		"schema_version": schemaVersion,
 		"metadata": pluginapi.Metadata{
-			Name: "quota-reserve", Version: "0.1.0", Author: "yonnock",
+			Name:             "quota-reserve",
+			Version:          "0.1.0",
+			Author:           "yonnock",
 			GitHubRepository: "https://github.com/router-for-me/CLIProxyAPI",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "priority_scopes", Type: pluginapi.ConfigFieldTypeArray, Description: "Authenticated caller scopes exempt from this policy."},

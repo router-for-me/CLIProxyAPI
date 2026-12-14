@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -13,7 +14,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-const maxWindowSeconds = 8 * 86400
+const (
+	maxWindowSeconds = 8 * 86400
+	throttleSeconds  = 10
+)
 
 type config struct {
 	Priority []string `yaml:"priority_scopes"`
@@ -60,72 +64,65 @@ func (p *policy) configure(cfg config) error {
 	return nil
 }
 
-func (p *policy) clear() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	clear(p.accounts)
-	p.sweepAt = 0
+// readWindow converts provider-specific counters to a percentage and a Unix reset time.
+func readWindow(u *pluginapi.UsageRecord, prefix string, now int64) window {
+	h := u.ResponseHeaders
+	usedKey, resetKey, scale := "-Used-Percent", "-Reset-At", 1.0
+	if u.Provider == "claude" {
+		usedKey, resetKey, scale = "-Utilization", "-Reset", 100
+	}
+	used, err := strconv.ParseFloat(h.Get(prefix+usedKey), 64)
+	used *= scale
+	if err != nil || math.IsNaN(used) || used < 0 || used > 100 {
+		return window{}
+	}
+	text := h.Get(prefix + resetKey)
+	var reset int64
+	if text == "" && u.Provider == "codex" && !u.RequestedAt.IsZero() {
+		// Relative WebSocket resets start at completion, not callback delivery.
+		seconds, errSeconds := strconv.ParseInt(h.Get(prefix+"-Reset-After-Seconds"), 10, 64)
+		if errSeconds != nil || seconds <= 0 || seconds > maxWindowSeconds {
+			return window{}
+		}
+		reset = u.RequestedAt.Add(u.Latency).Unix() + seconds
+	} else {
+		reset, err = strconv.ParseInt(text, 10, 64)
+	}
+	if err != nil || reset <= now || reset > now+maxWindowSeconds {
+		return window{}
+	}
+	return window{used: used, reset: reset}
 }
 
-// Usage callbacks may arrive out of order. Never lower a watermark within
-// the same reset window, or replace a newer window with an older one.
 func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
-	if u.AuthIndex == "" {
-		return
-	}
-	var prefixes [2]string
-	var usedSuffix, resetSuffix string
-	var scale float64
+	var samples [2]window
 	switch u.Provider {
 	case "claude":
-		prefixes = [2]string{"Anthropic-Ratelimit-Unified-5h", "Anthropic-Ratelimit-Unified-7d"}
-		usedSuffix, resetSuffix, scale = "-Utilization", "-Reset", 100
+		samples[0] = readWindow(&u, "Anthropic-Ratelimit-Unified-5h", now)
+		samples[1] = readWindow(&u, "Anthropic-Ratelimit-Unified-7d", now)
 	case "codex":
-		prefixes = [2]string{"X-Codex-Primary", "X-Codex-Secondary"}
-		usedSuffix, resetSuffix, scale = "-Used-Percent", "-Reset-At", 1
-	default:
+		samples[0] = readWindow(&u, "X-Codex-Primary", now)
+		samples[1] = readWindow(&u, "X-Codex-Secondary", now)
+	}
+	if u.AuthIndex == "" || samples == [2]window{} {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if now >= p.sweepAt {
-		for id, a := range p.accounts {
-			if a.windows[0].reset <= now && a.windows[1].reset <= now {
-				delete(p.accounts, id)
-			}
-		}
+		maps.DeleteFunc(p.accounts, func(_ string, a *account) bool { return max(a.windows[0].reset, a.windows[1].reset) <= now })
 		p.sweepAt = now + 3600
 	}
-	for i, prefix := range prefixes {
-		resetText := u.ResponseHeaders.Get(prefix + resetSuffix)
-		reset, err := strconv.ParseInt(resetText, 10, 64)
-		if u.Provider == "codex" && resetText == "" && !u.RequestedAt.IsZero() {
-			// Some WebSocket events carry only a relative reset. Use the
-			// completion time, not the time the queued callback happens to run.
-			seconds, errSeconds := strconv.ParseInt(u.ResponseHeaders.Get(prefix+"-Reset-After-Seconds"), 10, 64)
-			if errSeconds != nil || seconds <= 0 || seconds > maxWindowSeconds {
-				continue
-			}
-			reset = u.RequestedAt.Add(u.Latency).Unix() + seconds
-		} else if err != nil {
-			continue
-		}
-		if reset <= now || reset > now+maxWindowSeconds {
-			continue
-		}
-		used, err := strconv.ParseFloat(u.ResponseHeaders.Get(prefix+usedSuffix), 64)
-		used *= scale
-		if err != nil || math.IsNaN(used) || used < 0 || used > 100 {
-			continue
-		}
-		a := p.accounts[u.AuthIndex]
-		if a == nil {
-			a = &account{}
-			p.accounts[u.AuthIndex] = a
-		}
-		w := &a.windows[i]
-		if reset > w.reset || (reset == w.reset && used > w.used) {
-			*w = window{used, reset}
+	a := p.accounts[u.AuthIndex]
+	if a == nil {
+		a = &account{}
+		p.accounts[u.AuthIndex] = a
+	}
+	// Asynchronous usage events can arrive out of order.
+	for i, sample := range samples {
+		old := a.windows[i]
+		if sample.reset > old.reset || (sample.reset == old.reset && sample.used > old.used) {
+			a.windows[i] = sample
 		}
 	}
 }
@@ -138,35 +135,38 @@ func (p *policy) admit(index, scope, requestID string, now int64) pluginapi.Requ
 	if a == nil || slices.Contains(p.cfg.Priority, scope) {
 		return allow
 	}
-	var blockedUntil int64
-	var throttle bool
+	var blockedUntil, throttleUntil int64
 	for _, w := range a.windows {
 		if w.reset <= now {
 			continue
 		}
-		if w.used >= float64(100-p.cfg.Reserve) {
+		remaining := 100 - w.used
+		if remaining <= float64(p.cfg.Reserve) {
 			blockedUntil = max(blockedUntil, w.reset)
 		}
-		if w.used >= float64(100-p.cfg.Throttle) {
-			throttle = true
+		if remaining <= float64(p.cfg.Throttle) {
+			throttleUntil = max(throttleUntil, w.reset)
 		}
 	}
 	if blockedUntil == 0 {
-		if !throttle || (requestID != "" && requestID == a.lastRequest) {
+		if throttleUntil == 0 || (now < a.next && requestID != "" && requestID == a.lastRequest) {
 			return allow
 		}
 		if now >= a.next {
-			a.next = now + 10
+			a.next = min(now+throttleSeconds, throttleUntil)
 			a.lastRequest = requestID
 			return allow
 		}
-		blockedUntil = a.next
+		blockedUntil = min(a.next, throttleUntil)
 	}
 	return pluginapi.RequestInterceptResponse{
-		Terminate:       true,
-		TerminateScope:  "credential",
-		StatusCode:      http.StatusTooManyRequests,
-		ResponseHeaders: http.Header{"Retry-After": {strconv.FormatInt(blockedUntil-now, 10)}, "Content-Type": {"application/json"}},
-		ResponseBody:    []byte(`{"error":{"type":"rate_limit_error","message":"Shared quota temporarily limited"}}`),
+		Terminate:      true,
+		TerminateScope: "credential",
+		StatusCode:     http.StatusTooManyRequests,
+		ResponseHeaders: http.Header{
+			"Retry-After":  {strconv.FormatInt(blockedUntil-now, 10)},
+			"Content-Type": {"application/json"},
+		},
+		ResponseBody: []byte(`{"error":{"type":"rate_limit_error","message":"Shared quota temporarily limited"}}`),
 	}
 }

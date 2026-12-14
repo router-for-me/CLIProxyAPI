@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -25,7 +26,7 @@ func newPolicy(t *testing.T) *policy {
 	return p
 }
 
-func observe(p *policy, provider, prefix, value string, reset int64) {
+func sample(provider, prefix, value string, reset int64) pluginapi.UsageRecord {
 	h := make(http.Header)
 	if provider == "claude" {
 		h.Set(prefix+"-Utilization", value)
@@ -34,44 +35,20 @@ func observe(p *policy, provider, prefix, value string, reset int64) {
 		h.Set(prefix+"-Used-Percent", value)
 		h.Set(prefix+"-Reset-At", strconv.FormatInt(reset, 10))
 	}
-	p.observe(pluginapi.UsageRecord{Provider: provider, AuthIndex: "shared", ResponseHeaders: h}, 100)
-}
-
-func TestReserveIsScopedToSelectedCredential(t *testing.T) {
-	for _, tc := range []struct{ provider, prefix, used string }{
-		{"claude", "Anthropic-Ratelimit-Unified-5h", "0.80"},
-		{"claude", "Anthropic-Ratelimit-Unified-7d", "0.90"},
-		{"codex", "X-Codex-Primary", "80"},
-		{"codex", "X-Codex-Secondary", "100"},
-	} {
-		t.Run(tc.prefix, func(t *testing.T) {
-			p := newPolicy(t)
-			observe(p, tc.provider, tc.prefix, tc.used, 500)
-			for _, scope := range []string{"", "other"} {
-				got := p.admit("shared", scope, "req", 150)
-				if !got.Terminate || got.TerminateScope != "credential" || got.StatusCode != http.StatusTooManyRequests || got.ResponseHeaders.Get("Retry-After") != "350" {
-					t.Fatalf("unexpected rejection: %+v", got)
-				}
-			}
-			if p.admit("shared", priorityScope, "req", 150).Terminate || p.admit("other", "", "req", 150).Terminate ||
-				p.admit("shared", "", "req", 500).Terminate {
-				t.Fatal("blocked priority, fallback or reset")
-			}
-		})
-	}
+	return pluginapi.UsageRecord{Provider: provider, AuthIndex: "shared", ResponseHeaders: h}
 }
 
 func TestWindowsAreIndependentAndIgnoreLateSamples(t *testing.T) {
 	p := newPolicy(t)
-	observe(p, "codex", "X-Codex-Primary", "99", 200)
-	observe(p, "codex", "X-Codex-Secondary", "81", 300)
-	observe(p, "codex", "X-Codex-Secondary", "10", 300)
-	observe(p, "codex", "X-Codex-Secondary", "20", 250)
+	p.observe(sample("codex", "X-Codex-Primary", "99", 200), 100)
+	p.observe(sample("codex", "X-Codex-Secondary", "81", 300), 100)
+	p.observe(sample("codex", "X-Codex-Secondary", "10", 300), 100)
+	p.observe(sample("codex", "X-Codex-Secondary", "20", 250), 100)
 	if got := p.admit("shared", "", "req", 210); got.ResponseHeaders.Get("Retry-After") != "90" {
 		t.Fatalf("weekly limit lost: %+v", got)
 	}
-	observe(p, "codex", "X-Codex-Secondary", "2", 600)
-	observe(p, "codex", "X-Codex-Secondary", "90", 300)
+	p.observe(sample("codex", "X-Codex-Secondary", "2", 600), 100)
+	p.observe(sample("codex", "X-Codex-Secondary", "90", 300), 100)
 	if p.admit("shared", "", "req", 220).Terminate {
 		t.Fatal("old window superseded a newer sample")
 	}
@@ -80,11 +57,11 @@ func TestWindowsAreIndependentAndIgnoreLateSamples(t *testing.T) {
 func TestMalformedAndExpiredSamplesDoNotBlock(t *testing.T) {
 	p := newPolicy(t)
 	for _, value := range []string{"", "NaN", "Inf", "-1", "1.01", "invalid"} {
-		observe(p, "claude", "Anthropic-Ratelimit-Unified-5h", value, 150)
+		p.observe(sample("claude", "Anthropic-Ratelimit-Unified-5h", value, 150), 100)
 	}
-	observe(p, "codex", "X-Codex-Primary", "95", 100)
-	observe(p, "codex", "X-Codex-Secondary", "95", 1000000)
-	observe(p, "other", "X-Codex-Primary", "95", 150)
+	p.observe(sample("codex", "X-Codex-Primary", "95", 100), 100)
+	p.observe(sample("codex", "X-Codex-Secondary", "95", 1000000), 100)
+	p.observe(sample("other", "X-Codex-Primary", "95", 150), 100)
 	if len(p.accounts) != 0 {
 		t.Fatal("unexpected quota state")
 	}
@@ -92,7 +69,7 @@ func TestMalformedAndExpiredSamplesDoNotBlock(t *testing.T) {
 
 func TestThrottleSharesOneSlotAndAllowsRetries(t *testing.T) {
 	p := newPolicy(t)
-	observe(p, "codex", "X-Codex-Primary", "60", 500)
+	p.observe(sample("codex", "X-Codex-Primary", "60", 500), 100)
 	var wg sync.WaitGroup
 	var allowed atomic.Int32
 	for i := range 32 {
@@ -139,31 +116,6 @@ func TestReconfigureValidatesBeforeReplacingPolicy(t *testing.T) {
 	}
 }
 
-func TestRegistrationOmitsRequestBodies(t *testing.T) {
-	t.Cleanup(guard.clear)
-	raw, err := json.Marshal(map[string]any{"schema_version": schemaVersion, "config_yaml": []byte("priority_scopes: [" + priorityScope + "]")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := handleMethod(pluginabi.MethodPluginRegister, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var response struct {
-		Result struct {
-			Capabilities map[string]bool `json:"capabilities"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"request_interceptor", "request_interceptor_omit_body_before", "request_interceptor_omit_body_after", "usage_plugin"} {
-		if !response.Result.Capabilities[name] {
-			t.Errorf("missing capability %s", name)
-		}
-	}
-}
-
 func TestCodexRelativeResetUsesCompletionTime(t *testing.T) {
 	p := newPolicy(t)
 	u := pluginapi.UsageRecord{Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0), Latency: 5 * time.Second,
@@ -178,54 +130,78 @@ func TestCodexRelativeResetUsesCompletionTime(t *testing.T) {
 	}
 }
 
-func TestInterceptAfterUsesHostScopeAndSelectedIndex(t *testing.T) {
-	t.Cleanup(guard.clear)
-	if err := guard.configure(config{Priority: []string{priorityScope}, Reserve: 20, Throttle: 40}); err != nil {
-		t.Fatal(err)
-	}
-	reset := time.Now().Unix() + 600
-	usage, err := json.Marshal(pluginapi.UsageRecord{
-		Provider:  "codex",
-		AuthIndex: "shared",
-		ResponseHeaders: http.Header{
-			"X-Codex-Primary-Used-Percent": {"91"},
-			"X-Codex-Primary-Reset-At":     {strconv.FormatInt(reset, 10)},
-		},
-	})
+func callPlugin(t *testing.T, p *policy, method string, input any, now int64) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handleMethod(pluginabi.MethodUsageHandle, usage); err != nil {
+	reply, err := p.handleMethod(method, raw, now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		scope, index string
-		reject       bool
-	}{
-		{"ordinary", "shared", true},
-		{priorityScope, "shared", false},
-		{"ordinary", "alternate", false},
+	var env pluginabi.Envelope
+	if err := json.Unmarshal(reply, &env); err != nil || !env.OK {
+		t.Fatalf("%s: %s", method, reply)
+	}
+	return env.Result
+}
+
+func TestPluginAdmission(t *testing.T) {
+	for _, tc := range []struct{ provider, prefix, used string }{
+		{"claude", "Anthropic-Ratelimit-Unified-5h", "0.80"},
+		{"claude", "Anthropic-Ratelimit-Unified-7d", "0.90"},
+		{"codex", "X-Codex-Primary", "80"},
+		{"codex", "X-Codex-Secondary", "100"},
 	} {
-		req, err := json.Marshal(pluginapi.RequestInterceptRequest{
-			CallerScope: test.scope,
-			Headers:     http.Header{"X-Caller-Scope": {priorityScope}},
-			Metadata:    map[string]any{"selected_auth_index": test.index},
+		t.Run(tc.prefix, func(t *testing.T) {
+			var p policy
+			reg := callPlugin(t, &p, pluginabi.MethodPluginRegister, map[string]any{
+				"schema_version": schemaVersion,
+				"config_yaml":    []byte("priority_scopes: [" + priorityScope + "]"),
+			}, 100)
+			for _, name := range []string{"request_interceptor", "request_interceptor_omit_body_before", "request_interceptor_omit_body_after", "usage_plugin"} {
+				if !ojson.GetBytes(reg, "capabilities."+name).Bool() {
+					t.Errorf("missing capability %s", name)
+				}
+			}
+			callPlugin(t, &p, pluginabi.MethodUsageHandle, sample(tc.provider, tc.prefix, tc.used, 500), 100)
+			for _, check := range []struct {
+				index, scope string
+				now          int64
+				reject       bool
+			}{
+				{"shared", "ordinary", 150, true},
+				{"shared", "", 150, true},
+				{"shared", priorityScope, 150, false},
+				{"other", "ordinary", 150, false},
+				{"shared", "ordinary", 500, false},
+			} {
+				raw := callPlugin(t, &p, pluginabi.MethodRequestInterceptAfter, pluginapi.RequestInterceptRequest{
+					CallerScope: check.scope,
+					Headers:     http.Header{"X-Caller-Scope": {priorityScope}},
+					Metadata:    map[string]any{"selected_auth_index": check.index},
+				}, check.now)
+				var got pluginapi.RequestInterceptResponse
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Terminate != check.reject {
+					t.Errorf("%+v: terminate = %v", check, got.Terminate)
+				}
+				if got.Terminate && (got.TerminateScope != "credential" || got.StatusCode != http.StatusTooManyRequests || got.ResponseHeaders.Get("Retry-After") != "350") {
+					t.Errorf("unexpected rejection: %+v", got)
+				}
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := handleMethod(pluginabi.MethodRequestInterceptAfter, req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response struct {
-			Result pluginapi.RequestInterceptResponse `json:"result"`
-		}
-		if err := json.Unmarshal(raw, &response); err != nil {
-			t.Fatal(err)
-		}
-		if response.Result.Terminate != test.reject {
-			t.Errorf("caller %q on %q: terminate = %v", test.scope, test.index, response.Result.Terminate)
-		}
+	}
+}
+
+func TestThrottleEndsAtReset(t *testing.T) {
+	p := newPolicy(t)
+	p.observe(sample("codex", "X-Codex-Primary", "65", 115), 100)
+	p.admit("shared", "ordinary", "first", 110)
+	if got := p.admit("shared", "ordinary", "second", 112).ResponseHeaders.Get("Retry-After"); got != "3" {
+		t.Fatalf("Retry-After = %q, want 3", got)
 	}
 }

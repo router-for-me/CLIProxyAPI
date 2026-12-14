@@ -1,25 +1,22 @@
 # Quota reserve
 
-This Go example combines `usage.handle` and `request.intercept_after`. It
-reserves part of each Claude or Codex credential's allowance for selected
-callers. It does not replace the scheduler, poll providers, or change
-credential cooldowns.
+This example uses `usage.handle` to observe each credential's Claude (5h/7d)
+or Codex (primary/secondary) windows. In `request.intercept_after`, the most
+constrained active window determines which callers can use the credential:
 
-| Remaining in the most constrained observed window | Ordinary callers | Priority callers |
-| --- | --- | --- |
-| Above 40% | Normal routing | Normal routing |
-| Above 20% through 40% | One new request per 10 seconds per credential, shared across callers | Normal routing |
-| 20% or less | Skip that credential | Normal routing |
+| Remaining (defaults) | Ordinary callers |
+| --- | --- |
+| Above 40% | Normal routing |
+| Above 20% through 40% | One request per 10 seconds, shared per credential |
+| 20% or less | Skip this credential |
 
-The host can try another eligible credential. If none is left, the plugin
-returns HTTP 429. `Retry-After` describes the rejected credential, not the
-whole pool. Provider limits still apply to priority callers.
+Priority callers always use normal routing. Provider limits still apply.
+The host can try another credential without changing global cooldowns.
+If none is available, HTTP 429 reports the last rejected credential's retry delay.
 
-## Try it on a standalone server
+## Setup
 
-Build inside the example's Go module with CGO enabled. Use a host that
-supports credential-scoped termination and caller scopes (tested with
-v8.1.14). From the repository root:
+Build with CGO from the repository root (use `.dylib` on macOS). Tested on v8.1.14.
 
 ```sh
 cd examples/plugin/quota-reserve/go
@@ -29,11 +26,8 @@ mkdir -p "$dir"
 go build -buildmode=c-shared -o "$dir/quota-reserve.so" .
 ```
 
-On macOS use `.dylib` instead of `.so`. The filename determines the plugin ID.
-
-For native client keys, compute each priority caller's opaque
-[`session.CallerScope`](../../../sdk/cliproxy/session/identity.go) locally.
-The prompt hides the key. Do not put raw keys in plugin settings.
+For each priority client key, calculate its [caller scope](../../../sdk/cliproxy/session/identity.go)
+locally. Put only the digest in the plugin configuration.
 
 ```sh
 python3 - <<'PYTHON'
@@ -44,35 +38,21 @@ if key:
 PYTHON
 ```
 
-Merge these settings into the existing configuration. Replace the placeholder
-with the printed digest. Other callers, including missing scopes, get no exemption.
-
 ```yaml
 plugins:
   enabled: true
-  dir: plugins
   configs:
     quota-reserve:
       enabled: true
-      priority_scopes:
-        - "<64 lowercase hex characters>"
+      priority_scopes: ["<64 lowercase hex characters>"]
       reserve_percent: 20
       throttle_percent: 40
 ```
 
-Use `1 <= reserve_percent <= throttle_percent <= 100`. Set both thresholds
-equal to disable the intermediate throttle. Disable the plugin to remove the
-policy. The plugin does not grant access or management permissions.
+Use `1 <= reserve_percent <= throttle_percent <= 100`. Equal thresholds disable throttling.
 
-## Limits
-
-This is **best-effort admission**, not a spending cap. The example uses
-Claude's 5-hour and 7-day utilization headers and Codex's primary and
-secondary used percentages. It ignores model-specific windows. A relative
-Codex reset is estimated from request completion. For each window it retains
-the highest usage for the same reset time until expiry or a newer window.
-
-State is in memory, local to one process. Without a usable observation or
-credential index, after a restart, or once the window expires, normal routing
-resumes. Delayed callbacks, concurrent requests, and other users of the same
-upstream account can overshoot the reserve. Existing streams are not interrupted.
+**This is not a hard cap.** Each process remembers peak usage per window until
+reset. Relative Codex resets are estimated from completion. Missing observations,
+expired windows and restarts allow normal routing. Concurrent requests and delayed
+updates can exceed the reserve. Existing streams continue; model-specific limits
+are not tracked.
