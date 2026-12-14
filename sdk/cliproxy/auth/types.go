@@ -389,7 +389,7 @@ type QuotaState struct {
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
 	// Outcome of the response that supplied Signals, independent of later requests.
-	observationSucceeded bool
+	observation quotaObservation
 }
 
 // Clone returns an independent copy of the quota state.

@@ -930,7 +930,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	auth.ClearFileSnapshot()
 	auth.resets, auth.resetOwnerVersion = existing.resets, existing.resetOwnerVersion
-	if (auth.resets != nil || resetEnabled(m.selector)) && !sameResetOwner(existing, auth, mode) {
+	if !sameResetOwner(existing, auth, mode) {
 		// Identity can change independently of the token used by in-flight requests.
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion+1)
 		auth.resetOwnerVersion = auth.CredentialVersion

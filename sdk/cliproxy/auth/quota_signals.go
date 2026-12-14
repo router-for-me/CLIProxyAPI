@@ -36,10 +36,15 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 // This function only updates the observation snapshot. Cooldown and
 // scheduling fields are never read or written here.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
-	return q.observeResponseHeaders(provider, headers, observedAt, false)
+	return q.observeResponseHeaders(provider, headers, observedAt, quotaObservation{})
 }
 
-func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, success bool) bool {
+type quotaObservation struct {
+	success bool
+	times   map[string]time.Time // Immutable, restricted to retained signals.
+}
+
+func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, observation quotaObservation) bool {
 	if q == nil {
 		return false
 	}
@@ -58,7 +63,14 @@ func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header
 	}
 	q.Signals = next
 	q.ObservedAt = observedAt
-	q.observationSucceeded = success
+	if observation.times != nil {
+		times := make(map[string]time.Time, len(next))
+		for k := range next {
+			times[k] = observation.times[k]
+		}
+		observation.times = times
+	}
+	q.observation = observation
 	return true
 }
 
@@ -70,7 +82,7 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
-	q.observationSucceeded = false
+	q.observation = quotaObservation{}
 	return true
 }
 
@@ -252,11 +264,11 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 
 // preserveQuotaCooldown keeps the existing cooldown and the newest observation.
 func preserveQuotaCooldown(incoming, existing QuotaState) QuotaState {
-	observation := mergeQuotaObservation(incoming, existing)
+	latest := mergeQuotaObservation(incoming, existing)
 	existing.cooldownSignals = maps.Clone(existing.cooldownSignals)
-	existing.ObservedAt = observation.ObservedAt
-	existing.Signals = observation.Signals
-	existing.observationSucceeded = observation.observationSucceeded
+	existing.ObservedAt = latest.ObservedAt
+	existing.Signals = latest.Signals
+	existing.observation = latest.observation
 	return existing
 }
 
@@ -268,7 +280,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 		return target
 	}
 	target.ObservedAt = source.ObservedAt
-	target.observationSucceeded = source.observationSucceeded
+	target.observation = source.observation
 	target.Signals = source.Clone().Signals
 	return target
 }
