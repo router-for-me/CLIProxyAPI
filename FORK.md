@@ -4132,3 +4132,7 @@ Addressed independent Astra 6.3 and Sol audit findings: SQLite now persists anal
 ### 2026-12-14 - Independent audit recheck fixes
 
 The Astra 6.3 and Sol rechecks found and the follow-up changes fixed alias-aware SQLite resume digests, live catalog-refresh alias preservation, concurrent ClickHouse price-book/reprice coordination, SQLite alias-row cleanup during purge/rollback/retention, backend alias validation, and alias convergence across reprice changes. Import progress now names its preparation phase accurately.
+
+### 2026-12-14 - Final concurrency audit closure
+
+Serialized all ClickHouse pricing mutations with online reprice, and protected reprice’s legacy-import/close lifecycle check under the store lock. This closes the final audit concern about stale catalog writes and concurrent backend shutdown during online reprocessing.

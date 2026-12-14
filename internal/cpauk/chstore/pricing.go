@@ -117,6 +117,8 @@ func (s *Store) UpdatePriceBook(ctx context.Context, book aggregate.PriceBook) (
 	return clonePriceBook(s.config.PriceBook), nil
 }
 func (s *Store) ReplacePricingRules(ctx context.Context, rules []aggregate.PricingRule, p PricingProvenance) error {
+	s.repriceMu.Lock()
+	defer s.repriceMu.Unlock()
 	if err := validatePricingCatalog(rules, p); err != nil {
 		return err
 	}

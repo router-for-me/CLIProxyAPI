@@ -38,8 +38,15 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 	if db == nil {
 		return RepriceResult{}, ErrClosed
 	}
-	if err := s.requireLegacyImportDone(ctx); err != nil {
-		return RepriceResult{}, err
+	s.mu.Lock()
+	if s.db == nil {
+		s.mu.Unlock()
+		return RepriceResult{}, ErrClosed
+	}
+	legacyErr := s.requireLegacyImportDone(ctx)
+	s.mu.Unlock()
+	if legacyErr != nil {
+		return RepriceResult{}, legacyErr
 	}
 	start := options.Range.Start
 	result := RepriceResult{EffectiveStart: start, HistoryComplete: true}

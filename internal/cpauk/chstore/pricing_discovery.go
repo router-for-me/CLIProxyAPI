@@ -592,6 +592,8 @@ type pricingFlight struct {
 var pricingFlights sync.Map
 
 func (s *Store) RefreshPricing(ctx context.Context) (PricingRefreshResult, error) {
+	s.repriceMu.Lock()
+	defer s.repriceMu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
