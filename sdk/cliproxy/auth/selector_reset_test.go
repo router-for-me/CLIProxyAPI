@@ -146,6 +146,13 @@ func TestResetCalendar(t *testing.T) {
 	if !a.resets.choice("gpt", at.Add(10*time.Minute)).blockedUntil.Equal(at.Add(16 * time.Minute)) {
 		t.Fatal("denial did not use corrected calendar")
 	}
+	send(11, http.Header{"X-Codex-Primary-Reset-After-Seconds": {"60"}})
+	if until := a.resets.choice("gpt", at.Add(11*time.Minute)).blockedUntil; !until.Equal(at.Add(12 * time.Minute)) {
+		t.Errorf("wrong retry time after correction: %v", until)
+	}
+	if !a.resets.choice("gpt", at.Add(12*time.Minute)).blockedUntil.IsZero() {
+		t.Fatal("partial calendar correction left the denial on its old deadline")
+	}
 }
 
 type resetProbeExecutor struct {
@@ -266,28 +273,32 @@ func TestResetStrategySwitch(t *testing.T) {
 				if _, err := m.Register(t.Context(), &Auth{ID: provider, Provider: provider, Status: StatusActive}); err != nil {
 					t.Fatal(err)
 				}
-				report := func(used int) {
+				report := func(model string, used int) {
 					ctx := logging.WithResponseHeadersHolder(t.Context())
 					h := resetHeaders(used, time.Now().Add(time.Hour))
 					if provider == "claude" {
 						h = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {fmt.Sprint(used / 100)}}
 					}
 					logging.SetResponseHeaders(ctx, h)
-					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Model: "one", Success: true})
+					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Model: model, Success: true})
 				}
 				blocked := func(model string) bool {
 					a, _ := m.GetByID(provider)
 					return m.ResetBlocked(a, model, time.Now())
 				}
-				report(100)
+				report("one", 100)
 				m.SetSelector(&EarliestResetSelector{})
 				wantBothBlocked := !scoped
 				if !blocked("one") || blocked("two") != wantBothBlocked {
 					t.Error("wrong quota scope after enabling")
 				}
-				report(100)
+				report("two", 0)
+				if blocked("one") != scoped || blocked("two") {
+					t.Error("another model's response lost the bootstrapped quota")
+				}
+				report("one", 100)
 				m.SetSelector(&RoundRobinSelector{})
-				report(0)
+				report("one", 0)
 				m.SetSelector(&EarliestResetSelector{})
 				if blocked("one") || blocked("two") {
 					t.Error("stale denial after re-enabling")
@@ -420,5 +431,28 @@ func TestResetAllowanceExpiry(t *testing.T) {
 	m.MarkResult(ctx, Result{Provider: "codex", AuthID: "a", Model: "gpt", Success: true})
 	if got, _ := m.GetByID("a"); got.resets != nil {
 		t.Fatal("default selector retained reset history")
+	}
+}
+
+func TestResetCoolingOverride(t *testing.T) {
+	now := time.Now()
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a := &Auth{ID: "test", Provider: "codex", Status: StatusActive}
+	weekly := now.Add(time.Hour).Truncate(time.Second)
+	a.Quota.ObserveResponseHeadersForProvider("codex", resetHeaders(100, weekly), now)
+	for _, tc := range []struct {
+		global   bool
+		override any
+		blocked  bool
+	}{
+		{true, nil, false}, {true, false, true}, {false, true, false}, {false, nil, true},
+	} {
+		m.SetConfig(&config.Config{DisableCooling: tc.global})
+		a.Metadata = map[string]any{"disable_cooling": tc.override}
+		c := m.resetChoice(a, "gpt", now)
+		blocked, _, _ := m.routeBlock(t.Context(), a, "gpt", "gpt", now)
+		if blocked != tc.blocked || m.ResetBlocked(a, "gpt", now) != tc.blocked || c.blockedUntil.After(now) != tc.blocked || !c.deadline.Equal(weekly) {
+			t.Errorf("settings %+v: blocked=%t choice=%+v", tc, blocked, c)
+		}
 	}
 }

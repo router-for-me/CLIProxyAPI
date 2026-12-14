@@ -283,28 +283,6 @@ func (b *resetBook) apply(s resetSample) {
 		if w.policy != 0 {
 			dst.policy = w.policy
 			dst.policyAt = at
-			// A provider decision applies to this pool and its current calendar.
-			// Prefer full counters, then unknown windows, then the remaining ones.
-			var basis [3]time.Time
-			for _, x := range b.Windows {
-				if x.Pool != w.Pool || x.Model != w.Model || x.Name == "policy" {
-					continue
-				}
-				tier := 2
-				if x.Left == nil || at.Sub(x.usedAt) >= resetFreshness {
-					tier = 1
-				} else if *x.Left == 0 {
-					tier = 0
-				}
-				basis[tier] = laterTime(basis[tier], x.Reset)
-			}
-			dst.Reset = time.Time{}
-			for _, t := range basis {
-				if !t.IsZero() {
-					dst.Reset = t
-					break
-				}
-			}
 		}
 		if s.success && w.Left != nil && *w.Left > 0 {
 			for j, x := range b.Windows {
@@ -314,6 +292,43 @@ func (b *resetBook) apply(s resetSample) {
 			}
 		}
 	}
+	// Calendar-only updates can move a denial without refreshing its age.
+	for i, decision := range b.Windows {
+		if decision.policy == 0 {
+			continue
+		}
+		for _, w := range s.windows {
+			if w.Pool == decision.Pool && w.Model == decision.Model && (w.policy != 0 || !w.Reset.IsZero()) {
+				b.Windows[i].Reset = b.policyDeadline(decision, at)
+				break
+			}
+		}
+	}
+}
+
+func (b *resetBook) policyDeadline(w resetWindow, at time.Time) time.Time {
+	// A provider decision applies to this pool and its current calendar.
+	// Prefer full counters, then unknown windows, then the remaining ones.
+	var basis [3]time.Time
+	for _, x := range b.Windows {
+		if x.Pool != w.Pool || x.Model != w.Model || x.Name == "policy" {
+			continue
+		}
+		tier := 2
+		if x.Left == nil || at.Sub(x.usedAt) >= resetFreshness {
+			tier = 1
+		} else if *x.Left == 0 {
+			tier = 0
+		}
+		basis[tier] = laterTime(basis[tier], x.Reset)
+	}
+
+	for _, t := range basis {
+		if !t.IsZero() {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 func latestWindowTime(w resetWindow) time.Time {
