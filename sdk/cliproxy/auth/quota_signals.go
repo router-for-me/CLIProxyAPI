@@ -33,9 +33,13 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 // indefinitely. Responses that carry no quota signal at all (transport
 // failures, 5xx, unrelated endpoints) leave the previous snapshot untouched.
 //
-// This function only ever touches ObservedAt and Signals. Cooldown and
+// This function only updates the observation snapshot. Cooldown and
 // scheduling fields are never read or written here.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
+	return q.observeResponseHeaders(provider, headers, observedAt, false)
+}
+
+func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, success bool) bool {
 	if q == nil {
 		return false
 	}
@@ -51,6 +55,7 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	}
 	q.Signals = next
 	q.ObservedAt = observedAt
+	q.observationSucceeded = success
 	return true
 }
 
@@ -62,6 +67,7 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
+	q.observationSucceeded = false
 	return true
 }
 
@@ -241,6 +247,16 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 	return false
 }
 
+// preserveQuotaCooldown keeps the existing cooldown and the newest observation.
+func preserveQuotaCooldown(incoming, existing QuotaState) QuotaState {
+	observation := mergeQuotaObservation(incoming, existing)
+	existing.cooldownSignals = maps.Clone(existing.cooldownSignals)
+	existing.ObservedAt = observation.ObservedAt
+	existing.Signals = observation.Signals
+	existing.observationSucceeded = observation.observationSucceeded
+	return existing
+}
+
 // mergeQuotaObservation keeps the newest observation snapshot instead of
 // unioning signals captured at different times, so merging an older snapshot
 // can never resurrect a stale watermark.
@@ -249,6 +265,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 		return target
 	}
 	target.ObservedAt = source.ObservedAt
+	target.observationSucceeded = source.observationSucceeded
 	target.Signals = source.Clone().Signals
 	return target
 }

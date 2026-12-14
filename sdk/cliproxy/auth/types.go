@@ -388,6 +388,8 @@ type QuotaState struct {
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
+	// Outcome of the response that supplied Signals, independent of later requests.
+	observationSucceeded bool
 }
 
 // Clone returns an independent copy of the quota state.

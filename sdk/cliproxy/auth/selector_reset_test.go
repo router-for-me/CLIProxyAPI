@@ -410,6 +410,37 @@ func TestResetStrategySwitch(t *testing.T) {
 	}
 }
 
+func TestResetSharedPoolRecovery(t *testing.T) {
+	m := NewManager(nil, &RoundRobinSelector{}, nil)
+	cfg := &config.Config{}
+	cfg.Codex.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	for _, success := range []bool{false, true} {
+		a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive}
+		at := time.Now().Add(-time.Minute)
+		report := func(model string, h http.Header, ok bool) {
+			at = at.Add(time.Second)
+			r := Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: ok}
+			if !ok {
+				r.Error = &Error{HTTPStatus: 500, Message: "failed"}
+			}
+			applyCredentialResult(t.Context(), a, r, model, at, h, CredentialResultPolicy{}, false, m.currentExecutionSeq)
+		}
+		report("a", http.Header{"X-Codex-Bengalfox-Allowed": {"false"}}, true)
+		report("b", http.Header{"X-Codex-Bengalfox-Primary-Used-Percent": {"10"}}, success)
+		report("b", nil, !success) // Later feedback without quota must not change the evidence.
+		check := func() {
+			t.Helper()
+			if m.resetChoice(a, "gpt-spark", time.Now()).blockedUntil.IsZero() != success {
+				t.Errorf("wrong Spark recovery (quota response success=%v)", success)
+			}
+		}
+		check()
+		m.recordReset(a, resetSample{at: time.Now(), windows: []resetWindow{{Name: "Primary", Model: "c", Left: fraction(1)}}})
+		check()
+	}
+}
+
 func TestResetBootstrapBoundary(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		m := NewManager(nil, &RoundRobinSelector{}, nil)

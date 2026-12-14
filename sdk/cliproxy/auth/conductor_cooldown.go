@@ -3248,9 +3248,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	auth.UpdatedAt = now
 
 	if !result.SkipQuotaObservation {
-		auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+		auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, now, result.Success)
 		if modelState != nil {
-			modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, now, result.Success)
 		}
 	}
 
