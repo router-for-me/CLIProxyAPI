@@ -46,6 +46,7 @@ type resetBook struct {
 	Windows  []resetWindow `json:"windows,omitempty"`
 	history  []resetSample
 	baseline []resetWindow
+	through  time.Time // Last receipt folded into the current scope.
 	floor    time.Time // Manual reset or change of owner.
 	verified map[string]time.Time
 }
@@ -225,6 +226,18 @@ func (a *Auth) recordReset(s resetSample) {
 	next.Observed = laterTime(next.Observed, s.at)
 	if len(next.history) >= maxResetSamples {
 		next.history = compactResetHistory(next.history)
+		if len(next.history) == maxResetSamples {
+			// A full buffer of distinct updates still needs a starting
+			// state for replay. Fold only the receipt being evicted.
+			oldest := next.history[0]
+			base := resetBook{Windows: slices.Clone(next.baseline), verified: next.verified}
+			base.apply(oldest)
+			next.baseline, next.through = base.Windows, oldest.at
+			next.history = next.history[1:]
+		}
+	}
+	if s.at.Before(next.through) {
+		return
 	}
 	// Tied timestamps retain publication order, including during replay.
 	i := sort.Search(len(next.history), func(i int) bool { return next.history[i].at.After(s.at) })
@@ -264,7 +277,10 @@ func compactResetHistory(history []resetSample) []resetSample {
 		}
 		out = append(out, frame)
 	}
-	return out[max(0, len(out)-maxResetSamples+1):]
+	if len(out) == len(history) {
+		return history
+	}
+	return out
 }
 
 func (b *resetBook) apply(s resetSample) {

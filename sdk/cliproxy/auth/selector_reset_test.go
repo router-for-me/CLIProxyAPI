@@ -481,7 +481,13 @@ func TestResetStrategySwitch(t *testing.T) {
 				if scoped && provider == "codex" {
 					report("other", "other", 0) // The account's latest snapshot no longer mentions Spark.
 				}
+				if !scoped {
+					m.MarkResult(t.Context(), Result{AuthID: provider, Provider: provider, Model: "verified", Success: true, CompletedResponse: true, OperatorVerify: true})
+				}
 				m.SetSelector(&EarliestResetSelector{})
+				if !scoped && blocked("verified") {
+					t.Error("initial activation lost a successful verification")
+				}
 				if scoped {
 					m.MarkResult(t.Context(), Result{AuthID: provider, Provider: provider, Model: "two", Success: true, CompletedResponse: true, OperatorVerify: true})
 				}
@@ -868,6 +874,20 @@ func TestResetCompactedRecovery(t *testing.T) {
 	}
 	if !a.resets.choice("expired", time.Now()).blockedUntil.IsZero() {
 		t.Error("replay revived an expired window")
+	}
+}
+
+func TestResetHistoryOverflow(t *testing.T) {
+	a := &Auth{}
+	at := time.Now().Add(-11 * time.Minute)
+	a.recordReset(resetSample{at: at, model: "a", windows: []resetWindow{{Name: "Primary", Model: "a", Left: fraction(0)}}})
+	for i := 1; i <= 600; i++ {
+		model := []string{"b", "c"}[i%2]
+		a.recordReset(resetSample{at: at.Add(time.Duration(i) * time.Second), model: model, windows: []resetWindow{{Name: "Primary", Model: model, Left: fraction(1)}}})
+	}
+	a.recordReset(resetSample{at: at.Add(9 * time.Minute), windows: []resetWindow{{Pool: "spark", Name: "Primary", Left: fraction(1)}}})
+	if a.resets.choice("a", time.Now()).blockedUntil.IsZero() {
+		t.Error("unrelated late receipt lost an active limit")
 	}
 }
 
