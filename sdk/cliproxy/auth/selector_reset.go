@@ -122,7 +122,7 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 	var allow time.Time
 	verified := b.verified[model]
 	applies := func(w resetWindow) bool {
-		return w.Pool == pool && (w.Model == "" || w.Model == model) &&
+		return (w.plugin || w.Pool == pool) && (w.Model == "" || w.Model == model) &&
 			(w.Reset.IsZero() || w.Reset.After(now)) && (w.probeStarted.IsZero() || w.probeStarted.After(verified))
 	}
 	for _, w := range b.Windows {
@@ -147,7 +147,7 @@ func (b *resetBook) choice(model string, now time.Time) resetChoice {
 		if w.policy < 0 && !w.policyAt.Before(allow) {
 			denied = w.policyAt
 		}
-		if w.Left != nil && *w.Left == 0 && !w.allowed && allow.IsZero() {
+		if w.Left != nil && *w.Left == 0 && !w.allowed && (w.plugin || allow.IsZero()) {
 			denied = laterTime(denied, w.usedAt)
 		}
 		if denied.After(verified) && !denied.After(now) {
