@@ -908,7 +908,88 @@ func formatHomeCodexModel(entry homeModelEntry) map[string]any {
 	if entry.thinking != nil {
 		model["thinking"] = entry.thinking
 	}
+	if modalities, ok := resolveHomeCodexInputModalities(entry); ok {
+		model["supportedInputModalities"] = modalities
+	}
 	return model
+}
+
+func resolveHomeCodexInputModalities(entry homeModelEntry) ([]string, bool) {
+	if len(entry.routes) > 0 {
+		var resolved []string
+		hasResolved := false
+		hasUndeclaredRoute := false
+		hasKnownChannel := false
+		entryID := strings.TrimSpace(entry.id)
+		for _, route := range entry.routes {
+			var mods []string
+			hasMods := false
+			channel := normalizeHomeProviderChannel(route.provider)
+			if channel != "" {
+				hasKnownChannel = true
+			}
+			routeMeta := strings.TrimSpace(route.metadataModelID)
+			if route.hasInputModalities {
+				mods = route.supportedInputModalities
+				hasMods = true
+			} else if channel != "" {
+				lookupID := routeMeta
+				if lookupID == "" {
+					lookupID = entryID
+				}
+				if staticInfo := registry.LookupStaticModelInfoByChannel(lookupID, channel); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+					mods = staticInfo.SupportedInputModalities
+					hasMods = true
+				}
+			}
+			if !hasMods {
+				hasUndeclaredRoute = true
+				continue
+			}
+			if !hasResolved {
+				resolved = append([]string(nil), mods...)
+				hasResolved = true
+			} else {
+				resolved = intersectHomeInputModalities(resolved, mods)
+			}
+		}
+		if !hasResolved {
+			if hasKnownChannel {
+				return []string{"text", "image"}, true
+			}
+			return nil, false
+		}
+		if hasUndeclaredRoute {
+			resolved = intersectHomeInputModalities(resolved, []string{"text", "image"})
+		}
+		return resolved, true
+	}
+	if len(entry.supportedInputModalities) > 0 {
+		return append([]string(nil), entry.supportedInputModalities...), true
+	}
+	return nil, false
+}
+
+func intersectHomeInputModalities(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return []string{}
+	}
+	bSet := make(map[string]struct{}, len(b))
+	for _, item := range b {
+		bSet[strings.ToLower(strings.TrimSpace(item))] = struct{}{}
+	}
+	out := make([]string, 0, len(a))
+	seen := make(map[string]struct{}, len(a))
+	for _, item := range a {
+		key := strings.ToLower(strings.TrimSpace(item))
+		if _, inB := bSet[key]; inB {
+			if _, inSeen := seen[key]; !inSeen {
+				seen[key] = struct{}{}
+				out = append(out, item)
+			}
+		}
+	}
+	return out
 }
 
 func formatHomeCodexModelWithSettings(entry homeModelEntry, cfg *config.Config) map[string]any {

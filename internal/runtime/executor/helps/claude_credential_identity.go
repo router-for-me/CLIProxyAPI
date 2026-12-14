@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -17,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // ClaudeAgentSessionUUID maps the downstream agent conversation to one stable UUID,
@@ -59,17 +61,22 @@ func ClaudeAgentSessionUUIDForRequestWithCredential(headers http.Header, origina
 	return claudeDeterministicUUIDv4(stableInput)
 }
 
+const openCodeSessionHeader = "X-Opencode-Session-Id"
+
 // ClaudeDatePinSessionIDForRequest returns the credential-independent session
 // key used locally (and in KV) for session date pinning. It preserves the
 // exact legacy primary identity extraction and SHA-1 UUID derivation so
 // existing persisted date pins (including multi-turn message-hash keys) remain
 // readable across upgrades and credential switches; this identifier is never
-// sent upstream.
+// sent upstream. For non-native OpenCode child requests carrying the parent
+// session in X-Session-Id (or X-Session-Affinity) alongside a distinct
+// x-opencode-session-id header, the date pin is keyed on x-opencode-session-id
+// without changing routing affinity.
 func ClaudeDatePinSessionIDForRequest(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
 	if !confirmedClaudeCode {
 		headers, originalPayload, translatedPayload = stripUnconfirmedClaudeSessionSignals(headers, originalPayload, translatedPayload)
 	}
-	identity := extractClaudeLegacySessionIdentity(headers, originalPayload, translatedPayload, metadataSets...)
+	identity := extractClaudeDatePinSessionIdentity(headers, originalPayload, translatedPayload, confirmedClaudeCode, metadataSets...)
 	if identity == "" {
 		return ""
 	}
@@ -119,6 +126,58 @@ func ClaudeRequestHasExecutionMetadata(metadataSets ...map[string]any) bool {
 		}
 	}
 	return false
+}
+
+func extractClaudeDatePinSessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
+	if !confirmedClaudeCode {
+		if openCodeSID := normalizedSessionHeaderValue(headers, openCodeSessionHeader); openCodeSID != "" {
+			xSessionID := normalizedSessionHeaderValue(headers, "X-Session-ID")
+			xSessionAffinity := ""
+			if xSessionID == "" {
+				xSessionAffinity = normalizedSessionHeaderValue(headers, "X-Session-Affinity")
+			}
+			if openCodeSID != xSessionID && (xSessionID != "" || openCodeSID != xSessionAffinity) {
+				headerKey := "X-Session-Id"
+				if xSessionID == "" && xSessionAffinity != "" {
+					headerKey = "X-Session-Affinity"
+				}
+				if derived := cliproxyauth.ExtractSessionID(http.Header{headerKey: {openCodeSID}}, nil, nil); derived != "" {
+					return derived
+				}
+			}
+		}
+	}
+	return extractClaudeLegacySessionIdentity(headers, originalPayload, translatedPayload, metadataSets...)
+}
+
+func normalizedSessionHeaderValue(headers http.Header, name string) string {
+	if headers == nil {
+		return ""
+	}
+	canonical := http.CanonicalHeaderKey(name)
+	for _, value := range headers[canonical] {
+		if normalized := cliproxysession.NormalizeExplicitID(value); normalized != "" {
+			return normalized
+		}
+	}
+	var fallbackKeys []string
+	for key := range headers {
+		if key != canonical && strings.EqualFold(key, name) {
+			fallbackKeys = append(fallbackKeys, key)
+		}
+	}
+	if len(fallbackKeys) == 0 {
+		return ""
+	}
+	sort.Strings(fallbackKeys)
+	for _, key := range fallbackKeys {
+		for _, value := range headers[key] {
+			if normalized := cliproxysession.NormalizeExplicitID(value); normalized != "" {
+				return normalized
+			}
+		}
+	}
+	return ""
 }
 
 func extractClaudeLegacySessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, metadataSets ...map[string]any) string {

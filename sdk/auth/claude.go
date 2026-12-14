@@ -194,6 +194,19 @@ waitForCallback:
 		return nil, claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, err)
 	}
 
+	record, err := buildClaudeLoginRecord(authSvc, authBundle)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Println("Claude authentication successful")
+	if authBundle.APIKey != "" {
+		fmt.Println("Claude API key obtained and stored")
+	}
+
+	return record, nil
+}
+
+func buildClaudeLoginRecord(authSvc *claude.ClaudeAuth, authBundle *claude.ClaudeAuthBundle) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(authBundle)
 
 	if tokenStorage == nil || tokenStorage.Email == "" {
@@ -223,14 +236,9 @@ waitForCallback:
 		metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 	}
 
-	fmt.Println("Claude authentication successful")
-	if authBundle.APIKey != "" {
-		fmt.Println("Claude API key obtained and stored")
-	}
-
 	return &coreauth.Auth{
 		ID:       fileName,
-		Provider: a.Provider(),
+		Provider: "claude",
 		FileName: fileName,
 		Storage:  tokenStorage,
 		Metadata: metadata,

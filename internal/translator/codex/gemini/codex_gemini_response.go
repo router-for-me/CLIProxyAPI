@@ -347,10 +347,7 @@ func ConvertCodexResponseToGemini(_ context.Context, modelName string, originalR
 			params.PendingThoughtSignature = ""
 			translatorcommon.SetRawArrayItemsDoc(templateDoc, "candidates.0.content.parts", [][]byte{part})
 		}
-		_ = templateDoc.Set("usageMetadata.promptTokenCount", rootResult.Get("response.usage.input_tokens").Int())
-		_ = templateDoc.Set("usageMetadata.candidatesTokenCount", rootResult.Get("response.usage.output_tokens").Int())
-		totalTokens := rootResult.Get("response.usage.input_tokens").Int() + rootResult.Get("response.usage.output_tokens").Int()
-		_ = templateDoc.Set("usageMetadata.totalTokenCount", totalTokens)
+		setGeminiUsageMetadataFromCodexUsageDoc(templateDoc, rootResult.Get("response.usage"))
 		if typeStr == "response.incomplete" {
 			_ = templateDoc.Set("candidates.0.finishReason", codexGeminiIncompleteFinishReason(rootResult.Get("response.incomplete_details.reason").String()))
 		} else {
@@ -408,15 +405,7 @@ func ConvertCodexResponseToGeminiNonStream(_ context.Context, modelName string, 
 		}
 
 		// Set usage metadata
-		if usage := responseData.Get("usage"); usage.Exists() {
-			inputTokens := usage.Get("input_tokens").Int()
-			outputTokens := usage.Get("output_tokens").Int()
-			totalTokens := inputTokens + outputTokens
-
-			_ = templateDoc.Set("usageMetadata.promptTokenCount", inputTokens)
-			_ = templateDoc.Set("usageMetadata.candidatesTokenCount", outputTokens)
-			_ = templateDoc.Set("usageMetadata.totalTokenCount", totalTokens)
-		}
+		setGeminiUsageMetadataFromCodexUsageDoc(templateDoc, responseData.Get("usage"))
 
 		// Process output content to build parts array
 		var parts [][]byte
@@ -632,6 +621,49 @@ func setGeminiFunctionCallIDDoc(doc *ojson.Doc, item ojson.Result) {
 	}
 	if id := strings.TrimSpace(item.Get("id").String()); id != "" {
 		_ = doc.Set("functionCall.id", id)
+	}
+}
+
+// setGeminiUsageMetadataFromCodexUsageDoc maps OpenAI Responses API usage fields
+// onto Gemini UsageMetadata semantics:
+//   - promptTokenCount: total input tokens (including cached tokens)
+//   - cachedContentTokenCount: cached read tokens only (excluding cache_write_tokens)
+//   - thoughtsTokenCount: reasoning tokens from output_tokens_details.reasoning_tokens
+//   - candidatesTokenCount: visible output tokens (output_tokens - reasoning_tokens)
+//   - totalTokenCount: total_tokens when provided, else prompt + candidates + thoughts
+func setGeminiUsageMetadataFromCodexUsageDoc(doc *ojson.Doc, usage ojson.Result) {
+	if doc == nil || !usage.Exists() || !usage.IsObject() {
+		return
+	}
+	inputTokens := usage.Get("input_tokens").Int()
+	outputTokens := usage.Get("output_tokens").Int()
+	cachedTokens := usage.Get("input_tokens_details.cached_tokens").Int()
+	reasoningTokens := usage.Get("output_tokens_details.reasoning_tokens").Int()
+
+	candidatesTokens := outputTokens
+	if reasoningTokens > 0 {
+		candidatesTokens = outputTokens - reasoningTokens
+		if candidatesTokens < 0 {
+			candidatesTokens = 0
+		}
+	}
+
+	totalTokens := usage.Get("total_tokens").Int()
+	if totalTokens <= 0 {
+		totalTokens = inputTokens + candidatesTokens
+		if reasoningTokens > 0 {
+			totalTokens += reasoningTokens
+		}
+	}
+
+	_ = doc.Set("usageMetadata.promptTokenCount", inputTokens)
+	_ = doc.Set("usageMetadata.candidatesTokenCount", candidatesTokens)
+	_ = doc.Set("usageMetadata.totalTokenCount", totalTokens)
+	if cachedTokens > 0 {
+		_ = doc.Set("usageMetadata.cachedContentTokenCount", cachedTokens)
+	}
+	if reasoningTokens > 0 {
+		_ = doc.Set("usageMetadata.thoughtsTokenCount", reasoningTokens)
 	}
 }
 

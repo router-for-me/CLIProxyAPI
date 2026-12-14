@@ -29,11 +29,17 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 }
 
 func TestMethodNamesAreStable(t *testing.T) {
-	if SchemaVersion != 12 {
-		t.Fatalf("SchemaVersion = %d, want 12", SchemaVersion)
+	if SchemaVersion != 13 {
+		t.Fatalf("SchemaVersion = %d, want 13", SchemaVersion)
 	}
 	if SchemaVersionCompaction != 12 {
 		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)
+	}
+	if SchemaVersionResponseInterceptorOmitRequestBodies != 13 {
+		t.Fatalf("SchemaVersionResponseInterceptorOmitRequestBodies = %d, want 13", SchemaVersionResponseInterceptorOmitRequestBodies)
+	}
+	if SchemaVersionStreamChunkHeaderInitOmitRequestBodies != 13 {
+		t.Fatalf("SchemaVersionStreamChunkHeaderInitOmitRequestBodies = %d, want 13", SchemaVersionStreamChunkHeaderInitOmitRequestBodies)
 	}
 	if SchemaVersionMultiAuthProviders != 10 {
 		t.Fatalf("SchemaVersionMultiAuthProviders = %d, want 10", SchemaVersionMultiAuthProviders)

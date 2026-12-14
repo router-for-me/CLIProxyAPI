@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -33,7 +34,8 @@ func convertOpenAIRequestToInteractions(modelName string, inputRawJSON []byte, s
 		_ = outDoc.SetRaw("agent_config", agentConfig.Raw)
 	}
 	forAntigravity := isAntigravityModel(model)
-	errMessages := appendOpenAIMessagesToInteractionsDoc(outDoc, root.Get("messages"), forAntigravity)
+	forGeminiInteractions := isGoogleGeminiInteractionsModel(model)
+	errMessages := appendOpenAIMessagesToInteractionsDoc(outDoc, root.Get("messages"), forAntigravity, forGeminiInteractions)
 	copyOpenAIChatGenerationConfigToInteractionsDoc(outDoc, root, model)
 	appendOpenAIChatToolsToInteractionsDoc(outDoc, root.Get("tools"), forAntigravity)
 	return outDoc.Bytes(), errMessages
@@ -49,7 +51,53 @@ func openAIRequestStreamValue(root ojson.Result, stream bool) (bool, bool) {
 	return false, false
 }
 
-func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Result, forAntigravity bool) error {
+const chatToolSignaturePath = "extra_content.google.thought_signature"
+
+// geminiInteractionsThoughtSignature validates a Google AI Studio / Google AI Ultra
+// protobuf-field-2 Gemini thought signature, rejecting bypass sentinels and foreign envelopes.
+func geminiInteractionsThoughtSignature(value ojson.Result) string {
+	if value.Type != ojson.String {
+		return ""
+	}
+	sig := strings.TrimSpace(value.String())
+	if sig == "" || strings.Contains(sig, "#") {
+		return ""
+	}
+	info, errInspect := signature.InspectGeminiThoughtSignature(sig, signature.GeminiThoughtSignatureValidationOptions{
+		RequireKnownEnvelope: true,
+	})
+	if errInspect != nil || info == nil || info.IsBypassSentinel {
+		return ""
+	}
+	if info.Envelope != signature.GeminiThoughtSignatureEnvelopeProtobufField2 {
+		return ""
+	}
+	return sig
+}
+
+func openAIToolCallGeminiInteractionsSignature(toolCall ojson.Result) string {
+	for _, path := range []string{
+		chatToolSignaturePath,
+		"function." + chatToolSignaturePath,
+		"thoughtSignature",
+		"thought_signature",
+	} {
+		if sig := geminiInteractionsThoughtSignature(toolCall.Get(path)); sig != "" {
+			return sig
+		}
+	}
+	return ""
+}
+
+func isDevinModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "devin/")
+}
+
+func isGoogleGeminiInteractionsModel(model string) bool {
+	return !isAntigravityModel(model) && !isDevinModel(model) && signature.SignatureProviderFromModelName(model) == signature.SignatureProviderGemini
+}
+
+func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Result, forAntigravity, forGeminiInteractions bool) error {
 	if !messages.Exists() || !messages.IsArray() {
 		return nil
 	}
@@ -68,7 +116,7 @@ func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 				systemBuilder.WriteString(text)
 			}
 		default:
-			appendOpenAIMessageToInteractions(&inputItems, message, forAntigravity, toolNamesByID, &drops)
+			appendOpenAIMessageToInteractions(&inputItems, message, forAntigravity, forGeminiInteractions, toolNamesByID, &drops)
 		}
 		return true
 	})
@@ -79,7 +127,7 @@ func appendOpenAIMessagesToInteractionsDoc(outDoc *ojson.Doc, messages ojson.Res
 	return drops.Err()
 }
 
-func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, forAntigravity bool, toolNamesByID map[string]string, drops *translatorcommon.UserTurnDrops) {
+func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, forAntigravity, forGeminiInteractions bool, toolNamesByID map[string]string, drops *translatorcommon.UserTurnDrops) {
 	role := strings.ToLower(strings.TrimSpace(message.Get("role").String()))
 	switch role {
 	case "assistant":
@@ -92,6 +140,10 @@ func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, fo
 			*items = append(*items, step)
 		}
 		if toolCalls := message.Get("tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
+			messageFallbackSig := ""
+			if forGeminiInteractions {
+				messageFallbackSig = geminiInteractionsThoughtSignature(message.Get(chatToolSignaturePath))
+			}
 			toolCalls.ForEach(func(_, toolCall ojson.Result) bool {
 				if id := toolCall.Get("id").String(); id != "" {
 					if name := toolCall.Get("function.name").String(); name != "" && toolNamesByID != nil {
@@ -99,6 +151,18 @@ func appendOpenAIMessageToInteractions(items *[][]byte, message ojson.Result, fo
 					}
 				}
 				if step, ok := openAIToolCallToInteractionsStep(toolCall, forAntigravity); ok {
+					if forGeminiInteractions {
+						sig := openAIToolCallGeminiInteractionsSignature(toolCall)
+						if sig == "" && messageFallbackSig != "" {
+							sig = messageFallbackSig
+						}
+						messageFallbackSig = ""
+						if sig != "" {
+							thoughtDoc := ojson.NewDocString(`{"type":"thought"}`)
+							_ = thoughtDoc.Set("signature", sig)
+							*items = append(*items, thoughtDoc.Bytes())
+						}
+					}
 					*items = append(*items, step)
 				}
 				return true
