@@ -337,6 +337,12 @@ func TestResetPluginVerify(t *testing.T) {
 	if err != nil || m.ResetBlocked(current, "glm", time.Now()) || !m.ResetBlocked(current, "other", time.Now()) {
 		t.Fatalf("older poll overrode verification or lost its sibling denial: %v", err)
 	}
+	m.SetSelector(&RoundRobinSelector{})
+	current, err = m.VerifyInference(t.Context(), a.ID, "other")
+	m.SetSelector(&EarliestResetSelector{})
+	if err != nil || m.ResetBlocked(current, "other", time.Now()) {
+		t.Fatalf("switching back lost a successful verification: %v", err)
+	}
 }
 
 func TestResetPluginWindows(t *testing.T) {
@@ -657,7 +663,8 @@ func TestResetSharedPoolRecovery(t *testing.T) {
 }
 
 func TestResetBootstrapBoundary(t *testing.T) {
-	for _, reset := range []bool{false, true} {
+	for _, tc := range []struct{ reset, success bool }{{false, false}, {true, false}, {true, true}} {
+		reset := tc.reset
 		m := NewManager(nil, &RoundRobinSelector{}, nil)
 		a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive})
 		if err != nil {
@@ -665,7 +672,11 @@ func TestResetBootstrapBoundary(t *testing.T) {
 		}
 		ctx := logging.WithResponseHeadersHolder(t.Context())
 		logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
-		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Error: &Error{HTTPStatus: 429, Message: "quota exhausted"}})
+		result := Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: tc.success}
+		if !tc.success {
+			result.Error = &Error{HTTPStatus: 429, Message: "quota exhausted"}
+		}
+		m.MarkResult(ctx, result)
 		if reset {
 			if _, _, err := m.ResetQuota(t.Context(), a.ID); err != nil {
 				t.Fatal(err)
@@ -837,6 +848,21 @@ func TestResetPartialCompaction(t *testing.T) {
 	m.SetConfig(cfg)
 	if !m.ResetBlocked(a, "a", time.Now()) || !m.ResetBlocked(a, "b", time.Now()) || m.ResetBlocked(a, "c", time.Now()) {
 		t.Error("reloading after compaction lost the source model")
+	}
+}
+
+func TestResetCompactedRecovery(t *testing.T) {
+	a := &Auth{}
+	at := time.Now().Add(-11 * time.Minute)
+	a.recordReset(resetSample{at: at, windows: []resetWindow{{Name: "Primary", Reset: at.Add(time.Hour)}, {policy: -1}}})
+	a.recordReset(resetSample{at: at.Add(time.Second), success: true, windows: []resetWindow{{Name: "Primary", Left: fraction(1)}}})
+	a.recordReset(resetSample{at: at.Add(2 * time.Second), windows: []resetWindow{{Name: "Primary", Left: fraction(0.5)}}})
+	for i := 3; i <= 602; i++ {
+		a.recordReset(resetSample{at: at.Add(time.Duration(i) * time.Second), windows: []resetWindow{{Name: "Primary", Pool: "spark", Left: fraction(1)}}})
+	}
+	a.recordReset(resetSample{at: at.Add(time.Minute), windows: []resetWindow{{Name: "Secondary", Left: fraction(1)}}})
+	if !a.resets.choice("gpt", time.Now()).blockedUntil.IsZero() {
+		t.Error("replay revived a recovered denial")
 	}
 }
 
