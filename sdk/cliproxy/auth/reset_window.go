@@ -324,6 +324,11 @@ func (b *resetBook) apply(s resetSample) {
 				}
 			}
 		}
+		// Keep a direct counter received after poll dispatch. The poll
+		// can still supply missing reset metadata for that window.
+		if !w.probeStarted.IsZero() && dst.probeStarted.IsZero() && dst.usedAt.After(w.probeStarted) {
+			continue
+		}
 		if w.Left != nil || w.allowed {
 			dst.Left, dst.allowed = w.Left, w.allowed
 			dst.usedAt, dst.probeStarted = at, w.probeStarted
