@@ -1813,13 +1813,12 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
-	if auth.resets != nil || resetEnabled(m.selector) {
-		auth.resets = &resetBook{floor: now}
-		auth.Quota.ClearObservationSignals()
-		for _, state := range auth.ModelStates {
-			if state != nil {
-				state.Quota.ClearObservationSignals()
-			}
+	// A successful response may report exhaustion without a cooldown.
+	auth.resets = &resetBook{floor: now}
+	auth.Quota.ClearObservationSignals()
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			state.Quota.ClearObservationSignals()
 		}
 	}
 	// The management callback lists the models reconciled by the account reset,
@@ -2422,7 +2421,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
-		if trackResets && result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
+		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
 			auth.resets = m.resetSnapshot(auth, now)
 			auth.verifyReset(verifyModel, started)
 		}
