@@ -484,6 +484,11 @@ func TestNormalizeXAIImageRefsDocArbitraryNestedExtensionPath(t *testing.T) {
 }
 
 func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testing.T) {
+	// Warm up ojson WriteTo buffer pool before measuring allocations.
+	warmDoc := ojson.NewDoc([]byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"sys"}],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`))
+	ensureCacheControlDoc(warmDoc)
+	countCacheControlsDoc(warmDoc)
+
 	t.Run("split messages container avoids 1MiB materialization", func(t *testing.T) {
 		chunk := strings.Repeat("a", 64*1024)
 		var b strings.Builder
@@ -519,15 +524,17 @@ func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testin
 		runtime.ReadMemStats(&mAfter)
 
 		allocated := mAfter.TotalAlloc - mBefore.TotalAlloc
-		if allocated > 64*1024 {
-			t.Fatalf("split messages: cache control doc helpers allocated %d bytes (> 64 KiB)", allocated)
+		// TotalAlloc is process-wide, so runtime, GC, and testing allocations add noise.
+		// The regression guarded against here materializes ~1 MiB, well above 256 KiB.
+		if allocated > 256*1024 {
+			t.Fatalf("split messages: cache control doc helpers allocated %d bytes (> 256 KiB)", allocated)
 		}
-		if elapsed > 20*time.Millisecond {
+		if !raceDetectorEnabled && elapsed > 20*time.Millisecond {
 			t.Fatalf("split messages took %v (> 20ms); expected O(N) single-pass traversal", elapsed)
 		}
 	})
 
-	t.Run("unsplit 1024 messages runs in single-pass O(N) time and <64KiB allocs", func(t *testing.T) {
+	t.Run("unsplit 1024 messages runs in single-pass O(N) time and <256KiB allocs", func(t *testing.T) {
 		chunk := strings.Repeat("b", 1024)
 		var b strings.Builder
 		b.Grow(1024*(len(chunk)+64) + 256)
@@ -563,10 +570,10 @@ func TestClaudeCacheControlDocChecksDoNotMaterializeLargeMessagesArray(t *testin
 		runtime.ReadMemStats(&mAfter)
 
 		allocated := mAfter.TotalAlloc - mBefore.TotalAlloc
-		if allocated > 64*1024 {
-			t.Fatalf("unsplit 1024 messages: allocated %d bytes (> 64 KiB)", allocated)
+		if allocated > 256*1024 {
+			t.Fatalf("unsplit 1024 messages: allocated %d bytes (> 256 KiB)", allocated)
 		}
-		if elapsed > 20*time.Millisecond {
+		if !raceDetectorEnabled && elapsed > 20*time.Millisecond {
 			t.Fatalf("unsplit 1024 messages took %v (> 20ms); expected O(N) single-pass traversal", elapsed)
 		}
 	})
