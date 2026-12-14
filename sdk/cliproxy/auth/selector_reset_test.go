@@ -244,6 +244,7 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 		t.Fatal("renewal lost quota")
 	}
 	replacement := snapshot()
+	a = replacement.Clone() // In-flight request started after renewal, before the owner changed.
 	replacement.Metadata["account_id"] = "other"
 	if _, err = m.Update(t.Context(), replacement); err != nil {
 		t.Fatal(err)
@@ -251,6 +252,48 @@ func TestResetScopeAndLifecycle(t *testing.T) {
 	observe(h)
 	if m.ResetBlocked(snapshot(), "gpt", time.Now()) {
 		t.Fatal("replacement inherited old owner's quota")
+	}
+}
+
+func TestResetStrategySwitch(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, scoped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/scoped=%t", provider, scoped), func(t *testing.T) {
+				m := NewManager(nil, &RoundRobinSelector{}, nil)
+				cfg := &config.Config{}
+				cfg.Codex.ModelLevelCooling, cfg.Claude.ModelLevelCooling = scoped, scoped
+				m.SetConfig(cfg)
+				if _, err := m.Register(t.Context(), &Auth{ID: provider, Provider: provider, Status: StatusActive}); err != nil {
+					t.Fatal(err)
+				}
+				report := func(used int) {
+					ctx := logging.WithResponseHeadersHolder(t.Context())
+					h := resetHeaders(used, time.Now().Add(time.Hour))
+					if provider == "claude" {
+						h = http.Header{"Anthropic-Ratelimit-Unified-5h-Utilization": {fmt.Sprint(used / 100)}}
+					}
+					logging.SetResponseHeaders(ctx, h)
+					m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Model: "one", Success: true})
+				}
+				blocked := func(model string) bool {
+					a, _ := m.GetByID(provider)
+					return m.ResetBlocked(a, model, time.Now())
+				}
+				report(100)
+				m.SetSelector(&EarliestResetSelector{})
+				wantBothBlocked := !scoped
+				if !blocked("one") || blocked("two") != wantBothBlocked {
+					t.Error("wrong quota scope after enabling")
+				}
+				report(100)
+				m.SetSelector(&RoundRobinSelector{})
+				report(0)
+				m.SetSelector(&EarliestResetSelector{})
+				if blocked("one") || blocked("two") {
+					t.Error("stale denial after re-enabling")
+				}
+			})
+		}
 	}
 }
 

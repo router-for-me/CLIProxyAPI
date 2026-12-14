@@ -2392,7 +2392,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
 		var verifyModel string
 		var started time.Time
-		if !result.SkipQuotaObservation && resetEnabled(m.selector) && !m.HomeEnabled() {
+		trackResets := resetEnabled(m.selector) && !m.HomeEnabled()
+		if !result.SkipQuotaObservation && trackResets {
 			feedback := result
 			feedback.Model = modelKey
 			if !policy.FeedbackStale(auth, feedback, nil) {
@@ -2403,6 +2404,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		// A passive observation made under another strategy supersedes the
+		// old replay buffer. Bootstrap from the updated snapshot on re-enable.
+		if !trackResets && auth.resets != nil && auth.Quota.ObservedAt.Equal(now) {
+			auth.resets = nil
+		}
 		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
 			auth.verifyReset(verifyModel, started)
 		}

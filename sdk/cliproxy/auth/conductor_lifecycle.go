@@ -939,9 +939,16 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.resets, auth.resetOwnerVersion = existing.resets, existing.resetOwnerVersion
 	if (auth.resets != nil || resetEnabled(m.selector)) && !sameResetOwner(existing, auth, mode) {
 		auth.resets = &resetBook{floor: now}
+		// Identity can change independently of the token used by in-flight requests.
+		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion+1)
 		auth.resetOwnerVersion = auth.CredentialVersion
 		if !auth.Quota.ObservedAt.After(existing.Quota.ObservedAt) {
 			auth.Quota.ClearObservationSignals()
+		}
+		for _, state := range auth.ModelStates {
+			if state != nil && !state.Quota.ObservedAt.After(existing.Quota.ObservedAt) {
+				state.Quota.ClearObservationSignals()
+			}
 		}
 	}
 	authClone := auth.Clone()
