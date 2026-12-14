@@ -268,7 +268,7 @@ func TestResetPollSingleFlight(t *testing.T) {
 }
 
 func TestResetPluginWindows(t *testing.T) {
-	now := time.Unix(1800000000, 0)
+	now := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	windows := pluginWindows(pluginapi.QuotaFetchResponse{ServerTimeOffsetMs: 60000, Groups: []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{
 		{Window: "gift", RemainingFraction: 0, ResetTime: now.Add(time.Hour).Format(time.RFC3339)},
 		{Window: "5h", RemainingFraction: 0.1, ResetTime: now.Add(time.Minute * 10).Format(time.RFC3339)},
@@ -287,6 +287,15 @@ func TestResetPluginWindows(t *testing.T) {
 	snapshot(now.Add(time.Second), pluginapi.QuotaBucket{Window: "5h"}, weekly)
 	if spark := a.resets.choice("muse-spark-1.3", now.Add(time.Second)); spark.blockedUntil.IsZero() || !spark.weekly {
 		t.Errorf("Spark-named plugin route lost its account quota: %+v", spark)
+	}
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a.Provider = "claude"
+	m.auths["plugin"] = a
+	cfg := &config.Config{}
+	cfg.Claude.ModelLevelCooling = true
+	m.SetConfig(cfg)
+	if m.resetChoice(a, "model", now.Add(time.Second)).blockedUntil.IsZero() {
+		t.Error("cooling scope change discarded plugin quota")
 	}
 	snapshot(now.Add(time.Minute), weekly, pluginapi.QuotaBucket{Window: "5h", RemainingFraction: 0.5})
 	if len(a.resets.Windows) != 2 || !a.resets.choice("", now.Add(time.Minute)).blockedUntil.IsZero() {
@@ -429,9 +438,17 @@ func TestResetPassiveReceipt(t *testing.T) {
 		at := time.Now()
 		logging.SetResponseHeaders(ctx, resetHeaders(100, at.Add(time.Hour)))
 		time.Sleep(11 * time.Minute)
+		logging.MergeResponseHeaders(ctx, http.Header{
+			"X-Codex-Bengalfox-Primary-Used-Percent":        {"100"},
+			"X-Codex-Bengalfox-Primary-Reset-After-Seconds": {"600"},
+		})
+		time.Sleep(time.Minute)
 		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: "gpt", Success: true})
 		m.SetSelector(&EarliestResetSelector{})
 		current, _ := m.GetByID(a.ID)
+		if !m.resetChoice(current, "gpt-spark", time.Now()).blockedUntil.Equal(at.Add(21 * time.Minute)) {
+			t.Error("new Spark deadline anchored to the original response")
+		}
 		if choice := m.resetChoice(current, "gpt", time.Now()); !choice.blockedUntil.IsZero() || !choice.weekly {
 			t.Fatalf("stream completion shifted a relative deadline: %+v", choice)
 		}
