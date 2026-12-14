@@ -269,12 +269,11 @@ func convertResponsesCustomToolToOpenAIChat(tool ojson.Result, overrideName stri
 	}
 	chatToolDoc := ojson.NewDocString(`{"type":"function","function":{"name":"","description":"","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}`)
 	_ = chatToolDoc.Set("function.name", name)
-	if description := responsesToolDescription(tool); description != "" {
-		_ = chatToolDoc.Set("function.description", description)
-	}
 	if applypatch.IsCustomTool(tool) {
 		_ = chatToolDoc.Set("function.description", applypatch.Description(tool))
 		_ = chatToolDoc.SetRawBytes("function.parameters", applypatch.Parameters())
+	} else if description := util.ResponsesCustomToolDescription(tool); description != "" {
+		_ = chatToolDoc.Set("function.description", description)
 	}
 	return chatToolDoc.Bytes(), true
 }

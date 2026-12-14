@@ -324,29 +324,19 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
 // into selection.
 func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			}
-			return config.AntigravityAICodeEndpointModeV1Internal, false, false
-		}
-	}
 	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			switch norm {
-			case config.AntigravityAICodeEndpointModeV1Alpha:
-				return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			case config.AntigravityAICodeEndpointModeAuto:
-				usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-				trafficMigration := selection.AICodeTrafficMigrationEnabled ||
-					selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
-				useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
-				return norm, useAICode, usePreprod
-			}
-		}
+		mode = cfg.Antigravity.AICodeEndpointMode
 	}
-	return config.AntigravityAICodeEndpointModeV1Internal, false, false
+	mode = cliproxyauth.ResolveAntigravityAICodeMode(mode)
+	switch mode {
+	case config.AntigravityAICodeEndpointModeV1Alpha:
+		useAICode = true
+	case config.AntigravityAICodeEndpointModeAuto:
+		trafficMigration := selection.AICodeTrafficMigrationEnabled ||
+			selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
+		useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
+	}
+	return mode, useAICode, useAICode && selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
 }
 
 func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
