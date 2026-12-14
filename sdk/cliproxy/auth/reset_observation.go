@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
@@ -43,11 +44,7 @@ func captureReset(ctx context.Context, provider, model string) context.Context {
 	})
 }
 
-func (m *Manager) modelScopedResets(provider string) bool {
-	if m == nil {
-		return false
-	}
-	cfg := m.runtimeConfigSnapshot()
+func modelScopedResets(cfg *config.Config, provider string) bool {
 	return cfg != nil && (provider == "codex" && cfg.Codex.ModelLevelCooling || provider == "claude" && cfg.Claude.ModelLevelCooling)
 }
 
@@ -76,7 +73,7 @@ func (a *Auth) passiveReset(state *ModelState, now time.Time) resetSample {
 // A response for one model can also report shared pools such as Spark.
 // Fold the same snapshots in receipt order for selection and the first update.
 func (m *Manager) resetSeeds(a *Auth, now time.Time) []resetSample {
-	if !m.modelScopedResets(a.Provider) {
+	if !modelScopedResets(m.runtimeConfigSnapshot(), a.Provider) {
 		sample := a.passiveReset(nil, now)
 		if len(sample.windows) == 0 {
 			return nil
@@ -128,9 +125,10 @@ func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.He
 		attempt.samples = nil
 		attempt.mu.Unlock()
 	} else if len(h) > 0 {
-		samples = []resetSample{{at: now, windows: nativeWindows(a.Provider, collectQuotaSignals(a.Provider, h), now)}}
+		at := r.quotaReceivedAt
+		samples = []resetSample{{at: at, windows: nativeWindows(a.Provider, collectQuotaSignals(a.Provider, h), at)}}
 	}
-	scoped := !r.CredentialScope && m.modelScopedResets(a.Provider)
+	scoped := !r.CredentialScope && modelScopedResets(m.runtimeConfigSnapshot(), a.Provider)
 	for _, sample := range samples {
 		if scoped {
 			sample.scopeModel(model)

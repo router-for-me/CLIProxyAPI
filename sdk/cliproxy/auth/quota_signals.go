@@ -53,6 +53,9 @@ func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header
 	if observedAt.IsZero() {
 		observedAt = time.Now()
 	}
+	if observedAt.Before(q.ObservedAt) {
+		return false
+	}
 	q.Signals = next
 	q.ObservedAt = observedAt
 	q.observationSucceeded = success
