@@ -40,8 +40,6 @@ func RunLegacyImport(ctx context.Context, s *Store, sqlitePath string) (err erro
 	if s == nil {
 		return ErrClosed
 	}
-	s.repriceMu.Lock()
-	defer s.repriceMu.Unlock()
 	s.mu.Lock()
 	locked, jobStarted := true, false
 	defer func() {
