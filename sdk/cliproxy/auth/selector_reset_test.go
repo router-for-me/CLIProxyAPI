@@ -279,11 +279,15 @@ func TestResetPluginVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var pollStarted time.Time
 	e := &issue7737VerifyExecutor{id: a.Provider}
 	e.onStream = func(context.Context, *Auth, executor.Request, executor.Options) (*executor.StreamResult, error) {
 		m.mu.Lock()
 		now := time.Now()
-		m.auths[a.ID].recordReset(resetSample{at: now, windows: []resetWindow{{plugin: true, Left: fraction(0), probeStarted: now}}})
+		if pollStarted.IsZero() {
+			pollStarted = now
+		}
+		m.auths[a.ID].recordReset(resetSample{at: now, windows: []resetWindow{{plugin: true, Left: fraction(0), probeStarted: pollStarted}}})
 		m.mu.Unlock()
 		ch := make(chan executor.StreamChunk, 1)
 		ch <- executor.StreamChunk{Payload: []byte(`data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n")}
@@ -294,6 +298,11 @@ func TestResetPluginVerify(t *testing.T) {
 	current, err := m.VerifyInference(t.Context(), a.ID, "glm")
 	if err == nil || !m.ResetBlocked(current, "glm", time.Now()) {
 		t.Fatalf("verification cleared a more recent plugin denial: %v", err)
+	}
+	pollStarted = time.Now().Add(-time.Second)
+	current, err = m.VerifyInference(t.Context(), a.ID, "glm")
+	if err != nil || m.ResetBlocked(current, "glm", time.Now()) || !m.ResetBlocked(current, "other", time.Now()) {
+		t.Fatalf("older poll overrode verification or lost its sibling denial: %v", err)
 	}
 }
 
