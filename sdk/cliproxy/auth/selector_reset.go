@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -76,7 +75,7 @@ func (m *Manager) resetModel(a *Auth, route string) string {
 			route = m.applyAPIKeyModelAlias(a, route)
 		}
 	}
-	return strings.ToLower(canonicalModelKey(route))
+	return canonicalModelLookupKey(route)
 }
 
 func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice {
