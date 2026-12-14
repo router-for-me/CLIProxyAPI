@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,40 @@ func (m *Manager) modelScopedResets(provider string) bool {
 	return cfg != nil && (provider == "codex" && cfg.Codex.ModelLevelCooling || provider == "claude" && cfg.Claude.ModelLevelCooling)
 }
 
+func (s resetSample) scopeModel(model string) {
+	for i := range s.windows {
+		if s.windows[i].Pool == "" {
+			s.windows[i].Model = model
+		}
+	}
+}
+
+// Bootstrap once, before the first live observation replaces the passive
+// per-model view. A poll or response for B must not evict A's fresh quota.
+func (m *Manager) recordReset(a *Auth, s resetSample) {
+	if a.resets == nil && m.modelScopedResets(a.Provider) {
+		var seeds []resetSample
+		for key, state := range a.ModelStates {
+			if state == nil || state.Quota.ObservedAt.IsZero() {
+				continue
+			}
+			q := &state.Quota
+			if s.at.Sub(q.ObservedAt) >= resetFreshness {
+				continue
+			}
+			sample := resetSample{at: q.ObservedAt, windows: nativeWindows(a.Provider, q.Signals, q.ObservedAt)}
+			sample.scopeModel(m.resetModel(a, key))
+			seeds = append(seeds, sample)
+		}
+		// Keep the initial fold chronological to avoid replaying the entire history for each model.
+		slices.SortFunc(seeds, func(x, y resetSample) int { return x.at.Compare(y.at) })
+		for _, seed := range seeds {
+			a.recordReset(seed)
+		}
+	}
+	a.recordReset(s)
+}
+
 func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.Header, now time.Time) (string, time.Time) {
 	route := r.RouteModel
 	if route == "" {
@@ -70,14 +105,10 @@ func (m *Manager) observeReset(ctx context.Context, a *Auth, r Result, h http.He
 	scoped := !r.CredentialScope && m.modelScopedResets(a.Provider)
 	for _, sample := range samples {
 		if scoped {
-			for i := range sample.windows {
-				if sample.windows[i].Pool == "" {
-					sample.windows[i].Model = model
-				}
-			}
+			sample.scopeModel(model)
 		}
 		sample.success = r.Success
-		a.recordReset(sample)
+		m.recordReset(a, sample)
 	}
 	return model, started
 }

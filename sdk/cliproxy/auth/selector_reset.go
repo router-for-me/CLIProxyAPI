@@ -109,7 +109,11 @@ func (m *Manager) resetChoice(a *Auth, route string, now time.Time) resetChoice 
 	if b == nil || now.Sub(b.Observed) >= resetFreshness {
 		return resetChoice{}
 	}
-	return b.choice(m.resetModel(a, route), now)
+	choice := b.choice(m.resetModel(a, route), now)
+	if !choice.blockedUntil.IsZero() && m.cooldownDisabledForAuth(a) {
+		choice.blockedUntil = time.Time{}
+	}
+	return choice
 }
 
 func (b *resetBook) choice(model string, now time.Time) resetChoice {

@@ -139,7 +139,7 @@ func (m *Manager) fetchReset(ctx context.Context, a *Auth, native resetProbe, ho
 			return
 		}
 	}
-	current.recordReset(resetSample{at: started, windows: windows})
+	m.recordReset(current, resetSample{at: started, windows: windows})
 	if len(headers) > 0 && started.After(current.Quota.ObservedAt) {
 		current.Quota.ObserveResponseHeadersForProvider(a.Provider, headers, started)
 	}
