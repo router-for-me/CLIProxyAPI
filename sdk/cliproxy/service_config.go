@@ -89,11 +89,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		return state
 	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.Routing.Strategy)) {
-	case "weighted-round-robin", "weightedroundrobin", "wrr":
-		state.strategy = "weighted-round-robin"
-	case "fill-first", "fillfirst", "ff":
-		state.strategy = "fill-first"
+	if strategy, ok := cfg.Routing.NormalizedStrategy(); ok {
+		state.strategy = strategy
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
@@ -132,6 +129,8 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		} else {
 			selector = &coreauth.WeightedRoundRobinSelector{}
 		}
+	case "earliest-reset":
+		selector = &coreauth.EarliestResetSelector{}
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
 	default:

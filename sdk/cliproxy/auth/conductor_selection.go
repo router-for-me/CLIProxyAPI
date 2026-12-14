@@ -1086,7 +1086,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	var earliest time.Time
 	for _, candidate := range auths {
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
-		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
+		blocked, reason, next := m.routeBlock(ctx, candidate, routeModel, checkModel, now, clientHeaders...)
 		if !blocked {
 			priority := authPriority(candidate)
 			availableByPriority[priority] = append(availableByPriority[priority], candidate)
@@ -1190,15 +1190,17 @@ func selectionArgForSelector(selector Selector, routeModel string) string {
 	return routeModel
 }
 
-func selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
+func (m *Manager) selectorContextForAvailableAuths(ctx context.Context, selector Selector, routeModel string) context.Context {
 	ctx = withWeightedSelectorStateModel(ctx, selector, routeModel)
-	if !isBuiltInSelector(selector) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if resetEnabled(selector) {
+		ctx = context.WithValue(ctx, resetManagerKey{}, m)
+	} else if !isBuiltInSelector(selector) {
 		if _, sessionAffinity := selector.(*SessionAffinitySelector); !sessionAffinity {
 			return ctx
 		}
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
@@ -1218,6 +1220,9 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		if resetEnabled(selector) && m.resetChoice(candidate, routeModel, now).blockedUntil.After(now) {
+			continue
+		}
 		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
 			if authIDs == nil {
 				authIDs = make(map[string]struct{}, len(affinityCandidates))
@@ -1630,6 +1635,19 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		return nil, false, nil, nil
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
+	if resetEnabled(m.Selector()) {
+		// A delegated picker consults the scheduler again, outside the filtered list.
+		now := time.Now()
+		blocked := map[string]struct{}{}
+		m.mu.RLock()
+		for _, a := range m.auths {
+			if m.resetChoice(a, model, now).blockedUntil.After(now) {
+				blocked[a.ID] = struct{}{}
+			}
+		}
+		m.mu.RUnlock()
+		effectiveTried = mergeTriedAuthIDs(effectiveTried, blocked)
+	}
 	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, effectiveTried)
 	if errBuiltin == nil && handledBuiltin && selected != nil {
 		keepSelectionID = true
@@ -1944,6 +1962,9 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 			continue
 		}
 
+		if resetEnabled(m.selector) {
+			next = laterTime(next, m.resetChoice(auth, model, now).blockedUntil)
+		}
 		wasAttempted := false
 		if len(attempted) > 0 {
 			_, wasAttempted = attempted[auth.ID]
@@ -2814,7 +2835,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
@@ -3334,7 +3355,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx := m.selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
@@ -3648,7 +3669,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			snap.otherCandidates++
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
-		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		blocked, reason, next := m.routeBlock(ctx, candidate, model, checkModel, now, opts.Headers)
 		if !blocked {
 			snap.hasUnblocked = true
 			if !hasExcluded {
@@ -3877,7 +3898,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 		}
 		totalCandidates++
 		checkModel := m.selectionModelForAuth(candidate, model)
-		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		blocked, reason, next := m.routeBlock(ctx, candidate, model, checkModel, now, opts.Headers)
 		if blocked && reason == blockReasonCooldown {
 			coolingSummaries = append(coolingSummaries, authCoolingSummary(candidate, checkModel, next, now))
 		}

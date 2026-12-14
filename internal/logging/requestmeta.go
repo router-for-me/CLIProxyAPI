@@ -10,6 +10,20 @@ import (
 type endpointKey struct{}
 type responseStatusKey struct{}
 type responseHeadersKey struct{}
+type headerObserverKey struct{}
+
+// WithHeaderObserver lets a consumer timestamp incremental metadata without
+// retaining entire responses. The observer must not modify the headers.
+func WithHeaderObserver(ctx context.Context, observe func(http.Header)) context.Context {
+	return context.WithValue(ctx, headerObserverKey{}, observe)
+}
+
+func observeHeaders(ctx context.Context, h http.Header) {
+	if f, ok := ctx.Value(headerObserverKey{}).(func(http.Header)); ok {
+		f(h)
+	}
+}
+
 type clientRequestMetadataKey struct{}
 
 // ClientRequestMetadata stores immutable downstream request metadata for asynchronous consumers.
@@ -120,6 +134,7 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
+	observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
@@ -135,6 +150,7 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
+	observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	if holder.headers == nil {

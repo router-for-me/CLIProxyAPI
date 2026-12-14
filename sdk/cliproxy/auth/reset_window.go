@@ -1,0 +1,343 @@
+package auth
+
+import (
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+const (
+	resetFreshness = 45 * time.Minute
+	weekSeconds    = 7 * 24 * 3600
+)
+
+// Windows are immutable after publication. A receipt can contain just a
+// counter, just a calendar correction, or an explicit provider decision.
+type resetWindow struct {
+	bucket                              [2]int
+	Name                                string    `json:"name"`
+	Period                              int64     `json:"period_seconds,omitempty"`
+	Reset                               time.Time `json:"reset_at,omitzero"`
+	Left                                *float64  `json:"remaining_fraction,omitempty"`
+	Pool                                string    `json:"pool,omitempty"`
+	Model                               string    `json:"model,omitempty"`
+	policy                              int       // -1 denied, +1 explicitly allowed
+	usedAt, resetAt, periodAt, policyAt time.Time
+}
+
+type resetSample struct {
+	at      time.Time
+	windows []resetWindow
+	success bool
+}
+
+type resetBook struct {
+	Observed time.Time     `json:"observed_at"`
+	Windows  []resetWindow `json:"windows,omitempty"`
+	history  []resetSample
+	baseline []resetWindow
+	floor    time.Time
+	verified map[string]time.Time
+}
+
+func parseDeadline(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 && v < 253402300800 {
+		sec, frac := math.Modf(v)
+		return time.Unix(int64(sec), int64(frac*1e9)).UTC()
+	}
+	if v, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return v
+	}
+	t, _ := http.ParseTime(s)
+	return t
+}
+
+func fraction(v float64) *float64 {
+	if v >= 0 && v <= 1 {
+		return &v
+	}
+	return nil
+}
+
+func poolName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if strings.Contains(name, "spark") || strings.Contains(name, "bengalfox") {
+		return "spark"
+	}
+	return name
+}
+
+func nativeWindows(provider string, signals map[string]string, at time.Time) []resetWindow {
+	var out []resetWindow
+	add := func(w resetWindow) {
+		if w.Left != nil || !w.Reset.IsZero() || w.policy != 0 || w.Period > 0 && provider == "codex" {
+			out = append(out, w)
+		}
+	}
+	switch provider {
+	case "codex":
+		prefixes := map[string]bool{}
+		for k := range signals {
+			for _, suffix := range []string{"-Primary-", "-Secondary-", "-Allowed", "-Limit-Reached"} {
+				if prefix, _, ok := strings.Cut(k, suffix); ok && strings.HasPrefix(prefix, "X-Codex") {
+					prefixes[prefix+"-"] = true
+				}
+			}
+		}
+		for prefix := range prefixes {
+			pool := signals[prefix+"Limit-Name"]
+			if prefix != "X-Codex-" && pool == "" {
+				pool = strings.TrimPrefix(strings.TrimSuffix(strings.TrimPrefix(prefix, "X-Codex-"), "-"), "Additional-")
+			}
+			pool = poolName(pool)
+			allowed, reached := strings.ToLower(signals[prefix+"Allowed"]), strings.ToLower(signals[prefix+"Limit-Reached"])
+			policy := 0
+			if allowed == "false" || reached == "true" {
+				policy = -1
+			} else if allowed == "true" || reached == "false" {
+				policy = 1
+			}
+			for _, name := range []string{"Primary", "Secondary"} {
+				p := prefix + name + "-"
+				w := resetWindow{Name: name, Pool: pool, Reset: parseDeadline(signals[p+"Reset-At"])}
+				if n, err := strconv.ParseInt(signals[p+"Window-Minutes"], 10, 32); err == nil && n > 0 {
+					w.Period = n * 60
+				}
+				if n, err := strconv.ParseInt(signals[p+"Reset-After-Seconds"], 10, 32); w.Reset.IsZero() && err == nil && n >= 0 && n <= 31*86400 {
+					w.Reset = at.Add(time.Duration(n) * time.Second)
+				}
+				if n, err := strconv.ParseFloat(signals[p+"Used-Percent"], 64); err == nil {
+					w.Left = fraction(1 - n/100)
+				}
+				add(w)
+			}
+			if policy != 0 {
+				add(resetWindow{Name: "policy", Pool: pool, policy: policy})
+			}
+		}
+	case "claude":
+		for name, period := range map[string]int64{"5h": 18000, "7d": weekSeconds} {
+			p := "Anthropic-Ratelimit-Unified-" + name + "-"
+			w := resetWindow{Name: name, Period: period, Reset: parseDeadline(signals[p+"Reset"])}
+			if n, err := strconv.ParseFloat(signals[p+"Utilization"], 64); err == nil && n >= 0 && !math.IsInf(n, 0) {
+				w.Left = fraction(max(0, 1-n))
+			}
+			switch strings.ToLower(signals[p+"Status"]) {
+			case "rejected":
+				w.Left = fraction(0)
+			case "allowed", "allowed_warning":
+				if w.Left == nil {
+					w.Left = fraction(1)
+				}
+			}
+			add(w)
+		}
+	case "devin":
+		for name, period := range map[string]int64{"daily": 86400, "weekly": weekSeconds} {
+			p := name + "_quota_"
+			w := resetWindow{Name: name, Period: period, Reset: parseDeadline(signals[p+"reset_at"])}
+			if n, err := strconv.ParseFloat(strings.TrimSuffix(signals[p+"remaining_percent"], "%"), 64); err == nil {
+				w.Left = fraction(n / 100)
+			}
+			add(w)
+		}
+	}
+	return out
+}
+
+func pluginWindows(q pluginapi.QuotaFetchResponse) []resetWindow {
+	var recurring, other []resetWindow
+	for group, g := range q.Groups {
+		for index, b := range g.Buckets {
+			w := resetWindow{bucket: [2]int{group, index}, Name: b.Window, Left: fraction(b.RemainingFraction), Reset: parseDeadline(b.ResetTime)}
+			if w.Left == nil {
+				continue
+			}
+			if ms := q.ServerTimeOffsetMs; !w.Reset.IsZero() && ms >= -604800000 && ms <= 604800000 {
+				w.Reset = w.Reset.Add(-time.Duration(ms) * time.Millisecond)
+			}
+			name := strings.ToLower(strings.TrimSpace(b.Window))
+			switch name {
+			case "week", "weekly", "1w", "7 days", "7days", "7-day", "1 week":
+				w.Period = weekSeconds
+			case "daily", "day", "24 hours":
+				w.Period = 86400
+			default:
+				if n, err := strconv.Atoi(strings.TrimSuffix(name, "d")); strings.HasSuffix(name, "d") && err == nil && n > 0 && n <= 365 {
+					w.Period = int64(n) * 86400
+				} else if d, err := time.ParseDuration(strings.ReplaceAll(name, " ", "")); err == nil && d > 0 {
+					w.Period = int64(d / time.Second)
+				}
+			}
+			if w.Period > 0 || name == "month" || name == "monthly" {
+				recurring = append(recurring, w)
+			} else if !w.Reset.IsZero() {
+				other = append(other, w)
+			}
+		}
+	}
+	if len(recurring) > 0 {
+		return recurring
+	}
+	return other
+}
+
+// Replay only when a response arrives out of order. An ordinary update
+// folds into the published view without replaying previous requests.
+func (a *Auth) recordReset(s resetSample) {
+	if len(s.windows) == 0 {
+		return
+	}
+	var next resetBook
+	if a.resets != nil {
+		next = *a.resets
+	}
+	if !s.at.After(next.floor) || s.at.Before(next.Observed.Add(-2*resetFreshness)) {
+		return
+	}
+	next.Observed = laterTime(next.Observed, s.at)
+	start := 0
+	for start < len(next.history) && next.Observed.Sub(next.history[start].at) > 2*resetFreshness {
+		start++
+	}
+	// Keep a checkpoint so a busy account cannot accumulate unbounded
+	// history and replay still starts with the correct partial counters.
+	if len(next.history) >= 512 {
+		start = max(start, 256)
+	}
+	if start > 0 {
+		base := resetBook{Windows: slices.Clone(next.baseline), verified: next.verified}
+		for _, frame := range next.history[:start] {
+			base.apply(frame)
+		}
+		next.baseline = base.Windows
+		next.floor = next.history[start-1].at
+		next.history = next.history[start:]
+		if !s.at.After(next.floor) {
+			return
+		}
+	}
+	i, _ := slices.BinarySearchFunc(next.history, s, func(x, y resetSample) int { return x.at.Compare(y.at) })
+	if i == len(next.history) {
+		// The backing array can be shared by reader snapshots, never their visible elements.
+		next.history = append(next.history, s)
+		next.Windows = slices.Clone(next.Windows)
+		next.apply(s)
+	} else {
+		next.history = slices.Insert(slices.Clone(next.history), i, s)
+		next.Windows = slices.Clone(next.baseline)
+		for _, frame := range next.history {
+			next.apply(frame)
+		}
+	}
+	a.resets = &next
+}
+
+func (b *resetBook) apply(s resetSample) {
+	at := s.at
+	b.Windows = slices.DeleteFunc(b.Windows, func(w resetWindow) bool {
+		return !w.Reset.IsZero() && !w.Reset.After(at) || at.Sub(latestWindowTime(w)) > resetFreshness
+	})
+	for _, w := range s.windows {
+		if w.Model != "" && !at.After(b.verified[w.Model]) {
+			continue
+		}
+		i := slices.IndexFunc(b.Windows, func(x resetWindow) bool {
+			return x.bucket == w.bucket && x.Name == w.Name && x.Pool == w.Pool && x.Model == w.Model
+		})
+		if i < 0 {
+			if len(b.Windows) >= 128 {
+				continue
+			}
+			b.Windows = append(b.Windows, w)
+			i = len(b.Windows) - 1
+		}
+		dst := &b.Windows[i]
+		if w.Period > 0 && dst.Period > 0 && w.Period != dst.Period {
+			*dst = w
+		}
+		if at.Sub(dst.resetAt) >= resetFreshness && at.Sub(dst.usedAt) >= resetFreshness {
+			dst.Reset = time.Time{}
+		}
+		if at.Sub(dst.periodAt) >= resetFreshness && at.Sub(dst.usedAt) >= resetFreshness {
+			dst.Period = 0
+		}
+		if w.Period > 0 {
+			dst.Period = w.Period
+			dst.periodAt = at
+		}
+		if !w.Reset.IsZero() {
+			dst.Reset = w.Reset
+			dst.resetAt = at
+		}
+		if w.Left != nil {
+			dst.Left = w.Left
+			dst.usedAt = at
+		}
+		if w.policy != 0 {
+			dst.policy = w.policy
+			dst.policyAt = at
+			// A provider decision applies to this pool and its current calendar.
+			// Prefer full counters, then unknown windows, then the remaining ones.
+			var basis [3]time.Time
+			for _, x := range b.Windows {
+				if x.Pool != w.Pool || x.Model != w.Model || x.Name == "policy" {
+					continue
+				}
+				tier := 2
+				if x.Left == nil || at.Sub(x.usedAt) >= resetFreshness {
+					tier = 1
+				} else if *x.Left == 0 {
+					tier = 0
+				}
+				basis[tier] = laterTime(basis[tier], x.Reset)
+			}
+			dst.Reset = time.Time{}
+			for _, t := range basis {
+				if !t.IsZero() {
+					dst.Reset = t
+					break
+				}
+			}
+		}
+		if s.success && w.Left != nil && *w.Left > 0 {
+			for j, x := range b.Windows {
+				if x.Pool == w.Pool && x.Model == w.Model && x.policy < 0 && at.After(x.policyAt) {
+					b.Windows[j].policy = 0
+				}
+			}
+		}
+	}
+}
+
+func latestWindowTime(w resetWindow) time.Time {
+	return laterTime(laterTime(w.usedAt, w.policyAt), laterTime(w.resetAt, w.periodAt))
+}
+
+type resetChoice struct {
+	deadline, blockedUntil, deniedAt time.Time
+	weekly                           bool
+}
+
+func (c resetChoice) compare(o resetChoice) int {
+	switch {
+	case c.weekly != o.weekly:
+		if c.weekly {
+			return -1
+		}
+		return 1
+	case c.deadline.IsZero() != o.deadline.IsZero():
+		if c.deadline.IsZero() {
+			return 1
+		}
+		return -1
+	default:
+		return c.deadline.Compare(o.deadline)
+	}
+}

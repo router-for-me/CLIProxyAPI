@@ -323,6 +323,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		}
 	}
 	auth.ClearFileSnapshot()
+	auth.resets, auth.resetOwnerVersion = nil, 0
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	m.notifyAuthChangeLocked(auth.ID)
@@ -935,6 +936,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
+	auth.resets, auth.resetOwnerVersion = existing.resets, existing.resetOwnerVersion
+	if (auth.resets != nil || resetEnabled(m.selector)) && !sameResetOwner(existing, auth, mode) {
+		auth.resets = &resetBook{floor: now}
+		auth.resetOwnerVersion = auth.CredentialVersion
+		if !auth.Quota.ObservedAt.After(existing.Quota.ObservedAt) {
+			auth.Quota.ClearObservationSignals()
+		}
+	}
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	m.notifyAuthChangeLocked(auth.ID)

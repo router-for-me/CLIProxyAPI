@@ -2,6 +2,7 @@ package helps
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -40,10 +41,22 @@ func ParseCodexQuotaEventHeaders(payload []byte) http.Header {
 		return parseCodexQuotaHeadersObject(root.Get("headers"))
 	}
 
+	return codexLimitHeaders(root)
+}
+
+// ParseCodexUsageHeaders shares the event decoder with the OAuth usage endpoint.
+func ParseCodexUsageHeaders(body []byte) http.Header {
+	if !ojson.ValidBytes(body) || !ojson.GetBytes(body, "rate_limit").IsObject() {
+		return nil
+	}
+	return codexLimitHeaders(util.ParseGJSONBytesNoCopy(body))
+}
+
+func codexLimitHeaders(root ojson.Result) http.Header {
 	headers := make(http.Header)
 	hasQuotaData := false
 
-	baseRateLimits := firstCodexQuotaResult(root, "rate_limits", "rateLimit")
+	baseRateLimits := firstCodexQuotaResult(root, "rate_limits", "rateLimit", "rate_limit")
 	if addCodexQuotaRateLimitHeaders(headers, "X-Codex-", baseRateLimits) {
 		// The main rate-limit object has no user-facing name in the websocket
 		// payload, so its fields retain the HTTP response header names.
@@ -179,7 +192,7 @@ func addCodexQuotaRateLimitHeaders(headers http.Header, prefix string, rateInfo 
 		changed = true
 	}
 	for _, windowName := range []string{"primary", "secondary"} {
-		window := firstCodexQuotaResult(rateInfo, windowName)
+		window := firstCodexQuotaResult(rateInfo, windowName, windowName+"_window")
 		if !window.Exists() || !window.IsObject() {
 			continue
 		}
@@ -189,14 +202,20 @@ func addCodexQuotaRateLimitHeaders(headers http.Header, prefix string, rateInfo 
 		resetAt := firstCodexQuotaResult(window, "reset_at", "resetAt")
 		hasResetAfter := resetAfter.Exists() && resetAfter.Int() >= 0
 		hasResetAt := resetAt.Exists() && resetAt.Int() > 0
-		if !used.Exists() || !minutes.Exists() ||
-			used.Float() < 0 || used.Float() > 100 || minutes.Int() <= 0 ||
+		duration := minutes.Int()
+		if !minutes.Exists() {
+			if seconds := window.Get("limit_window_seconds"); seconds.Type == ojson.Number && seconds.Int()%60 == 0 {
+				duration = seconds.Int() / 60
+			}
+		}
+		if !used.Exists() || duration <= 0 ||
+			used.Float() < 0 || used.Float() > 100 ||
 			(!hasResetAfter && !hasResetAt) {
 			continue
 		}
 		windowPrefix := prefix + strings.ToUpper(windowName[:1]) + windowName[1:] + "-"
 		setCodexQuotaScalarHeaderFromResult(headers, windowPrefix+"Used-Percent", window, "used_percent", "usedPercent")
-		setCodexQuotaScalarHeaderFromResult(headers, windowPrefix+"Window-Minutes", window, "window_minutes", "windowMinutes")
+		headers.Set(windowPrefix+"Window-Minutes", strconv.FormatInt(duration, 10))
 		if hasResetAfter {
 			setCodexQuotaScalarHeaderFromResult(headers, windowPrefix+"Reset-After-Seconds", window, "reset_after_seconds", "resetAfterSeconds")
 		}

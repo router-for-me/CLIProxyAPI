@@ -1,0 +1,375 @@
+package auth
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+func resetHeaders(used int, weekly time.Time) http.Header {
+	return http.Header{
+		"X-Codex-Primary-Used-Percent":        {fmt.Sprint(used)},
+		"X-Codex-Primary-Reset-After-Seconds": {"600"},
+		"X-Codex-Primary-Window-Minutes":      {"300"},
+		"X-Codex-Secondary-Window-Minutes":    {"10080"},
+		"X-Codex-Secondary-Reset-At":          {fmt.Sprint(weekly.Unix())},
+	}
+}
+
+func TestResetProviderDecision(t *testing.T) {
+	for _, tc := range []struct {
+		allowed, reached string
+		blocked          bool
+	}{
+		{"true", "false", false}, {"", "false", false}, {"true", "", false}, {"", "", true}, {"false", "", true}, {"true", "true", true}, {"false", "false", true},
+	} {
+		t.Run(tc.allowed+"-"+tc.reached, func(t *testing.T) {
+			a := &Auth{ID: "a", Provider: "codex", Status: StatusActive}
+			now := time.Now()
+			h := resetHeaders(100, now.Add(time.Hour))
+			h.Set("X-Codex-Allowed", tc.allowed)
+			h.Set("X-Codex-Limit-Reached", tc.reached)
+			a.Quota.ObserveResponseHeadersForProvider(a.Provider, h, now)
+			s := &EarliestResetSelector{}
+			_, err := s.Pick(t.Context(), "codex", "gpt", executor.Options{}, []*Auth{a})
+			if (err != nil) != tc.blocked {
+				t.Fatalf("blocked=%t, err=%v", tc.blocked, err)
+			}
+		})
+	}
+}
+
+func TestResetManagerSelection(t *testing.T) {
+	for _, affinity := range []bool{false, true} {
+		var s Selector = &EarliestResetSelector{}
+		if affinity {
+			wrapper := NewSessionAffinitySelector(s)
+			defer wrapper.Stop()
+			s = wrapper
+		}
+		m := NewManager(nil, s, nil)
+		providers := []string{"codex", "claude"}
+		for _, p := range providers {
+			m.RegisterExecutor(schedulerTestExecutor{provider: p})
+			if _, err := m.Register(t.Context(), &Auth{ID: p, Provider: p, Status: StatusActive}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pick := func(want string, opts executor.Options) {
+			t.Helper()
+			got, _, _, err := m.pickNextMixed(t.Context(), providers, "", opts, nil)
+			if err != nil || got.ID != want {
+				t.Fatalf("affinity=%v want %s, got %v (%v)", affinity, want, got, err)
+			}
+		}
+		observe := func(provider string, h http.Header) {
+			ctx := logging.WithResponseHeadersHolder(t.Context())
+			logging.SetResponseHeaders(ctx, h)
+			m.MarkResult(ctx, Result{AuthID: provider, Provider: provider, Success: true})
+		}
+		opts := executor.Options{}
+		pick("claude", opts)
+		pick("codex", opts)
+		now := time.Now()
+		observe("codex", resetHeaders(20, now.Add(24*time.Hour)))
+		observe("claude", http.Header{"Anthropic-Ratelimit-Unified-7d-Reset": {now.Add(time.Hour).Format(time.RFC3339)}})
+		pick("claude", opts)
+		pick("codex", executor.Options{Metadata: map[string]any{executor.PinnedAuthMetadataKey: "codex"}})
+		observe("claude", http.Header{"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"}})
+		pick("codex", opts)
+		if _, _, err := m.pickNext(t.Context(), "claude", "", opts, nil); err == nil {
+			t.Fatal("exhausted pin eligible")
+		}
+		if _, _, err := m.ResetQuota(t.Context(), "claude"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := m.pickNext(t.Context(), "claude", "", opts, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestResetExactAlias(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	cfg := &config.Config{}
+	cfg.Codex.ModelLevelCooling = true
+	cfg.CodexKey = []config.CodexKey{{APIKey: "test", Models: []config.CodexModel{{Name: "one", Alias: "public"}, {Name: "two", Alias: "public(low)"}}}}
+	m.SetConfig(cfg)
+	m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
+	a := &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Attributes: map[string]string{"api_key": "test"}}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "public"}, {ID: "public(low)"}, {ID: "one"}, {ID: "two"}})
+	defer reg.UnregisterClient(a.ID)
+	if _, err := m.Register(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	ctx := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
+	m.MarkResult(ctx, Result{Provider: "codex", AuthID: a.ID, Model: "public(low)", Success: true})
+	for _, model := range []string{"public", "public(low)"} {
+		_, err := m.SelectAuth(t.Context(), "codex", model, executor.Options{})
+		if (err != nil) != (model == "public(low)") {
+			t.Fatalf("%s: %v", model, err)
+		}
+	}
+}
+
+func TestResetCalendar(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	a := &Auth{Provider: "codex"}
+	send := func(minute int, h http.Header) {
+		t1 := at.Add(time.Duration(minute) * time.Minute)
+		a.recordReset(resetSample{at: t1, windows: nativeWindows("codex", collectQuotaSignals("codex", h), t1)})
+	}
+	send(0, resetHeaders(100, at.Add(time.Hour)))
+	send(6, http.Header{"X-Codex-Primary-Reset-After-Seconds": {"600"}})
+	send(5, http.Header{"X-Codex-Primary-Reset-After-Seconds": {"30"}})
+	if a.resets.choice("gpt", at.Add(7*time.Minute)).blockedUntil.After(at) {
+		t.Fatal("old usage crossed corrected boundary")
+	}
+	send(8, http.Header{"X-Codex-Primary-Used-Percent": {"100"}})
+	send(9, http.Header{"X-Codex-Allowed": {"true"}})
+	if a.resets.choice("gpt", at.Add(9*time.Minute)).blockedUntil.After(at) {
+		t.Fatal("explicit allowance ignored")
+	}
+	send(10, http.Header{"X-Codex-Allowed": {"false"}})
+	if !a.resets.choice("gpt", at.Add(10*time.Minute)).blockedUntil.Equal(at.Add(16 * time.Minute)) {
+		t.Fatal("denial did not use corrected calendar")
+	}
+}
+
+type resetProbeExecutor struct {
+	schedulerTestExecutor
+	calls atomic.Int32
+}
+
+func (e *resetProbeExecutor) FetchResetHeaders(ctx context.Context, a *Auth) (http.Header, error) {
+
+	if e.calls.Add(1) == 1 {
+		<-ctx.Done()
+	}
+	return resetHeaders(100, time.Now().Add(time.Hour)), nil
+}
+
+func TestResetPollSingleFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := NewManager(nil, &EarliestResetSelector{}, nil)
+		e := &resetProbeExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "codex"}}
+		m.RegisterExecutor(e)
+		if _, err := m.Register(ctx, &Auth{ID: "a", Provider: "codex", Status: StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		go m.pollResets(ctx)
+		synctest.Wait()
+		time.Sleep(31 * time.Minute)
+		synctest.Wait()
+		if e.calls.Load() != 1 {
+			t.Fatalf("overlapping probes: %d", e.calls.Load())
+		}
+		cancel()
+		synctest.Wait()
+		a, _ := m.GetByID("a")
+		if a.resets != nil {
+			t.Fatal("cancelled probe published")
+		}
+	})
+}
+
+func TestResetPluginWindows(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	windows := pluginWindows(pluginapi.QuotaFetchResponse{ServerTimeOffsetMs: 60000, Groups: []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{
+		{Window: "gift", RemainingFraction: 0, ResetTime: now.Add(time.Hour).Format(time.RFC3339)},
+		{Window: "5h", RemainingFraction: 0.1, ResetTime: now.Add(time.Minute * 10).Format(time.RFC3339)},
+		{Window: "weekly", RemainingFraction: 0.2, ResetTime: now.Add(time.Hour + time.Minute).Format(time.RFC3339)},
+	}}}})
+	a := &Auth{}
+	a.recordReset(resetSample{at: now, windows: windows})
+	got := a.resets.choice("", now)
+	if !got.deadline.Equal(now.Add(time.Hour)) || !got.blockedUntil.IsZero() {
+		t.Fatalf("plugin decision %+v", got)
+	}
+}
+
+func TestResetScopeAndLifecycle(t *testing.T) {
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	a, err := m.Register(t.Context(), &Auth{ID: t.Name(), Provider: "codex", Status: StatusActive, Metadata: map[string]any{"account_id": "first"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe := func(ctx context.Context) {
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: "gpt", Success: true, CredentialVersion: a.CredentialVersion})
+	}
+	snapshot := func() *Auth { v, _ := m.GetByID(a.ID); return v }
+	ctx := captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+	logging.SetResponseHeaders(ctx, resetHeaders(100, time.Now().Add(time.Hour)))
+	logging.MergeResponseHeaders(ctx, http.Header{"X-Codex-Bengalfox-Primary-Used-Percent": {"10"}})
+	observe(ctx)
+	current := snapshot()
+	if !m.ResetBlocked(current, "gpt", time.Now()) || m.ResetBlocked(current, "gpt-spark", time.Now()) {
+		t.Fatal("independent pools were conflated")
+	}
+	before := captureReset(logging.WithResponseHeadersHolder(t.Context()), a, "gpt")
+	logging.SetResponseHeaders(before, resetHeaders(100, time.Now().Add(time.Hour)))
+	if _, _, err = m.ResetQuota(t.Context(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	observe(before)
+	if m.ResetBlocked(snapshot(), "gpt", time.Now()) {
+		t.Fatal("late stream revived reset quota")
+	}
+	if !m.ResetBlocked(current, "gpt", time.Now()) {
+		t.Fatal("prior snapshot mutated")
+	}
+	h := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(h, resetHeaders(100, time.Now().Add(time.Hour)))
+	observe(h)
+	rotated := snapshot()
+	rotated.Metadata["access_token"] = "rotated"
+	if _, err = m.Update(t.Context(), rotated); err != nil {
+		t.Fatal(err)
+	}
+	if !m.ResetBlocked(snapshot(), "gpt", time.Now()) {
+		t.Fatal("renewal lost quota")
+	}
+	replacement := snapshot()
+	replacement.Metadata["account_id"] = "other"
+	if _, err = m.Update(t.Context(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	observe(h)
+	if m.ResetBlocked(snapshot(), "gpt", time.Now()) {
+		t.Fatal("replacement inherited old owner's quota")
+	}
+}
+
+func TestResetPriorityAndAffinity(t *testing.T) {
+	now := time.Now()
+	a := &Auth{ID: "a", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "10"}}
+	b := &Auth{ID: "b", Provider: "codex", Status: StatusActive}
+	m := NewManager(nil, &EarliestResetSelector{}, nil)
+	set := func(a *Auth, pct int, d time.Duration) {
+		a.Quota.ObserveResponseHeadersForProvider("codex", resetHeaders(pct, now.Add(d)), now)
+	}
+	set(a, 25, 24*time.Hour)
+	set(b, 20, time.Hour)
+	opts := executor.Options{OriginalRequest: []byte(`{"metadata":{"user_id":"user_x_account__session_ac980658-63bd-4fb3-97ba-8da64cb1e344"}}`)}
+	s := NewSessionAffinitySelector(&EarliestResetSelector{})
+	defer s.Stop()
+	pick := func(id string) {
+		t.Helper()
+		_, available, err := m.availableAuthsForSelector(t.Context(), s, []*Auth{a, b}, "codex", "", now, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Pick(t.Context(), "codex", "", opts, available)
+		if err != nil || got.ID != id {
+			t.Fatalf("want %s, got %v (%v)", id, got, err)
+		}
+	}
+	pick("a")
+	delete(a.Attributes, "priority")
+	pick("a")
+	set(a, 100, 24*time.Hour)
+	pick("b")
+}
+
+func TestResetWindowExpiry(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	a := &Auth{Provider: "codex"}
+	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "Primary", Left: fraction(0)}}})
+	a.recordReset(resetSample{at: now.Add(40 * time.Minute), windows: []resetWindow{{Name: "Primary", Reset: now.Add(time.Hour)}}})
+	if a.resets.choice("gpt", now.Add(46*time.Minute)).blockedUntil.After(now) {
+		t.Fatal("metadata refreshed usage")
+	}
+	a.recordReset(resetSample{at: now.Add(47 * time.Minute), windows: []resetWindow{{Name: "Primary", Left: fraction(0)}}})
+	a.verifyReset("gpt", now.Add(48*time.Minute))
+	if !a.resets.choice("gpt", now.Add(49*time.Minute)).blockedUntil.IsZero() || a.resets.choice("other", now.Add(49*time.Minute)).blockedUntil.IsZero() {
+		t.Fatal("verification crossed model scope")
+	}
+}
+
+func TestResetPollInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := NewManager(nil, &RoundRobinSelector{}, nil)
+		e := &resetProbeExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "codex"}}
+		e.calls.Store(1)
+		m.RegisterExecutor(e)
+		if _, err := m.Register(ctx, &Auth{ID: "a", Provider: "codex", Status: StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		go m.pollResets(ctx)
+		synctest.Wait()
+		if e.calls.Load() != 1 {
+			t.Fatal("inactive strategy polled")
+		}
+		m.SetSelector(&EarliestResetSelector{})
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		a, _ := m.GetByID("a")
+		if !m.ResetBlocked(a, "gpt", time.Now()) {
+			t.Fatal("poll did not publish")
+		}
+		time.Sleep(14 * time.Minute)
+		synctest.Wait()
+		if e.calls.Load() != 2 {
+			t.Fatal("polled early")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if e.calls.Load() != 3 {
+			t.Fatal("missed next poll")
+		}
+	})
+}
+
+func TestResetCheckpoint(t *testing.T) {
+	now := time.Now()
+	a := &Auth{}
+	a.recordReset(resetSample{at: now, windows: []resetWindow{{Name: "weekly", Period: weekSeconds, Reset: now.Add(time.Hour)}}})
+	for i := 1; i <= 600; i++ {
+		a.recordReset(resetSample{at: now.Add(time.Duration(i) * time.Second), windows: []resetWindow{{Name: "weekly", Left: fraction(0.5)}}})
+	}
+	a.recordReset(resetSample{at: now.Add(8 * time.Minute), windows: []resetWindow{{Name: "weekly", Left: fraction(0)}}})
+	got := a.resets.choice("", now.Add(11*time.Minute))
+	if len(a.resets.history) > 512 || !got.weekly || !got.deadline.Equal(now.Add(time.Hour)) || !got.blockedUntil.IsZero() {
+		t.Fatalf("replayed decision %+v", got)
+	}
+}
+
+func TestResetAllowanceExpiry(t *testing.T) {
+	now := time.Now()
+	a := &Auth{Provider: "codex"}
+	h := resetHeaders(10, now.Add(24*time.Hour))
+	h.Set("X-Codex-Allowed", "true")
+	a.recordReset(resetSample{at: now, windows: nativeWindows("codex", collectQuotaSignals("codex", h), now)})
+	at := now.Add(46 * time.Minute)
+	h = resetHeaders(100, now.Add(24*time.Hour))
+	a.recordReset(resetSample{at: at, windows: nativeWindows("codex", collectQuotaSignals("codex", h), at)})
+	if !a.resets.choice("gpt", at).blockedUntil.After(at) {
+		t.Fatal("stale allowance masked a full window")
+	}
+	m := NewManager(nil, &RoundRobinSelector{}, nil)
+	if _, err := m.Register(t.Context(), &Auth{ID: "a", Provider: "codex", Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := logging.WithResponseHeadersHolder(t.Context())
+	logging.SetResponseHeaders(ctx, h)
+	m.MarkResult(ctx, Result{Provider: "codex", AuthID: "a", Model: "gpt", Success: true})
+	if got, _ := m.GetByID("a"); got.resets != nil {
+		t.Fatal("default selector retained reset history")
+	}
+}

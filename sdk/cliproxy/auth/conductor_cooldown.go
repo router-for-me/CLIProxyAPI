@@ -1803,6 +1803,15 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
+	if auth.resets != nil || resetEnabled(m.selector) {
+		auth.resets = &resetBook{floor: now}
+		auth.Quota.ClearObservationSignals()
+		for _, state := range auth.ModelStates {
+			if state != nil {
+				state.Quota.ClearObservationSignals()
+			}
+		}
+	}
 	// The management callback lists the models reconciled by the account reset,
 	// including siblings that only carried the propagated account quota.
 	for key := range auth.ModelStates {
@@ -2333,9 +2342,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldOwner := result.CredentialVersion > 0 && result.CredentialVersion < auth.resetOwnerVersion
+		if oldOwner || isStaleExecutionResult(result, auth) {
 			staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < auth.RegistrationEpoch
-			if !staleEpoch && rejectsToken && result.AccessToken != "" {
+			if !oldOwner && !staleEpoch && rejectsToken && result.AccessToken != "" {
 				if recordRejectedTokenOnAuth(auth, result.AccessToken) {
 					auth.Generation++
 					auth.UpdatedAt = now
@@ -2380,7 +2390,22 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		var verifyModel string
+		var started time.Time
+		if !result.SkipQuotaObservation && resetEnabled(m.selector) && !m.HomeEnabled() {
+			feedback := result
+			feedback.Model = modelKey
+			if !policy.FeedbackStale(auth, feedback, nil) {
+				verifyModel, started = m.observeReset(ctx, auth, result, responseHeaders, now)
+				if result.OperatorVerify && auth.resets != nil && auth.resets.choice(verifyModel, now).deniedAt.After(started) {
+					result.CompletedResponse = false
+				}
+			}
+		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
+			auth.verifyReset(verifyModel, started)
+		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
@@ -3320,7 +3345,8 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldOwner := result.CredentialVersion > 0 && result.CredentialVersion < auth.resetOwnerVersion
+		if oldOwner || isStaleExecutionResult(result, auth) {
 			m.mu.Unlock()
 			releaseMutation()
 			m.hook.OnResult(ctx, result)
