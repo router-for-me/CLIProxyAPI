@@ -15,7 +15,7 @@ import (
 )
 
 const ciRoute = "/v8/management/observability/ci"
-const ciFixture = `{"generated_at":"2026-12-15T00:00:00Z","errors":[],"windows":[{}],"runs":[{"id":42}],"local":[],"notes":["ok"],"runners":[],"locations":[]}`
+const ciFixture = `{"generated_at":"2026-12-15T00:00:00Z","errors":[],"windows":[{"runners":[{"name":"vm2"}]}],"runs":[{"id":42}],"local":[],"notes":["ok"]}`
 
 func ciServer(t *testing.T) (*Server, string) {
 	t.Helper()
@@ -45,9 +45,33 @@ func ciRequest(s *Server, path, addr, key string) *httptest.ResponseRecorder {
 	return w
 }
 
+func TestCISnapshotCollector(t *testing.T) {
+	s, path := ciServer(t)
+	for name, extra := range map[string]string{
+		"original":               "",
+		"updated without review": `,"locations":[],"review":null`,
+		"updated with review":    `,"locations":[],"review":{"generated_at":"2026-12-15T01:00:00Z","summary":"fine","findings":["one"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := strings.TrimSuffix(ciFixture, "}") + extra + "}"
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			w := ciRequest(s, ciRoute, "127.0.0.1:1234", "test-password")
+			got := ojson.Parse(w.Body.String())
+			if w.Code != 200 || got.Get("windows.0.runners.0.name").String() != "vm2" || got.Get("runners").Exists() {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+			if got.Get("locations").Exists() != (extra != "") || got.Get("review").Exists() != ojson.Parse(data).Get("review").IsObject() {
+				t.Fatal(w.Body)
+			}
+		})
+	}
+}
+
 func TestCISnapshot(t *testing.T) {
 	s, path := ciServer(t)
-	data := strings.TrimSuffix(ciFixture, "}") + `,"private":"omit","review":{"generated_at":"2026-12-15T01:00:00+00:00","summary":"fine","findings":["one"]}}`
+	data := strings.TrimSuffix(ciFixture, "}") + `,"private":"omit","runners":[],"locations":[{"name":"vm2","where":"local","when":"today"}],"review":{"generated_at":"2026-12-15T01:00:00+00:00","summary":"fine","findings":["one"]}}`
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +80,7 @@ func TestCISnapshot(t *testing.T) {
 		t.Fatalf("status=%d headers=%v body=%s", w.Code, w.Header(), w.Body)
 	}
 	got := ojson.Parse(w.Body.String())
-	if got.Get("private").Exists() || got.Get("review.findings.0").String() != "one" {
+	if got.Get("private").Exists() || got.Get("runners").Exists() || got.Get("locations.0.name").String() != "vm2" || got.Get("review.findings.0").String() != "one" {
 		t.Fatal(w.Body)
 	}
 	ojson.Parse(ciFixture).ForEach(func(k, v ojson.Result) bool {
@@ -134,16 +158,19 @@ func TestCISnapshotFiles(t *testing.T) {
 func TestCISnapshotInvalid(t *testing.T) {
 	s, path := ciServer(t)
 	for name, data := range map[string]string{
-		"empty":        "",
-		"malformed":    `{"secret":"canary"`,
-		"trailing":     ciFixture + "{}",
-		"missing":      strings.Replace(ciFixture, `,"locations":[]`, "", 1),
-		"timestamp":    strings.Replace(ciFixture, "2026-12-15T00:00:00Z", "yesterday", 1),
-		"null":         strings.Replace(ciFixture, `"local":[]`, `"local":null`, 1),
-		"wrong item":   strings.Replace(ciFixture, "[{}]", "[false]", 1),
-		"wrong note":   strings.Replace(ciFixture, `["ok"]`, `[null]`, 1),
-		"review":       strings.TrimSuffix(ciFixture, "}") + `,"review":{"summary":"fine","findings":[]}}`,
-		"invalid utf8": strings.Replace(ciFixture, "ok", "\xff", 1),
+		"empty":              "",
+		"malformed":          `{"secret":"canary"`,
+		"trailing":           ciFixture + "{}",
+		"missing":            strings.Replace(ciFixture, `,"local":[]`, "", 1),
+		"timestamp":          strings.Replace(ciFixture, "2026-12-15T00:00:00Z", "yesterday", 1),
+		"null":               strings.Replace(ciFixture, `"local":[]`, `"local":null`, 1),
+		"wrong item":         strings.Replace(ciFixture, `[{"runners":[{"name":"vm2"}]}]`, "[false]", 1),
+		"wrong note":         strings.Replace(ciFixture, `["ok"]`, `[null]`, 1),
+		"bad locations":      strings.TrimSuffix(ciFixture, "}") + `,"locations":[false]}`,
+		"bad location field": strings.TrimSuffix(ciFixture, "}") + `,"locations":[{"name":"vm2","where":"local","when":false}]}`,
+		"bad review type":    strings.TrimSuffix(ciFixture, "}") + `,"review":[]}`,
+		"review":             strings.TrimSuffix(ciFixture, "}") + `,"review":{"summary":"fine","findings":[]}}`,
+		"invalid utf8":       strings.Replace(ciFixture, "ok", "\xff", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(data), 0600); err != nil {

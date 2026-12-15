@@ -75,8 +75,11 @@ func projectCISnapshot(src ojson.Result) []byte {
 	if !src.IsObject() {
 		return nil
 	}
-	keys := []string{"generated_at", "errors", "windows", "runs", "local", "notes", "runners", "locations"}
-	if review := src.Get("review"); review.Exists() {
+	keys := []string{"generated_at", "errors", "windows", "runs", "local", "notes"}
+	if src.Get("locations").Exists() {
+		keys = append(keys, "locations")
+	}
+	if review := src.Get("review"); review.Type != ojson.Null {
 		if !review.IsObject() {
 			return nil
 		}
@@ -108,6 +111,9 @@ func validCIField(key string, value ojson.Result) bool {
 		switch key {
 		case "errors", "notes", "review.findings":
 			valid = item.Type == ojson.String
+		case "locations":
+			valid = item.IsObject() && item.Get("name").Type == ojson.String &&
+				item.Get("where").Type == ojson.String && item.Get("when").Type == ojson.String
 		default:
 			valid = item.IsObject()
 		}
