@@ -45,6 +45,7 @@ const (
 
 var (
 	errAICodeScopeMissing           = errors.New("antigravity: credential missing auth/aicode scope")
+	errAICodeHomeScopeUnsupported   = errors.New("antigravity: CLIProxyAPIHome cannot mint a token for the Business AICode endpoint; this credential needs a local refresh token")
 	errAICodeLocationNotEligible    = errors.New("antigravity: aicode location not eligible")
 	errAntigravity401UnchangedToken = errors.New("antigravity: 401 refresh returned unchanged access token")
 
@@ -452,10 +453,17 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support AICode OAuth exchange", credentialScoped: true}
 	}
-	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
+	// The persisted denial must be about the scope this route needs: a missing
+	// auth/aicode grant does not block a Business AICode route, and the reverse.
+	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
+	if cliproxyauth.AntigravityAICodeGrantDeniedForScope(auth, tokenScope) {
+		msg := errAICodeScopeMissing.Error()
+		if tokenScope == antigravity.BusinessAICodeScope {
+			msg = "antigravity: credential missing cloud-platform scope"
+		}
 		return "", statusErr{
 			code:               http.StatusForbidden,
-			msg:                errAICodeScopeMissing.Error(),
+			msg:                msg,
 			credentialScoped:   true,
 			aicodeScopeMissing: true,
 		}
@@ -472,6 +480,16 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	var homeFetcher func(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (string, int, error)
 	var authIndex, grantScope, observedAccessTokenSHA256 string
 	if refreshToken == "" {
+		// Home mints auth/aicode tokens only. Refuse a route that needs another
+		// scope here, before any fetch, cache entry or upstream request, so a
+		// Home token is never stored or sent under a scope it was not granted.
+		if tokenScope != antigravity.AICodeScope {
+			return "", statusErr{
+				code:             http.StatusForbidden,
+				msg:              errAICodeHomeScopeUnsupported.Error(),
+				credentialScoped: true,
+			}
+		}
 		homeFetcher = e.resolveHomeAICodeTokenFetcher()
 		if homeFetcher != nil {
 			authIndex = antigravityAuthIndex(auth)
@@ -502,7 +520,6 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 		ctx = context.Background()
 	}
 	rejectedTokenSHA256 := sha256HexTokenFingerprint(rejectedToken)
-	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		now := antigravityNow()

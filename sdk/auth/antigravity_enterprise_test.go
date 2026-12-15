@@ -45,25 +45,33 @@ func TestBuildAntigravityLoginAuthRecordsAuthMode(t *testing.T) {
 	}
 }
 
-// The authorization response may omit scope. Enterprise verification mints the
-// token the Business AICode route requires, so the saved credential must not be
-// marked scope-denied.
-func TestBuildAntigravityLoginAuthRecordsVerifiedAICodeGrant(t *testing.T) {
-	scopeless := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600}
+// aicode_scope_granted records the auth/aicode scope only. Verifying an
+// enterprise licence proves the cloud-platform grant and must not be recorded
+// as an auth/aicode grant; the Business AICode route is checked against the
+// persisted scope string instead.
+func TestBuildAntigravityLoginAuthRecordsOnlyTheAICodeScope(t *testing.T) {
+	enterprise := antigravity.LoginProject{ID: "acme-gemini-prod", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise}
 	for _, tc := range []struct {
-		name    string
-		project antigravity.LoginProject
-		want    bool
+		name, scope string
+		project     antigravity.LoginProject
+		want        bool
 	}{
-		{"verified enterprise grant", antigravity.LoginProject{ID: "acme-gemini-prod", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true}, true},
-		{"unverified login without scope", antigravity.LoginProject{ID: "consumer-proj-1"}, false},
+		{"enterprise login without scope", "", enterprise, false},
+		{"enterprise login with cloud-platform only", antigravity.BusinessAICodeScope, enterprise, false},
+		{"enterprise login with both scopes", antigravity.BusinessAICodeScope + " " + antigravity.AICodeScope, enterprise, true},
+		{"consumer login without scope", "", antigravity.LoginProject{ID: "consumer-proj-1"}, false},
+		{"consumer login with auth/aicode", antigravity.AICodeScope, antigravity.LoginProject{ID: "consumer-proj-1"}, true},
 	} {
-		record := BuildAntigravityLoginAuth(scopeless, "admin@acme.example", "10001", tc.project)
+		token := &antigravity.TokenResponse{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600, Scope: tc.scope}
+		record := BuildAntigravityLoginAuth(token, "admin@acme.example", "10001", tc.project)
 		if record == nil {
 			t.Fatalf("%s: BuildAntigravityLoginAuth() returned nil", tc.name)
 		}
 		if got, _ := record.Metadata["aicode_scope_granted"].(bool); got != tc.want {
 			t.Errorf("%s: aicode_scope_granted = %v, want %v", tc.name, got, tc.want)
+		}
+		if got, _ := record.Metadata["scope"].(string); got != tc.scope {
+			t.Errorf("%s: scope = %q, want %q", tc.name, got, tc.scope)
 		}
 	}
 }
@@ -155,14 +163,14 @@ func TestAICodeProbesUseBusinessPaths(t *testing.T) {
 }
 
 // An account can hold licences for several projects. The catalog refresh must
-// report the tier of the credential's own project, as the login does, instead
-// of the first licence in the response.
-func TestFetchAICodeLicensesPrefersCredentialProject(t *testing.T) {
-	const body = `{"licenses":[` +
+// report the tier of the credential's own project, as the login does, and must
+// never publish the tier of a licence that names another project.
+func TestFetchAICodeLicensesSelectsOnlyTheCredentialProject(t *testing.T) {
+	const bound = `{"licenses":[` +
 		`{"userTier":"tier-a","projectId":"project-a","location":"global"},` +
 		`{"userTier":"tier-b","projectId":"projects/project-b","location":"global"}]}`
-	fetch := func(t *testing.T, baseURL, quotaProject string) *AICodeLicensesResponse {
-		t.Helper()
+	const unbound = `{"licenses":[{"userTier":"tier-u"},{"userTier":"tier-v"}]}`
+	fetch := func(body, baseURL, quotaProject string) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
 		client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -170,37 +178,42 @@ func TestFetchAICodeLicensesPrefersCredentialProject(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(body)),
 			}, nil
 		})}
-		parsed, status, errFetch := FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
+		return FetchAICodeLicenses(context.Background(), AICodeProbeRequest{
 			BaseURL:      baseURL,
 			AuthMode:     antigravity.AuthModeBusinessLicensedEnterprise,
 			AccessToken:  "business-tok",
 			QuotaProject: quotaProject,
 			HTTPClient:   client,
 		})
-		if errFetch != nil || status != AntigravityProbeStatusSuccess {
-			t.Fatalf("FetchAICodeLicenses = (%v, %v)", status, errFetch)
-		}
-		return parsed
 	}
 
 	for _, tc := range []struct {
-		name, quotaProject, wantTier string
+		name, body, baseURL, quotaProject, wantTier string
+		wantLicences                                int
 	}{
-		{"credential on the second project", "projects/project-b", "tier-b"},
-		{"credential on the first project", "project-a", "tier-a"},
-		{"credential on a project without a licence", "project-c", "tier-a"},
-		{"credential without a project", "", "tier-a"},
+		{"credential on the second project", bound, antigravity.BusinessAICodeAPIEndpoint, "projects/project-b", "tier-b", 1},
+		{"credential on the first project", bound, antigravity.BusinessAICodeAPIEndpoint, "project-a", "tier-a", 1},
+		{"credential on a project without a licence", bound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "", 0},
+		{"response that names no project is account-wide", unbound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "tier-u", 1},
+		{"credential without a project has nothing to prove", bound, antigravity.BusinessAICodeAPIEndpoint, "", "tier-a", 2},
+		{"consumer host keeps the first licence", bound, AntigravityAICodeBaseURL, "project-c", "tier-a", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parsed := fetch(t, antigravity.BusinessAICodeAPIEndpoint, tc.quotaProject)
-			if got := parsed.PrimaryUserTier(); got != tc.wantTier {
-				t.Fatalf("PrimaryUserTier() = %q, want %q", got, tc.wantTier)
+			parsed, status, errFetch := fetch(tc.body, tc.baseURL, tc.quotaProject)
+			if tc.wantTier == "" {
+				if parsed != nil || status == AntigravityProbeStatusSuccess || !errors.Is(errFetch, ErrAICodeNoLicenseForProject) {
+					t.Fatalf("FetchAICodeLicenses = (%+v, %v, %v), want no licence for the project", parsed, status, errFetch)
+				}
+				return
 			}
-			if parsed.UserTier != tc.wantTier {
-				t.Fatalf("UserTier = %q, want %q", parsed.UserTier, tc.wantTier)
+			if errFetch != nil || status != AntigravityProbeStatusSuccess {
+				t.Fatalf("FetchAICodeLicenses = (%v, %v)", status, errFetch)
 			}
-			if len(parsed.Licenses) != 2 {
-				t.Fatalf("licences = %d, want both kept", len(parsed.Licenses))
+			if got := parsed.PrimaryUserTier(); got != tc.wantTier || parsed.UserTier != tc.wantTier {
+				t.Fatalf("tier = (%q, %q), want %q", got, parsed.UserTier, tc.wantTier)
+			}
+			if len(parsed.Licenses) != tc.wantLicences {
+				t.Fatalf("licences = %d, want %d", len(parsed.Licenses), tc.wantLicences)
 			}
 		})
 	}
@@ -293,16 +306,22 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 			t.Fatalf("requests = %q, want %q without consumer onboarding", seen, want)
 		}
 		for key, want := range map[string]any{
-			"auth_mode":            antigravity.AuthModeBusinessLicensedEnterprise,
-			"project_id":           "acme-gemini-prod",
-			"paid_tier":            "enterprise-tier",
-			"license_location":     "europe",
-			"quota_project":        "",
-			"aicode_scope_granted": true,
+			"auth_mode":        antigravity.AuthModeBusinessLicensedEnterprise,
+			"project_id":       "acme-gemini-prod",
+			"paid_tier":        "enterprise-tier",
+			"license_location": "europe",
+			"quota_project":    "",
+			// The stub authorization response grants no scope, and this flag is
+			// about auth/aicode only.
+			"aicode_scope_granted": false,
 		} {
 			if got := record.Metadata[key]; got != want {
 				t.Errorf("Metadata[%s] = %v, want %v", key, got, want)
 			}
+		}
+		if tokenScope := coreauth.AntigravityAICodeTokenScope(record); tokenScope != antigravity.BusinessAICodeScope || coreauth.AntigravityAICodeGrantDeniedForScope(record, tokenScope) {
+			t.Errorf("saved credential: token scope %q, denied = %v; want the Business AICode scope and no denial",
+				tokenScope, coreauth.AntigravityAICodeGrantDeniedForScope(record, tokenScope))
 		}
 	})
 
@@ -312,6 +331,22 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
 		if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
 			t.Fatalf("completeAntigravityLogin = (%v, %v), want a licence verification error", record, errLogin)
+		}
+	})
+
+	// A licence the account holds for another project proves nothing about the
+	// project being signed in to, whatever tier it carries.
+	t.Run("licence for another project saves nothing", func(t *testing.T) {
+		for _, body := range []string{
+			`{"licenses":[{"userTier":"enterprise-tier","projectId":"some-other-project","location":"europe"}]}`,
+			`{"userTier":"enterprise-tier","licenses":[{"userTier":"enterprise-tier","projectId":"some-other-project"}]}`,
+			`{"licenses":[{"userTier":true,"projectId":"acme-gemini-prod"}]}`,
+		} {
+			var seen []string
+			record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, newClient(t, body, &seen)), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+			if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
+				t.Fatalf("completeAntigravityLogin(%s) = (%v, %v), want a licence verification error and no record", body, record, errLogin)
+			}
 		}
 	})
 }

@@ -159,3 +159,94 @@ func TestAntigravityRouteIdentityIncludesBusinessLicenseLocation(t *testing.T) {
 		t.Fatal("a licence location must not change the route identity of a consumer credential")
 	}
 }
+
+// A persisted grant record denies only the scope it describes.
+func TestAntigravityAICodeGrantDeniedForScope(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	credential := func(enterprise bool, metadata map[string]any) *Auth {
+		auth := &Auth{Provider: "antigravity", Metadata: map[string]any{"project_id": "acme-gemini-prod"}}
+		if enterprise {
+			auth.Metadata["auth_mode"] = antigravity.AuthModeBusinessLicensedEnterprise
+		}
+		for key, value := range metadata {
+			auth.Metadata[key] = value
+		}
+		return auth
+	}
+	const consumerOnly = "openid " + antigravity.AICodeScope
+	for _, tc := range []struct {
+		name       string
+		auth       *Auth
+		wantScope  string
+		wantDenied bool
+	}{
+		{"business route, consumer scope denied", credential(true, map[string]any{"aicode_scope_granted": false}), antigravity.BusinessAICodeScope, false},
+		{"business route, scope record lacks cloud-platform", credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), antigravity.BusinessAICodeScope, true},
+		{"business route, scope record has cloud-platform", credential(true, map[string]any{"aicode_scope_granted": false, "scope": "openid " + antigravity.BusinessAICodeScope}), antigravity.BusinessAICodeScope, false},
+		{"business route, scope unknown", credential(true, nil), antigravity.BusinessAICodeScope, false},
+		{"consumer route, explicit denial", credential(false, map[string]any{"aicode_scope_granted": false, "scope": "openid " + antigravity.BusinessAICodeScope}), antigravity.AICodeScope, true},
+		{"consumer route, granted", credential(false, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), antigravity.AICodeScope, false},
+		{"consumer route, nothing recorded", credential(false, nil), antigravity.AICodeScope, false},
+	} {
+		tokenScope := AntigravityAICodeTokenScope(tc.auth)
+		if tokenScope != tc.wantScope {
+			t.Errorf("%s: token scope = %q, want %q", tc.name, tokenScope, tc.wantScope)
+		}
+		if got := AntigravityAICodeGrantDeniedForScope(tc.auth, tokenScope); got != tc.wantDenied {
+			t.Errorf("%s: denied = %v, want %v", tc.name, got, tc.wantDenied)
+		}
+	}
+	if AntigravityAICodeGrantDeniedForScope(nil, antigravity.BusinessAICodeScope) {
+		t.Error("a nil credential has no recorded denial")
+	}
+
+	// The persisted catalog keeps its AICode endpoint for a Business route whose
+	// only recorded denial is the consumer scope.
+	if !authMetadataHasAntigravityScope(credential(true, map[string]any{"aicode_scope_granted": false})) {
+		t.Error("business route with a consumer-scope denial must keep its catalog endpoint")
+	}
+	if authMetadataHasAntigravityScope(credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly})) {
+		t.Error("business route without cloud-platform must drop its catalog endpoint")
+	}
+	if authMetadataHasAntigravityScope(credential(false, map[string]any{"aicode_scope_granted": false})) {
+		t.Error("consumer route with an explicit denial must drop its catalog endpoint")
+	}
+}
+
+// CLIProxyAPIHome identifies a route by the quota project alone and never
+// serves Business AICode. A Home-dispatched credential pinned to that host must
+// produce the identity Home produces, without the licence location.
+func TestAntigravityAICodeRouteResourceMatchesHomeForDispatchedCredentials(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const mode = config.AntigravityAICodeEndpointModeV1Alpha
+	pinned := func(location string, home bool) *Auth {
+		auth := &Auth{Provider: "antigravity",
+			Attributes: map[string]string{"base_url": antigravity.BusinessAICodeAPIEndpoint},
+			Metadata: map[string]any{
+				"auth_mode":        antigravity.AuthModeBusinessLicensedEnterprise,
+				"project_id":       "acme-gemini-prod",
+				"license_location": location,
+			},
+		}
+		if home {
+			auth.Attributes[AntigravityModelEnumHomeScopeAttribute] = "home-registration-1"
+		}
+		return auth
+	}
+
+	if got := AntigravityAICodeRouteResource(pinned("europe", true)); got != "acme-gemini-prod" {
+		t.Fatalf("Home-dispatched route resource = %q, want the quota project alone", got)
+	}
+	if AntigravitySnapshotRouteFingerprintForMode(pinned("europe", true), mode) != AntigravitySnapshotRouteFingerprintForMode(pinned("global", true), mode) {
+		t.Fatal("Home-dispatched fingerprint must not depend on a location Home does not produce")
+	}
+	// A locally owned credential still binds the licence location.
+	if got := AntigravityAICodeRouteResource(pinned("europe", false)); got != "acme-gemini-prod/locations/europe" {
+		t.Fatalf("local route resource = %q, want the project and licence location", got)
+	}
+	if AntigravitySnapshotRouteFingerprintForMode(pinned("europe", false), mode) == AntigravitySnapshotRouteFingerprintForMode(pinned("global", false), mode) {
+		t.Fatal("local fingerprint must change with the licence location")
+	}
+}

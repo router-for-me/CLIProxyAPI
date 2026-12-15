@@ -343,13 +343,27 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 		return m, cmd
 	}
 
+	// A text input answers some keys with a message of its own: Ctrl+V reads the
+	// clipboard in a command and delivers the text later. Those messages belong
+	// to the input being typed into as well as to the viewport.
+	var inputCmd tea.Cmd
+	switch {
+	case m.state == oauthProjectInput:
+		m.projectInput, inputCmd = m.projectInput.Update(msg)
+		m.viewport.SetContent(m.renderContent())
+	case m.inputActive && !m.deviceFlow:
+		m.callbackInput, inputCmd = m.callbackInput.Update(msg)
+		m.viewport.SetContent(m.renderContent())
+	}
+
 	var cmd tea.Cmd
 	m.viewport, cmd = m.viewport.Update(msg)
-	return m, cmd
+	if inputCmd == nil {
+		return m, cmd
+	}
+	return m, tea.Batch(inputCmd, cmd)
 }
 
-// startOAuth begins the login for provider. enterpriseProject is the Google
-// Cloud project of an enterprise login and is empty for every other provider.
 func (m oauthTabModel) startOAuth(provider oauthProvider, enterpriseProject string, generation int) tea.Cmd {
 	return func() tea.Msg {
 		var data map[string]any

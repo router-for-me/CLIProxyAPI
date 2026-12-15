@@ -525,7 +525,9 @@ func BuildAntigravityLoginAuth(token *antigravity.TokenResponse, email, subject 
 	record.Label = "antigravity"
 	record.Metadata[antigravity.LoginAccountBindingKey] = binding
 	record.Metadata["scope"] = token.Scope
-	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope) || project.AICodeGrantVerified
+	// This flag describes the auth/aicode scope only. A Business AICode route
+	// needs cloud-platform, which the persisted scope string answers.
+	record.Metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(token.Scope)
 	// Empty values clear stale discovery metadata on re-login.
 	if paidTier := strings.TrimSpace(project.PaidTier); strings.EqualFold(paidTier, "free-tier") {
 		record.Metadata["paid_tier"] = ""

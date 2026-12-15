@@ -42,7 +42,7 @@ func (s *stubAntigravityEnterpriseOAuthService) FetchEnterpriseLoginProject(_ co
 	if s.licenceErr != nil {
 		return antigravity.LoginProject{}, s.licenceErr
 	}
-	return antigravity.LoginProject{ID: projectID, PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true, LicenseLocation: "europe"}, nil
+	return antigravity.LoginProject{ID: projectID, PaidTier: "enterprise-tier", AuthMode: antigravity.AuthModeBusinessLicensedEnterprise, LicenseLocation: "europe"}, nil
 }
 
 func newAntigravityEnterpriseLoginRouter(t *testing.T, stub antigravityOAuthService) (*gin.Engine, *coreauth.Manager, string) {
@@ -125,9 +125,13 @@ func TestAntigravityEnterpriseLoginSavesEnterpriseCredential(t *testing.T) {
 					t.Errorf("Metadata[%s] = %q, want %q", key, got, want)
 				}
 			}
-			// The stub authorization response carries no scope; verification proved the grant.
-			if granted, _ := meta["aicode_scope_granted"].(bool); !granted {
-				t.Errorf("Metadata[aicode_scope_granted] = %v, want true", meta["aicode_scope_granted"])
+			// The stub authorization response carries no scope, so auth/aicode is
+			// not granted. That says nothing about the Business AICode route.
+			if granted, _ := meta["aicode_scope_granted"].(bool); granted {
+				t.Errorf("Metadata[aicode_scope_granted] = %v, want false", meta["aicode_scope_granted"])
+			}
+			if coreauth.AntigravityAICodeGrantDeniedForScope(registered[0], coreauth.AntigravityAICodeTokenScope(registered[0])) {
+				t.Error("the saved credential must not be scope-denied on its Business AICode route")
 			}
 			if !coreauth.AntigravityUsesEnterpriseAICodeRoute(registered[0]) {
 				t.Error("the saved credential should route to Business AICode")
@@ -160,9 +164,23 @@ func TestAntigravityEnterpriseLoginRejectsBadOptionsBeforeStartingSession(t *tes
 }
 
 func TestAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"account without a licence", &antigravity.HTTPStatusError{StatusCodeValue: http.StatusForbidden, Message: "GEMINI_ENTERPRISE_LICENSE_REQUIRED"}},
+		{"licence held for another project", errors.New("antigravity enterprise licence: the account holds no licence for this project")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t, tc.err)
+		})
+	}
+}
+
+func testAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t *testing.T, licenceErr error) {
 	stub := &stubAntigravityEnterpriseOAuthService{
 		stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"},
-		licenceErr:                         &antigravity.HTTPStatusError{StatusCodeValue: http.StatusForbidden, Message: "GEMINI_ENTERPRISE_LICENSE_REQUIRED"},
+		licenceErr:                         licenceErr,
 	}
 	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
 
@@ -190,6 +208,9 @@ func TestAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t *testing.T
 	}
 	if registered := manager.List(); len(registered) != 0 {
 		t.Fatalf("expected no credential after a failed licence check, got %d", len(registered))
+	}
+	if saved, _ := filepath.Glob(filepath.Join(authDir, "*.json")); len(saved) != 0 {
+		t.Fatalf("a failed licence check must save nothing, found %v", saved)
 	}
 }
 
@@ -449,7 +470,10 @@ func TestAntigravityEnterpriseUntargetedLoginRejectsConflictingQuotaProjectAttri
 	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
 		ID: fileName, FileName: fileName, Provider: "antigravity",
 		Attributes: map[string]string{"quota_project": "pinned-project", "runtime_only": "true"},
-		Metadata:   map[string]any{"auth_mode": "business_licensed_enterprise", "project_id": "pinned-project"},
+		Metadata: map[string]any{
+			"auth_mode": "business_licensed_enterprise", "project_id": "pinned-project",
+			antigravity.LoginAccountBindingKey: antigravity.LoginAccountBinding("10001"),
+		},
 	}); errRegister != nil {
 		t.Fatalf("register auth: %v", errRegister)
 	}
@@ -461,6 +485,184 @@ func TestAntigravityEnterpriseUntargetedLoginRejectsConflictingQuotaProjectAttri
 	}
 	if _, errStat := os.Stat(filepath.Join(authDir, fileName)); !os.IsNotExist(errStat) {
 		t.Fatalf("a rejected login must not save a credential (stat error = %v)", errStat)
+	}
+}
+
+// seedAntigravityCredentialFile stores a credential under fileName and registers
+// it with the given administrator attributes, as a loaded auth file would be.
+func seedAntigravityCredentialFile(t *testing.T, manager *coreauth.Manager, authDir, fileName string, stored map[string]any, attributes map[string]string) (string, []byte) {
+	t.Helper()
+	filePath := filepath.Join(authDir, fileName)
+	raw, errMarshal := json.Marshal(stored)
+	if errMarshal != nil {
+		t.Fatalf("marshal stored credential: %v", errMarshal)
+	}
+	if errWrite := os.WriteFile(filePath, raw, 0o600); errWrite != nil {
+		t.Fatalf("write stored credential: %v", errWrite)
+	}
+	attrs := map[string]string{coreauth.AttributePath: filePath}
+	for key, value := range attributes {
+		attrs[key] = value
+	}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID: fileName, FileName: fileName, Provider: "antigravity", Metadata: stored, Attributes: attrs,
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	return filePath, raw
+}
+
+func assertAntigravityCredentialFileUntouched(t *testing.T, authDir, filePath string, want []byte) {
+	t.Helper()
+	got, errRead := os.ReadFile(filePath)
+	if errRead != nil {
+		t.Fatalf("read stored credential: %v", errRead)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("a rejected login changed the stored credential:\n got %s\nwant %s", got, want)
+	}
+	if saved, _ := filepath.Glob(filepath.Join(authDir, "*.json")); len(saved) != 1 {
+		t.Fatalf("a rejected login must not add a credential, found %v", saved)
+	}
+}
+
+// The account's credential may be stored under a name the login would not pick,
+// such as an older email-based file. The verified account binding finds it, so
+// the administrator's quota project on that credential still blocks a login for
+// another project.
+func TestAntigravityEnterpriseUntargetedLoginChecksCredentialFoundByBinding(t *testing.T) {
+	const fileName = "antigravity-admin@acme.example.json"
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	filePath, raw := seedAntigravityCredentialFile(t, manager, authDir, fileName, map[string]any{
+		"type":                             "antigravity",
+		"email":                            "admin@acme.example",
+		"access_token":                     "expired-access",
+		"refresh_token":                    "old-refresh",
+		"auth_mode":                        "business_licensed_enterprise",
+		"project_id":                       "pinned-project",
+		antigravity.LoginAccountBindingKey: antigravity.LoginAccountBinding("10001"),
+	}, map[string]string{"quota_project": "pinned-project"})
+
+	status := startAntigravityEnterpriseLogin(t, router, authDir,
+		`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"other-project"}`, "conflict-code")
+	if status.Status != "error" || status.Error != antigravityQuotaProjectConflictMessage {
+		t.Fatalf("status = %#v, want the quota project conflict error", status)
+	}
+	assertAntigravityCredentialFileUntouched(t, authDir, filePath, raw)
+}
+
+// A second credential that only shares the email is not the account's
+// credential. It neither lends its enterprise route nor blocks the login.
+func TestAntigravityUntargetedLoginDoesNotTrustEmailAlone(t *testing.T) {
+	const fileName = "antigravity-other-account.json"
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{email: "admin@acme.example"}}
+	_, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	seedAntigravityCredentialFile(t, manager, authDir, fileName, map[string]any{
+		"type":                             "antigravity",
+		"email":                            "admin@acme.example",
+		"auth_mode":                        "business_licensed_enterprise",
+		"project_id":                       "pinned-project",
+		antigravity.LoginAccountBindingKey: antigravity.LoginAccountBinding("20002"),
+	}, map[string]string{"quota_project": "pinned-project"})
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+
+	if found := h.antigravityCredentialForSubject("10001"); found != nil {
+		t.Fatalf("credential for another subject matched by email: %s", found.ID)
+	}
+	if opts := h.inheritStoredAntigravityEnterpriseLogin(antigravityLoginOptions{}, "10001"); opts != (antigravityLoginOptions{}) {
+		t.Fatalf("login inherited %+v from a credential of another account", opts)
+	}
+	if found := h.antigravityCredentialForSubject("20002"); found == nil || found.ID != fileName {
+		t.Fatalf("credential for its own subject not found: %+v", found)
+	}
+}
+
+// Omitting the account type inherits the enterprise route of the account's
+// credential even when that credential is stored under an email-based name.
+func TestAntigravityUntargetedLoginWithoutModeInheritsEnterpriseFromBoundFile(t *testing.T) {
+	const fileName = "antigravity-admin@acme.example.json"
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+		email:      "admin@acme.example",
+		projectErr: errors.New("consumer onboarding must not run"),
+	}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	filePath, _ := seedAntigravityCredentialFile(t, manager, authDir, fileName, map[string]any{
+		"type":                             "antigravity",
+		"email":                            "admin@acme.example",
+		"access_token":                     "expired-access",
+		"refresh_token":                    "old-refresh",
+		"auth_mode":                        "business_licensed_enterprise",
+		"project_id":                       "acme-gemini-prod",
+		"priority":                         float64(4),
+		antigravity.LoginAccountBindingKey: antigravity.LoginAccountBinding("10001"),
+	}, nil)
+
+	if status := startAntigravityEnterpriseLogin(t, router, authDir, `{"provider":"antigravity"}`, "second-code"); status.Status != "ok" {
+		t.Fatalf("untargeted re-login status = %#v, want ok", status)
+	}
+	stub.mu.Lock()
+	consumerCalls, gotRefresh, gotProjectID := stub.consumerCalls, stub.gotRefresh, stub.gotProjectID
+	stub.mu.Unlock()
+	if consumerCalls != 0 {
+		t.Fatalf("consumer onboarding ran %d times, want 0", consumerCalls)
+	}
+	if gotRefresh != "ag-refresh-second-code" || gotProjectID != "acme-gemini-prod" {
+		t.Fatalf("licence check got (refresh=%q, project=%q), want the new refresh token and the stored project", gotRefresh, gotProjectID)
+	}
+	if saved, _ := filepath.Glob(filepath.Join(authDir, "*.json")); len(saved) != 1 || saved[0] != filePath {
+		t.Fatalf("credential files = %v, want only %s", saved, filePath)
+	}
+	stored := readAuthFileJSON(t, filePath)
+	if stored["auth_mode"] != antigravity.AuthModeBusinessLicensedEnterprise || stored["access_token"] != "ag-access-second-code" {
+		t.Fatalf("stored (auth_mode, access_token) = (%v, %v), want the refreshed enterprise credential", stored["auth_mode"], stored["access_token"])
+	}
+	assertEnterpriseQuotaProject(t, manager, filePath, fileName, "acme-gemini-prod")
+}
+
+// A file from before account bindings is located by email and then proved with
+// its own bearer inside the save. Only then is the replaced credential known,
+// so the administrator's quota project is checked again at that point.
+func TestAntigravityEnterpriseLoginRechecksQuotaProjectOnTheAdoptedCredential(t *testing.T) {
+	const (
+		fileName = "antigravity-admin@acme.example.json"
+		oldToken = "old-valid-access-token"
+	)
+	var provedOldBearer bool
+	stub := &stubAntigravityEnterpriseOAuthService{stubAntigravityProjectOAuthService: stubAntigravityProjectOAuthService{
+		email: "admin@acme.example",
+		identityFn: func(_ context.Context, bearer string) (string, string, error) {
+			if bearer == oldToken {
+				provedOldBearer = true
+			}
+			return "admin@acme.example", "10001", nil
+		},
+	}}
+	router, manager, authDir := newAntigravityEnterpriseLoginRouter(t, stub)
+	filePath, raw := seedAntigravityCredentialFile(t, manager, authDir, fileName, map[string]any{
+		"type":          "antigravity",
+		"email":         "admin@acme.example",
+		"access_token":  oldToken,
+		"refresh_token": "old-refresh",
+		"project_id":    "pinned-project",
+	}, map[string]string{"quota_project": "pinned-project"})
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	if found := h.antigravityCredentialForSubject("10001"); found != nil {
+		t.Fatalf("an unbound file must not be matched before the save proves it, got %s", found.ID)
+	}
+
+	status := startAntigravityEnterpriseLogin(t, router, authDir,
+		`{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"other-project"}`, "conflict-code")
+	if status.Status != "error" || status.Error != antigravityQuotaProjectConflictMessage {
+		t.Fatalf("status = %#v, want the quota project conflict error", status)
+	}
+	if !provedOldBearer {
+		t.Fatal("the save must prove the stored file with its own bearer before adopting it")
+	}
+	assertAntigravityCredentialFileUntouched(t, authDir, filePath, raw)
+	if registered, ok := manager.GetByID(fileName); !ok || coreauth.ResolveAntigravityAICodeQuotaProject(registered) != "pinned-project" {
+		t.Fatal("the registered credential must keep the administrator's quota project")
 	}
 }
 

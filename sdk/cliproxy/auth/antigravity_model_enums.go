@@ -2726,6 +2726,9 @@ func matchedPersistedAntigravityCatalog(auth *Auth, cfg *config.Config) (ojson.R
 var antigravityCatalogNow = time.Now
 
 func authMetadataHasAntigravityScope(auth *Auth) bool {
+	if tokenScope := AntigravityAICodeTokenScope(auth); tokenScope == antigravity.BusinessAICodeScope {
+		return !AntigravityAICodeGrantDeniedForScope(auth, tokenScope)
+	}
 	if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
 		granted, _ := value.(bool)
 		return granted

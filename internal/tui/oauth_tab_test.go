@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -273,6 +274,36 @@ func TestOAuthTabEnterpriseProjectPromptEscReturnsToList(t *testing.T) {
 	if got := m.projectInput.Value(); got != "" {
 		t.Fatalf("project input = %q, want empty", got)
 	}
+}
+
+// Ctrl+V makes the text input read the clipboard in a command and deliver the
+// text as a later message that is not a key press. Such messages must reach the
+// input being typed into. textinput.Blink is one the focused input visibly
+// answers: it returns the next blink command, while the viewport returns none.
+func TestOAuthTabRoutesNonKeyMessagesToTheFocusedInput(t *testing.T) {
+	t.Run("enterprise project prompt", func(t *testing.T) {
+		m := newEnterpriseOAuthTab(t)
+		m.state = oauthProjectInput
+		m.projectInput.Focus()
+		if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+			t.Fatal("a non-key message did not reach the project input")
+		}
+	})
+	t.Run("callback URL input", func(t *testing.T) {
+		m := newEnterpriseOAuthTab(t)
+		m.state = oauthRemote
+		m.inputActive = true
+		m.callbackInput.Focus()
+		if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+			t.Fatal("a non-key message did not reach the callback input")
+		}
+	})
+	t.Run("no input open", func(t *testing.T) {
+		m := newEnterpriseOAuthTab(t)
+		if _, cmd := m.Update(textinput.Blink()); cmd != nil {
+			t.Fatal("a non-key message was handled as input with no prompt open")
+		}
+	})
 }
 
 func TestOAuthTabConsumerAntigravityStartsWithoutProjectPrompt(t *testing.T) {

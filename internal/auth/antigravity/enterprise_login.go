@@ -50,11 +50,10 @@ func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refre
 		return LoginProject{}, errLicense
 	}
 	return LoginProject{
-		ID:                  projectID,
-		PaidTier:            tier,
-		AuthMode:            AuthModeBusinessLicensedEnterprise,
-		AICodeGrantVerified: true,
-		LicenseLocation:     location,
+		ID:              projectID,
+		PaidTier:        tier,
+		AuthMode:        AuthModeBusinessLicensedEnterprise,
+		LicenseLocation: location,
 	}, nil
 }
 
@@ -164,15 +163,14 @@ func (o *AntigravityAuth) fetchEnterpriseLicense(ctx context.Context, businessTo
 	}
 	tier, location = enterpriseLicense(body, projectID)
 	if tier == "" {
-		return "", "", fmt.Errorf("antigravity enterprise licence: no licence returned for the account")
+		return "", "", fmt.Errorf("antigravity enterprise licence: the account holds no licence for this project")
 	}
 	return tier, location, nil
 }
 
-// enterpriseLicense returns the userTier and location of the account licence.
-// A licence bound to projectID is preferred over the first usable licence, and
-// the top-level userTier is the last resort. A free tier is not an enterprise
-// licence.
+// enterpriseLicense returns the userTier and location of the licence that
+// proves projectID is entitled, as SelectBusinessLicense decides. Only string
+// tiers count, and a free tier is not an enterprise licence.
 func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 	if !ojson.ValidBytes(body) {
 		return "", ""
@@ -183,7 +181,11 @@ func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 	}
 	usableTier := func(candidate ojson.Result) string {
 		for _, field := range []string{"userTier", "user_tier"} {
-			value := strings.TrimSpace(candidate.Get(field).String())
+			node := candidate.Get(field)
+			if node.Type != ojson.String {
+				continue
+			}
+			value := strings.TrimSpace(node.Str)
 			if value == "" || strings.EqualFold(value, "free-tier") || !loginMetadataIDPattern.MatchString(value) {
 				continue
 			}
@@ -191,32 +193,34 @@ func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 		}
 		return ""
 	}
-	var licenses []ojson.Result
+	var licenses []BusinessLicense
 	if node := root.Get("licenses"); node.IsArray() {
-		licenses = node.Array()
-	}
-	matched := false
-	for _, license := range licenses {
-		licenseTier := usableTier(license)
-		if licenseTier == "" {
-			continue
+		for _, license := range node.Array() {
+			entry := BusinessLicense{UserTier: usableTier(license), Location: DefaultBusinessLicenseLocation}
+			for _, field := range []string{"projectId", "project_id"} {
+				project := license.Get(field)
+				if !project.Exists() || project.Type == ojson.Null {
+					continue
+				}
+				// A project of any other JSON type still names one, and is never
+				// the requested project.
+				entry.ProjectID = strings.TrimSpace(project.Raw)
+				if project.Type == ojson.String {
+					entry.ProjectID = BusinessLicenseProjectID(project.Str)
+				}
+				if entry.ProjectID != "" {
+					break
+				}
+			}
+			if node := license.Get("location"); node.Type == ojson.String {
+				entry.Location = NormalizeBusinessLicenseLocation(node.Str)
+			}
+			licenses = append(licenses, entry)
 		}
-		licenseProject := license.Get("projectId").String()
-		if licenseProject == "" {
-			licenseProject = license.Get("project_id").String()
-		}
-		bound := NormalizeQuotaProjectID(licenseProject) == projectID
-		if tier != "" && (matched || !bound) {
-			continue
-		}
-		tier, matched = licenseTier, bound
-		location = NormalizeBusinessLicenseLocation(license.Get("location").String())
 	}
-	if tier == "" {
-		tier, location = usableTier(root), DefaultBusinessLicenseLocation
-	}
-	if tier == "" {
+	selected, ok := SelectBusinessLicense(licenses, usableTier(root), projectID)
+	if !ok {
 		return "", ""
 	}
-	return tier, location
+	return selected.UserTier, selected.Location
 }

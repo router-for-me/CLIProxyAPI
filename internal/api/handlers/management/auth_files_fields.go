@@ -569,6 +569,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 					}
 				}
 			}
+			if errConflict := h.antigravityLoginSaveQuotaProjectConflict(prepared); errConflict != nil {
+				return errConflict
+			}
 			if h.postAuthHook != nil {
 				if errHook := h.postAuthHook(saveCtx, prepared); errHook != nil {
 					return fmt.Errorf("post-auth hook failed: %w", errHook)

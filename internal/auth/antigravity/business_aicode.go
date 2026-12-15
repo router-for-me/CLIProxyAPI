@@ -38,6 +38,68 @@ func NormalizeBusinessLicenseLocation(raw string) string {
 	return location
 }
 
+// BusinessLicense is one licence of a Business AICode fetchLicenses response.
+type BusinessLicense struct {
+	// ProjectID is the project the licence names (see BusinessLicenseProjectID);
+	// empty means the licence names none.
+	ProjectID string
+	// UserTier is the licence tier; empty when the entry carries no usable one.
+	UserTier string
+	// Location is the licence location bound in Business AICode paths.
+	Location string
+}
+
+// BusinessLicenseProjectID normalizes the project a licence names. A value that
+// is not a valid project is kept verbatim, so the licence still counts as naming
+// a project and can never be mistaken for one that names none.
+func BusinessLicenseProjectID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if projectID := NormalizeQuotaProjectID(raw); projectID != "" {
+		return projectID
+	}
+	return raw
+}
+
+// SelectBusinessLicense returns the licence that proves projectID is entitled.
+// A licence that names projectID is that proof. A licence that names another
+// project never is: once any licence in the response names a project, only one
+// naming projectID is accepted. The unbound format, a response in which no
+// licence names a project, is account-wide: its first licence with a tier is
+// accepted, then accountTier, the top-level tier of such a response.
+func SelectBusinessLicense(licenses []BusinessLicense, accountTier, projectID string) (BusinessLicense, bool) {
+	projectID = NormalizeQuotaProjectID(projectID)
+	if projectID == "" {
+		return BusinessLicense{}, false
+	}
+	namesProject := false
+	unbound := -1
+	for i, license := range licenses {
+		if license.ProjectID != "" {
+			namesProject = true
+			if license.ProjectID == projectID && license.UserTier != "" {
+				return license, true
+			}
+			continue
+		}
+		if unbound < 0 && license.UserTier != "" {
+			unbound = i
+		}
+	}
+	if namesProject {
+		return BusinessLicense{}, false
+	}
+	if unbound >= 0 {
+		return licenses[unbound], true
+	}
+	if accountTier = strings.TrimSpace(accountTier); accountTier != "" {
+		return BusinessLicense{UserTier: accountTier, Location: DefaultBusinessLicenseLocation}, true
+	}
+	return BusinessLicense{}, false
+}
+
 // AICodeTokenScope returns the single scope of the downscoped token an AICode
 // route accepts: consumer hosts take AICodeScope, Business AICode hosts take
 // BusinessAICodeScope.

@@ -611,6 +611,9 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 			if errors.Is(errSave, sdkAuth.ErrAntigravityEnterpriseLoginRequired) {
 				sessionErr = fmt.Sprintf("%s: this account is stored as an enterprise subscription; sign in again with auth_mode business_licensed_enterprise and its project_id", failSaveMessage)
 			}
+			if errors.Is(errSave, errAntigravityQuotaProjectConflict) {
+				sessionErr = antigravityQuotaProjectConflictMessage
+			}
 			FailOAuthSessionCommit(state, sessionErr)
 			return "", false
 		}
@@ -831,6 +834,55 @@ func (h *Handler) resolveAntigravityLoginOptions(c *gin.Context) (antigravityLog
 }
 
 const antigravityQuotaProjectConflictMessage = "project_id conflicts with the quota_project configured for this credential"
+
+// errAntigravityQuotaProjectConflict fails a save whose final credential has an
+// administrator quota_project other than the project the login verified.
+var errAntigravityQuotaProjectConflict = errors.New(antigravityQuotaProjectConflictMessage)
+
+// antigravityCredentialForSubject returns the registered Antigravity credential
+// bound to the verified Google subject. A login is saved over that credential
+// whatever its file is called, so the ID a first login would get does not find
+// it. Email never identifies it. More than one match returns nil; the save then
+// fails with the recovery error.
+func (h *Handler) antigravityCredentialForSubject(subject string) *coreauth.Auth {
+	binding := antigravity.LoginAccountBinding(subject)
+	if binding == "" || h == nil || h.authManager == nil {
+		return nil
+	}
+	var found *coreauth.Auth
+	for _, candidate := range h.authManager.List() {
+		if candidate == nil || !strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			continue
+		}
+		if stored, _ := candidate.Metadata[antigravity.LoginAccountBindingKey].(string); strings.TrimSpace(stored) != binding {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = candidate
+	}
+	return found
+}
+
+// antigravityLoginSaveQuotaProjectConflict is the last check before an
+// untargeted login is written. Only here is the credential the save replaces
+// final, because the store may adopt a record it proved to be the same account
+// under another file name.
+func (h *Handler) antigravityLoginSaveQuotaProjectConflict(prepared *coreauth.Auth) error {
+	if h == nil || h.authManager == nil || prepared == nil || !coreauth.IsAntigravityEnterpriseAuth(prepared) {
+		return nil
+	}
+	existing, ok := h.authManager.GetByID(prepared.ID)
+	if !ok {
+		return nil
+	}
+	verified, _ := prepared.Metadata["project_id"].(string)
+	if antigravityQuotaProjectAttributeConflict(existing, antigravity.NormalizeQuotaProjectID(verified)) {
+		return errAntigravityQuotaProjectConflict
+	}
+	return nil
+}
 
 // antigravityQuotaProjectAttributeConflict reports whether an administrator
 // quota_project attribute on the runtime credential would override projectID.
@@ -1088,15 +1140,11 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 // login would verify a consumer project while the save keeps the stored
 // enterprise route.
 func (h *Handler) inheritStoredAntigravityEnterpriseLogin(opts antigravityLoginOptions, subject string) antigravityLoginOptions {
-	if opts.authMode != "" || h == nil || h.authManager == nil {
+	if opts.authMode != "" {
 		return opts
 	}
-	id := sdkAuth.AntigravityLoginCredentialID(subject)
-	if id == "" {
-		return opts
-	}
-	existing, ok := h.authManager.GetByID(id)
-	if !ok || existing == nil || !strings.EqualFold(strings.TrimSpace(existing.Provider), "antigravity") || !coreauth.IsAntigravityEnterpriseAuth(existing) {
+	existing := h.antigravityCredentialForSubject(subject)
+	if !coreauth.IsAntigravityEnterpriseAuth(existing) {
 		return opts
 	}
 	projectID := antigravity.NormalizeQuotaProjectID(coreauth.ResolveAntigravityAICodeQuotaProject(existing))
@@ -1149,9 +1197,10 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Incomplete or expired login credential")
 		return
 	}
-	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise && h != nil && h.authManager != nil {
-		// An untargeted login resolves its credential only once the account is known.
-		if existing, okExisting := h.authManager.GetByID(record.ID); okExisting && antigravityQuotaProjectAttributeConflict(existing, project.ID) {
+	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
+		// An untargeted login resolves its credential only once the account is
+		// known. The save rechecks the credential it finally replaces.
+		if antigravityQuotaProjectAttributeConflict(h.antigravityCredentialForSubject(subject), project.ID) {
 			SetOAuthSessionError(state, antigravityQuotaProjectConflictMessage)
 			return
 		}

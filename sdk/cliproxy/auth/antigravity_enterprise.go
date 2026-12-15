@@ -13,18 +13,53 @@ func IsAntigravityEnterpriseAuth(auth *Auth) bool {
 	return strings.EqualFold(AntigravityAuthMode(auth), antigravity.AuthModeBusinessLicensedEnterprise)
 }
 
+// antigravityHomeDispatched reports whether CLIProxyAPIHome owns the
+// credential's tokens, catalog and route identity.
+func antigravityHomeDispatched(auth *Auth) bool {
+	return home.Current() != nil || (auth != nil && auth.Attributes[AntigravityModelEnumHomeScopeAttribute] != "")
+}
+
 // AntigravityAICodeRouteResource identifies the AICode resource a credential's
 // catalog and inference requests address, for cache and snapshot route
 // identity. Business AICode binds the licence location in the request path, so
 // a location change is a route change there. Every other host is identified by
 // the quota project alone, which leaves its existing identities unchanged.
+//
+// Home computes route identity from the quota project alone and never serves a
+// Business AICode route, so a Home-dispatched credential keeps that form.
 func AntigravityAICodeRouteResource(auth *Auth) string {
 	project := ResolveAntigravityAICodeQuotaProject(auth)
 	base, _ := resolveAntigravityExplicitAICodeBaseURL(auth)
-	if !antigravity.IsBusinessAICodeBaseURL(base) {
+	if !antigravity.IsBusinessAICodeBaseURL(base) || antigravityHomeDispatched(auth) {
 		return project
 	}
 	return project + "/locations/" + AntigravityLicenseLocation(auth)
+}
+
+// AntigravityAICodeTokenScope returns the scope of the downscoped token the
+// credential's AICode route accepts.
+func AntigravityAICodeTokenScope(auth *Auth) string {
+	base, _ := resolveAntigravityExplicitAICodeBaseURL(auth)
+	return antigravity.AICodeTokenScope(antigravity.IsBusinessAICodeBaseURL(base))
+}
+
+// AntigravityAICodeGrantDeniedForScope reports whether the persisted login
+// record explicitly denies tokenScope, the scope the credential's AICode route
+// needs. aicode_scope_granted records the auth/aicode scope only, so it says
+// nothing about a Business AICode route. That route needs cloud-platform, and
+// the persisted scope string is its record: a known scope string without
+// cloud-platform is a denial, an unknown one is not. Either way the token
+// exchange still validates the exact scope it was granted.
+func AntigravityAICodeGrantDeniedForScope(auth *Auth, tokenScope string) bool {
+	if auth == nil {
+		return false
+	}
+	if tokenScope == antigravity.BusinessAICodeScope {
+		scope, _ := auth.Metadata["scope"].(string)
+		return strings.TrimSpace(scope) != "" && !antigravity.ScopeGrants(scope, tokenScope)
+	}
+	granted, explicit := auth.Metadata["aicode_scope_granted"].(bool)
+	return explicit && !granted
 }
 
 // AntigravityLicenseLocation returns the location of the credential's enterprise
@@ -59,7 +94,7 @@ func AntigravityLicenseLocation(auth *Auth) string {
 // so Home-dispatched credentials keep that shared contract until Home gains the
 // same default; otherwise execution here and Home's catalog would disagree.
 func AntigravityUsesEnterpriseAICodeRoute(auth *Auth) bool {
-	if !IsAntigravityEnterpriseAuth(auth) || home.Current() != nil || auth.Attributes[AntigravityModelEnumHomeScopeAttribute] != "" {
+	if !IsAntigravityEnterpriseAuth(auth) || antigravityHomeDispatched(auth) {
 		return false
 	}
 	return len(antigravityAdminEndpointCandidates(auth, false)) == 0

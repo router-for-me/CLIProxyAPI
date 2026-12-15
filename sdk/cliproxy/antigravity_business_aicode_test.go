@@ -1,14 +1,18 @@
 package cliproxy
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -110,7 +114,7 @@ func TestAcquireAntigravityAICodeAccessTokenIgnoresTokenCachedForAnotherScope(t 
 
 // Business fetchConfig requires the licence tier. The probe reads the licence
 // first so a tier that changed after login does not deny the catalog.
-func TestAntigravityBusinessProbeLicensesUseLiveTier(t *testing.T) {
+func TestAntigravityBusinessProbeTierUsesLiveLicence(t *testing.T) {
 	enterprise := func(attrs map[string]string) *coreauth.Auth {
 		return &coreauth.Auth{Provider: "antigravity", Attributes: attrs, Metadata: map[string]any{
 			"auth_mode":  antigravity.AuthModeBusinessLicensedEnterprise,
@@ -118,40 +122,255 @@ func TestAntigravityBusinessProbeLicensesUseLiveTier(t *testing.T) {
 			"paid_tier":  "tier-at-login",
 		}}
 	}
-	request := func(baseURL string) sdkauth.AICodeProbeRequest {
-		return sdkauth.AICodeProbeRequest{BaseURL: baseURL, QuotaProject: "acme-gemini-prod", UserTier: "tier-at-login"}
-	}
 	live := &sdkauth.AICodeLicensesResponse{Licenses: []sdkauth.AICodeLicense{{ProjectID: "acme-gemini-prod", UserTier: "tier-after-change"}}}
-	fetchLive := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
-		return live, sdkauth.AntigravityProbeStatusSuccess, nil
-	}
 
-	licenses, tier := antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.BusinessAICodeAPIEndpoint), fetchLive)
+	licenses, tier := antigravityBusinessProbeTier(enterprise(nil), "tier-at-login", live, sdkauth.AntigravityProbeStatusSuccess, nil)
 	if licenses != live || tier != "tier-after-change" {
 		t.Fatalf("business probe = (%v, %q), want the live licences and tier-after-change", licenses, tier)
 	}
 
 	// An operator's tier attribute still outranks the live licence.
 	pinned := enterprise(map[string]string{"paid_tier": "tier-pinned"})
-	if _, tier = antigravityBusinessProbeLicenses(t.Context(), pinned, request(antigravity.BusinessAICodeAPIEndpoint), fetchLive); tier != "tier-pinned" {
+	if _, tier = antigravityBusinessProbeTier(pinned, "tier-pinned", live, sdkauth.AntigravityProbeStatusSuccess, nil); tier != "tier-pinned" {
 		t.Fatalf("tier with an operator attribute = %q, want tier-pinned", tier)
 	}
 
 	// A failed lookup keeps the stored tier and lets fetchConfig report its own error.
-	fetchDenied := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
-		return nil, sdkauth.AntigravityProbeStatusForbidden, errors.New("denied")
+	for _, failed := range []struct {
+		licenses *sdkauth.AICodeLicensesResponse
+		status   sdkauth.AntigravityProbeStatus
+		err      error
+	}{
+		{nil, sdkauth.AntigravityProbeStatusForbidden, errors.New("denied")},
+		{nil, sdkauth.AntigravityProbeStatusTransientError, sdkauth.ErrAICodeNoLicenseForProject},
+		{nil, sdkauth.AntigravityProbeStatusSuccess, nil},
+	} {
+		if licenses, tier = antigravityBusinessProbeTier(enterprise(nil), "tier-at-login", failed.licenses, failed.status, failed.err); licenses != nil || tier != "tier-at-login" {
+			t.Fatalf("failed lookup (%v, %v) = (%v, %q), want no licences and the stored tier", failed.status, failed.err, licenses, tier)
+		}
 	}
-	if licenses, tier = antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.BusinessAICodeAPIEndpoint), fetchDenied); licenses != nil || tier != "tier-at-login" {
-		t.Fatalf("failed lookup = (%v, %q), want no licences and the stored tier", licenses, tier)
-	}
+}
 
-	// Consumer hosts never spend a licence request before fetchConfig.
-	fetchUnexpected := func(context.Context, sdkauth.AICodeProbeRequest) (*sdkauth.AICodeLicensesResponse, sdkauth.AntigravityProbeStatus, error) {
-		t.Fatal("licences fetched before fetchConfig on a consumer host")
-		return nil, sdkauth.AntigravityProbeStatusTransientError, nil
+// businessProbeUpstream serves the token endpoint and Business AICode for a
+// full control-plane probe and records the order of the calls it receives.
+type businessProbeUpstream struct {
+	mu          sync.Mutex
+	calls       []string
+	tokens      []string
+	licences    func(bearer string) (int, string)
+	fetchConfig func(bearer, body string) (int, string)
+}
+
+func (u *businessProbeUpstream) record(call string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.calls = append(u.calls, call)
+}
+
+func (u *businessProbeUpstream) recorded() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.calls...)
+}
+
+// install points the probe at this upstream. The probe is given no HTTP client,
+// so its Business AICode requests go through http.DefaultTransport.
+func (u *businessProbeUpstream) install(t *testing.T) {
+	t.Helper()
+	resetAntigravityAICodeProbeCaches()
+	t.Cleanup(resetAntigravityAICodeProbeCaches)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		minted := "business-tok-" + strconv.Itoa(len(u.tokens)+1)
+		u.tokens = append(u.tokens, minted)
+		u.calls = append(u.calls, "token "+r.PostFormValue("scope"))
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"`+minted+`","expires_in":3600,"scope":"`+antigravity.BusinessAICodeScope+`"}`)
+	}))
+	t.Cleanup(tokenSrv.Close)
+	origTokenEP := antigravityAICodeTokenEndpoint
+	antigravityAICodeTokenEndpoint = tokenSrv.URL
+	t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
+
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = antigravityReviewTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "businessaicode.googleapis.com" {
+			t.Errorf("unexpected upstream request to %s", r.URL.String())
+			return nil, errors.New("unexpected upstream request")
+		}
+		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		var body string
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			body = string(raw)
+		}
+		status, payload := http.StatusNotFound, `{}`
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":fetchLicenses"):
+			u.record("fetchLicenses " + bearer)
+			status, payload = u.licences(bearer)
+		case strings.HasSuffix(r.URL.Path, ":fetchConfig"):
+			tier := ojson.GetBytesNoCopy([]byte(body), "entitlement.userTier").String()
+			if tier == "" {
+				tier = r.URL.Query().Get("entitlement.userTier")
+			}
+			u.record("fetchConfig " + bearer + " tier=" + tier)
+			status, payload = u.fetchConfig(bearer, tier)
+		default:
+			t.Errorf("unexpected Business AICode path %s", r.URL.Path)
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(payload)),
+			Request:    r,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+}
+
+// The licence is the first Business AICode request of a probe, so it is the one
+// that meets an expired cached token. Its 401 must spend the probe's single
+// token refresh and read the licence again, so fetchConfig is sent the live
+// tier with the fresh token instead of the tier stored at login.
+func TestAntigravityBusinessProbeRetriesLicenceLookupAfter401(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const (
+		credential = "enterprise-licence-401"
+		refresh    = "rt-licence-401"
+		expired    = "expired-business-tok"
+		licences   = `{"licenses":[{"userTier":"tier-after-change","projectId":"acme-gemini-prod","location":"europe"}]}`
+	)
+	upstream := &businessProbeUpstream{
+		licences: func(bearer string) (int, string) {
+			if bearer == expired {
+				return http.StatusUnauthorized, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`
+			}
+			return http.StatusOK, licences
+		},
+		fetchConfig: func(bearer, tier string) (int, string) {
+			if bearer == expired || tier != "tier-after-change" {
+				return http.StatusForbidden, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`
+			}
+			return http.StatusOK, `{
+				"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-business"]}},
+				"experimentConfig": {"experimentFlags": [{"name": "use-jetski-endpoint", "boolValue": true}]},
+				"availableExperiences": [{"name": "exp-business", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M18"}}]
+			}`
+		},
 	}
-	if licenses, tier = antigravityBusinessProbeLicenses(t.Context(), enterprise(nil), request(antigravity.AICodeAPIEndpoint), fetchUnexpected); licenses != nil || tier != "tier-at-login" {
-		t.Fatalf("consumer host = (%v, %q), want no licences and the stored tier", licenses, tier)
+	upstream.install(t)
+
+	auth := &coreauth.Auth{ID: credential, Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":        antigravity.AuthModeBusinessLicensedEnterprise,
+		"project_id":       "acme-gemini-prod",
+		"paid_tier":        "tier-at-login",
+		"license_location": "europe",
+		"refresh_token":    refresh,
+	}}
+	// The cached token expired upstream while the cache still holds it.
+	antigravityAICodeTokenCacheMu.Lock()
+	antigravityAICodeTokenCache.Set(antigravityAICodeProbeCredentialKey(auth, refresh), antigravityAICodeProbeTokenEntry{
+		accessToken: expired,
+		scope:       antigravity.BusinessAICodeScope,
+		expiresAt:   antigravityNowFunc().Add(time.Hour),
+	})
+	antigravityAICodeTokenCacheMu.Unlock()
+
+	svc := &Service{cfg: &internalconfig.Config{}}
+	cfgResp, licResp, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/2.36.0")
+
+	// One refresh, the licence read again with the fresh token, then fetchConfig
+	// with the live tier. The licence already read is not fetched a third time.
+	want := []string{
+		"fetchLicenses " + expired,
+		"token " + antigravity.BusinessAICodeScope,
+		"fetchLicenses business-tok-1",
+		"fetchConfig business-tok-1 tier=tier-after-change",
+	}
+	if got := upstream.recorded(); !slices.Equal(got, want) {
+		t.Fatalf("probe calls = %q, want %q", got, want)
+	}
+	if outcome != antigravityAICodeProbeSuccess || licOutcome != antigravityAICodeLicenseSuccess || cfgResp == nil || licResp == nil {
+		t.Fatalf("probe outcome = (probe=%v, licence=%v, cfg=%v, licences=%v), want success with both responses", outcome, licOutcome, cfgResp != nil, licResp != nil)
+	}
+	if got := licResp.PrimaryUserTier(); got != "tier-after-change" {
+		t.Fatalf("published licence tier = %q, want tier-after-change", got)
+	}
+}
+
+// The refresh budget is shared: a licence lookup that is still unauthorized
+// after the one refresh does not earn fetchConfig a second one.
+func TestAntigravityBusinessProbeSpendsOneRefreshAcrossLicenceAndConfig(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	unauthorized := func() (int, string) {
+		return http.StatusUnauthorized, `{"error":{"code":401,"status":"UNAUTHENTICATED"}}`
+	}
+	upstream := &businessProbeUpstream{
+		licences:    func(string) (int, string) { return unauthorized() },
+		fetchConfig: func(string, string) (int, string) { return unauthorized() },
+	}
+	upstream.install(t)
+
+	auth := &coreauth.Auth{ID: "enterprise-licence-401-twice", Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":     antigravity.AuthModeBusinessLicensedEnterprise,
+		"project_id":    "acme-gemini-prod",
+		"paid_tier":     "tier-at-login",
+		"refresh_token": "rt-licence-401-twice",
+	}}
+	svc := &Service{cfg: &internalconfig.Config{}}
+	_, _, _, outcome, _ := svc.probeAntigravityAICodeControlPlane(t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/2.36.0")
+	if outcome != antigravityAICodeProbeAuthError {
+		t.Fatalf("probe outcome = %v, want an auth error", outcome)
+	}
+	want := []string{
+		"token " + antigravity.BusinessAICodeScope,
+		"fetchLicenses business-tok-1",
+		"token " + antigravity.BusinessAICodeScope,
+		"fetchLicenses business-tok-2",
+		"fetchConfig business-tok-2 tier=tier-at-login",
+	}
+	if got := upstream.recorded(); !slices.Equal(got, want) {
+		t.Fatalf("probe calls = %q, want %q", got, want)
+	}
+}
+
+// The catalog treats a credential as scope-denied only for the scope its route
+// needs: aicode_scope_granted=false does not deny a Business AICode route.
+func TestAntigravityCatalogScopeDeniedIsScopeSpecific(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	const mode = internalconfig.AntigravityAICodeEndpointModeV1Alpha
+	credential := func(enterprise bool, metadata map[string]any) *coreauth.Auth {
+		auth := &coreauth.Auth{Provider: "antigravity", Metadata: map[string]any{"project_id": "acme-gemini-prod"}}
+		if enterprise {
+			auth.Metadata["auth_mode"] = antigravity.AuthModeBusinessLicensedEnterprise
+		}
+		for key, value := range metadata {
+			auth.Metadata[key] = value
+		}
+		return auth
+	}
+	consumerOnly := "openid " + antigravity.AICodeScope
+	for _, tc := range []struct {
+		name string
+		auth *coreauth.Auth
+		want bool
+	}{
+		{"business route, consumer scope denied", credential(true, map[string]any{"aicode_scope_granted": false}), false},
+		{"business route, scope record lacks cloud-platform", credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), true},
+		{"consumer route, explicit denial", credential(false, map[string]any{"aicode_scope_granted": false}), true},
+		{"consumer route, granted without cloud-platform", credential(false, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), false},
+	} {
+		if got := antigravityCatalogScopeDenied(tc.auth, mode); got != tc.want {
+			t.Errorf("%s: antigravityCatalogScopeDenied = %v, want %v", tc.name, got, tc.want)
+		}
+		if antigravityCatalogScopeDenied(tc.auth, internalconfig.AntigravityAICodeEndpointModeV1Internal) {
+			t.Errorf("%s: v1internal mode never reports an AICode scope denial", tc.name)
+		}
 	}
 }
 

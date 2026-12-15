@@ -51,7 +51,7 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 	if err != nil {
 		t.Fatalf("FetchEnterpriseLoginProject error = %v", err)
 	}
-	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "gcp-ge-plus-tier", AuthMode: AuthModeBusinessLicensedEnterprise, AICodeGrantVerified: true, LicenseLocation: "europe"}
+	want := LoginProject{ID: "acme-gemini-prod", PaidTier: "gcp-ge-plus-tier", AuthMode: AuthModeBusinessLicensedEnterprise, LicenseLocation: "europe"}
 	if project != want {
 		t.Fatalf("project = %+v, want %+v", project, want)
 	}
@@ -131,6 +131,30 @@ func TestFetchEnterpriseLoginProjectFailsClosed(t *testing.T) {
 	}
 }
 
+// A licence that names another project is never proof for the requested one,
+// and a tier that is not a JSON string is not a tier.
+func TestFetchEnterpriseLoginProjectRejectsLicenceForAnotherProject(t *testing.T) {
+	for _, tc := range []struct{ name, licenceBody string }{
+		{"licence bound to a different project", `{"licenses":[{"projectId":"project-a","location":"us","userTier":"paid-a"}]}`},
+		{"top-level tier beside another project's licence", `{"userTier":"paid-a","licenses":[{"projectId":"project-a","userTier":"paid-a"}]}`},
+		{"boolean tier on the requested project", `{"licenses":[{"projectId":"project-b","userTier":true}]}`},
+		{"boolean top-level tier", `{"userTier":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == TokenEndpoint {
+					return jsonResponse(`{"access_token":"business-token","expires_in":3600,"scope":"` + BusinessAICodeScope + `"}`), nil
+				}
+				return jsonResponse(tc.licenceBody), nil
+			})}
+			project, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "project-b")
+			if err == nil || project != (LoginProject{}) {
+				t.Fatalf("FetchEnterpriseLoginProject = (%+v, %v), want no project and an error", project, err)
+			}
+		})
+	}
+}
+
 func TestEnterpriseLicensePrefersTheRequestedProject(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, wantTier, wantLocation string
@@ -145,6 +169,14 @@ func TestEnterpriseLicensePrefersTheRequestedProject(t *testing.T) {
 		{"unsafe location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","location":"us/../x"}]}`, "gcp-ge-plus-tier", "global"},
 		{"top-level tier is the last resort", `{"userTier":"top-tier","licenses":[{"userTier":"free-tier"}]}`, "top-tier", "global"},
 		{"no usable licence", `{"licenses":[{"userTier":"free-tier"},{"userTier":"bad tier"}]}`, "", ""},
+		{"another project's licence is not proof", `{"licenses":[{"userTier":"other-tier","projectId":"other-project","location":"us"}]}`, "", ""},
+		{"unbound licence beside another project's licence is not proof",
+			`{"licenses":[{"userTier":"other-tier","projectId":"other-project"},{"userTier":"loose-tier"}]}`, "", ""},
+		{"top-level tier beside another project's licence is not proof",
+			`{"userTier":"top-tier","licenses":[{"userTier":"other-tier","projectId":"other-project"}]}`, "", ""},
+		{"project of another JSON type still names a project", `{"licenses":[{"userTier":"other-tier","projectId":42}]}`, "", ""},
+		{"non-string tier is not a tier", `{"userTier":true,"licenses":[{"userTier":true,"projectId":"acme-gemini-prod"},{"userTier":7}]}`, "", ""},
+		{"non-string location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","projectId":"acme-gemini-prod","location":7}]}`, "gcp-ge-plus-tier", "global"},
 		{"not an object", `[]`, "", ""},
 	} {
 		tier, location := enterpriseLicense([]byte(tc.body), "acme-gemini-prod")
