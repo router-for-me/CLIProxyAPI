@@ -53,6 +53,13 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		return &config, nil
 	}
 
+	// Codex sends Astra's Persistent instructions and budget separately from
+	// reasoning effort. Preserve its wire value on both the baseline and updates.
+	if model == "gpt-6.3-astra" && toFormat == "codex" && isResponsesFormat(fromFormat) &&
+		!fromSuffix && config.Mode == ModeLevel && config.Level == "disabled" {
+		return &config, nil
+	}
+
 	// allowClampUnsupported determines whether to clamp unsupported levels instead of returning an error.
 	// This applies when crossing provider families (e.g., openai→gemini, claude→gemini) and the target
 	// model supports discrete levels. Same-family conversions require strict validation.
