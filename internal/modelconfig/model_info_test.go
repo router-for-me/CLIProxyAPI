@@ -34,6 +34,25 @@ func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
 	}
 }
 
+func TestCodexEffortUpdatesStayOnCodexRoutes(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{{"codex", true}, {"openai-compatibility", false}, {"xai", false}} {
+		t.Run(tc.provider, func(t *testing.T) {
+			for _, info := range []*registry.ModelInfo{
+				ResolveModelInfo(model+"(max)", tc.provider, nil),
+				registry.LookupModelInfo(model, tc.provider),
+			} {
+				if info == nil || info.Thinking == nil || info.SupportConfigurationUpdate != tc.want {
+					t.Errorf("model = %+v, want thinking with configuration_update=%t", info, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
 	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}, Modes: []string{" Persistent ", "persistent"}}
 	info := ResolveModelInfo("custom-model", "codex", support)

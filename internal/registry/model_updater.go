@@ -5,11 +5,13 @@ import (
 	_ "embed"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -24,9 +26,13 @@ var modelsURLs = []string{
 //go:embed models/models.json
 var embeddedModelsJSON []byte
 
+// One lock publishes both catalogs and their resolved Codex plan capabilities.
 type modelStore struct {
-	mu   sync.RWMutex
-	data *staticModelsJSON
+	mu            sync.RWMutex
+	data          *staticModelsJSON
+	codex         modelcatalog.CodexClientModels
+	codexData     []byte
+	codexRevision uint64
 }
 
 var modelsCatalogStore = &modelStore{}
@@ -61,7 +67,7 @@ func SetModelRefreshCallback(cb ModelRefreshCallback) {
 
 func init() {
 	// Load embedded data as fallback on startup.
-	if err := loadModelsFromBytes(embeddedModelsJSON, "embed"); err != nil {
+	if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
 		log.Warnf("registry: failed to parse embedded models.json (embedded catalog may be incomplete or invalid; continuing startup and will rely on remote model refresh): %v", err)
 	}
 }
@@ -194,19 +200,30 @@ func mergeProviderNames(existing, incoming []string) []string {
 	return merged
 }
 
-func loadModelsFromBytes(data []byte, source string) error {
-	var parsed staticModelsJSON
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return fmt.Errorf("%s: decode models catalog: %w", source, err)
+// Resolve only Codex OAuth plan entries. Copy changed entries and their slices
+// so readers of an older catalog keep a consistent snapshot.
+func (data *staticModelsJSON) applyCodexEffortUpdates(client modelcatalog.CodexClientModels) bool {
+	changed := false
+	for _, plan := range []*[]*ModelInfo{&data.CodexFree, &data.CodexTeam, &data.CodexPlus, &data.CodexPro} {
+		var updated []*ModelInfo
+		for i, model := range *plan {
+			supported := client.SupportsConfigurationUpdate(model.ID)
+			if model.SupportConfigurationUpdate == supported {
+				continue
+			}
+			if updated == nil {
+				updated = slices.Clone(*plan)
+			}
+			next := *model
+			next.SupportConfigurationUpdate = supported
+			updated[i] = &next
+		}
+		if updated != nil {
+			*plan = updated
+			changed = true
+		}
 	}
-	if err := validateModelsCatalog(&parsed); err != nil {
-		return fmt.Errorf("%s: validate models catalog: %w", source, err)
-	}
-
-	modelsCatalogStore.mu.Lock()
-	modelsCatalogStore.data = &parsed
-	modelsCatalogStore.mu.Unlock()
-	return nil
+	return changed
 }
 
 func getModels() *staticModelsJSON {
