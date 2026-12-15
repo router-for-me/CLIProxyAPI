@@ -790,7 +790,42 @@ func (e *poolCooldownTerminalError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
 	}
-	return e.cause.Error()
+	body := e.cause.Error()
+	if now := time.Now(); !e.deadline.IsZero() && e.deadline.After(now) {
+		return rewritePoolDeadlineResetFields(body, e.deadline, now)
+	}
+	return body
+}
+
+// rewritePoolDeadlineResetFields makes the upstream reset hints in a JSON error
+// body agree with the pool's earliest recovery deadline. Only fields that
+// already exist are changed; any parse problem returns body unchanged.
+func rewritePoolDeadlineResetFields(body string, deadline, now time.Time) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || !ojson.Valid(trimmed) {
+		return body
+	}
+	resetsIn := int64(deadline.Sub(now) / time.Second)
+	doc := ojson.NewDocString(trimmed)
+	changed := false
+	for _, prefix := range []string{"error.", ""} {
+		if doc.Get(prefix + "resets_at").Exists() {
+			if errSet := doc.Set(prefix+"resets_at", deadline.Unix()); errSet != nil {
+				return body
+			}
+			changed = true
+		}
+		if doc.Get(prefix + "resets_in_seconds").Exists() {
+			if errSet := doc.Set(prefix+"resets_in_seconds", resetsIn); errSet != nil {
+				return body
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return doc.String()
 }
 
 func (e *poolCooldownTerminalError) Unwrap() error {
