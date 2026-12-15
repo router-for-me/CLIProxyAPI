@@ -84,7 +84,7 @@ func recordClaudeWebSearchBlockOwners(owner string, block ojson.Result) {
 // web_search_tool_result_error entries are kept, and a result block left without
 // results keeps `content: []`, which Anthropic accepts.
 func DropForeignClaudeWebSearchReplayDoc(doc *ojson.Doc, owner string) bool {
-	if doc == nil || doc.Len() == 0 || strings.TrimSpace(owner) == "" || !claudeWebSearchOwnedValuesPresent(doc.Bytes()) {
+	if doc == nil || doc.Len() == 0 || strings.TrimSpace(owner) == "" {
 		return false
 	}
 	messages := doc.Get("messages")
