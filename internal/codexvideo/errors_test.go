@@ -35,7 +35,7 @@ func TestVideoCredentialFailureScope(t *testing.T) {
 				return []byte(callBody), nil
 			})
 			status, ok := errors.AsType[upstreamStatus](err)
-			if !ok || status.StatusCode() != code || status.IsRequestScoped() != (stage != "create") || strings.Contains(err.Error(), "sensitive") {
+			if !ok || status.StatusCode() != code || status.IsRequestScoped() != (stage != "create") || status.IsRequestStop() != (stage != "create") || strings.Contains(err.Error(), "sensitive") {
 				t.Errorf("stage %s code %d got %#v", stage, code, err)
 			}
 		}

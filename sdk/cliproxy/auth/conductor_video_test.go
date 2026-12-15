@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -25,9 +26,21 @@ type videoTestExecutor struct {
 	calls   []string
 }
 
-func (e *videoTestExecutor) Execute(_ context.Context, a *Auth, _ core.Request, _ core.Options) (core.Response, error) {
+func (e *videoTestExecutor) Upload(context.Context, []byte, string) (string, error) {
+	return "video", nil
+}
+func (e *videoTestExecutor) View(context.Context, string, float64, float64, float64) ([]string, error) {
+	panic("unexpected read")
+}
+
+func (e *videoTestExecutor) Execute(ctx context.Context, a *Auth, req core.Request, _ core.Options) (core.Response, error) {
 	e.calls = append(e.calls, a.ID)
 	if len(e.calls) == 1 {
+		if e.failure.uploaded {
+			body := []byte(`{"tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-test"}]}]}`)
+			_, err := codexvideo.Run(ctx, req.Model, body, e, func([]byte) ([]byte, error) { return nil, e.failure })
+			return core.Response{}, err
+		}
 		return core.Response{}, e.failure
 	}
 	return core.Response{Payload: []byte(`{}`)}, nil
@@ -37,6 +50,9 @@ func TestVideoCredentialRetryBoundary(t *testing.T) {
 	for _, failure := range []videoTestFailure{{401, false}, {429, false}, {401, true}, {429, true}, {502, true}} {
 		t.Run(fmt.Sprintf("code%d/uploaded%t", failure.code, failure.uploaded), func(t *testing.T) {
 			m := NewManager(nil, nil, nil)
+			m.SetConfig(&config.Config{OAuthRequestScopedErrors: map[string][]config.RequestScopedErrorRule{
+				"codex": {{Status: 429, Match: []string{"Too Many Requests"}, Action: "continue"}},
+			}})
 			e := &videoTestExecutor{failure: failure}
 			e.refreshedToken = "fresh"
 			m.RegisterExecutor(e)

@@ -80,6 +80,7 @@ var ErrUnsupported = turnError{"video requires a direct ChatGPT Codex OAuth cred
 func (e turnError) Error() string       { return e.reason }
 func (turnError) StatusCode() int       { return 422 }
 func (turnError) IsRequestScoped() bool { return true }
+func (turnError) IsRequestStop() bool   { return true }
 
 const reader = `[{"type":"function","name":"video_read","description":"Inspect the attached video in seconds [start,end), frames only. Start at 0. At most 12 frames per call, 4 calls total. Choose fps for the window. Shorter results may indicate the end.","strict":true,"parameters":{"type":"object","properties":{"start":{"type":"number"},"end":{"type":"number"},"fps":{"type":"number"}},"required":["start","end","fps"],"additionalProperties":false}}]`
 

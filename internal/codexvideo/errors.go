@@ -16,7 +16,10 @@ type upstreamStatus struct {
 
 func (e upstreamStatus) StatusCode() int       { return e.code }
 func (e upstreamStatus) IsRequestScoped() bool { return !e.beforeUpload }
-func (e upstreamStatus) Error() string         { return "Codex video: " + http.StatusText(e.code) }
+
+// A configured continue rule must not replay an upload on another account.
+func (e upstreamStatus) IsRequestStop() bool { return !e.beforeUpload }
+func (e upstreamStatus) Error() string       { return "Codex video: " + http.StatusText(e.code) }
 
 func videoFailure(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
