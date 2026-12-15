@@ -1372,6 +1372,7 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 // It extracts session ID from multiple sources and maintains session-to-auth
 // mappings with automatic failover when the bound auth becomes unavailable.
 type SessionAffinitySelector struct {
+	picking             sync.Map // cache key to completion channel, only while picking
 	fallback            Selector
 	cache               *SessionCache
 	matcher             *cliproxysession.MerklePrefixMatcher
@@ -1843,6 +1844,29 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 	return cliproxysession.NewInMemorySessionTreeStore(0, time.Hour)
 }
 
+// Lock only the binding decision. A concurrent request for the same key must
+// recheck the published binding before it spends another fallback turn.
+func (s *SessionAffinitySelector) lockPick(ctx context.Context, key string) (func(), error) {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pending, loaded := s.picking.LoadOrStore(key, done)
+		if !loaded {
+			return func() {
+				s.picking.Delete(key)
+				close(done)
+			}, nil
+		}
+		select {
+		case <-pending.(chan struct{}):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 // Pick selects an auth with session affinity when possible.
 // Explicit Claude Code, Codex, OpenCode, pi, and request-body session signals
 // are absolute authority. Requests without those signals use the Merkle LCP
@@ -1938,7 +1962,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = primaryID
 		}
 	}
-	now := time.Now()
 	availabilityCandidates := auths
 	if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
 		availabilityCandidates = positiveWeightAuths(auths)
@@ -1948,7 +1971,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			entry.Debugf("session-affinity: keepalive has no session ID, refusing unbound routing | provider=%s model=%s", provider, model)
 			return nil, unboundKeepaliveError()
 		}
-		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, now)
+		fallbackAuths, errAvailable := getSelectorAvailableAuths(ctx, availabilityCandidates, provider, model, time.Now())
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
@@ -1956,6 +1979,17 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 	}
 
+	modelKey := canonicalModelKey(model)
+	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	canonicalID := primaryID
+	cacheKey := sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)
+	startEpoch := s.cache.InvalidationEpoch()
+	unlock, errLock := s.lockPick(ctx, cacheKey)
+	if errLock != nil {
+		return nil, errLock
+	}
+	defer unlock()
+	now := time.Now()
 	// A single availability pass serves both lookups: the bound credential is validated against
 	// every priority tier, while the fallback selector keeps seeing only the highest tier.
 	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, availabilityCandidates, provider, model, now)
@@ -1964,10 +1998,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	fallbackAuths := highestPriorityAuths(available)
 
-	modelKey := canonicalModelKey(model)
-	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
-	canonicalID := primaryID
-	cacheKey := sessionAffinityCacheKey(provider, primaryID, modelKey, callerScope)
 	canonicalCacheKey := cacheKey
 	aliasKeys := make([]string, 0, len(aliasIDs))
 	for _, aliasID := range aliasIDs {
@@ -2013,7 +2043,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if fallbackID != "" && fallbackID != primaryID {
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
 	}
-	startEpoch := s.cache.InvalidationEpoch()
 	bind := func(authID string, recordSelection bool, crossAccount bool, providerHint ...string) {
 		var aliasCandidates []sessionAliasCandidate
 		if !aliasAffinityOnly && len(aliasKeys) > 0 {
