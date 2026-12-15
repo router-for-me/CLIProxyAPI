@@ -458,6 +458,9 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 // SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
 func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
 	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	if r.reasoning != "" {
+		r.reasoningSent = r.reasoning
+	}
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 

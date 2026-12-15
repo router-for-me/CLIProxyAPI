@@ -2317,6 +2317,15 @@ func TestUsageReporterRecordsPostClampSentReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestUsageReporterRecordsCodexWebsocketSentReasoningEffort(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "codex", "gpt-5", nil)
+	reporter.SetCodexWebsocketMetadata([]byte(`{"reasoning":{"effort":"high"}}`))
+	record := reporter.buildRecordForModel("gpt-5", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffortSent != "high" {
+		t.Fatalf("ReasoningEffortSent = %q, want high from websocket payload", record.ReasoningEffortSent)
+	}
+}
+
 func TestUsageReporterLeavesSentReasoningEffortEmptyWithoutThinkingConfig(t *testing.T) {
 	reporter := NewUsageReporter(context.Background(), "openai", "gpt-5.4", nil)
 	reporter.SetTranslatedRequestMetadata([]byte(`{"model":"gpt-5.4","messages":[]}`), "openai")
