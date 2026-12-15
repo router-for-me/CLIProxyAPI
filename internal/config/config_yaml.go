@@ -55,12 +55,6 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 	}
 	layout = expandConfigAliases(layout)
 	migrating = migrating || IsV8ConfigLayout(layout)
-	var originalSecrets map[string]bool
-	if migrating {
-		// The runtime may hold a hash while the locked snapshot still holds
-		// plaintext. Keep those candidates before the merge replaces them.
-		originalSecrets, _, _ = inspectConfigSecrets(docs)
-	}
 	original.Content[0] = flat
 
 	// Marshal the current cfg to YAML, then unmarshal to a yaml.Node we can merge from.
@@ -146,7 +140,7 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 	var migrated *Config
 	var commented []ArchivedV8Section
 	if migrating {
-		normalized, _, sections, errNormalize := normalizeConfigLayoutForSave(data, true, originalSecrets)
+		normalized, _, sections, errNormalize := NormalizeConfigLayoutSilent(data, true)
 		if errNormalize != nil {
 			return nil, nil, nil, errNormalize
 		}

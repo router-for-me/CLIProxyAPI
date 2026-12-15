@@ -7,25 +7,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
 
-// AntigravityAuthMode returns the credential auth_mode / authMode from
-// attributes first, then metadata (for example business_licensed_enterprise).
-func AntigravityAuthMode(auth *Auth) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if mode := strings.TrimSpace(auth.Attributes[key]); mode != "" {
-			return mode
-		}
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if mode, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(mode) != "" {
-			return strings.TrimSpace(mode)
-		}
-	}
-	return ""
-}
-
 // IsAntigravityEnterpriseAuth reports whether the credential is a Google
 // enterprise subscription.
 func IsAntigravityEnterpriseAuth(auth *Auth) bool {

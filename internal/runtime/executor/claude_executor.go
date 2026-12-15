@@ -19,6 +19,7 @@ import (
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -636,22 +637,22 @@ func (e *ClaudeExecutor) applyNativeToolSearchFallback(ctx context.Context, auth
 }
 
 // pinResponsesSystemItemPlacement decides, before translation, whether the
-// Responses translator keeps mid-session system items in place as role=system
-// turns, which keeps the prompt-cache prefix of earlier turns stable. The turn
-// needs the cloaked Claude Code wire, which sends the mid-conversation system
-// beta, and a model that accepts it. Strict cloaking drops every caller system
-// instruction and rebuild_mid_system_message folds the turns into the system
-// field, so both keep the top-level path, as does an uncloaked request, which
-// forwards the caller's betas unchanged.
+// OpenAI Responses and Chat Completions translators keep mid-session system
+// items in place as role=system turns, which keeps the prompt-cache prefix of
+// earlier turns stable. The turn needs the cloaked Claude Code wire, which
+// sends the mid-conversation system beta, and a model that accepts it. Strict
+// cloaking drops every caller system instruction and rebuild_mid_system_message
+// folds the turns into the system field, so both keep the top-level path, as
+// does an uncloaked request, which forwards the caller's betas unchanged.
 func (e *ClaudeExecutor) pinResponsesSystemItemPlacement(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, upstreamModel string, policy claudeWirePolicy, settings claudeCloakSettings) context.Context {
-	if from != sdktranslator.FormatOpenAIResponse {
+	if from != sdktranslator.FormatOpenAIResponse && from != sdktranslator.FormatOpenAI {
 		return ctx
 	}
 	inPlace := policy.Cloak &&
 		!settings.strictMode &&
 		!util.IsClaudeLegacySystemReminderModel(upstreamModel) &&
 		!rebuildMidSystemMessageEnabled(e.cfg, auth)
-	return responsesclaude.WithTopLevelSystemItems(ctx, !inPlace)
+	return translatorcommon.WithClaudeTopLevelSystemItems(ctx, !inPlace)
 }
 
 // pinResponsesInlineAdditionalTools decides, before translation, whether
