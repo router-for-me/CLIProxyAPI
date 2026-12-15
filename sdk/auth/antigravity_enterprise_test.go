@@ -170,6 +170,9 @@ func TestFetchAICodeLicensesSelectsOnlyTheCredentialProject(t *testing.T) {
 		`{"userTier":"tier-a","projectId":"project-a","location":"global"},` +
 		`{"userTier":"tier-b","projectId":"projects/project-b","location":"global"}]}`
 	const unbound = `{"licenses":[{"userTier":"tier-u"},{"userTier":"tier-v"}]}`
+	const accountWide = `{"userTier":"enterprise-tier"}`
+	const accountWideUntiered = `{"user_tier":"enterprise-tier","licenses":[{"tierDisplayName":"Enterprise"}]}`
+	const accountTierBesideBound = `{"userTier":"enterprise-tier","licenses":[{"userTier":"tier-a","projectId":"project-a"}]}`
 	fetch := func(body, baseURL, quotaProject string) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
 		client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -195,6 +198,11 @@ func TestFetchAICodeLicensesSelectsOnlyTheCredentialProject(t *testing.T) {
 		{"credential on the first project", bound, antigravity.BusinessAICodeAPIEndpoint, "project-a", "tier-a", 1},
 		{"credential on a project without a licence", bound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "", 0},
 		{"response that names no project is account-wide", unbound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "tier-u", 1},
+		{"account-wide tier without licence entries", accountWide, antigravity.BusinessAICodeAPIEndpoint, "project-c", "enterprise-tier", 0},
+		{"account-wide tier beside licences without a tier", accountWideUntiered, antigravity.BusinessAICodeAPIEndpoint, "project-c", "enterprise-tier", 1},
+		{"account tier is no proof once a licence names a project", accountTierBesideBound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "", 0},
+		{"account-wide tier on a proxied Business host", accountWide, "https://businessaicode.proxy.example", "project-c", "enterprise-tier", 0},
+		{"account-wide tier on a consumer host", accountWide, AntigravityAICodeBaseURL, "project-c", "enterprise-tier", 0},
 		{"credential without a project has nothing to prove", bound, antigravity.BusinessAICodeAPIEndpoint, "", "tier-a", 2},
 		{"consumer host keeps the first licence", bound, AntigravityAICodeBaseURL, "project-c", "tier-a", 2},
 	} {

@@ -23,9 +23,15 @@ const (
 
 var businessLicenseLocationPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
-// IsBusinessAICodeBaseURL reports whether rawURL targets a Google Business AICode host.
+// IsBusinessAICodeBaseURL reports whether rawURL is served with the Business
+// AICode contract: a cloud-platform token and /v1beta resource paths. It is the
+// one classification behind execution, the catalog probe and the persisted
+// scope and route checks, so they cannot disagree about a host. An
+// administrator endpoint may front Business AICode under another domain, so
+// the host label is matched rather than a Google domain. Which endpoints a
+// credential may reach at all is decided by the endpoint resolvers, not here.
 func IsBusinessAICodeBaseURL(rawURL string) bool {
-	return isBusinessAICodeGoogleHost(extractNormalizedAntigravityHost(rawURL))
+	return strings.Contains(extractNormalizedAntigravityHost(rawURL), "businessaicode")
 }
 
 // NormalizeBusinessLicenseLocation returns a licence location that is safe to

@@ -210,12 +210,18 @@ func TestAICodeMethodPathAndTokenScopeByRoute(t *testing.T) {
 	if got := AICodeTokenScope(true); got != "https://www.googleapis.com/auth/cloud-platform" {
 		t.Errorf("business token scope = %q, want the cloud-platform scope", got)
 	}
+	// The classification follows the host label, as execution does, so an
+	// administrator endpoint that fronts Business AICode is Business everywhere.
 	for rawURL, want := range map[string]bool{
-		"https://businessaicode.googleapis.com":              true,
-		"https://businessaicode.googleapis.com/v1beta":       true,
-		"https://aicode.googleapis.com":                      false,
-		"https://daily-cloudcode-pa.googleapis.com":          false,
-		"https://businessaicode.googleapis.com.evil.example": false,
+		"https://businessaicode.googleapis.com":        true,
+		"https://businessaicode.googleapis.com/v1beta": true,
+		"https://businessaicode.googleapis.com.":       true,
+		"businessaicode.proxy.example":                 true,
+		"https://BusinessAICode.proxy.example:8443/x":  true,
+		"https://aicode.googleapis.com":                false,
+		"https://daily-cloudcode-pa.googleapis.com":    false,
+		"https://proxy.example/businessaicode":         false,
+		"":                                             false,
 	} {
 		if got := IsBusinessAICodeBaseURL(rawURL); got != want {
 			t.Errorf("IsBusinessAICodeBaseURL(%q) = %v, want %v", rawURL, got, want)

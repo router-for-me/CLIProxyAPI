@@ -250,3 +250,38 @@ func TestAntigravityAICodeRouteResourceMatchesHomeForDispatchedCredentials(t *te
 		t.Fatal("local fingerprint must change with the licence location")
 	}
 }
+
+// An administrator endpoint that fronts Business AICode under another domain is
+// executed as Business: cloud-platform token and location-bound paths. The
+// persisted scope check and the route identity must classify it the same way,
+// or the catalog is suppressed for a credential that execution can serve.
+func TestAntigravityProxiedBusinessHostUsesBusinessScopeAndRoute(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "https://businessaicode.proxy.example")
+	auth := &Auth{Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":            antigravity.AuthModeBusinessLicensedEnterprise,
+		"project_id":           "acme-gemini-prod",
+		"license_location":     "europe",
+		"aicode_scope_granted": false,
+		"scope":                "openid " + antigravity.BusinessAICodeScope,
+	}}
+	if got := AntigravityAICodeTokenScope(auth); got != antigravity.BusinessAICodeScope {
+		t.Fatalf("token scope = %q, want the cloud-platform scope", got)
+	}
+	if AntigravityAICodeGrantDeniedForScope(auth, AntigravityAICodeTokenScope(auth)) {
+		t.Fatal("a cloud-platform grant must not be denied on a proxied Business host")
+	}
+	if !authMetadataHasAntigravityScope(auth) {
+		t.Fatal("a proxied Business host must keep its persisted catalog endpoint")
+	}
+	if got, want := AntigravityAICodeRouteResource(auth), "acme-gemini-prod/locations/europe"; got != want {
+		t.Fatalf("route resource = %q, want %q", got, want)
+	}
+
+	// The same host without cloud-platform is denied, whatever aicode_scope_granted says.
+	auth.Metadata["aicode_scope_granted"] = true
+	auth.Metadata["scope"] = "openid " + antigravity.AICodeScope
+	if authMetadataHasAntigravityScope(auth) {
+		t.Fatal("a proxied Business host without cloud-platform must drop its catalog endpoint")
+	}
+}

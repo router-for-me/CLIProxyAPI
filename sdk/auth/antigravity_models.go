@@ -1441,7 +1441,9 @@ func (r *AICodeLicensesResponse) SelectProject(projectID string) bool {
 	for i, lic := range r.Licenses {
 		candidates[i] = antigravity.BusinessLicense{ProjectID: lic.ProjectID, UserTier: strings.TrimSpace(lic.UserTier)}
 	}
-	selected, ok := antigravity.SelectBusinessLicense(candidates, "", projectID)
+	// The rule consults the account tier only when no licence carries a tier,
+	// and then UserTier is the top-level tier of the response.
+	selected, ok := antigravity.SelectBusinessLicense(candidates, r.UserTier, projectID)
 	if !ok {
 		r.Licenses, r.UserTier = nil, ""
 		return false
@@ -1452,8 +1454,9 @@ func (r *AICodeLicensesResponse) SelectProject(projectID string) bool {
 			return true
 		}
 	}
-	r.Licenses, r.UserTier = nil, ""
-	return false
+	// Account-wide tier: no licence carries a tier, so none can report another.
+	r.UserTier = selected.UserTier
+	return true
 }
 
 // PrimaryUserTier returns the first non-empty userTier across Licenses,
@@ -1970,6 +1973,12 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 	out := &AICodeLicensesResponse{
 		RawBody: bytes.Clone(body),
 	}
+	// An account-wide response carries its tier at the top level, with or
+	// without licence entries.
+	accountTier, _, okAccountTier := parseAICodeProtoFieldPair(top, "userTier", "user_tier", parseOJSONStringValue)
+	if !okAccountTier {
+		return nil, false
+	}
 	if licenses := top.Get("licenses"); licenses.Exists() {
 		if !licenses.IsArray() {
 			return nil, false
@@ -2003,6 +2012,9 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 			}
 			out.Licenses = append(out.Licenses, lic)
 		}
+	}
+	if out.UserTier == "" {
+		out.UserTier = accountTier
 	}
 	return out, out.PrimaryUserTier() != ""
 }
@@ -3266,19 +3278,9 @@ func parseStrictBoolString(raw string) (bool, bool) {
 }
 
 // IsBusinessAICodeBaseURL reports whether quota status uses the business API.
+// An empty URL is the consumer default.
 func IsBusinessAICodeBaseURL(rawBaseURL string) bool {
-	base := strings.TrimSpace(rawBaseURL)
-	if base == "" {
-		base = AntigravityAICodeBaseURL
-	}
-	if !strings.Contains(base, "://") {
-		base = "https://" + base
-	}
-	parsed, errParse := url.Parse(base)
-	if errParse != nil || parsed == nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(strings.TrimSpace(parsed.Hostname())), "businessaicode")
+	return antigravity.IsBusinessAICodeBaseURL(rawBaseURL)
 }
 
 // parseGoogleInBandRPCError inspects an HTTP response payload for either an object

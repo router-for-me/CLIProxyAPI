@@ -72,7 +72,7 @@ func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL s
 // AICode host where request metadata labels move into X-Aicode-* headers and
 // sessionId is omitted from the request proto.
 func IsAntigravityBusinessAICodeHost(rawURL string) bool {
-	return strings.Contains(extractAntigravityLowerHostname(rawURL), "businessaicode")
+	return antigravity.IsBusinessAICodeBaseURL(rawURL)
 }
 
 // IsAntigravityPreprodAICodeHost reports whether rawURL targets a preprod

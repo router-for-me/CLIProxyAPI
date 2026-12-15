@@ -338,6 +338,52 @@ func TestAntigravityBusinessProbeSpendsOneRefreshAcrossLicenceAndConfig(t *testi
 	}
 }
 
+// A Business response may carry only an account-wide tier, which the login
+// accepts. The catalog probe must read the same shape, so a changed entitlement
+// reaches fetchConfig instead of the tier stored at login.
+func TestAntigravityBusinessProbeUsesAccountWideLicenceTier(t *testing.T) {
+	t.Setenv("USE_AICODE", "")
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	upstream := &businessProbeUpstream{
+		licences: func(string) (int, string) { return http.StatusOK, `{"userTier":"tier-account-wide"}` },
+		fetchConfig: func(_, tier string) (int, string) {
+			if tier != "tier-account-wide" {
+				return http.StatusForbidden, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`
+			}
+			return http.StatusOK, `{
+				"agySurfaceConfig": {"agentExperiences": {"experienceNames": ["exp-business"]}},
+				"experimentConfig": {"experimentFlags": [{"name": "use-jetski-endpoint", "boolValue": true}]},
+				"availableExperiences": [{"name": "exp-business", "model": {"modelId": "gemini-3-flash"}, "surfaceConfig": {"clientModelEnumName": "MODEL_PLACEHOLDER_M18"}}]
+			}`
+		},
+	}
+	upstream.install(t)
+
+	auth := &coreauth.Auth{ID: "enterprise-account-wide", Provider: "antigravity", Metadata: map[string]any{
+		"auth_mode":     antigravity.AuthModeBusinessLicensedEnterprise,
+		"project_id":    "acme-gemini-prod",
+		"paid_tier":     "tier-at-login",
+		"refresh_token": "rt-account-wide",
+	}}
+	svc := &Service{cfg: &internalconfig.Config{}}
+	cfgResp, licResp, _, outcome, licOutcome := svc.probeAntigravityAICodeControlPlane(t.Context(), auth, svc.cfg, internalconfig.AntigravityAICodeEndpointModeV1Alpha, "", "antigravity/2.36.0")
+
+	want := []string{
+		"token " + antigravity.BusinessAICodeScope,
+		"fetchLicenses business-tok-1",
+		"fetchConfig business-tok-1 tier=tier-account-wide",
+	}
+	if got := upstream.recorded(); !slices.Equal(got, want) {
+		t.Fatalf("probe calls = %q, want %q", got, want)
+	}
+	if outcome != antigravityAICodeProbeSuccess || licOutcome != antigravityAICodeLicenseSuccess || cfgResp == nil || licResp == nil {
+		t.Fatalf("probe outcome = (probe=%v, licence=%v, cfg=%v, licences=%v), want success with both responses", outcome, licOutcome, cfgResp != nil, licResp != nil)
+	}
+	if got := licResp.PrimaryUserTier(); got != "tier-account-wide" {
+		t.Fatalf("published licence tier = %q, want tier-account-wide", got)
+	}
+}
+
 // The catalog treats a credential as scope-denied only for the scope its route
 // needs: aicode_scope_granted=false does not deny a Business AICode route.
 func TestAntigravityCatalogScopeDeniedIsScopeSpecific(t *testing.T) {
@@ -371,6 +417,23 @@ func TestAntigravityCatalogScopeDeniedIsScopeSpecific(t *testing.T) {
 		if antigravityCatalogScopeDenied(tc.auth, internalconfig.AntigravityAICodeEndpointModeV1Internal) {
 			t.Errorf("%s: v1internal mode never reports an AICode scope denial", tc.name)
 		}
+	}
+
+	// An administrator endpoint that fronts Business AICode under another domain
+	// is executed with the cloud-platform scope, so the catalog judges it by that
+	// scope too instead of by aicode_scope_granted.
+	const proxied = "https://businessaicode.proxy.example"
+	t.Setenv("AICODE_ENDPOINT_URL", proxied)
+	executionScope := antigravity.AICodeTokenScope(helps.IsAntigravityBusinessAICodeHost(proxied))
+	usable := credential(true, map[string]any{"aicode_scope_granted": false, "scope": "openid " + antigravity.BusinessAICodeScope})
+	if got := coreauth.AntigravityAICodeTokenScope(usable); got != executionScope || got != antigravity.BusinessAICodeScope {
+		t.Fatalf("catalog token scope = %q, execution token scope = %q, want cloud-platform for both", got, executionScope)
+	}
+	if antigravityCatalogScopeDenied(usable, mode) {
+		t.Error("proxied business host: a cloud-platform credential must not be scope-denied")
+	}
+	if !antigravityCatalogScopeDenied(credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), mode) {
+		t.Error("proxied business host: a credential without cloud-platform must be scope-denied")
 	}
 }
 
