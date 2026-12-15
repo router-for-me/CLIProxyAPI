@@ -1662,6 +1662,7 @@ func TestCodexClientModelsResponse_DevinServiceTiers(t *testing.T) {
 		{"devin/swe-2-1-priority", []string{"devin"}, nil},
 		{"devin/claude-opus-5-5", []string{"devin"}, []string{"priority:Fast"}},
 		{"devin/gpt-5.5", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/gpt-5-4-mini", []string{"devin"}, nil},
 		{"devin/swe-2-lightning", []string{"devin"}, nil},
 		{"devin/gemini-4-carbon", []string{"devin"}, nil},
 		{"devin/gpt-5.5", []string{"devin", "codex"}, nil},
@@ -1682,6 +1683,41 @@ func TestCodexClientModelsResponse_DevinServiceTiers(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("service tiers = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDevinServiceTierSharedAlias(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const alias = "shared-devin-model"
+	for _, tc := range []struct {
+		first, second string
+		wantFast      bool
+	}{
+		{"gemini-4-carbon", "gpt-6-astra", false},
+		{"gpt-6-astra", "gemini-4-carbon", false},
+		{"gpt-6-astra", "swe-2-1", false},
+		{"gpt-6-astra", "gpt-6-astra", true},
+	} {
+		t.Run(tc.first+"/"+tc.second, func(t *testing.T) {
+			for i, target := range []string{tc.first, tc.second} {
+				client := fmt.Sprintf("%s-%d", t.Name(), i)
+				reg.RegisterClient(client, "devin", []*registry.ModelInfo{{
+					ID: alias, Type: "devin", SourceModelID: "devin/" + target, MetadataModelID: target,
+				}})
+				t.Cleanup(func() { reg.UnregisterClient(client) })
+			}
+			resp := BuildResponse([]map[string]any{{"id": alias}}, reg.GetModelProviders, false)
+			tiers := resp["models"].([]map[string]any)[0]["service_tiers"].([]any)
+			if (len(tiers) > 0) != tc.wantFast {
+				t.Fatalf("service tiers = %v, want Fast = %t", tiers, tc.wantFast)
+			}
+			reg.UnregisterClient(t.Name() + "-1")
+			remaining := BuildResponse([]map[string]any{{"id": alias}}, reg.GetModelProviders, false)
+			tiers = remaining["models"].([]map[string]any)[0]["service_tiers"].([]any)
+			if (len(tiers) > 0) != (tc.first == "gpt-6-astra") {
+				t.Fatalf("after unregistering %s, %s tiers = %v", tc.second, tc.first, tiers)
 			}
 		})
 	}

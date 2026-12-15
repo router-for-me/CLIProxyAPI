@@ -43,7 +43,7 @@ CLIProxyAPI は、CLI向けのOpenAI/Gemini/Claude/Codex/Grok互換APIインタ�
     </tr>
     <tr>
         <td align="center"><a href="https://devin.ai/cli">Devin</a></td>
-        <td><code>--devin-login</code> で接続します。Chat Completions と Responses では、対応する GPT、Claude、SWE モデルで <code>"service_tier": "fast"</code> と <code>"service_tier": "priority"</code> のどちらを指定しても Fast モードになります。SWE では Lightning が選ばれます。独立した SWE-2.1 Priority を使うには、<code>service_tier</code> を省略して <code>devin/swe-2-1-priority</code> を指定します。従来の <code>(high-fast)</code> などの接尾辞も使えます。</td>
+        <td>Devinのモデル（SWE-2、SWE-2 Flash、GPT-6 Astra、Claude Fable 5.1など）。<code>--devin-login</code>でDevinアカウントに接続し、そのアカウントで利用可能なモデルにリクエストを送れます。</td>
     </tr>
 </tbody>
 </table>

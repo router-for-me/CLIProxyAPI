@@ -43,7 +43,7 @@ You can access the following providers locally and with multiple CLI accounts th
     </tr>
     <tr>
         <td align="center"><a href="https://devin.ai/cli">Devin</a></td>
-        <td>Connect with <code>--devin-login</code>. In Chat Completions and Responses, <code>"service_tier": "fast"</code> and <code>"service_tier": "priority"</code> both select Fast mode on supported GPT, Claude and SWE models. For SWE this selects Lightning. To use SWE-2.1 Priority, request <code>devin/swe-2-1-priority</code> without a tier. Legacy suffixes such as <code>(high-fast)</code> still work.</td>
+        <td>Devin models (SWE-2, SWE-2 Flash, GPT-6 Astra, Claude Fable 5.1, etc.). Connect a Devin account with <code>--devin-login</code> to route the models available to that account.</td>
     </tr>
 </tbody>
 </table>

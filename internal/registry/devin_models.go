@@ -2,6 +2,7 @@ package registry
 
 import (
 	"bytes"
+	"cmp"
 	_ "embed"
 	"fmt"
 	"slices"
@@ -138,6 +139,26 @@ func DevinServiceTier(uid string) string {
 		}
 	}
 	return ""
+}
+
+// DevinRouteTarget returns the common target of all local routes, or an empty
+// string if they disagree. Only use fallback for catalogs without local routes.
+func (r *ModelRegistry) DevinRouteTarget(publicID, fallback string) string {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	var target string
+	for clientID, models := range r.clientModelInfos {
+		info := models[publicID]
+		if info == nil {
+			continue
+		}
+		id := strings.TrimPrefix(cmp.Or(info.SourceModelID, info.MetadataModelID, info.ID), "devin/")
+		if r.clientProviders[clientID] != "devin" || (target != "" && target != id) {
+			return ""
+		}
+		target = id
+	}
+	return cmp.Or(target, fallback)
 }
 
 // DevinFastUIDs lists the variants available through OpenAI Fast mode.

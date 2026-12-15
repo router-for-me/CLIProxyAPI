@@ -1376,12 +1376,6 @@
     },
     {
       "id": "gpt-5-4-mini",
-      "priority_uids": [
-        "gpt-5-4-mini-low-priority",
-        "gpt-5-4-mini-medium-priority",
-        "gpt-5-4-mini-high-priority",
-        "gpt-5-4-mini-xhigh-priority"
-      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",

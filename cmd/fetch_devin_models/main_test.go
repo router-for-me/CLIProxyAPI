@@ -150,6 +150,16 @@ func TestAggregateModels_MergesThinkingVariants_Issue6141(t *testing.T) {
 	}
 }
 
+func TestAggregateModelsPreservesKnownLightningEfforts(t *testing.T) {
+	// The current Devin catalog lists all five variants, even when a
+	// particular account only reports one of them.
+	models := aggregateModels([]rawDevinModel{{UID: "swe-2-1-high-lightning"}})
+	want := []string{"low", "medium", "high", "xhigh", "max"}
+	if len(models) != 1 || models[0].ID != "swe-2-1-lightning" || models[0].Thinking == nil || !reflect.DeepEqual(models[0].Thinking.Levels, want) {
+		t.Fatalf("unexpected Lightning models: %+v", models)
+	}
+}
+
 func TestAggregateModels_PreservesCatalogThinkingLevels(t *testing.T) {
 	raw := []rawDevinModel{
 		{

@@ -333,7 +333,8 @@ func applyCodexClientDevinMetadata(entry map[string]any, id, metadataID string, 
 			entry["service_tiers"] = tiers
 		}
 	} else if allCodexClientProvidersAre(codexClientModelProviders(id, providersForModel), "devin") {
-		entry["service_tiers"] = DevinServiceTiers(metadataID)
+		target := registry.GetGlobalRegistry().DevinRouteTarget(id, metadataID)
+		entry["service_tiers"] = DevinServiceTiers(target)
 	}
 	displayName := stringModelValue(entry, "display_name")
 	if displayName == "" {

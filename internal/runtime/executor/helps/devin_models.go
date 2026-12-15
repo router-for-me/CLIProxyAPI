@@ -15,25 +15,31 @@ func ResolveDevinServiceTier(uid, tier string) (string, error) {
 	if tier == "" || tier == "auto" {
 		return uid, nil
 	}
-	if tier == "fast" {
-		tier = "priority"
-	}
-	if explicit := registry.DevinServiceTier(uid); explicit != "" {
-		if tier == explicit {
-			return uid, nil
-		}
-		return "", fmt.Errorf("service_tier %q conflicts with Devin model %q", tier, uid)
-	}
+	explicit := registry.DevinServiceTier(uid)
 	if tier == "default" {
+		if explicit != "" {
+			return "", fmt.Errorf("service_tier %q conflicts with Devin model %q", tier, uid)
+		}
 		return uid, nil
 	}
-	// Never replace an explicitly selected SWE Priority model with Lightning.
-	if tier == "priority" && !strings.HasSuffix(uid, "-priority") {
-		base, effort := registry.SplitDevinModelID(uid)
-		for _, variant := range registry.DevinFastUIDs(base) {
-			if _, level := registry.SplitDevinModelID(variant); level == effort {
-				return variant, nil
-			}
+	if tier != "priority" && tier != "fast" {
+		return "", fmt.Errorf("unsupported Devin service_tier %q", tier)
+	}
+	if strings.HasPrefix(uid, "swe-") && strings.HasSuffix(uid, "-priority") {
+		return "", fmt.Errorf("service_tier %q conflicts with Devin model %q", tier, uid)
+	}
+	base, effort := registry.SplitDevinModelID(uid)
+	if explicit != "" {
+		// A legacy Fast suffix can produce an unlisted UID. An explicit tier
+		// still requires an exact catalog match, including Lightning.
+		base = strings.TrimSuffix(base, "-lightning")
+	}
+	for _, variant := range registry.DevinFastUIDs(base) {
+		if variant == uid {
+			return uid, nil
+		}
+		if _, level := registry.SplitDevinModelID(variant); explicit == "" && level == effort {
+			return variant, nil
 		}
 	}
 	return "", fmt.Errorf("service_tier %q is not supported for Devin model %q", tier, uid)
