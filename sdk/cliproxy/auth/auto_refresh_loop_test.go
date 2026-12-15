@@ -40,6 +40,31 @@ func setRefreshLeadFactory(t *testing.T, provider string, factory func() *time.D
 	})
 }
 
+func TestClaudeSignInDeadline(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	deadline := now.Add(72 * time.Hour)
+	auth := &Auth{Provider: "claude", RenewalVerified: true, Metadata: map[string]any{"refresh_token_expires_at": deadline.Format(time.RFC3339)}}
+	if got := auth.RenewalStateAt(now.Add(-time.Second)); got != RenewalStateRenewalVerified {
+		t.Fatalf("early warning: %s", got)
+	}
+	if got := auth.RenewalStateAt(now); got != RenewalStateSignInDue || auth.RequiresSignIn {
+		t.Fatalf("expected advisory state, got %s", got)
+	}
+	loop := &authAutoRefreshLoop{}
+	if !loop.firstExpiryWarning("a", deadline) || loop.firstExpiryWarning("a", deadline) || !loop.firstExpiryWarning("a", deadline.Add(time.Hour)) {
+		t.Fatal("expected one warning per deadline")
+	}
+	auth.RequiresSignIn = true
+	if auth.RenewalStateAt(now) == RenewalStateSignInDue {
+		t.Fatal("advisory masked required sign-in")
+	}
+	fresh := &Auth{Provider: "claude"}
+	MergeExistingAuthMetadata(fresh, auth.Metadata)
+	if _, ok := fresh.Metadata["refresh_token_expires_at"]; ok {
+		t.Fatal("old grant expiry carried into new login")
+	}
+}
+
 func TestNextRefreshCheckAt_DisabledWithInvalidGrantUnschedule(t *testing.T) {
 	now := time.Date(2026, 4, 12, 0, 0, 0, 0, time.UTC)
 	expiry := now.Add(time.Hour)

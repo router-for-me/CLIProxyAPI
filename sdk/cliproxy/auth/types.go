@@ -1494,6 +1494,7 @@ func (a *Auth) HasValidAccessToken(now time.Time) bool {
 
 const (
 	RenewalStateSignInRequired        = "sign_in_required"
+	RenewalStateSignInDue             = "sign_in_due"
 	RenewalStateExpiredSignInRequired = "expired_sign_in_required"
 	RenewalStateRetryScheduled        = "retry_scheduled"
 	RenewalStateRenewalVerified       = "renewal_verified"
@@ -1507,6 +1508,26 @@ const (
 	RecoveryStageInferenceVerified = "inference_verified"
 	RecoveryStageLoaded            = "loaded"
 )
+
+// ClaudeRefreshTokenExpiry reports only deadlines supplied by the OAuth server.
+func (a *Auth) ClaudeRefreshTokenExpiry() (time.Time, bool) {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "claude") {
+		return time.Time{}, false
+	}
+	raw, _ := a.Metadata["refresh_token_expires_at"].(string)
+	return ParseClaudeRefreshTokenExpiry(raw)
+}
+
+// ParseClaudeRefreshTokenExpiry validates the persisted RFC3339 deadline.
+func ParseClaudeRefreshTokenExpiry(raw string) (time.Time, bool) {
+	expiry, err := time.Parse(time.RFC3339, raw)
+	return expiry.UTC(), err == nil && expiry.Unix() > 0
+}
+
+func (a *Auth) claudeSignInDue(now time.Time) (time.Time, bool) {
+	expiry, ok := a.ClaudeRefreshTokenExpiry()
+	return expiry, ok && !a.Disabled && a.Status != StatusDisabled && !a.RequiresSignIn && !expiry.After(now.Add(72*time.Hour))
+}
 
 // RenewalStateAt returns the structured renewal lifecycle state at the given time.
 func (a *Auth) RenewalStateAt(now time.Time) string {
@@ -1530,6 +1551,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 			return RenewalStateDisabled
 		}
 		return RenewalStateRetryScheduled
+	}
+	if _, due := a.claudeSignInDue(now); due {
+		return RenewalStateSignInDue
 	}
 	if a.RenewalVerified {
 		return RenewalStateRenewalVerified

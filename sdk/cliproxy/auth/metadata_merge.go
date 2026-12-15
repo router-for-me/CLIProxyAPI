@@ -14,7 +14,7 @@ import (
 func IsAuthTokenPayloadKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "access_token", "refresh_token", "id_token", "session_id",
-		"expired", "last_refresh", "expires_in", "timestamp", "refresh_expires_at",
+		"expired", "last_refresh", "expires_in", "timestamp", "refresh_expires_at", "refresh_token_expires_at",
 		"token_type", "user_code", "verification_uri", "verification_uri_complete", "dpop":
 		return true
 	default:

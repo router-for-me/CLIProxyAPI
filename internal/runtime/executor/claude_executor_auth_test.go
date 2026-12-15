@@ -353,6 +353,33 @@ func TestClaudeExecutorPrepareRequestAuthEmptyAccountUUIDInProfileFallback(t *te
 	}
 }
 
+func TestClaudeExecutorRefreshPreservesGrantDeadline(t *testing.T) {
+	executor := NewClaudeExecutor(&config.Config{})
+	const deadline = "2099-02-01T00:00:00Z"
+	storage := &claudeauth.ClaudeTokenStorage{}
+	auth := &cliproxyauth.Auth{
+		Provider: "claude",
+		Storage:  storage,
+		Metadata: map[string]any{"refresh_token": "initial"},
+	}
+	for _, expiry := range []string{deadline, ""} {
+		executor.oauthTokenRefresher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error) {
+			return &claudeauth.ClaudeTokenData{AccessToken: "access", RefreshToken: "rotated", RefreshTokenExpiresAt: expiry}, nil
+		}
+		updated, err := executor.Refresh(context.Background(), auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updated.Metadata["refresh_token_expires_at"] != deadline || updated.Storage.(*claudeauth.ClaudeTokenStorage).RefreshTokenExpiresAt != deadline {
+			t.Fatal("refresh lost the grant deadline")
+		}
+		auth = updated
+	}
+	if storage.RefreshTokenExpiresAt != "" {
+		t.Fatal("refresh mutated shared storage")
+	}
+}
+
 func TestClaudeExecutorRefreshSyncsAndClearsPlanMetadata(t *testing.T) {
 	t.Run("authoritative profile downgrade clears stale rate_limit_tier", func(t *testing.T) {
 		executor := NewClaudeExecutor(&config.Config{})
