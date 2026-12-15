@@ -16,7 +16,13 @@ func (s *Server) registerManagementV8Routes() {
 	s.engine.GET(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallbackV8)
 	s.engine.POST(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallbackV8)
 
-	v8 := s.engine.Group(prefix)
+	const ciPath = "/observability/ci"
+	// Cover management denials as well as snapshot responses.
+	v8 := s.engine.Group(prefix, func(c *gin.Context) {
+		if c.FullPath() == prefix+ciPath {
+			c.Header("Cache-Control", "no-store")
+		}
+	})
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
 		c.Set(management.ConfigV8ContextKey, true)
 	})
@@ -46,6 +52,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)
 
+	v8.GET(ciPath, s.mgmt.GetCISnapshot)
 	v8.GET("/observability/github", s.mgmt.GetGitHubActivity)
 	v8.GET("/observability/github/dashboard", s.mgmt.GetGitHubDashboard)
 	v8.GET("/observability/logs", s.mgmt.GetLogs)
