@@ -79,3 +79,36 @@ func TestPoolCooldownTerminalErrorNonJSONBody(t *testing.T) {
 		t.Fatalf("Error() = %q, want unchanged %q", got, cause.Error())
 	}
 }
+
+func TestRewritePoolDeadlineResetFieldsRoundsSecondsUp(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	deadline := now.Add(300*time.Second + 400*time.Millisecond)
+	body := rewritePoolDeadlineResetFields(codexUsageLimitBody(now.Add(8*time.Minute).Unix(), 480), deadline, now)
+	if got := ojson.Get(body, "error.resets_in_seconds").Int(); got != 301 {
+		t.Fatalf("resets_in_seconds = %d, want 301 (ceil)", got)
+	}
+	if got := ojson.Get(body, "error.resets_at").Int(); got != deadline.Unix() {
+		t.Fatalf("resets_at = %d, want %d", got, deadline.Unix())
+	}
+	exact := rewritePoolDeadlineResetFields(codexUsageLimitBody(1, 1), now.Add(300*time.Second), now)
+	if got := ojson.Get(exact, "error.resets_in_seconds").Int(); got != 300 {
+		t.Fatalf("exact resets_in_seconds = %d, want 300", got)
+	}
+}
+
+func TestRewritePoolDeadlineResetFieldsMatchesRetryAfterHeader(t *testing.T) {
+	deadline := time.Now().Add(300*time.Second + 500*time.Millisecond)
+	err := &poolCooldownTerminalError{cause: codexLikeStatusError{code: http.StatusTooManyRequests, body: codexUsageLimitBody(1, 1)}, deadline: deadline}
+	header := err.SafeResponseHeaders().Get("Retry-After")
+	if got := strconv.FormatInt(ojson.Get(err.Error(), "error.resets_in_seconds").Int(), 10); got != header {
+		t.Fatalf("resets_in_seconds = %s, Retry-After = %s, want equal", got, header)
+	}
+}
+
+func TestRewritePoolDeadlineResetFieldsIgnoresTopLevelFields(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	in := `{"resets_at":123,"resets_in_seconds":456,"error":{"message":"x"}}`
+	if got := rewritePoolDeadlineResetFields(in, now.Add(time.Minute), now); got != in {
+		t.Fatalf("top-level fields rewritten: %q", got)
+	}
+}

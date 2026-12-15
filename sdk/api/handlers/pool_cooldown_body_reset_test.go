@@ -113,7 +113,7 @@ func TestPoolCooldownTerminalErrorBodyCarriesPoolEarliestResetThroughHandler(t *
 	if want := now.Add(shortHint).Unix(); resetsAt < want-10 || resetsAt > want+10 {
 		t.Fatalf("resets_at = %d, want about %d; body=%s", resetsAt, want, got)
 	}
-	if diff := int64(retryAfter) - resetsIn; diff < -2 || diff > 2 {
+	if int64(retryAfter) != resetsIn {
 		t.Fatalf("Retry-After %d and body resets_in_seconds %d disagree", retryAfter, resetsIn)
 	}
 	if ojson.Get(got, "error.type").String() != "usage_limit_reached" {

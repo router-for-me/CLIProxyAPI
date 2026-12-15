@@ -805,22 +805,25 @@ func rewritePoolDeadlineResetFields(body string, deadline, now time.Time) string
 	if trimmed == "" || !ojson.Valid(trimmed) {
 		return body
 	}
-	resetsIn := int64(deadline.Sub(now) / time.Second)
+	remaining := deadline.Sub(now)
+	resetsIn := int64(remaining / time.Second)
+	if remaining%time.Second != 0 {
+		// Round up to match the Retry-After header.
+		resetsIn++
+	}
 	doc := ojson.NewDocString(trimmed)
 	changed := false
-	for _, prefix := range []string{"error.", ""} {
-		if doc.Get(prefix + "resets_at").Exists() {
-			if errSet := doc.Set(prefix+"resets_at", deadline.Unix()); errSet != nil {
-				return body
-			}
-			changed = true
+	if doc.Get("error.resets_at").Exists() {
+		if errSet := doc.Set("error.resets_at", deadline.Unix()); errSet != nil {
+			return body
 		}
-		if doc.Get(prefix + "resets_in_seconds").Exists() {
-			if errSet := doc.Set(prefix+"resets_in_seconds", resetsIn); errSet != nil {
-				return body
-			}
-			changed = true
+		changed = true
+	}
+	if doc.Get("error.resets_in_seconds").Exists() {
+		if errSet := doc.Set("error.resets_in_seconds", resetsIn); errSet != nil {
+			return body
 		}
+		changed = true
 	}
 	if !changed {
 		return body
