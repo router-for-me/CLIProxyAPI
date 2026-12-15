@@ -39,6 +39,11 @@ type weightedReservation struct {
 // pickWithAffinityReservation normalizes weighted candidates and defers accounting
 // until the local binding completes. Other fallback selectors keep their behavior.
 func (s *SessionAffinitySelector) pickWithAffinityReservation(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, bound *Auth, reservation **weightedReservation) (*Auth, error) {
+	if bound == nil && ctx != nil {
+		if preferred, _ := ctx.Value(sessionAffinityNewSessionAuthsKey{}).([]*Auth); len(preferred) > 0 {
+			auths = highestPriorityAuths(preferred)
+		}
+	}
 	weighted, ok := s.fallback.(*WeightedRoundRobinSelector)
 	if !ok {
 		if bound != nil {
