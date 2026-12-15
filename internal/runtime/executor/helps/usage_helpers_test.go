@@ -2326,6 +2326,34 @@ func TestUsageReporterRecordsCodexWebsocketSentReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestUsageReporterRequestedOnlyLeavesSentReasoningEffortEmpty(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "plugin", "gpt-5", nil)
+	reporter.SetRequestedReasoningEffort([]byte(`{"reasoning_effort":"low"}`), "openai")
+	record := reporter.buildRecordForModel("gpt-5", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffort != "low" {
+		t.Fatalf("ReasoningEffort = %q, want low", record.ReasoningEffort)
+	}
+	if record.ReasoningEffortSent != "" {
+		t.Fatalf("ReasoningEffortSent = %q, want empty for pre-finalization payload", record.ReasoningEffortSent)
+	}
+}
+
+func TestUsageReporterCodexWebsocketClearsStaleSentEffortOnContinuation(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "codex", "gpt-5", nil)
+	reporter.SetCodexWebsocketMetadata([]byte(`{"reasoning":{"effort":"high"}}`))
+	reporter.SetCodexWebsocketMetadata([]byte(`{"model":"gpt-5","previous_response_id":"resp_1"}`))
+	if update := reporter.InheritCodexEffort("high"); update != "high" {
+		t.Fatalf("InheritCodexEffort() = %q, want high", update)
+	}
+	record := reporter.buildRecordForModel("gpt-5", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffort != "high" {
+		t.Fatalf("ReasoningEffort = %q, want inherited high", record.ReasoningEffort)
+	}
+	if record.ReasoningEffortSent != "" {
+		t.Fatalf("ReasoningEffortSent = %q, want empty: continuation payload carries no effort", record.ReasoningEffortSent)
+	}
+}
+
 func TestUsageReporterLeavesSentReasoningEffortEmptyWithoutThinkingConfig(t *testing.T) {
 	reporter := NewUsageReporter(context.Background(), "openai", "gpt-5.4", nil)
 	reporter.SetTranslatedRequestMetadata([]byte(`{"model":"gpt-5.4","messages":[]}`), "openai")

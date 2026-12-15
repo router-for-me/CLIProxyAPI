@@ -458,9 +458,9 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 // SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
 func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
 	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
-	if r.reasoning != "" {
-		r.reasoningSent = r.reasoning
-	}
+	// Sent effort describes this payload only: a continuation without an
+	// explicit effort sends none, even if an inherited baseline applies.
+	r.reasoningSent = r.reasoning
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
@@ -479,6 +479,18 @@ func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
 // It captures all post-translation request metadata used by usage records.
 func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format string) {
 	r.SetTranslatedRequestMetadata(payload, format)
+}
+
+// SetRequestedReasoningEffort records the client-requested effort from a
+// payload that has not been finalized yet. It never sets the sent effort:
+// finalization (thinking rules, payload overrides) may still change it.
+func (r *UsageReporter) SetRequestedReasoningEffort(payload []byte, format string) {
+	if r == nil {
+		return
+	}
+	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
+	r.reasoningSent = ""
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
 func extractEffectiveServiceTier(payload []byte) string {
@@ -4432,39 +4444,27 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 	var (
 		hasTerminalFinish bool
 		topUsage          ojson.Result
-		topUsageKey       ojson.Result
 		topUsageIsCamel   bool
-		topUsageKeys      int
 		topHasCamel       bool
 		topHasSnake       bool
-		topHasCPA         bool
 		respUsage         ojson.Result
-		respUsageKey      ojson.Result
 		respUsageIsCamel  bool
-		respUsageKeys     int
 		respHasCamel      bool
 		respHasSnake      bool
-		respHasCPA        bool
 	)
 	root.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
 		case "usageMetadata":
-			topUsageKeys++
 			topHasCamel = true
 			if val.IsObject() {
 				topUsage = val
-				topUsageKey = key
 				topUsageIsCamel = true
 			}
 		case "usage_metadata":
-			topUsageKeys++
 			topHasSnake = true
 			if val.IsObject() && !topUsageIsCamel {
 				topUsage = val
-				topUsageKey = key
 			}
-		case "cpaUsageMetadata":
-			topHasCPA = true
 		case "candidates":
 			if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(val) {
 				hasTerminalFinish = true
@@ -4474,22 +4474,16 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 				val.ForEach(func(rk, rv ojson.Result) bool {
 					switch rk.String() {
 					case "usageMetadata":
-						respUsageKeys++
 						respHasCamel = true
 						if rv.IsObject() {
 							respUsage = rv
-							respUsageKey = rk
 							respUsageIsCamel = true
 						}
 					case "usage_metadata":
-						respUsageKeys++
 						respHasSnake = true
 						if rv.IsObject() && !respUsageIsCamel {
 							respUsage = rv
-							respUsageKey = rk
 						}
-					case "cpaUsageMetadata":
-						respHasCPA = true
 					case "candidates":
 						if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(rv) {
 							hasTerminalFinish = true
@@ -4504,28 +4498,6 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 
 	if hasTerminalFinish || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
-	}
-
-	// Fast single-allocation key rename when only one usageMetadata/usage_metadata key exists
-	// (avoids 2 full-buffer document copies on multi-MB 4K image chunks).
-	if (topUsage.Exists() != respUsage.Exists()) &&
-		((topUsage.Exists() && topUsageKeys == 1 && !topHasCPA) ||
-			(respUsage.Exists() && respUsageKeys == 1 && !respHasCPA)) {
-		key := topUsageKey
-		if respUsage.Exists() {
-			key = respUsageKey
-		}
-		if (key.Raw == string(geminiUsageMetaMarker) || key.Raw == string(geminiUsageMetaSnakeMarker)) &&
-			key.Index > 0 && key.Index+len(key.Raw) <= len(jsonBytes) {
-			oldKeyLen := len(key.Raw) - 2
-			const cpaKey = "cpaUsageMetadata"
-			keyPos := key.Index + 1 // Right after the selected key's opening quote.
-			out := make([]byte, 0, len(jsonBytes)+len(cpaKey)-oldKeyLen)
-			out = append(out, jsonBytes[:keyPos]...)
-			out = append(out, cpaKey...)
-			out = append(out, jsonBytes[keyPos+oldKeyLen:]...)
-			return out, true
-		}
 	}
 
 	doc := ojson.NewDoc(jsonBytes)

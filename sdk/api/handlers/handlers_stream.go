@@ -204,7 +204,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	if !execOptions.InternalSource {
 		reporter = helps.NewUsageReporter(execCtx, executorPluginID, modelName, nil)
 		reporter.ApplyPluginExecutorAttribution(executorPluginID, nil)
-		reporter.SetTranslatedReasoningEffort(req.Payload, entryProtocol)
+		reporter.SetRequestedReasoningEffort(req.Payload, entryProtocol)
 		reporter.StartResponseTTFT()
 	}
 	var (
