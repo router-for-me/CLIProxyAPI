@@ -104,6 +104,28 @@ func assertJSONEqual(t *testing.T, name, got, want string) {
 
 const signedUploadURL = "https://acct.blob.core.windows.net/files/file_abc?sig=secret-signature"
 
+func TestFinalizeWaitsForUpstream(t *testing.T) {
+	noSleep(t)
+	previous := nowFunc
+	t.Cleanup(func() { nowFunc = previous })
+	now := time.Unix(0, 0)
+	nowFunc = func() time.Time { return now }
+	tr := &fakeTransport{handle: func(_ recordedRequest, index int) *http.Response {
+		if index == 0 {
+			now = now.Add(time.Minute)
+			return response(200, "application/json", `{"status":"retry"}`)
+		}
+		return response(200, "application/json", `{"status":"success","download_url":"https://example.invalid/video"}`)
+	}}
+	r := newRemote(tr)
+	if err := r.finalize(t.Context(), r.httpClient(), "file_test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.all()) != 2 {
+		t.Fatal("expected retry followed by success")
+	}
+}
+
 func TestUploadCreatesPutsAndFinalizes(t *testing.T) {
 	sleeps := noSleep(t)
 	transport := &fakeTransport{}

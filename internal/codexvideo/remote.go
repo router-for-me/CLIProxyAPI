@@ -58,8 +58,8 @@ const (
 )
 
 var (
-	blobUploadBudget    = 5 * time.Minute
-	finalizeBudget      = 30 * time.Second
+	blobUploadBudget = 5 * time.Minute
+
 	finalizeRetryDelay  = 250 * time.Millisecond
 	blobBackoffBase     = 125 * time.Millisecond
 	nowFunc             = time.Now
@@ -268,7 +268,6 @@ func (r Remote) postBackendJSON(ctx context.Context, client *http.Client, target
 
 func (r Remote) finalize(ctx context.Context, client *http.Client, fileID string, body []byte) error {
 	target := filesURL + "/" + fileID + "/uploaded"
-	started := nowFunc()
 	for {
 		payload, err := r.postBackendJSON(ctx, client, target, body)
 		if err != nil {
@@ -289,9 +288,6 @@ func (r Remote) finalize(ctx context.Context, client *http.Client, fileID string
 			}
 			return nil
 		case "retry":
-			if nowFunc().Sub(started) >= finalizeBudget {
-				return fmt.Errorf("codexvideo: upload for %s is not ready yet", fileID)
-			}
 			if err = sleepContext(ctx, finalizeRetryDelay); err != nil {
 				return err
 			}
