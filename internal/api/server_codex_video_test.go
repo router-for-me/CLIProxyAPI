@@ -21,9 +21,11 @@ type videoRouteExecutor struct {
 	codexSearchCaptureExecutor
 	media    []byte
 	selected string
+	model    string
 }
 
-func (e *videoRouteExecutor) Execute(ctx context.Context, a *auth.Auth, _ core.Request, _ core.Options) (core.Response, error) {
+func (e *videoRouteExecutor) Execute(ctx context.Context, a *auth.Auth, req core.Request, _ core.Options) (core.Response, error) {
+	e.model = req.Model
 	e.selected = a.ID
 	e.media = codexvideo.File(ctx)
 	return core.Response{Payload: []byte(`{"id":"resp_1","object":"response","output":[]}`)}, nil
@@ -91,6 +93,11 @@ func TestVideoFileToResponses(t *testing.T) {
 	prompt := `{"model":"gpt-6.3-astra","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"` + id + `"},{"type":"input_text","text":"What changes?"}]}]}`
 	request("POST", "/v1/responses", other, "application/json", strings.NewReader(prompt), 404)
 	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(prompt), 200)
+	const suffixed = "gpt-6.3-astra(high)"
+	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(strings.Replace(prompt, "gpt-6.3-astra", suffixed, 1)), 200)
+	if exec.model != suffixed {
+		t.Fatalf("lost model suffix: %q", exec.model)
+	}
 	if exec.selected != a.ID {
 		t.Fatalf("video routed to %s", exec.selected)
 	}

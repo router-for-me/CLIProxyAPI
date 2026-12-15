@@ -3,10 +3,12 @@ package openai
 import (
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 )
 
@@ -52,7 +54,8 @@ func (h *OpenAIResponsesAPIHandler) handleVideo(c *gin.Context, body []byte) boo
 		return true
 	}
 	model := ojson.GetBytesNoCopy(body, "model").String()
-	if h.AuthManager == nil || h.AuthManager.HomeEnabled() || !slices.Contains(handlers.RegisteredModelProviders(model, model), "codex") {
+	baseModel := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if h.AuthManager == nil || h.AuthManager.HomeEnabled() || !slices.Contains(handlers.RegisteredModelProviders(model, baseModel), "codex") {
 		reject(http.StatusBadRequest, "Video requires a locally registered Codex OAuth model")
 		return true
 	}
