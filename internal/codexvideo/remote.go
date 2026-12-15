@@ -514,10 +514,10 @@ func (s *mcpSession) setHeaders(header http.Header) {
 
 // close ends the server session; failures are ignored because the frames are already read.
 func (s *mcpSession) close(ctx context.Context) {
-	if s.sessionID == "" {
+	if s.sessionID == "" || ctx.Err() != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodDelete, mcpURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, mcpURL, nil)
 	if err != nil {
 		return
 	}

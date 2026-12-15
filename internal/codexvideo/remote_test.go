@@ -104,6 +104,32 @@ func assertJSONEqual(t *testing.T, name, got, want string) {
 
 const signedUploadURL = "https://acct.blob.core.windows.net/files/file_abc?sig=secret-signature"
 
+type cleanupTransport func(*http.Request) (*http.Response, error)
+
+func (f cleanupTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestSessionClosePropagatesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	called := false
+	r := newRemote(cleanupTransport(func(req *http.Request) (*http.Response, error) {
+		called = true
+		if req.Method != http.MethodDelete {
+			t.Fatalf("unexpected method %s", req.Method)
+		}
+		cancel()
+		if req.Context().Err() != context.Canceled {
+			t.Error("DELETE detached from caller cancellation")
+		}
+		return nil, context.Canceled
+	}))
+	s := mcpSession{client: r.httpClient(), remote: r, sessionID: "fixture"}
+	s.close(ctx)
+	if !called {
+		t.Fatal("missing session DELETE")
+	}
+}
+
 func TestFinalizeWaitsForUpstream(t *testing.T) {
 	noSleep(t)
 	previous := nowFunc
