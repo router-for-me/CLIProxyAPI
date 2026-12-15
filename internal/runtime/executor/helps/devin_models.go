@@ -1,11 +1,49 @@
 package helps
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
+
+// ResolveDevinServiceTier applies the requested tier to an already resolved UID.
+// Resolve effort first so suffix precedence, budgets and clamping stay unchanged.
+func ResolveDevinServiceTier(uid, tier string) (string, error) {
+	tier = strings.ToLower(strings.TrimSpace(tier))
+	if tier == "" || tier == "auto" {
+		return uid, nil
+	}
+	if tier == "fast" {
+		tier = "priority"
+	}
+	if explicit := registry.DevinServiceTier(uid); explicit != "" {
+		if tier == explicit {
+			return uid, nil
+		}
+		return "", fmt.Errorf("service_tier %q conflicts with Devin model %q", tier, uid)
+	}
+	if tier == "default" {
+		return uid, nil
+	}
+	// Never replace an explicitly selected SWE Priority model with Lightning.
+	if tier == "priority" && !strings.HasSuffix(uid, "-priority") {
+		base, effort := registry.SplitDevinModelID(uid)
+		for _, variant := range registry.DevinFastUIDs(base) {
+			if _, level := registry.SplitDevinModelID(variant); level == effort {
+				return variant, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("service_tier %q is not supported for Devin model %q", tier, uid)
+}
+
+// SetDevinUpstreamModel records only the tier encoded by the final wire model.
+func (r *UsageReporter) SetDevinUpstreamModel(uid string) {
+	r.SetUpstreamModel(uid)
+	r.effectiveServiceTier = registry.DevinServiceTier(uid)
+}
 
 // knownDevinSuffixes lists recognized model uid suffixes.
 var knownDevinSuffixes = []string{
@@ -110,7 +148,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 	}
 
 	// 2. If already ends with an exact Devin effort suffix, use directly
-	if HasDevinEffortSuffix(cleanModel) {
+	if !strings.Contains(cleanModel, ":") && HasDevinEffortSuffix(cleanModel) {
 		return cleanModel
 	}
 
@@ -132,9 +170,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 		thinkingLevel = strings.TrimSpace(cleanModel[colonIdx+1:])
 	}
 
-	// 4. Normalize requested effort. Compound "<level>-fast" requests select upstream
-	// fast-mode variants (see step 10); normalization cannot represent them,
-	// so keep the raw level alongside the normalized effort.
+	// 4. Keep the raw level for compound Fast requests after special aliases.
 	rawLevel := strings.ToLower(strings.TrimSpace(thinkingLevel))
 	effort := normalizeDevinThinkingLevel(rawLevel)
 	if effort == "" && budgetTokens > 0 {
@@ -231,7 +267,17 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 		return canonicalBase
 	}
 
-	// 8. Lightning tier: upstream UIDs keep the effort before the suffix
+	// 8. The legacy "(fast)" and "<level>-fast" forms request Fast mode
+	// independently of effort. Parse them before handling Lightning aliases.
+	fast := effort == "fast"
+	if level, compound := strings.CutSuffix(rawLevel, "-fast"); compound {
+		level = strings.TrimSpace(level)
+		if _, ok := thinking.ParseLevelSuffix(level); ok || level == "none" {
+			effort, fast = level, true
+		}
+	}
+
+	// 9. Lightning tier: upstream UIDs keep the effort before the suffix
 	// (swe-2-high-lightning), unlike every other model which appends effort.
 	if strings.HasSuffix(canonicalBase, "-lightning") {
 		stem := strings.TrimSuffix(canonicalBase, "-lightning")
@@ -247,28 +293,23 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 		return stem + "-" + clamped + "-lightning"
 	}
 
-	// 9. If model has no thinking levels defined in catalog, treat as bare model
+	// 10. If model has no thinking levels defined in catalog, treat as bare model
 	if len(allowedLevels) == 0 {
 		return canonicalBase
-	}
-
-	// 10. Fast-mode variants: a strict "<level>-fast" request keeps its level
-	// clamped to the catalog, never to the plain default.
-	if base, isFast := strings.CutSuffix(rawLevel, "-fast"); isFast {
-		if level, ok := thinking.ParseLevelSuffix(strings.TrimSpace(base)); ok {
-			defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
-			clamped := clampEffort(string(level), modelInfo, defaultEffort)
-			return canonicalBase + "-" + clamped + "-fast"
-		}
 	}
 
 	// 11. Model has thinking levels: determine default effort and clamp
 	defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
 	clamped := clampEffort(effort, modelInfo, defaultEffort)
-	if effort == "fast" {
-		return canonicalBase + "-" + clamped + "-fast"
+	uid := canonicalBase + "-" + clamped
+	if fast {
+		if variant, err := ResolveDevinServiceTier(uid, "fast"); err == nil {
+			return variant
+		}
+		// Preserve the original thinking-level hotfix for unlisted Fast variants.
+		return uid + "-fast"
 	}
-	return canonicalBase + "-" + clamped
+	return uid
 }
 
 func selectDefaultDevinEffort(baseModel string, levels []string) string {

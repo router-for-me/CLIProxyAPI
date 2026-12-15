@@ -1652,6 +1652,41 @@ func assertCPAWebSearchCapability(t *testing.T, model map[string]any, want bool,
 	}
 }
 
+func TestCodexClientModelsResponse_DevinServiceTiers(t *testing.T) {
+	for _, tc := range []struct {
+		id              string
+		providers, want []string
+	}{
+		{"devin/swe-2-1", []string{"devin"}, []string{"priority:Fast"}},
+		{"channel/devin/swe-2", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/swe-2-1-priority", []string{"devin"}, nil},
+		{"devin/claude-opus-5-5", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/gpt-5.5", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/swe-2-lightning", []string{"devin"}, nil},
+		{"devin/gemini-4-carbon", []string{"devin"}, nil},
+		{"devin/gpt-5.5", []string{"devin", "codex"}, nil},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			resp := BuildResponse([]map[string]any{{"id": tc.id}}, func(string) []string { return tc.providers }, false)
+			models := resp["models"].([]map[string]any)
+			if len(models) != 1 {
+				t.Fatalf("model count = %d, want 1", len(models))
+			}
+			var got []string
+			for _, tier := range models[0]["service_tiers"].([]any) {
+				fields := tier.(map[string]any)
+				got = append(got, stringModelValue(fields, "id")+":"+stringModelValue(fields, "name"))
+				if stringModelValue(fields, "description") == "" {
+					t.Errorf("incomplete service tier: %v", fields)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("service tiers = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_DevinDisplayName(t *testing.T) {
 	availableModels := []map[string]any{
 		// 1. Template Devin model with explicit display_name

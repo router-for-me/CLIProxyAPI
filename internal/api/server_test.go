@@ -2401,6 +2401,9 @@ func TestModelsWithClientVersion_DevinDisplayName(t *testing.T) {
 	if got, _ := swe2["display_name"].(string); got != "SWE-2 (Devin)" {
 		t.Fatalf("devin/swe-2 display_name = %q, want SWE-2 (Devin)", got)
 	}
+	if tiers, _ := swe2["service_tiers"].([]any); len(tiers) != 1 || !hasCodexServiceTier(tiers, "priority") {
+		t.Fatalf("unexpected SWE-2 tiers: %v", tiers)
+	}
 
 	astra, ok := bySlug["devin/gpt-6-astra"]
 	if !ok {
@@ -2416,6 +2419,31 @@ func TestModelsWithClientVersion_DevinDisplayName(t *testing.T) {
 	}
 	if got, _ := std["display_name"].(string); got != "Standard Model" {
 		t.Fatalf("standard-openai-model display_name = %q, want Standard Model", got)
+	}
+}
+
+func TestHomeDevinServiceTierRoutes(t *testing.T) {
+	entries, err := decodeHomeModels([]byte(`{
+		"devin":[
+			{"id":"alias","name":"devin/swe-2-1"},
+			{"id":"mixed","name":"devin/swe-2-1"},
+			{"id":"different","name":"devin/swe-2-1"},
+			{"id":"different","name":"devin/gpt-6-astra"}
+		],
+		"openai":[{"id":"mixed"}]
+	}`))
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("decodeHomeModels = %v, err = %v", entries, err)
+	}
+	for _, entry := range entries {
+		tiers := formatHomeCodexModel(entry)["service_tiers"].([]any)
+		if entry.id == "alias" {
+			if len(tiers) != 1 || !hasCodexServiceTier(tiers, "priority") {
+				t.Fatalf("missing alias tiers: %v", tiers)
+			}
+		} else if len(tiers) != 0 {
+			t.Fatalf("ambiguous route %q advertised tiers: %v", entry.id, tiers)
+		}
 	}
 }
 
@@ -2448,6 +2476,9 @@ func TestHomeCodexClientModels_DevinDisplayName(t *testing.T) {
 	}
 	if got, _ := bySlug["devin/swe-2"]["display_name"].(string); got != "SWE-2 (Devin)" {
 		t.Fatalf("devin/swe-2 display_name = %q, want SWE-2 (Devin)", got)
+	}
+	if tiers, _ := bySlug["devin/swe-2"]["service_tiers"].([]any); len(tiers) != 1 || !hasCodexServiceTier(tiers, "priority") {
+		t.Fatalf("unexpected Home SWE-2 tiers: %v", tiers)
 	}
 	if got, _ := bySlug["home-regular"]["display_name"].(string); got != "Home Regular" {
 		t.Fatalf("home-regular display_name = %q, want Home Regular", got)

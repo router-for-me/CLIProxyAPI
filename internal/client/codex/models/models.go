@@ -167,7 +167,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
 			}
-			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+			applyCodexClientDevinMetadata(entry, id, metadataID, model, providersForModel)
 			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
 			applyCodexClientOpenAIGrammarToolCapability(entry, id, model, templateFreeform, grammarToolProvidersForModel, clientVersion)
@@ -182,7 +182,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
 		sanitizeCodexClientReasoningMetadata(entry, clientVersion)
 		applyCodexClientVisibilityOverride(entry, id)
-		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+		applyCodexClientDevinMetadata(entry, id, metadataID, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
 		applyCodexClientOpenAIGrammarToolCapability(entry, id, model, false, grammarToolProvidersForModel, clientVersion)
 		result = append(result, entry)
@@ -315,9 +315,25 @@ func applyCodexClientDisplayName(entry map[string]any, model map[string]any) {
 	}
 }
 
-func applyCodexClientDevinDisplayName(entry map[string]any, id string, model map[string]any, providersForModel ProvidersForModelFunc) {
+// DevinServiceTiers builds rich catalog metadata from the same variants used by the executor.
+func DevinServiceTiers(modelID string) []any {
+	base := strings.ReplaceAll(modelID, ".", "-")
+	if len(registry.DevinFastUIDs(base)) == 0 {
+		return []any{}
+	}
+	return []any{map[string]any{"id": "priority", "name": "Fast", "description": "Use Fast mode. Usage may increase."}}
+}
+
+func applyCodexClientDevinMetadata(entry map[string]any, id, metadataID string, model map[string]any, providersForModel ProvidersForModelFunc) {
 	if !isCodexClientDevinModel(id, model, entry, providersForModel) {
 		return
+	}
+	if providersForModel == nil {
+		if tiers, ok := model["service_tiers"].([]any); ok {
+			entry["service_tiers"] = tiers
+		}
+	} else if allCodexClientProvidersAre(codexClientModelProviders(id, providersForModel), "devin") {
+		entry["service_tiers"] = DevinServiceTiers(metadataID)
 	}
 	displayName := stringModelValue(entry, "display_name")
 	if displayName == "" {

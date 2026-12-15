@@ -383,7 +383,7 @@ func TestPayloadBarrierEffectiveServiceTierUsageAfterOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("devin omits unencoded effective service tier", func(t *testing.T) {
+	t.Run("devin reports only the tier encoded by the final UID", func(t *testing.T) {
 		var frames []byte
 		frame := appendDevinFieldBytes(nil, 3, []byte("ok"))
 		frames = append(frames, helps.WrapConnectEnvelope(frame)...)
@@ -401,9 +401,28 @@ func TestPayloadBarrierEffectiveServiceTierUsageAfterOverride(t *testing.T) {
 		}))
 		defer server.Close()
 
-		executor := NewDevinExecutor(cfg)
-		for _, stream := range []bool{false, true} {
-			t.Run(map[bool]string{false: "execute", true: "stream"}[stream], func(t *testing.T) {
+		for _, tc := range []struct {
+			name, requested, override, want string
+			stream                          bool
+		}{
+			{"execute", "auto", "", "", false},
+			{"stream", "auto", "", "", true},
+			{"SWE fast", "fast", "", "priority", true},
+			{"SWE priority", "priority", "", "priority", false},
+			{"independent SWE Priority model", "fast", "swe-2-1-priority", "", false},
+			{"Lightning override", "auto", "swe-2-high-lightning", "priority", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stream := tc.stream
+				executor := NewDevinExecutor(cfg)
+				if tc.override != "" {
+					executor = NewDevinExecutor(&config.Config{Payload: config.PayloadConfig{
+						Override: []config.PayloadRule{{
+							Models: []config.PayloadModelRule{{Name: "*", Protocol: "devin"}},
+							Params: map[string]any{"model": tc.override},
+						}},
+					}})
+				}
 				authID := t.Name()
 				plugin := &captureEffectiveServiceTierPlugin{
 					authID:  authID,
@@ -416,11 +435,19 @@ func TestPayloadBarrierEffectiveServiceTierUsageAfterOverride(t *testing.T) {
 					Provider:   "devin",
 					Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL},
 				}
-				ctx := usage.WithServiceTier(context.Background(), usage.AutoServiceTier)
-				payload := []byte(`{"model":"devin/swe-2","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+				ctx := usage.WithServiceTier(context.Background(), tc.requested)
+				format := sdktranslator.FormatClaude
+				doc := ojson.NewDocString(`{"model":"devin/swe-2","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+				if tc.requested != "auto" {
+					format = sdktranslator.FormatOpenAI
+					if err := doc.Set("service_tier", tc.requested); err != nil {
+						t.Fatal(err)
+					}
+				}
+				payload := doc.Bytes()
 				req := cliproxyexecutor.Request{Model: "devin/swe-2", Payload: payload}
 				opts := cliproxyexecutor.Options{
-					SourceFormat:    sdktranslator.FormatClaude,
+					SourceFormat:    format,
 					OriginalRequest: payload,
 					Stream:          stream,
 				}
@@ -438,8 +465,8 @@ func TestPayloadBarrierEffectiveServiceTierUsageAfterOverride(t *testing.T) {
 					t.Fatalf("Execute error: %v", errExec)
 				}
 				record := <-plugin.records
-				if record.ServiceTier != "auto" || record.EffectiveServiceTier != "" {
-					t.Fatalf("usage tiers = requested:%q effective:%q, want auto/empty", record.ServiceTier, record.EffectiveServiceTier)
+				if record.ServiceTier != tc.requested || record.EffectiveServiceTier != tc.want {
+					t.Fatalf("usage tiers = requested:%q effective:%q, want %q/%q", record.ServiceTier, record.EffectiveServiceTier, tc.requested, tc.want)
 				}
 			})
 		}

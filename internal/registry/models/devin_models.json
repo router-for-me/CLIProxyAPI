@@ -72,6 +72,13 @@
     },
     {
       "id": "claude-fable-5-2",
+      "priority_uids": [
+        "claude-fable-5-2-low-fast",
+        "claude-fable-5-2-medium-fast",
+        "claude-fable-5-2-high-fast",
+        "claude-fable-5-2-xhigh-fast",
+        "claude-fable-5-2-max-fast"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "anthropic",
@@ -97,6 +104,13 @@
     },
     {
       "id": "claude-opus-5-5",
+      "priority_uids": [
+        "claude-opus-5-5-low-fast",
+        "claude-opus-5-5-medium-fast",
+        "claude-opus-5-5-high-fast",
+        "claude-opus-5-5-xhigh-fast",
+        "claude-opus-5-5-max-fast"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "anthropic",
@@ -122,6 +136,13 @@
     },
     {
       "id": "gpt-6-3-astra",
+      "priority_uids": [
+        "gpt-6-3-astra-low-priority",
+        "gpt-6-3-astra-medium-priority",
+        "gpt-6-3-astra-high-priority",
+        "gpt-6-3-astra-xhigh-priority",
+        "gpt-6-3-astra-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -147,6 +168,13 @@
     },
     {
       "id": "gpt-6-2-astra",
+      "priority_uids": [
+        "gpt-6-2-astra-low-priority",
+        "gpt-6-2-astra-medium-priority",
+        "gpt-6-2-astra-high-priority",
+        "gpt-6-2-astra-xhigh-priority",
+        "gpt-6-2-astra-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -172,6 +200,13 @@
     },
     {
       "id": "gpt-6-astra",
+      "priority_uids": [
+        "gpt-6-astra-low-priority",
+        "gpt-6-astra-medium-priority",
+        "gpt-6-astra-high-priority",
+        "gpt-6-astra-xhigh-priority",
+        "gpt-6-astra-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -197,6 +232,14 @@
     },
     {
       "id": "gpt-6-sol",
+      "priority_uids": [
+        "gpt-6-sol-none-priority",
+        "gpt-6-sol-low-priority",
+        "gpt-6-sol-medium-priority",
+        "gpt-6-sol-high-priority",
+        "gpt-6-sol-xhigh-priority",
+        "gpt-6-sol-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -223,6 +266,14 @@
     },
     {
       "id": "gpt-6-luna",
+      "priority_uids": [
+        "gpt-6-luna-none-priority",
+        "gpt-6-luna-low-priority",
+        "gpt-6-luna-medium-priority",
+        "gpt-6-luna-high-priority",
+        "gpt-6-luna-xhigh-priority",
+        "gpt-6-luna-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -416,6 +467,13 @@
     },
     {
       "id": "claude-opus-5",
+      "priority_uids": [
+        "claude-opus-5-low-fast",
+        "claude-opus-5-medium-fast",
+        "claude-opus-5-high-fast",
+        "claude-opus-5-xhigh-fast",
+        "claude-opus-5-max-fast"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "anthropic",
@@ -683,6 +741,14 @@
     },
     {
       "id": "gpt-5-6-sol",
+      "priority_uids": [
+        "gpt-5-6-sol-none-priority",
+        "gpt-5-6-sol-low-priority",
+        "gpt-5-6-sol-medium-priority",
+        "gpt-5-6-sol-high-priority",
+        "gpt-5-6-sol-xhigh-priority",
+        "gpt-5-6-sol-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -709,6 +775,14 @@
     },
     {
       "id": "gpt-5-6-terra",
+      "priority_uids": [
+        "gpt-5-6-terra-none-priority",
+        "gpt-5-6-terra-low-priority",
+        "gpt-5-6-terra-medium-priority",
+        "gpt-5-6-terra-high-priority",
+        "gpt-5-6-terra-xhigh-priority",
+        "gpt-5-6-terra-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -735,6 +809,14 @@
     },
     {
       "id": "gpt-5-6-luna",
+      "priority_uids": [
+        "gpt-5-6-luna-none-priority",
+        "gpt-5-6-luna-low-priority",
+        "gpt-5-6-luna-medium-priority",
+        "gpt-5-6-luna-high-priority",
+        "gpt-5-6-luna-xhigh-priority",
+        "gpt-5-6-luna-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -761,6 +843,13 @@
     },
     {
       "id": "gpt-6-2-sol",
+      "priority_uids": [
+        "gpt-6-2-sol-low-priority",
+        "gpt-6-2-sol-medium-priority",
+        "gpt-6-2-sol-high-priority",
+        "gpt-6-2-sol-xhigh-priority",
+        "gpt-6-2-sol-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -786,6 +875,13 @@
     },
     {
       "id": "gpt-6-1-sol",
+      "priority_uids": [
+        "gpt-6-1-sol-low-priority",
+        "gpt-6-1-sol-medium-priority",
+        "gpt-6-1-sol-high-priority",
+        "gpt-6-1-sol-xhigh-priority",
+        "gpt-6-1-sol-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -811,6 +907,13 @@
     },
     {
       "id": "gpt-6-1-terra",
+      "priority_uids": [
+        "gpt-6-1-terra-low-priority",
+        "gpt-6-1-terra-medium-priority",
+        "gpt-6-1-terra-high-priority",
+        "gpt-6-1-terra-xhigh-priority",
+        "gpt-6-1-terra-max-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -1209,6 +1312,13 @@
     },
     {
       "id": "gpt-5-4",
+      "priority_uids": [
+        "gpt-5-4-none-priority",
+        "gpt-5-4-low-priority",
+        "gpt-5-4-medium-priority",
+        "gpt-5-4-high-priority",
+        "gpt-5-4-xhigh-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -1234,6 +1344,13 @@
     },
     {
       "id": "gpt-5-5",
+      "priority_uids": [
+        "gpt-5-5-none-priority",
+        "gpt-5-5-low-priority",
+        "gpt-5-5-medium-priority",
+        "gpt-5-5-high-priority",
+        "gpt-5-5-xhigh-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
@@ -1259,6 +1376,12 @@
     },
     {
       "id": "gpt-5-4-mini",
+      "priority_uids": [
+        "gpt-5-4-mini-low-priority",
+        "gpt-5-4-mini-medium-priority",
+        "gpt-5-4-mini-high-priority",
+        "gpt-5-4-mini-xhigh-priority"
+      ],
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
