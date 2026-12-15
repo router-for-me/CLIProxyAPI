@@ -108,6 +108,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 		return nil, err
 	}
+	if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+		helps.DropForeignClaudeWebSearchReplayDoc(doc, claudeWebSearchResultCacheCredentialScope(auth))
+	}
 	helps.RestoreClaudeWebSearchResultsContextDoc(ctx, doc, webSearchSessionKey, webSearchTTL)
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
 		rebuildMidSystemMessagesToTopLevelDoc(doc)
@@ -543,6 +546,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			line = e.restoreResponseModel(restoredLine, req.Model)
 			advisorState.ObserveSSELine(line)
+			if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+				helps.RecordClaudeWebSearchOwners(claudeWebSearchResultCacheCredentialScope(auth), line)
+			}
 			helps.RecordClaudeWebSearchResultsContext(ctx, webSearchSessionKey, line, webSearchTTL, webSearchLimit)
 			chunks := sdktranslator.TranslateStream(
 				ctx,
