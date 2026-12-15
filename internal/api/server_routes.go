@@ -45,6 +45,8 @@ const codexAlphaSearchSourceFormat = "codex-alpha-search"
 // It defines the endpoints and associates them with their respective handlers.
 func (s *Server) setupRoutes() {
 	healthzHandler := func(c *gin.Context) {
+		// Advertise API support independently of whether management is enabled.
+		c.Header("X-CPA-Management-API", "8")
 		if c.Request.Method == http.MethodHead {
 			c.Status(http.StatusOK)
 			return
