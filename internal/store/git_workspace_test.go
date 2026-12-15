@@ -399,11 +399,11 @@ func TestGitFastForwardRestoresPrunedParentsOnConfigFailure(t *testing.T) {
 
 	// The config CAS fails after the ordinary checkout updates have run.
 	nativeStoreGit(t, bdir, "rm", leaf)
-	writeSeedTestFile(t, b.ConfigPath(), "port: 8317\n# git-rollback-plaintext\n")
+	writeSeedTestFile(t, b.ConfigPath(), "port: [\n")
 	nativeStoreGit(t, bdir, "add", gitConfigPath)
-	nativeStoreGit(t, bdir, "commit", "-m", "Delete tracked directory and orphan config secret")
+	nativeStoreGit(t, bdir, "commit", "-m", "Delete tracked directory and break config syntax")
 	nativeStoreGit(t, bdir, "push", "origin", "master")
-	if errSync := a.EnsureRepository(); errSync == nil || !strings.Contains(errSync.Error(), "without its identifying setting") {
+	if errSync := a.EnsureRepository(); errSync == nil || !strings.Contains(errSync.Error(), "parse config document 1") {
 		t.Fatalf("fast-forward error = %v, want config CAS rejection", errSync)
 	}
 	after, errAfter := os.Stat(parent)
@@ -543,4 +543,44 @@ func TestGitRejectedPushPreservesStageWithoutBranchChange(t *testing.T) {
 	assertLocalFileContents(t, a.ConfigPath(), "port: 9999\n")
 	assertRemoteTreePath(t, remote, "master", gitConfigPath, false)
 	assertRemoteTreePath(t, remote, "master", "auths/peer.json", true)
+}
+
+func TestSetupGitRemoteRepositoryDisablesAutoMaintenance(t *testing.T) {
+	remoteDir := setupGitRemoteRepository(t, t.TempDir(), "master", testBranchSpec{name: "master", contents: "base\n"})
+
+	remoteRepo, errOpen := git.PlainOpen(remoteDir)
+	if errOpen != nil {
+		t.Fatalf("open bare remote: %v", errOpen)
+	}
+	defer func() {
+		if errClose := remoteRepo.Close(); errClose != nil {
+			t.Errorf("close bare remote: %v", errClose)
+		}
+	}()
+
+	remoteConfig, errConfig := remoteRepo.Config()
+	if errConfig != nil {
+		t.Fatalf("get bare remote config: %v", errConfig)
+	}
+	if got := remoteConfig.Raw.Section("receive").Option("autogc"); got != "false" {
+		t.Fatalf("bare remote receive.autogc = %q, want %q", got, "false")
+	}
+	if got := remoteConfig.Raw.Section("maintenance").Option("auto"); got != "false" {
+		t.Fatalf("bare remote maintenance.auto = %q, want %q", got, "false")
+	}
+
+	gitPath, errLookup := exec.LookPath("git")
+	if errLookup != nil {
+		return
+	}
+	for _, key := range []string{"receive.autogc", "maintenance.auto"} {
+		cmd := exec.Command(gitPath, "-C", remoteDir, "config", "--local", "--bool", "--get", key)
+		out, errRun := cmd.CombinedOutput()
+		if errRun != nil {
+			t.Fatalf("git config --local --bool --get %s: %v\n%s", key, errRun, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "false" {
+			t.Fatalf("native git %s = %q, want %q", key, got, "false")
+		}
+	}
 }

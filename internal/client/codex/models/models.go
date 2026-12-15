@@ -86,8 +86,19 @@ func BuildResponseForClientWithToolCapabilities(availableModels []map[string]any
 // A nil searchToolProvidersForModel uses providersForModel. A nil
 // toolSearchCapabilityForModel keeps Claude routes from advertising search.
 func BuildResponseForClientWithSearchToolRoutes(availableModels []map[string]any, providersForModel, searchToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) map[string]any {
+	grammarProviders := searchToolProvidersForModel
+	if grammarProviders == nil {
+		grammarProviders = providersForModel
+	}
+	return BuildResponseForClientWithRouteCapabilities(availableModels, providersForModel, searchToolProvidersForModel, grammarProviders, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion)
+}
+
+// BuildResponseForClientWithRouteCapabilities lets Home supply independent
+// routing evidence for search tools and Pi native OpenAI grammar tools without
+// altering other provider-dependent catalog fields.
+func BuildResponseForClientWithRouteCapabilities(availableModels []map[string]any, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) map[string]any {
 	return map[string]any{
-		"models": buildCodexClientModelsWithToolCapabilities(availableModels, providersForModel, searchToolProvidersForModel, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion),
+		"models": buildCodexClientModelsWithToolCapabilities(availableModels, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion),
 	}
 }
 
@@ -104,16 +115,19 @@ func MarshalCompact(payload any) ([]byte, error) {
 }
 
 func buildCodexClientModels(models []map[string]any, providersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
-	return buildCodexClientModelsWithToolCapabilities(models, providersForModel, nil, webSearchCapabilityForModel, nil, nil, optimizeMultiAgentV2, clientVersion)
+	return buildCodexClientModelsWithToolCapabilities(models, providersForModel, nil, nil, webSearchCapabilityForModel, nil, nil, optimizeMultiAgentV2, clientVersion)
 }
 
-func buildCodexClientModelsWithToolCapabilities(models []map[string]any, providersForModel, searchToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
+func buildCodexClientModelsWithToolCapabilities(models []map[string]any, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
 	templates, defaultTemplate, errLoadCodexClientModelTemplates := loadCodexClientModelTemplates()
 	if errLoadCodexClientModelTemplates != nil || defaultTemplate == nil {
 		return nil
 	}
 	if searchToolProvidersForModel == nil {
 		searchToolProvidersForModel = providersForModel
+	}
+	if grammarToolProvidersForModel == nil {
+		grammarToolProvidersForModel = providersForModel
 	}
 
 	result := make([]map[string]any, 0, len(models))
@@ -129,14 +143,14 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
 			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
-				filtered := filterCodexInputModalities(inherited)
+				filtered := filterCodexTemplateInputModalities(inherited)
 				entry["input_modalities"] = filtered
 				if !hasImageModality(filtered) {
 					delete(entry, "supports_image_detail_original")
 				}
 			}
 			info := registry.LookupModelInfo(id)
-			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
+			applyCodexClientModelCapabilities(entry, id, metadataID, info, model, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
 			applyCodexClientDescription(entry, model)
 			applyCodexClientBaseInstructions(entry, model)
@@ -154,13 +168,15 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 				entry["multi_agent_version"] = "v2"
 			}
 			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
+			applyCodexClientOpenAIGrammarToolCapability(entry, id, model, templateFreeform, grammarToolProvidersForModel, clientVersion)
 			result = append(result, entry)
 			continue
 		}
 
 		entry := cloneCodexClientModelMap(defaultTemplate)
-		applyCodexClientModelMetadata(entry, id, model, optimizeMultiAgentV2, clientVersion)
+		applyCodexClientModelMetadataWithProviders(entry, id, model, providersForModel, optimizeMultiAgentV2, clientVersion)
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
@@ -168,6 +184,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCodexClientVisibilityOverride(entry, id)
 		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
+		applyCodexClientOpenAIGrammarToolCapability(entry, id, model, false, grammarToolProvidersForModel, clientVersion)
 		result = append(result, entry)
 	}
 
@@ -257,8 +274,9 @@ func loadCodexClientModelTemplatesSnapshot(raw []byte, revision uint64) (map[str
 			if slug == "" {
 				continue
 			}
-			// Decisions support depends on the routes available to the caller.
+			// Route-dependent Pi capability flags must not be supplied by templates.
 			delete(model, "supports_decisions")
+			delete(model, "supports_openai_grammar_tools")
 			templates[slug] = cloneCodexClientModelMap(model)
 			if defaultTemplate == nil || slug == "gpt-5.5" {
 				defaultTemplate = cloneCodexClientModelMap(model)
@@ -397,7 +415,7 @@ func applyCodexClientBaseInstructions(entry map[string]any, model map[string]any
 	}
 }
 
-func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID string, info *registry.ModelInfo, providersForModel ProvidersForModelFunc, clientVersion string) {
+func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID string, info *registry.ModelInfo, model map[string]any, providersForModel ProvidersForModelFunc, clientVersion string) {
 	if info != nil && info.Type == registry.OpenAIImageModelType {
 		entry["visibility"] = "hide"
 		delete(entry, "input_modalities")
@@ -416,21 +434,44 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 	}
 
 	isAlias := metadataID != "" && !strings.EqualFold(id, metadataID)
+	templateBaselineModalities := stringSliceValue(entry["input_modalities"])
 
 	var constrainedModalities []string
 	hasModalitiesConstraint := false
+	hasUndeclaredProvider := false
 	for _, p := range providers {
-		pInfo := registry.LookupModelInfo(id, p)
-		if pInfo == nil && strings.Contains(id, "/") {
-			idx := strings.Index(id, "/")
-			pInfo = registry.LookupModelInfo(strings.TrimSpace(id[idx+1:]), p)
-		}
-		if pInfo == nil {
-			continue
-		}
+		pInfo := lookupProviderDynamicModelInfo(id, p)
 		isCodex := strings.EqualFold(strings.TrimSpace(p), "codex")
-		if (!isCodex && isAlias) || pInfo.ExplicitInputModalities {
-			mods := pInfo.SupportedInputModalities
+		var mods []string
+		hasMods := false
+		if pInfo != nil {
+			switch {
+			case pInfo.ExplicitInputModalities:
+				mods = pInfo.SupportedInputModalities
+				hasMods = true
+			case len(pInfo.SupportedInputModalities) > 0:
+				mods = pInfo.SupportedInputModalities
+				hasMods = true
+			case !isCodex && isAlias:
+				mods = []string{}
+				hasMods = true
+			}
+		}
+		if !hasMods && (pInfo == nil || !pInfo.ExplicitInputModalities) {
+			routeLookupID := id
+			if pInfo != nil {
+				if routeMeta := strings.TrimSpace(pInfo.MetadataModelID); routeMeta != "" {
+					routeLookupID = routeMeta
+				} else if routeID := strings.TrimSpace(pInfo.ID); routeID != "" {
+					routeLookupID = routeID
+				}
+			}
+			if staticInfo := lookupProviderStaticModelInfo(routeLookupID, p); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+				mods = staticInfo.SupportedInputModalities
+				hasMods = true
+			}
+		}
+		if hasMods {
 			if mods == nil {
 				mods = []string{}
 			}
@@ -440,21 +481,38 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 			} else {
 				constrainedModalities = intersectStringSlices(constrainedModalities, mods)
 			}
+		} else {
+			hasUndeclaredProvider = true
 		}
 	}
-	if !hasModalitiesConstraint && info != nil && info.ExplicitInputModalities {
-		mods := info.SupportedInputModalities
-		if mods == nil {
-			mods = []string{}
+	if hasModalitiesConstraint && hasUndeclaredProvider {
+		constrainedModalities = intersectStringSlices(constrainedModalities, templateBaselineModalities)
+	}
+	if !hasModalitiesConstraint && len(providers) == 0 {
+		if modelModalities, okModel := modelInputModalities(model); okModel {
+			constrainedModalities = modelModalities
+			hasModalitiesConstraint = true
+		} else if info != nil && (info.ExplicitInputModalities || len(info.SupportedInputModalities) > 0) {
+			mods := info.SupportedInputModalities
+			if mods == nil {
+				mods = []string{}
+			}
+			constrainedModalities = append([]string(nil), mods...)
+			hasModalitiesConstraint = true
+		} else if metadataID != "" {
+			if staticInfo := registry.LookupStaticModelInfo(metadataID); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+				constrainedModalities = append([]string(nil), staticInfo.SupportedInputModalities...)
+				hasModalitiesConstraint = true
+			}
 		}
-		constrainedModalities = append([]string(nil), mods...)
-		hasModalitiesConstraint = true
 	}
 	if hasModalitiesConstraint {
 		codexModalities := filterCodexInputModalities(constrainedModalities)
 		entry["input_modalities"] = codexModalities
 		if hasImageModality(codexModalities) {
-			entry["supports_image_detail_original"] = true
+			if current, okBool := entry["supports_image_detail_original"].(bool); !okBool || current {
+				entry["supports_image_detail_original"] = true
+			}
 		} else {
 			delete(entry, "supports_image_detail_original")
 		}
@@ -682,6 +740,10 @@ func applyCodexClientSearchToolSupport(entry map[string]any, id string, template
 }
 
 func applyCodexClientModelMetadata(entry map[string]any, id string, model map[string]any, optimizeMultiAgentV2 bool, clientVersion string) {
+	applyCodexClientModelMetadataWithProviders(entry, id, model, nil, optimizeMultiAgentV2, clientVersion)
+}
+
+func applyCodexClientModelMetadataWithProviders(entry map[string]any, id string, model map[string]any, providersForModel ProvidersForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) {
 	info := registry.LookupModelInfo(id)
 
 	displayName := stringModelValue(model, "display_name")
@@ -710,10 +772,12 @@ func applyCodexClientModelMetadata(entry map[string]any, id string, model map[st
 	} else {
 		entry["visibility"] = "list"
 		if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
-			applyCodexClientInputModalitiesMetadata(entry, inherited)
+			applyCodexClientTemplateInputModalitiesMetadata(entry, inherited)
 		}
-		if info != nil {
-			applyCodexClientInputModalitiesMetadata(entry, info.SupportedInputModalities)
+		if modelModalities, okModel := modelInputModalities(model); okModel {
+			applyCodexClientInputModalitiesMetadata(entry, modelModalities)
+		} else if resolved, okResolved := resolveNonTemplateInputModalities(id, info, providersForModel, stringSliceValue(entry["input_modalities"])); okResolved {
+			applyCodexClientInputModalitiesMetadata(entry, resolved)
 		}
 	}
 	applyCodexClientThinkingMetadata(entry, thinkingSupport, clientVersion)
@@ -798,14 +862,142 @@ func isCodexClientImageOrVideoModel(id string) bool {
 	}
 }
 
-func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []string) {
+func modelInputModalities(model map[string]any) ([]string, bool) {
+	if model == nil {
+		return nil, false
+	}
+	raw, exists := model["supportedInputModalities"]
+	if !exists || raw == nil {
+		return nil, false
+	}
+	switch typed := raw.(type) {
+	case []string:
+		return append([]string(nil), typed...), true
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func lookupProviderDynamicModelInfo(id, provider string) *registry.ModelInfo {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return nil
+	}
+	reg := registry.GetGlobalRegistry()
+	if info := reg.GetModelInfo(id, p); info != nil {
+		return info
+	}
+	if idx := strings.Index(id, "/"); idx != -1 {
+		if info := reg.GetModelInfo(strings.TrimSpace(id[idx+1:]), p); info != nil {
+			return info
+		}
+	}
+	return nil
+}
+
+func lookupProviderStaticModelInfo(lookupID, provider string) *registry.ModelInfo {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	lookupID = strings.TrimSpace(lookupID)
+	if p == "" || lookupID == "" {
+		return nil
+	}
+	if info := registry.LookupStaticModelInfoByChannel(lookupID, p); info != nil {
+		return info
+	}
+	if idx := strings.Index(lookupID, "/"); idx != -1 {
+		if info := registry.LookupStaticModelInfoByChannel(strings.TrimSpace(lookupID[idx+1:]), p); info != nil {
+			return info
+		}
+	}
+	return nil
+}
+
+func resolveNonTemplateInputModalities(id string, info *registry.ModelInfo, providersForModel ProvidersForModelFunc, fallbackBaseline []string) ([]string, bool) {
+	if providersForModel != nil {
+		providers := codexClientModelProviders(id, providersForModel)
+		var constrained []string
+		hasConstraint := false
+		hasUndeclaredProvider := false
+		for _, p := range providers {
+			pInfo := lookupProviderDynamicModelInfo(id, p)
+			var mods []string
+			hasMods := false
+			if pInfo != nil && (pInfo.ExplicitInputModalities || len(pInfo.SupportedInputModalities) > 0) {
+				mods = pInfo.SupportedInputModalities
+				hasMods = true
+			} else if pInfo == nil || !pInfo.ExplicitInputModalities {
+				lookupID := id
+				if pInfo != nil {
+					if routeMeta := strings.TrimSpace(pInfo.MetadataModelID); routeMeta != "" {
+						lookupID = routeMeta
+					} else if routeID := strings.TrimSpace(pInfo.ID); routeID != "" {
+						lookupID = routeID
+					}
+				}
+				if staticInfo := lookupProviderStaticModelInfo(lookupID, p); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+					mods = staticInfo.SupportedInputModalities
+					hasMods = true
+				}
+			}
+			if hasMods {
+				if mods == nil {
+					mods = []string{}
+				}
+				if !hasConstraint {
+					constrained = append([]string(nil), mods...)
+					hasConstraint = true
+				} else {
+					constrained = intersectStringSlices(constrained, mods)
+				}
+			} else {
+				hasUndeclaredProvider = true
+			}
+		}
+		if hasConstraint {
+			if hasUndeclaredProvider {
+				constrained = intersectStringSlices(constrained, fallbackBaseline)
+			}
+			return constrained, true
+		}
+		if len(providers) > 0 {
+			return nil, false
+		}
+	}
+	if info != nil && (info.ExplicitInputModalities || len(info.SupportedInputModalities) > 0) {
+		return info.SupportedInputModalities, true
+	}
+	if info != nil && !info.ExplicitInputModalities {
+		lookupID := strings.TrimSpace(info.MetadataModelID)
+		if lookupID == "" {
+			lookupID = id
+		}
+		if staticInfo := registry.LookupStaticModelInfo(lookupID); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+			return staticInfo.SupportedInputModalities, true
+		}
+	}
+	return nil, false
+}
+
+func applyCodexClientTemplateInputModalitiesMetadata(entry map[string]any, modalities []string) {
 	if len(modalities) == 0 {
 		return
 	}
-	codexModalities := filterCodexInputModalities(modalities)
-	if len(codexModalities) == 0 {
-		return
-	}
+	setCodexClientNonTemplateInputModalities(entry, filterCodexTemplateInputModalities(modalities))
+}
+
+func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []string) {
+	setCodexClientNonTemplateInputModalities(entry, filterCodexInputModalities(modalities))
+}
+
+func setCodexClientNonTemplateInputModalities(entry map[string]any, codexModalities []any) {
 	entry["input_modalities"] = codexModalities
 	if hasImageModality(codexModalities) {
 		entry["supports_image_detail_original"] = false
@@ -814,7 +1006,31 @@ func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []
 	}
 }
 
+// filterCodexInputModalities retains input modalities declared in models.json or
+// route configuration that Codex clients recognize.
 func filterCodexInputModalities(modalities []string) []any {
+	if len(modalities) == 0 {
+		return []any{}
+	}
+	codexModalities := make([]any, 0, 3)
+	seen := make(map[string]struct{}, 3)
+	for _, raw := range modalities {
+		switch modality := strings.ToLower(strings.TrimSpace(raw)); modality {
+		case "text", "image", "audio":
+			if _, ok := seen[modality]; ok {
+				continue
+			}
+			seen[modality] = struct{}{}
+			codexModalities = append(codexModalities, modality)
+		}
+	}
+	return codexModalities
+}
+
+// filterCodexTemplateInputModalities restricts template-inherited fallback
+// modalities to text and image so undeclared models never inherit audio from
+// codex_client_models.json templates.
+func filterCodexTemplateInputModalities(modalities []string) []any {
 	if len(modalities) == 0 {
 		return []any{}
 	}

@@ -122,12 +122,12 @@ func TestConfigStreamChecksDuplicateKeysInsideShadowedMappings(t *testing.T) {
 	}
 }
 
-func TestConfigRepairPreservesIdentifiablePlaintextInValidPrefix(t *testing.T) {
+func TestConfigRepairAllowsMatchingTextInValidPrefix(t *testing.T) {
 	const management = "management: {secret-key: " + uploadTestPlaintextSecret + "}\n"
 	const copy = "copy: " + uploadTestPlaintextSecret + "\n"
 	broken := []byte(management + copy + "---\ninvalid: [\n")
-	if err := ValidateConfigSave(broken, []byte(copy)); err == nil {
-		t.Fatal("repair of a later document orphaned plaintext from a valid document")
+	if err := ValidateConfigSave(broken, []byte(copy)); err != nil {
+		t.Fatal(err)
 	}
 	if err := ValidateConfigSave(broken, []byte("port: 8317\n")); err != nil {
 		t.Fatalf("repair removing both the setting and the plaintext copy was rejected: %v", err)
@@ -143,19 +143,13 @@ func TestConfigSaveAndUploadAccountForPlaintextComments(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeUploadTestConfig(t, key+extra)
-			if snapshot, err := PrepareConfigFileForUploadWithOptional(path, false); err == nil || snapshot != nil {
-				t.Fatal("upload preparation accepted plaintext in a comment")
-			}
-			cfg, err := LoadConfig(path)
+			snapshot, err := PrepareConfigFileForUploadWithOptional(path, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			before := readUploadTestConfig(t, path)
-			if errSave := SaveConfigPreserveCommentsUpdateNestedScalar(path, []string{"management", "secret-key"}, cfg.RemoteManagement.SecretKey); errSave == nil {
-				t.Fatal("a scalar save orphaned plaintext in a comment")
-			}
-			if got := readUploadTestConfig(t, path); got != before {
-				t.Fatal("rejected save changed the file")
+			assertUploadTestHashed(t, string(snapshot), "management")
+			if !strings.Contains(string(snapshot), uploadTestPlaintextSecret) {
+				t.Fatal("lost comment")
 			}
 		})
 	}

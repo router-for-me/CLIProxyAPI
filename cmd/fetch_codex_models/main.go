@@ -339,6 +339,11 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			}
 			rawModified = true
 		}
+		if modChanged, errMod := sanitizeBaselineInputModalities(rawDoc, modelRaw, fmt.Sprintf("models.%d.", i)); errMod != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities: %w", baselineModelSlug, errMod)
+		} else if modChanged {
+			rawModified = true
+		}
 	}
 
 	count := len(payload.Models)
@@ -366,6 +371,9 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			if errSet := cloneDoc.Set(reset.path, reset.value); errSet != nil {
 				return nil, 0, fmt.Errorf("failed to set %s %s on cloned model: %w", baselineModelSlug, reset.path, errSet)
 			}
+		}
+		if _, errMod := sanitizeBaselineInputModalities(cloneDoc, templateRaw, ""); errMod != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities on cloned model: %w", baselineModelSlug, errMod)
 		}
 		if errSet := rawDoc.SetRawBytes("models.-1", cloneDoc.Bytes()); errSet != nil {
 			return nil, 0, fmt.Errorf("failed to append %s model: %w", baselineModelSlug, errSet)
@@ -410,6 +418,61 @@ func selectBaselineTemplateModel(models []json.RawMessage) json.RawMessage {
 		}
 	}
 	return best
+}
+
+// sanitizeBaselineInputModalities restricts a baseline model entry's
+// input_modalities to Codex-supported modalities ("text" and "image") and
+// removes supports_image_detail_original when "image" is absent.
+func sanitizeBaselineInputModalities(doc *ojson.Doc, modelRaw json.RawMessage, prefix string) (bool, error) {
+	modsResult := ojson.GetBytesNoCopy(modelRaw, "input_modalities")
+	if !modsResult.IsArray() {
+		return false, nil
+	}
+
+	filtered := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	needsModalitiesUpdate := false
+	hasImage := false
+	modsResult.ForEach(func(_, item ojson.Result) bool {
+		if item.Type != ojson.String {
+			needsModalitiesUpdate = true
+			return true
+		}
+		modality := strings.ToLower(strings.TrimSpace(item.Str))
+		if modality != item.Str {
+			needsModalitiesUpdate = true
+		}
+		switch modality {
+		case "text", "image":
+			if _, dup := seen[modality]; dup {
+				needsModalitiesUpdate = true
+				return true
+			}
+			seen[modality] = struct{}{}
+			filtered = append(filtered, modality)
+			if modality == "image" {
+				hasImage = true
+			}
+		default:
+			needsModalitiesUpdate = true
+		}
+		return true
+	})
+
+	modified := false
+	if needsModalitiesUpdate {
+		if errSet := doc.Set(prefix+"input_modalities", filtered); errSet != nil {
+			return false, errSet
+		}
+		modified = true
+	}
+	if !hasImage && ojson.GetBytesNoCopy(modelRaw, "supports_image_detail_original").Exists() {
+		if errDel := doc.Delete(prefix + "supports_image_detail_original"); errDel != nil {
+			return false, errDel
+		}
+		modified = true
+	}
+	return modified, nil
 }
 
 func hasPriorityServiceTier(modelRaw json.RawMessage) bool {

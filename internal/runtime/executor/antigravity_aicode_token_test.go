@@ -140,8 +140,8 @@ func TestMintAICodeAccessTokenDownscopedFormAndCache(t *testing.T) {
 	wantParams := map[string]string{
 		"grant_type":    "refresh_token",
 		"refresh_token": "rt-a",
-		"client_id":     antigravityClientID,
-		"client_secret": antigravityClientSecret,
+		"client_id":     antigravity.ClientID,
+		"client_secret": antigravity.ClientSecret,
 		"scope":         antigravity.AICodeScope,
 	}
 	for k, want := range wantParams {
