@@ -2354,6 +2354,25 @@ func TestUsageReporterCodexWebsocketClearsStaleSentEffortOnContinuation(t *testi
 	}
 }
 
+func TestUsageReporterRecordsSentReasoningEffortFromFlattenedAICodePayload(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "antigravity", "gemini-3-pro", nil)
+	// AICode/v1alpha wire payload: generationConfig hoisted to the root.
+	reporter.SetTranslatedRequestMetadata([]byte(`{"model":"gemini-3-pro","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`), "antigravity")
+	record := reporter.buildRecordForModel("gemini-3-pro", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffortSent != "high" {
+		t.Fatalf("ReasoningEffortSent = %q, want high from flattened AICode payload", record.ReasoningEffortSent)
+	}
+}
+
+func TestUsageReporterAntigravityCanonicalPayloadStillWinsOverFlattened(t *testing.T) {
+	reporter := NewUsageReporter(context.Background(), "antigravity", "gemini-3-pro", nil)
+	reporter.SetTranslatedRequestMetadata([]byte(`{"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}},"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`), "antigravity")
+	record := reporter.buildRecordForModel("gemini-3-pro", usage.Detail{}, false, usage.Failure{})
+	if record.ReasoningEffortSent != "low" {
+		t.Fatalf("ReasoningEffortSent = %q, want low from canonical request.* payload", record.ReasoningEffortSent)
+	}
+}
+
 func TestUsageReporterLeavesSentReasoningEffortEmptyWithoutThinkingConfig(t *testing.T) {
 	reporter := NewUsageReporter(context.Background(), "openai", "gpt-5.4", nil)
 	reporter.SetTranslatedRequestMetadata([]byte(`{"model":"gpt-5.4","messages":[]}`), "openai")
