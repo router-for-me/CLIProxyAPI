@@ -98,3 +98,31 @@ func TestWindowsPowerCallbacksAndReadiness(t *testing.T) {
 		t.Fatalf("checkWindowsRefreshReadinessWithState(canceledCtx) = %v, want context.Canceled", errCanceled)
 	}
 }
+
+func TestWindowsPowerCallbacksActiveTrafficAllowsStandbyRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 8, 8, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	displayOff := testPowerBroadcastSetting{
+		Header: powerBroadcastSettingHeader{
+			PowerSetting: guidConsoleDisplayState,
+			DataLength:   4,
+		},
+	}
+	binary.LittleEndian.PutUint32(displayOff.Data[:], windowsDisplayStateOff)
+	dispatchWindowsPowerSetting(state, windowsPBTPowerSettingChange, unsafe.Pointer(&displayOff))
+
+	if errDark := checkWindowsRefreshReadinessWithState(context.Background(), state, "Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without traffic = %v, want ErrRefreshDeferred", errDark)
+	}
+
+	now = now.Add(1 * time.Hour)
+	state.recordUpstreamSuccess("claude", now.Add(-5*time.Second), now)
+	now = now.Add(30 * time.Second)
+	if errReady := checkWindowsRefreshReadinessWithState(context.Background(), state, "Claude"); errReady != nil {
+		t.Fatalf("S0 display off with recent Claude traffic = %v, want nil", errReady)
+	}
+	if errCodex := checkWindowsRefreshReadinessWithState(context.Background(), state, "Codex"); !errors.Is(errCodex, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off Codex with Claude-only traffic = %v, want ErrRefreshDeferred", errCodex)
+	}
+}

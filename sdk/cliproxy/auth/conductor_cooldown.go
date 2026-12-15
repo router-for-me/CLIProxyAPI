@@ -20,6 +20,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gorilla/websocket"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -32,6 +33,62 @@ import (
 )
 
 var quotaCooldownDisabled atomic.Bool
+
+var recordWindowsUpstreamSuccess = baseauth.RecordWindowsUpstreamSuccess
+
+func isRemoteUpstreamAuth(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	baseURL := ""
+	if auth.Attributes != nil {
+		baseURL = strings.TrimSpace(auth.Attributes["base_url"])
+	}
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(authMetadataString(auth, "base_url"))
+	}
+	if baseURL == "" {
+		return true
+	}
+	raw := baseURL
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	parsed, errParse := url.Parse(raw)
+	if errParse != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate()) {
+		return false
+	}
+	return true
+}
+
+func recordRemoteUpstreamSuccess(ctx context.Context, auth *Auth, provider string, startedAt, completedAt time.Time) {
+	if startedAt.IsZero() || !cliproxyexecutor.UpstreamAttempted(ctx) || !isRemoteUpstreamAuth(auth) {
+		return
+	}
+	effectiveProvider := strings.TrimSpace(provider)
+	if auth != nil && strings.TrimSpace(auth.Provider) != "" {
+		effectiveProvider = strings.TrimSpace(auth.Provider)
+	}
+	if effectiveProvider == "" {
+		return
+	}
+	if completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	if startedAt.After(completedAt) {
+		return
+	}
+	if recordFn := recordWindowsUpstreamSuccess; recordFn != nil {
+		recordFn(effectiveProvider, startedAt, completedAt)
+	}
+}
 
 var transientErrorCooldownSeconds atomic.Int64
 
@@ -2400,6 +2457,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if authSnapshot != nil && !result.stateOnly && result.Success {
+		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
@@ -3298,6 +3358,9 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.UsageFailure())
 		}
 	} else {
+		if result.Success {
+			recordRemoteUpstreamSuccess(ctx, snapshot, result.Provider, result.startedAt, time.Now())
+		}
 		m.hook.OnResult(ctx, result)
 	}
 	m.publishErrorEvent(result, snapshot)
