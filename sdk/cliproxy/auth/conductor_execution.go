@@ -25,6 +25,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -1915,6 +1916,20 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
+	// Exclude incompatible credentials before scheduling. An API key must not
+	// consume a retry slot or receive a request containing a video.
+	if codexvideo.File(ctx) != nil {
+		if homeMode || len(providers) != 1 || providers[0] != "codex" {
+			return cliproxyexecutor.Response{}, codexvideo.ErrUnsupported
+		}
+		m.mu.RLock()
+		for id, candidate := range m.auths {
+			if candidate.Provider == "codex" && !SupportsCodexVideo(ctx, candidate, opts.Headers) {
+				tried[id] = struct{}{}
+			}
+		}
+		m.mu.RUnlock()
+	}
 	for authID := range requestRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
