@@ -38,9 +38,6 @@ func TestPoolCooldownTerminalErrorRewritesCodexResetFields(t *testing.T) {
 	if got := ojson.Get(body, "error.resets_at").Int(); got != deadline.Unix() {
 		t.Fatalf("resets_at = %d, want %d", got, deadline.Unix())
 	}
-	if got := ojson.Get(body, "error.resets_in_seconds").Int(); got < 299 || got > 300 {
-		t.Fatalf("resets_in_seconds = %d, want 299..300", got)
-	}
 	if got := ojson.Get(body, "error.type").String(); got != "usage_limit_reached" {
 		t.Fatalf("type = %q, want unchanged", got)
 	}

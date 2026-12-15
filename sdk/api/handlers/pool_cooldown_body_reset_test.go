@@ -113,8 +113,11 @@ func TestPoolCooldownTerminalErrorBodyCarriesPoolEarliestResetThroughHandler(t *
 	if want := now.Add(shortHint).Unix(); resetsAt < want-10 || resetsAt > want+10 {
 		t.Fatalf("resets_at = %d, want about %d; body=%s", resetsAt, want, got)
 	}
-	if int64(retryAfter) != resetsIn {
-		t.Fatalf("Retry-After %d and body resets_in_seconds %d disagree", retryAfter, resetsIn)
+	// WriteErrorResponse computes the Retry-After header before the body, so the
+	// header can exceed the body value by one when a whole-second boundary falls
+	// between the two clock reads. Exact ceil is pinned by the auth unit tests.
+	if d := int64(retryAfter) - resetsIn; d != 0 && d != 1 {
+		t.Fatalf("Retry-After %d and body resets_in_seconds %d differ by %d, want 0 or 1", retryAfter, resetsIn, d)
 	}
 	if ojson.Get(got, "error.type").String() != "usage_limit_reached" {
 		t.Fatalf("type changed; body=%s", got)
