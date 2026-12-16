@@ -332,6 +332,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	handedOff = true
 	streamLogger := helps.BindAPIResponseStreamLogger(ctx, e.cfg)
+	if streamLogger != nil {
+		reqCtx = helps.WithAPIResponseStreamLogger(reqCtx, streamLogger)
+	}
 	go func(initialResp *http.Response, initialAttempt int) {
 		defer releaseTurn()
 		resp := initialResp
@@ -564,7 +567,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if errRead != nil {
 						if ctx.Err() == nil && e.matchesRequestScopedStopRule(ctx, auth, nextResp.StatusCode, bodyBytes) {
 							activeHeaders = nextResp.Header.Clone()
-							streamLogger.RecordMetadata(nextResp.StatusCode, nextResp.Header.Clone())
+							streamLogger.RecordMetadata(ctx, nextResp.StatusCode, nextResp.Header.Clone())
 							streamLogger.AppendChunk(bodyBytes)
 							streamErr = e.applyAntigravityUpstreamStopError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, nextReq))
 							stopDeliverySupport()
@@ -578,7 +581,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						if ctx.Err() == nil && !errors.Is(errRead, context.Canceled) && !errors.Is(errRead, context.DeadlineExceeded) && readBlocked {
 							activeHeaders = nextResp.Header.Clone()
-							streamLogger.RecordMetadata(nextResp.StatusCode, nextResp.Header.Clone())
+							streamLogger.RecordMetadata(ctx, nextResp.StatusCode, nextResp.Header.Clone())
 							streamLogger.AppendChunk(bodyBytes)
 							streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, antigravityReadErrFallbackBody(bodyBytes, errRead), antigravityFailedAICodeToken(usingAICode, nextReq))
 							if nextResp.StatusCode == http.StatusUnauthorized {
@@ -716,7 +719,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						continue
 					}
 					activeHeaders = nextResp.Header.Clone()
-					streamLogger.RecordMetadata(nextResp.StatusCode, nextResp.Header.Clone())
+					streamLogger.RecordMetadata(ctx, nextResp.StatusCode, nextResp.Header.Clone())
 					streamLogger.AppendChunk(bodyBytes)
 					streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, nextResp.StatusCode, nextResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, nextReq))
 					streamErr = annotateAntigravityUnauthorizedError(streamErr, nextResp.StatusCode, *auth401Retried, usingAICode, nextResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated)
@@ -726,7 +729,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					return false
 				}
 				activeHeaders = nextResp.Header.Clone()
-				streamLogger.RecordMetadata(nextResp.StatusCode, nextResp.Header.Clone())
+				streamLogger.RecordMetadata(ctx, nextResp.StatusCode, nextResp.Header.Clone())
 				resp = nextResp
 				return true
 			}

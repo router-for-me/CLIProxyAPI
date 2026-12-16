@@ -210,6 +210,7 @@ func TestHandlerFallbackDoesNotPolluteExecutorCapture(t *testing.T) {
 }
 
 type memoryCaptureLogRecord struct {
+	apiRequest  []byte
 	apiResponse []byte
 	errors      []*interfaces.ErrorMessage
 }
@@ -262,15 +263,17 @@ func (l *memoryCaptureRequestLogger) record(rec memoryCaptureLogRecord) {
 	defer l.mu.Unlock()
 	l.records = append(l.records, rec)
 }
-func (l *memoryCaptureRequestLogger) LogRequest(_, _ string, _ map[string][]string, _ []byte, _ int, _ map[string][]string, _, _, _, apiResponse, _ []byte, apiResponseErrors []*interfaces.ErrorMessage, _ string, _, _ time.Time) error {
+func (l *memoryCaptureRequestLogger) LogRequest(_, _ string, _ map[string][]string, _ []byte, _ int, _ map[string][]string, _, _, apiRequest, apiResponse, _ []byte, apiResponseErrors []*interfaces.ErrorMessage, _ string, _, _ time.Time) error {
 	l.record(memoryCaptureLogRecord{
+		apiRequest:  bytes.Clone(apiRequest),
 		apiResponse: bytes.Clone(apiResponse),
 		errors:      append([]*interfaces.ErrorMessage(nil), apiResponseErrors...),
 	})
 	return nil
 }
-func (l *memoryCaptureRequestLogger) LogRequestWithOptions(_, _ string, _ map[string][]string, _ []byte, _ int, _ map[string][]string, _, _, _, apiResponse, _ []byte, apiResponseErrors []*interfaces.ErrorMessage, _ bool, _ string, _, _ time.Time) error {
+func (l *memoryCaptureRequestLogger) LogRequestWithOptions(_, _ string, _ map[string][]string, _ []byte, _ int, _ map[string][]string, _, _, apiRequest, apiResponse, _ []byte, apiResponseErrors []*interfaces.ErrorMessage, _ bool, _ string, _, _ time.Time) error {
 	l.record(memoryCaptureLogRecord{
+		apiRequest:  bytes.Clone(apiRequest),
 		apiResponse: bytes.Clone(apiResponse),
 		errors:      append([]*interfaces.ErrorMessage(nil), apiResponseErrors...),
 	})
@@ -409,5 +412,57 @@ func TestMemoryStreamSnapshotterPublishedByMiddlewareAndIsolatedAcrossGinReuse(t
 
 		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
 		wg.Wait()
+	})
+}
+
+func TestBoundStreamLoggerAdvancesAttemptForWorkerRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: true}}
+
+	t.Run("worker_attempt_recorded_without_gin_context", func(t *testing.T) {
+		logger := &memoryCaptureRequestLogger{}
+		router := gin.New()
+		router.Use(RequestLoggingMiddleware(logger))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			ctx := context.WithValue(c.Request.Context(), "gin", c)
+			helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{URL: "https://api.example.invalid/attempt1", Method: http.MethodPost, Body: []byte("attempt-1-body")})
+			helps.RecordAPIResponseMetadata(ctx, cfg, http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}})
+			streamLogger := helps.BindAPIResponseStreamLogger(ctx, cfg)
+			workerCtx := helps.WithAPIResponseStreamLogger(ctx, streamLogger)
+			// A stream worker starts a fallback or continuation upstream attempt.
+			helps.RecordAPIRequest(workerCtx, cfg, helps.UpstreamRequestLog{URL: "https://api.example.invalid/attempt2", Method: http.MethodPost, Body: []byte("attempt-2-body")})
+			streamLogger.RecordMetadata(workerCtx, http.StatusAccepted, http.Header{"Content-Type": []string{"application/json"}})
+			streamLogger.AppendChunk([]byte(`data: {"attempt":2}`))
+			c.Data(http.StatusOK, "text/event-stream", []byte("data: done\n\n"))
+		})
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+
+		logger.mu.Lock()
+		defer logger.mu.Unlock()
+		if len(logger.records) != 1 {
+			t.Fatalf("logged records = %d, want 1", len(logger.records))
+		}
+		apiRequest := string(logger.records[0].apiRequest)
+		if !strings.Contains(apiRequest, "attempt-1-body") || !strings.Contains(apiRequest, "attempt-2-body") {
+			t.Fatalf("api request missing an attempt:\n%s", apiRequest)
+		}
+		apiResponse := string(logger.records[0].apiResponse)
+		for _, want := range []string{"=== API RESPONSE 1 ===", "=== API RESPONSE 2 ===", "Status: 202", `data: {"attempt":2}`} {
+			if !strings.Contains(apiResponse, want) {
+				t.Fatalf("api response missing %q:\n%s", want, apiResponse)
+			}
+		}
+	})
+
+	t.Run("response_headers_updated_without_logger", func(t *testing.T) {
+		ctx := logging.WithResponseHeadersHolder(context.Background())
+		streamLogger := helps.BindAPIResponseStreamLogger(ctx, &config.Config{CommercialMode: true})
+		if streamLogger != nil {
+			t.Fatal("expected nil stream logger in commercial mode")
+		}
+		streamLogger.RecordMetadata(ctx, http.StatusAccepted, http.Header{"X-Upstream": []string{"reconnected"}})
+		if got := logging.GetResponseHeaders(ctx).Get("X-Upstream"); got != "reconnected" {
+			t.Fatalf("response header holder = %q, want reconnected", got)
+		}
 	})
 }
