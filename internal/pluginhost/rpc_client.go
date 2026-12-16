@@ -203,6 +203,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	}
 	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
 		plugin.Capabilities.SessionBindingAdvisor = adapter
+		if schemaVersion >= pluginabi.SchemaVersionSessionBindingOutcomeObserver && resp.Capabilities.SessionBindingOutcomeObserver {
+			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
+		}
 		if resp.Capabilities.SchedulerPickCancel {
 			adapter.schedulerPickCancel = true
 			plugin.Capabilities.SchedulerPickCancel = true
@@ -681,6 +684,11 @@ func (a *rpcPluginAdapter) Pick(ctx context.Context, req pluginapi.SchedulerPick
 		}
 	}
 	return resp, errCall
+}
+
+func (a *rpcPluginAdapter) OnSessionBindingOutcome(ctx context.Context, outcome pluginapi.SessionBindingOutcome) error {
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingOutcome, outcome)
+	return errCall
 }
 
 func (a *rpcPluginAdapter) Continuity(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, error) {

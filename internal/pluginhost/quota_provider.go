@@ -27,9 +27,7 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 		plugin:   plugin,
 		priority: priority,
 	}
-	records := append(h.activeRecords(), record)
-	h.mu.Lock()
-	h.loaded[id] = &loadedPlugin{
+	record.loaded = &loadedPlugin{
 		id:         id,
 		name:       plugin.Metadata.Name,
 		path:       record.path,
@@ -37,6 +35,9 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 		plugin:     plugin,
 		registered: true,
 	}
+	records := append(h.activeRecords(), record)
+	h.mu.Lock()
+	h.loaded[id] = record.loaded
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()

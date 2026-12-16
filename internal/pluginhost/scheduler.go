@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -75,30 +76,37 @@ func (h *Host) HasSessionBindingAdvisor() bool {
 // AdviseSessionBinding asks active session-binding advisor plugins for a preferred candidate ID
 // when native session affinity creates or replaces a binding.
 func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	resp, _, err := h.AdviseSessionBindingWithOutcome(ctx, req)
+	return resp, resp.Handled, err
+}
+
+// AdviseSessionBindingWithOutcome returns an optional one-shot reporter for the
+// advisor that supplied the valid recommendation. Only a binding decision calls it.
+func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, func(result, selectionID string), error) {
 	if ctx != nil {
 		if errCtx := ctx.Err(); errCtx != nil {
-			return pluginapi.SchedulerPickResponse{}, false, errCtx
+			return pluginapi.SchedulerPickResponse{}, nil, errCtx
 		}
 	}
 	records := h.sessionBindingAdvisorRecords()
 	if len(records) == 0 || len(req.Candidates) <= 1 {
-		return pluginapi.SchedulerPickResponse{}, false, nil
+		return pluginapi.SchedulerPickResponse{}, nil, nil
 	}
 
 	advisoryReq := sanitizeSessionBindingAdvisorRequest(req)
 	if len(advisoryReq.Candidates) <= 1 {
-		return pluginapi.SchedulerPickResponse{}, false, nil
+		return pluginapi.SchedulerPickResponse{}, nil, nil
 	}
 
 	advisorCtx := detachSessionBindingAdvisorContext(ctx)
 
 	for _, record := range records {
 		if errCtx := advisorCtx.Err(); errCtx != nil {
-			return pluginapi.SchedulerPickResponse{}, false, errCtx
+			return pluginapi.SchedulerPickResponse{}, nil, errCtx
 		}
-		resp, subReq, called, errAdvise := h.adviseFromSessionBindingRecord(advisorCtx, record, advisoryReq)
+		resp, winner, called, errAdvise := h.adviseFromSessionBindingRecord(advisorCtx, record, advisoryReq)
 		if errCtx := advisorCtx.Err(); errCtx != nil {
-			return pluginapi.SchedulerPickResponse{}, false, errCtx
+			return pluginapi.SchedulerPickResponse{}, nil, errCtx
 		}
 		if errAdvise != nil {
 			continue
@@ -106,14 +114,83 @@ func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.Scheduler
 		if !called || !resp.Handled {
 			continue
 		}
-		normalized, valid, reason := normalizeSessionBindingAdvisorResponse(resp, subReq)
+		normalized, valid, reason := normalizeSessionBindingAdvisorResponse(resp, advisoryReq)
 		if !valid {
 			log.WithField("plugin_id", record.id).Warnf("pluginhost: session binding advisor returned invalid response: %s", reason)
 			continue
 		}
-		return normalized, true, nil
+		return normalized, h.bindingOutcomeReporter(winner, advisoryReq.Candidates, normalized.AuthID), nil
 	}
-	return pluginapi.SchedulerPickResponse{}, false, nil
+	return pluginapi.SchedulerPickResponse{}, nil, nil
+}
+
+func (h *Host) bindingOutcomeReporter(record capabilityRecord, candidates []pluginapi.SchedulerAuthCandidate, authID string) func(string, string) {
+	if record.plugin.Capabilities.SessionBindingOutcomeObserver == nil {
+		return nil
+	}
+	var provider string
+	for _, candidate := range candidates {
+		if candidate.ID == authID {
+			provider = candidate.Provider
+			break
+		}
+	}
+	var reported atomic.Bool
+	return func(result, selectionID string) {
+		if reported.Swap(true) {
+			return
+		}
+		// Never queue behind a slow observer or wait on the host lock during selection.
+		select {
+		case h.bindingOutcomeSlots <- struct{}{}:
+			go h.notifyBindingOutcome(record, pluginapi.SessionBindingOutcome{Provider: provider, Result: result, SelectionID: selectionID})
+		default:
+		}
+	}
+}
+
+type bindingOutcomeCall struct {
+	pluginID string
+	cancel   context.CancelFunc
+}
+
+func (h *Host) cancelBindingOutcomesLocked(pluginID string) {
+	for call := range h.bindingOutcomes {
+		if pluginID == "" || call.pluginID == pluginID {
+			call.cancel()
+		}
+	}
+}
+
+func (h *Host) notifyBindingOutcome(record capabilityRecord, outcome pluginapi.SessionBindingOutcome) {
+	// A guarded native call may outlive cancellation during reload.
+	ctx, finish := withPluginCallFinish(context.Background(), func() { <-h.bindingOutcomeSlots })
+	defer finish()
+	h.mu.Lock()
+	_, fused := h.fused[record.id]
+	reload := h.schedulerReloads[record.id]
+	if fused || (reload != nil && reload.reloading) || !h.recordCurrentLocked(record) || h.loaded[record.id] != record.loaded {
+		h.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	call := &bindingOutcomeCall{pluginID: record.id, cancel: cancel}
+	h.bindingOutcomes[call] = struct{}{}
+	h.mu.Unlock()
+
+	defer func() {
+		cancel()
+		h.mu.Lock()
+		delete(h.bindingOutcomes, call)
+		h.mu.Unlock()
+		// An observer failure must not fuse the advisor or change future routing.
+		if recover() != nil {
+			log.WithField("plugin_id", record.id).Warn("pluginhost: session binding outcome observer panicked")
+		}
+	}()
+	if err := record.plugin.Capabilities.SessionBindingOutcomeObserver.OnSessionBindingOutcome(ctx, outcome); err != nil {
+		log.WithField("plugin_id", record.id).Debug("pluginhost: session binding outcome notification failed")
+	}
 }
 
 func (h *Host) SchedulerWantsAcrossPriorities() bool {
@@ -410,18 +487,18 @@ func (h *Host) sessionBindingAdvisorRecords() []capabilityRecord {
 	return out
 }
 
-func (h *Host) adviseFromSessionBindingRecord(ctx context.Context, record capabilityRecord, advisoryReq pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, pluginapi.SchedulerPickRequest, bool, error) {
+func (h *Host) adviseFromSessionBindingRecord(ctx context.Context, record capabilityRecord, advisoryReq pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, capabilityRecord, bool, error) {
 	currentRecord := record
 	if reloading, _, _ := h.schedulerReloadSnapshot(currentRecord.id); reloading {
 		if !h.waitForSchedulerReload(ctx, currentRecord.id) {
 			if ctx != nil && ctx.Err() != nil {
-				return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, true, ctx.Err()
+				return pluginapi.SchedulerPickResponse{}, capabilityRecord{}, true, ctx.Err()
 			}
-			return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, false, nil
+			return pluginapi.SchedulerPickResponse{}, capabilityRecord{}, false, nil
 		}
 		refreshed, okRefreshed := h.sessionBindingAdvisorRecordByID(currentRecord.id)
 		if !okRefreshed {
-			return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, false, nil
+			return pluginapi.SchedulerPickResponse{}, capabilityRecord{}, false, nil
 		}
 		currentRecord = refreshed
 	}
@@ -429,23 +506,23 @@ func (h *Host) adviseFromSessionBindingRecord(ctx context.Context, record capabi
 	_, genBefore, _ := h.schedulerReloadSnapshot(currentRecord.id)
 	subReq := cloneSessionBindingAdvisorRequest(advisoryReq)
 	resp, called, errAdvise := h.callSessionBindingAdvisor(ctx, currentRecord, subReq)
-	if !h.shouldRetrySessionBindingAdvisorAfterReload(ctx, currentRecord, genBefore, resp, called, errAdvise, subReq) {
-		return resp, subReq, called, errAdvise
+	if !h.shouldRetrySessionBindingAdvisorAfterReload(ctx, currentRecord, genBefore, resp, called, errAdvise, advisoryReq) {
+		return resp, currentRecord, called, errAdvise
 	}
 
 	if !h.waitForSchedulerReload(ctx, currentRecord.id) {
 		if ctx != nil && ctx.Err() != nil {
-			return pluginapi.SchedulerPickResponse{}, subReq, true, ctx.Err()
+			return pluginapi.SchedulerPickResponse{}, capabilityRecord{}, true, ctx.Err()
 		}
-		return resp, subReq, called, errAdvise
+		return resp, currentRecord, called, errAdvise
 	}
 	refreshed, okRefreshed := h.sessionBindingAdvisorRecordByID(currentRecord.id)
 	if !okRefreshed {
-		return pluginapi.SchedulerPickResponse{}, subReq, false, nil
+		return pluginapi.SchedulerPickResponse{}, capabilityRecord{}, false, nil
 	}
 	retrySubReq := cloneSessionBindingAdvisorRequest(advisoryReq)
 	retryResp, retryCalled, errRetry := h.callSessionBindingAdvisor(ctx, refreshed, retrySubReq)
-	return retryResp, retrySubReq, retryCalled, errRetry
+	return retryResp, refreshed, retryCalled, errRetry
 }
 
 func (h *Host) shouldRetrySessionBindingAdvisorAfterReload(ctx context.Context, record capabilityRecord, genBefore uint64, resp pluginapi.SchedulerPickResponse, called bool, errAdvise error, subReq pluginapi.SchedulerPickRequest) bool {

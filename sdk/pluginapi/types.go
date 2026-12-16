@@ -114,6 +114,9 @@ type Capabilities struct {
 	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
 	// and receives only eligible candidate IDs, providers, and priorities across tiers.
 	SessionBindingAdvisor Scheduler
+	// SessionBindingOutcomeObserver opts into best-effort notifications about this
+	// plugin's own session binding advice. Requires SessionBindingAdvisor (schema v15+).
+	SessionBindingOutcomeObserver SessionBindingOutcomeObserver
 	// ModelRouter routes matching requests to a plugin executor, the router's own executor,
 	// or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouter ModelRouter
@@ -607,6 +610,32 @@ const (
 // Scheduler chooses an auth candidate before the built-in scheduler runs.
 type Scheduler interface {
 	Pick(context.Context, SchedulerPickRequest) (SchedulerPickResponse, error)
+}
+
+// SessionBindingOutcomeObserver observes binding decisions after selection.
+// Errors cannot change the decision.
+type SessionBindingOutcomeObserver interface {
+	OnSessionBindingOutcome(context.Context, SessionBindingOutcome) error
+}
+
+const (
+	// SessionBindingApplied means the host bound the advised candidate.
+	SessionBindingApplied = "applied"
+	// SessionBindingSuperseded means the host adopted a concurrent binding, even to the same candidate.
+	SessionBindingSuperseded = "superseded"
+	// SessionBindingUnbound means this pick neither committed nor adopted a binding.
+	SessionBindingUnbound = "unbound"
+)
+
+// SessionBindingOutcome reports the binding decision, independently of upstream success.
+// Delivery is best effort. Events may arrive after usage or be dropped on reload or overload.
+type SessionBindingOutcome struct {
+	// Provider identifies the recommended candidate's provider, even if another binding won.
+	Provider string `json:"provider"`
+	// Result is SessionBindingApplied, SessionBindingSuperseded or SessionBindingUnbound.
+	Result string `json:"result"`
+	// SelectionID matches UsageRecord.SelectionID when the pick returned an auth.
+	SelectionID string `json:"selection_id,omitempty"`
 }
 
 // ModelRouter routes matching requests to a plugin executor, the router's own executor,

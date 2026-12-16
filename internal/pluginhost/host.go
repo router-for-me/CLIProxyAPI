@@ -21,7 +21,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const defaultSchedulerReloadWaitTimeout = 10 * time.Second
+const (
+	defaultSchedulerReloadWaitTimeout = 10 * time.Second
+	maxConcurrentBindingOutcomes      = 16
+)
 
 type schedulerReloadState struct {
 	reloading  bool
@@ -108,6 +111,8 @@ type Host struct {
 	modelStreams               *modelStreamBridge
 	callbackContexts           *callbackContextRegistry
 	usageStates                map[string]*pluginUsageState
+	bindingOutcomeSlots        chan struct{}
+	bindingOutcomes            map[*bindingOutcomeCall]struct{}
 	schedulerReloads           map[string]*schedulerReloadState
 	schedulerReloadWaitTimeout time.Duration
 	maxPendingUsageRecords     int
@@ -155,6 +160,8 @@ func New() *Host {
 		modelStreams:               newModelStreamBridge(),
 		callbackContexts:           newCallbackContextRegistry(),
 		usageStates:                make(map[string]*pluginUsageState),
+		bindingOutcomeSlots:        make(chan struct{}, maxConcurrentBindingOutcomes),
+		bindingOutcomes:            make(map[*bindingOutcomeCall]struct{}),
 		schedulerReloads:           make(map[string]*schedulerReloadState),
 		schedulerReloadWaitTimeout: defaultSchedulerReloadWaitTimeout,
 	}
@@ -794,6 +801,7 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
 		h.mu.Unlock()
 		return false
 	}
+	h.cancelBindingOutcomesLocked(id)
 	delete(h.loaded, id)
 	delete(h.retired, id)
 	delete(h.fused, id)
@@ -936,6 +944,7 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 			})
 		}
 	}
+	h.cancelBindingOutcomesLocked("")
 	h.loaded = make(map[string]*loadedPlugin)
 	h.retired = make(map[string][]*loadedPlugin)
 	h.modelClientIDs = make(map[string]struct{})
@@ -1552,6 +1561,7 @@ func (h *Host) beginSchedulerReload(pluginID string) {
 		h.schedulerReloads[pluginID] = state
 	}
 	if !state.reloading {
+		h.cancelBindingOutcomesLocked(pluginID)
 		state.reloading = true
 		state.generation++
 		state.done = make(chan struct{})

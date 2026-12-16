@@ -55,7 +55,9 @@ const (
 	// capabilities.session_binding_advisor, reusing the scheduler.pick RPC transport
 	// with minimal cross-priority candidate context while keeping host.affinity.lookup
 	// enabled when no full scheduler is active.
-	SchemaVersion uint32 = 14
+	// Version 15 lets session binding advisors opt into session_binding.outcome
+	// notifications via capabilities.session_binding_outcome_observer.
+	SchemaVersion uint32 = 15
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -100,6 +102,9 @@ const (
 	// may opt into advising native session affinity new/replacement bindings via
 	// capabilities.session_binding_advisor while reusing the scheduler.pick RPC transport.
 	SchemaVersionSessionBindingAdvisor uint32 = 14
+	// SchemaVersionSessionBindingOutcomeObserver is the first schema version that
+	// supports reporting the host's decision to a session binding advisor.
+	SchemaVersionSessionBindingOutcomeObserver uint32 = 15
 )
 
 const (
@@ -125,6 +130,8 @@ const (
 	MethodSchedulerPick = "scheduler.pick"
 	// MethodSchedulerPickCancel notifies a scheduler plugin that an in-flight scheduler.pick request was canceled.
 	MethodSchedulerPickCancel = "scheduler.pick.cancel"
+	// MethodSessionBindingOutcome reports a binding decision to the advising plugin.
+	MethodSessionBindingOutcome = "session_binding.outcome"
 	// MethodSchedulerContinuity asks a scheduler plugin whether a request should proceed, wait, or disable continuity.
 	MethodSchedulerContinuity = "scheduler.continuity"
 	// MethodModelRoute asks a router plugin to select a plugin executor for a matching request.
