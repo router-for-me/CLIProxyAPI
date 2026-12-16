@@ -36,6 +36,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -7987,12 +7988,13 @@ func TestResponsesWebsocketKeepAliveCancelsOnPingFailure(t *testing.T) {
 }
 
 type revocableWebsocketAccessProvider struct {
-	revoked      atomic.Bool
-	rotated      atomic.Bool
-	deniedModel  string
-	mu           sync.Mutex
-	seenRequests []*http.Request
-	seenBodies   [][]byte
+	nativeKeyUsage bool
+	revoked        atomic.Bool
+	rotated        atomic.Bool
+	deniedModel    string
+	mu             sync.Mutex
+	seenRequests   []*http.Request
+	seenBodies     [][]byte
 }
 
 func (*revocableWebsocketAccessProvider) Identifier() string { return "revocable-ws" }
@@ -8023,7 +8025,26 @@ func (p *revocableWebsocketAccessProvider) Authenticate(_ context.Context, r *ht
 	if p.rotated.Load() {
 		principal = "key-2"
 	}
-	return &sdkaccess.Result{Principal: principal, Provider: p.Identifier()}, nil
+	return &sdkaccess.Result{Principal: principal, Provider: p.Identifier(), NativeKeyUsage: p.nativeKeyUsage}, nil
+}
+
+func TestResponsesWebsocketTurnRefreshesNativeKeyUsage(t *testing.T) {
+	provider := &revocableWebsocketAccessProvider{}
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	h.AccessManager = sdkaccess.NewManager()
+	h.AccessManager.SetProviders([]sdkaccess.Provider{provider})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	c.Request.Header.Set("Authorization", "Bearer key-1")
+	for _, want := range []bool{true, false} {
+		provider.nativeKeyUsage = want
+		if _, errAuth := h.authenticateResponsesWebsocketTurn(c, c.Request, nil, "", true); errAuth != nil {
+			t.Fatal(errAuth.Error)
+		}
+		if got, ok := usage.IsNativeKeyFromContext(c.Request.Context()); !ok || got != want || c.GetString("accessProvider") != provider.Identifier() {
+			t.Fatalf("native usage = %v, %v, want %v with original provider", got, ok, want)
+		}
+	}
 }
 
 func TestResponsesWebsocketDuplexTurnAuthLeavesContextIdentity(t *testing.T) {
