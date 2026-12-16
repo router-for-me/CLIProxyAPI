@@ -86,7 +86,7 @@ func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, heade
 		return false
 	}
 	compatMode := len(isCompat) > 0 && isCompat[0]
-	optimizeEnabled := compatMode || (cfg != nil && cfg.Client.Codex.OptimizeMultiAgentV2 && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers)))
+	optimizeEnabled := compatMode || (cfg != nil && cfg.Client.Codex.OptimizeMultiAgentV2 && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers), cfg.Client.Codex.ExtraUserAgents))
 	if !compatMode && !optimizeEnabled {
 		return false
 	}
@@ -142,12 +142,12 @@ func TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx context.Context, headers 
 
 // PrepareCodexMultiAgentV2Tools prepares collaboration tool definitions at the
 // Responses API boundary without changing the collaboration namespace.
-func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, payload []byte, enabled, homeEnabled bool) ([]byte, bool) {
+func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, payload []byte, enabled, homeEnabled bool, extraUserAgents ...string) ([]byte, bool) {
 	if len(payload) == 0 {
-		return payload, codexMultiAgentV2ClientEnabled(ctx, headers, enabled)
+		return payload, codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...)
 	}
 	doc := ojson.NewDoc(payload)
-	changed, prepared := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled)
+	changed, prepared := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
 	if !changed {
 		return payload, prepared
 	}
@@ -156,12 +156,12 @@ func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, pay
 
 // PrepareCodexMultiAgentV2ToolsDoc prepares collaboration tool definitions in doc at the
 // Responses API boundary without changing the collaboration namespace.
-func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool) (bool, bool) {
-	return prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled)
+func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
+	return prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
 }
 
-func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool) (bool, bool) {
-	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled) {
+func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
+	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
 		return false, false
 	}
 	if doc == nil || doc.Len() == 0 {
@@ -217,7 +217,7 @@ func optimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, he
 			changed = true
 		}
 	} else {
-		if toolsChanged, _ := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled); toolsChanged {
+		if toolsChanged, _ := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled, cfg.Client.Codex.ExtraUserAgents...); toolsChanged {
 			changed = true
 		}
 	}
@@ -233,11 +233,11 @@ func optimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, he
 }
 
 func codexMultiAgentV2Enabled(ctx context.Context, headers http.Header, cfg *config.Config) bool {
-	return cfg != nil && codexMultiAgentV2ClientEnabled(ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2)
+	return cfg != nil && codexMultiAgentV2ClientEnabled(ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2, cfg.Client.Codex.ExtraUserAgents...)
 }
 
-func codexMultiAgentV2ClientEnabled(ctx context.Context, headers http.Header, enabled bool) bool {
-	return enabled && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers))
+func codexMultiAgentV2ClientEnabled(ctx context.Context, headers http.Header, enabled bool, extraUserAgents ...string) bool {
+	return enabled && isCodexMultiAgentClient(codexClientUserAgent(ctx, headers), extraUserAgents)
 }
 
 func codexMultiAgentV2ToolsPrepared(ctx context.Context) bool {
@@ -282,17 +282,24 @@ func headerValueCaseInsensitive(headers http.Header, name string) string {
 	return ""
 }
 
-// IsCodexClientUserAgent reports whether a request uses an official Codex client identity.
-func IsCodexClientUserAgent(userAgent string) bool {
+// IsCodexClientUserAgent reports whether a request uses an official Codex client identity
+// or matches any configured extra Codex client User-Agent identifier.
+func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	userAgent = strings.TrimSpace(userAgent)
-	return strings.HasPrefix(userAgent, "Codex Desktop/") ||
+	if strings.HasPrefix(userAgent, "Codex Desktop/") ||
 		strings.HasPrefix(userAgent, "codex-tui/") ||
 		userAgent == "codex_cli_rs" ||
 		strings.HasPrefix(userAgent, "codex_cli_rs/") ||
-		strings.HasPrefix(userAgent, "codex_exec/")
+		strings.HasPrefix(userAgent, "codex_exec/") {
+		return true
+	}
+	return config.MatchCodexExtraUserAgent(userAgent, extraUserAgents)
 }
 
-func isCodexMultiAgentClient(userAgent string) bool {
+func isCodexMultiAgentClient(userAgent string, extraUserAgents ...[]string) bool {
+	if len(extraUserAgents) > 0 && len(extraUserAgents[0]) > 0 {
+		return IsCodexClientUserAgent(userAgent, extraUserAgents[0]...)
+	}
 	return IsCodexClientUserAgent(userAgent)
 }
 

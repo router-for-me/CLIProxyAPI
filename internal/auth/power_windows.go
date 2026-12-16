@@ -193,3 +193,11 @@ func CheckWindowsRefreshReadiness(ctx context.Context, label string) error {
 	initWindowsPowerMonitor()
 	return checkWindowsRefreshReadinessWithState(ctx, defaultWindowsPowerState, label)
 }
+
+// RecordWindowsUpstreamSuccess records a completed provider-scoped remote
+// upstream request on Windows so continuously serving proxy workloads do not
+// starve OAuth refreshes while the display is off in Modern Standby.
+func RecordWindowsUpstreamSuccess(provider string, startedAt, completedAt time.Time) {
+	initWindowsPowerMonitor()
+	defaultWindowsPowerState.recordUpstreamSuccess(provider, startedAt, completedAt)
+}

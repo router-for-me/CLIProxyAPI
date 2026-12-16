@@ -2,6 +2,9 @@
 
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
+> [!WARNING]
+> CLIProxyAPI 计划于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 正式下线 `/v0/management` 下的内置管理 API。请在此之前将对这些接口的调用迁移至 `/v8/management`。**插件自定义的管理接口和插件资源路径不受影响。**
+
 如果您想在您的桌面使用 CLIProxyAPI，我们推荐您使用我们的 [EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) 桌面客户端，该客户端提供了图形化的配置界面、自动更新、系统托盘集成、一键启动/关闭 CLIProxyAPI 服务等功能。
 
 CLIProxyAPI 是一个为 CLI 提供 OpenAI/Gemini/Claude/Codex/Grok 兼容 API 接口的代理服务器。
@@ -103,18 +106,6 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
   </td>
 </tr>
 <tr>
-<td width="180"><a href="https://www.deepsiderapi.com/?utm_source=CLIProxyAPI"><img src="./assets/deepsiderapi.png" alt="DeepSider API" width="150"></a></td>
-<td>一站式接入 GPT、Claude、Gemini、DeepSeek 等领先 AI 模型。我们通过主流供应商的官方渠道接入，不使用共享账号池或逆向工程。相比官方价格，最高可节省 71%。实时追踪用量，计费透明，以更低成本使用 AI。<a href="https://www.deepsiderapi.com/?utm_source=CLIProxyAPI">体验 DeepSider API</a>。</td>
-</tr>
-<tr>
-<td width="180"><a href="https://origincoder.com/"><img src="./assets/origincoder.png" alt="DeepSider API" width="150"></a></td>
-<td><strong><a href="https://origincoder.com">OriginCoder</a>｜低延迟、高稳定、高并发的企业级 AI 网关</strong>，<strong>Claude Max 与 GPT Pro 号池全部自建自营，不降智池价格为官方的 3–4 折，池内降智状态实时公开可查</strong>，支持 <strong>GPT、Claude、Grok、Gemini-4-Carbon、DeepSeek 等国内外主流模型</strong>，可直接用于 <strong>Claude Code、Codex</strong> 等编程工具，支持 <strong>AI 对话、编程辅助、图像生成和视频生成</strong>，海外正规运营，自 <strong>2025 年 8 月运营至今，已服务 1.5 万+ 客户</strong>，费率公开、<strong>无超额费、10 元起充</strong>，后台 <strong>7×24 小时监测、号池冗余、多节点自动切换</strong>，保障高峰期访问稳定，<a href="https://origincoder.com/monitor">服务状态公开可查</a>，<strong>不保存用户会话内容，保护隐私安全</strong>，支持<strong>对公支付与企业开票</strong>，客服 <strong>3 分钟内响应</strong>、技术团队 <strong>24 小时值守</strong>，国内用户可通过<a href="https://cn.origincoder.com">国内加速入口</a>访问。</td>
-</tr>
-<tr>
-<td width="180"><a href="https://visioncoder.cn/"><img src="./assets/visioncoder.svg" alt="VisionCoder" width="150"></a></td>
-<td><strong><a href="https://visioncoder.cn/">VisionCoder</a>｜国内版 OpenRouter，一个 API 接入国内外主流大模型。</strong> 覆盖 <strong>DeepSeek、Qwen、Kimi、GLM、GPT、Claude、Gemini、Grok</strong>，多供应商智能选路、故障自动切换，<strong>失败请求不收费，价格公开、账单可复算</strong>。适配 Claude Code、Codex 等编程工具，支持 <strong><a href="https://visioncoder.cn/me/keys">CC Switch 和 WorkBuddy 一键导入</a></strong>。企业统一采购，按席位下发订阅套餐、收回再分配，支持对公转账与开票。<strong>供应商入驻开放：上架线路，按质量拿流量；月结对公、用量可查，用户侧计费开票交给平台。</strong> 更有 <a href="https://visioncoder.cn/challenge">VibeCoding 挑战赛</a>，每期奖励合计 <strong>2,350 元加油包</strong>，一等奖 <strong>1,000 元加油包</strong>。</td>
-</tr>
-<tr>
 <td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
 <td><strong>10dian-API</strong><br>“用一把钥匙，召唤全世界的 AI～”<br>10dian-API 提供全品类主流 AI 模型与协议的 API 聚合接入，兼容常见客户端，个人开发者、AI 热爱者和团队用户均可低门槛使用。价格透明、低价不复杂；模型真实、倍率透明、不偷换模型；高并发稳定接入，并支持主流 AI 订阅代充。全品类一站式，支持多种充值方式，个人与团队同权，高并发接入门槛更低。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">点击注册</a></td>
 </tr>
@@ -133,6 +124,10 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 </ul>
 👉 领取 100 万免费 Token: <a href="https://subrouter.ai/register?aff=nP93">https://subrouter.ai/register?aff=nP93</a>
 </td>
+</tr>
+<tr>
+<td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
+<td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和图片、语音、视频最新多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，并提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 注册即享 5 折 DeepSeek V4.1 Flash 1214 最新版，首次充值最高还可享 25 美元奖励。</td>
 </tr>
 </tbody>
 </table>
@@ -334,6 +329,10 @@ Claude Code 状态栏，按当前 CPA 实例展示 Codex / Grok / Antigravity / 
 ### [Hyphantria](https://hyphantria.com)
 
 原生 macOS 原理图与 PCB 设计应用，具备 AI 辅助元器件创建、参考设计复用以及联合布局布线优化功能。原生支持 CLIProxyAPI，可将其 AI 辅助功能连接到您的 AI 提供商。
+
+### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
+
+面向 [OpenCode](https://opencode.ai) 的模型自动发现插件（`opencode-models-discovery`），从 CLIProxyAPI 的 `/v1/models` 接口动态发现并注入模型，无需在 `opencode.json` 中手动维护静态 `models` 与 `variants` 配置。内置 `modelInfoFormat: "cliproxyapi"`，结合 `models.dev` 基础能力元数据与 CLIProxyAPI 的 `/v1/models?client_version=...` 目录，自动叠加模型上下文/输出上限及 `supported_reasoning_levels` 推理强度档位。
 
 > [!NOTE]  
 > 如果你开发了基于 CLIProxyAPI 的项目，请提交一个 PR（拉取请求）将其添加到此列表中。

@@ -178,6 +178,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeXAIKeys()
 	cfg.SanitizeMetaKeys()
 	cfg.SanitizeCodexHeaderDefaults()
+	cfg.SanitizeClientCodex()
 	cfg.SanitizeClaudeHeaderDefaults()
 	cfg.SanitizeClaudeKeys()
 	cfg.SanitizeAntigravity()

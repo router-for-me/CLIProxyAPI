@@ -1205,3 +1205,66 @@ func TestConvertOpenAIResponsesRequestToInteractions_ReplaysGeminiThoughtSignatu
 		t.Fatalf("empty summary must be omitted on Google Interactions thought step. Output: %s", string(outEmpty))
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_BareStringAndEmptyAssistantMessage(t *testing.T) {
+	raw := []byte(`{
+		"model": "gemini-4-neon",
+		"previous_response_id": "resp_local_00000000-0000-0000-0000-000000000001",
+		"input": [
+			"list /tmp",
+			{"type": "message", "role": "assistant", "content": []},
+			{"type": "message", "role": "assistant", "content": ""},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+			{"type": "output_text", "text": ""},
+			{"type": "function_call", "call_id": "call_1", "name": "list_dir", "arguments": "{\"path\":\"/tmp\"}"}
+		]
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", raw, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions() error = %v", errConvert)
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.#").Int(); got != 2 {
+		t.Fatalf("input len = %d, want 2 ([user_input, function_call]). Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "user_input" {
+		t.Fatalf("input.0.type = %q, want user_input. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.content.0.text").String(); got != "list /tmp" {
+		t.Fatalf("input.0 text = %q, want list /tmp. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "input.1.type").String(); got != "function_call" {
+		t.Fatalf("input.1.type = %q, want function_call. Output: %s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "previous_interaction_id").Exists() {
+		t.Fatalf("synthetic local previous_response_id must not be forwarded as previous_interaction_id. Output: %s", string(out))
+	}
+}
+
+func TestConvertOpenAIResponsesRequestToInteractions_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "gemini-4-neon",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "lark", "definition": "start: CODE"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", req, false)
+	if errConvert != nil {
+		t.Fatalf("unexpected error: %v", errConvert)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("interactions codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parameters.properties.input.type").String() != "string" {
+		t.Fatalf("interactions codemode parameters = %s", codemode.Get("parameters").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("interactions plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
+}

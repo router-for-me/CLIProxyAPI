@@ -94,8 +94,8 @@ func TestConvertOpenAIRequestToClaude_SystemDoesNotBreakUserTurnAndCacheBoundary
 	}`)
 	out, _ := ConvertOpenAIRequestToClaude("claude-test", inputJSON, false)
 	messages := ojson.GetBytesNoCopy(out, "messages").Array()
-	if len(messages) != 1 {
-		t.Fatalf("message count = %d, want 1. Output: %s", len(messages), string(out))
+	if len(messages) != 2 {
+		t.Fatalf("message count = %d, want 2. Output: %s", len(messages), string(out))
 	}
 	content := messages[0].Get("content").Array()
 	if len(content) != 2 {
@@ -110,8 +110,14 @@ func TestConvertOpenAIRequestToClaude_SystemDoesNotBreakUserTurnAndCacheBoundary
 	if got := content[1].Get("text").String(); got != "second" {
 		t.Fatalf("content[1].text = %q, want second", got)
 	}
-	if got := ojson.GetBytesNoCopy(out, "system.0.text").String(); got != "system rule" {
-		t.Fatalf("system text = %q, want system rule", got)
+	if got := messages[1].Get("role").String(); got != "system" {
+		t.Fatalf("messages[1].role = %q, want system", got)
+	}
+	if got := messages[1].Get("content.0.text").String(); got != "system rule" {
+		t.Fatalf("messages[1] text = %q, want system rule", got)
+	}
+	if ojson.GetBytesNoCopy(out, "system").Exists() {
+		t.Fatalf("top-level system should be absent. Output: %s", string(out))
 	}
 }
 

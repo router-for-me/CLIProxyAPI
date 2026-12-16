@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -38,11 +41,24 @@ type GoogleUltraExecutor struct {
 	cfg           *config.Config
 	tokenURL      string
 	thoughtReplay *helps.GoogleUltraThoughtReplayCache
+	usageCache    *helps.GoogleUltraUsageCache
+	nowFunc       func() time.Time
 }
 
 // NewGoogleUltraExecutor constructs a new Google AI Ultra executor.
 func NewGoogleUltraExecutor(cfg *config.Config) *GoogleUltraExecutor {
-	return &GoogleUltraExecutor{cfg: cfg, thoughtReplay: helps.NewGoogleUltraThoughtReplayCache()}
+	return &GoogleUltraExecutor{
+		cfg:           cfg,
+		thoughtReplay: helps.NewGoogleUltraThoughtReplayCache(),
+		usageCache:    helps.NewGoogleUltraUsageCache(),
+	}
+}
+
+func (e *GoogleUltraExecutor) now() time.Time {
+	if e != nil && e.nowFunc != nil {
+		return e.nowFunc()
+	}
+	return time.Now()
 }
 
 // Identifier returns the provider identifier "google-ultra".
@@ -65,7 +81,7 @@ func (e *GoogleUltraExecutor) PrepareRequest(req *http.Request, auth *cliproxyau
 	if req == nil {
 		return nil
 	}
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -99,7 +115,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return resp, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -156,7 +172,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newGoogleUltraStatusErr(httpResp.StatusCode, httpResp.Header, data)
+		err = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, newGoogleUltraStatusErrAt(httpResp.StatusCode, httpResp.Header, data, e.now()))
 		return resp, err
 	}
 
@@ -164,11 +180,11 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if strings.Contains(strings.ToLower(httpResp.Header.Get("Content-Type")), "text/event-stream") {
 		extracted, errExtract := extractGoogleUltraFinalInteractionFromSSE(data)
 		if errExtract != nil {
-			return resp, errExtract
+			return resp, e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, errExtract)
 		}
 		responsePayload = extracted
 	} else if statusErrResp := checkGoogleUltraInteractionsResponseStatus(responsePayload); statusErrResp != nil {
-		return resp, statusErrResp
+		return resp, e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, statusErrResp)
 	}
 
 	reporter.ObserveResponseModel(responsePayload)
@@ -199,7 +215,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	reporter := helps.NewExecutorUsageReporter(ctx, e, targetName, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	settings, errCfg := googleultra.ResolveClientSettings(e.cfg)
+	settings, errCfg := googleultra.ResolveExecutionSettings(e.cfg)
 	if errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
@@ -253,7 +269,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newGoogleUltraStatusErr(httpResp.StatusCode, httpResp.Header, data)
+		err = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, newGoogleUltraStatusErrAt(httpResp.StatusCode, httpResp.Header, data, e.now()))
 		return nil, err
 	}
 
@@ -301,6 +317,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					streamUsage.Observe(detail, true)
 				}
 				if streamErr := checkGoogleUltraInteractionsStreamError(payload); streamErr != nil {
+					streamErr = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
@@ -415,7 +432,7 @@ func (e *GoogleUltraExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Aut
 // Refresh renews the Google AI Ultra OAuth access token using the credential device-bound DPoP key
 // and persists any rotated DPoP nonce.
 func (e *GoogleUltraExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
-	if _, errCfg := googleultra.ResolveClientSettings(e.cfg); errCfg != nil {
+	if _, errCfg := googleultra.ResolveExecutionSettings(e.cfg); errCfg != nil {
 		return nil, statusErr{code: http.StatusServiceUnavailable, msg: errCfg.Error()}
 	}
 	if refreshed, handled, errHome := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {
@@ -425,101 +442,15 @@ func (e *GoogleUltraExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Au
 		return nil, statusErr{code: http.StatusInternalServerError, msg: "google-ultra executor: auth is nil"}
 	}
 
-	refreshToken := googleUltraRefreshToken(auth)
-	dpopCfg := googleultra.ExtractDPoPConfig(auth.Metadata)
-	if dpopCfg == nil {
-		if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil && ts.DPoP != nil {
-			dpopCfg = ts.DPoP
-		}
-	}
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, googleultra.TokenTimeout)
-	authSvc := googleultra.NewGoogleUltraAuth(e.cfg, httpClient)
-	if strings.TrimSpace(e.tokenURL) != "" {
-		authSvc.SetTokenURL(e.tokenURL)
-	}
-	tokenResp, errRefresh := authSvc.RefreshTokens(ctx, refreshToken, dpopCfg)
-	if errRefresh != nil {
-		return nil, errRefresh
-	}
-
-	updated := auth.Clone()
-	if updated.Metadata == nil {
-		updated.Metadata = make(map[string]any)
-	}
-	now := time.Now()
-	expiredAt := now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	nextRefreshToken := refreshToken
-	if tokenResp.RefreshToken != "" {
-		nextRefreshToken = tokenResp.RefreshToken
-	}
-
-	updated.Metadata["type"] = constant.GoogleUltra
-	updated.Metadata["access_token"] = tokenResp.AccessToken
-	updated.Metadata["refresh_token"] = nextRefreshToken
-	updated.Metadata["expires_in"] = tokenResp.ExpiresIn
-	updated.Metadata["timestamp"] = now.UnixMilli()
-	updated.Metadata["expired"] = expiredAt.Format(time.RFC3339)
-	updated.Metadata["last_refresh"] = now.Format(time.RFC3339)
-	if tokenResp.TokenType != "" {
-		updated.Metadata["token_type"] = tokenResp.TokenType
-	}
-	if tokenResp.Scope != "" {
-		updated.Metadata["scope"] = tokenResp.Scope
-	}
-	var refreshExpiresAt int64
-	if tokenResp.RefreshTokenExpiresIn > 0 {
-		refreshExpiresAt = now.Add(time.Duration(tokenResp.RefreshTokenExpiresIn) * time.Second).UnixMilli()
-		updated.Metadata["refresh_expires_at"] = refreshExpiresAt
-	}
-	nextDPoP := &googleultra.DPoPConfig{
-		JWK:   dpopCfg.JWK,
-		Nonce: strings.TrimSpace(tokenResp.DPoPNonce),
-	}
-	updated.Metadata["dpop"] = googleultra.DPoPToMetadataMap(nextDPoP)
-
-	if prevStorage, ok := updated.Storage.(*googleultra.GoogleUltraTokenStorage); ok && prevStorage != nil {
-		// Clone into a fresh storage instance so auth.Clone() never mutates the caller's snapshot.
-		nextStorage := *prevStorage
-		nextStorage.AccessToken = tokenResp.AccessToken
-		nextStorage.RefreshToken = nextRefreshToken
-		nextStorage.ExpiresIn = tokenResp.ExpiresIn
-		nextStorage.Timestamp = now.UnixMilli()
-		nextStorage.Expired = expiredAt.Format(time.RFC3339)
-		nextStorage.LastRefresh = now.Format(time.RFC3339)
-		if tokenResp.TokenType != "" {
-			nextStorage.TokenType = tokenResp.TokenType
-		}
-		if tokenResp.Scope != "" {
-			nextStorage.Scope = tokenResp.Scope
-		}
-		if refreshExpiresAt > 0 {
-			nextStorage.RefreshExpiresAt = refreshExpiresAt
-		}
-		nextStorage.DPoP = &googleultra.DPoPConfig{
-			JWK: &googleultra.DPoPJWK{
-				Kty: nextDPoP.JWK.Kty,
-				Crv: nextDPoP.JWK.Crv,
-				X:   nextDPoP.JWK.X,
-				Y:   nextDPoP.JWK.Y,
-				D:   nextDPoP.JWK.D,
-			},
-			Nonce: nextDPoP.Nonce,
-		}
-		nextStorage.SetMetadata(updated.Metadata)
-		updated.Storage = &nextStorage
-	}
-
-	updated.LastRefreshedAt = now
-	updated.UpdatedAt = now
-	return updated, nil
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, googleultra.TokenTimeout)
+	return sdkauth.RefreshGoogleUltra(ctx, e.cfg, auth, client, e.tokenURL)
 }
 
 func (e *GoogleUltraExecutor) prepareThoughtReplay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, targetName, endpointURL, accessToken string) *helps.GoogleUltraThoughtReplay {
 	if auth == nil {
 		return nil
 	}
-	credential := googleUltraRefreshToken(auth)
+	credential := sdkauth.GoogleUltraRefreshToken(auth)
 	if credential == "" {
 		credential = accessToken
 	}
@@ -567,7 +498,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 	return doc.Bytes(), nil
 }
 
-func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
+func resolveGoogleUltraBaseURL(auth *cliproxyauth.Auth) string {
 	baseURL := ""
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -582,11 +513,28 @@ func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
 	if baseURL == "" {
 		baseURL = googleultra.DefaultAPIBaseURL
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	return strings.TrimRight(baseURL, "/")
+}
+
+func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
+	baseURL := resolveGoogleUltraBaseURL(auth)
 	if strings.HasSuffix(strings.ToLower(baseURL), "/"+googleultra.DefaultAPIVersion) {
 		return baseURL + "/interactions:createPerUserQuota"
 	}
 	return fmt.Sprintf("%s/%s/interactions:createPerUserQuota", baseURL, googleultra.DefaultAPIVersion)
+}
+
+func resolveGoogleUltraUsageURL(auth *cliproxyauth.Auth) string {
+	baseURL := resolveGoogleUltraBaseURL(auth)
+	lower := strings.ToLower(baseURL)
+	interactionsVersion := "/" + googleultra.DefaultAPIVersion
+	usageVersion := "/" + googleultra.UsageAPIVersion
+	if strings.HasSuffix(lower, interactionsVersion) {
+		baseURL = baseURL[:len(baseURL)-len(interactionsVersion)]
+	} else if strings.HasSuffix(lower, usageVersion) {
+		return baseURL + ":getUsagePerUserQuota"
+	}
+	return fmt.Sprintf("%s%s:getUsagePerUserQuota", baseURL, usageVersion)
 }
 
 func applyGoogleUltraHeaders(req *http.Request, auth *cliproxyauth.Auth, accessToken, clientVersion string, clientHeaders http.Header, stream bool) {
@@ -641,19 +589,29 @@ func googleUltraAccessToken(auth *cliproxyauth.Auth) string {
 	return ""
 }
 
-func googleUltraRefreshToken(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
+// buildGoogleUltraUsageHeaders snapshots immutable static headers for the
+// auxiliary usage probe without reading caller or Gin request context state.
+func buildGoogleUltraUsageHeaders(auth *cliproxyauth.Auth, accessToken, clientVersion string) http.Header {
+	tmpReq := &http.Request{Header: make(http.Header)}
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
 	}
-	if auth.Metadata != nil {
-		if token, ok := auth.Metadata["refresh_token"].(string); ok && strings.TrimSpace(token) != "" {
-			return strings.TrimSpace(token)
-		}
+	util.ApplyCustomHeadersFromAttrs(tmpReq, attrs, http.Header{})
+
+	tmpReq.Header.Del("x-goog-api-key")
+	tmpReq.Header.Del("x-goog-user-project")
+	tmpReq.Header.Del("DPoP")
+	if trimmedToken := strings.TrimSpace(accessToken); trimmedToken != "" {
+		tmpReq.Header.Set("Authorization", "Bearer "+trimmedToken)
+	} else {
+		tmpReq.Header.Del("Authorization")
 	}
-	if ts, ok := auth.Storage.(*googleultra.GoogleUltraTokenStorage); ok && ts != nil {
-		return strings.TrimSpace(ts.RefreshToken)
+	tmpReq.Header.Set("Accept", "application/json")
+	if trimmedVersion := strings.TrimSpace(clientVersion); trimmedVersion != "" {
+		tmpReq.Header.Set("User-Agent", trimmedVersion)
 	}
-	return ""
+	return tmpReq.Header
 }
 
 func googleUltraAuthLogFields(auth *cliproxyauth.Auth) (string, string, string, string) {
@@ -665,15 +623,127 @@ func googleUltraAuthLogFields(auth *cliproxyauth.Auth) (string, string, string, 
 }
 
 func newGoogleUltraStatusErr(statusCode int, headers http.Header, body []byte) statusErr {
-	retryAfter := helps.ParseGoogleRetryAfter(statusCode, headers, body, time.Now())
+	return newGoogleUltraStatusErrAt(statusCode, headers, body, time.Now())
+}
+
+func newGoogleUltraStatusErrAt(statusCode int, headers http.Header, body []byte, now time.Time) statusErr {
+	retryAfter := helps.ParseGoogleRetryAfter(statusCode, headers, body, now)
 	if retryAfter == nil && statusCode == http.StatusTooManyRequests {
 		retryAfter = parseGoogleUltraRefreshesIn(body)
 	}
 	return statusErr{
-		code:       statusCode,
-		msg:        string(body),
-		retryAfter: retryAfter,
+		code:             statusCode,
+		msg:              string(body),
+		retryAfter:       retryAfter,
+		credentialScoped: helps.IsGoogleUltraMonthlyAllowanceError(statusCode, body),
 	}
+}
+
+func (e *GoogleUltraExecutor) enrichGoogleUltraStatusErr(ctx context.Context, auth *cliproxyauth.Auth, accessToken, clientVersion string, err error) error {
+	if e == nil || err == nil {
+		return err
+	}
+	var se statusErr
+	if !errors.As(err, &se) {
+		return err
+	}
+	if se.code != http.StatusTooManyRequests || !se.credentialScoped || se.retryAfter != nil {
+		return err
+	}
+	if retryAfter := e.resolveGoogleUltraMonthlyRetryAfter(ctx, auth, accessToken, clientVersion); retryAfter != nil {
+		se.retryAfter = retryAfter
+		return se
+	}
+	return err
+}
+
+func (e *GoogleUltraExecutor) resolveGoogleUltraMonthlyRetryAfter(ctx context.Context, auth *cliproxyauth.Auth, accessToken, clientVersion string) *time.Duration {
+	if trimmedToken := strings.TrimSpace(accessToken); trimmedToken != "" {
+		usageURL := resolveGoogleUltraUsageURL(auth)
+		authID := ""
+		if auth != nil {
+			authID = auth.ID
+		}
+		credential := sdkauth.GoogleUltraRefreshToken(auth)
+		if credential == "" {
+			credential = trimmedToken
+		}
+		// Snapshot headers and proxy-aware HTTP client synchronously before any
+		// shared async flight so the background goroutine never touches caller
+		// request state (such as a pooled *gin.Context).
+		usageHeaders := buildGoogleUltraUsageHeaders(auth, trimmedToken, clientVersion)
+		httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+		cacheKey := helps.GoogleUltraUsageCacheKey(authID, usageURL, credential)
+		fetch := func(flightCtx context.Context) (helps.GoogleUltraUsageQuota, bool, bool) {
+			return e.fetchGoogleUltraUsageQuota(flightCtx, httpClient, usageURL, usageHeaders)
+		}
+		var (
+			quota helps.GoogleUltraUsageQuota
+			ok    bool
+		)
+		if e.usageCache != nil {
+			quota, ok = e.usageCache.Lookup(ctx, cacheKey, fetch)
+		} else {
+			quota, ok, _ = fetch(ctx)
+		}
+		if ok {
+			if !quota.Exhausted() {
+				return nil
+			}
+			if quota.HasResetTime {
+				return helps.GoogleUltraQuotaRetryAfter(quota.ResetAt, e.now())
+			}
+		}
+	}
+	if auth != nil && len(auth.Quota.Signals) > 0 {
+		return helps.GoogleUltraQuotaSignalRetryAfter(auth.Quota.Signals, e.now())
+	}
+	return nil
+}
+
+func (e *GoogleUltraExecutor) fetchGoogleUltraUsageQuota(ctx context.Context, httpClient *http.Client, usageURL string, headers http.Header) (helps.GoogleUltraUsageQuota, bool, bool) {
+	if httpClient == nil {
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, usageURL, nil)
+	if errReq != nil {
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	httpReq.Header = headers.Clone()
+
+	httpResp, errDo := httpClient.Do(httpReq)
+	if errDo != nil {
+		log.Debugf("google-ultra executor: usage quota lookup failed: %v", errDo)
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("google-ultra executor: close usage quota response body error: %v", errClose)
+		}
+	}()
+
+	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, googleultra.MaxTokenResponseBytes+1))
+	if errRead != nil {
+		log.Debugf("google-ultra executor: read usage quota response failed: %v", errRead)
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		log.Debugf("google-ultra executor: usage quota lookup returned status %d", httpResp.StatusCode)
+		cacheNegative := httpResp.StatusCode == http.StatusBadRequest ||
+			httpResp.StatusCode == http.StatusForbidden ||
+			httpResp.StatusCode == http.StatusNotFound
+		return helps.GoogleUltraUsageQuota{}, false, cacheNegative
+	}
+	if len(data) > googleultra.MaxTokenResponseBytes {
+		log.Debugf("google-ultra executor: usage quota response exceeded max size")
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	quota, ok := helps.ParseGoogleUltraUsageQuota(data)
+	if !ok {
+		log.Debugf("google-ultra executor: usage quota response contained no usable quota fields")
+		return helps.GoogleUltraUsageQuota{}, false, true
+	}
+	return quota, true, false
 }
 
 func parseGoogleUltraRefreshesIn(body []byte) *time.Duration {
@@ -766,6 +836,19 @@ func googleUltraStreamErrorHTTPStatus(code string) int {
 	}
 }
 
+func newGoogleUltraInteractionsError(code, msg string, payload []byte) statusErr {
+	statusCode := googleUltraStreamErrorHTTPStatus(code)
+	se := statusErr{code: statusCode, msg: msg}
+	if statusCode == http.StatusTooManyRequests {
+		se.retryAfter = helps.ParseGoogleRetryAfter(statusCode, nil, payload, time.Now())
+		if se.retryAfter == nil {
+			se.retryAfter = parseGoogleUltraRefreshesIn(payload)
+		}
+		se.credentialScoped = helps.IsGoogleUltraMonthlyAllowanceError(statusCode, payload)
+	}
+	return se
+}
+
 func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 	if len(payload) == 0 || payload[0] != '{' {
 		return nil
@@ -782,7 +865,7 @@ func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 		if code != "" && !strings.Contains(msg, code) {
 			msg = fmt.Sprintf("%s (%s)", msg, code)
 		}
-		return statusErr{code: googleUltraStreamErrorHTTPStatus(code), msg: msg}
+		return newGoogleUltraInteractionsError(code, msg, payload)
 	}
 	status := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "interaction.status").String())
 	if status == "" {
@@ -811,7 +894,7 @@ func checkGoogleUltraInteractionsStreamError(payload []byte) error {
 		if code != "" && !strings.Contains(msg, code) {
 			msg = fmt.Sprintf("%s (%s)", msg, code)
 		}
-		return statusErr{code: googleUltraStreamErrorHTTPStatus(code), msg: msg}
+		return newGoogleUltraInteractionsError(code, msg, payload)
 	}
 	if eventType == "interaction.completed" || eventType == "interaction.complete" {
 		return checkGoogleUltraInteractionsResponseStatus(payload)
@@ -1063,13 +1146,43 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 		return nil, statusErr{code: http.StatusBadGateway, msg: "Google Interactions stream ended before a terminal event"}
 	}
 
+	buildSynthThoughtStep := func(st *synthStep) []byte {
+		thoughtDoc := ojson.NewDocString(`{"type":"thought"}`)
+		if st.signature != "" {
+			_ = thoughtDoc.Set("signature", st.signature)
+		}
+		if st.thought.Len() > 0 {
+			summaryDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+			_ = summaryDoc.Set("text", st.thought.String())
+			_ = thoughtDoc.SetRawBytes("summary", helps.JoinRawJSONArray([][]byte{summaryDoc.Bytes()}))
+		}
+		return thoughtDoc.Bytes()
+	}
+
+	readStepSig := func(node ojson.Result) string {
+		for _, field := range []string{"signature", "thought_signature", "thoughtSignature"} {
+			if sig := strings.TrimSpace(node.Get(field).String()); sig != "" {
+				return sig
+			}
+		}
+		return ""
+	}
+
+	readStepCallID := func(node ojson.Result) string {
+		if id := strings.TrimSpace(node.Get("call_id").String()); id != "" {
+			return id
+		}
+		return strings.TrimSpace(node.Get("id").String())
+	}
+
+	indexes := make([]int, 0, len(stepsByIndex))
+	for idx := range stepsByIndex {
+		indexes = append(indexes, idx)
+	}
+	sort.Ints(indexes)
+
 	// If the terminal interaction omitted steps, synthesize them from streamed step state in index order.
 	if steps := ojson.GetBytesNoCopy(completed, "steps"); !steps.Exists() || !steps.IsArray() || len(steps.Array()) == 0 {
-		indexes := make([]int, 0, len(stepsByIndex))
-		for idx := range stepsByIndex {
-			indexes = append(indexes, idx)
-		}
-		sort.Ints(indexes)
 		var synthSteps [][]byte
 		for _, idx := range indexes {
 			st := stepsByIndex[idx]
@@ -1078,16 +1191,7 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 				if st.thought.Len() == 0 && st.signature == "" {
 					continue
 				}
-				thoughtDoc := ojson.NewDocString(`{"type":"thought"}`)
-				if st.signature != "" {
-					_ = thoughtDoc.Set("signature", st.signature)
-				}
-				if st.thought.Len() > 0 {
-					summaryDoc := ojson.NewDocString(`{"type":"text","text":""}`)
-					_ = summaryDoc.Set("text", st.thought.String())
-					_ = thoughtDoc.SetRawBytes("summary", helps.JoinRawJSONArray([][]byte{summaryDoc.Bytes()}))
-				}
-				synthSteps = append(synthSteps, thoughtDoc.Bytes())
+				synthSteps = append(synthSteps, buildSynthThoughtStep(st))
 			case "model_output":
 				if st.text.Len() == 0 {
 					continue
@@ -1119,6 +1223,266 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 			_ = doc.SetRawBytes("steps", helps.JoinRawJSONArray(synthSteps))
 			completed = doc.Bytes()
 		}
+		return completed, nil
+	}
+
+	// When the terminal snapshot includes steps but omits streamed thought signatures,
+	// merge missing signatures back into completed.steps before returning to translators.
+	completedSteps := ojson.GetBytesNoCopy(completed, "steps").Array()
+	existingSigs := make(map[string]bool)
+	type mergedStep struct {
+		raw      []byte
+		stepType string
+		callID   string
+		sig      string
+	}
+	entries := make([]mergedStep, 0, len(completedSteps))
+	for _, step := range completedSteps {
+		sig := readStepSig(step)
+		if sig != "" {
+			existingSigs[sig] = true
+		}
+		entries = append(entries, mergedStep{
+			raw:      []byte(step.Raw),
+			stepType: step.Get("type").String(),
+			callID:   readStepCallID(step),
+			sig:      sig,
+		})
+	}
+
+	hasMissingSig := false
+	for _, idx := range indexes {
+		if st := stepsByIndex[idx]; st != nil && st.signature != "" && !existingSigs[st.signature] {
+			hasMissingSig = true
+			break
+		}
+	}
+	if !hasMissingSig {
+		return completed, nil
+	}
+
+	streamedCallID := func(st *synthStep) string {
+		if st == nil || len(st.rawStep) == 0 {
+			return ""
+		}
+		return readStepCallID(ojson.ParseBytes(st.rawStep))
+	}
+
+	readThoughtSummary := func(raw []byte) string {
+		node := ojson.ParseBytes(raw)
+		summary := node.Get("summary")
+		if !summary.Exists() {
+			summary = node.Get("content")
+		}
+		var b strings.Builder
+		summary.ForEach(func(_, part ojson.Result) bool {
+			b.WriteString(part.Get("text").String())
+			return true
+		})
+		return b.String()
+	}
+
+	streamedNextCallIDByStep := make(map[int]string)
+	for posInIndexes, idx := range indexes {
+		if st := stepsByIndex[idx]; st == nil || st.stepType != "thought" {
+			continue
+		}
+		for _, laterIdx := range indexes[posInIndexes+1:] {
+			later := stepsByIndex[laterIdx]
+			if later == nil {
+				continue
+			}
+			if later.stepType == "thought" {
+				break
+			}
+			if later.stepType == "function_call" {
+				streamedNextCallIDByStep[idx] = streamedCallID(later)
+				break
+			}
+		}
+	}
+
+	entryNextCallID := func(pos int) string {
+		for j := pos + 1; j < len(entries); j++ {
+			if entries[j].stepType == "thought" {
+				break
+			}
+			if entries[j].stepType == "function_call" {
+				return entries[j].callID
+			}
+		}
+		return ""
+	}
+
+	usedStreamed := make(map[int]bool)
+	changed := false
+
+	// Pass 1: attach missing streamed signatures to matching existing completed steps.
+	for i := range entries {
+		if entries[i].sig != "" {
+			continue
+		}
+		switch entries[i].stepType {
+		case "function_call":
+			matchedIdx := -1
+			if entries[i].callID != "" {
+				for _, idx := range indexes {
+					st := stepsByIndex[idx]
+					if usedStreamed[idx] || st == nil || st.stepType != "function_call" || st.signature == "" || existingSigs[st.signature] {
+						continue
+					}
+					if streamedCallID(st) == entries[i].callID {
+						matchedIdx = idx
+						break
+					}
+				}
+			} else if st := stepsByIndex[i]; !usedStreamed[i] && st != nil && st.stepType == "function_call" && st.signature != "" && !existingSigs[st.signature] {
+				matchedIdx = i
+			} else {
+				for _, idx := range indexes {
+					st := stepsByIndex[idx]
+					if !usedStreamed[idx] && st != nil && st.stepType == "function_call" && st.signature != "" && !existingSigs[st.signature] {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				sig := stepsByIndex[matchedIdx].signature
+				stepDoc := ojson.NewDoc(entries[i].raw)
+				_ = stepDoc.Set("signature", sig)
+				entries[i].raw = stepDoc.Bytes()
+				entries[i].sig = sig
+				existingSigs[sig] = true
+				usedStreamed[matchedIdx] = true
+				changed = true
+			}
+		case "thought":
+			matchedIdx := -1
+			wantNextCallID := entryNextCallID(i)
+			wantSummary := readThoughtSummary(entries[i].raw)
+			isUnusedSignedThought := func(idx int) bool {
+				st := stepsByIndex[idx]
+				return !usedStreamed[idx] && st != nil && st.stepType == "thought" && st.signature != "" && !existingSigs[st.signature]
+			}
+			compatibleThought := func(idx int) bool {
+				if !isUnusedSignedThought(idx) {
+					return false
+				}
+				candSummary := stepsByIndex[idx].thought.String()
+				if wantSummary != "" && candSummary != "" && wantSummary != candSummary {
+					return false
+				}
+				candNext := streamedNextCallIDByStep[idx]
+				if wantNextCallID != "" && candNext != "" && wantNextCallID != candNext {
+					return false
+				}
+				return true
+			}
+			// Priority 1: match by exact non-empty summary text (preferring matching following call ID,
+			// while still matching exact summary when an intermediate call was omitted from the snapshot).
+			if wantSummary != "" {
+				fallbackSummaryIdx := -1
+				for _, idx := range indexes {
+					if !isUnusedSignedThought(idx) || stepsByIndex[idx].thought.String() != wantSummary {
+						continue
+					}
+					if wantNextCallID != "" && streamedNextCallIDByStep[idx] == wantNextCallID {
+						matchedIdx = idx
+						break
+					}
+					if fallbackSummaryIdx < 0 {
+						fallbackSummaryIdx = idx
+					}
+				}
+				if matchedIdx < 0 {
+					matchedIdx = fallbackSummaryIdx
+				}
+			}
+			// Priority 2: match by following function_call ID when summary text does not conflict.
+			if matchedIdx < 0 && wantNextCallID != "" {
+				for _, idx := range indexes {
+					if compatibleThought(idx) && streamedNextCallIDByStep[idx] == wantNextCallID {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			// Priority 3: same index if compatible.
+			if matchedIdx < 0 && compatibleThought(i) {
+				matchedIdx = i
+			}
+			// Priority 4: first compatible unused streamed thought (never crossing explicit summary or call IDs).
+			if matchedIdx < 0 {
+				for _, idx := range indexes {
+					if compatibleThought(idx) {
+						matchedIdx = idx
+						break
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				sig := stepsByIndex[matchedIdx].signature
+				stepDoc := ojson.NewDoc(entries[i].raw)
+				_ = stepDoc.Set("signature", sig)
+				entries[i].raw = stepDoc.Bytes()
+				entries[i].sig = sig
+				existingSigs[sig] = true
+				usedStreamed[matchedIdx] = true
+				changed = true
+			}
+		}
+	}
+
+	// Pass 2: insert any streamed signed thought steps completely omitted from completed.steps.
+	for posInIndexes, idx := range indexes {
+		st := stepsByIndex[idx]
+		if usedStreamed[idx] || st == nil || st.stepType != "thought" || st.signature == "" || existingSigs[st.signature] {
+			continue
+		}
+		insertAt := len(entries)
+		var nextCallID string
+		for _, laterIdx := range indexes[posInIndexes+1:] {
+			if later := stepsByIndex[laterIdx]; later != nil && later.stepType == "function_call" {
+				nextCallID = streamedCallID(later)
+				break
+			}
+		}
+		if nextCallID != "" {
+			for i := range entries {
+				if entries[i].stepType == "function_call" && entries[i].callID == nextCallID {
+					insertAt = i
+					break
+				}
+			}
+		}
+		if insertAt == len(entries) {
+			for i := range entries {
+				if entries[i].stepType == "function_call" && entries[i].sig == "" && (i == 0 || entries[i-1].stepType != "thought" || entries[i-1].sig == "") {
+					insertAt = i
+					break
+				}
+			}
+		}
+		thoughtEntry := mergedStep{
+			raw:      buildSynthThoughtStep(st),
+			stepType: "thought",
+			sig:      st.signature,
+		}
+		entries = slices.Insert(entries, insertAt, thoughtEntry)
+		existingSigs[st.signature] = true
+		usedStreamed[idx] = true
+		changed = true
+	}
+
+	if changed {
+		mergedRaw := make([][]byte, 0, len(entries))
+		for _, entry := range entries {
+			mergedRaw = append(mergedRaw, entry.raw)
+		}
+		doc := ojson.NewDoc(completed)
+		_ = doc.SetRawBytes("steps", helps.JoinRawJSONArray(mergedRaw))
+		completed = doc.Bytes()
 	}
 	return completed, nil
 }

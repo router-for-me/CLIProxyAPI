@@ -4,11 +4,24 @@
 // embed CLIProxyAPI without importing internal packages.
 package config
 
-import internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+import (
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+type RequestScopedErrorRule = internalconfig.RequestScopedErrorRule
+type CloakConfig = internalconfig.CloakConfig
 
 type SDKConfig = internalconfig.SDKConfig
 
 type Config = internalconfig.Config
+type AntigravityConfig = internalconfig.AntigravityConfig
+
+const (
+	AntigravityAICodeEndpointModeV1Internal = internalconfig.AntigravityAICodeEndpointModeV1Internal
+	AntigravityAICodeEndpointModeAuto       = internalconfig.AntigravityAICodeEndpointModeAuto
+	AntigravityAICodeEndpointModeV1Alpha    = internalconfig.AntigravityAICodeEndpointModeV1Alpha
+)
 
 type ModelCatalogs = internalconfig.ModelCatalogs
 
@@ -51,6 +64,7 @@ type TLS = internalconfig.TLSConfig
 
 const (
 	DefaultPanelGitHubRepository = internalconfig.DefaultPanelGitHubRepository
+	MaxCredentialWeight          = internalconfig.MaxCredentialWeight
 )
 
 func LoadConfig(configFile string) (*Config, error) { return internalconfig.LoadConfig(configFile) }
@@ -75,4 +89,49 @@ func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []stri
 
 func NormalizeCommentIndentation(data []byte) []byte {
 	return internalconfig.NormalizeCommentIndentation(data)
+}
+
+type CredentialConfigPath = internalconfig.CredentialConfigPath
+
+// CredentialConfigPaths returns the SDK's ordered OAuth and upstream configuration prefixes.
+func CredentialConfigPaths() []CredentialConfigPath { return internalconfig.CredentialConfigPaths() }
+
+type CredentialKeyFamily = internalconfig.CredentialKeyFamily
+
+// CredentialKeyFamilies lists the families supported by ExpandV8Groups.
+func CredentialKeyFamilies() []CredentialKeyFamily { return internalconfig.CredentialKeyFamilies() }
+
+// ExpandV8Groups applies the server's key validation and group inheritance.
+func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
+	return internalconfig.ExpandV8Groups(groups, provider)
+}
+
+// GroupLegacyKeys restores flat credentials to their V8 group representation.
+func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
+	return internalconfig.GroupLegacyKeys(keys, provider)
+}
+
+// IsAllowedV8GroupField reports whether a provider accepts this inherited field.
+func IsAllowedV8GroupField(provider, field string) bool {
+	return internalconfig.IsAllowedV8GroupField(provider, field)
+}
+
+// FormatSortedHeaders returns the stable identity component used by config credentials.
+func FormatSortedHeaders(headers map[string]string) string {
+	return internalconfig.FormatSortedHeaders(headers)
+}
+
+// NormalizeExcludedModels applies the server's exclusion pattern rules.
+func NormalizeExcludedModels(models []string) []string {
+	return internalconfig.NormalizeExcludedModels(models)
+}
+
+// NormalizeOAuthExcludedModels applies the server's per-provider exclusion rules.
+func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]string {
+	return internalconfig.NormalizeOAuthExcludedModels(entries)
+}
+
+// DefaultCredentialBaseURL resolves an omitted endpoint for a stored credential.
+func DefaultCredentialBaseURL(provider string) string {
+	return internalconfig.DefaultCredentialBaseURL(provider)
 }

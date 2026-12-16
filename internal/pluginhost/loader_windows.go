@@ -58,6 +58,7 @@ type dynamicLibraryLoader struct{}
 type dynamicLibraryClient struct {
 	dll      *syscall.DLL
 	tempPath string
+	digest   string
 	hostAPI  *windowsHostAPI
 	hostCtx  *uintptr
 	api      windowsPluginAPI
@@ -71,19 +72,20 @@ func defaultPluginLoader() pluginLoader {
 }
 
 func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, error) {
-	loadPath, releaseGuard, errShadow := acquireShadowPluginLoad(file)
+	loadPath, digest, releaseGuard, errShadow := acquireShadowPluginLoadWithDigest(file)
 	if errShadow != nil {
 		return nil, errShadow
 	}
 	dll, errLoad := syscall.LoadDLL(loadPath)
 	releaseGuard()
 	if errLoad != nil {
-		if fallbackPath, releaseFallbackGuard, errFallback := acquireShadowPluginFallbackLoad(file, loadPath); errFallback == nil {
+		if fallbackPath, fallbackDigest, releaseFallbackGuard, errFallback := acquireShadowPluginFallbackLoadWithDigest(file, loadPath); errFallback == nil {
 			fallbackDLL, errFallbackLoad := syscall.LoadDLL(fallbackPath)
 			releaseFallbackGuard()
 			if errFallbackLoad == nil {
 				dll = fallbackDLL
 				loadPath = fallbackPath
+				digest = fallbackDigest
 				errLoad = nil
 			}
 		}
@@ -113,6 +115,7 @@ func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, err
 	client := &dynamicLibraryClient{
 		dll:      dll,
 		tempPath: loadPath,
+		digest:   digest,
 		hostCtx:  hostCtx,
 		host:     host,
 		pluginID: file.ID,
@@ -140,6 +143,13 @@ func (c *dynamicLibraryClient) callbackInstance() *hostCallbackInstance {
 		return nil
 	}
 	return c.instance
+}
+
+func (c *dynamicLibraryClient) artifactSHA256() string {
+	if c == nil {
+		return ""
+	}
+	return c.digest
 }
 
 func (c *dynamicLibraryClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {

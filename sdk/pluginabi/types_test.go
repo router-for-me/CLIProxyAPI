@@ -29,11 +29,23 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 }
 
 func TestMethodNamesAreStable(t *testing.T) {
-	if SchemaVersion != 12 {
-		t.Fatalf("SchemaVersion = %d, want 12", SchemaVersion)
+	if SchemaVersion != 15 {
+		t.Fatalf("SchemaVersion = %d, want 15", SchemaVersion)
+	}
+	if SchemaVersionSessionBindingAdvisor != 14 {
+		t.Fatalf("SchemaVersionSessionBindingAdvisor = %d, want 14", SchemaVersionSessionBindingAdvisor)
+	}
+	if SchemaVersionSessionBindingOutcomeObserver != 15 {
+		t.Fatalf("SchemaVersionSessionBindingOutcomeObserver = %d, want 15", SchemaVersionSessionBindingOutcomeObserver)
 	}
 	if SchemaVersionCompaction != 12 {
 		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)
+	}
+	if SchemaVersionResponseInterceptorOmitRequestBodies != 13 {
+		t.Fatalf("SchemaVersionResponseInterceptorOmitRequestBodies = %d, want 13", SchemaVersionResponseInterceptorOmitRequestBodies)
+	}
+	if SchemaVersionStreamChunkHeaderInitOmitRequestBodies != 13 {
+		t.Fatalf("SchemaVersionStreamChunkHeaderInitOmitRequestBodies = %d, want 13", SchemaVersionStreamChunkHeaderInitOmitRequestBodies)
 	}
 	if SchemaVersionMultiAuthProviders != 10 {
 		t.Fatalf("SchemaVersionMultiAuthProviders = %d, want 10", SchemaVersionMultiAuthProviders)
@@ -115,6 +127,9 @@ func TestMethodNamesAreStable(t *testing.T) {
 	}
 	if MethodSchedulerPickCancel != "scheduler.pick.cancel" {
 		t.Fatalf("MethodSchedulerPickCancel = %q", MethodSchedulerPickCancel)
+	}
+	if MethodSessionBindingOutcome != "session_binding.outcome" {
+		t.Fatalf("MethodSessionBindingOutcome = %q", MethodSessionBindingOutcome)
 	}
 	if MethodHostHTTPOperationOpen != "host.http.operation_open" {
 		t.Fatalf("MethodHostHTTPOperationOpen = %q", MethodHostHTTPOperationOpen)

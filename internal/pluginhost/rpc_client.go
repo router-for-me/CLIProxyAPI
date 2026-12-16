@@ -201,6 +201,16 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.SchedulerContinuity {
 		plugin.Capabilities.SchedulerContinuity = adapter
 	}
+	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
+		plugin.Capabilities.SessionBindingAdvisor = adapter
+		if resp.Capabilities.SchedulerPickCancel {
+			adapter.schedulerPickCancel = true
+			plugin.Capabilities.SchedulerPickCancel = true
+		}
+		if schemaVersion >= pluginabi.SchemaVersionSessionBindingOutcomeObserver && resp.Capabilities.SessionBindingOutcomeObserver {
+			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
+		}
+	}
 	if resp.Capabilities.ModelRouter {
 		plugin.Capabilities.ModelRouter = adapter
 	}
@@ -258,9 +268,11 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	}
 	if resp.Capabilities.ResponseInterceptor {
 		plugin.Capabilities.ResponseInterceptor = adapter
+		plugin.Capabilities.ResponseInterceptorOmitRequestBodies = resp.Capabilities.ResponseInterceptorOmitRequestBodies
 	}
 	if resp.Capabilities.StreamChunkInterceptor {
 		plugin.Capabilities.StreamChunkInterceptor = adapter
+		plugin.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit = resp.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit
 	}
 	if resp.Capabilities.WebSocketResponseObserver {
 		plugin.Capabilities.WebSocketResponseObserver = adapter
@@ -909,6 +921,14 @@ func (a *rpcPluginAdapter) InterceptStreamChunk(ctx context.Context, req plugina
 		StreamChunkInterceptRequest: req,
 		HostCallbackID:              callbackID,
 	})
+}
+
+func (a *rpcPluginAdapter) ObserveSessionBindingOutcome(ctx context.Context, event pluginapi.SessionBindingOutcomeEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingOutcome, event)
+	return errCall
 }
 
 func (a *rpcPluginAdapter) ObserveWebSocketResponseEvent(ctx context.Context, event pluginapi.WebSocketResponseEvent) error {

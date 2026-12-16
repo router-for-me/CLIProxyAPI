@@ -453,6 +453,11 @@ client:
     # Default false. Applies to both OAuth and API-key credentials across providers.
     # Legacy provider paths migrate here; this path wins conflicts, including explicit false.
     optimize-multi-agent-v2: false
+    # Additional client User-Agent identifiers (case-insensitive product prefixes, e.g. "orca_desktop"
+    # or "orca_desktop/") recognized as Codex clients on top of the built-in Codex client User-Agents.
+    # Built-in Codex client User-Agents are always recognized regardless of this setting.
+    # extra-user-agents:
+    #   - "orca_desktop"
     # Cache upstream web search results per session so replayed Codex web_search_call items
     # that omit results still retain search results in later turns.
     web-search-result-cache:
@@ -585,6 +590,14 @@ upstream:
     # for Responses).
     server-side-fallback: false
 
+    # Compress request bodies of 4096 bytes or more sent to https://api.anthropic.com
+    # with gzip, matching Claude Code; gzip is the only request encoding Anthropic
+    # accepts (zstd is rejected with 400, br with 415). Custom base URLs (Kimi,
+    # gateways) are never compressed, and payloads that do not shrink stay plaintext.
+    # A 415, or a 400 whose error names the encoding, is retried once uncompressed.
+    # Default: false.
+    upstream-request-compression: false
+
     # Days to retain the cloaked currentDate pin per session in in-memory mode
     # (server.kv-store.disabled: true without Home), so an idle gap or a credential
     # switch cannot re-anchor the date and invalidate earlier thinking signatures and the
@@ -609,6 +622,7 @@ upstream:
     #   system-prompt-prefix: ""       # optional inline extra top-level system text (or JSON array of text blocks) inserted after billing & identity
     #   system-prompt-prefix-file: ""  # optional file path loaded when system-prompt-prefix is empty
     #   cache-ttl: ""                  # optional default prompt cache TTL for cloaked requests: "5m" or "1h" (empty keeps default: 1h on OAuth/CLI profiles)
+    #   caller-system-as-reminder: false # optional: place cloaked caller system prompt in first user message as <system-reminder> to preserve turn-1->turn-2 prompt cache
 
     # When true, return original model IDs in Anthropic model list responses instead of cloaked IDs.
     disable-cloaking-model-list: false
@@ -807,6 +821,8 @@ upstream:
 #       base-url: "https://example.com/api"         # optional, e.g. https://zenmux.ai/api; falls back to Google Vertex when omitted
 #       proxy-url: "socks5://proxy.example.com:1080" # optional per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
+#       # stream-function-call-arguments: true      # optional (default false): Vertex streamGenerateContent argument deltas for Responses and native Gemini.
+#                                                  # For service accounts, set "stream_function_call_arguments": true at the root of the auth JSON file.
 #       # interactions: true                        # optional: opt into native Vertex Interactions API routing (/v1beta1/interactions). For service account JSON files under auths/, add "interactions": true at the root of the file.
 #       headers:
 #         X-Custom-Header: "custom-value"
@@ -821,6 +837,7 @@ upstream:
 #             levels: ["high", "medium", "low", "none", "auto"]
 #         - name: "gemini-2.5-pro"
 #           alias: "vertex-pro"
+#           max-context-length: 400000 # optional: override Codex client context window metadata
 #       excluded-models:                            # optional: models to exclude from listing
 #         - "imagen-3.0-generate-002"
 #         - "imagen-*"
@@ -887,7 +904,8 @@ upstream:
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
-#           websockets: false # optional: use the Codex upstream WebSocket transport
+#           websockets: false # optional: use the Codex upstream WebSocket transport for downstream WebSocket requests
+#           http-to-websockets: false # optional: convert downstream HTTP requests to the Codex upstream WebSocket transport
 #
 #   # Claude API keys
 #
@@ -956,6 +974,7 @@ upstream:
 #             system-prompt-prefix: ""     # optional: extra top-level system text (or JSON array of text blocks) inserted after billing & identity
 #             system-prompt-prefix-file: "" # optional: file path loaded when system-prompt-prefix is empty
 #             cache-ttl: ""                # optional: default prompt cache TTL for cloaked requests ("5m" or "1h"; empty keeps default)
+#             caller-system-as-reminder: false # optional: override upstream.claude.cloak.caller-system-as-reminder for this credential
 #             # Every custom tool on a cloaked OAuth request automatically uses a caller-stable opaque mcp__<server>__<tool> alias.
 #
 #           # fingerprint-profile (optional, top-level on this api-keys.claude key entry; not a cloak sub-field):
@@ -1313,6 +1332,8 @@ oauth:
     #   oauth-include-create-api-key: true
 
     # Codex provider behavior.
+    # Per-account transport flags belong in the OAuth JSON file, not in this section:
+    # "websockets": true for downstream WebSockets, "http_to_websockets": true for HTTP.
     codex:
       # Terminate and relay Codex Live WebRTC audio and DataChannel traffic in this process.
       # This requires inbound UDP reachability. Keep disabled to preserve direct media behavior.
@@ -1426,6 +1447,10 @@ oauth:
 
 # Image and video behavior.
 multimedia:
+  # Experimental: stage MP4 files in memory for Codex OAuth video reads.
+  # Requires authenticated callers. See docs/codex-video.md before enabling.
+  codex-video: false
+
   # disable-image-generation supports: false (default), true, "chat", or "passthrough".
   # - true: disable image_generation everywhere (also returns 404 for /v1/images/generations and /v1/images/edits).
   # - "chat": disable image_generation injection on non-images endpoints, but keep /v1/images/generations and /v1/images/edits enabled.

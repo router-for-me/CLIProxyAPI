@@ -783,3 +783,6 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 	}
 	storage.Expire = tokenData.Expire
 }
+
+// SetHTTPClient supplies a host-owned credential acquisition client.
+func (a *ClaudeAuth) SetHTTPClient(client *http.Client) { a.httpClient = client }
