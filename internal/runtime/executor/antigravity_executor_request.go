@@ -196,21 +196,30 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			if searchModel == model.ID && len(registry.GetGlobalRegistry().GetModelsForClient(credential.ID)) == 0 {
 				return nil
 			}
-			selected, okSelected := antigravityWebSearchExecutionModelForCredential(translateCtx, e.cfg, credential, searchModel, model.Level)
-			if !okSelected {
+			candidates := antigravityWebSearchExecutionModelsForCredential(translateCtx, e.cfg, credential, searchModel, model.Level)
+			if len(candidates) == 0 {
 				return cliproxyauth.RejectAntigravityTarget(fmt.Errorf("antigravity web search model unavailable for credential %s", credential.ID))
 			}
-			model = selected
-			prepared.model = model
-			if model.ID != baseModel {
-				if errCooldown := cliproxyauth.CheckAntigravityTargetModel(translateCtx, credential, model.ID, time.Now(), useCredits); errCooldown != nil {
-					return rejectCooldown(model.ID, errCooldown)
+			// Admission and cooldown checks run per candidate so another healthy
+			// search-capable model of the same credential can still serve the request.
+			cooldownModel := ""
+			cooldownErr := error(nil)
+			for _, candidate := range candidates {
+				if candidate.ID != baseModel {
+					if errCooldown := cliproxyauth.CheckAntigravityTargetModel(translateCtx, credential, candidate.ID, time.Now(), useCredits); errCooldown != nil {
+						cooldownModel, cooldownErr = candidate.ID, errCooldown
+						continue
+					}
 				}
+				if errCooldown := e.checkAntigravityRequestCooldown(translateCtx, credential, candidate.ID, countTokens); errCooldown != nil {
+					cooldownModel, cooldownErr = candidate.ID, errCooldown
+					continue
+				}
+				model = candidate
+				prepared.model = model
+				return nil
 			}
-			if errCooldown := e.checkAntigravityRequestCooldown(translateCtx, credential, model.ID, countTokens); errCooldown != nil {
-				return rejectCooldown(model.ID, errCooldown)
-			}
-			return nil
+			return rejectCooldown(cooldownModel, cooldownErr)
 		}
 		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
 		if countTokens {
@@ -267,12 +276,22 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 // execution model against the selected credential's own model list, so a
 // fallback never names a model another credential exposes or this one excludes.
 func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *config.Config, credential *cliproxyauth.Auth, envelopeModel string, level thinking.ThinkingLevel) (helps.AntigravityRequestModel, bool) {
-	if credential == nil || strings.TrimSpace(credential.ID) == "" {
+	candidates := antigravityWebSearchExecutionModelsForCredential(ctx, cfg, credential, envelopeModel, level)
+	if len(candidates) == 0 {
 		return helps.AntigravityRequestModel{}, false
+	}
+	return candidates[0], true
+}
+
+// antigravityWebSearchExecutionModelsForCredential returns the credential's
+// search-capable selections for envelopeModel in preference order.
+func antigravityWebSearchExecutionModelsForCredential(ctx context.Context, cfg *config.Config, credential *cliproxyauth.Auth, envelopeModel string, level thinking.ThinkingLevel) []helps.AntigravityRequestModel {
+	if credential == nil || strings.TrimSpace(credential.ID) == "" {
+		return nil
 	}
 	models := registry.GetGlobalRegistry().GetModelsForClient(credential.ID)
 	if len(models) == 0 {
-		return helps.AntigravityRequestModel{}, false
+		return nil
 	}
 	normalizedEnvelope := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(envelopeModel)).ModelName)
 	candidates := make([]string, 0, len(models))
@@ -298,7 +317,7 @@ func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *c
 		candidates = append(candidates, id)
 	}
 	if len(candidates) == 0 {
-		return helps.AntigravityRequestModel{}, false
+		return nil
 	}
 	if envelopeCandidate > 0 {
 		ordered := make([]string, 0, len(candidates))
@@ -310,14 +329,15 @@ func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *c
 	// Thinking-variant or reroute selection can move a search-capable entry to
 	// a sibling that does not support web search; keep the final execution
 	// model inside the credential's search-capable entries.
+	selections := make([]helps.AntigravityRequestModel, 0, len(candidates))
 	for _, candidate := range candidates {
 		selected := cliproxyauth.SelectAntigravityModel(ctx, credential, candidate, string(level), cfg)
 		if selected.ID == "" || !antigravityWebSearchSelectionSupportsSearch(models, selected) {
 			continue
 		}
-		return helps.AntigravityRequestModel{AntigravityModelSelection: selected, Level: level}, true
+		selections = append(selections, helps.AntigravityRequestModel{AntigravityModelSelection: selected, Level: level})
 	}
-	return helps.AntigravityRequestModel{}, false
+	return selections
 }
 
 // antigravityWebSearchModelAllowed reports whether a credential catalog record

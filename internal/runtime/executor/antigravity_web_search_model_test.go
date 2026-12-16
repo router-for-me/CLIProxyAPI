@@ -5,6 +5,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -194,5 +195,32 @@ func TestAntigravityWebSearchSelectionHonorsExplicitNegativeCapability(t *testin
 	// even though a published registry record still advertises support.
 	if antigravityWebSearchSelectionSupportsSearch(models, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-neon-high", WebSearch: false, WebSearchExplicit: true}) {
 		t.Fatal("expected explicit negative capability to override the registry match")
+	}
+}
+
+func TestAntigravityPrepareRequestWebSearchTriesNextCooledDownCandidate(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient("ag-websearch-cooldown", "antigravity", []*registry.ModelInfo{
+		{ID: "gemini-4-neon"},
+		{ID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+		{ID: "gemini-3.5-flash", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() { reg.UnregisterClient("ag-websearch-cooldown") })
+
+	exec := &AntigravityExecutor{cfg: &config.Config{}}
+	auth := newIssue7881TestAuth("ag-websearch-cooldown")
+	if errMark := markAntigravityShortCooldownRequired(context.Background(), auth, "gemini-3.5-flash-lite", time.Now(), 2*time.Minute); errMark != nil {
+		t.Fatalf("markAntigravityShortCooldownRequired error: %v", errMark)
+	}
+	payload := []byte(`{"model":"gemini-3.5-flash-lite","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"search"}]}]}}`)
+	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
+
+	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, false)
+	if errPrepare != nil {
+		t.Fatalf("prepareAntigravityRequest error: %v", errPrepare)
+	}
+	if prepared.model.ID != "gemini-3.5-flash" {
+		t.Fatalf("prepared model = %q, want the next healthy search-capable model", prepared.model.ID)
 	}
 }
