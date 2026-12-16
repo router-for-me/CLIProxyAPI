@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
 	translatorgeminigemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -1574,7 +1575,7 @@ func TestPrepareAntigravityGeminiReasoningReplayRepairsParallelCompactedUnknownR
 
 func TestAntigravityFunctionCallMatchesReplayItemOnlyIgnoresDeclaredDefaults(t *testing.T) {
 	item := ojson.Parse(`{"name":"Edit","args":{"path":"/tmp/a"}}`)
-	schemas := map[string]any{"Edit": map[string]any{"type": "object", "properties": map[string]any{"replace_all": map[string]any{"type": "boolean", "default": false}}}}
+	schemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"Edit","input_schema":{"type":"object","properties":{"replace_all":{"type":"boolean","default":false}}}}]}`))
 	declaredDefault := ojson.Parse(`{"name":"Edit","args":{"path":"/tmp/a","replace_all":false}}`)
 	if !antigravityFunctionCallMatchesReplayItem(declaredDefault, item, schemas) {
 		t.Fatal("declared schema default should be semantically equivalent")
@@ -1624,6 +1625,52 @@ func TestPrepareAntigravityGeminiReasoningReplayRestoresClaudeToolProvenanceWith
 	}
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(out); errPairing != nil {
 		t.Fatalf("restored history is invalid: %v", errPairing)
+	}
+}
+
+func TestAntigravityReplayRestoresClientNamedClaudeFallbackID(t *testing.T) {
+	const model = "gemini-3.6-flash-high"
+	const signature = "EsMTCsATARFNMg/XNVix5lDpkKaHR7Xg"
+	original := []byte(`{"tools":[{"name":"123name","input_schema":{"type":"object","properties":{"all":{"type":"boolean","default":false}}}}],"messages":[{"role":"user","content":"edit"}]}`)
+	upstream := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"_123name","args":{}}}]},"finishReason":"STOP"}]}}`)
+	claude := antigravityclaude.ConvertAntigravityResponseToClaudeNonStream(t.Context(), model, original, []byte(`{"model":"gemini-3.6-flash-high"}`), upstream, nil)
+	tool := ojson.GetBytes(claude, "content.0")
+	id := tool.Get("id").String()
+	if tool.Get("name").String() != "123name" || !strings.HasPrefix(id, "123name-") {
+		t.Fatalf("unexpected fallback tool: %s", claude)
+	}
+
+	next := ojson.NewDoc(original)
+	_ = next.Set("messages.1.role", "assistant")
+	_ = next.SetRaw("messages.1.content.0", tool.Raw)
+	_ = next.Set("messages.1.content.0.input.all", false)
+	_ = next.Set("messages.2.role", "user")
+	_ = next.Set("messages.2.content.0.type", "tool_result")
+	_ = next.Set("messages.2.content.0.tool_use_id", id)
+	_ = next.Set("messages.2.content.0.content", "ok")
+	request := next.Bytes()
+	payload, err := antigravityclaude.ConvertClaudeRequestToAntigravity(model, request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := ojson.GetBytes(upstream, "response.candidates.0.content.parts.0.functionCall")
+	item := buildAntigravityFunctionCallPartItem(1, 0, 0, fc, signature)
+	schemas := antigravityReplayToolSchemasFromRequests(request)
+	out, _ := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, schemas)
+	part := ojson.GetBytes(out, "request.contents.1.parts.0")
+	if part.Get("functionCall.name").String() != "_123name" || part.Get("functionCall.id").String() != id ||
+		part.Get("functionCall.args.all").Exists() || part.Get("thoughtSignature").String() != signature ||
+		ojson.GetBytes(out, "request.contents.2.parts.0.functionResponse.id").String() != id {
+		t.Fatalf("failed to restore ID-less call with client-facing prefix: %s", out)
+	}
+
+	// The normalized Gemini name is not an alternative Claude ID prefix.
+	other := ojson.NewDoc(payload)
+	_ = other.Set("request.contents.1.parts.0.functionCall.id", "_123name-other")
+	_ = other.Set("request.contents.2.parts.0.functionResponse.id", "_123name-other")
+	otherPayload := other.Bytes()
+	if got, changed := applyAntigravityReasoningReplayItems(otherPayload, [][]byte{item}, schemas); changed || !bytes.Equal(got, otherPayload) {
+		t.Fatalf("unrelated ID accepted via the Gemini name: %s", got)
 	}
 }
 
@@ -3199,7 +3246,7 @@ func TestAntigravityReasoningReplay_PrunesEmptyExtraContentShell(t *testing.T) {
 	t.Run("sequential_restore_function_call_prunes_empty_extra_content", func(t *testing.T) {
 		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{"q":"go"}},"extra_content":{"google":{"thought_signature":"sig-fc"}}},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-fc"}}}]}]}}`)
 		item := ojson.Parse(`{"type":"function_call_part","call_id":"call-1","name":"lookup","args":{"q":"go"},"thoughtSignature":"sig-fc"}`)
-		out, changed := restoreAntigravityNativeFunctionCallReplay(payload, 0, 0, item, false, true)
+		out, changed := restoreAntigravityNativeFunctionCallReplay(payload, 0, 0, item, "", true)
 		if !changed {
 			t.Fatal("expected restoreAntigravityNativeFunctionCallReplay to report change")
 		}
