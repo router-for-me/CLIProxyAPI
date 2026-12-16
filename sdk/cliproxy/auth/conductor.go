@@ -169,6 +169,14 @@ type PluginSessionBindingAdvisor interface {
 	AdviseSessionBinding(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
 }
 
+// PluginSessionBindingOutcomeAdvisor is an optional extension of PluginSessionBindingAdvisor
+// implemented by plugin hosts that can receive a best-effort terminal outcome notification
+// for the originating advisor instance that returned a validated recommendation.
+type PluginSessionBindingOutcomeAdvisor interface {
+	PluginSessionBindingAdvisor
+	AdviseSessionBindingWithOutcome(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error)
+}
+
 type pluginSchedulerState interface {
 	HasScheduler() bool
 }

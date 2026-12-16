@@ -30,6 +30,10 @@ func TestHostSessionBindingAdvisorNilSafe(t *testing.T) {
 	if handled || errAdvise != nil || resp.Handled || resp.AuthID != "" {
 		t.Fatalf("AdviseSessionBinding on nil host = (%#v, %v, %v), want zero values", resp, handled, errAdvise)
 	}
+	resp, handled, report, errAdvise := nilHost.AdviseSessionBindingWithOutcome(context.Background(), pluginapi.SchedulerPickRequest{})
+	if handled || report != nil || errAdvise != nil || resp.Handled || resp.AuthID != "" {
+		t.Fatalf("AdviseSessionBindingWithOutcome on nil host = (%#v, %v, %v, %v), want zero values", resp, handled, report != nil, errAdvise)
+	}
 
 	emptyHost := &Host{}
 	if emptyHost.HasSessionBindingAdvisor() {
@@ -38,5 +42,9 @@ func TestHostSessionBindingAdvisorNilSafe(t *testing.T) {
 	resp, handled, errAdvise = emptyHost.AdviseSessionBinding(context.Background(), pluginapi.SchedulerPickRequest{})
 	if handled || errAdvise != nil || resp.Handled || resp.AuthID != "" {
 		t.Fatalf("AdviseSessionBinding on empty host = (%#v, %v, %v), want zero values", resp, handled, errAdvise)
+	}
+	resp, handled, report, errAdvise = emptyHost.AdviseSessionBindingWithOutcome(context.Background(), pluginapi.SchedulerPickRequest{})
+	if handled || report != nil || errAdvise != nil || resp.Handled || resp.AuthID != "" {
+		t.Fatalf("AdviseSessionBindingWithOutcome on empty host = (%#v, %v, %v, %v), want zero values", resp, handled, report != nil, errAdvise)
 	}
 }

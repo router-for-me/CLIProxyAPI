@@ -249,6 +249,16 @@ func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.Scheduler
 	return h.inner.AdviseSessionBinding(ctx, req)
 }
 
+// AdviseSessionBindingWithOutcome asks active session-binding advisor plugins for a preferred
+// candidate ID and optionally returns a private single-use reporter for the originating advisor
+// when it opted into outcome notifications.
+func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerPickResponse{}, false, nil, nil
+	}
+	return h.inner.AdviseSessionBindingWithOutcome(ctx, req)
+}
+
 // SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
 // candidates across all priority tiers.
 func (h *Host) SchedulerWantsAcrossPriorities() bool {

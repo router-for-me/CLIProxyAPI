@@ -27,7 +27,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const defaultSchedulerReloadWaitTimeout = 10 * time.Second
+const (
+	defaultSchedulerReloadWaitTimeout   = 10 * time.Second
+	defaultSessionBindingOutcomeTimeout = 5 * time.Second
+	maxConcurrentSessionBindingOutcomes = 16
+)
 
 // globalRuntimeGeneration provides strictly monotonic positive generation numbers
 // within the process across all Host instances. Seeding from a 40-bit random base
@@ -101,47 +105,51 @@ type pluginLoadResult struct {
 }
 
 type Host struct {
-	applyMu                    chan struct{}
-	mu                         sync.Mutex
-	loader                     pluginLoader
-	loaded                     map[string]*loadedPlugin
-	retired                    map[string][]*loadedPlugin
-	loading                    map[string]*pluginLoadRequest
-	fused                      map[string]string
-	pluginFileVersions         map[string]string
-	activePluginVersions       map[string]string
-	activePluginPaths          map[string]string
-	cleanupFilesPending        bool
-	runtimeConfig              *config.Config
-	authManager                *coreauth.Manager
-	modelExecutor              modelExecutor
-	modelClientIDs             map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
-	executorModelClientIDs     map[string]struct{}
-	modelProviders             map[string]string
-	modelProviderSets          map[string][]string
-	authCredentialProviders    map[string]map[string]string
-	modelRegistrations         map[string]pluginModelRegistration
-	pluginModelRegistrations   map[string][]pluginModelRegistration
-	providerModels             map[string][]*registryModelInfo
-	staticAppendProviderModels map[string][]*registryModelInfo
-	executorProviders          map[string]struct{}
-	accessProviderKeys         map[string]struct{}
-	commandLineFlags           map[string]commandLineFlagRecord
-	commandLineHits            map[string]struct{}
-	managementRoutes           map[string]managementRouteRecord
-	reservedManagementRoutes   map[string]struct{}
-	resourceRoutes             map[string]resourceRouteRecord
-	managementRebuildSeq       uint64
-	streams                    *streamBridge
-	httpStreams                *hostHTTPStreamBridge
-	httpOperations             *hostHTTPOperationBridge
-	modelStreams               *modelStreamBridge
-	callbackContexts           *callbackContextRegistry
-	usageStates                map[string]*pluginUsageState
-	schedulerReloads           map[string]*schedulerReloadState
-	schedulerReloadWaitTimeout time.Duration
-	maxPendingUsageRecords     int
-	snapshot                   atomic.Value
+	applyMu                      chan struct{}
+	mu                           sync.Mutex
+	loader                       pluginLoader
+	loaded                       map[string]*loadedPlugin
+	retired                      map[string][]*loadedPlugin
+	loading                      map[string]*pluginLoadRequest
+	fused                        map[string]string
+	pluginFileVersions           map[string]string
+	activePluginVersions         map[string]string
+	activePluginPaths            map[string]string
+	cleanupFilesPending          bool
+	runtimeConfig                *config.Config
+	authManager                  *coreauth.Manager
+	modelExecutor                modelExecutor
+	modelClientIDs               map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
+	executorModelClientIDs       map[string]struct{}
+	modelProviders               map[string]string
+	modelProviderSets            map[string][]string
+	authCredentialProviders      map[string]map[string]string
+	modelRegistrations           map[string]pluginModelRegistration
+	pluginModelRegistrations     map[string][]pluginModelRegistration
+	providerModels               map[string][]*registryModelInfo
+	staticAppendProviderModels   map[string][]*registryModelInfo
+	executorProviders            map[string]struct{}
+	accessProviderKeys           map[string]struct{}
+	commandLineFlags             map[string]commandLineFlagRecord
+	commandLineHits              map[string]struct{}
+	managementRoutes             map[string]managementRouteRecord
+	reservedManagementRoutes     map[string]struct{}
+	resourceRoutes               map[string]resourceRouteRecord
+	managementRebuildSeq         uint64
+	streams                      *streamBridge
+	httpStreams                  *hostHTTPStreamBridge
+	httpOperations               *hostHTTPOperationBridge
+	modelStreams                 *modelStreamBridge
+	callbackContexts             *callbackContextRegistry
+	usageStates                  map[string]*pluginUsageState
+	schedulerReloads             map[string]*schedulerReloadState
+	schedulerReloadWaitTimeout   time.Duration
+	sessionBindingOutcomeSem     chan struct{}
+	sessionBindingOutcomeTimeout time.Duration
+	sessionBindingOutcomeCtx     context.Context
+	sessionBindingOutcomeCancel  context.CancelFunc
+	maxPendingUsageRecords       int
+	snapshot                     atomic.Value
 	// loadCleanupDoneHook, set by tests, runs after a late load cleanup dropped its load token.
 	loadCleanupDoneHook func()
 	// usageDrainWaitHook, set by tests, runs when beginUsageReplacement waits for admitted usage calls to drain.
@@ -153,41 +161,46 @@ type Host struct {
 }
 
 func New() *Host {
+	outcomeCtx, outcomeCancel := context.WithCancel(context.Background())
 	h := &Host{
-		applyMu:                    make(chan struct{}, 1),
-		loader:                     defaultPluginLoader(),
-		loaded:                     make(map[string]*loadedPlugin),
-		retired:                    make(map[string][]*loadedPlugin),
-		loading:                    make(map[string]*pluginLoadRequest),
-		fused:                      make(map[string]string),
-		pluginFileVersions:         make(map[string]string),
-		activePluginVersions:       make(map[string]string),
-		activePluginPaths:          make(map[string]string),
-		cleanupFilesPending:        true,
-		modelClientIDs:             make(map[string]struct{}),
-		executorModelClientIDs:     make(map[string]struct{}),
-		modelProviders:             make(map[string]string),
-		modelProviderSets:          make(map[string][]string),
-		authCredentialProviders:    make(map[string]map[string]string),
-		modelRegistrations:         make(map[string]pluginModelRegistration),
-		pluginModelRegistrations:   make(map[string][]pluginModelRegistration),
-		providerModels:             make(map[string][]*registryModelInfo),
-		staticAppendProviderModels: make(map[string][]*registryModelInfo),
-		executorProviders:          make(map[string]struct{}),
-		accessProviderKeys:         make(map[string]struct{}),
-		commandLineFlags:           make(map[string]commandLineFlagRecord),
-		commandLineHits:            make(map[string]struct{}),
-		managementRoutes:           make(map[string]managementRouteRecord),
-		reservedManagementRoutes:   make(map[string]struct{}),
-		resourceRoutes:             make(map[string]resourceRouteRecord),
-		streams:                    newStreamBridge(),
-		httpStreams:                newHostHTTPStreamBridge(),
-		httpOperations:             newHostHTTPOperationBridge(),
-		modelStreams:               newModelStreamBridge(),
-		callbackContexts:           newCallbackContextRegistry(),
-		usageStates:                make(map[string]*pluginUsageState),
-		schedulerReloads:           make(map[string]*schedulerReloadState),
-		schedulerReloadWaitTimeout: defaultSchedulerReloadWaitTimeout,
+		applyMu:                      make(chan struct{}, 1),
+		loader:                       defaultPluginLoader(),
+		loaded:                       make(map[string]*loadedPlugin),
+		retired:                      make(map[string][]*loadedPlugin),
+		loading:                      make(map[string]*pluginLoadRequest),
+		fused:                        make(map[string]string),
+		pluginFileVersions:           make(map[string]string),
+		activePluginVersions:         make(map[string]string),
+		activePluginPaths:            make(map[string]string),
+		cleanupFilesPending:          true,
+		modelClientIDs:               make(map[string]struct{}),
+		executorModelClientIDs:       make(map[string]struct{}),
+		modelProviders:               make(map[string]string),
+		modelProviderSets:            make(map[string][]string),
+		authCredentialProviders:      make(map[string]map[string]string),
+		modelRegistrations:           make(map[string]pluginModelRegistration),
+		pluginModelRegistrations:     make(map[string][]pluginModelRegistration),
+		providerModels:               make(map[string][]*registryModelInfo),
+		staticAppendProviderModels:   make(map[string][]*registryModelInfo),
+		executorProviders:            make(map[string]struct{}),
+		accessProviderKeys:           make(map[string]struct{}),
+		commandLineFlags:             make(map[string]commandLineFlagRecord),
+		commandLineHits:              make(map[string]struct{}),
+		managementRoutes:             make(map[string]managementRouteRecord),
+		reservedManagementRoutes:     make(map[string]struct{}),
+		resourceRoutes:               make(map[string]resourceRouteRecord),
+		streams:                      newStreamBridge(),
+		httpStreams:                  newHostHTTPStreamBridge(),
+		httpOperations:               newHostHTTPOperationBridge(),
+		modelStreams:                 newModelStreamBridge(),
+		callbackContexts:             newCallbackContextRegistry(),
+		usageStates:                  make(map[string]*pluginUsageState),
+		schedulerReloads:             make(map[string]*schedulerReloadState),
+		schedulerReloadWaitTimeout:   defaultSchedulerReloadWaitTimeout,
+		sessionBindingOutcomeSem:     make(chan struct{}, maxConcurrentSessionBindingOutcomes),
+		sessionBindingOutcomeTimeout: defaultSessionBindingOutcomeTimeout,
+		sessionBindingOutcomeCtx:     outcomeCtx,
+		sessionBindingOutcomeCancel:  outcomeCancel,
 	}
 	h.snapshot.Store(emptySnapshot())
 	return h
@@ -997,9 +1010,14 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.pluginFileVersions = make(map[string]string)
 	h.activePluginVersions = make(map[string]string)
 	h.activePluginPaths = make(map[string]string)
+	prevOutcomeCancel := h.sessionBindingOutcomeCancel
+	h.sessionBindingOutcomeCtx, h.sessionBindingOutcomeCancel = context.WithCancel(context.Background())
 	h.snapshot.Store(emptySnapshot())
 	h.mu.Unlock()
 
+	if prevOutcomeCancel != nil {
+		prevOutcomeCancel()
+	}
 	h.finishAllSchedulerReloads()
 	h.clearAllUsageReplacements()
 	for id, instances := range loadingInstances {

@@ -114,6 +114,10 @@ type Capabilities struct {
 	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
 	// and receives only eligible candidate IDs, providers, and priorities across tiers.
 	SessionBindingAdvisor Scheduler
+	// SessionBindingOutcomeObserver optionally receives best-effort terminal outcome
+	// notifications for validated recommendations returned by this plugin's
+	// SessionBindingAdvisor (schema v15+).
+	SessionBindingOutcomeObserver SessionBindingOutcomeObserver
 	// ModelRouter routes matching requests to a plugin executor, the router's own executor,
 	// or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouter ModelRouter
@@ -603,6 +607,35 @@ const (
 	// SelectionIDMetadataKey is the metadata key carrying the per-selection identifier in SchedulerOptions.Metadata.
 	SelectionIDMetadataKey = "selection_id"
 )
+
+const (
+	// SessionBindingOutcomeApplied reports that the advisor's recommendation created or replaced the binding.
+	SessionBindingOutcomeApplied = "applied"
+	// SessionBindingOutcomeSuperseded reports that a concurrent binding took precedence over the advisor's recommendation.
+	SessionBindingOutcomeSuperseded = "superseded"
+	// SessionBindingOutcomeUnbound reports that selection ended without committing or adopting a binding.
+	SessionBindingOutcomeUnbound = "unbound"
+)
+
+// SessionBindingOutcomeEvent describes the terminal native session-binding outcome
+// for a validated recommendation returned by a SessionBindingAdvisor plugin.
+type SessionBindingOutcomeEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// Provider is the normalized provider of the candidate recommended by the advisor.
+	Provider string `json:"provider"`
+	// Result is one of SessionBindingOutcomeApplied, SessionBindingOutcomeSuperseded,
+	// or SessionBindingOutcomeUnbound.
+	Result string `json:"result"`
+	// SelectionID matches UsageRecord.SelectionID for the same selection when available.
+	SelectionID string `json:"selection_id,omitempty"`
+}
+
+// SessionBindingOutcomeObserver optionally observes terminal native session-binding
+// outcomes for validated recommendations returned by the same plugin's SessionBindingAdvisor.
+type SessionBindingOutcomeObserver interface {
+	ObserveSessionBindingOutcome(context.Context, SessionBindingOutcomeEvent) error
+}
 
 // Scheduler chooses an auth candidate before the built-in scheduler runs.
 type Scheduler interface {

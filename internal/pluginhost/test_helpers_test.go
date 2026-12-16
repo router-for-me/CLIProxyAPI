@@ -278,6 +278,18 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errEval
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodSessionBindingOutcome:
+		if l.active.Capabilities.SessionBindingOutcomeObserver == nil {
+			return nil, fmt.Errorf("missing session binding outcome observer")
+		}
+		var event pluginapi.SessionBindingOutcomeEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errObserve := l.active.Capabilities.SessionBindingOutcomeObserver.ObserveSessionBindingOutcome(ctx, event); errObserve != nil {
+			return nil, errObserve
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
 	case pluginabi.MethodModelRoute:
 		if l.active.Capabilities.ModelRouter == nil {
 			return nil, fmt.Errorf("missing model router")
