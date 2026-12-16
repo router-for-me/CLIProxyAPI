@@ -297,6 +297,8 @@ func TestIsCodexClientUserAgentRecognizesCodexACPAndBypassesSIWC(t *testing.T) {
 		{name: "bare codex-acp prefix", userAgent: "codex-acp/0.166.0", wantCodex: true},
 		{name: "underscore codex_acp variant", userAgent: "codex_acp/0.166.0", wantCodex: true},
 		{name: "case-insensitive codex-acp", userAgent: "@AgentClientProtocol/Codex-ACP/0.166.0", wantCodex: true},
+		{name: "T3 Code Codex app-server", userAgent: "T3 Code/0.174.0 (Debian 13.0.0; x86_64) unknown (T3 Code; 0.1.13)", wantCodex: true},
+		{name: "unrelated T3 client", userAgent: "T3 Code browser/1.0", wantCodex: false},
 		{name: "non-codex curl", userAgent: "curl/8.7.1", wantCodex: false},
 		{name: "empty UA", userAgent: "", wantCodex: false},
 	}

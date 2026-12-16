@@ -52,6 +52,20 @@ func TestPrepareCodexMultiAgentV2ToolsAtResponsesBoundary(t *testing.T) {
 	}
 }
 
+func TestPrepareCodexMultiAgentV2ToolsForT3Code(t *testing.T) {
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{Client: sdkconfig.ClientConfig{Codex: sdkconfig.CodexClientConfig{OptimizeMultiAgentV2: true}}}, nil)
+	handler := NewOpenAIResponsesAPIHandler(base)
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	request.Header.Set("User-Agent", "T3 Code/0.174.0 (Debian 13.0.0; x86_64) unknown (T3 Code; 0.1.13)")
+	ginContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginContext.Request = request
+	payload := []byte(`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"properties":{"message":{"encrypted":true}}}}]}]}`)
+	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
+	if encrypted := ojson.GetBytesNoCopy(got, "tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+		t.Fatalf("spawn_agent message.encrypted was not removed: %s", got)
+	}
+}
+
 func TestPrepareCodexRequestPayloadUnchangedReturnsSameSlice(t *testing.T) {
 	t.Parallel()
 
