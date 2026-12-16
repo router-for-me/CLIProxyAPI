@@ -30,9 +30,11 @@ func TestAntigravityPrepareRequestUsesWebSearchExecutionModel(t *testing.T) {
 
 	exec := &AntigravityExecutor{cfg: &config.Config{}}
 	auth := newIssue7881TestAuth("ag-websearch-prepare")
-	payload := []byte(`{"model":"gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`)
+	// A translated web_search envelope names the requested model; the executor
+	// resolves it against the selected credential's catalog.
+	payload := []byte(`{"model":"gemini-4-neon","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"search"}]}]}}`)
 	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
 
 	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, false)
 	if errPrepare != nil {
@@ -44,9 +46,6 @@ func TestAntigravityPrepareRequestUsesWebSearchExecutionModel(t *testing.T) {
 	doc := ojson.NewDoc(prepared.translated)
 	if got := doc.Get("requestType").String(); got != "web_search" {
 		t.Fatalf("requestType = %q, want web_search", got)
-	}
-	if got := doc.Get("model").String(); got != "gemini-3.5-flash-lite" {
-		t.Fatalf("translated model = %q, want gemini-3.5-flash-lite", got)
 	}
 
 	// A credential whose own catalog has no web-search model is rejected
@@ -67,9 +66,9 @@ func TestAntigravityPrepareRequestCountTokensUsesWebSearchExecutionModel(t *test
 
 	exec := &AntigravityExecutor{cfg: &config.Config{}}
 	auth := newIssue7881TestAuth("ag-websearch-count")
-	payload := []byte(`{"model":"gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`)
+	payload := []byte(`{"model":"gemini-4-neon","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"search"}]}]}}`)
 	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
 
 	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, true)
 	if errPrepare != nil {
@@ -81,9 +80,6 @@ func TestAntigravityPrepareRequestCountTokensUsesWebSearchExecutionModel(t *test
 	doc := ojson.NewDoc(prepared.translated)
 	if got := doc.Get("requestType").String(); got != "web_search" {
 		t.Fatalf("requestType = %q, want web_search", got)
-	}
-	if got := doc.Get("model").String(); got != "gemini-3.5-flash-lite" {
-		t.Fatalf("translated model = %q, want gemini-3.5-flash-lite", got)
 	}
 }
 
@@ -110,9 +106,9 @@ func TestAntigravityPrepareRequestResolvesSameModelSearchAgainstCredentialCatalo
 	}
 	exec := &AntigravityExecutor{cfg: &config.Config{}}
 	auth := newIssue7881TestAuth("ag-websearch-acct-a")
-	payload := []byte(`{"model":"gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`)
+	payload := []byte(`{"model":"gemini-4-neon","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"search"}]}]}}`)
 	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
 
 	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, false)
 	if errPrepare != nil {
