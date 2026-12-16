@@ -3,8 +3,14 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -23,6 +29,26 @@ import (
 
 const defaultSchedulerReloadWaitTimeout = 10 * time.Second
 
+// globalRuntimeGeneration provides strictly monotonic positive generation numbers
+// within the process across all Host instances. Seeding from a 40-bit random base
+// lowers collision risk across restarts while staying well below IEEE-754
+// Number.MAX_SAFE_INTEGER (2^53 - 1) for browser/JS control planes.
+var globalRuntimeGeneration atomic.Uint64
+
+func init() {
+	var buf [8]byte
+	if _, errRand := rand.Read(buf[:]); errRand == nil {
+		seed := binary.BigEndian.Uint64(buf[:]) & ((uint64(1) << 40) - 1)
+		globalRuntimeGeneration.Store(seed)
+		return
+	}
+	globalRuntimeGeneration.Store(uint64(time.Now().UnixMilli()) & ((uint64(1) << 40) - 1))
+}
+
+func nextPluginRuntimeGeneration() uint64 {
+	return globalRuntimeGeneration.Add(1)
+}
+
 type schedulerReloadState struct {
 	reloading  bool
 	generation uint64
@@ -30,18 +56,20 @@ type schedulerReloadState struct {
 }
 
 type loadedPlugin struct {
-	id               string
-	path             string
-	version          string
-	name             string
-	priority         int
-	configYAML       []byte
-	plugin           pluginapi.Plugin
-	registered       bool
-	needsRecovery    bool
-	homeSuspended    bool // Protected by Host.mu.
-	client           pluginClient
-	callbackInstance *hostCallbackInstance
+	id                string
+	path              string
+	version           string
+	name              string
+	priority          int
+	runtimeGeneration uint64
+	artifactSHA256    string
+	configYAML        []byte
+	plugin            pluginapi.Plugin
+	registered        bool
+	needsRecovery     bool
+	homeSuspended     bool // Protected by Host.mu.
+	client            pluginClient
+	callbackInstance  *hostCallbackInstance
 }
 
 type modelExecutor interface {
@@ -101,7 +129,9 @@ type Host struct {
 	commandLineFlags           map[string]commandLineFlagRecord
 	commandLineHits            map[string]struct{}
 	managementRoutes           map[string]managementRouteRecord
+	reservedManagementRoutes   map[string]struct{}
 	resourceRoutes             map[string]resourceRouteRecord
+	managementRebuildSeq       uint64
 	streams                    *streamBridge
 	httpStreams                *hostHTTPStreamBridge
 	httpOperations             *hostHTTPOperationBridge
@@ -148,6 +178,7 @@ func New() *Host {
 		commandLineFlags:           make(map[string]commandLineFlagRecord),
 		commandLineHits:            make(map[string]struct{}),
 		managementRoutes:           make(map[string]managementRouteRecord),
+		reservedManagementRoutes:   make(map[string]struct{}),
 		resourceRoutes:             make(map[string]resourceRouteRecord),
 		streams:                    newStreamBridge(),
 		httpStreams:                newHostHTTPStreamBridge(),
@@ -261,6 +292,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if !rc.Enabled {
 		h.detachUnselectedPlugins(ctx, nil)
 		h.mu.Lock()
+		h.managementRebuildSeq++
 		h.managementRoutes = make(map[string]managementRouteRecord)
 		h.resourceRoutes = make(map[string]resourceRouteRecord)
 		h.rebuildActivePluginMapsLocked(nil)
@@ -498,6 +530,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if len(loadedFiles) > 0 {
 		h.cleanupFilesPending = false
 	}
+	h.managementRebuildSeq++
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
@@ -571,12 +604,20 @@ func (h *Host) startPluginLoad(ctx context.Context, file pluginFile, item runtim
 			return
 		}
 		guardedClient := newGuardedPluginClient(client)
+		// Production Unix/Windows shadow loaders supply the exact SHA-256 of the loaded
+		// shadow binary; non-shadow loaders (such as in-memory test doubles) fall back to hashing the path.
+		artifactDigest := pluginArtifactSHA256(guardedClient)
+		if artifactDigest == "" {
+			artifactDigest = hashPluginArtifactFile(file.Path)
+		}
 		loaded := &loadedPlugin{
-			id:               file.ID,
-			path:             file.Path,
-			version:          file.Version,
-			client:           guardedClient,
-			callbackInstance: pluginCallbackInstance(guardedClient),
+			id:                file.ID,
+			path:              file.Path,
+			version:           file.Version,
+			runtimeGeneration: nextPluginRuntimeGeneration(),
+			artifactSHA256:    artifactDigest,
+			client:            guardedClient,
+			callbackInstance:  pluginCallbackInstance(guardedClient),
 		}
 		plugin, okCall := h.callRegister(ctx, loaded, item)
 		request.result <- pluginLoadResult{loaded: loaded, plugin: plugin, initialized: okCall}
@@ -950,6 +991,7 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.executorProviders = make(map[string]struct{})
 	h.commandLineFlags = make(map[string]commandLineFlagRecord)
 	h.commandLineHits = make(map[string]struct{})
+	h.managementRebuildSeq++
 	h.managementRoutes = make(map[string]managementRouteRecord)
 	h.resourceRoutes = make(map[string]resourceRouteRecord)
 	h.pluginFileVersions = make(map[string]string)
@@ -1105,6 +1147,7 @@ func (h *Host) snapshotWithoutPluginLocked(id string) ([]capabilityRecord, bool)
 }
 
 func (h *Host) removePluginRuntimeStateLocked(id string) {
+	h.managementRebuildSeq++
 	for key, record := range h.managementRoutes {
 		if record.pluginID == id {
 			delete(h.managementRoutes, key)
@@ -1350,6 +1393,7 @@ func (h *Host) removeActivePluginRecord(id string) {
 	}
 	delete(h.activePluginPaths, id)
 	delete(h.activePluginVersions, id)
+	h.managementRebuildSeq++
 	records, enabled := h.snapshotWithoutPluginLocked(id)
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
@@ -1412,6 +1456,7 @@ func (h *Host) updateActivePluginRecord(record capabilityRecord) {
 		updated = append(updated, record)
 	}
 	sortRecords(updated)
+	h.managementRebuildSeq++
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
 		records:                 updated,
@@ -1684,4 +1729,29 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 
 func typeName(v any) string {
 	return fmt.Sprintf("%T", v)
+}
+
+func hashPluginArtifactFile(path string) string {
+	cleaned := cleanPluginPath(path)
+	if cleaned == "" {
+		return ""
+	}
+	file, errOpen := os.Open(cleaned)
+	if errOpen != nil {
+		return ""
+	}
+	defer func() {
+		if errClose := file.Close(); errClose != nil {
+			log.WithError(errClose).Debug("pluginhost: failed to close plugin artifact file after hashing")
+		}
+	}()
+	info, errStat := file.Stat()
+	if errStat != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	hasher := sha256.New()
+	if _, errCopy := io.Copy(hasher, file); errCopy != nil {
+		return ""
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
 }

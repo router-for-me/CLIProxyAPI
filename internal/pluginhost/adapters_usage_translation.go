@@ -95,14 +95,31 @@ func (h *Host) currentUsagePlugin(pluginID string) pluginapi.UsagePlugin {
 }
 
 func (h *Host) fusePlugin(id, method string, recovered any) {
+	h.fusePluginForGeneration(id, 0, method, recovered)
+}
+
+func (h *Host) fusePluginForGeneration(id string, generation uint64, method string, recovered any) {
 	if h == nil {
 		return
 	}
+	fusedCurrent := false
 	h.mu.Lock()
-	h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+	if generation == 0 {
+		h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+		fusedCurrent = true
+	} else if lp := h.loaded[id]; lp != nil && lp.runtimeGeneration == generation {
+		h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+		fusedCurrent = true
+	}
+	if fusedCurrent {
+		thinking.UnregisterPluginProviders(id)
+	}
 	h.mu.Unlock()
-	thinking.UnregisterPluginProviders(id)
-	log.WithField("plugin_id", id).WithField("method", method).Errorf("pluginhost: plugin panic recovered: %v\n%s", recovered, debug.Stack())
+	log.WithField("plugin_id", id).
+		WithField("runtime_generation", generation).
+		WithField("fused_current", fusedCurrent).
+		WithField("method", method).
+		Errorf("pluginhost: plugin panic recovered: %v\n%s", recovered, debug.Stack())
 }
 
 func (h *Host) isPluginFused(id string) bool {
@@ -110,8 +127,16 @@ func (h *Host) isPluginFused(id string) bool {
 		return false
 	}
 	h.mu.Lock()
-	_, fused := h.fused[id]
+	fused := h.isPluginFusedLocked(id)
 	h.mu.Unlock()
+	return fused
+}
+
+func (h *Host) isPluginFusedLocked(id string) bool {
+	if h == nil {
+		return false
+	}
+	_, fused := h.fused[id]
 	return fused
 }
 
