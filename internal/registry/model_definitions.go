@@ -107,6 +107,7 @@ func AntigravityWebSearchModelFor(modelID string) string {
 	if modelID == "" {
 		return ""
 	}
+	aliasMatch := ""
 	for _, model := range GetGlobalRegistry().GetAvailableModelsByProvider("antigravity") {
 		if model == nil {
 			continue
@@ -115,14 +116,20 @@ func AntigravityWebSearchModelFor(modelID string) string {
 		if currentModelID == "" {
 			continue
 		}
-		if antigravityModelMatchesCapabilityID(model, modelID) {
-			if model.SupportsWebSearch {
-				return currentModelID
-			}
-			return ""
+		if !antigravityModelMatchesCapabilityID(model, modelID) {
+			continue
+		}
+		if !antigravityModelWebSearchAllowed(model) {
+			continue
+		}
+		if currentModelID == modelID {
+			return currentModelID
+		}
+		if aliasMatch == "" {
+			aliasMatch = currentModelID
 		}
 	}
-	return ""
+	return aliasMatch
 }
 
 // antigravityModelMatchesCapabilityID reports whether a registry record is the

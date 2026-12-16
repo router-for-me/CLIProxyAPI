@@ -639,3 +639,25 @@ func TestAntigravityWebSearchExecutionModelSkipsExplicitlyVetoedModel(t *testing
 		t.Fatalf("AntigravityWebSearchExecutionModel(vetoed model) = %q, want fallback search model", got)
 	}
 }
+
+func TestAntigravityWebSearchModelForPrefersExactCapableRecordOverAlias(t *testing.T) {
+	registryRef := GetGlobalRegistry()
+	registryRef.RegisterClient("test-antigravity-websearch-alias-incapable", "antigravity", []*ModelInfo{
+		{ID: "team/gemini-route-alias-test", MetadataModelID: "gemini-route-alias-test"},
+	})
+	registryRef.RegisterClient("test-antigravity-websearch-alias-capable", "antigravity", []*ModelInfo{
+		{ID: "gemini-route-alias-test", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() {
+		registryRef.UnregisterClient("test-antigravity-websearch-alias-incapable")
+		registryRef.UnregisterClient("test-antigravity-websearch-alias-capable")
+	})
+
+	// Map iteration can visit the prefixed incapable record first; the exact
+	// capable record must still win.
+	for range 20 {
+		if got := AntigravityWebSearchModelFor("gemini-route-alias-test"); got != "gemini-route-alias-test" {
+			t.Fatalf("AntigravityWebSearchModelFor(alias) = %q, want exact capable record", got)
+		}
+	}
+}
