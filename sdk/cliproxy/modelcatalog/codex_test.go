@@ -31,6 +31,41 @@ func TestParseCodexClientModelsRejectsInvalidEffortUpdates(t *testing.T) {
 	}
 }
 
+type testPlanModel struct {
+	id      string
+	enabled bool
+}
+
+func (m *testPlanModel) CodexEffortFields() (string, *bool) {
+	return m.id, &m.enabled
+}
+
+func TestCodexPlansApplyEffortUpdates(t *testing.T) {
+	client, err := ParseCodexClientModels([]byte(testCodexClientModels))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := []*testPlanModel{{id: "example"}, {id: "unknown", enabled: true}, {id: "EXAMPLE"}}
+	plans := CodexPlans[testPlanModel, *testPlanModel]{CodexFree: original, CodexTeam: original, CodexPlus: original, CodexPro: original}
+	if !plans.ApplyCodexEffortUpdates(client) {
+		t.Fatal("expected a capability change")
+	}
+	for _, plan := range [][]*testPlanModel{plans.CodexFree, plans.CodexTeam, plans.CodexPlus, plans.CodexPro} {
+		if !plan[0].enabled || plan[1].enabled || plan[2] != original[2] {
+			t.Fatal("expected template capabilities and reuse of unchanged entries")
+		}
+	}
+	if original[0].enabled || !original[1].enabled {
+		t.Fatal("previous snapshot changed")
+	}
+	if plans.ApplyCodexEffortUpdates(client) {
+		t.Fatal("identical catalog triggered a refresh")
+	}
+	if !plans.ApplyCodexEffortUpdates(CodexClientModels{}) || plans.CodexPlus[0].enabled {
+		t.Fatal("missing template did not revoke support")
+	}
+}
+
 func TestCodexClientModelCapabilities(t *testing.T) {
 	catalog, err := ParseCodexClientModels([]byte(testCodexClientModels))
 	if err != nil {

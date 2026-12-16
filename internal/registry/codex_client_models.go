@@ -73,7 +73,7 @@ func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
 		return false, nil
 	}
 	next := *store.data
-	if !next.applyCodexEffortUpdates(client) {
+	if !next.ApplyCodexEffortUpdates(client) {
 		return false, nil
 	}
 	store.data = &next

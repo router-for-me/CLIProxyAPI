@@ -67,6 +67,51 @@ func (c CodexClientModels) SupportsConfigurationUpdate(slug string) bool {
 	return c.effortUpdates[strings.TrimSpace(slug)]
 }
 
+// CodexPlanModel exposes the upstream ID and a pointer to the model's own capability flag.
+type CodexPlanModel[T any] interface {
+	*T
+	CodexEffortFields() (string, *bool)
+}
+
+// CodexPlans holds the OAuth sections of a general model catalog.
+type CodexPlans[T any, M CodexPlanModel[T]] struct {
+	CodexFree []M `json:"codex-free"`
+	CodexTeam []M `json:"codex-team"`
+	CodexPlus []M `json:"codex-plus"`
+	CodexPro  []M `json:"codex-pro"`
+}
+
+// ApplyCodexEffortUpdates replaces legacy plan flags with client template capabilities.
+// Only changed entries and their slices are copied, preserving earlier snapshots.
+func (p *CodexPlans[T, M]) ApplyCodexEffortUpdates(client CodexClientModels) bool {
+	changed := false
+	for _, plan := range []*[]M{&p.CodexFree, &p.CodexTeam, &p.CodexPlus, &p.CodexPro} {
+		var updated []M
+		for i, model := range *plan {
+			if model == nil {
+				continue
+			}
+			id, current := model.CodexEffortFields()
+			supported := client.SupportsConfigurationUpdate(id)
+			if *current == supported {
+				continue
+			}
+			if updated == nil {
+				updated = slices.Clone(*plan)
+			}
+			next := M(new(*model))
+			_, flag := next.CodexEffortFields()
+			*flag = supported
+			updated[i] = next
+		}
+		if updated != nil {
+			*plan = updated
+			changed = true
+		}
+	}
+	return changed
+}
+
 // UsesResponsesLite reports whether a client template requests Responses Lite.
 func (c CodexClientModels) UsesResponsesLite(slug string) bool {
 	return c.responsesLite[strings.ToLower(strings.TrimSpace(slug))]

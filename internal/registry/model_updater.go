@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -200,30 +199,9 @@ func mergeProviderNames(existing, incoming []string) []string {
 	return merged
 }
 
-// Resolve only Codex OAuth plan entries. Copy changed entries and their slices
-// so readers of an older catalog keep a consistent snapshot.
-func (data *staticModelsJSON) applyCodexEffortUpdates(client modelcatalog.CodexClientModels) bool {
-	changed := false
-	for _, plan := range []*[]*ModelInfo{&data.CodexFree, &data.CodexTeam, &data.CodexPlus, &data.CodexPro} {
-		var updated []*ModelInfo
-		for i, model := range *plan {
-			supported := client.SupportsConfigurationUpdate(model.ID)
-			if model.SupportConfigurationUpdate == supported {
-				continue
-			}
-			if updated == nil {
-				updated = slices.Clone(*plan)
-			}
-			next := *model
-			next.SupportConfigurationUpdate = supported
-			updated[i] = &next
-		}
-		if updated != nil {
-			*plan = updated
-			changed = true
-		}
-	}
-	return changed
+// CodexEffortFields identifies the upstream model and its configuration-update flag.
+func (model *ModelInfo) CodexEffortFields() (string, *bool) {
+	return model.ID, &model.SupportConfigurationUpdate
 }
 
 func getModels() *staticModelsJSON {
