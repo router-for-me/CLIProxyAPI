@@ -191,3 +191,12 @@ func TestAntigravityWebSearchExecutionModelSkipsExplicitlyVetoedCredentialEntry(
 		t.Fatalf("selected = %+v ok=%v, want gemini-3.5-flash-lite", selected, okSelected)
 	}
 }
+
+func TestAntigravityWebSearchSelectionHonorsExplicitNegativeCapability(t *testing.T) {
+	models := []*registry.ModelInfo{{ID: "gemini-4-neon-high", SupportsWebSearch: true}}
+	// The credential catalog explicitly disabled search for the selected model
+	// even though a published registry record still advertises support.
+	if antigravityWebSearchSelectionSupportsSearch(models, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-neon-high", WebSearch: false, WebSearchExplicit: true}) {
+		t.Fatal("expected explicit negative capability to override the registry match")
+	}
+}
