@@ -176,6 +176,9 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	}
 	applyVertexOpenAPISettingsAttribute(a, metadata)
 	coreauth.ApplyCustomHeadersFromMetadata(a)
+	if plugin {
+		coreauth.InheritFileOwner(a, metadata)
+	}
 	coreauth.ApplyAuthOwnerMetadata(a)
 	for _, key := range []string{"fingerprint_profile", "fingerprint-profile"} {
 		if profile := strings.ToLower(grantString(metadata, key)); profile != "" {

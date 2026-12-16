@@ -144,7 +144,15 @@ async function poll() {
   if (!state) return;
   try {
     const res = await api("GET", "/oauth/status?state=" + encodeURIComponent(state));
-    if (res.status === "ok") {
+    if (res.status === "ok" && res.adopted === false) {
+      // Saved but not yet usable for requests: wait for runtime adoption.
+      if (res.adoption_error) {
+        endFlow("Account saved but could not be activated: " + res.adoption_error);
+        await refresh();
+      } else {
+        $("flow-status").textContent = "Activating account…";
+      }
+    } else if (res.status === "ok") {
       endFlow("Account connected.");
       await refresh();
     } else if (res.status === "error") {

@@ -89,6 +89,23 @@ func NormalizeOwner(owner string) string {
 	return owner
 }
 
+// InheritFileOwner copies the owner declared in raw auth file metadata onto a
+// plugin-parsed credential. The owner is host-managed, so the file wins over
+// whatever the plugin returned.
+func InheritFileOwner(auth *Auth, fileMeta map[string]any) {
+	if auth == nil {
+		return
+	}
+	owner, _ := fileMeta[MetadataKeyOwner].(string)
+	if owner = NormalizeOwner(owner); owner == "" {
+		return
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any, 1)
+	}
+	auth.Metadata[MetadataKeyOwner] = owner
+}
+
 // ApplyAuthOwnerMetadata copies the credential file owner into the auth attributes.
 func ApplyAuthOwnerMetadata(auth *Auth) {
 	if auth == nil {

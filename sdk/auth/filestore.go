@@ -370,6 +370,7 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 					}
 				}
 				cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+				cliproxyauth.InheritFileOwner(auth, metadata)
 				cliproxyauth.ApplyAuthOwnerMetadata(auth)
 			}
 			return auths, nil
