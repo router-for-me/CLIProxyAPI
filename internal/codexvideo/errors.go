@@ -25,6 +25,9 @@ func videoFailure(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if local, ok := errors.AsType[turnError](err); ok {
+		return local
+	}
 	if status, ok := errors.AsType[upstreamStatus](err); ok {
 		return status
 	}

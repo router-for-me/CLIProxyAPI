@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -864,6 +865,20 @@ func TestUploadDoesNotTouchDisk(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("upload wrote %d temp entries", len(entries))
+	}
+}
+
+func TestSanitizeFilenameDetachesLongName(t *testing.T) {
+	for _, prefix := range []string{"", "dir/"} {
+		want := strings.Repeat("a", maxFilenameBytes-len("界")) + "界"
+		input := prefix + want + strings.Repeat("界", 1024)
+		got := sanitizeFilename(input)
+		if got != want {
+			t.Fatalf("sanitized filename = %q, want %q", got, want)
+		}
+		if reflect.ValueOf(got).Pointer() == reflect.ValueOf(input[len(prefix):]).Pointer() {
+			t.Errorf("sanitized filename retained the original storage for prefix %q", prefix)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,8 +123,7 @@ func callerOwner(c *gin.Context) ([sha256.Size]byte, bool) {
 		_, _ = h.Write(n[:])
 		_, _ = h.Write([]byte(part))
 	}
-	copy(owner[:], h.Sum(nil))
-	return owner, true
+	return [sha256.Size]byte(h.Sum(owner[:0])), true
 }
 
 // Upload handles POST /v1/files (multipart: file + purpose=user_data).
@@ -331,23 +331,9 @@ func bodyErrorMessage(err error, maxFile int64) string {
 
 func formatMiB(n int64) string {
 	if n%(1<<20) == 0 {
-		return itoa(n>>20) + " MiB"
+		return strconv.FormatInt(n>>20, 10) + " MiB"
 	}
-	return itoa(n) + " bytes"
-}
-
-func itoa(n int64) string {
-	var b [20]byte
-	i := len(b)
-	if n == 0 {
-		return "0"
-	}
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+	return strconv.FormatInt(n, 10) + " bytes"
 }
 
 // rejectUnread asks the server to close a connection whose body was not read.
@@ -586,7 +572,8 @@ func sanitizeFilename(name string) string {
 	if name == "" || name == "." || name == ".." {
 		return defaultFilename
 	}
-	return name
+	// Avoid retaining a large multipart header through a short substring.
+	return strings.Clone(name)
 }
 
 func writeError(c *gin.Context, status int, errType, code, param, message string) {

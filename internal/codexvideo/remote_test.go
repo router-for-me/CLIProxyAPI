@@ -349,6 +349,49 @@ func TestUploadRetriesTransientBlobFailures(t *testing.T) {
 	}
 }
 
+func TestPutBlobLongRetryAfter(t *testing.T) {
+	target, err := validateUploadURL(signedUploadURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &fakeTransport{handle: func(_ recordedRequest, _ int) *http.Response {
+		return response(503, "", "busy", "Retry-After", "300")
+	}}
+	client := &http.Client{Transport: transport}
+	t.Run("attempt limit", func(t *testing.T) {
+		sleeps := noSleep(t)
+		errPut := putBlob(t.Context(), client, target, nil, []byte("hello"))
+		if errPut == nil || !strings.Contains(errPut.Error(), "status 503") {
+			t.Fatalf("putBlob() error = %v, want status 503", errPut)
+		}
+		if puts := len(transport.all()); puts != 5 || len(*sleeps) != 4 {
+			t.Fatalf("puts = %d sleeps = %v, want five attempts and four delays", puts, *sleeps)
+		}
+		for _, delay := range *sleeps {
+			if delay != 300*time.Second {
+				t.Errorf("delay = %v, want 300s", delay)
+			}
+		}
+	})
+	t.Run("cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		previous := sleepContext
+		t.Cleanup(func() { sleepContext = previous })
+		sleepContext = func(waitCtx context.Context, delay time.Duration) error {
+			cancel()
+			return waitCtx.Err()
+		}
+		before := len(transport.all())
+		if errPut := putBlob(ctx, client, target, nil, []byte("hello")); errPut != context.Canceled {
+			t.Fatalf("putBlob() error = %v, want context cancellation", errPut)
+		}
+		if puts := len(transport.all()) - before; puts != 1 {
+			t.Fatalf("puts = %d, want one attempt", puts)
+		}
+	})
+}
+
 func TestUploadBlobFailureOmitsSignature(t *testing.T) {
 	noSleep(t)
 	transport := &fakeTransport{}

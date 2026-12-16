@@ -58,8 +58,6 @@ const (
 )
 
 var (
-	blobUploadBudget = 5 * time.Minute
-
 	finalizeRetryDelay  = 250 * time.Millisecond
 	blobBackoffBase     = 125 * time.Millisecond
 	nowFunc             = time.Now
@@ -306,7 +304,6 @@ func (r Remote) finalize(ctx context.Context, client *http.Client, fileID string
 func putBlob(ctx context.Context, client *http.Client, target *url.URL, uploadHeaders map[string]string, data []byte) error {
 	host := target.Hostname()
 	started := nowFunc()
-	deadline := started.Add(blobUploadBudget)
 	for attempt := 1; ; attempt++ {
 		requestID := uuid.NewString()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(data))
@@ -352,12 +349,12 @@ func putBlob(ctx context.Context, client *http.Client, target *url.URL, uploadHe
 			retryable = resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout
 			serverDelay, hasDelay = blobRetryAfter(resp.Header)
 		}
+		if !retryable || attempt >= maxBlobAttempts {
+			return failure
+		}
 		delay := serverDelay
 		if !hasDelay {
 			delay = backoff(blobBackoffBase, attempt)
-		}
-		if !retryable || attempt >= maxBlobAttempts || delay >= deadline.Sub(nowFunc()) {
-			return failure
 		}
 		if err = sleepContext(ctx, delay); err != nil {
 			return err

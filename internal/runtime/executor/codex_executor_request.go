@@ -380,7 +380,9 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 	}
 	plainReq.Header = req.Header.Clone()
 	plainReq.Header.Del("Content-Encoding")
-	prepareHeaders(plainReq)
+	if prepareHeaders != nil {
+		prepareHeaders(plainReq)
+	}
 	alignCodexContentEncoding(plainReq)
 	resp, errDo = client.Do(plainReq)
 	if errDo != nil {

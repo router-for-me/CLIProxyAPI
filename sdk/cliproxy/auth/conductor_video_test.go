@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -37,8 +38,13 @@ func (e *videoTestExecutor) Execute(ctx context.Context, a *Auth, req core.Reque
 	e.calls = append(e.calls, a.ID)
 	if len(e.calls) == 1 {
 		if e.failure.uploaded {
-			body := []byte(`{"tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-test"}]}]}`)
-			_, err := codexvideo.Run(ctx, req.Model, body, e, func([]byte) ([]byte, error) { return nil, e.failure })
+			body := []byte(`{"model":"video-retry-test","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-test"}]}]}`)
+			_, err := codexvideo.Run(ctx, body, e, func(payload []byte, turn *codexvideo.Turn) ([]byte, error) {
+				if errPrepare := turn.Prepare(ctx, ojson.NewDoc(payload)); errPrepare != nil {
+					return nil, errPrepare
+				}
+				return nil, e.failure
+			})
 			return core.Response{}, err
 		}
 		return core.Response{}, e.failure
@@ -65,7 +71,7 @@ func TestVideoCredentialRetryBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err := m.Execute(codexvideo.WithFile(t.Context(), []byte("control")), []string{"codex"}, core.Request{Model: model}, core.Options{})
+			_, err := m.Execute(codexvideo.WithFile(t.Context(), "file-test", []byte("control")), []string{"codex"}, core.Request{Model: model}, core.Options{})
 			if failure.uploaded {
 				if err == nil || len(e.calls) != 1 || e.refreshCalls != 0 {
 					t.Fatalf("unsafe replay: calls=%v refresh=%d err=%v", e.calls, e.refreshCalls, err)

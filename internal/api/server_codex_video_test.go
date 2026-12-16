@@ -5,9 +5,12 @@ import (
 	"context"
 	"io"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
@@ -22,20 +25,27 @@ type videoRouteExecutor struct {
 	media    []byte
 	selected string
 	model    string
+	delay    time.Duration
 }
 
 func (e *videoRouteExecutor) Execute(ctx context.Context, a *auth.Auth, req core.Request, _ core.Options) (core.Response, error) {
 	e.model = req.Model
 	e.selected = a.ID
 	e.media = codexvideo.File(ctx)
-	return core.Response{Payload: []byte(`{"id":"resp_1","object":"response","output":[]}`)}, nil
+	if e.delay > 0 {
+		<-time.After(e.delay)
+	}
+	return core.Response{Payload: []byte(`{"id":"resp_1","object":"response","output":[]}`), Headers: http.Header{"Content-Type": {"text/event-stream"}, "X-Upstream": {"ok"}}}, nil
 }
+
 func TestVideoFileToResponses(t *testing.T) {
 	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\nmultimedia:\n  codex-video: true\n"))
 	if err != nil || !cfg.CodexVideo {
 		t.Fatalf("v8 config: %v", err)
 	}
 	cfg.APIKeys = []string{"video-test-one", "video-test-two"}
+	cfg.PassthroughHeaders = true
+	cfg.NonStreamKeepAliveInterval = 1
 	s := newTestServerWithConfig(t, cfg)
 	exec := new(videoRouteExecutor)
 	s.handlers.AuthManager.RegisterExecutor(exec)
@@ -59,6 +69,9 @@ func TestVideoFileToResponses(t *testing.T) {
 		s.engine.ServeHTTP(w, req)
 		if w.Code != code {
 			t.Fatalf("%s %s: want %d got %d: %s", method, path, code, w.Code, w.Body.String())
+		}
+		if path == "/v1/responses" && code == http.StatusOK && (w.Header().Get("Content-Type") != "application/json" || w.Header().Get("X-Upstream") != "ok") {
+			t.Fatalf("unexpected non-streaming response headers: %v", w.Header())
 		}
 		return w.Body.String()
 	}
@@ -104,6 +117,17 @@ func TestVideoFileToResponses(t *testing.T) {
 	if !bytes.Equal(exec.media, media) {
 		t.Fatal("selected executor did not receive the uploaded bytes")
 	}
+	synctest.Test(t, func(t *testing.T) {
+		exec.delay = 2200 * time.Millisecond
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(prompt))
+		req.Header.Set("Authorization", "Bearer "+owner)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.engine.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !w.Flushed || !strings.HasPrefix(w.Body.String(), "\n\n") || !ojson.ValidBytes(w.Body.Bytes()) || w.Result().Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("missing JSON keepalive: status=%d flushed=%t body=%q", w.Code, w.Flushed, w.Body.String())
+		}
+	})
 	request("DELETE", "/v1/files/"+id, owner, "", nil, 200)
 	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(prompt), 404)
 }

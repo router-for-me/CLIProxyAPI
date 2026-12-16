@@ -59,17 +59,20 @@ func (h *OpenAIResponsesAPIHandler) handleVideo(c *gin.Context, body []byte) boo
 		reject(http.StatusBadRequest, "Video requires a locally registered Codex OAuth model")
 		return true
 	}
+	c.Header("Content-Type", "application/json")
 	ctx, cancel := h.GetContextWithCancel(h, c, c.Request.Context())
-	res, failure := h.ExecuteProtocolWithAuthManager(codexvideo.WithFile(ctx, data), handlers.ProtocolExecutionRequest{
+	stopKeepAlive := h.StartNonStreamingKeepAlive(c, ctx)
+	res, failure := h.ExecuteProtocolWithAuthManager(codexvideo.WithFile(ctx, fileID, data), handlers.ProtocolExecutionRequest{
 		EntryProtocol: h.HandlerType(), ExitProtocol: h.HandlerType(), ForcedProvider: "codex", Model: model, Body: body,
 	})
+	stopKeepAlive()
 	if failure != nil {
 		h.WriteErrorResponse(c, failure)
 		cancel(failure.Error)
 		return true
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), res.Headers)
-	c.Data(http.StatusOK, "application/json", res.Body)
+	_, _ = c.Writer.Write(res.Body)
 	cancel()
 	return true
 }

@@ -28,7 +28,7 @@ func TestVideoCredentialFailureScope(t *testing.T) {
 				}
 			}}
 			remote := Remote{Token: "fixture", AccountID: "test", Client: &http.Client{Transport: tr}}
-			_, err := Run(WithFile(t.Context(), []byte("control")), "gpt-6.3-astra", []byte(requestBody), remote, func([]byte) ([]byte, error) {
+			_, err := runVideoFixture(WithFile(t.Context(), "file-control", []byte("control")), []byte(requestBody), remote, func([]byte) ([]byte, error) {
 				if stage == "inference" {
 					return nil, syntheticFailure(code)
 				}

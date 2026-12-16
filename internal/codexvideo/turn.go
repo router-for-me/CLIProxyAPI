@@ -14,16 +14,24 @@ import (
 // Keep file bytes out of JSON, headers, auth metadata and request logging.
 type fileKey struct{}
 
-func WithFile(ctx context.Context, data []byte) context.Context {
-	return context.WithValue(ctx, fileKey{}, data)
+type stagedFile struct {
+	id   string
+	data []byte
 }
-func File(ctx context.Context) []byte {
+
+func WithFile(ctx context.Context, id string, data []byte) context.Context {
+	return context.WithValue(ctx, fileKey{}, stagedFile{id: id, data: data})
+}
+
+func fileFromContext(ctx context.Context) stagedFile {
 	if ctx == nil {
-		return nil
+		return stagedFile{}
 	}
-	b, _ := ctx.Value(fileKey{}).([]byte)
-	return b
+	file, _ := ctx.Value(fileKey{}).(stagedFile)
+	return file
 }
+
+func File(ctx context.Context) []byte { return fileFromContext(ctx).data }
 
 // Reference recognizes the hosted subset only. Unrelated Responses requests
 // (including functions named video_read) must keep their existing route.
@@ -40,7 +48,8 @@ func Reference(body []byte) (string, bool, error) {
 	unsupported := errors.New("expected one server video_read tool and one uploaded video in a non-streaming user message with text")
 	invalid := false
 	for _, m := range root.Get("input").Array() {
-		if m.Get("role").String() != "user" || !m.Get("content").IsArray() {
+		kind := m.Get("type").String()
+		if (kind != "" && kind != "message") || m.Get("role").String() != "user" || !m.Get("content").IsArray() {
 			invalid = true
 		}
 		for _, part := range m.Get("content").Array() {
@@ -52,6 +61,9 @@ func Reference(body []byte) (string, bool, error) {
 				}
 				id = part.Get("file_id").String()
 			case "input_text":
+				if part.Get("text").Type != ojson.String {
+					invalid = true
+				}
 			default:
 				invalid = true
 			}
@@ -84,11 +96,52 @@ func (turnError) IsRequestStop() bool   { return true }
 
 const reader = `[{"type":"function","name":"video_read","description":"Inspect the attached video in seconds [start,end), frames only. Start at 0. At most 12 frames per call, 4 calls total. Choose fps for the window. Shorter results may indicate the end.","strict":true,"parameters":{"type":"object","properties":{"start":{"type":"number"},"end":{"type":"number"},"fps":{"type":"number"}},"required":["start","end","fps"],"additionalProperties":false}}]`
 
+// Turn binds the upload and all frames to one sequence of inference requests.
+type Turn struct {
+	viewer Viewer
+	ref    string
+	frames []string
+}
+
+// Prepare checks the finalized business payload without restoring filtered fields.
+// Only upload once the first request has passed payload and identity checks.
+func (t *Turn) Prepare(ctx context.Context, doc *ojson.Doc) error {
+	model := doc.Get("model")
+	if model.Type != ojson.String || model.String() == "" || doc.Get("tools.#").Int() != 1 ||
+		doc.Get("tools.0.type").String() != "function" || doc.Get("tools.0.name").String() != "video_read" {
+		return turnError{"video requires a model and the video_read function in the final payload"}
+	}
+	remaining := t.frames
+	for _, item := range doc.Get("input").Array() {
+		for _, part := range item.Get("content").Array() {
+			if part.Get("type").String() != "input_image" {
+				continue
+			}
+			if item.Get("role").String() != "user" || len(remaining) == 0 || part.Get("image_url").String() != remaining[0] {
+				return turnError{"video frames changed in the final payload"}
+			}
+			remaining = remaining[1:]
+		}
+	}
+	if len(remaining) != 0 {
+		return turnError{"video frames missing from the final payload"}
+	}
+	if t.ref == "" {
+		ref, err := t.viewer.Upload(ctx, File(ctx), model.String())
+		if err != nil || ref == "" {
+			return videoFailure(ctx, err)
+		}
+		t.ref = ref
+	}
+	return nil
+}
+
 // Run uses normal Codex Responses inference for each turn. Never let a
 // failed read degrade into an answer based on the prompt alone.
-func Run(ctx context.Context, model string, body []byte, v Viewer, infer func([]byte) ([]byte, error)) ([]byte, error) {
-	data := File(ctx)
-	if _, matched, err := Reference(body); !matched || err != nil || len(data) == 0 {
+func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) ([]byte, error)) (out []byte, errRun error) {
+	// Interceptors can rewrite the request after the caller-scoped lookup.
+	file := fileFromContext(ctx)
+	if id, matched, errRef := Reference(body); !matched || errRef != nil || len(file.data) == 0 || id != file.id {
 		return nil, turnError{"invalid hosted video request"}
 	}
 	doc := ojson.NewDoc(body)
@@ -110,10 +163,13 @@ func Run(ctx context.Context, model string, body []byte, v Viewer, infer func([]
 	if err := doc.Set("tool_choice", map[string]string{"type": "function", "name": "video_read"}); err != nil {
 		return nil, err
 	}
-	ref, err := v.Upload(ctx, data, model)
-	if err != nil || ref == "" {
-		return nil, videoFailure(ctx, err)
-	}
+	turn := &Turn{viewer: v}
+	// A local failure while assembling a later turn must not replay an upload either.
+	defer func() {
+		if errRun != nil {
+			errRun = videoFailure(ctx, errRun)
+		}
+	}()
 	// Sum every numeric usage field, including nested details such as
 	// cached_tokens and reasoning_tokens, across all rounds.
 	totals := map[string]int64{}
@@ -123,9 +179,12 @@ func Run(ctx context.Context, model string, body []byte, v Viewer, infer func([]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		response, err := infer(doc.Bytes())
-		if err != nil {
-			return nil, videoFailure(ctx, err)
+		response, errInfer := infer(doc.Bytes(), turn)
+		if errInfer != nil {
+			return nil, errInfer
+		}
+		if turn.ref == "" {
+			return nil, turnError{"video inference skipped upload validation"}
 		}
 		result := ojson.ParseBytes(response)
 		result.Get("usage").ForEach(func(key, value ojson.Result) bool {
@@ -179,15 +238,19 @@ func Run(ctx context.Context, model string, body []byte, v Viewer, infer func([]
 			}
 			return final.Bytes(), nil
 		}
-		args := ojson.ParseBytes([]byte(call.Get("arguments").String()))
+		rawArgs := []byte(call.Get("arguments").String())
+		if !ojson.ValidBytes(rawArgs) {
+			return nil, turnError{"invalid video read arguments"}
+		}
+		args := ojson.ParseBytes(rawArgs)
 		start, end, fps := args.Get("start").Float(), args.Get("end").Float(), args.Get("fps").Float()
 		callID := call.Get("call_id").String()
 		if round == 4 || callID == "" || args.Get("start").Type != ojson.Number || args.Get("end").Type != ojson.Number || args.Get("fps").Type != ojson.Number || !(start >= 0 && start < end && end <= 36000 && fps >= 0.01 && fps <= 60 && math.Ceil((end-start)*fps) <= 12) {
 			return nil, turnError{"invalid video read or sample limit exceeded"}
 		}
-		images, err := v.View(ctx, ref, start, end, fps)
-		if err != nil || len(images) == 0 || len(images) > 12 {
-			return nil, videoFailure(ctx, err)
+		images, errView := v.View(ctx, turn.ref, start, end, fps)
+		if errView != nil || len(images) == 0 || len(images) > 12 {
+			return nil, videoFailure(ctx, errView)
 		}
 		reads = append(reads, map[string]any{"type": "video_read_call", "id": "vrc_" + callID, "call_id": callID, "status": "completed", "execution": "server", "start_seconds": start, "end_seconds": end, "modalities": []string{"frames"}, "frames": map[string]any{"fps": fps}})
 		// Replay the round in order like Codex CLI does with store=false:
@@ -214,6 +277,7 @@ func Run(ctx context.Context, model string, body []byte, v Viewer, infer func([]
 			if bytes > 16<<20 {
 				return nil, turnError{"video frame budget exceeded"}
 			}
+			turn.frames = append(turn.frames, img)
 			parts = append(parts, map[string]string{"type": "input_image", "image_url": img})
 		}
 		if err := doc.Set("input.-1", map[string]any{"role": "user", "content": parts}); err != nil {

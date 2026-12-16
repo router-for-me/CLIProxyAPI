@@ -149,18 +149,17 @@ func (h *BaseAPIHandler) ApplyDecisionsModelCapabilities(c *gin.Context, catalog
 	}
 }
 
-func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
+// Check explicit provider constraints before dispatching a routed plugin executor.
+func validateForcedProviderRoute(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
-	if forcedProvider == "" || entryProtocol != Interactions {
+	routeProvider := strings.ToLower(strings.TrimSpace(routeDecision.Provider))
+	if forcedProvider == "" || (routeDecision.ExecutorPluginID == "" && (routeProvider == "" || routeProvider == forcedProvider)) {
 		return nil
 	}
-	if routeDecision.ExecutorPluginID != "" {
+	if entryProtocol == Interactions {
 		return nativeInteractionsExecutionError()
 	}
-	if routeProvider := strings.ToLower(strings.TrimSpace(routeDecision.Provider)); routeProvider != "" && routeProvider != forcedProvider {
-		return nativeInteractionsExecutionError()
-	}
-	return nil
+	return &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("this request requires direct %s execution", forcedProvider)}
 }
 
 func nativeInteractionsExecutionError() *interfaces.ErrorMessage {
