@@ -163,6 +163,41 @@ func TestAntigravityEnterpriseLoginRejectsBadOptionsBeforeStartingSession(t *tes
 	}
 }
 
+// The start response acknowledges the account type the session completes. A
+// client that asked for an enterprise login relies on it to tell this server
+// from one that accepts the options and ignores them.
+func TestAntigravityLoginStartAcknowledgesAuthMode(t *testing.T) {
+	stub := &stubAntigravityEnterpriseOAuthService{}
+	router, _, _ := newAntigravityEnterpriseLoginRouter(t, stub)
+	for _, tc := range []struct {
+		name, body            string
+		wantMode, wantProject any
+	}{
+		{"enterprise", `{"provider":"antigravity","auth_mode":"business_licensed_enterprise","project_id":"projects/acme-gemini-prod"}`, "business_licensed_enterprise", "acme-gemini-prod"},
+		{"explicit consumer", `{"provider":"antigravity","auth_mode":"personal_consumer"}`, "personal_consumer", nil},
+		{"no mode", `{"provider":"antigravity"}`, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/auth-url", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("StartOAuthV8 status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			var resp map[string]any
+			if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+				t.Fatalf("unmarshal start response: %v", errUnmarshal)
+			}
+			state, _ := resp["state"].(string)
+			t.Cleanup(func() { CancelOAuthSession(state) })
+			if resp["auth_mode"] != tc.wantMode || resp["project_id"] != tc.wantProject {
+				t.Fatalf("acknowledgment = (auth_mode=%v, project_id=%v), want (%v, %v)", resp["auth_mode"], resp["project_id"], tc.wantMode, tc.wantProject)
+			}
+		})
+	}
+}
+
 func TestAntigravityEnterpriseLoginFailsWhenLicenceCannotBeVerified(t *testing.T) {
 	for _, tc := range []struct {
 		name string

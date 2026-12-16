@@ -287,7 +287,7 @@ func TestClient_EnterpriseOAuthStartPostsOptionsInBody(t *testing.T) {
 		if err := json.Unmarshal([]byte(readBody(t, r)), &gotBody); err != nil {
 			t.Errorf("decode body: %v", err)
 		}
-		writeJSON(t, w, map[string]any{"url": "https://x", "state": "s"})
+		writeJSON(t, w, map[string]any{"url": "https://x", "state": "s", "auth_mode": "business_licensed_enterprise", "project_id": "acme-gemini-prod"})
 	}))
 	defer srv.Close()
 
@@ -356,6 +356,38 @@ func TestClient_EnterpriseOAuthStartErrors(t *testing.T) {
 			t.Fatalf("v0 requests = %d, want no fallback to the consumer login", got)
 		}
 	})
+
+	// A v8 server that predates enterprise login answers 200 and ignores the
+	// options, so it would run consumer onboarding. Without the acknowledgment
+	// the login is refused and the session the server started is cancelled.
+	for name, response := range map[string]map[string]any{
+		"v8 server that ignores the options":        {"status": "ok", "url": "https://x", "state": "s-old"},
+		"v8 server that acknowledges consumer mode": {"status": "ok", "url": "https://x", "state": "s-old", "auth_mode": "personal_consumer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cancelled []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v8/management/oauth/auth-url":
+					writeJSON(t, w, response)
+				case r.Method == http.MethodDelete && r.URL.Path == "/v8/management/oauth/session":
+					cancelled = append(cancelled, r.URL.Query().Get("state"))
+					writeJSON(t, w, map[string]any{"status": "ok"})
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			data, err := NewClientWithBaseURL(srv.URL, "secret").StartAntigravityEnterpriseOAuthFlow("acme-gemini-prod")
+			if err == nil || data != nil || !strings.Contains(err.Error(), "does not support enterprise login") {
+				t.Fatalf("result = (%v, %v), want an unsupported-server error and no session data", data, err)
+			}
+			if len(cancelled) != 1 || cancelled[0] != "s-old" {
+				t.Fatalf("cancelled sessions = %q, want the started session cancelled once", cancelled)
+			}
+		})
+	}
 }
 
 // TestClient_V8MissingNodeWrites verifies that an absent config node is treated

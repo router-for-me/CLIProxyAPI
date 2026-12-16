@@ -950,6 +950,16 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	// Acknowledge the account type this session completes. A server that
+	// predates these options accepts and ignores them, so a client that asked
+	// for an enterprise login treats a response without the acknowledgment as
+	// a consumer login and refuses it.
+	if loginOpts.authMode != "" {
+		respPayload["auth_mode"] = loginOpts.authMode
+	}
+	if loginOpts.projectID != "" {
+		respPayload["project_id"] = loginOpts.projectID
+	}
 	bindOAuthSessionTarget(c, state, respPayload)
 
 	isWebUI := isWebUIRequest(c)

@@ -1092,6 +1092,11 @@ const antigravityEnterpriseAuthMode = "business_licensed_enterprise"
 // enterprise subscription licensed on projectID. The options travel in the
 // POST body so the project stays out of the URL. Only the v8 endpoint accepts
 // them, so there is no v0 fallback: a consumer login would be the wrong account type.
+//
+// A v8 server that predates enterprise login accepts the request and ignores
+// the options, which would sign in a consumer account. The server must echo
+// the enterprise auth_mode; without that acknowledgment the session it started
+// is cancelled and the login is refused.
 func (c *Client) StartAntigravityEnterpriseOAuthFlow(projectID string) (map[string]any, error) {
 	body, errMarshal := json.Marshal(map[string]any{
 		"provider":   "antigravity",
@@ -1115,6 +1120,11 @@ func (c *Client) StartAntigravityEnterpriseOAuthFlow(projectID string) (map[stri
 	var result map[string]any
 	if errDecode := json.Unmarshal(data, &result); errDecode != nil {
 		return nil, errDecode
+	}
+	if !strings.EqualFold(strings.TrimSpace(getString(result, "auth_mode")), antigravityEnterpriseAuthMode) {
+		// Best effort: the refusal stands whether or not the cancel succeeds.
+		_ = c.CancelAuthSession(getString(result, "state"))
+		return nil, fmt.Errorf("the server does not support enterprise login: it did not acknowledge the enterprise mode and would sign in a consumer account")
 	}
 	return result, nil
 }

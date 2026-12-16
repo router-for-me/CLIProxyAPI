@@ -327,7 +327,7 @@ func TestOAuthTabEnterpriseStartSendsProjectAndShowsIt(t *testing.T) {
 	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotBody = readBody(t, r)
-		writeJSON(t, w, map[string]any{"url": "https://accounts.example/auth", "state": "state-ent"})
+		writeJSON(t, w, map[string]any{"url": "https://accounts.example/auth", "state": "state-ent", "auth_mode": "business_licensed_enterprise"})
 	}))
 	defer srv.Close()
 
