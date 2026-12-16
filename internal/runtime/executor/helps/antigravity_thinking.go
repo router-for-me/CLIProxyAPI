@@ -76,8 +76,14 @@ func (model AntigravityRequestModel) TranslationModelInfo(req cliproxyexecutor.R
 		}
 		return nil
 	}
-	ws := model.WebSearch
-	return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+	if model.WebSearch || model.WebSearchExplicit {
+		ws := model.WebSearch
+		return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+	}
+	// A selected thinking variant without explicit search capability is missing
+	// direct support, not a veto: let the translator fall back to the account
+	// web-search model.
+	return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: false}
 }
 
 const minClaudeThinkingBudget int64 = 1024

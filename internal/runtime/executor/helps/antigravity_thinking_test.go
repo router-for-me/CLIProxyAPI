@@ -536,3 +536,23 @@ func TestApplyAntigravityRequestThinkingDocWebSearchKeepsCallerThinking(t *testi
 		})
 	}
 }
+
+func TestTranslationModelInfoNonExplicitVariantDoesNotVetoWebSearch(t *testing.T) {
+	model := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-low",
+			WebSearch:         false,
+			WebSearchExplicit: false,
+		},
+	}
+	info := model.TranslationModelInfo(cliproxyexecutor.Request{}, "gemini-4-neon", sdktranslator.FormatOpenAIResponse)
+	if info == nil || info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil {
+		t.Fatalf("non-explicit variant must not report an explicit web-search capability: %+v", info)
+	}
+	explicit := model
+	explicit.WebSearchExplicit = true
+	explicitInfo := explicit.TranslationModelInfo(cliproxyexecutor.Request{}, "gemini-4-neon", sdktranslator.FormatClaude)
+	if explicitInfo == nil || explicitInfo.NativeCapabilities == nil || explicitInfo.NativeCapabilities.WebSearch == nil || *explicitInfo.NativeCapabilities.WebSearch {
+		t.Fatalf("explicit negative must report false: %+v", explicitInfo)
+	}
+}

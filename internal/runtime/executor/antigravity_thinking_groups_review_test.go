@@ -192,7 +192,9 @@ func TestAntigravityThinkingGroupsReviewClaudeSearchUsesTarget(t *testing.T) {
 	check(auth, true)
 	replacement := auth.Clone()
 	setReviewThinkingGroupSnapshot(t, client, replacement, withoutSearch, nil)
-	check(replacement, false)
+	// Without an explicit search entry the selected variant has no direct
+	// search capability; the account catalog still advertises it for search.
+	check(replacement, true)
 	check(auth, true)
 	setReviewThinkingGroupSnapshot(t, client, replacement, withoutSearch, map[string]bool{reviewHigh: true, reviewLow: false})
 	check(replacement, false)
