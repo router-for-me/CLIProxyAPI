@@ -545,6 +545,72 @@ func (l *APIResponseStreamLogger) AppendChunk(chunk []byte) {
 	})
 }
 
+// RecordMetadata retains upstream response status and headers on the bound
+// request attempt so an asynchronous stream worker never reads or mutates a
+// pooled Gin context.
+func (l *APIResponseStreamLogger) RecordMetadata(status int, headers http.Header) {
+	if l == nil {
+		return
+	}
+	logging.SetResponseHeaders(l.ctx, headers)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.capture != nil && l.capture.IsClosed() {
+		return
+	}
+	if l.deferredOnly {
+		if l.capture != nil {
+			l.capture.RecordResponseMetadata(status, headers)
+		}
+		return
+	}
+	if l.attempt == nil {
+		return
+	}
+	var write func([]byte) bool
+	if l.responseSource != nil {
+		l.attempt.mu.Lock()
+		defer l.attempt.mu.Unlock()
+		write = func(payload []byte) bool {
+			updateTrailingNewlines(l.attempt, payload)
+			if errWrite := l.responseSource.AppendBytes(payload); errWrite != nil {
+				log.WithError(errWrite).Warn("failed to append api response log part")
+				return false
+			}
+			return true
+		}
+	} else {
+		if l.memoryCapture == nil {
+			return
+		}
+		l.memoryCapture.mu.Lock()
+		defer l.memoryCapture.mu.Unlock()
+		if l.memoryCapture.closed {
+			return
+		}
+		write = func(payload []byte) bool {
+			updateTrailingNewlines(l.attempt, payload)
+			if l.attempt.response == nil {
+				l.attempt.response = &strings.Builder{}
+			}
+			l.attempt.response.Write(payload)
+			return true
+		}
+	}
+	if status > 0 && !l.attempt.statusWritten {
+		write([]byte(fmt.Sprintf("Status: %d\n", status)))
+		l.attempt.statusWritten = true
+	}
+	if !l.attempt.headersWritten {
+		builder := &strings.Builder{}
+		builder.WriteString("Headers:\n")
+		writeHeaders(builder, headers)
+		write([]byte(builder.String()))
+		l.attempt.headersWritten = true
+		write([]byte("\n"))
+	}
+}
+
 // RecordError retains a local stream failure on the bound request capture.
 func (l *APIResponseStreamLogger) RecordError(err error) {
 	if l == nil || err == nil || l.capture == nil {
