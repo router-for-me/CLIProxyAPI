@@ -623,3 +623,19 @@ func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityWebSearchExecutionModelSkipsExplicitlyVetoedModel(t *testing.T) {
+	registryRef := GetGlobalRegistry()
+	veto := false
+	registryRef.RegisterClient("test-antigravity-websearch-veto", "antigravity", []*ModelInfo{
+		{ID: "gemini-4-veto-test", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &veto}},
+		{ID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() {
+		registryRef.UnregisterClient("test-antigravity-websearch-veto")
+	})
+
+	if got := AntigravityWebSearchExecutionModel("gemini-4-veto-test"); got != "gemini-3.5-flash-lite" {
+		t.Fatalf("AntigravityWebSearchExecutionModel(vetoed model) = %q, want fallback search model", got)
+	}
+}

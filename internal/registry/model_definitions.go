@@ -163,12 +163,12 @@ func AntigravityWebSearchExecutionModel(modelID string) string {
 		}
 		if antigravityModelMatchesCapabilityID(model, modelID) {
 			requestedFound = true
-			if model.SupportsWebSearch {
+			if antigravityModelWebSearchAllowed(model) {
 				return native
 			}
 			continue
 		}
-		if fallback == "" && model.SupportsWebSearch {
+		if fallback == "" && antigravityModelWebSearchAllowed(model) {
 			fallback = native
 		}
 	}
@@ -176,6 +176,18 @@ func AntigravityWebSearchExecutionModel(modelID string) string {
 		return fallback
 	}
 	return ""
+}
+
+// antigravityModelWebSearchAllowed reports whether the record advertises web
+// search and is not explicitly vetoed for it.
+func antigravityModelWebSearchAllowed(model *ModelInfo) bool {
+	if model == nil || !model.SupportsWebSearch {
+		return false
+	}
+	if capabilities := model.NativeCapabilities; capabilities != nil && capabilities.WebSearch != nil && !*capabilities.WebSearch {
+		return false
+	}
+	return true
 }
 
 // antigravityNativeCapabilityModelID returns the upstream native model identity

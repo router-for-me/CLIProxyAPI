@@ -9,6 +9,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -153,5 +154,40 @@ func TestAntigravityWebSearchExecutionModelKeepsSearchCapableSelection(t *testin
 	})
 	if selected, ok := antigravityWebSearchExecutionModelForCredential(context.Background(), &config.Config{}, auth, reviewHigh, thinking.LevelLow); ok {
 		t.Fatalf("selected %q, want rejection when the thinking variant is not search-capable", selected.ID)
+	}
+}
+
+func TestAntigravityWebSearchSelectionSupportsSynthesizedFamilyVariant(t *testing.T) {
+	veto := false
+	models := []*registry.ModelInfo{{ID: "gemini-4-neon", SupportsWebSearch: true}}
+	// A bare family route restored from persisted hints resolves to a variant
+	// that is not a separately published registry record.
+	if !antigravityWebSearchSelectionSupportsSearch(models, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-neon-high", WebSearch: true}) {
+		t.Fatal("expected search-capable synthesized variant to be accepted")
+	}
+	if antigravityWebSearchSelectionSupportsSearch(models, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-neon-low"}) {
+		t.Fatal("expected non-search synthesized variant to be rejected")
+	}
+	// A published record for the selected variant still decides, including an explicit veto.
+	vetoModels := []*registry.ModelInfo{
+		{ID: "gemini-4-neon-high", SupportsWebSearch: true, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &veto}},
+	}
+	if antigravityWebSearchSelectionSupportsSearch(vetoModels, cliproxyauth.AntigravityModelSelection{ID: "gemini-4-neon-high", WebSearch: true}) {
+		t.Fatal("expected explicitly vetoed variant to be rejected")
+	}
+}
+
+func TestAntigravityWebSearchExecutionModelSkipsExplicitlyVetoedCredentialEntry(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	veto := false
+	reg.RegisterClient("ag-websearch-veto", "antigravity", []*registry.ModelInfo{
+		{ID: "gemini-4-neon", SupportsWebSearch: true, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &veto}},
+		{ID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() { reg.UnregisterClient("ag-websearch-veto") })
+	auth := newIssue7881TestAuth("ag-websearch-veto")
+	selected, okSelected := antigravityWebSearchExecutionModelForCredential(context.Background(), &config.Config{}, auth, "gemini-4-neon", "")
+	if !okSelected || selected.ID != "gemini-3.5-flash-lite" {
+		t.Fatalf("selected = %+v ok=%v, want gemini-3.5-flash-lite", selected, okSelected)
 	}
 }

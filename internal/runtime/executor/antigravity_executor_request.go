@@ -279,7 +279,7 @@ func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *c
 	envelopeCandidate := -1
 	seen := make(map[string]struct{}, len(models))
 	for _, m := range models {
-		if m == nil || !m.SupportsWebSearch {
+		if !antigravityWebSearchModelAllowed(m) {
 			continue
 		}
 		// Use the native upstream identity, not a published OAuth alias.
@@ -310,12 +310,24 @@ func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *c
 	// model inside the credential's search-capable entries.
 	for _, candidate := range candidates {
 		selected := cliproxyauth.SelectAntigravityModel(ctx, credential, candidate, string(level), cfg)
-		if selected.ID == "" || !antigravityWebSearchSelectionSupportsSearch(models, selected.ID) {
+		if selected.ID == "" || !antigravityWebSearchSelectionSupportsSearch(models, selected) {
 			continue
 		}
 		return helps.AntigravityRequestModel{AntigravityModelSelection: selected, Level: level}, true
 	}
 	return helps.AntigravityRequestModel{}, false
+}
+
+// antigravityWebSearchModelAllowed reports whether a credential catalog record
+// advertises web search and is not explicitly vetoed for it.
+func antigravityWebSearchModelAllowed(m *registry.ModelInfo) bool {
+	if m == nil || !m.SupportsWebSearch {
+		return false
+	}
+	if capabilities := m.NativeCapabilities; capabilities != nil && capabilities.WebSearch != nil && !*capabilities.WebSearch {
+		return false
+	}
+	return true
 }
 
 // antigravityWebSearchCapabilityModelID returns the native upstream model id
@@ -325,21 +337,33 @@ func antigravityWebSearchCapabilityModelID(m *registry.ModelInfo) string {
 }
 
 // antigravityWebSearchSelectionSupportsSearch reports whether the model the
-// credential actually selects is still one of its web-search-capable entries.
-func antigravityWebSearchSelectionSupportsSearch(models []*registry.ModelInfo, selectedID string) bool {
-	selectedID = strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(selectedID)).ModelName)
+// credential actually selects is still search-capable. A published record for
+// the selected model decides; otherwise the capability the credential catalog
+// resolved for it applies (for example a bare family route restored from
+// persisted hints selecting a search-capable variant).
+func antigravityWebSearchSelectionSupportsSearch(models []*registry.ModelInfo, selected cliproxyauth.AntigravityModelSelection) bool {
+	selectedID := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(selected.ID)).ModelName)
 	if selectedID == "" {
 		return false
 	}
+	matched := false
+	allowed := false
 	for _, m := range models {
-		if m == nil || !m.SupportsWebSearch {
+		if m == nil {
 			continue
 		}
-		if id := antigravityWebSearchCapabilityModelID(m); id != "" && strings.EqualFold(id, selectedID) {
-			return true
+		if id := antigravityWebSearchCapabilityModelID(m); id == "" || !strings.EqualFold(id, selectedID) {
+			continue
+		}
+		matched = true
+		if antigravityWebSearchModelAllowed(m) {
+			allowed = true
 		}
 	}
-	return false
+	if matched {
+		return allowed
+	}
+	return selected.WebSearch
 }
 
 // antigravityWebSearchNativeModelID returns the upstream model behind a
