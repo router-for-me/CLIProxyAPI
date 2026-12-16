@@ -61,12 +61,28 @@ func WithWebsocketTurnAuthorizer(ctx context.Context, authorize func([]byte) ([]
 }
 
 func AuthorizeWebsocketTurn(ctx context.Context, payload []byte) ([]byte, error) {
+	_, rejection, errAuth := AuthorizeWebsocketTurnWithUsage(ctx, payload)
+	return rejection, errAuth
+}
+
+// WithWebsocketTurnUsageAuthorizer supplies a per-turn check that also reports
+// native key attribution. A nil flag preserves the existing usage identity.
+func WithWebsocketTurnUsageAuthorizer(ctx context.Context, authorize func([]byte) (*bool, []byte, error)) context.Context {
+	return context.WithValue(ctx, websocketTurnAuthorizerKey{}, authorize)
+}
+
+// AuthorizeWebsocketTurnWithUsage returns the native key flag, rejection payload and error.
+func AuthorizeWebsocketTurnWithUsage(ctx context.Context, payload []byte) (*bool, []byte, error) {
 	if ctx == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	authorize, _ := ctx.Value(websocketTurnAuthorizerKey{}).(func([]byte) ([]byte, error))
-	if authorize == nil {
-		return nil, nil
+	check := ctx.Value(websocketTurnAuthorizerKey{})
+	if authorize, _ := check.(func([]byte) (*bool, []byte, error)); authorize != nil {
+		return authorize(payload)
 	}
-	return authorize(payload)
+	if authorize, _ := check.(func([]byte) ([]byte, error)); authorize != nil {
+		rejection, errAuth := authorize(payload)
+		return nil, rejection, errAuth
+	}
+	return nil, nil, nil
 }

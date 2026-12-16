@@ -8049,7 +8049,7 @@ func TestResponsesWebsocketTurnRefreshesNativeKeyUsage(t *testing.T) {
 
 func TestResponsesWebsocketDuplexTurnAuthLeavesContextIdentity(t *testing.T) {
 	access := sdkaccess.NewManager()
-	access.SetProviders([]sdkaccess.Provider{&revocableWebsocketAccessProvider{}})
+	access.SetProviders([]sdkaccess.Provider{&revocableWebsocketAccessProvider{nativeKeyUsage: true}})
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
 	h.AccessManager = access
 
@@ -8061,12 +8061,12 @@ func TestResponsesWebsocketDuplexTurnAuthLeavesContextIdentity(t *testing.T) {
 	turn := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 	turn.Header.Set("Authorization", "Bearer key-1")
 
-	principal, errAuth := h.authenticateResponsesWebsocketTurn(c, turn, []byte(`{"type":"response.create"}`), "gpt-5.5", false)
+	result, errAuth := h.authenticateResponsesWebsocketTurn(c, turn, []byte(`{"type":"response.create"}`), "gpt-5.5", false)
 	if errAuth != nil {
 		t.Fatalf("turn auth: %v", errAuth.Error)
 	}
-	if principal != "key-1" {
-		t.Fatalf("principal = %q, want %q", principal, "key-1")
+	if result == nil || result.Principal != "key-1" || !result.NativeKeyUsage {
+		t.Fatalf("expected verified turn identity, got %+v", result)
 	}
 	if got := c.GetString("userApiKey"); got != "other-request" {
 		t.Fatalf("userApiKey = %q, want the context's own identity", got)

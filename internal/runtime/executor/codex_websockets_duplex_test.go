@@ -245,6 +245,15 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
 			ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
 			ctx = coreusage.WithHomeSelection(ctx, coreusage.HomeSelection{Model: "home-route"})
+			initialNative := boundary == "response.completed"
+			ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", initialNative)
+			ctx = core.WithWebsocketTurnUsageAuthorizer(ctx, func(payload []byte) (*bool, []byte, error) {
+				native := initialNative
+				if ojson.GetBytes(payload, "type").String() == "response.steer" {
+					native = !initialNative
+				}
+				return &native, nil, nil
+			})
 			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 8)}
 			coreusage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
@@ -317,6 +326,9 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			ids := make(map[string]bool)
 			for turn := range 3 {
 				record := capture.await(t)
+				if want := initialNative != (turn == 1); record.IsNativeKey != want {
+					t.Errorf("turn %d native key = %v, want %v", turn, record.IsNativeKey, want)
+				}
 				if record.HomeSelection == nil || record.HomeSelection.Reused != (turn > 0) || record.HomeSelection.Model != "home-route" {
 					t.Fatalf("turn %d accounting=%+v", turn, record.HomeSelection)
 				}
