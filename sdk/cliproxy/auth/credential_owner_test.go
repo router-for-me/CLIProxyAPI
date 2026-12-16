@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"testing"
+	"time"
 
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -113,4 +114,24 @@ func TestManagerSelectionRespectsCredentialOwner(t *testing.T) {
 	if len(carol) != 0 {
 		t.Fatalf("carol picked %v, want nothing", carol)
 	}
+}
+
+func TestHomeDispatchSelectionRespectsCredentialOwner(t *testing.T) {
+	dispatcher := &fixtureHomeDispatcher{payload: []byte(`{"auth":{"id":"cred-1","provider":"codex","metadata":{"owner":"alice"}}}`)}
+	manager := newHomeSelectionTestManager(t, dispatcher)
+	manager.executors["codex"] = schedulerTestExecutor{provider: "codex"}
+
+	bob := WithCredentialOwnerScope(context.Background(), CredentialOwnerScope{User: "bob", AllowShared: true})
+	if selection, errPick := manager.pickHomeDispatchSelection(bob, "gpt", cliproxyexecutor.Options{}); selection != nil || errPick == nil {
+		t.Fatalf("bob got alice's Home credential: selection=%#v error=%v", selection, errPick)
+	}
+	if freeze := manager.HomeDispatchBundle().registry.FreezeInFlight(time.Now()); len(freeze.Executions) != 0 {
+		t.Fatalf("rejected selection was not released: %#v", freeze)
+	}
+	alice := WithCredentialOwnerScope(context.Background(), CredentialOwnerScope{User: "alice"})
+	selection, errPick := manager.pickHomeDispatchSelection(alice, "gpt", cliproxyexecutor.Options{})
+	if errPick != nil || selection == nil {
+		t.Fatalf("alice: selection=%#v error=%v", selection, errPick)
+	}
+	selection.End("test")
 }

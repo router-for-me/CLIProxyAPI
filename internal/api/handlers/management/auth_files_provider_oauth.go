@@ -115,13 +115,19 @@ func applyOAuthOwnerToRecord(owner string, record *coreauth.Auth) {
 	if record.Metadata == nil {
 		record.Metadata = make(map[string]any)
 	}
+	if existing, _ := record.Metadata[coreauth.MetadataKeyOwner].(string); existing == owner {
+		// Already namespaced. Provider file names may start with the owner text
+		// (user "claude"), so the prefix itself is not a reliable marker.
+		coreauth.ApplyAuthOwnerMetadata(record)
+		return
+	}
 	record.Metadata[coreauth.MetadataKeyOwner] = owner
 	coreauth.ApplyAuthOwnerMetadata(record)
 	ownerPrefix := owner + "-"
-	if id := strings.TrimSpace(record.ID); id != "" && !strings.HasPrefix(id, ownerPrefix) {
+	if id := strings.TrimSpace(record.ID); id != "" {
 		record.ID = ownerPrefix + id
 	}
-	if name := strings.TrimSpace(record.FileName); name != "" && !strings.HasPrefix(name, ownerPrefix) {
+	if name := strings.TrimSpace(record.FileName); name != "" {
 		record.FileName = ownerPrefix + name
 	}
 }

@@ -64,3 +64,11 @@ func TestStateFromRedirectURL(t *testing.T) {
 		t.Fatalf("stateFromRedirectURL() = %q", got)
 	}
 }
+
+func TestApplyOAuthOwnerToRecordPrefixesOwnerMatchingProviderName(t *testing.T) {
+	record := &coreauth.Auth{ID: "claude-user@example.com.json", FileName: "claude-user@example.com.json", Provider: "claude"}
+	applyOAuthOwnerToRecord("claude", record)
+	if record.ID != "claude-claude-user@example.com.json" || record.FileName != record.ID {
+		t.Fatalf("record ID/FileName = %q/%q, want owner namespace", record.ID, record.FileName)
+	}
+}

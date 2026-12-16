@@ -197,6 +197,13 @@ func prepareAntigravityLoginSaveWithConfig(ctx context.Context, store coreauth.S
 			name = entry.ID
 		}
 		sameName := strings.EqualFold(name, record.FileName) || strings.EqualFold(entry.ID, record.ID)
+		if !strings.EqualFold(credentialOwner(entry), credentialOwner(record)) {
+			// Credentials of different access users never replace each other.
+			if sameName {
+				return ctx, errAntigravityLoginRecovery
+			}
+			continue
+		}
 		legacySlot := legacyName != "" && strings.EqualFold(filepath.Base(name), legacyName)
 		isAntigravity := strings.EqualFold(strings.TrimSpace(entry.Provider), "antigravity")
 		if !isAntigravity && !sameName && !legacySlot {
@@ -536,4 +543,17 @@ func checkAntigravityNonFileStoreTarget(ctx context.Context, store coreauth.Stor
 		}
 	}
 	return nil
+}
+
+// credentialOwner returns the access user owning auth, reading metadata when
+// the owner attribute has not been applied yet.
+func credentialOwner(auth *coreauth.Auth) string {
+	if owner := coreauth.AuthOwner(auth); owner != "" {
+		return owner
+	}
+	if auth == nil {
+		return ""
+	}
+	owner, _ := auth.Metadata[coreauth.MetadataKeyOwner].(string)
+	return coreauth.NormalizeOwner(owner)
 }

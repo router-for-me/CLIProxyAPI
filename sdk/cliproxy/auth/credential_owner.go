@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
@@ -107,4 +108,18 @@ func ApplyAuthOwnerMetadata(auth *Auth) {
 		auth.Attributes = make(map[string]string)
 	}
 	auth.Attributes[AttributeOwner] = owner
+}
+
+// homeSelectionOwnerAuth fills the owner attribute from metadata when a Home
+// selection carries a credential that was not normalized locally.
+func homeSelectionOwnerAuth(auth *Auth) *Auth {
+	if auth == nil || AuthOwner(auth) != "" {
+		return auth
+	}
+	ApplyAuthOwnerMetadata(auth)
+	return auth
+}
+
+func credentialOwnerMismatchError() error {
+	return &Error{Code: "credential_owner_mismatch", Message: "selected credential is not available to this user", HTTPStatus: http.StatusForbidden}
 }

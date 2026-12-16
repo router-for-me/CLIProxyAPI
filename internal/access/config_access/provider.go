@@ -18,14 +18,16 @@ func Register(cfg *sdkconfig.SDKConfig) {
 
 	keys := normalizeKeys(cfg.APIKeys)
 	users := userKeys(cfg.AccessUsers)
-	if len(keys) == 0 && len(users) == 0 {
+	// Configured users keep authentication on even if all their keys were
+	// dropped as conflicts; otherwise requests without a key would pass.
+	if len(keys) == 0 && len(users) == 0 && len(cfg.AccessUsers) == 0 {
 		sdkaccess.UnregisterProvider(sdkaccess.AccessProviderTypeConfigAPIKey)
 		return
 	}
 
 	sdkaccess.RegisterProvider(
 		sdkaccess.AccessProviderTypeConfigAPIKey,
-		newProviderWithUsers(sdkaccess.DefaultAccessProviderName, keys, users),
+		newProviderWithUsers(sdkaccess.DefaultAccessProviderName, keys, users, len(cfg.AccessUsers) > 0),
 	)
 }
 
@@ -38,13 +40,15 @@ type provider struct {
 	name  string
 	keys  map[string]struct{}
 	users map[string]accessUser
+	// enforce rejects requests even when no key is usable.
+	enforce bool
 }
 
 func newProvider(name string, keys []string) *provider {
-	return newProviderWithUsers(name, keys, nil)
+	return newProviderWithUsers(name, keys, nil, false)
 }
 
-func newProviderWithUsers(name string, keys []string, users map[string]accessUser) *provider {
+func newProviderWithUsers(name string, keys []string, users map[string]accessUser, enforce bool) *provider {
 	providerName := strings.TrimSpace(name)
 	if providerName == "" {
 		providerName = sdkaccess.DefaultAccessProviderName
@@ -53,7 +57,7 @@ func newProviderWithUsers(name string, keys []string, users map[string]accessUse
 	for _, key := range keys {
 		keySet[key] = struct{}{}
 	}
-	return &provider{name: providerName, keys: keySet, users: users}
+	return &provider{name: providerName, keys: keySet, users: users, enforce: enforce}
 }
 
 // userKeys maps every user API key to its user. A key claimed by two users is
@@ -98,7 +102,7 @@ func (p *provider) Authenticate(_ context.Context, r *http.Request) (*sdkaccess.
 	if p == nil {
 		return nil, sdkaccess.NewNotHandledError()
 	}
-	if len(p.keys) == 0 && len(p.users) == 0 {
+	if len(p.keys) == 0 && len(p.users) == 0 && !p.enforce {
 		return nil, sdkaccess.NewNotHandledError()
 	}
 	authHeader := r.Header.Get("Authorization")

@@ -13,7 +13,7 @@ func TestProviderAuthenticatesAccessUsers(t *testing.T) {
 	p := newProviderWithUsers("", []string{"plain"}, userKeys([]sdkconfig.AccessUser{
 		{Name: "alice", APIKeys: []string{"alice-key", "dup"}},
 		{Name: "bob", APIKeys: []string{"bob-key", "dup"}, AllowShared: true},
-	}))
+	}), false)
 	authenticate := func(key string) (*sdkaccess.Result, *sdkaccess.AuthError) {
 		req := httptest.NewRequest("GET", "/v1/models", nil)
 		req.Header.Set("Authorization", "Bearer "+key)
@@ -31,5 +31,20 @@ func TestProviderAuthenticatesAccessUsers(t *testing.T) {
 	}
 	if _, err := authenticate("dup"); err == nil {
 		t.Fatal("a key claimed by two users must not authenticate")
+	}
+}
+
+func TestProviderStaysEnforcingWhenAllUserKeysConflict(t *testing.T) {
+	p := newProviderWithUsers("", nil, userKeys([]sdkconfig.AccessUser{
+		{Name: "alice", APIKeys: []string{"dup"}},
+		{Name: "bob", APIKeys: []string{"dup"}},
+	}), true)
+	req := httptest.NewRequest("GET", "/v1/models", nil)
+	if _, err := p.Authenticate(context.Background(), req); !sdkaccess.IsAuthErrorCode(err, sdkaccess.AuthErrorCodeNoCredentials) {
+		t.Fatalf("no key: err = %v, want no credentials", err)
+	}
+	req.Header.Set("Authorization", "Bearer dup")
+	if _, err := p.Authenticate(context.Background(), req); !sdkaccess.IsAuthErrorCode(err, sdkaccess.AuthErrorCodeInvalidCredential) {
+		t.Fatalf("conflicting key: err = %v, want invalid credential", err)
 	}
 }
