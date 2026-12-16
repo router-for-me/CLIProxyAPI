@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -116,6 +117,34 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
 }
 
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if codexvideo.File(ctx) == nil {
+		return e.executeTurn(ctx, auth, req, opts)
+	}
+	// Bind upload, viewing and inference to this exact OAuth selection. In
+	// particular, never forward a video to a configured OpenAI-compatible URL.
+	if !cliproxyauth.SupportsCodexVideo(ctx, auth, opts.Headers) || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
+		return resp, codexvideo.ErrUnsupported
+	}
+	token, _ := codexCredsForRequest(ctx, auth, opts.Headers)
+	account, _ := auth.Metadata["account_id"].(string)
+	if token == "" || account == "" {
+		return resp, codexvideo.ErrUnsupported
+	}
+	remote := codexvideo.Remote{Client: helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0), Token: token, AccountID: account}
+	payload, err := codexvideo.Run(ctx, req.Model, req.Payload, remote, func(body []byte) ([]byte, error) {
+		req.Payload, opts.OriginalRequest = body, body
+		turn, errTurn := e.executeTurn(ctx, auth, req, opts)
+		resp = turn
+		return turn.Payload, errTurn
+	})
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	resp.Payload = payload
+	return resp, nil
+}
+
+func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	if opts.Alt == "responses/compact" {
@@ -192,9 +221,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if !isCompactionSummary {
 		ensureWebSearchToolForHistoryDoc(doc, opts.Headers)
 	}
+	video := codexvideo.File(ctx) != nil
 	if !useSIWC {
 		normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
-		if !isCompactionSummary && helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
+		if !video && !isCompactionSummary && helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
 				checkModel = baseModel
@@ -207,7 +237,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	} else {
 		applyCodexSIWCRequestBodyRulesDoc(doc, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
 	}
-	normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+	if !video {
+		normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+	}
 	helps.NormalizeCodexToolSchemasDoc(doc)
 	optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, opts.Headers, e.cfg, auth, isCompat)
 	replayScope, _, errReplay := applyCodexReasoningReplayCacheRequiredDoc(ctx, from, req, opts, doc)
@@ -250,11 +282,15 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
+	logBody := sessionInstructions.LogBody(upstreamBody)
+	if codexvideo.File(ctx) != nil {
+		logBody = nil
+	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
-		Body:      sessionInstructions.LogBody(upstreamBody),
+		Body:      logBody,
 		Provider:  e.Identifier(),
 		AuthID:    authID,
 		AuthLabel: authLabel,

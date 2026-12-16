@@ -1442,6 +1442,10 @@ oauth:
 
 # Image and video behavior.
 multimedia:
+  # Experimental: stage MP4 files in memory for Codex OAuth video reads.
+  # Requires authenticated callers. See docs/codex-video.md before enabling.
+  codex-video: false
+
   # disable-image-generation supports: false (default), true, "chat", or "passthrough".
   # - true: disable image_generation everywhere (also returns 404 for /v1/images/generations and /v1/images/edits).
   # - "chat": disable image_generation injection on non-images endpoints, but keep /v1/images/generations and /v1/images/edits enabled.
