@@ -235,3 +235,193 @@ func TestWindowsPowerState_DimmedDisplayClearsMaintenanceWake(t *testing.T) {
 		t.Fatalf("post-dimmed-wake +15s checkReadiness() = %v, want nil", errReady)
 	}
 }
+
+func TestWindowsPowerState_S0DisplayOffActiveTrafficAllowsRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 8, 8, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	// Display turns off and Windows enters S0 Modern Standby (Issue #9108).
+	state.handleDisplayState(windowsDisplayStateOff)
+	if errDark := state.checkReadiness("Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without activity checkReadiness() = %v, want ErrRefreshDeferred", errDark)
+	}
+
+	// A missing start time must never bypass standby deferral.
+	now = now.Add(20 * time.Second)
+	state.recordUpstreamSuccess("claude", time.Time{}, now)
+	if errZeroStart := state.checkReadiness("Claude"); !errors.Is(errZeroStart, ErrRefreshDeferred) {
+		t.Fatalf("zero startedAt checkReadiness() = %v, want ErrRefreshDeferred", errZeroStart)
+	}
+
+	// A request started before display-off but completing after display-off must not bypass deferral.
+	preOffStart := time.Date(2026, 12, 14, 3, 8, 6, 0, time.UTC)
+	state.recordUpstreamSuccess("claude", preOffStart, now)
+	if errPre := state.checkReadiness("Claude"); !errors.Is(errPre, ErrRefreshDeferred) {
+		t.Fatalf("pre-standby request completing after display off checkReadiness() = %v, want ErrRefreshDeferred", errPre)
+	}
+
+	// A request started within the initial 15s grace window after display-off must not bypass deferral.
+	graceStart := time.Date(2026, 12, 14, 3, 8, 15, 0, time.UTC)
+	state.recordUpstreamSuccess("claude", graceStart, now)
+	if errGrace := state.checkReadiness("Claude"); !errors.Is(errGrace, ErrRefreshDeferred) {
+		t.Fatalf("request started inside display-off grace window checkReadiness() = %v, want ErrRefreshDeferred", errGrace)
+	}
+
+	// Workload continues serving traffic while display stays off (04:17-04:18 -> due at 04:18:57).
+	activeStart := time.Date(2026, 12, 14, 4, 17, 0, 0, time.UTC)
+	activeComplete := time.Date(2026, 12, 14, 4, 18, 0, 0, time.UTC)
+	now = activeComplete
+	state.recordUpstreamSuccess("claude", activeStart, activeComplete)
+
+	now = time.Date(2026, 12, 14, 4, 18, 57, 0, time.UTC)
+	if errReady := state.checkReadiness("Claude"); errReady != nil {
+		t.Fatalf("S0 display off with recent upstream success checkReadiness() = %v, want nil", errReady)
+	}
+
+	// Once the activity window expires, deferral protection resumes automatically.
+	now = activeComplete.Add(defaultWindowsStandbyActivityWindow + time.Second)
+	if errExpired := state.checkReadiness("Claude"); !errors.Is(errExpired, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off after activity window expiry checkReadiness() = %v, want ErrRefreshDeferred", errExpired)
+	}
+}
+
+func TestWindowsPowerState_S0SuspendAndAutomaticWakeActiveTrafficGuards(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 8, 8, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+
+	// Activity started within settleDelay of suspend must stay deferred (protects S3/S0 lid-close transition).
+	now = now.Add(10 * time.Second)
+	state.recordUpstreamSuccess("claude", now.Add(-2*time.Second), now)
+	if errEarly := state.checkReadiness("Claude"); !errors.Is(errEarly, ErrRefreshDeferred) {
+		t.Fatalf("suspend +10s checkReadiness() = %v, want ErrRefreshDeferred", errEarly)
+	}
+
+	// Connected Standby process still running and completing remote requests well after suspend -> ready.
+	now = time.Date(2026, 12, 14, 4, 17, 30, 0, time.UTC)
+	state.recordUpstreamSuccess("claude", now.Add(-5*time.Second), now)
+	now = now.Add(30 * time.Second)
+	if errActive := state.checkReadiness("Claude"); errActive != nil {
+		t.Fatalf("connected standby active traffic after suspend checkReadiness() = %v, want nil", errActive)
+	}
+
+	// A new automatic maintenance wake resets the standby gate so earlier activity cannot bypass it.
+	now = now.Add(1 * time.Minute)
+	state.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+	if errAuto := state.checkReadiness("Claude"); !errors.Is(errAuto, ErrRefreshDeferred) {
+		t.Fatalf("new automatic wake checkReadiness() = %v, want ErrRefreshDeferred", errAuto)
+	}
+
+	// Only activity started after automaticWakeAt + settleDelay proves sustained active traffic.
+	now = now.Add(20 * time.Second)
+	state.recordUpstreamSuccess("claude", now.Add(-2*time.Second), now)
+	if errReady := state.checkReadiness("Claude"); errReady != nil {
+		t.Fatalf("sustained activity after automatic wake settle checkReadiness() = %v, want nil", errReady)
+	}
+}
+
+func TestWindowsPowerState_OutOfOrderEligibleCompletionsKeepLatestCompletion(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 8, 8, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	preStandbyStart := now.Add(-30 * time.Second)
+	state.handleDisplayState(windowsDisplayStateOff)
+
+	// Two eligible post-standby requests overlap: A starts at 04:00 and completes at 04:10;
+	// B starts at 04:01 and completes earlier at 04:02.
+	reqAStart := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	reqBStart := time.Date(2026, 12, 14, 4, 1, 0, 0, time.UTC)
+	reqBComplete := time.Date(2026, 12, 14, 4, 2, 0, 0, time.UTC)
+	reqAComplete := time.Date(2026, 12, 14, 4, 10, 0, 0, time.UTC)
+
+	now = reqBComplete
+	state.recordUpstreamSuccess("claude", reqBStart, reqBComplete)
+
+	// A finishes at 04:10 and must extend the activity window even though reqAStart < reqBStart.
+	now = reqAComplete
+	state.recordUpstreamSuccess("claude", reqAStart, reqAComplete)
+
+	// An ineligible pre-standby slow request finishing at 04:10:05 must be ignored without overwriting A.
+	now = reqAComplete.Add(5 * time.Second)
+	state.recordUpstreamSuccess("claude", preStandbyStart, now)
+
+	// At 04:10:30 (8.5m after B, but only 30s after A), refresh must still be allowed.
+	now = reqAComplete.Add(30 * time.Second)
+	if errReady := state.checkReadiness("Claude"); errReady != nil {
+		t.Fatalf("checkReadiness() after out-of-order eligible completion = %v, want nil", errReady)
+	}
+}
+
+func TestWindowsPowerState_NonS0SuspendedDoesNotBypassWithActivity(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, false)
+
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+	now = now.Add(2 * time.Minute)
+	state.recordUpstreamSuccess("claude", now.Add(-5*time.Second), now)
+
+	if errSusp := state.checkReadiness("Claude"); !errors.Is(errSusp, ErrRefreshDeferred) {
+		t.Fatalf("non-S0 suspended checkReadiness() = %v, want ErrRefreshDeferred", errSusp)
+	}
+}
+
+func TestWindowsPowerState_ProviderScopedActivityIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 14, 3, 8, 8, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	now = now.Add(1 * time.Hour)
+
+	// Unrelated provider traffic must not unblock Claude or Codex refreshes.
+	state.recordUpstreamSuccess("gemini", now.Add(-5*time.Second), now)
+	if errClaude := state.checkReadiness("Claude"); !errors.Is(errClaude, ErrRefreshDeferred) {
+		t.Fatalf("Claude checkReadiness() after gemini traffic = %v, want ErrRefreshDeferred", errClaude)
+	}
+	if errCodex := state.checkReadiness("Codex"); !errors.Is(errCodex, ErrRefreshDeferred) {
+		t.Fatalf("Codex checkReadiness() after gemini traffic = %v, want ErrRefreshDeferred", errCodex)
+	}
+
+	// Claude traffic unblocks Claude only, leaving Codex/SIWC deferred.
+	state.recordUpstreamSuccess("claude", now.Add(-4*time.Second), now)
+	if errClaude := state.checkReadiness("Claude"); errClaude != nil {
+		t.Fatalf("Claude checkReadiness() after claude traffic = %v, want nil", errClaude)
+	}
+	if errCodex := state.checkReadiness("Codex"); !errors.Is(errCodex, ErrRefreshDeferred) {
+		t.Fatalf("Codex checkReadiness() after claude-only traffic = %v, want ErrRefreshDeferred", errCodex)
+	}
+	if errSIWC := state.checkReadiness("SIWC"); !errors.Is(errSIWC, ErrRefreshDeferred) {
+		t.Fatalf("SIWC checkReadiness() after claude-only traffic = %v, want ErrRefreshDeferred", errSIWC)
+	}
+
+	// Codex traffic unblocks both Codex and SIWC partitions.
+	state.recordUpstreamSuccess("codex", now.Add(-3*time.Second), now)
+	if errCodex := state.checkReadiness("Codex"); errCodex != nil {
+		t.Fatalf("Codex checkReadiness() after codex traffic = %v, want nil", errCodex)
+	}
+	if errSIWC := state.checkReadiness("SIWC"); errSIWC != nil {
+		t.Fatalf("SIWC checkReadiness() after codex traffic = %v, want nil", errSIWC)
+	}
+}
+
+func TestWindowsPowerState_InteractiveWakeSettleDelayStillAppliesAfterActivity(t *testing.T) {
+	now := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	now = now.Add(2 * time.Minute)
+	state.recordUpstreamSuccess("claude", now.Add(-5*time.Second), now)
+
+	// Interactive wake must still honor the 15s network settle window.
+	now = now.Add(10 * time.Second)
+	state.handleDisplayState(windowsDisplayStateOn)
+	if errSettling := state.checkReadiness("Claude"); !errors.Is(errSettling, ErrRefreshDeferred) {
+		t.Fatalf("interactive wake checkReadiness() = %v, want ErrRefreshDeferred during settle window", errSettling)
+	}
+
+	now = now.Add(15 * time.Second)
+	if errReady := state.checkReadiness("Claude"); errReady != nil {
+		t.Fatalf("interactive wake +15s checkReadiness() = %v, want nil", errReady)
+	}
+}
