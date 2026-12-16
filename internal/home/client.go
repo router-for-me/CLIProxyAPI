@@ -51,6 +51,7 @@ const (
 	homeSubscriptionReceiveTimeout            = 3 * time.Second
 	credentialConcurrencyNodeHeartbeatTimeout = 20 * time.Second
 	redisChannelCluster                       = "cluster"
+	clientHeartbeatV1                         = "home-heartbeat/1"
 )
 
 const pluginSyncUnsupportedErrorType = "plugin_sync_unsupported"
@@ -196,6 +197,7 @@ type Client struct {
 	releaseReady bool
 
 	schedulerProtocol atomic.Int64
+	clientHeartbeat   atomic.Bool
 	decisions         atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
@@ -851,9 +853,11 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clusterNodes = nodes
-	// Discovery alone does not establish recovery or reset reconnect failures.
-	// Keep planned handoffs pinned here; repeated failures may still trigger failover.
-	if c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
+	// The disconnected Home may now look least loaded. Keep the chosen target
+	// through the subscription and command probe. Repeated failures can still switch it.
+	state := recoveryState(c.recoveryState.Load())
+	if state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover ||
+		c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
 		return false, nil
 	}
 	node, ok := c.chooseClusterNodeLocked(nodes, false, rand.Float64())
@@ -2237,7 +2241,15 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		return c.endConfigSubscriberLifetime(errSubClient)
 	}
 	args, receiveTimeout := c.subscriptionParameters()
-	pubsub := sub.Subscribe(ctx, args...)
+	// Negotiate once for this socket. Later config pushes must not change its
+	// heartbeat mode, or the membership arguments used for takeover.
+	heartbeatPayload := ""
+	subscribeArgs := args
+	if c.clientHeartbeat.Load() {
+		heartbeatPayload = clientHeartbeatV1
+		subscribeArgs = append(subscribeArgs, heartbeatPayload)
+	}
+	pubsub := sub.Subscribe(ctx, subscribeArgs...)
 	if pubsub == nil {
 		if ctx.Err() == nil {
 			c.markReconnectFailure("subscribe")
@@ -2290,13 +2302,31 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		cancelReceive(errReceive)
 	}
 	stopReceive := context.AfterFunc(receiveCtx, func() { _ = pubsub.Close() })
-	latencyDone := make(chan struct{})
-	go func() {
-		defer close(latencyDone)
+	var senders sync.WaitGroup
+	if heartbeatPayload != "" {
+		senders.Go(func() {
+			// A telemetry RPC or config callback can block for longer than a heartbeat.
+			interval := min(time.Second, max(time.Millisecond, receiveTimeout/3))
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for receiveCtx.Err() == nil {
+				if errPing := pubsub.Ping(receiveCtx, heartbeatPayload); errPing != nil {
+					failReceive(fmt.Errorf("Home subscription heartbeat PING: %w", errPing))
+					return
+				}
+				select {
+				case <-receiveCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+	senders.Go(func() {
 		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
 			failReceive(errLatency)
 		}
-	}()
+	})
 	go func() {
 		defer close(receiveDone)
 		lastHeartbeat := heartbeatStarted
@@ -2306,8 +2336,12 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 			if errReceive == nil {
 				// Only a persisted heartbeat PONG renews liveness. Config, cluster traffic,
 				// and RTT echoes cannot extend the deadline while the consumer is busy.
-				if pong, ok := event.(*redis.Pong); ok && pong != nil && pong.Payload == "" {
-					lastHeartbeat = time.Now()
+				if pong, ok := event.(*redis.Pong); ok {
+					if pong != nil && pong.Payload == heartbeatPayload {
+						lastHeartbeat = time.Now()
+						c.resetReconnectFailures()
+					}
+					continue
 				}
 				select {
 				case events <- event:
@@ -2328,7 +2362,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		stopReceive()
 		_ = pubsub.Close()
 		<-receiveDone
-		<-latencyDone
+		senders.Wait()
 		sampler.expire(time.Now(), true)
 	}()
 	endReceiveFailure := func(err error) error {
@@ -2382,10 +2416,6 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 					return endReceiveFailure(errApply)
 				}
 				log.Warn("failed to apply config update from home control center, ignoring")
-			}
-		case *redis.Pong:
-			if msg != nil && msg.Payload == "" {
-				c.resetReconnectFailures()
 			}
 		default:
 			log.Debugf("home subscription returned unsupported message type %T", event)
