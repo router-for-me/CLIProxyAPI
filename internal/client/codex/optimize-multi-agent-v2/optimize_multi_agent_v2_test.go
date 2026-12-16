@@ -49,8 +49,18 @@ func TestIsCodexMultiAgentClient(t *testing.T) {
 			want:      true,
 		},
 		{
+			name:      "orca desktop",
+			userAgent: "orca_desktop/0.177.3 (Mac OS 26.3.1; arm64) unknown (orca_desktop; 0.0.0)",
+			want:      true,
+		},
+		{
 			name:      "other client",
 			userAgent: "curl/8.7.1",
+			want:      false,
+		},
+		{
+			name:      "orca desktop embedded token",
+			userAgent: "proxy orca_desktop/0.177.3",
 			want:      false,
 		},
 		{
@@ -768,6 +778,24 @@ func TestRewriteCodexMultiAgentV2InputConditions(t *testing.T) {
 				t.Fatalf("rewritten = %v, want %v; payload=%s", rewritten, tt.want, got)
 			}
 		})
+	}
+}
+
+func TestRewriteCodexMultiAgentV2InputRecognizesOrcaDesktop(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte(`{"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"delegated task"}]}]}`)
+	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
+	headers := http.Header{
+		"User-Agent": []string{"orca_desktop/0.177.3 (Mac OS 26.3.1; arm64) unknown (orca_desktop; 0.0.0)"},
+		"Originator": []string{"orca_desktop"},
+	}
+	got := RewriteCodexMultiAgentV2Input(context.Background(), headers, payload, cfg)
+	if messageType := ojson.GetBytesNoCopy(got, "input.0.type").String(); messageType != "message" {
+		t.Fatalf("input.0.type = %q, want message; payload=%s", messageType, got)
+	}
+	if contentType := ojson.GetBytesNoCopy(got, "input.0.content.0.type").String(); contentType != "input_text" {
+		t.Fatalf("input.0.content.0.type = %q, want input_text; payload=%s", contentType, got)
 	}
 }
 

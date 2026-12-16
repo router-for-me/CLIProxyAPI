@@ -287,6 +287,7 @@ func IsCodexClientUserAgent(userAgent string) bool {
 	userAgent = strings.TrimSpace(userAgent)
 	return strings.HasPrefix(userAgent, "Codex Desktop/") ||
 		strings.HasPrefix(userAgent, "codex-tui/") ||
+		strings.HasPrefix(userAgent, "orca_desktop/") ||
 		userAgent == "codex_cli_rs" ||
 		strings.HasPrefix(userAgent, "codex_cli_rs/") ||
 		strings.HasPrefix(userAgent, "codex_exec/")
