@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -133,6 +134,8 @@ func (h *Host) RegisterFrontendAuthProviders() {
 			version:  record.version,
 			provider: provider,
 			omitBody: frontendAuthOmitsBody(record),
+			nativeKeyUsage: record.plugin.SchemaVersion >= pluginabi.SchemaVersionFrontendAuthNativeKeyUsage &&
+				record.plugin.Capabilities.FrontendAuthProviderNativeKeyUsage,
 		}
 		key := strings.TrimSpace(adapter.Identifier())
 		if key == "" {
@@ -183,12 +186,13 @@ func (h *Host) pruneStaleAccessProviders(nextKeys map[string]struct{}) {
 }
 
 type accessAdapter struct {
-	host     *Host
-	pluginID string
-	path     string
-	version  string
-	provider pluginapi.FrontendAuthProvider
-	omitBody bool
+	host           *Host
+	pluginID       string
+	path           string
+	version        string
+	provider       pluginapi.FrontendAuthProvider
+	omitBody       bool
+	nativeKeyUsage bool
 }
 
 func frontendAuthOmitsBody(record capabilityRecord) bool {
@@ -315,8 +319,9 @@ func (a *accessAdapter) Authenticate(ctx context.Context, r *http.Request) (resu
 		return nil, sdkaccess.NewNotHandledError()
 	}
 	return &sdkaccess.Result{
-		Provider:  providerID,
-		Principal: resp.Principal,
-		Metadata:  cloneStringMap(resp.Metadata),
+		Provider:       providerID,
+		Principal:      resp.Principal,
+		Metadata:       cloneStringMap(resp.Metadata),
+		NativeKeyUsage: a.nativeKeyUsage && configaccess.MatchesPrincipal(ctx, r, resp.Principal),
 	}, nil
 }

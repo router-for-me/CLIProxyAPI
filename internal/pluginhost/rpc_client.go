@@ -187,6 +187,7 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.FrontendAuthProvider {
 		omitBody := resp.Capabilities.FrontendAuthProviderOmitBody || resp.Capabilities.FrontendAuthOmitBody
 		plugin.Capabilities.FrontendAuthProvider = rpcFrontendAuthProvider{rpcPluginAdapter: adapter}
+		plugin.Capabilities.FrontendAuthProviderNativeKeyUsage = resp.Capabilities.FrontendAuthProviderNativeKeyUsage
 		plugin.Capabilities.FrontendAuthProviderOmitBody = omitBody
 		plugin.Capabilities.FrontendAuthOmitBody = omitBody
 	}
