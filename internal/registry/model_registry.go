@@ -913,9 +913,14 @@ func (r *ModelRegistry) addListedBindingLocked(reg *ModelRegistration, clientID 
 	}
 	reg.listedClients[clientID]++
 	reg.listedCount++
-	if reg.listedInfoSource == "" || clientID < reg.listedInfoSource {
+	switch {
+	case reg.listedCount == 1:
+		reg.listedInfoSource = clientID
+	case reg.listedInfoSource != "" && clientID < reg.listedInfoSource:
 		reg.listedInfoSource = clientID
 	}
+	// A cleared source with other listed bindings stays cleared, so the next
+	// catalog read derives the minimum instead of caching this newcomer.
 }
 
 // dropListedBindingLocked removes one listed binding. When the cached source
