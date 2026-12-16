@@ -3065,7 +3065,15 @@ func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, pa
 	currentID := strings.TrimSpace(currentCall.Get("id").String())
 	nativeID := strings.TrimSpace(itemResult.Get("call_id").String())
 	nativeName := strings.TrimSpace(itemResult.Get("name").String())
-	restoreIdentity := currentID == nativeID || util.IsGeminiClaudeToolUseID(currentID) || allowLegacyIDRestore
+	restoreIdentity := currentID == nativeID || util.IsGeminiClaudeToolUseID(currentID)
+	if !restoreIdentity && allowLegacyIDRestore {
+		// Legacy Claude IDs were generated as <tool>-<suffix>. Schema-equivalent
+		// arguments alone cannot identify a different native call after a retry.
+		if currentID != "" && !strings.HasPrefix(currentID, nativeName+"-") {
+			return payload, false
+		}
+		restoreIdentity = true
+	}
 	if !restoreIdentity {
 		signature := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
 		if !allowSignature || signature == "" || antigravityHasNativeThoughtSignature(ojson.GetBytesNoCopy(payload, partPath+".thoughtSignature").String()) {

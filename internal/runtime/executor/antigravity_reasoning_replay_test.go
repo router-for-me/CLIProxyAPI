@@ -1627,6 +1627,34 @@ func TestPrepareAntigravityGeminiReasoningReplayRestoresClaudeToolProvenanceWith
 	}
 }
 
+func TestGeminiReplayPreservesParallelClaudeCallsAcrossRetry(t *testing.T) {
+	payload := []byte(`{"request":{"contents":[
+		{"role":"user","parts":[{"text":"edit"}]},
+		{"role":"model","parts":[
+			{"functionCall":{"id":"call_current","name":"Edit","args":{"path":"a","replace_all":false}}},
+			{"functionCall":{"id":"call_second","name":"Edit","args":{"path":"b"}}},
+			{"functionCall":{"id":"call_third","name":"Edit","args":{"path":"c"}}}]},
+		{"role":"user","parts":[
+			{"functionResponse":{"id":"call_current","name":"Edit","response":{"result":"a"}}},
+			{"functionResponse":{"id":"call_second","name":"Edit","response":{"result":"b"}}},
+			{"functionResponse":{"id":"call_third","name":"Edit","response":{"result":"c"}}}]}
+	]}}`)
+	schemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"Edit","input_schema":{"type":"object","properties":{"replace_all":{"type":"boolean","default":false}}}}]}`))
+	stale := []byte(`{"type":"function_call_part","contentIndex":1,"partIndex":0,"targetOccurrence":0,"name":"Edit","call_id":"call_previous","args":{"path":"a"},"thoughtSignature":"previous-attempt-signature"}`)
+	current := []byte(`{"type":"function_call_part","contentIndex":1,"partIndex":1,"name":"Edit","call_id":"call_second","args":{"path":"b"},"thoughtSignature":"current-attempt-signature"}`)
+	out, _ := applyAntigravityReasoningReplayItems(payload, [][]byte{stale, current}, schemas)
+	first := ojson.GetBytes(out, "request.contents.1.parts.0")
+	if first.Get("functionCall.id").String() != "call_current" || first.Get("functionCall.args.replace_all").Raw != "false" || first.Get("thoughtSignature").Exists() {
+		t.Fatalf("stale replay changed the current call: %s", first.Raw)
+	}
+	if got := ojson.GetBytes(out, "request.contents.2.parts.0.functionResponse.id").String(); got != "call_current" {
+		t.Fatalf("first response ID = %q", got)
+	}
+	if got := ojson.GetBytes(out, "request.contents.1.parts.1.thoughtSignature").String(); got != "current-attempt-signature" {
+		t.Fatalf("matching sibling signature = %q", got)
+	}
+}
+
 func TestPrepareAntigravityGeminiReasoningReplayRestoresLegacyClaudeToolIDWithSchemaDefault(t *testing.T) {
 	internalcache.ClearAntigravityReasoningReplayCache()
 	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
