@@ -90,6 +90,10 @@ type Capabilities struct {
 	FrontendAuthProvider FrontendAuthProvider
 	// FrontendAuthProviderExclusive makes this frontend auth provider the only active request auth provider when selected.
 	FrontendAuthProviderExclusive bool
+	// FrontendAuthProviderNativeKeyUsage opts into native usage attribution when
+	// the config provider independently authenticates the same request and principal.
+	// The plugin retains ownership of the authentication decision and identity.
+	FrontendAuthProviderNativeKeyUsage bool
 	// FrontendAuthProviderOmitBody opts out of receiving FrontendAuthRequest.Body and
 	// FrontendAuthRequest.DecodedBody in FrontendAuthProvider.Authenticate. It is honored
 	// only on schema version 7+; the host then skips reading, decoding, and cloning the

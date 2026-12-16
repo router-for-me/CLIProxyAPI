@@ -5,13 +5,16 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -51,6 +54,76 @@ func TestRPCCapabilitiesIncludeFrontendAuthProviderExclusive(t *testing.T) {
 	}
 	if decoded["frontend_auth_omit_body"] != nil && decoded["frontend_auth_omit_body"] != false {
 		t.Fatalf("frontend_auth_omit_body = %#v, want omitted or false", decoded["frontend_auth_omit_body"])
+	}
+}
+
+func TestRPCFrontendAuthNativeKeyUsage(t *testing.T) {
+	const schema = pluginabi.SchemaVersionFrontendAuthNativeKeyUsage
+	const key = "plugin:guard:policy"
+	defer sdkaccess.UnregisterProvider(key)
+	defer sdkaccess.ClearExclusiveProvider()
+	defer configaccess.Register(nil)
+
+	for _, tc := range []struct {
+		name        string
+		version     uint32
+		optIn, want bool
+	}{
+		{"enabled", schema, true, true},
+		{"disabled", schema, false, false},
+		{"older schema", schema - 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configaccess.Register(&sdkconfig.SDKConfig{APIKeys: []string{"first", "second"}})
+			plugin := validTestPlugin("guard")
+			plugin.Capabilities.FrontendAuthProviderExclusive = true
+			plugin.Capabilities.FrontendAuthProviderNativeKeyUsage = tc.optIn
+			plugin.Capabilities.FrontendAuthProvider = frontendAuthProviderFunc{
+				identifier: "policy",
+				authenticate: func(_ context.Context, req pluginapi.FrontendAuthRequest) (pluginapi.FrontendAuthResponse, error) {
+					if req.Path == "/deny" {
+						return pluginapi.FrontendAuthResponse{DenyStatusCode: 403}, nil
+					}
+					return pluginapi.FrontendAuthResponse{Authenticated: true, Principal: "first", Metadata: map[string]string{"source": "guard"}}, nil
+				},
+			}
+			client := newTestSymbolLookup(&testPlugin{registerResult: plugin})
+			client.schemaVersion = tc.version
+			registered, errRegister := registerRPCPlugin(t.Context(), nil, "guard", client, pluginabi.MethodPluginRegister, nil)
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			host := newHostWithRecords(capabilityRecord{id: "guard", plugin: registered})
+			host.RegisterFrontendAuthProviders()
+			manager := sdkaccess.NewManager()
+			manager.SetProviders(sdkaccess.RegisteredProviders())
+			check := func(target, header, value string, want bool) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, target, nil)
+				if header != "" {
+					req.Header.Set(header, value)
+				}
+				res, errAuth := manager.Authenticate(t.Context(), req)
+				if errAuth != nil || res == nil || res.Provider != key || res.Principal != "first" || res.Metadata["source"] != "guard" || res.NativeKeyUsage != want {
+					t.Fatalf("Authenticate(%s, %s) = %+v, %v, want plugin identity and native usage %v", target, header, res, errAuth, want)
+				}
+			}
+			check("/", "Authorization", "Bearer first", tc.want)
+			check("/", "X-Goog-Api-Key", "first", tc.want)
+			check("/", "X-Api-Key", "first", tc.want)
+			check("/?key=first", "", "", tc.want)
+			check("/?auth_token=first", "", "", tc.want)
+			check("/?key=first", "Authorization", "Bearer second", false)
+			check("/", "Authorization", "Bearer unknown", false)
+			check("/", "", "", false)
+			if _, errAuth := manager.Authenticate(t.Context(), httptest.NewRequest(http.MethodGet, "/deny?key=first", nil)); errAuth == nil || errAuth.HTTPStatusCode() != 403 {
+				t.Fatalf("plugin denial lost: %v", errAuth)
+			}
+			configaccess.Register(&sdkconfig.SDKConfig{APIKeys: []string{"second"}})
+			check("/?key=first", "", "", false)
+			configaccess.Register(nil)
+			check("/?key=first", "", "", false)
+		})
 	}
 }
 
