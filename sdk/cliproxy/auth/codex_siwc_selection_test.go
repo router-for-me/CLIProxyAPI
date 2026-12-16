@@ -297,6 +297,7 @@ func TestIsCodexClientUserAgentRecognizesCodexACPAndBypassesSIWC(t *testing.T) {
 		{name: "bare codex-acp prefix", userAgent: "codex-acp/0.166.0", wantCodex: true},
 		{name: "underscore codex_acp variant", userAgent: "codex_acp/0.166.0", wantCodex: true},
 		{name: "case-insensitive codex-acp", userAgent: "@AgentClientProtocol/Codex-ACP/0.166.0", wantCodex: true},
+		{name: "orca desktop UA", userAgent: "orca_desktop/0.177.3 (Mac OS 26.3.1; arm64) unknown (orca_desktop; 0.0.0)", wantCodex: true},
 		{name: "non-codex curl", userAgent: "curl/8.7.1", wantCodex: false},
 		{name: "empty UA", userAgent: "", wantCodex: false},
 	}
