@@ -94,7 +94,8 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 		return
 	}
 
-	attempts := getAttempts(ginCtx)
+	attemptRegistry := ensureAttemptRegistry(ginCtx)
+	attempts := attemptRegistry.snapshot()
 	index := len(attempts) + 1
 	builder := newAPIRequestLogBuilder(index, info, time.Now())
 
@@ -137,8 +138,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 		response:       &strings.Builder{},
 		responseSource: apiResponseSourceOrNil(ginCtx),
 	}
-	attempts = append(attempts, attempt)
-	ginCtx.Set(apiAttemptsKey, attempts)
+	attempts = attemptRegistry.append(attempt)
 	if mem := memoryResponseCaptureFrom(ginCtx); mem != nil {
 		mem.setAttempts(attempts)
 	}
@@ -443,15 +443,15 @@ func memoryResponseCaptureFrom(ginCtx *gin.Context) *apiResponseMemoryCapture {
 // It retains no *gin.Context reference, so late callbacks after request cancellation
 // or Gin context reuse can never race with or pollute a subsequent request.
 type APIResponseStreamLogger struct {
-	mu             sync.Mutex
-	ctx            context.Context
-	capture        *logging.DeferredAPICapture
-	deferredOnly   bool
-	attempt        *upstreamAttempt
-	attempts       []*upstreamAttempt
-	requestSource  *logging.FileBodySource
-	responseSource *logging.FileBodySource
-	memoryCapture  *apiResponseMemoryCapture
+	mu              sync.Mutex
+	ctx             context.Context
+	capture         *logging.DeferredAPICapture
+	deferredOnly    bool
+	attempt         *upstreamAttempt
+	attemptRegistry *upstreamAttemptRegistry
+	requestSource   *logging.FileBodySource
+	responseSource  *logging.FileBodySource
+	memoryCapture   *apiResponseMemoryCapture
 }
 
 type apiResponseStreamLoggerContextKey struct{}
@@ -503,7 +503,7 @@ func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIRe
 	if mem != nil {
 		mem.mu.Lock()
 	}
-	attempts, attempt := ensureAttempt(ginCtx)
+	attempts, attempt, attemptRegistry := ensureAttemptWithRegistry(ginCtx)
 	ensureResponseIntro(ginCtx, attempt)
 	capture := logging.DeferredAPICaptureFromContext(ctx)
 	if capture == nil {
@@ -516,18 +516,17 @@ func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIRe
 		attempt.responseSource = responseSource
 	}
 	requestSource, _ := apiRequestSource(ginCtx)
-	boundAttempts := append([]*upstreamAttempt(nil), attempts...)
 	if responseSource != nil {
 		if mem != nil {
 			mem.mu.Unlock()
 		}
 		return &APIResponseStreamLogger{
-			ctx:            ctx,
-			capture:        capture,
-			attempt:        attempt,
-			attempts:       boundAttempts,
-			requestSource:  requestSource,
-			responseSource: responseSource,
+			ctx:             ctx,
+			capture:         capture,
+			attempt:         attempt,
+			attemptRegistry: attemptRegistry,
+			requestSource:   requestSource,
+			responseSource:  responseSource,
 		}
 	}
 	if mem == nil {
@@ -542,12 +541,12 @@ func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIRe
 		mem.mu.Unlock()
 	}
 	return &APIResponseStreamLogger{
-		ctx:           ctx,
-		capture:       capture,
-		attempt:       attempt,
-		attempts:      boundAttempts,
-		requestSource: requestSource,
-		memoryCapture: mem,
+		ctx:             ctx,
+		capture:         capture,
+		attempt:         attempt,
+		attemptRegistry: attemptRegistry,
+		requestSource:   requestSource,
+		memoryCapture:   mem,
 	}
 }
 
@@ -599,8 +598,9 @@ func (l *APIResponseStreamLogger) ensureResponseIntroLocked(write func([]byte) b
 	if attempt == nil || attempt.response == nil || attempt.responseIntroWritten {
 		return
 	}
-	for i := len(l.attempts) - 1; i >= 0; i-- {
-		previousAttempt := l.attempts[i]
+	attempts := l.attemptRegistry.snapshot()
+	for i := len(attempts) - 1; i >= 0; i-- {
+		previousAttempt := attempts[i]
 		if previousAttempt == nil || previousAttempt == attempt {
 			continue
 		}
@@ -706,7 +706,7 @@ func (l *APIResponseStreamLogger) RecordRequest(info UpstreamRequestLog) {
 		}
 		return
 	}
-	index := len(l.attempts) + 1
+	index := len(l.attemptRegistry.snapshot()) + 1
 	builder := newAPIRequestLogBuilder(index, info, time.Now())
 	requestText := ""
 	if l.requestSource != nil {
@@ -746,10 +746,10 @@ func (l *APIResponseStreamLogger) RecordRequest(info UpstreamRequestLog) {
 		response:       &strings.Builder{},
 		responseSource: l.responseSource,
 	}
-	l.attempts = append(l.attempts, attempt)
+	attempts := l.attemptRegistry.append(attempt)
 	l.attempt = attempt
 	if l.memoryCapture != nil {
-		l.memoryCapture.setAttempts(l.attempts)
+		l.memoryCapture.setAttempts(attempts)
 	}
 }
 
@@ -1007,20 +1007,63 @@ func ginContextFrom(ctx context.Context) *gin.Context {
 	return ginCtx
 }
 
+// upstreamAttemptRegistry is the request-owned attempt list shared by the Gin
+// context path and bound stream loggers. Stream workers and later executor
+// retries of the same request both append here, so attempt numbers and
+// recorded responses stay consistent.
+type upstreamAttemptRegistry struct {
+	mu       sync.Mutex
+	attempts []*upstreamAttempt
+}
+
+func (r *upstreamAttemptRegistry) snapshot() []*upstreamAttempt {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*upstreamAttempt(nil), r.attempts...)
+}
+
+func (r *upstreamAttemptRegistry) append(attempt *upstreamAttempt) []*upstreamAttempt {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.attempts = append(r.attempts, attempt)
+	return append([]*upstreamAttempt(nil), r.attempts...)
+}
+
+func ensureAttemptRegistry(ginCtx *gin.Context) *upstreamAttemptRegistry {
+	if ginCtx == nil {
+		return nil
+	}
+	if value, exists := ginCtx.Get(apiAttemptsKey); exists {
+		if registry, ok := value.(*upstreamAttemptRegistry); ok && registry != nil {
+			return registry
+		}
+	}
+	registry := &upstreamAttemptRegistry{}
+	ginCtx.Set(apiAttemptsKey, registry)
+	return registry
+}
+
 func getAttempts(ginCtx *gin.Context) []*upstreamAttempt {
 	if ginCtx == nil {
 		return nil
 	}
 	if value, exists := ginCtx.Get(apiAttemptsKey); exists {
-		if attempts, ok := value.([]*upstreamAttempt); ok {
-			return attempts
+		if registry, ok := value.(*upstreamAttemptRegistry); ok && registry != nil {
+			return registry.snapshot()
 		}
 	}
 	return nil
 }
 
 func ensureAttempt(ginCtx *gin.Context) ([]*upstreamAttempt, *upstreamAttempt) {
-	attempts := getAttempts(ginCtx)
+	registry := ensureAttemptRegistry(ginCtx)
+	attempts := registry.snapshot()
 	if len(attempts) == 0 {
 		attempt := &upstreamAttempt{
 			index:          1,
@@ -1035,13 +1078,17 @@ func ensureAttempt(ginCtx *gin.Context) ([]*upstreamAttempt, *upstreamAttempt) {
 		} else {
 			attempt.request = "=== API REQUEST 1 ===\n<missing>\n\n"
 		}
-		attempts = []*upstreamAttempt{attempt}
-		ginCtx.Set(apiAttemptsKey, attempts)
+		attempts = registry.append(attempt)
 		if attempt.request != "" {
 			updateAggregatedRequest(ginCtx, attempts)
 		}
 	}
 	return attempts, attempts[len(attempts)-1]
+}
+
+func ensureAttemptWithRegistry(ginCtx *gin.Context) ([]*upstreamAttempt, *upstreamAttempt, *upstreamAttemptRegistry) {
+	attempts, attempt := ensureAttempt(ginCtx)
+	return attempts, attempt, ensureAttemptRegistry(ginCtx)
 }
 
 func ensureResponseIntro(ginCtx *gin.Context, attempt *upstreamAttempt) {

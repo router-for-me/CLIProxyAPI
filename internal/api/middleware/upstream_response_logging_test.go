@@ -454,6 +454,46 @@ func TestBoundStreamLoggerAdvancesAttemptForWorkerRequests(t *testing.T) {
 		}
 	})
 
+	t.Run("worker_attempt_shared_with_later_unbound_retry", func(t *testing.T) {
+		logger := &memoryCaptureRequestLogger{}
+		router := gin.New()
+		router.Use(RequestLoggingMiddleware(logger))
+		router.POST("/v1/responses", func(c *gin.Context) {
+			ctx := context.WithValue(c.Request.Context(), "gin", c)
+			helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{URL: "https://api.example.invalid/attempt1", Method: http.MethodPost, Body: []byte("attempt-1-body")})
+			helps.RecordAPIResponseMetadata(ctx, cfg, http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}})
+			streamLogger := helps.BindAPIResponseStreamLogger(ctx, cfg)
+			workerCtx := helps.WithAPIResponseStreamLogger(ctx, streamLogger)
+			helps.RecordAPIRequest(workerCtx, cfg, helps.UpstreamRequestLog{URL: "https://api.example.invalid/attempt2", Method: http.MethodPost, Body: []byte("attempt-2-body")})
+			streamLogger.RecordMetadata(workerCtx, http.StatusOK, nil)
+			streamLogger.AppendChunk([]byte(`data: {"attempt":2}`))
+			// A later executor retry of the same request uses the unbound gin context.
+			helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{URL: "https://api.example.invalid/attempt3", Method: http.MethodPost, Body: []byte("attempt-3-body")})
+			helps.RecordAPIResponseMetadata(ctx, cfg, http.StatusOK, nil)
+			helps.AppendAPIResponseChunk(ctx, cfg, []byte(`{"attempt":3}`))
+			c.Data(http.StatusOK, "text/event-stream", []byte("data: done\n\n"))
+		})
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+
+		logger.mu.Lock()
+		defer logger.mu.Unlock()
+		if len(logger.records) != 1 {
+			t.Fatalf("logged records = %d, want 1", len(logger.records))
+		}
+		apiRequest := string(logger.records[0].apiRequest)
+		for _, want := range []string{"=== API REQUEST 1 ===", "=== API REQUEST 2 ===", "=== API REQUEST 3 ==="} {
+			if !strings.Contains(apiRequest, want) {
+				t.Fatalf("api request missing %q:\n%s", want, apiRequest)
+			}
+		}
+		apiResponse := string(logger.records[0].apiResponse)
+		for _, want := range []string{"=== API RESPONSE 1 ===", "=== API RESPONSE 2 ===", "=== API RESPONSE 3 ==="} {
+			if !strings.Contains(apiResponse, want) {
+				t.Fatalf("api response missing %q:\n%s", want, apiResponse)
+			}
+		}
+	})
+
 	t.Run("response_headers_updated_without_logger", func(t *testing.T) {
 		ctx := logging.WithResponseHeadersHolder(context.Background())
 		streamLogger := helps.BindAPIResponseStreamLogger(ctx, &config.Config{CommercialMode: true})
