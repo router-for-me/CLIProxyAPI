@@ -599,7 +599,16 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				}
 			}
 		}
-		h.mergeExistingAuthFileMetadata(record)
+		var restored bool
+		if !isTargeted {
+			restored, errSave = sdkAuth.PrepareDevinLogin(ctx, store, record)
+			if errSave != nil {
+				return "", errSave
+			}
+		}
+		if !restored {
+			h.mergeExistingAuthFileMetadata(record)
+		}
 		if binding != "" && metadataStringValue(record.Metadata, "paid_tier") == "" {
 			delete(record.Metadata, "paid_tier")
 		}

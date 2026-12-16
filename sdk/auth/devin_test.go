@@ -9,13 +9,87 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
 	devinauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/devin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+func TestManagerDevinLoginPreservesAccountOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, oldID, newID, oldToken, oldKind string
+		reuse, conflict                       bool
+	}{
+		{"renamed user", "alice", "alice", "old", "oauth", true, false},
+		{"same display name", "alice", "bob", "old", "oauth", false, false},
+		{"unidentified legacy account", "", "alice", "old", "oauth", false, false},
+		{"recovered identity", "", "alice", "new", "oauth", true, false},
+		{"profile temporarily unavailable", "alice", "", "new", "oauth", true, false},
+		{"static key", "alice", "alice", "old", "apikey", false, false},
+		{"occupied destination", "alice", "bob", "old", "oauth", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const legacy = "devin-shared.json"
+			old, errMarshal := json.Marshal(map[string]any{
+				"type": "devin", "auth_kind": tc.oldKind, "user_id": tc.oldID, "user_name": "shared",
+				"session_token": tc.oldToken, "api_key": tc.oldToken, "prefix": "private", "disabled": true,
+			})
+			if errMarshal != nil {
+				t.Fatal(errMarshal)
+			}
+			path := filepath.Join(dir, legacy)
+			if err := os.WriteFile(path, old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			name, display := "devin-uid-new.json", "shared"
+			if tc.reuse {
+				display = "renamed"
+			}
+			if tc.conflict {
+				name = legacy
+			}
+			record := &coreauth.Auth{
+				ID: name, FileName: name, Provider: "devin",
+				Metadata: map[string]any{
+					"type": "devin", "auth_kind": "oauth", "user_id": tc.newID, "user_name": display,
+					"api_key": "new", "session_token": "new",
+				},
+			}
+			mgr := NewManager(NewFileTokenStore(), &dummyAuthenticator{provider: "devin", record: record})
+			got, saved, err := mgr.Login(t.Context(), "devin", &config.Config{AuthDir: dir}, nil)
+			if (err != nil) != tc.conflict {
+				t.Fatalf("login error = %v, want conflict = %v", err, tc.conflict)
+			}
+			data, errRead := os.ReadFile(path)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			if !tc.reuse {
+				if !bytes.Equal(data, old) || got.Metadata["prefix"] != nil || got.Disabled {
+					t.Fatal("unrelated credential was changed or its settings were inherited")
+				}
+				if !tc.conflict && saved != filepath.Join(dir, name) {
+					t.Fatalf("unexpected new path %q", saved)
+				}
+				return
+			}
+			var persisted map[string]any
+			if errDecode := json.Unmarshal(data, &persisted); errDecode != nil {
+				t.Fatal(errDecode)
+			}
+			if saved != path || got.ID != legacy || got.FileName != legacy || persisted["user_id"] != "alice" ||
+				persisted["user_name"] != display || persisted["prefix"] != "private" || persisted["disabled"] != true ||
+				persisted["api_key"] != "new" || persisted["session_token"] != "new" {
+				t.Fatal("re-login did not refresh the original credential in place with its settings")
+			}
+		})
+	}
+}
 
 func TestDevinAuthenticatorProviderAndRefreshLead(t *testing.T) {
 	authenticator := NewDevinAuthenticator()

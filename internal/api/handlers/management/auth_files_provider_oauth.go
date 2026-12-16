@@ -463,6 +463,14 @@ func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accoun
 	gotEmail := strings.TrimSpace(email)
 	gotOrgID := strings.TrimSpace(organizationID)
 
+	if strings.EqualFold(target.Provider, "devin") {
+		// Different organizations can share both the user ID and email.
+		if targetOrgID != gotOrgID || (targetAccountID == "" && targetEmail == "") {
+			return false
+		}
+		return (targetAccountID == "" || targetAccountID == gotAccountID) &&
+			(targetEmail == "" || strings.EqualFold(targetEmail, gotEmail))
+	}
 	if targetOrgID != "" {
 		if gotOrgID == "" || !strings.EqualFold(gotOrgID, targetOrgID) {
 			return false
@@ -1751,6 +1759,10 @@ func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID
 	if auth == nil {
 		return "", ""
 	}
+	if strings.EqualFold(auth.Provider, "devin") {
+		userID, _ := sdkAuth.DevinAccountIdentity(auth)
+		return authEmail(auth), userID
+	}
 	if auth.Metadata != nil {
 		for _, key := range authIdentityAccountIDKeys {
 			if raw, ok := auth.Metadata[key].(string); ok {
@@ -1834,6 +1846,10 @@ func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID
 func authIdentityOrganizationID(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
+	}
+	if strings.EqualFold(auth.Provider, "devin") {
+		_, orgID := sdkAuth.DevinAccountIdentity(auth)
+		return orgID
 	}
 	if auth.Metadata != nil {
 		if raw, ok := auth.Metadata["organization_uuid"].(string); ok {
