@@ -170,8 +170,12 @@ func sampleCloneRuntimeConfig() *Config {
 	bypassStrict := false
 	pluginEnabled := false
 	cacheUserID := true
+	kvTTLThreshold := 0.25
 
 	return &Config{
+		KVStore: KVStoreConfig{
+			TTLRefreshThreshold: &kvTTLThreshold,
+		},
 		SDKConfig: SDKConfig{
 			APIKeys: []string{"client-key"},
 			Streaming: StreamingConfig{

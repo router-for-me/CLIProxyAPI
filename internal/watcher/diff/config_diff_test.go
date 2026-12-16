@@ -812,6 +812,8 @@ func TestBuildConfigChangeDetails_APIKeyConnectionPool(t *testing.T) {
 }
 
 func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
+	zeroThreshold := 0.0
+	defaultThreshold := config.DefaultKVStoreTTLRefreshThreshold
 	oldCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
@@ -825,27 +827,27 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 			Disabled:            true,
 			Path:                " ./data/kv.db ",
 			ThoughtSignatureTTL: " 48h ",
-			SyncMode:            " Periodic ",
+			SyncMode:            " Sync ",
 			SyncInterval:        " 10s ",
-			TTLRefreshThreshold: 0.5,
+			TTLRefreshThreshold: &zeroThreshold,
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
 	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
-	expectContains(t, changes, "kv-store.sync-mode: sync -> periodic")
+	expectContains(t, changes, "kv-store.sync-mode: periodic -> sync")
 	expectContains(t, changes, "kv-store.sync-interval: 5s -> 10s")
-	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0 -> 0.5")
+	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0.5 -> 0")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
 			Disabled:            true,
 			Path:                "./data/kv.db",
 			ThoughtSignatureTTL: "48h",
-			SyncMode:            "periodic",
+			SyncMode:            "sync",
 			SyncInterval:        "10s",
-			TTLRefreshThreshold: 0.5,
+			TTLRefreshThreshold: &zeroThreshold,
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
@@ -854,9 +856,10 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	defaultEquivalent := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled:     false,
-			SyncMode:     "sync",
-			SyncInterval: "5s",
+			Disabled:            false,
+			SyncMode:            "periodic",
+			SyncInterval:        "5s",
+			TTLRefreshThreshold: &defaultThreshold,
 		},
 	}
 	if unchangedDefault := BuildConfigChangeDetails(oldCfg, defaultEquivalent); len(unchangedDefault) != 0 {
