@@ -75,6 +75,8 @@ func (s *Server) setupRoutes() {
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
 		v1.POST("/decisions", openaiHandlers.Decisions)
+		v1.POST("/files", openaiResponsesHandlers.UploadVideo)
+		v1.DELETE("/files/:file_id", openaiResponsesHandlers.DeleteVideo)
 		v1.POST("/chat/completions", openaiHandlers.ChatCompletions)
 		v1.POST("/completions", openaiHandlers.Completions)
 		v1.POST("/images/generations", openaiHandlers.ImagesGenerations)
