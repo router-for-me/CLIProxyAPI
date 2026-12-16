@@ -493,3 +493,46 @@ func TestApplyAntigravityRequestThinkingDoc_BareGeminiTieredStaticValidationIssu
 		t.Fatalf("suffix-override thinkingLevel = %q, want LOW; body=%s", got, docSuffixWins.String())
 	}
 }
+
+func TestApplyAntigravityRequestThinkingDocWebSearchKeepsCallerThinking(t *testing.T) {
+	tests := []struct {
+		name      string
+		reqModel  string
+		payload   string
+		level     thinking.ThinkingLevel
+		wantLevel string
+	}{
+		{
+			name:      "claude_output_config_effort_without_model_suffix",
+			reqModel:  "gemini-4-neon",
+			payload:   `{"model":"gemini-4-neon","output_config":{"effort":"high"},"messages":[{"role":"user","content":"q"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
+			level:     thinking.LevelHigh,
+			wantLevel: "HIGH",
+		},
+		{
+			name:      "claude_effort_unsupported_by_search_model_is_normalized",
+			reqModel:  "gemini-4-neon",
+			payload:   `{"model":"gemini-4-neon","output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"q"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
+			level:     thinking.LevelXHigh,
+			wantLevel: "HIGH",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"model":"gemini-3.5-flash-lite","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":"q"}]}]}}`)
+			payload := []byte(tc.payload)
+			req := cliproxyexecutor.Request{Model: tc.reqModel, Payload: payload}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: payload}
+			model := AntigravityRequestModel{
+				AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{ID: "gemini-3.5-flash-lite"},
+				Level:                     tc.level,
+			}
+			if errApply := ApplyAntigravityRequestThinkingDoc(doc, req, opts, model); errApply != nil {
+				t.Fatalf("ApplyAntigravityRequestThinkingDoc() error = %v", errApply)
+			}
+			if got := doc.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != tc.wantLevel {
+				t.Fatalf("thinkingLevel = %q, want %q; body=%s", got, tc.wantLevel, doc.String())
+			}
+		})
+	}
+}

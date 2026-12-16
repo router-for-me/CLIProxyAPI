@@ -237,15 +237,23 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 		if len(originalSource) == 0 {
 			originalSource = req.Payload
 		}
-		// Carry the caller's original thinking suffix into the selected
-		// model so its precedence over body settings is preserved.
+		// Carry the caller's thinking intent into the selected model: an
+		// explicit suffix on the requested model takes precedence, otherwise the
+		// captured request level (for example Claude output_config.effort).
 		execModel := strings.TrimSpace(model.ID)
-		if parsed := thinking.ParseSuffix(strings.TrimSpace(req.Model)); parsed.HasSuffix && !thinking.ParseSuffix(execModel).HasSuffix {
-			execModel += "(" + parsed.RawSuffix + ")"
+		if !thinking.ParseSuffix(execModel).HasSuffix {
+			if parsed := thinking.ParseSuffix(strings.TrimSpace(req.Model)); parsed.HasSuffix && parsed.RawSuffix != "" {
+				execModel += "(" + parsed.RawSuffix + ")"
+			} else if level != "" {
+				execModel += "(" + level + ")"
+			}
 		}
 		summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, execModel, from, "antigravity")
-		selectedInfo := registry.GetGlobalRegistry().GetModelInfo(strings.TrimSpace(model.ID), "antigravity")
-		return thinking.ApplyThinkingWithFallbackModelInfoAndSummaryDoc(doc, req.Payload, execModel, from, "antigravity", "antigravity", selectedInfo, summary)
+		selectedInfo := registry.LookupModelInfo(strings.TrimSpace(model.ID), "antigravity")
+		if selectedInfo != nil {
+			return thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, execModel, from, "antigravity", "antigravity", selectedInfo, summary)
+		}
+		return thinking.ApplyThinkingWithFallbackModelInfoAndSummaryDoc(doc, req.Payload, execModel, from, "antigravity", "antigravity", nil, summary)
 	}
 	effectiveLevel := ""
 	switch {

@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -51,5 +53,105 @@ func TestAntigravityPrepareRequestUsesWebSearchExecutionModel(t *testing.T) {
 	noSearch := newIssue7881TestAuth("ag-websearch-prepare-no-search")
 	if _, errNoSearch := exec.prepareAntigravityRequest(context.Background(), noSearch, req, opts, "gemini-4-neon", false, false); errNoSearch == nil {
 		t.Fatalf("credential without a web-search model should be rejected")
+	}
+}
+
+func TestAntigravityPrepareRequestCountTokensUsesWebSearchExecutionModel(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient("ag-websearch-count", "antigravity", []*registry.ModelInfo{
+		{ID: "gemini-4-neon"},
+		{ID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() { reg.UnregisterClient("ag-websearch-count") })
+
+	exec := &AntigravityExecutor{cfg: &config.Config{}}
+	auth := newIssue7881TestAuth("ag-websearch-count")
+	payload := []byte(`{"model":"gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`)
+	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+
+	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, true)
+	if errPrepare != nil {
+		t.Fatalf("prepareAntigravityRequest(countTokens) error: %v", errPrepare)
+	}
+	if prepared.model.ID != "gemini-3.5-flash-lite" {
+		t.Fatalf("prepared model = %q, want the account web-search model", prepared.model.ID)
+	}
+	doc := ojson.NewDoc(prepared.translated)
+	if got := doc.Get("requestType").String(); got != "web_search" {
+		t.Fatalf("requestType = %q, want web_search", got)
+	}
+	if got := doc.Get("model").String(); got != "gemini-3.5-flash-lite" {
+		t.Fatalf("translated model = %q, want gemini-3.5-flash-lite", got)
+	}
+}
+
+func TestAntigravityPrepareRequestResolvesSameModelSearchAgainstCredentialCatalog(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	// Account A serves gemini-4-neon without web search and only advertises
+	// gemini-3.5-flash-lite for search; account B advertises gemini-4-neon
+	// itself for search. The provider-wide lookup names gemini-4-neon, which
+	// equals A's selected model, so A's own catalog must still decide.
+	reg.RegisterClient("ag-websearch-acct-a", "antigravity", []*registry.ModelInfo{
+		{ID: "slot-a/gemini-4-neon", MetadataModelID: "gemini-4-neon"},
+		{ID: "slot-a/gemini-3.5-flash-lite", MetadataModelID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+	})
+	reg.RegisterClient("ag-websearch-acct-b", "antigravity", []*registry.ModelInfo{
+		{ID: "slot-b/gemini-4-neon", MetadataModelID: "gemini-4-neon", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() {
+		reg.UnregisterClient("ag-websearch-acct-a")
+		reg.UnregisterClient("ag-websearch-acct-b")
+	})
+
+	if got := registry.AntigravityWebSearchExecutionModel("gemini-4-neon"); got != "gemini-4-neon" {
+		t.Fatalf("provider-wide execution model = %q, want gemini-4-neon from account B", got)
+	}
+	exec := &AntigravityExecutor{cfg: &config.Config{}}
+	auth := newIssue7881TestAuth("ag-websearch-acct-a")
+	payload := []byte(`{"model":"gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`)
+	req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
+
+	prepared, errPrepare := exec.prepareAntigravityRequest(context.Background(), auth, req, opts, "gemini-4-neon", false, false)
+	if errPrepare != nil {
+		t.Fatalf("prepareAntigravityRequest error: %v", errPrepare)
+	}
+	if prepared.model.ID != "gemini-3.5-flash-lite" {
+		t.Fatalf("prepared model = %q, want account A's search model", prepared.model.ID)
+	}
+}
+
+func TestAntigravityWebSearchExecutionModelKeepsSearchCapableSelection(t *testing.T) {
+	client := newFakeAntigravityKVClient()
+	useFakeAntigravityKVClient(t, client, true, nil)
+	auth := newIssue7865TestAuth("ag-websearch-variant")
+	setReviewThinkingGroupSnapshot(t, client, auth, strings.Repeat("c", 64), map[string]bool{reviewLow: false})
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{
+		{ID: reviewHigh, SupportsWebSearch: true},
+		{ID: reviewLow},
+		{ID: "gemini-3.5-flash-lite", SupportsWebSearch: true},
+	})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	// Requesting the high variant with a low thinking level selects reviewLow,
+	// which is not search-capable; resolution stays inside search-capable entries.
+	selected, okSelected := antigravityWebSearchExecutionModelForCredential(context.Background(), &config.Config{}, auth, reviewHigh, thinking.LevelLow)
+	if !okSelected {
+		t.Fatal("expected a search-capable selection")
+	}
+	if selected.ID != "gemini-3.5-flash-lite" {
+		t.Fatalf("selected = %q, want gemini-3.5-flash-lite", selected.ID)
+	}
+
+	// Without another search-capable entry the request is rejected instead of
+	// naming the non-search-capable variant.
+	reg.RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{
+		{ID: reviewHigh, SupportsWebSearch: true},
+		{ID: reviewLow},
+	})
+	if selected, ok := antigravityWebSearchExecutionModelForCredential(context.Background(), &config.Config{}, auth, reviewHigh, thinking.LevelLow); ok {
+		t.Fatalf("selected %q, want rejection when the thinking variant is not search-capable", selected.ID)
 	}
 }

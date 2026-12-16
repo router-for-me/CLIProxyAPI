@@ -180,26 +180,22 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			}
 		}
 		translateCtx = helps.WithPayloadRequestPath(translateCtx, helps.PayloadRequestPath(opts))
-		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
-		if countTokens {
-			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
-			if translated.Err != nil {
-				return translated.Err
-			}
-			prepared.translated = translated.Body
-			prepared.originalTranslated = append([]byte(nil), translated.Body...)
-			return nil
-		}
-		var errTranslate error
-		prepared.originalTranslated, prepared.translated, errTranslate = helps.TranslateRequestEnvelopePairWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope, original, original)
-		if errTranslate != nil {
-			return errTranslate
-		}
 		// The web-search translator resolves the model that runs the separate
 		// web_search request (the account's webSearchModelIds model when the
 		// requested model itself is not listed). Select that model here so the
 		// request builder keeps it instead of overwriting it with selection.ID.
-		if searchModel := antigravityWebSearchEnvelopeModel(prepared.translated); searchModel != "" && searchModel != model.ID {
+		resolveWebSearchExecutionModel := func(credential *cliproxyauth.Auth) error {
+			searchModel := antigravityWebSearchEnvelopeModel(prepared.translated)
+			if searchModel == "" {
+				return nil
+			}
+			// Resolve against the selected credential's own catalog even when the
+			// envelope model equals the initially selected model: another credential
+			// may advertise the same native model id as search-capable. A credential
+			// with no registered model catalog keeps the envelope model as-is.
+			if searchModel == model.ID && len(registry.GetGlobalRegistry().GetModelsForClient(credential.ID)) == 0 {
+				return nil
+			}
 			selected, okSelected := antigravityWebSearchExecutionModelForCredential(translateCtx, e.cfg, credential, searchModel, model.Level)
 			if !okSelected {
 				return cliproxyauth.RejectAntigravityTarget(fmt.Errorf("antigravity web search model unavailable for credential %s", credential.ID))
@@ -214,8 +210,24 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			if errCooldown := e.checkAntigravityRequestCooldown(translateCtx, credential, model.ID, countTokens); errCooldown != nil {
 				return rejectCooldown(model.ID, errCooldown)
 			}
+			return nil
 		}
-		return nil
+		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
+		if countTokens {
+			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
+			if translated.Err != nil {
+				return translated.Err
+			}
+			prepared.translated = translated.Body
+			prepared.originalTranslated = append([]byte(nil), translated.Body...)
+			return resolveWebSearchExecutionModel(credential)
+		}
+		var errTranslate error
+		prepared.originalTranslated, prepared.translated, errTranslate = helps.TranslateRequestEnvelopePairWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope, original, original)
+		if errTranslate != nil {
+			return errTranslate
+		}
+		return resolveWebSearchExecutionModel(credential)
 	}
 	// A translation refusal must precede token refresh and any upstream request.
 	if errTranslate := translate(auth); errTranslate != nil {
@@ -263,36 +275,71 @@ func antigravityWebSearchExecutionModelForCredential(ctx context.Context, cfg *c
 		return helps.AntigravityRequestModel{}, false
 	}
 	normalizedEnvelope := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(envelopeModel)).ModelName)
-	chosen := ""
-	fallback := ""
+	candidates := make([]string, 0, len(models))
+	envelopeCandidate := -1
+	seen := make(map[string]struct{}, len(models))
 	for _, m := range models {
 		if m == nil || !m.SupportsWebSearch {
 			continue
 		}
 		// Use the native upstream identity, not a published OAuth alias.
-		id := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(antigravityWebSearchNativeModelID(m))).ModelName)
+		id := antigravityWebSearchCapabilityModelID(m)
 		if id == "" {
 			continue
 		}
+		key := strings.ToLower(id)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		if id == normalizedEnvelope {
-			chosen = id
-			break
+			envelopeCandidate = len(candidates)
 		}
-		if fallback == "" {
-			fallback = id
-		}
+		candidates = append(candidates, id)
 	}
-	if chosen == "" {
-		chosen = fallback
-	}
-	if chosen == "" {
+	if len(candidates) == 0 {
 		return helps.AntigravityRequestModel{}, false
 	}
-	selected := cliproxyauth.SelectAntigravityModel(ctx, credential, chosen, string(level), cfg)
-	if selected.ID == "" {
-		return helps.AntigravityRequestModel{}, false
+	if envelopeCandidate > 0 {
+		candidate := candidates[envelopeCandidate]
+		copy(candidates[1:envelopeCandidate+1], candidates[:envelopeCandidate])
+		candidates[0] = candidate
 	}
-	return helps.AntigravityRequestModel{AntigravityModelSelection: selected, Level: level}, true
+	// Thinking-variant or reroute selection can move a search-capable entry to
+	// a sibling that does not support web search; keep the final execution
+	// model inside the credential's search-capable entries.
+	for _, candidate := range candidates {
+		selected := cliproxyauth.SelectAntigravityModel(ctx, credential, candidate, string(level), cfg)
+		if selected.ID == "" || !antigravityWebSearchSelectionSupportsSearch(models, selected.ID) {
+			continue
+		}
+		return helps.AntigravityRequestModel{AntigravityModelSelection: selected, Level: level}, true
+	}
+	return helps.AntigravityRequestModel{}, false
+}
+
+// antigravityWebSearchCapabilityModelID returns the native upstream model id
+// used to match search-capable catalog entries.
+func antigravityWebSearchCapabilityModelID(m *registry.ModelInfo) string {
+	return strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(antigravityWebSearchNativeModelID(m))).ModelName)
+}
+
+// antigravityWebSearchSelectionSupportsSearch reports whether the model the
+// credential actually selects is still one of its web-search-capable entries.
+func antigravityWebSearchSelectionSupportsSearch(models []*registry.ModelInfo, selectedID string) bool {
+	selectedID = strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(selectedID)).ModelName)
+	if selectedID == "" {
+		return false
+	}
+	for _, m := range models {
+		if m == nil || !m.SupportsWebSearch {
+			continue
+		}
+		if id := antigravityWebSearchCapabilityModelID(m); id != "" && strings.EqualFold(id, selectedID) {
+			return true
+		}
+	}
+	return false
 }
 
 // antigravityWebSearchNativeModelID returns the upstream model behind a
