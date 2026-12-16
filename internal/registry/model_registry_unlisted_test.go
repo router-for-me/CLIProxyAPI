@@ -405,3 +405,51 @@ func TestUnlistedReplaceClientModelsToggle(t *testing.T) {
 		t.Fatal("replacing back with a listed model must show it")
 	}
 }
+
+func TestUnlistedSourceStaysInvalidatedForLateListedClient(t *testing.T) {
+	run := func(withRead bool) (string, bool) {
+		r := newTestModelRegistry()
+		registerSharedIDClient(r, "client-a", "prov-a", false, "owner-a")
+		registerSharedIDClient(r, "client-b", "prov-b", false, "owner-b")
+		r.UnregisterClient("client-a")
+		if withRead {
+			if _, listed := listingEntry(t, r, "openai", "shared"); !listed {
+				t.Fatal("client-b must stay listed after client-a is removed")
+			}
+		}
+		// client-z is larger than client-b: caching it would depend on whether a
+		// listing happened between the removal and this registration.
+		registerSharedIDClient(r, "client-z", "prov-z", false, "owner-z")
+		entry, listed := listingEntry(t, r, "openai", "shared")
+		owner, _ := entry["owned_by"].(string)
+		return owner, listed
+	}
+
+	ownerWithoutRead, listedWithoutRead := run(false)
+	ownerWithRead, listedWithRead := run(true)
+	if !listedWithoutRead || !listedWithRead {
+		t.Fatal("shared ID must stay listed in both sequences")
+	}
+	if ownerWithoutRead != ownerWithRead {
+		t.Fatalf("projection depends on an intermediate listing: %q vs %q", ownerWithoutRead, ownerWithRead)
+	}
+	if ownerWithoutRead != "owner-b" {
+		t.Fatalf("owned_by = %q, want the smallest listed client (client-b)", ownerWithoutRead)
+	}
+}
+
+func TestUnlistedSourceInvalidatedLateSmallerClientWins(t *testing.T) {
+	r := newTestModelRegistry()
+	registerSharedIDClient(r, "client-b", "prov-b", false, "owner-b")
+	registerSharedIDClient(r, "client-c", "prov-c", false, "owner-c")
+	r.UnregisterClient("client-b")
+	registerSharedIDClient(r, "client-a", "prov-a", false, "owner-a")
+
+	entry, listed := listingEntry(t, r, "openai", "shared")
+	if !listed {
+		t.Fatal("shared ID must be listed")
+	}
+	if owner, _ := entry["owned_by"].(string); owner != "owner-a" {
+		t.Fatalf("owned_by = %q, want the smallest listed client (client-a)", owner)
+	}
+}
