@@ -226,6 +226,27 @@ func escapeAntigravityOJSONKey(key string) string {
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
 	level := strings.TrimSpace(string(model.Level))
+	if doc != nil && doc.Get("requestType").String() == "web_search" && model.ID != "" && model.ID != req.Model {
+		// The web-search request runs on a different execution model (the
+		// account web-search fallback): validate thinking against that model,
+		// not the requested one, so a level it does not support is normalized.
+		if from == "" {
+			from = "antigravity"
+		}
+		originalSource := opts.OriginalRequest
+		if len(originalSource) == 0 {
+			originalSource = req.Payload
+		}
+		// Carry the caller's original thinking suffix into the selected
+		// model so its precedence over body settings is preserved.
+		execModel := strings.TrimSpace(model.ID)
+		if parsed := thinking.ParseSuffix(strings.TrimSpace(req.Model)); parsed.HasSuffix && !thinking.ParseSuffix(execModel).HasSuffix {
+			execModel += "(" + parsed.RawSuffix + ")"
+		}
+		summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, execModel, from, "antigravity")
+		selectedInfo := registry.GetGlobalRegistry().GetModelInfo(strings.TrimSpace(model.ID), "antigravity")
+		return thinking.ApplyThinkingWithFallbackModelInfoAndSummaryDoc(doc, req.Payload, execModel, from, "antigravity", "antigravity", selectedInfo, summary)
+	}
 	effectiveLevel := ""
 	switch {
 	case model.MaxOutputTokens > 0 && level != "":

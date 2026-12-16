@@ -39,9 +39,15 @@ func antigravitySupportsNativeResponsesWebSearch(model string, modelInfo *regist
 		if capabilities := localInfo.NativeCapabilities; capabilities != nil && capabilities.WebSearch != nil && !*capabilities.WebSearch {
 			return false
 		}
-		return localInfo.SupportsWebSearch || modelInfo != nil && modelInfo.SupportsWebSearch
+		if localInfo.SupportsWebSearch || (modelInfo != nil && modelInfo.SupportsWebSearch) {
+			return true
+		}
+		return registry.AntigravityWebSearchExecutionModel(model) != ""
 	}
-	return modelInfo != nil && modelInfo.SupportsWebSearch
+	if modelInfo != nil && modelInfo.SupportsWebSearch {
+		return true
+	}
+	return registry.AntigravityWebSearchExecutionModel(model) != ""
 }
 
 func shouldBuildAntigravityResponsesWebSearchRequest(model string, payload []byte, modelInfo *registry.ModelInfo) bool {
@@ -53,13 +59,17 @@ func shouldBuildAntigravityResponsesWebSearchRequest(model string, payload []byt
 
 func buildAntigravityResponsesWebSearchRequest(model string, payload []byte, stream bool) ([]byte, error) {
 	includedDomains := ExtractResponsesWebSearchAllowedDomains(util.ParseGJSONBytesNoCopy(payload))
-	rawJSON, errConvert := ConvertOpenAIResponsesRequestToGemini(model, payload, stream)
+	searchModel := registry.AntigravityWebSearchExecutionModel(model)
+	if searchModel == "" {
+		searchModel = model
+	}
+	rawJSON, errConvert := ConvertOpenAIResponsesRequestToGemini(searchModel, payload, stream)
 	if errConvert != nil {
 		return rawJSON, errConvert
 	}
 	rawJSON = stripAntigravityServerSideToolInvocations(rawJSON)
-	rawJSON = rewriteOpenAIResponsesReasoningForAntigravityClaude(model, rawJSON)
-	out, errTranslate := ConvertGeminiRequestToAntigravity(model, rawJSON, stream)
+	rawJSON = rewriteOpenAIResponsesReasoningForAntigravityClaude(searchModel, rawJSON)
+	out, errTranslate := ConvertGeminiRequestToAntigravity(searchModel, rawJSON, stream)
 	if errTranslate != nil {
 		return out, errTranslate
 	}

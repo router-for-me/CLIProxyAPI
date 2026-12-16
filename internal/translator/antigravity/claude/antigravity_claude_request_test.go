@@ -382,7 +382,7 @@ func TestConvertClaudeRequestToAntigravity_DoesNotMapTypedWebSearchWhenMixedWith
 	}
 }
 
-func TestConvertClaudeRequestToAntigravity_DoesNotMapTypedWebSearchForUnsupportedRouteModel(t *testing.T) {
+func TestConvertClaudeRequestToAntigravity_MapsTypedWebSearchToAccountWebSearchModel(t *testing.T) {
 	registry.GetGlobalRegistry().RegisterClient("test-antigravity-claude-websearch-route", "antigravity", []*registry.ModelInfo{
 		{ID: "gemini-3.5-flash"},
 		{ID: "gemini-3.1-flash-lite", SupportsWebSearch: true},
@@ -396,15 +396,15 @@ func TestConvertClaudeRequestToAntigravity_DoesNotMapTypedWebSearchForUnsupporte
 	}`)
 
 	output, _ := ConvertClaudeRequestToAntigravity("gemini-3.5-flash", inputJSON, true)
-	if got := ojson.GetBytesNoCopy(output, "model").String(); got != "gemini-3.5-flash" {
-		t.Fatalf("web search request model = %q, want original route model: %s", got, output)
+	if got := ojson.GetBytesNoCopy(output, "model").String(); got != "gemini-3.1-flash-lite" {
+		t.Fatalf("web search request model = %q, want the account web-search model: %s", got, output)
 	}
-	if got := ojson.GetBytesNoCopy(output, "request.tools.#(googleSearch)").Raw; got != "" {
-		t.Fatalf("typed web_search should not become native googleSearch for unsupported route model: %s", output)
+	if got := ojson.GetBytesNoCopy(output, "request.tools.0.googleSearch").Raw; got == "" {
+		t.Fatalf("typed web_search should run on the account web-search model: %s", output)
 	}
 }
 
-func TestConvertClaudeRequestToAntigravity_DoesNotMapTypedWebSearchForFlashAgentWithoutCapability(t *testing.T) {
+func TestConvertClaudeRequestToAntigravity_MapsTypedWebSearchForFlashAgentToAccountWebSearchModel(t *testing.T) {
 	registry.GetGlobalRegistry().RegisterClient("test-antigravity-claude-websearch-flash-agent", "antigravity", []*registry.ModelInfo{
 		{ID: "gemini-3-flash-agent"},
 		{ID: "gemini-3.1-flash-lite", SupportsWebSearch: true},
@@ -418,11 +418,11 @@ func TestConvertClaudeRequestToAntigravity_DoesNotMapTypedWebSearchForFlashAgent
 	}`)
 
 	output, _ := ConvertClaudeRequestToAntigravity("gemini-3-flash-agent", inputJSON, true)
-	if got := ojson.GetBytesNoCopy(output, "model").String(); got != "gemini-3-flash-agent" {
-		t.Fatalf("web search request model = %q, want original route model: %s", got, output)
+	if got := ojson.GetBytesNoCopy(output, "model").String(); got != "gemini-3.1-flash-lite" {
+		t.Fatalf("web search request model = %q, want the account web-search model: %s", got, output)
 	}
-	if got := ojson.GetBytesNoCopy(output, "request.tools.#(googleSearch)").Raw; got != "" {
-		t.Fatalf("typed web_search should not become native googleSearch for flash-agent without capability: %s", output)
+	if got := ojson.GetBytesNoCopy(output, "request.tools.0.googleSearch").Raw; got == "" {
+		t.Fatalf("typed web_search should run on the account web-search model: %s", output)
 	}
 }
 

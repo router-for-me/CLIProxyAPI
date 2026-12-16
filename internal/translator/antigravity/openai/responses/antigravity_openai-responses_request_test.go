@@ -947,8 +947,11 @@ func TestConvertOpenAIResponsesRequestToAntigravity_WebSearch(t *testing.T) {
 		"tools": [{"type": "web_search"}]
 	}`)
 	incapableOut, _ := ConvertOpenAIResponsesRequestToAntigravity(incapableModel, incapableInput, false)
-	if ojson.GetBytesNoCopy(incapableOut, "requestType").String() == "web_search" {
-		t.Fatalf("incapable model should not build web_search requestType envelope, got: %s", incapableOut)
+	if got := ojson.GetBytesNoCopy(incapableOut, "requestType").String(); got != "web_search" {
+		t.Fatalf("incapable model should fall back to the account web-search model, got requestType %q: %s", got, incapableOut)
+	}
+	if got := ojson.GetBytesNoCopy(incapableOut, "model").String(); got != capableModel {
+		t.Fatalf("capability fallback request model = %q, want %q", got, capableModel)
 	}
 }
 

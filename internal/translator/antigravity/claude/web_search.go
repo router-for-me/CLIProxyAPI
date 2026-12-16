@@ -28,7 +28,7 @@ type webSearchCitedTextBlock struct {
 const antigravityWebSearchSystemInstruction = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
 
 func antigravitySupportsNativeGoogleSearch(model string) bool {
-	return registry.AntigravityWebSearchModelFor(model) != ""
+	return registry.AntigravityWebSearchExecutionModel(model) != ""
 }
 
 func isClaudeTypedWebSearchToolType(toolType string) bool {
@@ -107,7 +107,11 @@ func buildAntigravityWebSearchRequest(model string, payload []byte) []byte {
 	maxResultCount := extractClaudeWebSearchMaxUses(payload)
 	includedDomains := extractClaudeWebSearchAllowedDomains(payload)
 	outDoc := ojson.NewDocString(`{"model":"","requestType":"web_search","request":{"contents":[{"role":"user","parts":[{"text":""}]}],"systemInstruction":{"role":"user","parts":[{"text":""}]},"tools":[{"googleSearch":{"enhancedContent":{"imageSearch":{"maxResultCount":5}}}}],"generationConfig":{"candidateCount":1}}}`)
-	_ = outDoc.Set("model", model)
+	searchModel := registry.AntigravityWebSearchExecutionModel(model)
+	if searchModel == "" {
+		searchModel = model
+	}
+	_ = outDoc.Set("model", searchModel)
 	_ = outDoc.Set("request.contents.0.parts.0.text", query)
 	_ = outDoc.Set("request.systemInstruction.parts.0.text", antigravityWebSearchSystemInstruction)
 	_ = outDoc.Set("request.tools.0.googleSearch.enhancedContent.imageSearch.maxResultCount", maxResultCount)
