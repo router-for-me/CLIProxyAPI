@@ -20,6 +20,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gorilla/websocket"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -32,6 +33,62 @@ import (
 )
 
 var quotaCooldownDisabled atomic.Bool
+
+var recordWindowsUpstreamSuccess = baseauth.RecordWindowsUpstreamSuccess
+
+func isRemoteUpstreamAuth(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	baseURL := ""
+	if auth.Attributes != nil {
+		baseURL = strings.TrimSpace(auth.Attributes["base_url"])
+	}
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(authMetadataString(auth, "base_url"))
+	}
+	if baseURL == "" {
+		return true
+	}
+	raw := baseURL
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	parsed, errParse := url.Parse(raw)
+	if errParse != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate()) {
+		return false
+	}
+	return true
+}
+
+func recordRemoteUpstreamSuccess(ctx context.Context, auth *Auth, provider string, startedAt, completedAt time.Time) {
+	if startedAt.IsZero() || !cliproxyexecutor.UpstreamAttempted(ctx) || !isRemoteUpstreamAuth(auth) {
+		return
+	}
+	effectiveProvider := strings.TrimSpace(provider)
+	if auth != nil && strings.TrimSpace(auth.Provider) != "" {
+		effectiveProvider = strings.TrimSpace(auth.Provider)
+	}
+	if effectiveProvider == "" {
+		return
+	}
+	if completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	if startedAt.After(completedAt) {
+		return
+	}
+	if recordFn := recordWindowsUpstreamSuccess; recordFn != nil {
+		recordFn(effectiveProvider, startedAt, completedAt)
+	}
+}
 
 var transientErrorCooldownSeconds atomic.Int64
 
@@ -374,6 +431,15 @@ func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 	}(snapshot)
 }
 
+// HasDevinCredentialQuota reports an active account quota that can be
+// reconsidered when model-level cooling is enabled. Forced layers are
+// checked after restoring the full cooldown snapshot.
+func HasDevinCredentialQuota(auth *Auth, now time.Time) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") &&
+		!auth.Disabled && auth.Status != StatusDisabled && !hasUnauthorizedAuthFailure(auth) &&
+		auth.Quota.Exceeded && strings.TrimSpace(auth.Quota.Reason) == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+}
+
 // RescopeDevinCredentialQuotaForModelCooling converts an active Devin
 // credential-wide quota cooldown into model-scoped cooldowns when
 // devin.model-level-cooling is enabled (issue #8682). Models whose own error
@@ -381,13 +447,7 @@ func (m *Manager) scheduleAuthRegistryProjectionResync(snapshot *Auth) {
 // cooldown; propagated sibling blocks reinstate any live independent shadow or
 // release immediately so unmetered models are not stuck behind a stale wrap.
 func RescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool {
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "devin") {
-		return false
-	}
-	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
-		return false
-	}
-	if !auth.Quota.Exceeded || strings.TrimSpace(auth.Quota.Reason) != "credential_quota" || !auth.Quota.NextRecoverAt.After(now) {
+	if !HasDevinCredentialQuota(auth, now) {
 		return false
 	}
 	seedInitialForceCooldownDeadlines(auth)
@@ -2397,6 +2457,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if authSnapshot != nil && !result.stateOnly && result.Success {
+		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
@@ -2853,11 +2916,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								state.credentialQuotaPropagated = true
 							}
 						}
-					case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-						state.NextRetryAfter = transientRetryDeadline(now, result.RetryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
-						state.Unavailable = !state.NextRetryAfter.IsZero()
 					default:
-						state.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, policy.TransientErrorCooldownSeconds)
+						var retryAfter *time.Duration
+						if isTransientCooldownStatus(statusCode) {
+							retryAfter = result.RetryAfter
+						}
+						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
 						state.Unavailable = !state.NextRetryAfter.IsZero()
 					}
 					if !isQuotaCooldownResultError(result.Error) {
@@ -3294,6 +3358,9 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 			publishHomeCredentialFailure(ctx, auth, result.Provider, result.Model, AccessTokenSHA256(auth), result.UsageFailure())
 		}
 	} else {
+		if result.Success {
+			recordRemoteUpstreamSuccess(ctx, snapshot, result.Provider, result.startedAt, time.Now())
+		}
 		m.hook.OnResult(ctx, result)
 	}
 	m.publishErrorEvent(result, snapshot)
@@ -5897,15 +5964,15 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			}
 			auth.Quota.NextRecoverAt = next
 			auth.NextRetryAfter = next
-		case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-			auth.StatusMessage = "transient upstream error"
-			auth.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, seconds)
-			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		default:
-			if auth.StatusMessage == "" {
+			var transientRetry *time.Duration
+			if isTransientCooldownStatus(statusCode) {
+				auth.StatusMessage = "transient upstream error"
+				transientRetry = retryAfter
+			} else if auth.StatusMessage == "" {
 				auth.StatusMessage = "request failed"
 			}
-			auth.NextRetryAfter = transientRetryDeadline(now, nil, disableCooling, seconds)
+			auth.NextRetryAfter = transientRetryDeadline(now, transientRetry, disableCooling, seconds)
 			auth.Unavailable = !auth.NextRetryAfter.IsZero()
 		}
 	}

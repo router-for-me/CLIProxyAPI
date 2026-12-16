@@ -425,3 +425,71 @@ func TestAntigravityRequestModelTranslationModelInfoExplicitVetoPrecedence(t *te
 		t.Fatal("ResolvedModelInfo was mutated in place")
 	}
 }
+
+func TestApplyAntigravityRequestThinkingDoc_BareGeminiTieredStaticValidationIssue9082(t *testing.T) {
+	model := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                 "gemini-3.8-flash-tiered",
+			BareGeminiResolved: true,
+		},
+		Level: thinking.LevelXHigh,
+	}
+	payloadXHigh := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}`)
+	docXHigh := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}}`)
+	// Cross-protocol Gemini -> Antigravity clamps unsupported XHIGH to static max HIGH (does not pass XHIGH through).
+	reqXHigh := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadXHigh}
+	optsXHigh := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadXHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docXHigh, reqXHigh, optsXHigh, model); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(gemini->antigravity, XHIGH) error = %v", errApply)
+	}
+	if got := docXHigh.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("clamped thinkingLevel = %q, want HIGH; body=%s", got, docXHigh.String())
+	}
+
+	// Same-protocol Antigravity -> Antigravity rejects unsupported XHIGH against static [low, medium, high].
+	payloadSameProto := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}}`)
+	docSameProto := ojson.NewDoc(payloadSameProto)
+	reqSameProto := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadSameProto}
+	optsSameProto := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, OriginalRequest: payloadSameProto}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSameProto, reqSameProto, optsSameProto, model); errApply == nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(antigravity->antigravity, XHIGH) = nil, want validation error; body=%s", docSameProto.String())
+	}
+
+	modelHigh := model
+	modelHigh.Level = thinking.LevelHigh
+	payloadHigh := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+	docHigh := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}`)
+	reqHigh := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadHigh}
+	optsHigh := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docHigh, reqHigh, optsHigh, modelHigh); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(gemini-3.8-flash-tiered, HIGH) error = %v", errApply)
+	}
+	if got := docHigh.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("thinkingLevel = %q, want HIGH; body=%s", got, docHigh.String())
+	}
+
+	// Suffix-only on bare model (no thinkingConfig in body) preserves suffix level.
+	payloadNoBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	docSuffixOnly := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+	reqSuffixOnly := cliproxyexecutor.Request{Model: "gemini-3.8-flash(high)", Payload: payloadNoBody}
+	optsSuffixOnly := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadNoBody}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSuffixOnly, reqSuffixOnly, optsSuffixOnly, modelHigh); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(suffix-only high) error = %v", errApply)
+	}
+	if got := docSuffixOnly.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("suffix-only thinkingLevel = %q, want HIGH; body=%s", got, docSuffixOnly.String())
+	}
+
+	// Suffix overrides conflicting body thinkingLevel (suffix=low beats body=HIGH).
+	modelLow := model
+	modelLow.Level = thinking.LevelLow
+	docSuffixWins := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}`)
+	reqSuffixWins := cliproxyexecutor.Request{Model: "gemini-3.8-flash(low)", Payload: payloadHigh}
+	optsSuffixWins := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSuffixWins, reqSuffixWins, optsSuffixWins, modelLow); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(suffix low vs body HIGH) error = %v", errApply)
+	}
+	if got := docSuffixWins.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "LOW" {
+		t.Fatalf("suffix-override thinkingLevel = %q, want LOW; body=%s", got, docSuffixWins.String())
+	}
+}

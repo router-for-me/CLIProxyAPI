@@ -231,6 +231,21 @@ func (h *Host) HasScheduler() bool {
 	return h != nil && h.inner != nil && h.inner.HasScheduler()
 }
 
+// HasSessionBindingAdvisor reports whether any active plugin advises native session affinity
+// new/replacement bindings without acting as a full scheduler.
+func (h *Host) HasSessionBindingAdvisor() bool {
+	return h != nil && h.inner != nil && h.inner.HasSessionBindingAdvisor()
+}
+
+// AdviseSessionBinding asks active session-binding advisor plugins for a preferred candidate ID
+// when native session affinity creates or replaces a binding.
+func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+	return h.inner.AdviseSessionBinding(ctx, req)
+}
+
 // SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
 // candidates across all priority tiers.
 func (h *Host) SchedulerWantsAcrossPriorities() bool {

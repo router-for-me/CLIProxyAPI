@@ -66,6 +66,56 @@ func (h *Host) HasScheduler() bool {
 	return h.schedulerRecord() != nil
 }
 
+// HasSessionBindingAdvisor reports whether any active plugin provides native session-affinity
+// binding advice without acting as a full scheduler.
+func (h *Host) HasSessionBindingAdvisor() bool {
+	return len(h.sessionBindingAdvisorRecords()) > 0
+}
+
+// AdviseSessionBinding asks active session-binding advisor plugins for a preferred candidate ID
+// when native session affinity creates or replaces a binding.
+func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return pluginapi.SchedulerPickResponse{}, false, errCtx
+		}
+	}
+	records := h.sessionBindingAdvisorRecords()
+	if len(records) == 0 || len(req.Candidates) <= 1 {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+
+	advisoryReq := sanitizeSessionBindingAdvisorRequest(req)
+	if len(advisoryReq.Candidates) <= 1 {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+
+	advisorCtx := detachSessionBindingAdvisorContext(ctx)
+
+	for _, record := range records {
+		if errCtx := advisorCtx.Err(); errCtx != nil {
+			return pluginapi.SchedulerPickResponse{}, false, errCtx
+		}
+		resp, subReq, called, errAdvise := h.adviseFromSessionBindingRecord(advisorCtx, record, advisoryReq)
+		if errCtx := advisorCtx.Err(); errCtx != nil {
+			return pluginapi.SchedulerPickResponse{}, false, errCtx
+		}
+		if errAdvise != nil {
+			continue
+		}
+		if !called || !resp.Handled {
+			continue
+		}
+		normalized, valid, reason := normalizeSessionBindingAdvisorResponse(resp, subReq)
+		if !valid {
+			log.WithField("plugin_id", record.id).Warnf("pluginhost: session binding advisor returned invalid response: %s", reason)
+			continue
+		}
+		return normalized, true, nil
+	}
+	return pluginapi.SchedulerPickResponse{}, false, nil
+}
+
 func (h *Host) SchedulerWantsAcrossPriorities() bool {
 	if h == nil {
 		return false
@@ -317,6 +367,205 @@ func (h *Host) schedulerRecords() []capabilityRecord {
 		return nil
 	}
 	return out
+}
+
+func (h *Host) sessionBindingAdvisorRecordByID(pluginID string) (capabilityRecord, bool) {
+	if h == nil {
+		return capabilityRecord{}, false
+	}
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return capabilityRecord{}, false
+	}
+	for _, record := range h.activeRecords() {
+		if record.id != pluginID {
+			continue
+		}
+		if h.isPluginFused(record.id) || record.plugin.Capabilities.SessionBindingAdvisor == nil || record.plugin.Capabilities.Scheduler != nil {
+			return capabilityRecord{}, false
+		}
+		return record, true
+	}
+	return capabilityRecord{}, false
+}
+
+func (h *Host) sessionBindingAdvisorRecords() []capabilityRecord {
+	if h == nil {
+		return nil
+	}
+	active := h.activeRecords()
+	if len(active) == 0 {
+		return nil
+	}
+	out := make([]capabilityRecord, 0, len(active))
+	for _, record := range active {
+		if h.isPluginFused(record.id) || record.plugin.Capabilities.SessionBindingAdvisor == nil || record.plugin.Capabilities.Scheduler != nil {
+			continue
+		}
+		out = append(out, record)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (h *Host) adviseFromSessionBindingRecord(ctx context.Context, record capabilityRecord, advisoryReq pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, pluginapi.SchedulerPickRequest, bool, error) {
+	currentRecord := record
+	if reloading, _, _ := h.schedulerReloadSnapshot(currentRecord.id); reloading {
+		if !h.waitForSchedulerReload(ctx, currentRecord.id) {
+			if ctx != nil && ctx.Err() != nil {
+				return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, true, ctx.Err()
+			}
+			return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, false, nil
+		}
+		refreshed, okRefreshed := h.sessionBindingAdvisorRecordByID(currentRecord.id)
+		if !okRefreshed {
+			return pluginapi.SchedulerPickResponse{}, pluginapi.SchedulerPickRequest{}, false, nil
+		}
+		currentRecord = refreshed
+	}
+
+	_, genBefore, _ := h.schedulerReloadSnapshot(currentRecord.id)
+	subReq := cloneSessionBindingAdvisorRequest(advisoryReq)
+	resp, called, errAdvise := h.callSessionBindingAdvisor(ctx, currentRecord, subReq)
+	if !h.shouldRetrySessionBindingAdvisorAfterReload(ctx, currentRecord, genBefore, resp, called, errAdvise, subReq) {
+		return resp, subReq, called, errAdvise
+	}
+
+	if !h.waitForSchedulerReload(ctx, currentRecord.id) {
+		if ctx != nil && ctx.Err() != nil {
+			return pluginapi.SchedulerPickResponse{}, subReq, true, ctx.Err()
+		}
+		return resp, subReq, called, errAdvise
+	}
+	refreshed, okRefreshed := h.sessionBindingAdvisorRecordByID(currentRecord.id)
+	if !okRefreshed {
+		return pluginapi.SchedulerPickResponse{}, subReq, false, nil
+	}
+	retrySubReq := cloneSessionBindingAdvisorRequest(advisoryReq)
+	retryResp, retryCalled, errRetry := h.callSessionBindingAdvisor(ctx, refreshed, retrySubReq)
+	return retryResp, retrySubReq, retryCalled, errRetry
+}
+
+func (h *Host) shouldRetrySessionBindingAdvisorAfterReload(ctx context.Context, record capabilityRecord, genBefore uint64, resp pluginapi.SchedulerPickResponse, called bool, errAdvise error, subReq pluginapi.SchedulerPickRequest) bool {
+	if h == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	reloading, genAfter, _ := h.schedulerReloadSnapshot(record.id)
+	if !reloading && genAfter == genBefore && h.recordCurrent(record) {
+		return false
+	}
+	if errAdvise != nil || !called || !resp.Handled {
+		return true
+	}
+	_, valid, _ := normalizeSessionBindingAdvisorResponse(resp, subReq)
+	return !valid
+}
+
+func (h *Host) callSessionBindingAdvisor(ctx context.Context, record capabilityRecord, req pluginapi.SchedulerPickRequest) (resp pluginapi.SchedulerPickResponse, handled bool, err error) {
+	advisor := record.plugin.Capabilities.SessionBindingAdvisor
+	if h == nil || advisor == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			h.fusePlugin(record.id, "SessionBindingAdvisor.Pick", recovered)
+			resp = pluginapi.SchedulerPickResponse{}
+			handled = false
+			err = nil
+		}
+	}()
+
+	req.Plugin = clonePluginMetadata(record.meta)
+	resp, errPick := advisor.Pick(ctx, req)
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			log.WithField("plugin_id", record.id).WithError(errCtx).Debug("pluginhost: session binding advisor canceled")
+			return pluginapi.SchedulerPickResponse{}, true, errCtx
+		}
+	}
+	if errPick != nil {
+		log.WithField("plugin_id", record.id).WithError(errPick).Warn("pluginhost: session binding advisor failed, falling back to native selection")
+		return pluginapi.SchedulerPickResponse{}, false, errPick
+	}
+	return resp, true, nil
+}
+
+type sessionBindingAdvisorDetachedContext struct {
+	parent context.Context
+}
+
+func (c sessionBindingAdvisorDetachedContext) Deadline() (time.Time, bool) {
+	return c.parent.Deadline()
+}
+
+func (c sessionBindingAdvisorDetachedContext) Done() <-chan struct{} {
+	return c.parent.Done()
+}
+
+func (c sessionBindingAdvisorDetachedContext) Err() error {
+	return c.parent.Err()
+}
+
+func (c sessionBindingAdvisorDetachedContext) Value(any) any {
+	return nil
+}
+
+func detachSessionBindingAdvisorContext(parent context.Context) context.Context {
+	if parent == nil {
+		return context.Background()
+	}
+	return sessionBindingAdvisorDetachedContext{parent: parent}
+}
+
+func sanitizeSessionBindingAdvisorRequest(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickRequest {
+	candidates := make([]pluginapi.SchedulerAuthCandidate, 0, len(req.Candidates))
+	for _, candidate := range req.Candidates {
+		id := strings.TrimSpace(candidate.ID)
+		if id == "" {
+			continue
+		}
+		candidates = append(candidates, pluginapi.SchedulerAuthCandidate{
+			ID:       id,
+			Provider: strings.ToLower(strings.TrimSpace(candidate.Provider)),
+			Priority: candidate.Priority,
+		})
+	}
+	return pluginapi.SchedulerPickRequest{
+		Candidates: candidates,
+	}
+}
+
+func cloneSessionBindingAdvisorRequest(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickRequest {
+	if len(req.Candidates) > 0 {
+		candidates := make([]pluginapi.SchedulerAuthCandidate, len(req.Candidates))
+		copy(candidates, req.Candidates)
+		req.Candidates = candidates
+	} else {
+		req.Candidates = nil
+	}
+	return req
+}
+
+func normalizeSessionBindingAdvisorResponse(resp pluginapi.SchedulerPickResponse, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, string) {
+	if resp.Reject {
+		return pluginapi.SchedulerPickResponse{}, false, "reject is not supported for session binding advisor"
+	}
+	if strings.TrimSpace(resp.DelegateBuiltin) != "" {
+		return pluginapi.SchedulerPickResponse{}, false, "delegate_builtin is not supported for session binding advisor"
+	}
+	authID := strings.TrimSpace(resp.AuthID)
+	if authID == "" {
+		return pluginapi.SchedulerPickResponse{}, false, "missing auth id"
+	}
+	if !schedulerCandidateExists(req.Candidates, authID) {
+		return pluginapi.SchedulerPickResponse{}, false, "unknown auth id"
+	}
+	return pluginapi.SchedulerPickResponse{
+		AuthID:  authID,
+		Handled: true,
+	}, true, ""
 }
 
 func (h *Host) callScheduler(ctx context.Context, record capabilityRecord, req pluginapi.SchedulerPickRequest) (resp pluginapi.SchedulerPickResponse, handled bool, err error) {

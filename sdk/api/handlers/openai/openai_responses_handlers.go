@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -864,6 +865,7 @@ func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
 type OpenAIResponsesAPIHandler struct {
 	*handlers.BaseAPIHandler
 	AccessManager *sdkaccess.Manager
+	videos        *codexvideo.Store
 }
 
 // NewOpenAIResponsesAPIHandler creates a new OpenAIResponses API handlers instance.
@@ -877,6 +879,7 @@ type OpenAIResponsesAPIHandler struct {
 func NewOpenAIResponsesAPIHandler(apiHandlers *handlers.BaseAPIHandler) *OpenAIResponsesAPIHandler {
 	return &OpenAIResponsesAPIHandler{
 		BaseAPIHandler: apiHandlers,
+		videos:         codexvideo.NewStore(),
 	}
 }
 
@@ -1007,6 +1010,9 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	if h.handleVideo(c, rawJSON) {
+		return
+	}
 	rawJSON = h.prepareCodexRequestPayload(c, rawJSON)
 
 	// Check if the client requested a streaming response.

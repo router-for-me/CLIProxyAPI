@@ -1239,3 +1239,32 @@ func TestConvertOpenAIResponsesRequestToInteractions_BareStringAndEmptyAssistant
 		t.Fatalf("synthetic local previous_response_id must not be forwarded as previous_interaction_id. Output: %s", string(out))
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "gemini-4-neon",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "lark", "definition": "start: CODE"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", req, false)
+	if errConvert != nil {
+		t.Fatalf("unexpected error: %v", errConvert)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("interactions codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parameters.properties.input.type").String() != "string" {
+		t.Fatalf("interactions codemode parameters = %s", codemode.Get("parameters").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("interactions plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
+}

@@ -918,6 +918,8 @@ func appendResponsesToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result,
 		desc := util.ResponsesToolDescription(descriptor.Tool)
 		if applypatch.IsCustomTool(descriptor.Tool) {
 			desc = applypatch.Description(descriptor.Tool)
+		} else if descriptor.ToolType == "custom" {
+			desc = util.ResponsesCustomToolDescription(descriptor.Tool)
 		}
 		if desc != "" {
 			if forDevin {

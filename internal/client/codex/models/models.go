@@ -86,8 +86,19 @@ func BuildResponseForClientWithToolCapabilities(availableModels []map[string]any
 // A nil searchToolProvidersForModel uses providersForModel. A nil
 // toolSearchCapabilityForModel keeps Claude routes from advertising search.
 func BuildResponseForClientWithSearchToolRoutes(availableModels []map[string]any, providersForModel, searchToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) map[string]any {
+	grammarProviders := searchToolProvidersForModel
+	if grammarProviders == nil {
+		grammarProviders = providersForModel
+	}
+	return BuildResponseForClientWithRouteCapabilities(availableModels, providersForModel, searchToolProvidersForModel, grammarProviders, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion)
+}
+
+// BuildResponseForClientWithRouteCapabilities lets Home supply independent
+// routing evidence for search tools and Pi native OpenAI grammar tools without
+// altering other provider-dependent catalog fields.
+func BuildResponseForClientWithRouteCapabilities(availableModels []map[string]any, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) map[string]any {
 	return map[string]any{
-		"models": buildCodexClientModelsWithToolCapabilities(availableModels, providersForModel, searchToolProvidersForModel, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion),
+		"models": buildCodexClientModelsWithToolCapabilities(availableModels, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel, webSearchCapabilityForModel, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, clientVersion),
 	}
 }
 
@@ -104,16 +115,19 @@ func MarshalCompact(payload any) ([]byte, error) {
 }
 
 func buildCodexClientModels(models []map[string]any, providersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
-	return buildCodexClientModelsWithToolCapabilities(models, providersForModel, nil, webSearchCapabilityForModel, nil, nil, optimizeMultiAgentV2, clientVersion)
+	return buildCodexClientModelsWithToolCapabilities(models, providersForModel, nil, nil, webSearchCapabilityForModel, nil, nil, optimizeMultiAgentV2, clientVersion)
 }
 
-func buildCodexClientModelsWithToolCapabilities(models []map[string]any, providersForModel, searchToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
+func buildCodexClientModelsWithToolCapabilities(models []map[string]any, providersForModel, searchToolProvidersForModel, grammarToolProvidersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, toolSearchCapabilityForModel ToolSearchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
 	templates, defaultTemplate, errLoadCodexClientModelTemplates := loadCodexClientModelTemplates()
 	if errLoadCodexClientModelTemplates != nil || defaultTemplate == nil {
 		return nil
 	}
 	if searchToolProvidersForModel == nil {
 		searchToolProvidersForModel = providersForModel
+	}
+	if grammarToolProvidersForModel == nil {
+		grammarToolProvidersForModel = providersForModel
 	}
 
 	result := make([]map[string]any, 0, len(models))
@@ -154,7 +168,9 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 				entry["multi_agent_version"] = "v2"
 			}
 			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
+			applyCodexClientOpenAIGrammarToolCapability(entry, id, model, templateFreeform, grammarToolProvidersForModel, clientVersion)
 			result = append(result, entry)
 			continue
 		}
@@ -168,6 +184,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCodexClientVisibilityOverride(entry, id)
 		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
+		applyCodexClientOpenAIGrammarToolCapability(entry, id, model, false, grammarToolProvidersForModel, clientVersion)
 		result = append(result, entry)
 	}
 
@@ -257,8 +274,9 @@ func loadCodexClientModelTemplatesSnapshot(raw []byte, revision uint64) (map[str
 			if slug == "" {
 				continue
 			}
-			// Decisions support depends on the routes available to the caller.
+			// Route-dependent Pi capability flags must not be supplied by templates.
 			delete(model, "supports_decisions")
+			delete(model, "supports_openai_grammar_tools")
 			templates[slug] = cloneCodexClientModelMap(model)
 			if defaultTemplate == nil || slug == "gpt-5.5" {
 				defaultTemplate = cloneCodexClientModelMap(model)
