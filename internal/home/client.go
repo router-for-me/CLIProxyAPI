@@ -992,15 +992,6 @@ func (c *Client) markSubscriptionTimeout() {
 	}
 }
 
-func (c *Client) resetReconnectFailures() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.reconnectFailures = 0
-	c.mu.Unlock()
-}
-
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
 	if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
 		return nil, errRefresh
@@ -2149,13 +2140,27 @@ func (c *Client) markMembershipTakeoverEligible() {
 
 func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
 	c.promoteSubscription()
-	if errPing := c.Ping(ctx); errPing != nil {
-		return errPing
+	command, errClient := c.commandClient()
+	if errClient != nil {
+		return errClient
 	}
-	c.mu.Lock()
+	// Cancellation alone may not interrupt a Redis read. Only the unproven
+	// command pool belongs to this probe; leave it alone after promotion.
+	stop := context.AfterFunc(ctx, func() { _ = command.Close() })
+	defer stop()
+	return command.Ping(ctx).Err()
+}
+
+// Only a successful probe on the acknowledged subscription can clear
+// takeover and reconnect failures. The caller serializes this with fencing.
+func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
+	if sub == nil || c.sub != sub || c.dispatchFenced.Load() || c.releaseFenced.Load() {
+		return ErrDispatchFenced
+	}
 	c.releaseReady = true
 	c.recoveryState.Store(uint32(recoveryStateStable))
-	c.mu.Unlock()
+	c.reconnectFailures = 0
+	c.heartbeatOK.Store(true)
 	return nil
 }
 
@@ -2263,21 +2268,14 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(errACK, pubsub, "failed ACK")
 	}
-	heartbeatStarted := time.Now()
+	firstDeadline := time.Now().Add(receiveTimeout)
 	// A protocol-one ACK means Home already committed this membership. Preserve it if the command probe fails.
 	if len(args) > 1 {
 		c.markMembershipTakeoverEligible()
 	}
 
-	if errProbe := c.rebuildCommandPoolAndProbe(ctx); errProbe != nil {
-		if ctx.Err() == nil {
-			c.markReconnectFailure("command probe")
-		}
-		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
-	}
-	c.resetReconnectFailures()
-	c.heartbeatOK.Store(true)
-	// Reception must keep monitoring silence while the consumer performs migration RPCs.
+	// Membership is live at ACK. Keep renewing it while the independent
+	// command pool connects, without publishing the client as ready yet.
 	receiveCtx, cancelReceive := context.WithCancelCause(ctx)
 	events := make(chan any, 16)
 	receiveDone := make(chan struct{})
@@ -2287,7 +2285,13 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	}
 	sampler := &clusterRTTSampler{history: c.latency, node: clusterNode{IP: c.homeCfg.Host, Port: c.homeCfg.Port}}
 	c.mu.Unlock()
+	// Serialize fencing and the last accepted deadline with probe completion.
+	// Never hold this lock across network I/O or consumer callbacks.
+	var livenessMu sync.Mutex
+	deadline := firstDeadline
 	failReceive := func(errReceive error) {
+		livenessMu.Lock()
+		defer livenessMu.Unlock()
 		if !errors.Is(context.Cause(receiveCtx), ErrRebalanceRequested) {
 			if ctx.Err() == nil {
 				if c.heartbeatOK.Load() {
@@ -2301,10 +2305,36 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		c.heartbeatOK.Store(false)
 		cancelReceive(errReceive)
 	}
-	stopReceive := context.AfterFunc(receiveCtx, func() { _ = pubsub.Close() })
-	var senders sync.WaitGroup
+	stopReceive := context.AfterFunc(receiveCtx, func() {
+		// Close this lifetime's dedicated Redis pool before PubSub.Close:
+		// the pool can interrupt a blocked PING without taking the PubSub mutex.
+		c.mu.Lock()
+		owned := c.sub == sub
+		if owned {
+			c.sub = nil
+		}
+		c.mu.Unlock()
+		if owned {
+			_ = sub.Close()
+		}
+		_ = pubsub.Close()
+	})
+	// PubSub.Ping holds the same mutex ReceiveTimeout needs before it can
+	// return. Fence independently even when a socket write owns that mutex.
+	watchdog := time.NewTimer(time.Until(firstDeadline))
+	defer watchdog.Stop()
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		select {
+		case <-receiveCtx.Done():
+		case <-watchdog.C:
+			if receiveCtx.Err() == nil {
+				failReceive(os.ErrDeadlineExceeded)
+			}
+		}
+	})
 	if heartbeatPayload != "" {
-		senders.Go(func() {
+		workers.Go(func() {
 			// A telemetry RPC or config callback can block for longer than a heartbeat.
 			interval := min(time.Second, max(time.Millisecond, receiveTimeout/3))
 			ticker := time.NewTicker(interval)
@@ -2322,24 +2352,28 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 			}
 		})
 	}
-	senders.Go(func() {
-		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
-			failReceive(errLatency)
-		}
-	})
 	go func() {
 		defer close(receiveDone)
-		lastHeartbeat := heartbeatStarted
 		for {
-			_, timeout := c.subscriptionParameters()
-			event, errReceive := receiveSubscriptionEvent(receiveCtx, pubsub, sampler, lastHeartbeat.Add(timeout))
+			event, errReceive := receiveSubscriptionEvent(receiveCtx, pubsub, sampler, deadline)
 			if errReceive == nil {
 				// Only a persisted heartbeat PONG renews liveness. Config, cluster traffic,
 				// and RTT echoes cannot extend the deadline while the consumer is busy.
 				if pong, ok := event.(*redis.Pong); ok {
 					if pong != nil && pong.Payload == heartbeatPayload {
-						lastHeartbeat = time.Now()
-						c.resetReconnectFailures()
+						livenessMu.Lock()
+						now := time.Now()
+						next := now.Add(receiveTimeout)
+						active := now.Before(deadline) && watchdog.Reset(time.Until(next))
+						if active {
+							deadline = next
+						}
+						livenessMu.Unlock()
+						if !active {
+							// A late PONG cannot revive an expired subscription.
+							failReceive(os.ErrDeadlineExceeded)
+							return
+						}
 					}
 					continue
 				}
@@ -2362,7 +2396,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		stopReceive()
 		_ = pubsub.Close()
 		<-receiveDone
-		senders.Wait()
+		workers.Wait()
 		sampler.expire(time.Now(), true)
 	}()
 	endReceiveFailure := func(err error) error {
@@ -2382,6 +2416,31 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(err, pubsub, "subscription failure")
 	}
+	errProbe := c.rebuildCommandPoolAndProbe(receiveCtx)
+	c.mu.Lock()
+	livenessMu.Lock()
+	expired := !time.Now().Before(deadline)
+	if errProbe == nil && receiveCtx.Err() == nil && !expired {
+		errProbe = c.activateSubscriptionLocked(sub)
+	}
+	livenessMu.Unlock()
+	c.mu.Unlock()
+	if expired {
+		failReceive(os.ErrDeadlineExceeded)
+	}
+	if receiveCtx.Err() != nil {
+		return endReceiveFailure(context.Cause(receiveCtx))
+	}
+	if errProbe != nil {
+		cancelReceive(errProbe)
+		c.markReconnectFailure("command probe")
+		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
+	}
+	workers.Go(func() {
+		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
+			failReceive(errLatency)
+		}
+	})
 	if errFinish := c.finishClusterRebalance(receiveCtx); errFinish != nil || receiveCtx.Err() != nil {
 		return endReceiveFailure(errFinish)
 	}
