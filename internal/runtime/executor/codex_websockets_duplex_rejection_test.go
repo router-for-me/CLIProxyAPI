@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -76,6 +77,15 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			defer cancel()
 			input := make(chan core.WebsocketInput, 2)
 			ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+			ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
+			ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", activeFailure)
+			ctx = core.WithWebsocketTurnUsageAuthorizer(ctx, func(payload []byte) (*bool, []byte, error) {
+				native := ojson.GetBytes(payload, "prompt_cache_key").String() == "rejected-key"
+				return &native, nil, nil
+			})
+			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 8)}
+			coreusage.RegisterNamedPlugin(t.Name(), capture)
+			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
 			cfg := &config.Config{}
 			cfg.Codex.ResponseSteering = true
 			cfg.CodexResponseSteering = true
@@ -135,6 +145,14 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 				}
 			} else if !failed || !completed {
 				t.Fatalf("failed=%t completed=%t", failed, completed)
+			} else {
+				if !activeFailure && capture.await(t).IsNativeKey {
+					t.Error("initial response inherited a queued turn's attribution")
+				}
+				rejected, good := capture.await(t), capture.await(t)
+				if !rejected.IsNativeKey || good.IsNativeKey {
+					t.Errorf("native key for rejected and good turns = %v, %v, want true, false", rejected.IsNativeKey, good.IsNativeKey)
+				}
 			}
 		})
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -488,16 +489,16 @@ func truncateWebsocketCloseReason(reason string, maxBytes int) string {
 	return truncated.String()
 }
 
-func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Context, baseReq *http.Request, payload []byte, requestModelName string, updateRequestContext bool) (string, *interfaces.ErrorMessage) {
+func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Context, baseReq *http.Request, payload []byte, requestModelName string, updateRequestContext bool) (*sdkaccess.Result, *interfaces.ErrorMessage) {
 	if h == nil || h.AccessManager == nil {
-		return "", nil
+		return nil, nil
 	}
 	sourceReq := baseReq
 	if sourceReq == nil && c != nil {
 		sourceReq = c.Request
 	}
 	if sourceReq == nil {
-		return "", nil
+		return nil, nil
 	}
 	authBody := payload
 	if requestModelName != "" && json.Valid(payload) && strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()) == "" {
@@ -526,13 +527,13 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 		if msg == "" {
 			msg = authErr.Error()
 		}
-		return "", &interfaces.ErrorMessage{
+		return nil, &interfaces.ErrorMessage{
 			StatusCode: authErr.HTTPStatusCode(),
 			Error:      errors.New(msg),
 		}
 	}
 	if result == nil {
-		return "", nil
+		return nil, nil
 	}
 	if c != nil && updateRequestContext {
 		c.Set("userApiKey", result.Principal)
@@ -550,7 +551,7 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 			c.Request = c.Request.WithContext(reqCtx)
 		}
 	}
-	return result.Principal, nil
+	return result, nil
 }
 
 // ResponsesWebsocket handles websocket requests for /v1/responses.
@@ -1231,18 +1232,23 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return ok && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled
 				})
 				boundPrincipal := usage.APIKeyFromContext(cliCtx)
-				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
-					principal, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, turnPayload, modelName, false)
-					if errAuth == nil && principal != "" && principal != boundPrincipal {
+				cliCtx = cliproxyexecutor.WithWebsocketTurnUsageAuthorizer(cliCtx, func(turnPayload []byte) (*bool, []byte, error) {
+					result, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, turnPayload, modelName, false)
+					if errAuth == nil && result != nil && result.Principal != "" && result.Principal != boundPrincipal {
 						errAuth = &interfaces.ErrorMessage{
 							StatusCode: http.StatusUnauthorized,
 							Error:      errors.New("client credential changed during the websocket stream; reconnect"),
 						}
 					}
 					if errAuth == nil {
-						return nil, nil
+						if result == nil {
+							return nil, nil, nil
+						}
+						native := result.NativeKeyUsage || usage.IsNativeAccessProvider(result.Provider)
+						return &native, nil, nil
 					}
-					return buildResponsesWebsocketErrorPayload(errAuth)
+					rejection, errBuild := buildResponsesWebsocketErrorPayload(errAuth)
+					return nil, rejection, errBuild
 				})
 			}
 			if nativeWebsocketPassthrough && requestRequiresCurrentUpstreamWebsocket {
