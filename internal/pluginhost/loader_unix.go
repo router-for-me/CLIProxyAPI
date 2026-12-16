@@ -164,6 +164,7 @@ type dynamicLibraryLoader struct{}
 type dynamicLibraryClient struct {
 	handle   unsafe.Pointer
 	tempPath string
+	digest   string
 	hostAPI  *C.cliproxy_host_api
 	hostCtx  unsafe.Pointer
 	api      C.cliproxy_plugin_api
@@ -177,11 +178,11 @@ func defaultPluginLoader() pluginLoader {
 }
 
 func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, error) {
-	loadPath, releaseGuard, errShadow := acquireShadowPluginLoad(file)
+	loadPath, digest, releaseGuard, errShadow := acquireShadowPluginLoadWithDigest(file)
 	if errShadow != nil {
 		return nil, errShadow
 	}
-	handle, loadPath, errOpen := openUnixShadowPluginWithFallback(file, loadPath, releaseGuard)
+	handle, loadPath, digest, errOpen := openUnixShadowPluginWithFallback(file, loadPath, digest, releaseGuard)
 	if errOpen != nil {
 		return nil, errOpen
 	}
@@ -216,6 +217,7 @@ func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, err
 	client := &dynamicLibraryClient{
 		handle:   handle,
 		tempPath: loadPath,
+		digest:   digest,
 		hostAPI:  hostAPI,
 		hostCtx:  hostCtx,
 		host:     host,
@@ -243,6 +245,13 @@ func (c *dynamicLibraryClient) callbackInstance() *hostCallbackInstance {
 		return nil
 	}
 	return c.instance
+}
+
+func (c *dynamicLibraryClient) artifactSHA256() string {
+	if c == nil {
+		return ""
+	}
+	return c.digest
 }
 
 func (c *dynamicLibraryClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {
@@ -323,48 +332,48 @@ func (c *dynamicLibraryClient) close() {
 	}
 }
 
-func openUnixShadowPluginWithFallback(file pluginFile, loadPath string, releaseGuard func()) (unsafe.Pointer, string, error) {
+func openUnixShadowPluginWithFallback(file pluginFile, loadPath string, digest string, releaseGuard func()) (unsafe.Pointer, string, string, error) {
 	errProbe := probePluginLibrary(file.Path, loadPath)
 	if errProbe != nil {
 		releaseGuard()
 		if _, cached := probedPluginShadows.Load(filepath.Base(loadPath)); cached {
-			return nil, "", errProbe
+			return nil, "", "", errProbe
 		}
-		if fallbackHandle, fallbackPath, okFallback := tryOpenUnixFallbackShadowPlugin(file, loadPath); okFallback {
-			return fallbackHandle, fallbackPath, nil
+		if fallbackHandle, fallbackPath, fallbackDigest, okFallback := tryOpenUnixFallbackShadowPlugin(file, loadPath); okFallback {
+			return fallbackHandle, fallbackPath, fallbackDigest, nil
 		}
-		return nil, "", errProbe
+		return nil, "", "", errProbe
 	}
 	handle := unixDlopen(loadPath)
 	firstErr := dlerrorString()
 	releaseGuard()
 	if handle != nil {
-		return handle, loadPath, nil
+		return handle, loadPath, digest, nil
 	}
 	probedPluginShadows.Delete(filepath.Base(loadPath))
 
-	if fallbackHandle, fallbackPath, okFallback := tryOpenUnixFallbackShadowPlugin(file, loadPath); okFallback {
-		return fallbackHandle, fallbackPath, nil
+	if fallbackHandle, fallbackPath, fallbackDigest, okFallback := tryOpenUnixFallbackShadowPlugin(file, loadPath); okFallback {
+		return fallbackHandle, fallbackPath, fallbackDigest, nil
 	}
-	return nil, "", fmt.Errorf("dlopen %s: %s", file.Path, firstErr)
+	return nil, "", "", fmt.Errorf("dlopen %s: %s", file.Path, firstErr)
 }
 
-func tryOpenUnixFallbackShadowPlugin(file pluginFile, failedLoadPath string) (unsafe.Pointer, string, bool) {
-	fallbackPath, releaseFallbackGuard, errFallback := acquireShadowPluginFallbackLoad(file, failedLoadPath)
+func tryOpenUnixFallbackShadowPlugin(file pluginFile, failedLoadPath string) (unsafe.Pointer, string, string, bool) {
+	fallbackPath, fallbackDigest, releaseFallbackGuard, errFallback := acquireShadowPluginFallbackLoadWithDigest(file, failedLoadPath)
 	if errFallback != nil {
-		return nil, "", false
+		return nil, "", "", false
 	}
 	if errFallbackProbe := probePluginLibrary(file.Path, fallbackPath); errFallbackProbe != nil {
 		releaseFallbackGuard()
-		return nil, "", false
+		return nil, "", "", false
 	}
 	fallbackHandle := unixDlopen(fallbackPath)
 	releaseFallbackGuard()
 	if fallbackHandle != nil {
-		return fallbackHandle, fallbackPath, true
+		return fallbackHandle, fallbackPath, fallbackDigest, true
 	}
 	probedPluginShadows.Delete(filepath.Base(fallbackPath))
-	return nil, "", false
+	return nil, "", "", false
 }
 
 func dlerrorString() string {

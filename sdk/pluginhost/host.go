@@ -59,6 +59,9 @@ type RegisteredPluginInfo = internalpluginhost.RegisteredPluginInfo
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
 type RegisteredPluginMenu = internalpluginhost.RegisteredPluginMenu
 
+// RegisteredPluginManagementRoute describes an active plugin-owned Management API route.
+type RegisteredPluginManagementRoute = internalpluginhost.RegisteredPluginManagementRoute
+
 // AuthProviderEntry describes user-facing display metadata for one OAuth login entry.
 type AuthProviderEntry = pluginapi.AuthProviderEntry
 

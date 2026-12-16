@@ -1767,6 +1767,7 @@ func (m *Manager) RefreshHomeSelectionAfterUnauthorized(ctx context.Context, sel
 // RefreshAfterUnauthorized refreshes a local credential once after an upstream 401
 // using the same rejection-marking and single-refresh rules as request execution.
 func (m *Manager) RefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
+	ctx = m.withCodexClientRequest(ctx, false, true, clientHeaders...)
 	return m.tryRefreshAfterUnauthorized(ctx, auth, execErr, alreadyTried, clientHeaders...)
 }
 

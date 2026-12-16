@@ -453,6 +453,11 @@ client:
     # Default false. Applies to both OAuth and API-key credentials across providers.
     # Legacy provider paths migrate here; this path wins conflicts, including explicit false.
     optimize-multi-agent-v2: false
+    # Additional client User-Agent identifiers (case-insensitive product prefixes, e.g. "orca_desktop"
+    # or "orca_desktop/") recognized as Codex clients on top of the built-in Codex client User-Agents.
+    # Built-in Codex client User-Agents are always recognized regardless of this setting.
+    # extra-user-agents:
+    #   - "orca_desktop"
     # Cache upstream web search results per session so replayed Codex web_search_call items
     # that omit results still retain search results in later turns.
     web-search-result-cache:

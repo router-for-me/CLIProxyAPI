@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -383,6 +384,57 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errExpand
 		}
 		return marshalRPCResult(resp)
+	case pluginabi.MethodManagementRegister:
+		if l.active.Capabilities.ManagementAPI == nil {
+			return nil, fmt.Errorf("missing management api")
+		}
+		var req pluginapi.ManagementRegistrationRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errRegister := l.active.Capabilities.ManagementAPI.RegisterManagement(ctx, req)
+		if errRegister != nil {
+			return nil, errRegister
+		}
+		wire := rpcManagementRegistrationResponse{
+			Routes:    make([]pluginapi.ManagementRoute, len(resp.Routes)),
+			Resources: make([]pluginapi.ResourceRoute, len(resp.Resources)),
+		}
+		for i, route := range resp.Routes {
+			route.Handler = nil
+			wire.Routes[i] = route
+		}
+		for i, resource := range resp.Resources {
+			resource.Handler = nil
+			wire.Resources[i] = resource
+		}
+		return marshalRPCResult(wire)
+	case pluginabi.MethodManagementHandle:
+		if l.active.Capabilities.ManagementAPI == nil {
+			return nil, fmt.Errorf("missing management api")
+		}
+		var req rpcManagementRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		regResp, errRegister := l.active.Capabilities.ManagementAPI.RegisterManagement(ctx, pluginapi.ManagementRegistrationRequest{
+			BasePath:         managementBasePath,
+			ResourceBasePath: resourcePluginBasePath,
+		})
+		if errRegister != nil {
+			return nil, errRegister
+		}
+		for _, route := range regResp.Routes {
+			method, path, okRoute := normalizeManagementRoute(route)
+			if okRoute && strings.EqualFold(method, req.Method) && path == req.Path && route.Handler != nil {
+				resp, errHandle := route.Handler.HandleManagement(ctx, req.ManagementRequest)
+				if errHandle != nil {
+					return nil, errHandle
+				}
+				return marshalRPCResult(resp)
+			}
+		}
+		return nil, fmt.Errorf("missing test management route %s %s", req.Method, req.Path)
 	default:
 		return nil, fmt.Errorf("missing test method %s", method)
 	}

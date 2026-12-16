@@ -151,9 +151,91 @@ type CodexClientConfig struct {
 	// Default false clears the capability regardless of template metadata.
 	EnableApplyPatch bool `yaml:"enable-apply-patch" json:"enable-apply-patch"`
 
+	// ExtraUserAgents extends the built-in Codex client User-Agent allowlist with
+	// additional client identifiers (for example, "orca_desktop" or "orca_desktop/").
+	// Built-in Codex client User-Agents remain always recognized regardless of this setting.
+	ExtraUserAgents []string `yaml:"extra-user-agents,omitempty" json:"extra-user-agents,omitempty"`
+
 	// WebSearchResultCache configures caching of upstream web search results for
 	// Codex Responses clients that drop search results from replayed history.
 	WebSearchResultCache CodexWebSearchResultCacheConfig `yaml:"web-search-result-cache" json:"web-search-result-cache"`
+}
+
+// NormalizeCodexExtraUserAgents trims whitespace, drops empty or slash-only entries,
+// and deduplicates configured Codex extra User-Agent identifiers case-insensitively
+// while preserving the configured order.
+func NormalizeCodexExtraUserAgents(entries []string) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.TrimRight(trimmed, "/") == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MatchCodexExtraUserAgent reports whether userAgent matches any configured extra
+// Codex client User-Agent entry using case-insensitive product-boundary prefix matching.
+func MatchCodexExtraUserAgent(userAgent string, extraUserAgents []string) bool {
+	ua := strings.ToLower(strings.TrimSpace(userAgent))
+	if ua == "" || len(extraUserAgents) == 0 {
+		return false
+	}
+	for _, raw := range extraUserAgents {
+		entry := strings.ToLower(strings.TrimSpace(raw))
+		if entry == "" || strings.TrimRight(entry, "/") == "" {
+			continue
+		}
+		if strings.HasSuffix(entry, "/") {
+			if strings.HasPrefix(ua, entry) {
+				return true
+			}
+			continue
+		}
+		if ua == entry {
+			return true
+		}
+		if strings.HasPrefix(ua, entry) {
+			next := ua[len(entry)]
+			if next == '/' || next == ' ' || next == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MatchCodexExtraOriginator reports whether an Originator header matches any
+// configured extra Codex client User-Agent entry (ignoring any trailing slash).
+func MatchCodexExtraOriginator(originator string, extraUserAgents []string) bool {
+	orig := strings.ToLower(strings.TrimSpace(originator))
+	if orig == "" || len(extraUserAgents) == 0 {
+		return false
+	}
+	for _, raw := range extraUserAgents {
+		entry := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+		if entry == "" {
+			continue
+		}
+		if orig == entry || strings.HasPrefix(orig, entry+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 const (
