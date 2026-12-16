@@ -130,6 +130,10 @@ PackyCode provides special discounts for our software users: register using <a h
 👉 Claim Your 1M Free Tokens: <a href="https://subrouter.ai/register?aff=nP93">https://subrouter.ai/register?aff=nP93</a>
 </td>
 </tr>
+<tr>
+<td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
+<td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> brings popular AI models like Claude, GPT, Gemini, and DeepSeek together with the latest multimodal models for images, speech, and video, all accessible with one API key. It supports both the OpenAI and Anthropic APIs and works seamlessly with Claude Code, Codex, Cursor, and other tools. ModelGo offers 99.99% uptime and 24/7 technical support. Use the dashboard to review the cost of each API call, manage budgets, and set spending limits. 🎁 Sign up for 50% off the latest release of DeepSeek V4.1 Flash (1214) and earn up to $25 in bonus credits on your first top-up.</td>
+</tr>
 </tbody>
 </table>
 
