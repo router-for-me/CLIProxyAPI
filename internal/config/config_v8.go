@@ -95,6 +95,8 @@ func CredentialConfigPaths() []CredentialConfigPath {
 		{"oauth-model-alias", "oauth.model-alias"}, {"oauth-excluded-models", "oauth.excluded-models"},
 		{"oauth-request-scoped-errors", "oauth.request-scoped-errors"}, {"oauth-settings", "oauth.settings"}, {"ws-auth", "oauth.providers.aistudio.ws-auth"},
 		{"codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
+		{"codex.cloaking-user-agent", "upstream.codex.cloaking-user-agent"},
+		{"codex.cloaking-originator", "upstream.codex.cloaking-originator"},
 		{"codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
 		{"codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
 		{"codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},
@@ -435,7 +437,10 @@ func IsAllowedV8GroupField(provider, field string) bool {
 	if (provider == "gemini" || provider == "interactions") && field == "allow-vertex-signatures" {
 		return true
 	}
-	return provider == "codex" && field == "disable-image-generation"
+	if provider == "codex" && (field == "disable-image-generation" || field == "cloaking-user-agent" || field == "cloaking-originator") {
+		return true
+	}
+	return false
 }
 
 // ExpandV8Groups validates credential groups and merges key overrides.

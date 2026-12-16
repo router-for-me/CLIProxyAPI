@@ -279,6 +279,31 @@ func TestBuildConfigChangeDetails_CodexKey_DisableCodexCloaking(t *testing.T) {
 	expectContains(t, changes, "codex[0].disable-codex-cloaking: inherit -> true")
 }
 
+func TestBuildConfigChangeDetails_CodexCloakingIdentity(t *testing.T) {
+	oldCfg := &config.Config{
+		Codex:    config.CodexConfig{},
+		CodexKey: []config.CodexKey{{APIKey: "key", BaseURL: "https://codex.example.com"}},
+	}
+	newCfg := &config.Config{
+		Codex: config.CodexConfig{
+			CloakingUserAgent:  "global-agent/1.0",
+			CloakingOriginator: "global-originator",
+		},
+		CodexKey: []config.CodexKey{{
+			APIKey:             "key",
+			BaseURL:            "https://codex.example.com",
+			CloakingUserAgent:  "key-agent/2.0",
+			CloakingOriginator: "key-originator",
+		}},
+	}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "codex.cloaking-user-agent: updated")
+	expectContains(t, changes, "codex.cloaking-originator: updated")
+	expectContains(t, changes, "codex[0].cloaking-user-agent: updated")
+	expectContains(t, changes, "codex[0].cloaking-originator: updated")
+}
+
 func TestBuildConfigChangeDetails_CodexOrphanDelegationCompatibility(t *testing.T) {
 	oldCfg := &config.Config{Codex: config.CodexConfig{OrphanDelegationCompatibility: false}}
 	newCfg := &config.Config{Codex: config.CodexConfig{OrphanDelegationCompatibility: true}}

@@ -336,6 +336,8 @@ func TestConfigSynthesizer_CodexKeys(t *testing.T) {
 					AlphaSearch:          true,
 					DisableCooling:       boolPointer(true),
 					DisableCodexCloaking: boolPointer(true),
+					CloakingUserAgent:    " codex_cli_rs/0.178.0 ",
+					CloakingOriginator:   " codex_cli_rs ",
 				},
 			},
 		},
@@ -368,6 +370,12 @@ func TestConfigSynthesizer_CodexKeys(t *testing.T) {
 	}
 	if auths[0].Attributes[coreauth.AttributeCodexDisableCloaking] != "true" {
 		t.Errorf("expected codex_disable_cloaking=true, got %s", auths[0].Attributes[coreauth.AttributeCodexDisableCloaking])
+	}
+	if auths[0].Attributes[coreauth.AttributeCodexCloakUserAgent] != "codex_cli_rs/0.178.0" {
+		t.Errorf("expected trimmed codex_cloak_user_agent, got %s", auths[0].Attributes[coreauth.AttributeCodexCloakUserAgent])
+	}
+	if auths[0].Attributes[coreauth.AttributeCodexCloakOriginator] != "codex_cli_rs" {
+		t.Errorf("expected trimmed codex_cloak_originator, got %s", auths[0].Attributes[coreauth.AttributeCodexCloakOriginator])
 	}
 	if v, ok := auths[0].Metadata["disable_cooling"].(bool); !ok || !v {
 		t.Errorf("expected disable_cooling=true, got %v", auths[0].Metadata["disable_cooling"])

@@ -82,6 +82,8 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.CodexHeaderDefaults.UserAgent = strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent)
 	cfg.CodexHeaderDefaults.BetaFeatures = strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
+	cfg.Codex.CloakingUserAgent = strings.TrimSpace(cfg.Codex.CloakingUserAgent)
+	cfg.Codex.CloakingOriginator = strings.TrimSpace(cfg.Codex.CloakingOriginator)
 }
 
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
@@ -417,6 +419,8 @@ func (e *CodexKey) NormalizeProviderFields(provider string) {
 	e.BaseURL = strings.TrimSpace(e.BaseURL)
 	e.Headers = NormalizeHeaders(e.Headers)
 	e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
+	e.CloakingUserAgent = strings.TrimSpace(e.CloakingUserAgent)
+	e.CloakingOriginator = strings.TrimSpace(e.CloakingOriginator)
 	if provider == "meta" {
 		e.APIKey = strings.TrimSpace(e.APIKey)
 		if e.BaseURL == "" {

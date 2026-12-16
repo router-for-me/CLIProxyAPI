@@ -208,6 +208,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Codex.DisableCodexCloaking != newCfg.Codex.DisableCodexCloaking {
 		changes = append(changes, fmt.Sprintf("codex.disable-codex-cloaking: %t -> %t", oldCfg.Codex.DisableCodexCloaking, newCfg.Codex.DisableCodexCloaking))
 	}
+	if strings.TrimSpace(oldCfg.Codex.CloakingUserAgent) != strings.TrimSpace(newCfg.Codex.CloakingUserAgent) {
+		changes = append(changes, "codex.cloaking-user-agent: updated")
+	}
+	if strings.TrimSpace(oldCfg.Codex.CloakingOriginator) != strings.TrimSpace(newCfg.Codex.CloakingOriginator) {
+		changes = append(changes, "codex.cloaking-originator: updated")
+	}
 	if oldCfg.Codex.StreamBootstrapBuffering != newCfg.Codex.StreamBootstrapBuffering {
 		changes = append(changes, fmt.Sprintf("codex.stream-bootstrap-buffering: %t -> %t", oldCfg.Codex.StreamBootstrapBuffering, newCfg.Codex.StreamBootstrapBuffering))
 	}
@@ -483,6 +489,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			}
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-cooling", i), o.DisableCooling, n.DisableCooling)
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-codex-cloaking", i), o.DisableCodexCloaking, n.DisableCodexCloaking)
+			if strings.TrimSpace(o.CloakingUserAgent) != strings.TrimSpace(n.CloakingUserAgent) {
+				changes = append(changes, fmt.Sprintf("codex[%d].cloaking-user-agent: updated", i))
+			}
+			if strings.TrimSpace(o.CloakingOriginator) != strings.TrimSpace(n.CloakingOriginator) {
+				changes = append(changes, fmt.Sprintf("codex[%d].cloaking-originator: updated", i))
+			}
 			changes = appendOptionalDisableImageGenerationChange(changes, fmt.Sprintf("codex[%d].disable-image-generation", i), o.DisableImageGeneration, n.DisableImageGeneration)
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("codex[%d].api-key: updated", i))

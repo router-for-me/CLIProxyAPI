@@ -56,6 +56,14 @@ func ApplyCodexOptions(provider string, entry config.CodexKey, attrs map[string]
 	if provider == "codex" && entry.DisableCodexCloaking != nil {
 		attrs[auth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
 	}
+	if provider == "codex" {
+		if value := strings.TrimSpace(entry.CloakingUserAgent); value != "" {
+			attrs[auth.AttributeCodexCloakUserAgent] = value
+		}
+		if value := strings.TrimSpace(entry.CloakingOriginator); value != "" {
+			attrs[auth.AttributeCodexCloakOriginator] = value
+		}
+	}
 	if provider == "codex" && entry.DisableImageGeneration != nil {
 		attrs[auth.AttributeCodexDisableImageGeneration] = entry.DisableImageGeneration.String()
 	}

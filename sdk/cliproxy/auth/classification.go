@@ -16,6 +16,8 @@ const (
 	AttributeAPIKey                      = "api_key"
 	AttributeAuthKind                    = "auth_kind"
 	AttributeCodexAlphaSearch            = "codex_alpha_search"
+	AttributeCodexCloakUserAgent         = "codex_cloak_user_agent"
+	AttributeCodexCloakOriginator        = "codex_cloak_originator"
 	AttributeCodexDisableCloaking        = "codex_disable_cloaking"
 	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
 	AttributeConfigIndex                 = "config_index"
