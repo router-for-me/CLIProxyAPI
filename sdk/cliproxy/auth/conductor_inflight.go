@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -38,6 +39,7 @@ type inFlightScope struct {
 	tracker  *inFlightTracker
 	provider string
 	done     sync.Once
+	ended    atomic.Bool
 }
 
 // setProvider updates the provider attribution of an in-flight scope without
@@ -67,6 +69,7 @@ func (s *inFlightScope) end() {
 		return
 	}
 	s.done.Do(func() {
+		s.ended.Store(true)
 		t := s.tracker
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -219,9 +222,13 @@ func contextWithInFlightScope(ctx context.Context, scope *inFlightScope) context
 // updateInFlightScopeProvider re-attributes the request scope to the actually
 // selected provider after auth selection. It is a no-op without a scope.
 func updateInFlightScopeProvider(ctx context.Context, provider string) {
+	inFlightScopeFromContext(ctx).setProvider(provider)
+}
+
+func inFlightScopeFromContext(ctx context.Context) *inFlightScope {
 	if ctx == nil {
-		return
+		return nil
 	}
 	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
-	scope.setProvider(provider)
+	return scope
 }

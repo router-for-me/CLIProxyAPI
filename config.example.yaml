@@ -297,6 +297,10 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+    # When Codex is the only enabled credential, probe after 10s on an upstream transient error.
+    # Failed probes back off to 20s, 40s and at most 60s. Explicit Retry-After takes precedence.
+    single-codex-transient-probe: false
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
