@@ -29,8 +29,11 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 }
 
 func TestMethodNamesAreStable(t *testing.T) {
-	if SchemaVersion != 13 {
-		t.Fatalf("SchemaVersion = %d, want 13", SchemaVersion)
+	if SchemaVersion != 14 {
+		t.Fatalf("SchemaVersion = %d, want 14", SchemaVersion)
+	}
+	if SchemaVersionSessionBindingAdvisor != 14 {
+		t.Fatalf("SchemaVersionSessionBindingAdvisor = %d, want 14", SchemaVersionSessionBindingAdvisor)
 	}
 	if SchemaVersionCompaction != 12 {
 		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)

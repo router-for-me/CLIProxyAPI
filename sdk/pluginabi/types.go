@@ -51,7 +51,11 @@ const (
 	// stream_chunk_omit_request_bodies_on_header_init; RequestID, Kind, headers, and
 	// metadata remain populated. Plugins that declare the flags on schema_version < 13
 	// (or do not declare them) still receive the request bodies.
-	SchemaVersion uint32 = 13
+	// Version 14 adds opt-in native session-affinity binding advice via
+	// capabilities.session_binding_advisor, reusing the scheduler.pick RPC transport
+	// with minimal cross-priority candidate context while keeping host.affinity.lookup
+	// enabled when no full scheduler is active.
+	SchemaVersion uint32 = 14
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -92,6 +96,10 @@ const (
 	// stream chunk interceptors may opt out of receiving OriginalRequest and RequestBody
 	// on StreamChunkHeaderInitIndex calls.
 	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
+	// SchemaVersionSessionBindingAdvisor is the first schema version where a plugin
+	// may opt into advising native session affinity new/replacement bindings via
+	// capabilities.session_binding_advisor while reusing the scheduler.pick RPC transport.
+	SchemaVersionSessionBindingAdvisor uint32 = 14
 )
 
 const (

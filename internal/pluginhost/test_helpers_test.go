@@ -248,14 +248,18 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 		}
 		return marshalRPCResult(resp)
 	case pluginabi.MethodSchedulerPick:
-		if l.active.Capabilities.Scheduler == nil {
+		scheduler := l.active.Capabilities.Scheduler
+		if scheduler == nil {
+			scheduler = l.active.Capabilities.SessionBindingAdvisor
+		}
+		if scheduler == nil {
 			return nil, fmt.Errorf("missing scheduler")
 		}
 		var req pluginapi.SchedulerPickRequest
 		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 			return nil, errUnmarshal
 		}
-		resp, errPick := l.active.Capabilities.Scheduler.Pick(ctx, req)
+		resp, errPick := scheduler.Pick(ctx, req)
 		if errPick != nil {
 			return nil, errPick
 		}

@@ -109,6 +109,11 @@ type Capabilities struct {
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
+	// SessionBindingAdvisor optionally advises native session affinity when creating
+	// or replacing a session binding without taking over full scheduling or disabling
+	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
+	// and receives only eligible candidate IDs, providers, and priorities across tiers.
+	SessionBindingAdvisor Scheduler
 	// ModelRouter routes matching requests to a plugin executor, the router's own executor,
 	// or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouter ModelRouter

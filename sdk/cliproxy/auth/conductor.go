@@ -161,6 +161,14 @@ type PluginSchedulerContinuity interface {
 	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
 }
 
+// PluginSessionBindingAdvisor is an optional interface implemented by plugin hosts
+// that advise native session affinity when creating or replacing a binding without
+// taking over full scheduling.
+type PluginSessionBindingAdvisor interface {
+	HasSessionBindingAdvisor() bool
+	AdviseSessionBinding(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
+}
+
 type pluginSchedulerState interface {
 	HasScheduler() bool
 }
