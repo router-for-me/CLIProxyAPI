@@ -208,6 +208,7 @@ func TestIsRequestFault(t *testing.T) {
 		want   bool
 	}{
 		{name: "bad request status", status: http.StatusBadRequest, err: errors.New("bad request"), want: true},
+		{name: "method not allowed without body", status: http.StatusMethodNotAllowed, want: true},
 		{name: "conflict status", status: http.StatusConflict, err: errors.New("conflict"), want: true},
 		{name: "entity too large status", status: http.StatusRequestEntityTooLarge, err: errors.New("too large"), want: true},
 		{name: "unprocessable status", status: http.StatusUnprocessableEntity, err: errors.New("unprocessable"), want: true},
