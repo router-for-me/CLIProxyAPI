@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -931,6 +932,7 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2ToolsDoc(c *gin.Cont
 		requestHeaders,
 		cfg.Client.Codex.OptimizeMultiAgentV2,
 		homeEnabled,
+		cfg.Client.Codex.ExtraUserAgents...,
 	)
 	if prepared && c != nil {
 		c.Set(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey, true)
@@ -1172,7 +1174,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	waitKeepAliveC, canWriteWaitKeepAlive, stopWaitKeepAlive := h.StartContinuityWaitKeepAliveForPeek(c, keepAliveC)
 	defer stopWaitKeepAlive()
 
-	isCodexClient := isCodexResponsesClientRequest(c)
+	isCodexClient := isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)
 	failureEvent := "error"
 	if isCodexClient {
 		failureEvent = "response.failed"
@@ -1321,13 +1323,24 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 }
 
+func (h *OpenAIResponsesAPIHandler) codexExtraUserAgents() []string {
+	if h == nil {
+		return nil
+	}
+	if cfg := h.CurrentConfig(); cfg != nil {
+		return cfg.Client.Codex.ExtraUserAgents
+	}
+	return nil
+}
+
 // isCodexResponsesClientRequest reports whether the request originates from a Codex client,
-// including launches with a custom originator that still send Codex-specific headers.
-func isCodexResponsesClientRequest(c *gin.Context) bool {
+// including configured extra User-Agents or launches with a custom originator that still
+// send Codex-specific headers.
+func isCodexResponsesClientRequest(c *gin.Context, extraUserAgents ...string) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
+	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent"), extraUserAgents...) {
 		return true
 	}
 
@@ -1335,7 +1348,7 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 	case "codex desktop", "codex-tui", "codex_cli_rs":
 		return true
 	default:
-		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/") {
+		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/") || internalconfig.MatchCodexExtraOriginator(originator, extraUserAgents) {
 			return true
 		}
 	}
@@ -1517,7 +1530,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 	if framer == nil {
 		framer = &responsesSSEFramer{}
 	}
-	if isCodexResponsesClientRequest(c) {
+	if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
 		framer.failureEvent = "response.failed"
 		framer.isCodexClient = true
 	} else {
@@ -1545,6 +1558,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if errMsg.StatusCode > 0 {
 			status = errMsg.StatusCode
 		}
+		status, _ = h.ResolveCooldownStatusCode(status, errMsg.Error)
 		errText := responsesStreamErrorText(errMsg, status)
 		h.logResponsesStreamError(c, framer, errMsg)
 		if framer.terminalEvent != "" {
@@ -1557,7 +1571,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
 			seq = int(origSeq.Int())
 		}
-		if isCodexResponsesClientRequest(c) {
+		if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
 			chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
 			_, _ = fmt.Fprintf(c.Writer, "\nevent: response.failed\ndata: %s\n\n", string(chunk))
 			return

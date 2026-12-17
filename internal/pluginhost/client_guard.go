@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -43,13 +44,14 @@ func claimPluginCallFinish(ctx context.Context) func() {
 }
 
 type guardedPluginClient struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	inner        pluginClient
-	instance     *hostCallbackInstance
-	calls        int
-	closed       bool
-	shutdownDone chan struct{}
+	mu             sync.Mutex
+	cond           *sync.Cond
+	inner          pluginClient
+	instance       *hostCallbackInstance
+	artifactDigest string
+	calls          int
+	closed         bool
+	shutdownDone   chan struct{}
 }
 
 func newGuardedPluginClient(inner pluginClient) *guardedPluginClient {
@@ -57,7 +59,12 @@ func newGuardedPluginClient(inner pluginClient) *guardedPluginClient {
 	if instance == nil {
 		instance = &hostCallbackInstance{}
 	}
-	client := &guardedPluginClient{inner: inner, instance: instance, shutdownDone: make(chan struct{})}
+	client := &guardedPluginClient{
+		inner:          inner,
+		instance:       instance,
+		artifactDigest: pluginArtifactSHA256(inner),
+		shutdownDone:   make(chan struct{}),
+	}
 	client.cond = sync.NewCond(&client.mu)
 	return client
 }
@@ -69,6 +76,13 @@ func (c *guardedPluginClient) callbackInstance() *hostCallbackInstance {
 	return c.instance
 }
 
+func (c *guardedPluginClient) artifactSHA256() string {
+	if c == nil {
+		return ""
+	}
+	return c.artifactDigest
+}
+
 func pluginCallbackInstance(client pluginClient) *hostCallbackInstance {
 	if client == nil {
 		return nil
@@ -77,6 +91,16 @@ func pluginCallbackInstance(client pluginClient) *hostCallbackInstance {
 		return provider.callbackInstance()
 	}
 	return nil
+}
+
+func pluginArtifactSHA256(client pluginClient) string {
+	if client == nil {
+		return ""
+	}
+	if provider, ok := client.(interface{ artifactSHA256() string }); ok {
+		return strings.ToLower(strings.TrimSpace(provider.artifactSHA256()))
+	}
+	return ""
 }
 
 func (c *guardedPluginClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {

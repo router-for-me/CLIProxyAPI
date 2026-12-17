@@ -1937,3 +1937,83 @@ func TestCodexMockOAuthProxyPreservesBufferedClientHello(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexExecutorConfiguredExtraUserAgentsBypassSIWC(t *testing.T) {
+	var gotAuthHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"))
+	}))
+	defer upstream.Close()
+
+	auth := &cliproxyauth.Auth{
+		ID:       "codex-siwc-extra-ua-direct",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+			"use_siwc": "true",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-non-siwc-token",
+			"account_id":   "acct-non-siwc",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token":  "siwc-token-must-not-be-used",
+				"refresh_token": "siwc-refresh-token",
+				"client_id":     "oaiapp_direct",
+			},
+		},
+	}
+
+	cfg := &config.Config{
+		SDKConfig: config.SDKConfig{
+			Client: config.ClientConfig{
+				Codex: config.CodexClientConfig{
+					ExtraUserAgents: []string{"orca_desktop"},
+				},
+			},
+		},
+	}
+	executor := NewCodexExecutor(cfg)
+	reqPayload := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+
+	cases := []struct {
+		name     string
+		ua       string
+		wantAuth string
+	}{
+		{name: "configured orca_desktop uses outer token", ua: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "built-in codex_cli_rs uses outer token", ua: "codex_cli_rs/0.177.3", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "unrelated client uses SIWC token", ua: "curl/8.7.1", wantAuth: "Bearer siwc-token-must-not-be-used"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuthHeader = ""
+			_, errExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: reqPayload,
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      http.Header{"User-Agent": []string{tc.ua}},
+			})
+			if errExec != nil {
+				t.Fatalf("Execute(%q) error: %v", tc.ua, errExec)
+			}
+			if gotAuthHeader != tc.wantAuth {
+				t.Fatalf("Execute(%q) Authorization = %q, want %q", tc.ua, gotAuthHeader, tc.wantAuth)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/responses", nil)
+			req.Header.Set("User-Agent", tc.ua)
+			if errPrep := executor.PrepareRequest(req, auth); errPrep != nil {
+				t.Fatalf("PrepareRequest(%q) error: %v", tc.ua, errPrep)
+			}
+			if got := req.Header.Get("Authorization"); got != tc.wantAuth {
+				t.Fatalf("PrepareRequest(%q) Authorization = %q, want %q", tc.ua, got, tc.wantAuth)
+			}
+		})
+	}
+}

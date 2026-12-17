@@ -220,7 +220,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				if isCredentialTerminatedError(preferredErr) {
 					return cliproxyexecutor.Response{}, preferredErr
 				}
-				return cliproxyexecutor.Response{}, markHomeRetryRoundExhausted(preferredErr, homeCooldown.RetryAfter(), false)
+				return cliproxyexecutor.Response{}, markHomeRetryRoundExhaustedWithCooldown(preferredErr, homeCooldown.RetryAfter(), false, true)
 			}
 			if shouldReturnLastErrorOnPickFailure(true, lastErr, errSelection) {
 				if isCredentialTerminatedError(preferredErr) {

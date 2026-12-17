@@ -32,6 +32,8 @@ type rpcCapabilities struct {
 	SchedulerPickCancel                      bool                         `json:"scheduler_pick_cancel,omitempty"`
 	SchedulerContinuity                      bool                         `json:"scheduler_continuity,omitempty"`
 	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
+	SessionBindingOutcomeObserver            bool                         `json:"session_binding_outcome_observer,omitempty"`
+	SessionBindingRestorer                   bool                         `json:"session_binding_restorer,omitempty"`
 	ModelRouter                              bool                         `json:"model_router"`
 	Executor                                 bool                         `json:"executor"`
 	ExecutorModelScope                       pluginapi.ExecutorModelScope `json:"executor_model_scope"`
@@ -314,6 +316,8 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		SchedulerPickCancel:                      schedulerWantsPickCancel(caps),
 		SchedulerContinuity:                      caps.SchedulerContinuity != nil,
 		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
+		SessionBindingOutcomeObserver:            caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
+		SessionBindingRestorer:                   caps.SessionBindingRestorer != nil,
 		ModelRouter:                              caps.ModelRouter != nil,
 		Executor:                                 caps.Executor != nil,
 		ExecutorModelScope:                       normalizedExecutorModelScope(caps),

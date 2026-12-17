@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1974,6 +1975,838 @@ func TestSessionBindingAdvisor_Issue9109_SlowAdvisorDoesNotOverwriteConcurrentBi
 		advisor.mu.Unlock()
 		if callsAfterFollow != callsBeforeFollow {
 			t.Fatalf("advisor calls after follow-ups = %d, want %d (primary binding was not updated)", callsAfterFollow, callsBeforeFollow)
+		}
+	})
+}
+
+type recordedBindingOutcome struct {
+	result      string
+	selectionID string
+}
+
+var _ PluginSessionBindingOutcomeAdvisor = (*testOutcomeAdvisorScheduler)(nil)
+
+type testOutcomeAdvisorScheduler struct {
+	*testBindingAdvisorScheduler
+	mu            sync.Mutex
+	adviseOutcome func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error)
+	outcomes      []recordedBindingOutcome
+}
+
+func (s *testOutcomeAdvisorScheduler) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+	s.mu.Lock()
+	fn := s.adviseOutcome
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	resp, handled, errAdvise := s.AdviseSessionBinding(ctx, req)
+	if errAdvise != nil || !handled || !resp.Handled {
+		return resp, handled, nil, errAdvise
+	}
+	return resp, handled, func(result string, selectionID string) {
+		s.mu.Lock()
+		s.outcomes = append(s.outcomes, recordedBindingOutcome{result: result, selectionID: selectionID})
+		s.mu.Unlock()
+	}, nil
+}
+
+func TestSessionBindingAdvisor_Issue9120_ExplicitConcurrentSameBAndWarmHit(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnQuota,
+	})
+	t.Cleanup(selector.Stop)
+	manager.SetSelector(selector)
+	manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+	authA := &Auth{ID: "outcome-exp-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+	authB := &Auth{ID: "outcome-exp-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+	for _, a := range []*Auth{authA, authB} {
+		if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+			t.Fatalf("register %s: %v", a.ID, errReg)
+		}
+		registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+	}
+
+	req1Entered := make(chan struct{})
+	releaseReq1 := make(chan struct{})
+	var callMu sync.Mutex
+	calls := 0
+	var req1Outcome, req2Outcome recordedBindingOutcome
+	var req1Got, req2Got bool
+	advisor := &testOutcomeAdvisorScheduler{
+		testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true},
+	}
+	advisor.adviseOutcome = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+		callMu.Lock()
+		calls++
+		seq := calls
+		callMu.Unlock()
+		if seq == 1 {
+			close(req1Entered)
+			<-releaseReq1
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, func(result string, selectionID string) {
+				callMu.Lock()
+				req1Outcome = recordedBindingOutcome{result: result, selectionID: selectionID}
+				req1Got = true
+				callMu.Unlock()
+			}, nil
+		}
+		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, func(result string, selectionID string) {
+			callMu.Lock()
+			req2Outcome = recordedBindingOutcome{result: result, selectionID: selectionID}
+			req2Got = true
+			callMu.Unlock()
+		}, nil
+	}
+	manager.SetPluginScheduler(advisor)
+
+	opts1 := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-issue9120-exp"}},
+		Metadata: map[string]any{},
+	}
+	type pickRes struct {
+		auth *Auth
+		err  error
+	}
+	done1 := make(chan pickRes, 1)
+	go func() {
+		picked, _, errPick := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", opts1, nil)
+		done1 <- pickRes{auth: picked, err: errPick}
+	}()
+
+	select {
+	case <-req1Entered:
+	case res1 := <-done1:
+		t.Fatalf("AdviseSessionBindingWithOutcome was not invoked; req1 finished early with auth=%v err=%v", res1.auth, res1.err)
+	}
+
+	// Second request finishes first and creates the binding to authB.
+	opts2 := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-issue9120-exp"}},
+		Metadata: map[string]any{},
+	}
+	picked2, _, err2 := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", opts2, nil)
+	if err2 != nil || picked2 == nil || picked2.ID != authB.ID {
+		t.Fatalf("pickNext(req2) = (%v, %v), want %s", picked2, err2, authB.ID)
+	}
+
+	// First request resumes and adopts the concurrent binding to authB.
+	close(releaseReq1)
+	res1 := <-done1
+	if res1.err != nil || res1.auth == nil || res1.auth.ID != authB.ID {
+		t.Fatalf("pickNext(req1) = (%v, %v), want %s", res1.auth, res1.err, authB.ID)
+	}
+
+	// Warm follow-up skips advisor and emits no event.
+	optsWarm := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-issue9120-exp"}},
+		Metadata: map[string]any{},
+	}
+	pickedWarm, _, errWarm := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", optsWarm, nil)
+	if errWarm != nil || pickedWarm == nil || pickedWarm.ID != authB.ID {
+		t.Fatalf("pickNext(warm) = (%v, %v), want %s", pickedWarm, errWarm, authB.ID)
+	}
+
+	callMu.Lock()
+	defer callMu.Unlock()
+	if calls != 2 {
+		t.Fatalf("advisor calls = %d, want 2 (warm hit must stay silent)", calls)
+	}
+	if !req2Got || req2Outcome.result != pluginapi.SessionBindingOutcomeApplied {
+		t.Fatalf("req2 outcome = (%v, %+v), want applied", req2Got, req2Outcome)
+	}
+	if !req1Got || req1Outcome.result != pluginapi.SessionBindingOutcomeSuperseded {
+		t.Fatalf("req1 outcome = (%v, %+v), want superseded", req1Got, req1Outcome)
+	}
+	selID2, _ := opts2.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	selID1, _ := opts1.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	selIDWarm, _ := optsWarm.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	if selID2 == "" || req2Outcome.selectionID != selID2 {
+		t.Fatalf("req2 selection_id = (%q, meta=%q), want matching non-empty ID", req2Outcome.selectionID, selID2)
+	}
+	if selID1 == "" || req1Outcome.selectionID != selID1 || selID1 == selID2 {
+		t.Fatalf("req1 selection_id = (%q, meta=%q, req2=%q), want distinct matching non-empty ID", req1Outcome.selectionID, selID1, selID2)
+	}
+	if selIDWarm != "" {
+		t.Fatalf("warm follow-up selection_id = %q, want empty", selIDWarm)
+	}
+}
+
+func TestSessionBindingAdvisor_Issue9120_LCPConcurrentSameBAndWarmHit(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnQuota,
+	})
+	t.Cleanup(selector.Stop)
+	manager.SetSelector(selector)
+	manager.RegisterExecutor(&schedulerTestExecutor{provider: "openai"})
+
+	authA := &Auth{ID: "outcome-lcp-a", Provider: "openai", Attributes: map[string]string{"priority": "10"}}
+	authB := &Auth{ID: "outcome-lcp-b", Provider: "openai", Attributes: map[string]string{"priority": "5"}}
+	for _, a := range []*Auth{authA, authB} {
+		if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+			t.Fatalf("register %s: %v", a.ID, errReg)
+		}
+		registerTestAdvisorModel(t, a.ID, "openai", "gpt-5")
+	}
+
+	req1Entered := make(chan struct{})
+	releaseReq1 := make(chan struct{})
+	var callMu sync.Mutex
+	calls := 0
+	var req1Outcome, req2Outcome recordedBindingOutcome
+	var req1Got, req2Got bool
+	advisor := &testOutcomeAdvisorScheduler{
+		testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true},
+	}
+	advisor.adviseOutcome = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+		callMu.Lock()
+		calls++
+		seq := calls
+		callMu.Unlock()
+		if seq == 1 {
+			close(req1Entered)
+			<-releaseReq1
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, func(result string, selectionID string) {
+				callMu.Lock()
+				req1Outcome = recordedBindingOutcome{result: result, selectionID: selectionID}
+				req1Got = true
+				callMu.Unlock()
+			}, nil
+		}
+		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, func(result string, selectionID string) {
+			callMu.Lock()
+			req2Outcome = recordedBindingOutcome{result: result, selectionID: selectionID}
+			req2Got = true
+			callMu.Unlock()
+		}, nil
+	}
+	manager.SetPluginScheduler(advisor)
+
+	turn1 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Race LCP same B recommendation."}]}`)
+	opts1 := cliproxyexecutor.Options{
+		SourceFormat:    translator.FormatOpenAI,
+		OriginalRequest: turn1,
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-9120",
+		},
+	}
+	type pickRes struct {
+		auth *Auth
+		err  error
+	}
+	done1 := make(chan pickRes, 1)
+	go func() {
+		picked, _, errPick := manager.pickNext(context.Background(), "openai", "gpt-5", opts1, nil)
+		done1 <- pickRes{auth: picked, err: errPick}
+	}()
+
+	select {
+	case <-req1Entered:
+	case res1 := <-done1:
+		t.Fatalf("req1 finished early without entering advisor: auth=%v err=%v", res1.auth, res1.err)
+	}
+
+	// Second request finishes first and creates the LCP binding to authB.
+	opts2 := cliproxyexecutor.Options{
+		SourceFormat:    translator.FormatOpenAI,
+		OriginalRequest: turn1,
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-9120",
+		},
+	}
+	picked2, _, err2 := manager.pickNext(context.Background(), "openai", "gpt-5", opts2, nil)
+	if err2 != nil || picked2 == nil || picked2.ID != authB.ID {
+		t.Fatalf("pickNext(LCP req2) = (%v, %v), want %s", picked2, err2, authB.ID)
+	}
+
+	// First request resumes and adopts the concurrent LCP binding to authB.
+	close(releaseReq1)
+	res1 := <-done1
+	if res1.err != nil || res1.auth == nil || res1.auth.ID != authB.ID {
+		t.Fatalf("pickNext(LCP req1) = (%v, %v), want %s", res1.auth, res1.err, authB.ID)
+	}
+
+	// Warm LCP follow-up extending the same prefix skips advisor and emits no event.
+	turn2 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Race LCP same B recommendation."},{"role":"assistant","content":"Done."},{"role":"user","content":"Follow up."}]}`)
+	optsWarm := cliproxyexecutor.Options{
+		SourceFormat:    translator.FormatOpenAI,
+		OriginalRequest: turn2,
+		Metadata: map[string]any{
+			cliproxyexecutor.CallerScopeMetadataKey: "caller-lcp-9120",
+		},
+	}
+	pickedWarm, _, errWarm := manager.pickNext(context.Background(), "openai", "gpt-5", optsWarm, nil)
+	if errWarm != nil || pickedWarm == nil || pickedWarm.ID != authB.ID {
+		t.Fatalf("pickNext(LCP warm) = (%v, %v), want %s", pickedWarm, errWarm, authB.ID)
+	}
+
+	callMu.Lock()
+	defer callMu.Unlock()
+	if calls != 2 {
+		t.Fatalf("advisor calls = %d, want 2 (warm LCP hit must stay silent)", calls)
+	}
+	if !req2Got || req2Outcome.result != pluginapi.SessionBindingOutcomeApplied {
+		t.Fatalf("LCP req2 outcome = (%v, %+v), want applied", req2Got, req2Outcome)
+	}
+	if !req1Got || req1Outcome.result != pluginapi.SessionBindingOutcomeSuperseded {
+		t.Fatalf("LCP req1 outcome = (%v, %+v), want superseded", req1Got, req1Outcome)
+	}
+	selID2, _ := opts2.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	selID1, _ := opts1.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	selIDWarm, _ := optsWarm.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+	if selID2 == "" || req2Outcome.selectionID != selID2 {
+		t.Fatalf("LCP req2 selection_id = (%q, meta=%q), want matching non-empty ID", req2Outcome.selectionID, selID2)
+	}
+	if selID1 == "" || req1Outcome.selectionID != selID1 || selID1 == selID2 {
+		t.Fatalf("LCP req1 selection_id = (%q, meta=%q, req2=%q), want distinct matching non-empty ID", req1Outcome.selectionID, selID1, selID2)
+	}
+	if selIDWarm != "" {
+		t.Fatalf("LCP warm follow-up selection_id = %q, want empty", selIDWarm)
+	}
+}
+
+func TestSessionBindingAdvisor_Issue9120_ReplacementSkippedWritesCancellationAbstentionAndParity(t *testing.T) {
+	t.Run("explicit replacement reports applied", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnQuota,
+		})
+		t.Cleanup(selector.Stop)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+		authA := &Auth{ID: "rep-exp-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+		authB := &Auth{ID: "rep-exp-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+		authC := &Auth{ID: "rep-exp-c", Provider: "claude", Attributes: map[string]string{"priority": "1"}}
+		for _, a := range []*Auth{authA, authB, authC} {
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("register %s: %v", a.ID, errReg)
+			}
+			registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+		}
+
+		// Seed initial binding to authA without advisor.
+		seedOpts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-rep-exp"}},
+			Metadata: map[string]any{},
+		}
+		if picked, _, errPick := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", seedOpts, nil); errPick != nil || picked == nil || picked.ID != authA.ID {
+			t.Fatalf("seed pickNext = (%v, %v), want %s", picked, errPick, authA.ID)
+		}
+
+		// Exhaust authA quota so replacement triggers advisor.
+		aQuota := authA.Clone()
+		aQuota.Quota.Exceeded = true
+		aQuota.Quota.NextRecoverAt = time.Now().Add(time.Hour)
+		if _, errUpd := manager.Update(context.Background(), aQuota); errUpd != nil {
+			t.Fatalf("update authA: %v", errUpd)
+		}
+
+		advisor := &testOutcomeAdvisorScheduler{
+			testBindingAdvisorScheduler: &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authC.ID}, true, nil
+				},
+			},
+		}
+		manager.SetPluginScheduler(advisor)
+
+		repOpts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-rep-exp"}},
+			Metadata: map[string]any{},
+		}
+		picked, _, errPick := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", repOpts, nil)
+		if errPick != nil || picked == nil || picked.ID != authC.ID {
+			t.Fatalf("replacement pickNext = (%v, %v), want %s", picked, errPick, authC.ID)
+		}
+		if len(advisor.outcomes) != 1 || advisor.outcomes[0].result != pluginapi.SessionBindingOutcomeApplied {
+			t.Fatalf("replacement outcomes = %+v, want single applied", advisor.outcomes)
+		}
+		selID, _ := repOpts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+		if selID == "" || advisor.outcomes[0].selectionID != selID {
+			t.Fatalf("replacement selection_id = (%q, meta=%q), want matching non-empty ID", advisor.outcomes[0].selectionID, selID)
+		}
+	})
+
+	t.Run("LCP replacement reports applied", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnQuota,
+		})
+		t.Cleanup(selector.Stop)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(&schedulerTestExecutor{provider: "openai"})
+
+		authA := &Auth{ID: "rep-lcp-a", Provider: "openai", Attributes: map[string]string{"priority": "10"}}
+		authB := &Auth{ID: "rep-lcp-b", Provider: "openai", Attributes: map[string]string{"priority": "5"}}
+		authC := &Auth{ID: "rep-lcp-c", Provider: "openai", Attributes: map[string]string{"priority": "1"}}
+		for _, a := range []*Auth{authA, authB, authC} {
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("register %s: %v", a.ID, errReg)
+			}
+			registerTestAdvisorModel(t, a.ID, "openai", "gpt-5")
+		}
+
+		turn1 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Seed LCP replacement."}]}`)
+		if picked, _, errPick := manager.pickNext(context.Background(), "openai", "gpt-5", cliproxyexecutor.Options{
+			SourceFormat:    translator.FormatOpenAI,
+			OriginalRequest: turn1,
+			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-rep-lcp"},
+		}, nil); errPick != nil || picked == nil || picked.ID != authA.ID {
+			t.Fatalf("seed LCP pickNext = (%v, %v), want %s", picked, errPick, authA.ID)
+		}
+
+		aQuota := authA.Clone()
+		aQuota.Quota.Exceeded = true
+		aQuota.Quota.NextRecoverAt = time.Now().Add(time.Hour)
+		if _, errUpd := manager.Update(context.Background(), aQuota); errUpd != nil {
+			t.Fatalf("update authA: %v", errUpd)
+		}
+
+		advisor := &testOutcomeAdvisorScheduler{
+			testBindingAdvisorScheduler: &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authC.ID}, true, nil
+				},
+			},
+		}
+		manager.SetPluginScheduler(advisor)
+
+		turn2 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Seed LCP replacement."},{"role":"assistant","content":"Ok."},{"role":"user","content":"Replace now."}]}`)
+		repOpts := cliproxyexecutor.Options{
+			SourceFormat:    translator.FormatOpenAI,
+			OriginalRequest: turn2,
+			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-rep-lcp"},
+		}
+		picked, _, errPick := manager.pickNext(context.Background(), "openai", "gpt-5", repOpts, nil)
+		if errPick != nil || picked == nil || picked.ID != authC.ID {
+			t.Fatalf("LCP replacement pickNext = (%v, %v), want %s", picked, errPick, authC.ID)
+		}
+		if len(advisor.outcomes) != 1 || advisor.outcomes[0].result != pluginapi.SessionBindingOutcomeApplied {
+			t.Fatalf("LCP replacement outcomes = %+v, want single applied", advisor.outcomes)
+		}
+		selID, _ := repOpts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+		if selID == "" || advisor.outcomes[0].selectionID != selID {
+			t.Fatalf("LCP replacement selection_id = (%q, meta=%q), want matching non-empty ID", advisor.outcomes[0].selectionID, selID)
+		}
+	})
+
+	t.Run("explicit skipped write after concurrent release reports unbound", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnQuota,
+		})
+		t.Cleanup(selector.Stop)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+		authA := &Auth{ID: "skip-exp-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+		authB := &Auth{ID: "skip-exp-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+		for _, a := range []*Auth{authA, authB} {
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("register %s: %v", a.ID, errReg)
+			}
+			registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+		}
+
+		advisor := &testOutcomeAdvisorScheduler{
+			testBindingAdvisorScheduler: &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					// Invalidate authB while advisor is running to trigger a conflict-free skipped write.
+					selector.InvalidateAuth(authB.ID)
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, nil
+				},
+			},
+		}
+		manager.SetPluginScheduler(advisor)
+
+		opts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-skip-exp"}},
+			Metadata: map[string]any{},
+		}
+		picked, _, errPick := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", opts, nil)
+		if errPick != nil || picked == nil || picked.ID != authB.ID {
+			t.Fatalf("pickNext(skipped write) = (%v, %v), want %s", picked, errPick, authB.ID)
+		}
+		if len(advisor.outcomes) != 1 || advisor.outcomes[0].result != pluginapi.SessionBindingOutcomeUnbound {
+			t.Fatalf("skipped explicit write outcomes = %+v, want single unbound", advisor.outcomes)
+		}
+		selID, _ := opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+		if selID == "" || advisor.outcomes[0].selectionID != selID {
+			t.Fatalf("skipped explicit write selection_id = (%q, meta=%q), want matching non-empty ID", advisor.outcomes[0].selectionID, selID)
+		}
+		if bound, status := manager.LookupSessionAffinity("claude", "claude-sonnet-4-5", "sess-skip-exp"); status != "unbound" || bound != nil {
+			t.Fatalf("LookupSessionAffinity() = (%v, %q), want (nil, unbound)", bound, status)
+		}
+	})
+
+	t.Run("LCP skipped write after concurrent release reports unbound", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnQuota,
+		})
+		t.Cleanup(selector.Stop)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(&schedulerTestExecutor{provider: "openai"})
+
+		authA := &Auth{ID: "skip-lcp-a", Provider: "openai", Attributes: map[string]string{"priority": "10"}}
+		authB := &Auth{ID: "skip-lcp-b", Provider: "openai", Attributes: map[string]string{"priority": "5"}}
+		for _, a := range []*Auth{authA, authB} {
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("register %s: %v", a.ID, errReg)
+			}
+			registerTestAdvisorModel(t, a.ID, "openai", "gpt-5")
+		}
+
+		turn1 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"Skip LCP write after release."}]}`)
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    translator.FormatOpenAI,
+			OriginalRequest: turn1,
+			Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-skip-lcp"},
+		}
+		advisor := &testOutcomeAdvisorScheduler{
+			testBindingAdvisorScheduler: &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					// Invalidate authB while advisor is running to trigger a conflict-free skipped LCP write.
+					selector.InvalidateAuth(authB.ID)
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, nil
+				},
+			},
+		}
+		manager.SetPluginScheduler(advisor)
+
+		picked, _, errPick := manager.pickNext(context.Background(), "openai", "gpt-5", opts, nil)
+		if errPick != nil || picked == nil || picked.ID != authB.ID {
+			t.Fatalf("pickNext(LCP skipped write) = (%v, %v), want %s", picked, errPick, authB.ID)
+		}
+		if len(advisor.outcomes) != 1 || advisor.outcomes[0].result != pluginapi.SessionBindingOutcomeUnbound {
+			t.Fatalf("LCP skipped write outcomes = %+v, want single unbound", advisor.outcomes)
+		}
+		selID, _ := opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+		if selID == "" || advisor.outcomes[0].selectionID != selID {
+			t.Fatalf("LCP skipped write selection_id = (%q, meta=%q), want matching non-empty ID", advisor.outcomes[0].selectionID, selID)
+		}
+	})
+
+	t.Run("concurrent binding unavailable under rebind-on never reports superseded without selection_id", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnNever,
+		})
+		t.Cleanup(selector.Stop)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+		authA := &Auth{ID: "never-exp-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+		authB := &Auth{ID: "never-exp-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+		authC := &Auth{ID: "never-exp-c", Provider: "claude", Attributes: map[string]string{"priority": "1"}}
+		for _, a := range []*Auth{authA, authB, authC} {
+			if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+				t.Fatalf("register %s: %v", a.ID, errReg)
+			}
+			registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+		}
+
+		reqEntered := make(chan struct{})
+		releaseReq := make(chan struct{})
+		var seqMu sync.Mutex
+		calls := 0
+		var slowOutcome recordedBindingOutcome
+		var slowGot bool
+		advisor := &testOutcomeAdvisorScheduler{
+			testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true},
+		}
+		advisor.adviseOutcome = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+			seqMu.Lock()
+			calls++
+			seq := calls
+			seqMu.Unlock()
+			if seq == 1 {
+				close(reqEntered)
+				<-releaseReq
+				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authC.ID}, true, func(result string, selectionID string) {
+					seqMu.Lock()
+					slowOutcome = recordedBindingOutcome{result: result, selectionID: selectionID}
+					slowGot = true
+					seqMu.Unlock()
+				}, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authA.ID}, true, nil, nil
+		}
+		manager.SetPluginScheduler(advisor)
+
+		slowOpts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-never-superseded"}},
+			Metadata: map[string]any{},
+		}
+		done := make(chan error, 1)
+		go func() {
+			// Exclude authA for the slow request so adopting concurrent authA is impossible under rebind-on: never.
+			_, _, errPick := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", slowOpts, map[string]struct{}{authA.ID: {}})
+			done <- errPick
+		}()
+
+		select {
+		case <-reqEntered:
+		case errEarly := <-done:
+			t.Fatalf("slow request finished early: %v", errEarly)
+		}
+
+		// Concurrent request binds sess-never-superseded -> authA.
+		if p, _, errBind := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-never-superseded"}},
+			Metadata: map[string]any{},
+		}, nil); errBind != nil || p == nil || p.ID != authA.ID {
+			t.Fatalf("concurrent bind = (%v, %v), want %s", p, errBind, authA.ID)
+		}
+
+		close(releaseReq)
+		if errSlow := <-done; errSlow == nil {
+			t.Fatal("expected slow request to fail under rebind-on: never when concurrent bound auth is excluded")
+		}
+		seqMu.Lock()
+		defer seqMu.Unlock()
+		if !slowGot || slowOutcome.result != pluginapi.SessionBindingOutcomeSuperseded {
+			t.Fatalf("slow outcome = (%v, %+v), want superseded", slowGot, slowOutcome)
+		}
+		if slowOutcome.selectionID != "" {
+			t.Fatalf("failed pick selection_id = %q, want empty", slowOutcome.selectionID)
+		}
+		if selID, _ := slowOpts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string); selID != "" {
+			t.Fatalf("failed pick metadata selection_id = %q, want empty", selID)
+		}
+	})
+
+	t.Run("abstention invalid reply and cancellation emit no outcomes", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			cancel  bool
+			resp    pluginapi.SchedulerPickResponse
+			handled bool
+		}{
+			{name: "abstention", resp: pluginapi.SchedulerPickResponse{Handled: false}, handled: false},
+			{name: "reject", resp: pluginapi.SchedulerPickResponse{Handled: true, Reject: true}, handled: true},
+			{name: "delegate_builtin", resp: pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst}, handled: true},
+			{name: "unknown_auth", resp: pluginapi.SchedulerPickResponse{Handled: true, AuthID: "does-not-exist"}, handled: true},
+			{name: "canceled", cancel: true, resp: pluginapi.SchedulerPickResponse{Handled: true, AuthID: "abs-b"}, handled: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				manager := NewManager(nil, nil, nil)
+				selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+					Fallback: &FillFirstSelector{},
+					RebindOn: SessionAffinityRebindOnQuota,
+				})
+				t.Cleanup(selector.Stop)
+				manager.SetSelector(selector)
+				manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+				authA := &Auth{ID: "abs-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+				authB := &Auth{ID: "abs-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+				for _, a := range []*Auth{authA, authB} {
+					if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+						t.Fatalf("register %s: %v", a.ID, errReg)
+					}
+					registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+				}
+
+				reqCtx, cancelReq := context.WithCancel(context.Background())
+				defer cancelReq()
+
+				outcomes := 0
+				advisor := &testOutcomeAdvisorScheduler{
+					testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true},
+				}
+				advisor.adviseOutcome = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+					if tc.cancel {
+						cancelReq()
+					}
+					return tc.resp, tc.handled, func(string, string) { outcomes++ }, nil
+				}
+				manager.SetPluginScheduler(advisor)
+
+				opts := cliproxyexecutor.Options{
+					Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-" + tc.name}},
+					Metadata: map[string]any{},
+				}
+				picked, _, errPick := manager.pickNext(reqCtx, "claude", "claude-sonnet-4-5", opts, nil)
+				if tc.cancel {
+					if !errors.Is(errPick, context.Canceled) {
+						t.Fatalf("pickNext(canceled) err = %v, want context.Canceled", errPick)
+					}
+				} else if errPick != nil || picked == nil || picked.ID != authA.ID {
+					t.Fatalf("pickNext(%s) = (%v, %v), want fallback %s", tc.name, picked, errPick, authA.ID)
+				}
+				if outcomes != 0 {
+					t.Fatalf("outcomes for %s = %d, want 0", tc.name, outcomes)
+				}
+				if selID, _ := opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string); selID != "" {
+					t.Fatalf("selection_id for %s = %q, want empty", tc.name, selID)
+				}
+			})
+		}
+	})
+
+	t.Run("selected account and binding stay identical with outcome reporting on vs off", func(t *testing.T) {
+		runScenario := func(reportingOn bool) (string, string, string, string) {
+			manager := NewManager(nil, nil, nil)
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &FillFirstSelector{},
+				RebindOn: SessionAffinityRebindOnQuota,
+			})
+			t.Cleanup(selector.Stop)
+			manager.SetSelector(selector)
+			manager.RegisterExecutor(&schedulerTestExecutor{provider: "claude"})
+
+			authA := &Auth{ID: "parity-a", Provider: "claude", Attributes: map[string]string{"priority": "10"}}
+			authB := &Auth{ID: "parity-b", Provider: "claude", Attributes: map[string]string{"priority": "5"}}
+			for _, a := range []*Auth{authA, authB} {
+				if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+					t.Fatalf("register %s: %v", a.ID, errReg)
+				}
+				registerTestAdvisorModel(t, a.ID, "claude", "claude-sonnet-4-5")
+			}
+
+			base := &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, nil
+				},
+			}
+			if reportingOn {
+				manager.SetPluginScheduler(&testOutcomeAdvisorScheduler{testBindingAdvisorScheduler: base})
+			} else {
+				manager.SetPluginScheduler(base)
+			}
+
+			pExp, _, errExp := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{
+				Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-parity"}},
+				Metadata: map[string]any{},
+			}, nil)
+			if errExp != nil || pExp == nil {
+				t.Fatalf("explicit pickNext(reporting=%v) err=%v", reportingOn, errExp)
+			}
+			boundExp, statusExp := manager.LookupSessionAffinity("claude", "claude-sonnet-4-5", "sess-parity")
+			if statusExp != "bound" || boundExp == nil {
+				t.Fatalf("LookupSessionAffinity(reporting=%v) = (%v, %q)", reportingOn, boundExp, statusExp)
+			}
+
+			turn1 := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"system","content":"Parity."},{"role":"user","content":"Check LCP."}]}`)
+			pLCP, _, errLCP := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{
+				SourceFormat:    translator.FormatOpenAI,
+				OriginalRequest: turn1,
+				Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-parity"},
+			}, nil)
+			if errLCP != nil || pLCP == nil {
+				t.Fatalf("LCP pickNext(reporting=%v) err=%v", reportingOn, errLCP)
+			}
+			turn2 := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"system","content":"Parity."},{"role":"user","content":"Check LCP."},{"role":"assistant","content":"Yes."},{"role":"user","content":"Warm."}]}`)
+			pLCPWarm, _, errWarm := manager.pickNext(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{
+				SourceFormat:    translator.FormatOpenAI,
+				OriginalRequest: turn2,
+				Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-parity"},
+			}, nil)
+			if errWarm != nil || pLCPWarm == nil {
+				t.Fatalf("LCP warm pickNext(reporting=%v) err=%v", reportingOn, errWarm)
+			}
+			return pExp.ID, boundExp.ID, pLCP.ID, pLCPWarm.ID
+		}
+
+		onExp, onBound, onLCP, onLCPWarm := runScenario(true)
+		offExp, offBound, offLCP, offLCPWarm := runScenario(false)
+		if onExp != offExp || onBound != offBound || onLCP != offLCP || onLCPWarm != offLCPWarm {
+			t.Fatalf("reporting parity mismatch: on=(%s,%s,%s,%s) off=(%s,%s,%s,%s)", onExp, onBound, onLCP, onLCPWarm, offExp, offBound, offLCP, offLCPWarm)
+		}
+	})
+
+	t.Run("panicking custom SDK outcome reporter does not break selection or binding", func(t *testing.T) {
+		for _, mode := range []string{"explicit", "lcp"} {
+			t.Run(mode, func(t *testing.T) {
+				manager := NewManager(nil, nil, nil)
+				selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+					Fallback: &FillFirstSelector{},
+					RebindOn: SessionAffinityRebindOnQuota,
+				})
+				t.Cleanup(selector.Stop)
+				manager.SetSelector(selector)
+
+				provider := "claude"
+				model := "claude-sonnet-4-5"
+				if mode == "lcp" {
+					provider = "openai"
+					model = "gpt-5"
+				}
+				manager.RegisterExecutor(&schedulerTestExecutor{provider: provider})
+
+				authA := &Auth{ID: "panic-rep-a-" + mode, Provider: provider, Attributes: map[string]string{"priority": "10"}}
+				authB := &Auth{ID: "panic-rep-b-" + mode, Provider: provider, Attributes: map[string]string{"priority": "5"}}
+				for _, a := range []*Auth{authA, authB} {
+					if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+						t.Fatalf("register %s: %v", a.ID, errReg)
+					}
+					registerTestAdvisorModel(t, a.ID, provider, model)
+				}
+
+				var adviseCalls atomic.Int32
+				var reporterCalls atomic.Int32
+				advisor := &testOutcomeAdvisorScheduler{
+					testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true},
+				}
+				advisor.adviseOutcome = func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(string, string), error) {
+					adviseCalls.Add(1)
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: authB.ID}, true, func(result string, selectionID string) {
+						reporterCalls.Add(1)
+						panic("custom outcome reporter panic: " + result + ":" + selectionID)
+					}, nil
+				}
+				manager.SetPluginScheduler(advisor)
+
+				opts1 := cliproxyexecutor.Options{Metadata: map[string]any{}}
+				opts2 := cliproxyexecutor.Options{Metadata: map[string]any{}}
+				if mode == "explicit" {
+					opts1.Headers = http.Header{"X-Claude-Code-Session-Id": {"sess-panic-reporter"}}
+					opts2.Headers = http.Header{"X-Claude-Code-Session-Id": {"sess-panic-reporter"}}
+				} else {
+					turn1 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"Panic reporter LCP."},{"role":"user","content":"Hello turn 1."}]}`)
+					turn2 := []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"Panic reporter LCP."},{"role":"user","content":"Hello turn 1."},{"role":"assistant","content":"Hi."},{"role":"user","content":"Turn 2."}]}`)
+					opts1.SourceFormat = translator.FormatOpenAI
+					opts1.OriginalRequest = turn1
+					opts1.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = "caller-panic-lcp"
+					opts2.SourceFormat = translator.FormatOpenAI
+					opts2.OriginalRequest = turn2
+					opts2.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = "caller-panic-lcp"
+				}
+
+				got1, _, err1 := manager.pickNext(context.Background(), provider, model, opts1, nil)
+				if err1 != nil || got1 == nil || got1.ID != authB.ID {
+					t.Fatalf("pickNext(1) = (%v, %v), want %s", got1, err1, authB.ID)
+				}
+				if reporterCalls.Load() != 1 {
+					t.Fatalf("reporterCalls = %d, want 1", reporterCalls.Load())
+				}
+
+				got2, _, err2 := manager.pickNext(context.Background(), provider, model, opts2, nil)
+				if err2 != nil || got2 == nil || got2.ID != authB.ID {
+					t.Fatalf("pickNext(2 warm hit) = (%v, %v), want %s", got2, err2, authB.ID)
+				}
+				if adviseCalls.Load() != 1 {
+					t.Fatalf("adviseCalls after warm hit = %d, want 1", adviseCalls.Load())
+				}
+			})
 		}
 	})
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	apihandlers "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -167,7 +168,7 @@ func newVideoAuthBindingTestHandler(t *testing.T, executor *videoAuthCaptureExec
 		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
 			t.Fatalf("manager.Register(%s): %v", authID, errRegister)
 		}
-		registry.GetGlobalRegistry().RegisterClient(authID, auth.Provider, []*registry.ModelInfo{{ID: defaultXAIVideosModel}})
+		registry.GetGlobalRegistry().RegisterClient(authID, auth.Provider, []*registry.ModelInfo{{ID: defaultXAIVideosModel}, {ID: xaiVideos15Model}})
 		manager.RefreshSchedulerEntry(authID)
 	}
 	t.Cleanup(func() {
@@ -1174,6 +1175,94 @@ func assertPreviewAliasRouting(t *testing.T, executor *videoAuthCaptureExecutor,
 	}
 	if binding.authID != authID || binding.model != xaiVideos15PreviewAlias {
 		t.Fatalf("binding = {authID:%q model:%q}, want {authID:%q model:%q}", binding.authID, binding.model, authID, xaiVideos15PreviewAlias)
+	}
+}
+
+type videoHomeKV struct {
+	kvstore.KVClient
+	key   string
+	value []byte
+	ttl   time.Duration
+	reads int
+	err   error
+}
+
+func (s *videoHomeKV) KVSet(_ context.Context, key string, value []byte, opts kvstore.KVSetOptions) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	s.key, s.value, s.ttl = key, bytes.Clone(value), opts.PX
+	return true, nil
+}
+
+func (s *videoHomeKV) KVGet(_ context.Context, key string) ([]byte, bool, error) {
+	s.reads++
+	return s.value, key == s.key, s.err
+}
+
+func TestVideosHomeBindingAcrossNodes(t *testing.T) {
+	resetVideoAuthBindingsForTest(t)
+	store := &videoHomeKV{}
+	previous := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return store, true, nil })
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(previous) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("video"))
+	}))
+	defer upstream.Close()
+	executor := &videoAuthCaptureExecutor{requestID: "video-home-bound", contentURL: upstream.URL}
+	h := newVideoAuthBindingTestHandler(t, executor)
+	h.CurrentConfig().VideoResultAuthCacheTTL = "23m"
+	for _, create := range []struct {
+		path    string
+		handler gin.HandlerFunc
+	}{{videosPath, h.XAIVideosGenerations}, {openAIVideosPath, h.VideosCreate}} {
+		created := performVideosEndpointRequest(t, http.MethodPost, create.path, "application/json", strings.NewReader(`{"model":"grok-imagine-video-1.5","prompt":"puppy"}`), create.handler)
+		if created.Code != http.StatusOK || store.key != videoBindingKey(executor.requestID) || store.ttl != 23*time.Minute {
+			t.Fatalf("create %s: status=%d, key=%q, TTL=%v", create.path, created.Code, store.key, store.ttl)
+		}
+		ids := executor.AuthIDs()
+		owner := ids[len(ids)-1]
+		for _, route := range []struct {
+			path    string
+			handler gin.HandlerFunc
+		}{{videosPath + "/:request_id", h.XAIVideosRetrieve}, {openAIVideosPath + "/:video_id", h.VideosRetrieve}, {openAIVideosPath + "/:video_id/content", h.VideosContent}} {
+			// Simulate a different CPA node with only the shared Home store.
+			videoAuthBindings = newVideoAuthBindingStore()
+			path := strings.NewReplacer(":request_id", executor.requestID, ":video_id", executor.requestID).Replace(route.path)
+			reads := store.reads
+			res := performVideosRouteRequest(t, http.MethodGet, route.path, path, "", nil, route.handler)
+			if res.Code != http.StatusOK || store.reads != reads+1 {
+				t.Fatalf("%s: reads=%d status=%d: %s", path, store.reads-reads, res.Code, res.Body.String())
+			}
+			ids, models := executor.AuthIDs(), executor.Models()
+			if ids[len(ids)-1] != owner || models[len(models)-1] != xaiVideos15Model {
+				t.Fatalf("%s: auths=%v models=%v", path, ids, models)
+			}
+		}
+		store.key = ""
+	}
+}
+
+func TestVideosHomeBindingFailure(t *testing.T) {
+	resetVideoAuthBindingsForTest(t)
+	store := &videoHomeKV{err: io.ErrUnexpectedEOF}
+	previous := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return store, true, nil })
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(previous) })
+	executor := &videoAuthCaptureExecutor{requestID: "video-home-error"}
+	h := newVideoAuthBindingTestHandler(t, executor)
+	created := performVideosEndpointRequest(t, http.MethodPost, videosPath, "application/json", strings.NewReader(`{"model":"grok-imagine-video-1.5","prompt":"puppy"}`), h.XAIVideosGenerations)
+	if created.Code != http.StatusOK {
+		t.Fatalf("write failure lost created job: %s", created.Body.String())
+	}
+	local := performVideosRouteRequest(t, http.MethodGet, videosPath+"/:request_id", videosPath+"/"+executor.requestID, "", nil, h.XAIVideosRetrieve)
+	if local.Code != http.StatusOK || store.reads != 0 {
+		t.Fatalf("local binding: status=%d reads=%d", local.Code, store.reads)
+	}
+	videoAuthBindings = newVideoAuthBindingStore()
+	remote := performVideosRouteRequest(t, http.MethodGet, videosPath+"/:request_id", videosPath+"/"+executor.requestID, "", nil, h.XAIVideosRetrieve)
+	if remote.Code != http.StatusServiceUnavailable || len(executor.AuthIDs()) != 2 {
+		t.Fatalf("failed lookup: status=%d calls=%v", remote.Code, executor.AuthIDs())
 	}
 }
 

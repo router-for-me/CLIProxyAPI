@@ -247,7 +247,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
-					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c)) {
+					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)) {
 					continue
 				}
 				if eventType == "response.created" {
