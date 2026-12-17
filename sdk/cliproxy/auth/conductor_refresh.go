@@ -26,6 +26,38 @@ type RefreshEvaluator interface {
 	ShouldRefresh(now time.Time, auth *Auth) bool
 }
 
+type deferredRefreshLogEntry struct {
+	reason            string
+	expired           bool
+	registrationEpoch uint64
+	credentialVersion uint64
+}
+
+func normalizeDeferredRefreshLogReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(err.Error())
+	const suffix = " remaining)"
+	if end := strings.Index(msg, suffix); end >= 0 {
+		if start := strings.LastIndex(msg[:end], " ("); start >= 0 {
+			msg = msg[:start] + msg[end+len(suffix):]
+		}
+	}
+	return msg
+}
+
+func (m *Manager) clearDeferredRefreshLog(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.deferredRefreshLog != nil {
+		delete(m.deferredRefreshLog, id)
+	}
+	m.mu.Unlock()
+}
+
 const (
 	refreshCheckInterval    = 5 * time.Second
 	refreshMaxConcurrency   = 16
@@ -1736,6 +1768,7 @@ func (m *Manager) RefreshHomeSelectionAfterUnauthorized(ctx context.Context, sel
 // RefreshAfterUnauthorized refreshes a local credential once after an upstream 401
 // using the same rejection-marking and single-refresh rules as request execution.
 func (m *Manager) RefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
+	ctx = m.withCodexClientRequest(ctx, false, true, clientHeaders...)
 	return m.tryRefreshAfterUnauthorized(ctx, auth, execErr, alreadyTried, clientHeaders...)
 }
 
@@ -2293,12 +2326,13 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 	}
 	if refreshCanceled {
-		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
 		backoff := time.Second
 		if isRefreshDeferred {
 			backoff = refreshCheckInterval
 		}
 		retryAfter := now.Add(backoff)
+		var logDeferred bool
+		var logDeferredExpired bool
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && current.CredentialVersion == base.CredentialVersion && !authDisallowsRefresh(current) {
 			pendingJob := m.refreshJobs[id]
@@ -2310,8 +2344,43 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			if m.scheduler != nil {
 				m.scheduler.upsertAuth(current.Clone())
 			}
+			if isRefreshDeferred {
+				reasonKey := normalizeDeferredRefreshLogReason(err)
+				expired := !current.HasValidAccessToken(now)
+				if m.deferredRefreshLog == nil {
+					m.deferredRefreshLog = make(map[string]deferredRefreshLogEntry)
+				}
+				prev, seen := m.deferredRefreshLog[id]
+				if !seen ||
+					prev.reason != reasonKey ||
+					prev.expired != expired ||
+					prev.registrationEpoch != current.RegistrationEpoch ||
+					prev.credentialVersion != current.CredentialVersion {
+					m.deferredRefreshLog[id] = deferredRefreshLogEntry{
+						reason:            reasonKey,
+						expired:           expired,
+						registrationEpoch: current.RegistrationEpoch,
+						credentialVersion: current.CredentialVersion,
+					}
+					logDeferred = true
+					logDeferredExpired = expired
+				}
+			}
 		}
 		m.mu.Unlock()
+		if isRefreshDeferred {
+			if logDeferred {
+				if logDeferredExpired {
+					log.Warnf("refresh deferred for expired credential %s (%s): %v", auth.Provider, auth.ID, err)
+				} else {
+					log.Infof("refresh deferred for %s (%s): %v", auth.Provider, auth.ID, err)
+				}
+			} else {
+				log.Debugf("refresh deferred for %s (%s): %v", auth.Provider, auth.ID, err)
+			}
+		} else {
+			log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
+		}
 		m.queueRefreshReschedule(id)
 		return nil, err
 	}
@@ -2408,6 +2477,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		return nil, fmt.Errorf("auth %s not found", id)
 	}
+	m.clearDeferredRefreshLog(id)
 	if credentialVersion != 0 && (!committed || baseSuperseded) {
 		return nil, errVerifyCredentialSuperseded
 	}
@@ -2551,6 +2621,9 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 				return errVerifyCredentialSuperseded
 			}
 			return err
+		}
+		if m.deferredRefreshLog != nil {
+			delete(m.deferredRefreshLog, id)
 		}
 		generation := current.Generation
 		decision = ApplyCredentialRefreshFailure(current, err, now, RefreshFailureOptions{
@@ -2943,6 +3016,12 @@ func (m *Manager) invalidateDisabledSessionAffinity(snapshot *Auth) {
 	sel := m.selector
 	m.mu.RUnlock()
 	if !stillCurrent || sel == nil {
+		return
+	}
+	if affinity, okAffinity := sel.(*SessionAffinitySelector); okAffinity && affinity != nil {
+		if released, protectedModels := affinity.invalidateDisabledAuthWithProtectedModels(snapshot.ID); released {
+			m.releasePluginSessionBindingsForAuth(snapshot.ID, protectedModels...)
+		}
 		return
 	}
 	if invalidator, ok := sel.(interface{ InvalidateDisabledAuth(string) }); ok && invalidator != nil {

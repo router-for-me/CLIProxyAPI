@@ -34,13 +34,16 @@ All paths below are relative to `/v8/management`.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config` | GET, PUT, PATCH | Read, replace, or merge the complete configuration as JSON. |
-| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. |
+| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. Pass `?raw=true` on GET to read the exact stored file bytes untouched. |
 | `/config/<section>/<field>` | GET, PUT, PATCH, DELETE | Read or modify a section or field using its path in the v8 tree. |
 
 GET renders the persisted configuration in the v8 layout without migrating the
-file or adding omitted runtime defaults. Successful v8 configuration writes save
-the latest layout; reads and rejected writes leave the file unchanged.
-Historical v8 paths and request bodies remain accepted as aliases.
+file or adding omitted runtime defaults. Pass `raw=true` (or `raw=1`) to
+`GET /config.yaml` to return the exact stored configuration file bytes without
+v8 projection, migration, comment rewriting, or YAML re-encoding. Successful v8
+configuration writes save the latest layout; reads and rejected writes leave the
+file unchanged. Historical v8 paths and request bodies remain accepted as
+aliases.
 
 `server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
 lowercase an explicit UUID. If the resulting identity is missing, null, blank,
@@ -193,8 +196,9 @@ retain the corresponding business operation's fields.
 | `/oauth/status?state=<state>` | GET | Get login status. |
 | `/oauth/session?state=<state>` | DELETE | Cancel a login session. |
 | `/oauth/callback` | GET, POST | Submit an OAuth callback. |
-| `/plugins` | GET | List installed plugins. |
+| `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
+| `/plugin-routes/<id>/<subpath>` | GET, POST, PUT, PATCH, DELETE, HEAD | Atomically invoke a plugin-owned management route (`/v0/management/<subpath>`) using a dedicated prefix isolated from core `/v8/management/*`, `/v0/management/*`, and `<provider>-auth-url`; requires `X-CPA-Plugin-Generation` (per-process monotonic positive integer with random startup offset) and accepts optional `X-CPA-Plugin-SHA256` (64-char hex digest, recommended to verify binary identity across restarts). (`OPTIONS` is handled by global CORS preflight.) |
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |

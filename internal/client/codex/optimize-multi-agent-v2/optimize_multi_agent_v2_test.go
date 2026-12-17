@@ -1231,3 +1231,57 @@ func BenchmarkOptimizeCodexMultiAgentV2Request(b *testing.B) {
 		OptimizeCodexMultiAgentV2Request(ctx, headers, payload, cfg)
 	}
 }
+
+func TestOptimizeCodexMultiAgentV2RequestWithExtraUserAgents(t *testing.T) {
+	cfg, errParse := config.ParseConfigBytes([]byte("client:\n  codex:\n    optimize-multi-agent-v2: true\n    extra-user-agents:\n      - orca_desktop\n"))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes error: %v", errParse)
+	}
+	payload := []byte(`{
+		"tools":[
+			{"type":"namespace","name":"collaboration","tools":[
+				{"type":"function","name":"spawn_agent","description":"Spawns an agent.\n","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}
+			]}
+		]
+	}`)
+
+	cases := []struct {
+		name      string
+		userAgent string
+		wantOpt   bool
+	}{
+		{name: "configured orca_desktop UA", userAgent: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantOpt: true},
+		{name: "built-in codex-tui UA still supported", userAgent: "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)", wantOpt: true},
+		{name: "prefix collision rejected", userAgent: "orca_desktop_other/1.0", wantOpt: false},
+		{name: "embedded token rejected", userAgent: "proxy orca_desktop/0.177.3", wantOpt: false},
+		{name: "unrelated client rejected", userAgent: "curl/8.7.1", wantOpt: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{"User-Agent": []string{tc.userAgent}}
+			updated, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+			if optimized != tc.wantOpt {
+				t.Fatalf("OptimizeCodexMultiAgentV2Request(%q) optimized = %v, want %v", tc.userAgent, optimized, tc.wantOpt)
+			}
+			hasEncrypted := strings.Contains(string(updated), `"encrypted":true`)
+			if tc.wantOpt && hasEncrypted {
+				t.Fatalf("expected message.encrypted to be stripped for %q, got %s", tc.userAgent, string(updated))
+			}
+			if !tc.wantOpt && !hasEncrypted {
+				t.Fatalf("expected message.encrypted to remain for %q, got %s", tc.userAgent, string(updated))
+			}
+		})
+	}
+
+	agentInput := []byte(`{"input":[{"type":"agent_message","author":"/root","recipient":"/root/sub","content":[{"type":"input_text","text":"task body"}]}]}`)
+	orcaHeaders := http.Header{"User-Agent": []string{"orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)"}}
+	rewritten := RewriteCodexMultiAgentV2Input(context.Background(), orcaHeaders, agentInput, cfg)
+	if gotType := ojson.GetBytesNoCopy(rewritten, "input.0.type").String(); gotType != "message" {
+		t.Fatalf("RewriteCodexMultiAgentV2Input for configured orca_desktop: input.0.type = %q, want message", gotType)
+	}
+	preparedBody, prepared := PrepareCodexMultiAgentV2Tools(context.Background(), orcaHeaders, payload, true, false, cfg.Client.Codex.ExtraUserAgents...)
+	if !prepared || strings.Contains(string(preparedBody), `"encrypted":true`) {
+		t.Fatalf("PrepareCodexMultiAgentV2Tools for configured orca_desktop: prepared=%v body=%s", prepared, string(preparedBody))
+	}
+}

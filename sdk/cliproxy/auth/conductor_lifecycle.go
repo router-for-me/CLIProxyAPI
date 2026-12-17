@@ -326,6 +326,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	auth.resets, auth.resetOwnerVersion = nil, 0
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.deferredRefreshLog != nil {
+		delete(m.deferredRefreshLog, auth.ID)
+	}
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -949,6 +952,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {
+		delete(m.deferredRefreshLog, auth.ID)
+	}
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -1166,6 +1172,9 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	if m.modelPoolOffsets != nil {
 		delete(m.modelPoolOffsets, id)
 	}
+	if m.deferredRefreshLog != nil {
+		delete(m.deferredRefreshLog, id)
+	}
 	for sessionID, sessionAuths := range m.homeRuntimeAuths {
 		if sessionAuths == nil {
 			continue
@@ -1230,6 +1239,7 @@ func (m *Manager) invalidateSessionAffinity(authID string) {
 	sel := m.Selector()
 	if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateAuth(authID)
+		m.releasePluginSessionBindingsForAuth(authID)
 	}
 }
 
@@ -1288,6 +1298,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	now := time.Now()
 	previousAuths := m.auths
 	m.auths = make(map[string]*Auth, len(items))
+	m.deferredRefreshLog = nil
 	if m.authEpochs == nil {
 		m.authEpochs = make(map[string]uint64, len(items))
 	}

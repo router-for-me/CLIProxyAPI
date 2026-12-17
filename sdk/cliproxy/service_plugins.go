@@ -351,7 +351,12 @@ func (s *Service) registerModelRefreshCallback() {
 	// When remote model definitions change, re-register models for affected providers.
 	// This intentionally rebuilds per-auth model availability from the latest catalog
 	// snapshot instead of preserving prior registry suppression state.
+	// Independent catalog updaters must not register an older snapshot last.
+	var refreshMu sync.Mutex
 	registry.SetModelRefreshCallback(func(changedProviders []string) {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
 		if s == nil || s.coreManager == nil || len(changedProviders) == 0 {
 			return
 		}

@@ -457,6 +457,11 @@ client:
     # Default false. Applies to both OAuth and API-key credentials across providers.
     # Legacy provider paths migrate here; this path wins conflicts, including explicit false.
     optimize-multi-agent-v2: false
+    # Additional client User-Agent identifiers (case-insensitive product prefixes, e.g. "orca_desktop"
+    # or "orca_desktop/") recognized as Codex clients on top of the built-in Codex client User-Agents.
+    # Built-in Codex client User-Agents are always recognized regardless of this setting.
+    # extra-user-agents:
+    #   - "orca_desktop"
     # Cache upstream web search results per session so replayed Codex web_search_call items
     # that omit results still retain search results in later turns.
     web-search-result-cache:
@@ -1446,6 +1451,10 @@ oauth:
 
 # Image and video behavior.
 multimedia:
+  # Experimental: stage MP4 files in memory for Codex OAuth video reads.
+  # Requires authenticated callers. See docs/codex-video.md before enabling.
+  codex-video: false
+
   # disable-image-generation supports: false (default), true, "chat", or "passthrough".
   # - true: disable image_generation everywhere (also returns 404 for /v1/images/generations and /v1/images/edits).
   # - "chat": disable image_generation injection on non-images endpoints, but keep /v1/images/generations and /v1/images/edits enabled.
