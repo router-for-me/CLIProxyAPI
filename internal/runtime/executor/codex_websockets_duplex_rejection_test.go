@@ -95,7 +95,19 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 			request := func(key string) []byte {
 				return []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","prompt_cache_key":%q,"input":[]}`, key))
 			}
-			result, err := exec.ExecuteStream(ctx, credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}})
+			opts := core.Options{SourceFormat: translator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
+			observedFailures := 0
+			opts.WebSocketResponseObserver = func(eventCtx context.Context, event core.WebSocketResponseEvent) {
+				if event.EventType == "response.failed" {
+					observedFailures++
+				}
+				id := ojson.GetBytes(event.Payload, "response.id").String()
+				want := id == "rejected" || (activeFailure && id != "good")
+				if got, ok := coreusage.IsNativeKeyFromContext(eventCtx); !ok || got != want {
+					t.Errorf("observer %s %s native key = %v (set=%v), want %v", event.EventType, id, got, ok, want)
+				}
+			}
+			result, err := exec.ExecuteStream(ctx, credential, core.Request{Model: "gpt-6-astra", Payload: request("first-key")}, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -138,6 +150,9 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 					}
 					cancel()
 				}
+			}
+			if observedFailures != 1 {
+				t.Errorf("observed %d failures, want 1", observedFailures)
 			}
 			if ambiguous {
 				if !failed || !terminated || completed {
