@@ -6,6 +6,33 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
+func TestInlineMetaToolRefsDocPreservesUnresolvedDefinitions(t *testing.T) {
+	for _, tc := range []struct {
+		name, definitions, keyword, ref, target string
+	}{
+		{"boolean", `"$defs":{"Allowed":true}`, "$ref", "#/$defs/Allowed", "$defs.Allowed"},
+		{"anchor", `"$defs":{"Allowed":{"$anchor":"allowed","type":"string"}}`, "$ref", "#allowed", "$defs.Allowed.$anchor"},
+		{"encoded", `"definitions":{"A B":{"type":"string"}}`, "$ref", "#/definitions/A%20B", "definitions.A B.type"},
+		{"dynamic", `"$defs":{"Node":{"$dynamicAnchor":"node","type":"object"}}`, "$dynamicRef", "#node", "$defs.Node.$dynamicAnchor"},
+		{"recursive", `"$defs":{"Node":{"$id":"node","$recursiveAnchor":true,"type":"object"}}`, "$recursiveRef", "node#", "$defs.Node.$recursiveAnchor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"tools":[{"type":"function","parameters":{
+				"type":"object",` + tc.definitions + `,
+				"properties":{"source":{"type":"string"},"copy":{"$ref":"#/properties/source"},"value":{"` + tc.keyword + `":"` + tc.ref + `"}}
+			}}]}`)
+			InlineMetaToolRefsDoc(doc)
+			params := doc.Get("tools.0.parameters")
+			if params.Get("properties.copy.type").String() != "string" || params.Get("properties.copy.$ref").Exists() {
+				t.Fatalf("expected partial expansion: %s", params.Raw)
+			}
+			if params.Get("properties.value."+tc.keyword).String() != tc.ref || !params.Get(tc.target).Exists() {
+				t.Fatalf("unresolved reference or its target was lost: %s", params.Raw)
+			}
+		})
+	}
+}
+
 func TestSanitizeMetaWebSearchTools_StripsSearchContentTypesFromWebSearch(t *testing.T) {
 	input := []byte(`{
 		"model": "muse-spark-1.3",

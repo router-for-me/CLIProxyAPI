@@ -88,6 +88,7 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	baseURL, _ := metaCreds(auth)
 	sanitizeOpenAIResponsesReasoningEncryptedContentForMetaBaseURLDoc(ctx, "meta executor", doc, baseURL)
 	helps.SanitizeMetaWebSearchToolsDoc(doc)
+	helps.InlineMetaToolRefsDoc(doc)
 	var extraCodexUAs []string
 	if e.cfg != nil {
 		extraCodexUAs = e.cfg.Client.Codex.ExtraUserAgents

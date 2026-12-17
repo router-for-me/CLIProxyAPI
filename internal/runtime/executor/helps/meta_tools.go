@@ -2,9 +2,48 @@ package helps
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
+
+// InlineMetaToolRefsDoc expands local references before Meta validates function
+// parameters. InlineLocalRefs breaks cycles that Meta otherwise rejects.
+func InlineMetaToolRefsDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	var paths []string
+	var collect func(ojson.Result, string)
+	collect = func(tools ojson.Result, prefix string) {
+		for i, tool := range tools.Array() {
+			switch tool.Get("type").String() {
+			case "namespace":
+				collect(tool.Get("tools"), fmt.Sprintf("%s.%d.tools", prefix, i))
+			case "function":
+				if strings.Contains(tool.Get("parameters").Raw, `"$ref"`) {
+					paths = append(paths, fmt.Sprintf("%s.%d.parameters", prefix, i))
+				}
+			}
+		}
+	}
+	collect(doc.Get("tools"), "tools")
+	for _, path := range paths {
+		raw := doc.Get(path).Raw
+		if inlined := util.InlineLocalRefs(raw); inlined != raw {
+			if errSet := doc.SetRawBytes(path, []byte(inlined)); errSet != nil {
+				continue
+			}
+			// Dynamic and recursive references can still depend on anchors in the definitions.
+			if strings.Contains(inlined, `"$ref"`) || strings.Contains(inlined, `"$dynamicRef"`) || strings.Contains(inlined, `"$recursiveRef"`) {
+				continue
+			}
+			_ = doc.Delete(path + ".$defs")
+			_ = doc.Delete(path + ".definitions")
+		}
+	}
+}
 
 // SanitizeMetaWebSearchTools strips unsupported fields from web_search tool definitions
 // for Meta Muse upstreams. Specifically, Meta rejects search_content_types when tool type
