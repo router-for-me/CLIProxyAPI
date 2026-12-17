@@ -262,6 +262,18 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			auth := &cliproxyauth.Auth{ID: "A", Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL, "websockets": "true"}}
 			req := core.Request{Model: "gpt-6-astra", Payload: []byte(`{"model":"gpt-6-astra","input":[],"instructions":"Initial settings"}`)}
 			opts := core.Options{SourceFormat: sdktranslator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: "duplex-test"}}
+			observed := 0
+			opts.WebSocketResponseObserver = func(eventCtx context.Context, event core.WebSocketResponseEvent) {
+				observed++
+				id := ojson.GetBytes(event.Payload, "response.id").String()
+				want := initialNative
+				if id == "r2" || ojson.GetBytes(event.Payload, "steer.id").Exists() {
+					want = !initialNative
+				}
+				if got, ok := coreusage.IsNativeKeyFromContext(eventCtx); !ok || got != want {
+					t.Errorf("observer %s %s native key = %v (set=%v), want %v", event.EventType, id, got, ok, want)
+				}
+			}
 			result, err := exec.ExecuteStream(ctx, auth, req, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -319,6 +331,9 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 				t.Fatal("upstream did not close")
 			}
 			for range result.Chunks {
+			}
+			if observed != 11 {
+				t.Errorf("observed %d upstream events, want 11", observed)
 			}
 			if connections.Load() != 1 {
 				t.Fatalf("connections=%d", connections.Load())
