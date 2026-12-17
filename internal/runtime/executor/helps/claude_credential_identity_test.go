@@ -234,7 +234,30 @@ func TestEnsureClaudeCredentialDevicePoolRequiredMigratesHomeKVToOne(t *testing.
 	}
 }
 
-func TestApplyClaudeCredentialMetadataUsesCredentialDeviceAndPreservesExtras(t *testing.T) {
+func TestApplyClaudeCredentialMetadataFiltersUnmeasuredIdentityKeys(t *testing.T) {
+	deviceID := "0000000000000000000000000000000000000000000000000000000000000000"
+	auth := &cliproxyauth.Auth{Metadata: map[string]any{
+		"account_uuid":                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		claudeauth.ClaudeDeviceIDsMetadataKey: []string{deviceID},
+	}}
+	body := []byte(`{"messages":[{"role":"user","content":"x"}],"metadata":{"user_id":"{\"device_id\":\"downstream-device\",\"account_uuid\":\"downstream-account\",\"session_id\":\"downstream-session\",\"parent_session_id\":\"parent-1\",\"cc_entrypoint\":\"cli\",\"extra\":true}"}}`)
+
+	updated, _, errApply := ApplyClaudeCredentialMetadata(body, auth, "11111111-2222-4333-8444-555555555555")
+	if errApply != nil {
+		t.Fatalf("ApplyClaudeCredentialMetadata() error = %v", errApply)
+	}
+	userID := ojson.GetBytes(updated, "metadata.user_id").String()
+	if got := ojson.Get(userID, "parent_session_id").String(); got != "parent-1" {
+		t.Errorf("parent_session_id = %q, want preserved", got)
+	}
+	for _, key := range []string{"cc_entrypoint", "extra"} {
+		if ojson.Get(userID, key).Exists() {
+			t.Errorf("metadata.user_id unexpectedly preserved %s: %s", key, userID)
+		}
+	}
+}
+
+func TestApplyClaudeCredentialMetadataUsesCredentialDeviceAndPreservesAllowedExtras(t *testing.T) {
 	deviceIDs := []string{
 		"0000000000000000000000000000000000000000000000000000000000000000",
 	}
@@ -262,8 +285,8 @@ func TestApplyClaudeCredentialMetadataUsesCredentialDeviceAndPreservesExtras(t *
 	if got := ojson.Get(userID, "parent_session_id").String(); got != "parent-1" {
 		t.Fatalf("parent_session_id = %q, want preserved", got)
 	}
-	if !ojson.Get(userID, "extra").Bool() {
-		t.Fatal("extra metadata was not preserved")
+	if ojson.Get(userID, "extra").Exists() {
+		t.Fatal("unmeasured extra metadata was preserved")
 	}
 	wantPrefix := `{"device_id":"` + selectedDevice + `","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"` + sessionID + `"`
 	if !strings.HasPrefix(userID, wantPrefix) {
@@ -400,8 +423,8 @@ func TestApplyClaudeCredentialMetadataDocMutatesInPlace(t *testing.T) {
 		}
 		dedupOut := dedupDoc.Bytes()
 		userID := ojson.GetBytesNoCopy(dedupOut, "metadata.user_id").String()
-		if got := ojson.Get(userID, "extra").String(); got != "b" {
-			t.Fatalf("metadata.user_id extra = %q, want b (from remaining metadata): %s", got, dedupOut)
+		if ojson.Get(userID, "extra").Exists() {
+			t.Fatalf("metadata.user_id preserved unmeasured extra: %s", dedupOut)
 		}
 	})
 
