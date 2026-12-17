@@ -229,6 +229,8 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			executor.registeredIdentifier = &identifier
 		}
 		plugin.Capabilities.Executor = executor
+		plugin.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing = resp.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing
+		plugin.Capabilities.ExecutorReportsAntigravityBusinessAttempt = resp.Capabilities.ExecutorReportsAntigravityBusinessAttempt
 	}
 	if resp.Capabilities.RequestTranslator {
 		plugin.Capabilities.RequestTranslator = adapter

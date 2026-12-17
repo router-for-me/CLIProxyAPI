@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
@@ -5477,5 +5478,218 @@ func TestRegisterModelsStaticModelsRegistrationsMergeAndSharedProviderUnload(t *
 	}
 	if alphaOnlyAfterUnload := host.ModelsForProvider("alpha-only"); len(alphaOnlyAfterUnload) != 0 {
 		t.Fatalf("alpha-only models after unloading alpha = %#v, want empty", alphaOnlyAfterUnload)
+	}
+}
+
+func TestExecutorAdapterForwardsAntigravityCapabilities(t *testing.T) {
+	var nilAdapter *executorAdapter
+	if nilAdapter.SupportsAntigravityCrossAccountSignatureScrubbing() {
+		t.Fatal("nil executorAdapter reported SupportsAntigravityCrossAccountSignatureScrubbing = true")
+	}
+	if nilAdapter.ReportsAntigravityBusinessAttempt() {
+		t.Fatal("nil executorAdapter reported ReportsAntigravityBusinessAttempt = true")
+	}
+
+	for _, tc := range []struct {
+		name            string
+		scrubbing       bool
+		businessAttempt bool
+		useMethodHook   bool
+		viaRPC          bool
+	}{
+		{name: "default false via RPC", viaRPC: true},
+		{name: "scrubbing only via RPC", scrubbing: true, viaRPC: true},
+		{name: "business attempt only via RPC", businessAttempt: true, viaRPC: true},
+		{name: "both true via RPC", scrubbing: true, businessAttempt: true, viaRPC: true},
+		{name: "both true via executor method hooks", scrubbing: true, businessAttempt: true, useMethodHook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var exec pluginapi.ProviderExecutor = &fakeExecutor{identifier: "antigravity"}
+			if tc.useMethodHook {
+				exec = antigravityCapableFakeExecutor{
+					fakeExecutor:    &fakeExecutor{identifier: "antigravity"},
+					scrubbing:       tc.scrubbing,
+					businessAttempt: tc.businessAttempt,
+				}
+			}
+			plugin := validTestPlugin("agy")
+			plugin.Capabilities.Executor = exec
+			plugin.Capabilities.ExecutorInputFormats = []string{"gemini"}
+			plugin.Capabilities.ExecutorOutputFormats = []string{"gemini"}
+			plugin.Capabilities.ExecutorAuthProviders = []string{"antigravity"}
+			if !tc.useMethodHook {
+				plugin.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing = tc.scrubbing
+				plugin.Capabilities.ExecutorReportsAntigravityBusinessAttempt = tc.businessAttempt
+			}
+
+			registered := plugin
+			if tc.viaRPC {
+				lookup := newTestSymbolLookup(&testPlugin{registerResult: plugin})
+				var errReg error
+				registered, errReg = registerRPCPlugin(context.Background(), nil, "agy", lookup, pluginabi.MethodPluginRegister, nil)
+				if errReg != nil {
+					t.Fatalf("registerRPCPlugin() error = %v", errReg)
+				}
+			}
+
+			loaded := &loadedPlugin{}
+			host := newHostWithRecords(capabilityRecord{
+				id:     "agy",
+				loaded: loaded,
+				plugin: registered,
+			})
+			host.loaded["agy"] = loaded
+
+			manager := newFakeExecutorManager()
+			host.RegisterExecutors(manager, nil)
+
+			regExec, okExec := manager.Executor("antigravity")
+			if !okExec {
+				t.Fatal("antigravity executor was not registered")
+			}
+			scrubber, okScrubber := regExec.(coreauth.AntigravitySignatureScrubbingExecutor)
+			if !okScrubber {
+				t.Fatalf("registered executor %T does not implement AntigravitySignatureScrubbingExecutor", regExec)
+			}
+			if scrubber.SupportsAntigravityCrossAccountSignatureScrubbing() != tc.scrubbing {
+				t.Fatalf("SupportsAntigravityCrossAccountSignatureScrubbing() = %v, want %v",
+					scrubber.SupportsAntigravityCrossAccountSignatureScrubbing(), tc.scrubbing)
+			}
+			reporter, okReporter := regExec.(coreauth.AntigravityBusinessAttemptReporter)
+			if !okReporter {
+				t.Fatalf("registered executor %T does not implement AntigravityBusinessAttemptReporter", regExec)
+			}
+			if reporter.ReportsAntigravityBusinessAttempt() != tc.businessAttempt {
+				t.Fatalf("ReportsAntigravityBusinessAttempt() = %v, want %v",
+					reporter.ReportsAntigravityBusinessAttempt(), tc.businessAttempt)
+			}
+
+			homeExec, errHome := host.ResolveHomePluginExecutor("agy", "antigravity")
+			if errHome != nil {
+				t.Fatalf("ResolveHomePluginExecutor() error = %v", errHome)
+			}
+			if got := homeExec.(coreauth.AntigravitySignatureScrubbingExecutor).SupportsAntigravityCrossAccountSignatureScrubbing(); got != tc.scrubbing {
+				t.Fatalf("Home executor SupportsAntigravityCrossAccountSignatureScrubbing() = %v, want %v", got, tc.scrubbing)
+			}
+			if got := homeExec.(coreauth.AntigravityBusinessAttemptReporter).ReportsAntigravityBusinessAttempt(); got != tc.businessAttempt {
+				t.Fatalf("Home executor ReportsAntigravityBusinessAttempt() = %v, want %v", got, tc.businessAttempt)
+			}
+		})
+	}
+}
+
+func TestExecutorAdapterAntigravitySignedHistoryFailover(t *testing.T) {
+	const model = "gemini-test-issue9001"
+	signedPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"hello","thoughtSignature":"sig-account-a-private"}]},{"role":"user","parts":[{"text":"next"}]}]}}`)
+
+	for _, tc := range []struct {
+		name          string
+		scrubbing     bool
+		wantFailover  bool
+		wantExecCalls int
+	}{
+		{
+			name:          "declared scrubbing allows signed-history failover",
+			scrubbing:     true,
+			wantFailover:  true,
+			wantExecCalls: 2,
+		},
+		{
+			name:          "default false blocks signed-history failover",
+			scrubbing:     false,
+			wantFailover:  false,
+			wantExecCalls: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attemptedAuths []string
+			client := &lifecycleTestClient{call: func(_ context.Context, method string, rawReq []byte) ([]byte, error) {
+				switch method {
+				case pluginabi.MethodPluginRegister:
+					return marshalRPCResult(rpcRegistration{
+						SchemaVersion: pluginabi.SchemaVersion,
+						Metadata:      validTestPlugin("agy-failover").Metadata,
+						Capabilities: rpcCapabilities{
+							Executor:              true,
+							ExecutorModelScope:    pluginapi.ExecutorModelScopeOAuth,
+							ExecutorInputFormats:  []string{"gemini"},
+							ExecutorOutputFormats: []string{"gemini"},
+							ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: tc.scrubbing,
+						},
+					})
+				case pluginabi.MethodExecutorIdentifier:
+					return marshalRPCResult(rpcIdentifierResponse{Identifier: "antigravity"})
+				case pluginabi.MethodExecutorExecute:
+					var req rpcExecutorRequest
+					if errUnmarshal := json.Unmarshal(rawReq, &req); errUnmarshal != nil {
+						return nil, errUnmarshal
+					}
+					attemptedAuths = append(attemptedAuths, req.AuthID)
+					if len(attemptedAuths) == 1 {
+						return pluginabi.NewErrorEnvelope("upstream_unavailable", "temporary outage", http.StatusServiceUnavailable)
+					}
+					return marshalRPCResult(pluginapi.ExecutorResponse{
+						Payload: []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}`),
+					})
+				default:
+					return marshalRPCResult(rpcEmptyResponse{})
+				}
+			}}
+			registered, errReg := registerRPCPlugin(context.Background(), nil, "agy-failover", client, pluginabi.MethodPluginRegister, nil)
+			if errReg != nil {
+				t.Fatalf("registerRPCPlugin() error = %v", errReg)
+			}
+
+			host := newHostWithRecords(capabilityRecord{
+				id:     "agy-failover",
+				plugin: registered,
+			})
+			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			host.RegisterExecutors(manager, nil)
+
+			reg := registry.GetGlobalRegistry()
+			for _, id := range []string{"agy-auth-a", "agy-auth-b"} {
+				reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model, Type: "antigravity"}})
+				authID := id
+				t.Cleanup(func() {
+					reg.UnregisterClient(authID)
+				})
+				if _, errAdd := manager.Register(context.Background(), &coreauth.Auth{
+					ID:       id,
+					Provider: "antigravity",
+					Status:   coreauth.StatusActive,
+					Metadata: map[string]any{
+						"email":         id + "@example.com",
+						"project_id":    "proj-" + id,
+						"refresh_token": "rt-" + id,
+					},
+				}); errAdd != nil {
+					t.Fatalf("manager.Register(%s) error = %v", id, errAdd)
+				}
+			}
+
+			resp, errExec := manager.Execute(
+				context.Background(),
+				[]string{"antigravity"},
+				coreexecutor.Request{Model: model, Payload: signedPayload},
+				coreexecutor.Options{SourceFormat: sdktranslator.FormatGemini},
+			)
+			if tc.wantFailover {
+				if errExec != nil {
+					t.Fatalf("manager.Execute() error = %v, want failover success", errExec)
+				}
+				if len(resp.Payload) == 0 {
+					t.Fatal("manager.Execute() returned empty payload")
+				}
+			} else if errExec == nil {
+				t.Fatal("manager.Execute() succeeded without scrubbing capability, want fail-closed error")
+			}
+			if len(attemptedAuths) != tc.wantExecCalls {
+				t.Fatalf("attemptedAuths = %v (len %d), want len %d", attemptedAuths, len(attemptedAuths), tc.wantExecCalls)
+			}
+			if tc.wantFailover && attemptedAuths[0] == attemptedAuths[1] {
+				t.Fatalf("expected failover to a second credential, got attemptedAuths = %v", attemptedAuths)
+			}
+		})
 	}
 }

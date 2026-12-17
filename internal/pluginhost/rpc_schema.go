@@ -20,50 +20,52 @@ type rpcRegistration struct {
 }
 
 type rpcCapabilities struct {
-	ModelRegistrar                           bool                         `json:"model_registrar"`
-	ModelProvider                            bool                         `json:"model_provider"`
-	AuthProvider                             bool                         `json:"auth_provider"`
-	FrontendAuthProvider                     bool                         `json:"frontend_auth_provider"`
-	FrontendAuthProviderExclusive            bool                         `json:"frontend_auth_provider_exclusive"`
-	FrontendAuthProviderOmitBody             bool                         `json:"frontend_auth_provider_omit_body,omitempty"`
-	FrontendAuthOmitBody                     bool                         `json:"frontend_auth_omit_body,omitempty"`
-	Scheduler                                bool                         `json:"scheduler"`
-	SchedulerAcrossPriorities                bool                         `json:"scheduler_across_priorities,omitempty"`
-	SchedulerPickCancel                      bool                         `json:"scheduler_pick_cancel,omitempty"`
-	SchedulerContinuity                      bool                         `json:"scheduler_continuity,omitempty"`
-	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
-	SessionBindingOutcomeObserver            bool                         `json:"session_binding_outcome_observer,omitempty"`
-	SessionBindingRestorer                   bool                         `json:"session_binding_restorer,omitempty"`
-	ModelRouter                              bool                         `json:"model_router"`
-	Executor                                 bool                         `json:"executor"`
-	ExecutorModelScope                       pluginapi.ExecutorModelScope `json:"executor_model_scope"`
-	ExecutorAuthProviders                    []string                     `json:"executor_auth_providers,omitempty"`
-	ExecutorInputFormats                     []string                     `json:"executor_input_formats,omitempty"`
-	ExecutorOutputFormats                    []string                     `json:"executor_output_formats,omitempty"`
-	RequestTranslator                        bool                         `json:"request_translator"`
-	RequestNormalizer                        bool                         `json:"request_normalizer"`
-	RequestInterceptor                       bool                         `json:"request_interceptor"`
-	RequestInterceptorOmitBodyBefore         bool                         `json:"request_interceptor_omit_body_before,omitempty"`
-	RequestInterceptorOmitBodyAfter          bool                         `json:"request_interceptor_omit_body_after,omitempty"`
-	RequestBodyPatcherBefore                 bool                         `json:"request_body_patcher_before,omitempty"`
-	RequestBodyPatcherAfter                  bool                         `json:"request_body_patcher_after,omitempty"`
-	RequestInterceptorPatchBodyBefore        bool                         `json:"request_interceptor_patch_body_before,omitempty"`
-	RequestInterceptorPatchBodyAfter         bool                         `json:"request_interceptor_patch_body_after,omitempty"`
-	RequestLifecyclePlugin                   bool                         `json:"request_lifecycle_plugin"`
-	ResponseTranslator                       bool                         `json:"response_translator"`
-	ResponseBeforeTranslator                 bool                         `json:"response_before_translator"`
-	ResponseAfterTranslator                  bool                         `json:"response_after_translator"`
-	ResponseInterceptor                      bool                         `json:"response_interceptor"`
-	ResponseInterceptorOmitRequestBodies     bool                         `json:"response_interceptor_omit_request_bodies,omitempty"`
-	StreamChunkInterceptor                   bool                         `json:"response_stream_interceptor"`
-	StreamChunkOmitRequestBodiesOnHeaderInit bool                         `json:"stream_chunk_omit_request_bodies_on_header_init,omitempty"`
-	WebSocketResponseObserver                bool                         `json:"websocket_response_observer"`
-	CompactionProvider                       bool                         `json:"compaction_provider,omitempty"`
-	ThinkingApplier                          bool                         `json:"thinking_applier"`
-	UsagePlugin                              bool                         `json:"usage_plugin"`
-	CommandLinePlugin                        bool                         `json:"command_line_plugin"`
-	ManagementAPI                            bool                         `json:"management_api"`
-	QuotaProvider                            bool                         `json:"quota_provider"`
+	ModelRegistrar                                            bool                         `json:"model_registrar"`
+	ModelProvider                                             bool                         `json:"model_provider"`
+	AuthProvider                                              bool                         `json:"auth_provider"`
+	FrontendAuthProvider                                      bool                         `json:"frontend_auth_provider"`
+	FrontendAuthProviderExclusive                             bool                         `json:"frontend_auth_provider_exclusive"`
+	FrontendAuthProviderOmitBody                              bool                         `json:"frontend_auth_provider_omit_body,omitempty"`
+	FrontendAuthOmitBody                                      bool                         `json:"frontend_auth_omit_body,omitempty"`
+	Scheduler                                                 bool                         `json:"scheduler"`
+	SchedulerAcrossPriorities                                 bool                         `json:"scheduler_across_priorities,omitempty"`
+	SchedulerPickCancel                                       bool                         `json:"scheduler_pick_cancel,omitempty"`
+	SchedulerContinuity                                       bool                         `json:"scheduler_continuity,omitempty"`
+	SessionBindingAdvisor                                     bool                         `json:"session_binding_advisor,omitempty"`
+	SessionBindingOutcomeObserver                             bool                         `json:"session_binding_outcome_observer,omitempty"`
+	SessionBindingRestorer                                    bool                         `json:"session_binding_restorer,omitempty"`
+	ModelRouter                                               bool                         `json:"model_router"`
+	Executor                                                  bool                         `json:"executor"`
+	ExecutorModelScope                                        pluginapi.ExecutorModelScope `json:"executor_model_scope"`
+	ExecutorAuthProviders                                     []string                     `json:"executor_auth_providers,omitempty"`
+	ExecutorInputFormats                                      []string                     `json:"executor_input_formats,omitempty"`
+	ExecutorOutputFormats                                     []string                     `json:"executor_output_formats,omitempty"`
+	ExecutorSupportsAntigravityCrossAccountSignatureScrubbing bool                         `json:"executor_supports_antigravity_cross_account_signature_scrubbing,omitempty"`
+	ExecutorReportsAntigravityBusinessAttempt                 bool                         `json:"executor_reports_antigravity_business_attempt,omitempty"`
+	RequestTranslator                                         bool                         `json:"request_translator"`
+	RequestNormalizer                                         bool                         `json:"request_normalizer"`
+	RequestInterceptor                                        bool                         `json:"request_interceptor"`
+	RequestInterceptorOmitBodyBefore                          bool                         `json:"request_interceptor_omit_body_before,omitempty"`
+	RequestInterceptorOmitBodyAfter                           bool                         `json:"request_interceptor_omit_body_after,omitempty"`
+	RequestBodyPatcherBefore                                  bool                         `json:"request_body_patcher_before,omitempty"`
+	RequestBodyPatcherAfter                                   bool                         `json:"request_body_patcher_after,omitempty"`
+	RequestInterceptorPatchBodyBefore                         bool                         `json:"request_interceptor_patch_body_before,omitempty"`
+	RequestInterceptorPatchBodyAfter                          bool                         `json:"request_interceptor_patch_body_after,omitempty"`
+	RequestLifecyclePlugin                                    bool                         `json:"request_lifecycle_plugin"`
+	ResponseTranslator                                        bool                         `json:"response_translator"`
+	ResponseBeforeTranslator                                  bool                         `json:"response_before_translator"`
+	ResponseAfterTranslator                                   bool                         `json:"response_after_translator"`
+	ResponseInterceptor                                       bool                         `json:"response_interceptor"`
+	ResponseInterceptorOmitRequestBodies                      bool                         `json:"response_interceptor_omit_request_bodies,omitempty"`
+	StreamChunkInterceptor                                    bool                         `json:"response_stream_interceptor"`
+	StreamChunkOmitRequestBodiesOnHeaderInit                  bool                         `json:"stream_chunk_omit_request_bodies_on_header_init,omitempty"`
+	WebSocketResponseObserver                                 bool                         `json:"websocket_response_observer"`
+	CompactionProvider                                        bool                         `json:"compaction_provider,omitempty"`
+	ThinkingApplier                                           bool                         `json:"thinking_applier"`
+	UsagePlugin                                               bool                         `json:"usage_plugin"`
+	CommandLinePlugin                                         bool                         `json:"command_line_plugin"`
+	ManagementAPI                                             bool                         `json:"management_api"`
+	QuotaProvider                                             bool                         `json:"quota_provider"`
 }
 
 type rpcAuthProviderEntry struct {
@@ -302,29 +304,57 @@ func schedulerWantsPickCancel(caps pluginapi.Capabilities) bool {
 	return false
 }
 
+func executorSupportsAntigravityCrossAccountSignatureScrubbing(caps pluginapi.Capabilities) bool {
+	if caps.Executor == nil {
+		return false
+	}
+	if caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing {
+		return true
+	}
+	if opt, ok := caps.Executor.(interface{ SupportsAntigravityCrossAccountSignatureScrubbing() bool }); ok && opt != nil {
+		return opt.SupportsAntigravityCrossAccountSignatureScrubbing()
+	}
+	return false
+}
+
+func executorReportsAntigravityBusinessAttempt(caps pluginapi.Capabilities) bool {
+	if caps.Executor == nil {
+		return false
+	}
+	if caps.ExecutorReportsAntigravityBusinessAttempt {
+		return true
+	}
+	if opt, ok := caps.Executor.(interface{ ReportsAntigravityBusinessAttempt() bool }); ok && opt != nil {
+		return opt.ReportsAntigravityBusinessAttempt()
+	}
+	return false
+}
+
 func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 	caps := plugin.Capabilities
 	return rpcCapabilities{
-		ModelRegistrar:                           caps.ModelRegistrar != nil,
-		ModelProvider:                            caps.ModelProvider != nil,
-		AuthProvider:                             hasAuthProviderCap(caps),
-		FrontendAuthProvider:                     caps.FrontendAuthProvider != nil,
-		FrontendAuthProviderExclusive:            caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,
-		FrontendAuthProviderOmitBody:             frontendAuthProviderWantsOmitBody(caps),
-		FrontendAuthOmitBody:                     frontendAuthProviderWantsOmitBody(caps),
-		Scheduler:                                caps.Scheduler != nil,
-		SchedulerAcrossPriorities:                schedulerWantsAcrossPriorities(caps),
-		SchedulerPickCancel:                      schedulerWantsPickCancel(caps),
-		SchedulerContinuity:                      caps.SchedulerContinuity != nil,
-		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
-		SessionBindingOutcomeObserver:            caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
-		SessionBindingRestorer:                   caps.SessionBindingRestorer != nil,
-		ModelRouter:                              caps.ModelRouter != nil,
-		Executor:                                 caps.Executor != nil,
-		ExecutorModelScope:                       normalizedExecutorModelScope(caps),
-		ExecutorAuthProviders:                    append([]string(nil), caps.ExecutorAuthProviders...),
-		ExecutorInputFormats:                     append([]string(nil), caps.ExecutorInputFormats...),
-		ExecutorOutputFormats:                    append([]string(nil), caps.ExecutorOutputFormats...),
+		ModelRegistrar:                caps.ModelRegistrar != nil,
+		ModelProvider:                 caps.ModelProvider != nil,
+		AuthProvider:                  hasAuthProviderCap(caps),
+		FrontendAuthProvider:          caps.FrontendAuthProvider != nil,
+		FrontendAuthProviderExclusive: caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,
+		FrontendAuthProviderOmitBody:  frontendAuthProviderWantsOmitBody(caps),
+		FrontendAuthOmitBody:          frontendAuthProviderWantsOmitBody(caps),
+		Scheduler:                     caps.Scheduler != nil,
+		SchedulerAcrossPriorities:     schedulerWantsAcrossPriorities(caps),
+		SchedulerPickCancel:           schedulerWantsPickCancel(caps),
+		SchedulerContinuity:           caps.SchedulerContinuity != nil,
+		SessionBindingAdvisor:         caps.SessionBindingAdvisor != nil,
+		SessionBindingOutcomeObserver: caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
+		SessionBindingRestorer:        caps.SessionBindingRestorer != nil,
+		ModelRouter:                   caps.ModelRouter != nil,
+		Executor:                      caps.Executor != nil,
+		ExecutorModelScope:            normalizedExecutorModelScope(caps),
+		ExecutorAuthProviders:         append([]string(nil), caps.ExecutorAuthProviders...),
+		ExecutorInputFormats:          append([]string(nil), caps.ExecutorInputFormats...),
+		ExecutorOutputFormats:         append([]string(nil), caps.ExecutorOutputFormats...),
+		ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: executorSupportsAntigravityCrossAccountSignatureScrubbing(caps),
+		ExecutorReportsAntigravityBusinessAttempt:                 executorReportsAntigravityBusinessAttempt(caps),
 		RequestTranslator:                        caps.RequestTranslator != nil,
 		RequestNormalizer:                        caps.RequestNormalizer != nil,
 		RequestInterceptor:                       caps.RequestInterceptor != nil,

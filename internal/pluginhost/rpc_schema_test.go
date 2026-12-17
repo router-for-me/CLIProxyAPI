@@ -1240,3 +1240,164 @@ func TestRPCRequestBodyPatchRawCABIAndSchemaVersionGate(t *testing.T) {
 		t.Fatalf("schema v7 kept patch capability: %+v", pluginV7.Capabilities)
 	}
 }
+
+type antigravityCapableFakeExecutor struct {
+	*fakeExecutor
+	scrubbing       bool
+	businessAttempt bool
+}
+
+func (e antigravityCapableFakeExecutor) SupportsAntigravityCrossAccountSignatureScrubbing() bool {
+	return e.scrubbing
+}
+
+func (e antigravityCapableFakeExecutor) ReportsAntigravityBusinessAttempt() bool {
+	return e.businessAttempt
+}
+
+func TestRPCCapabilitiesAntigravityExecutorFlags(t *testing.T) {
+	t.Run("defaults false and omitted", func(t *testing.T) {
+		plugin := pluginapi.Plugin{
+			Capabilities: pluginapi.Capabilities{
+				Executor: &fakeExecutor{identifier: "antigravity"},
+			},
+		}
+		caps := rpcCapabilitiesFromPlugin(plugin)
+		if caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing || caps.ExecutorReportsAntigravityBusinessAttempt {
+			t.Fatalf("default antigravity flags = scrubbing:%v businessAttempt:%v, want both false",
+				caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing, caps.ExecutorReportsAntigravityBusinessAttempt)
+		}
+		raw, errMarshal := json.Marshal(caps)
+		if errMarshal != nil {
+			t.Fatalf("Marshal() error = %v", errMarshal)
+		}
+		var decoded map[string]any
+		if errUnmarshal := json.Unmarshal(raw, &decoded); errUnmarshal != nil {
+			t.Fatalf("Unmarshal() error = %v", errUnmarshal)
+		}
+		if _, exists := decoded["executor_supports_antigravity_cross_account_signature_scrubbing"]; exists {
+			t.Fatalf("unexpected scrubbing key in default JSON: %s", raw)
+		}
+		if _, exists := decoded["executor_reports_antigravity_business_attempt"]; exists {
+			t.Fatalf("unexpected business attempt key in default JSON: %s", raw)
+		}
+	})
+
+	t.Run("struct fields and method hooks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			caps           pluginapi.Capabilities
+			wantScrubbing  bool
+			wantBizAttempt bool
+		}{
+			{
+				name: "struct fields",
+				caps: pluginapi.Capabilities{
+					Executor: &fakeExecutor{identifier: "antigravity"},
+					ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: true,
+					ExecutorReportsAntigravityBusinessAttempt:                 true,
+				},
+				wantScrubbing:  true,
+				wantBizAttempt: true,
+			},
+			{
+				name: "method hooks",
+				caps: pluginapi.Capabilities{
+					Executor: antigravityCapableFakeExecutor{
+						fakeExecutor:    &fakeExecutor{identifier: "antigravity"},
+						scrubbing:       true,
+						businessAttempt: true,
+					},
+				},
+				wantScrubbing:  true,
+				wantBizAttempt: true,
+			},
+			{
+				name: "nil executor forces false",
+				caps: pluginapi.Capabilities{
+					ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: true,
+					ExecutorReportsAntigravityBusinessAttempt:                 true,
+				},
+				wantScrubbing:  false,
+				wantBizAttempt: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				caps := rpcCapabilitiesFromPlugin(pluginapi.Plugin{Capabilities: tc.caps})
+				if caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing != tc.wantScrubbing {
+					t.Fatalf("scrubbing = %v, want %v", caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing, tc.wantScrubbing)
+				}
+				if caps.ExecutorReportsAntigravityBusinessAttempt != tc.wantBizAttempt {
+					t.Fatalf("businessAttempt = %v, want %v", caps.ExecutorReportsAntigravityBusinessAttempt, tc.wantBizAttempt)
+				}
+				if tc.wantScrubbing && tc.wantBizAttempt {
+					raw, errMarshal := json.Marshal(caps)
+					if errMarshal != nil {
+						t.Fatalf("Marshal() error = %v", errMarshal)
+					}
+					var decoded map[string]any
+					if errUnmarshal := json.Unmarshal(raw, &decoded); errUnmarshal != nil {
+						t.Fatalf("Unmarshal() error = %v", errUnmarshal)
+					}
+					if decoded["executor_supports_antigravity_cross_account_signature_scrubbing"] != true {
+						t.Fatalf("scrubbing json = %#v, want true", decoded["executor_supports_antigravity_cross_account_signature_scrubbing"])
+					}
+					if decoded["executor_reports_antigravity_business_attempt"] != true {
+						t.Fatalf("business attempt json = %#v, want true", decoded["executor_reports_antigravity_business_attempt"])
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestRegisterRPCPluginAntigravityExecutorCapabilities(t *testing.T) {
+	for _, method := range []string{pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure} {
+		t.Run(method, func(t *testing.T) {
+			for _, tc := range []struct {
+				name           string
+				capsJSON       string
+				wantScrubbing  bool
+				wantBizAttempt bool
+			}{
+				{
+					name:           "omitted defaults false",
+					capsJSON:       `{"executor":true,"executor_input_formats":["gemini"],"executor_output_formats":["gemini"]}`,
+					wantScrubbing:  false,
+					wantBizAttempt: false,
+				},
+				{
+					name:           "both true",
+					capsJSON:       `{"executor":true,"executor_input_formats":["gemini"],"executor_output_formats":["gemini"],"executor_supports_antigravity_cross_account_signature_scrubbing":true,"executor_reports_antigravity_business_attempt":true}`,
+					wantScrubbing:  true,
+					wantBizAttempt: true,
+				},
+				{
+					name:           "ignored when executor false",
+					capsJSON:       `{"executor":false,"executor_supports_antigravity_cross_account_signature_scrubbing":true,"executor_reports_antigravity_business_attempt":true}`,
+					wantScrubbing:  false,
+					wantBizAttempt: false,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					client := &lifecycleTestClient{call: func(_ context.Context, callMethod string, _ []byte) ([]byte, error) {
+						if callMethod == method {
+							return []byte(`{"ok":true,"result":{"schema_version":16,"metadata":{"Name":"agy","Version":"1.0.0","Author":"test","GitHubRepository":"https://github.com/router-for-me/CLIProxyAPI"},"capabilities":` + tc.capsJSON + `}}`), nil
+						}
+						return marshalRPCResult(rpcEmptyResponse{})
+					}}
+					registered, errReg := registerRPCPlugin(context.Background(), nil, "agy", client, method, nil)
+					if errReg != nil {
+						t.Fatalf("registerRPCPlugin(%s) error = %v", method, errReg)
+					}
+					if registered.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing != tc.wantScrubbing {
+						t.Fatalf("scrubbing = %v, want %v", registered.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing, tc.wantScrubbing)
+					}
+					if registered.Capabilities.ExecutorReportsAntigravityBusinessAttempt != tc.wantBizAttempt {
+						t.Fatalf("businessAttempt = %v, want %v", registered.Capabilities.ExecutorReportsAntigravityBusinessAttempt, tc.wantBizAttempt)
+					}
+				})
+			}
+		})
+	}
+}
