@@ -3806,8 +3806,8 @@ func isGuardianRequest(headers http.Header) bool {
 }
 
 // isAuxiliaryMemorySubagent reports whether an auxiliary memory/memgen request
-// carries a distinct parent session fallback rather than a same-session
-// prompt_cache_key -> conversation alias fallback.
+// carries a distinct parent session fallback rather than a same-session alias
+// (prompt_cache_key -> conversation or message-hash continuation).
 func isAuxiliaryMemorySubagent(headers http.Header, primaryID, fallbackID string) bool {
 	if !isAuxiliaryMemoryRequest(headers) {
 		return false
@@ -3816,6 +3816,9 @@ func isAuxiliaryMemorySubagent(headers http.Header, primaryID, fallbackID string
 		return false
 	}
 	if strings.HasPrefix(primaryID, "pck:") && strings.HasPrefix(fallbackID, "conv:") {
+		return false
+	}
+	if strings.HasPrefix(primaryID, "msg:") && strings.HasPrefix(fallbackID, "msg:") {
 		return false
 	}
 	return true
@@ -3832,8 +3835,11 @@ func isAuxiliaryMemoryRequest(headers http.Header) bool {
 		if strings.EqualFold(key, "X-OpenAI-Memgen-Request") && strings.EqualFold(strings.TrimSpace(values[0]), "true") {
 			return true
 		}
-		if strings.EqualFold(key, "X-Openai-Subagent") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(values[0])), "memory") {
-			return true
+		if strings.EqualFold(key, "X-Openai-Subagent") {
+			subagent := strings.ToLower(strings.TrimSpace(values[0]))
+			if subagent == "memory" || strings.HasPrefix(subagent, "memory_") {
+				return true
+			}
 		}
 	}
 	return false

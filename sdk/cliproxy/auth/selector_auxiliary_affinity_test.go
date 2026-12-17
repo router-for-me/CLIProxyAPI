@@ -23,6 +23,7 @@ func TestIsAuxiliaryMemoryRequest(t *testing.T) {
 		{name: "collab_subagent", headers: http.Header{"X-Openai-Subagent": []string{"collab_spawn"}}, want: false},
 		{name: "memory_exact", headers: http.Header{"X-Openai-Subagent": []string{"memory"}}, want: true},
 		{name: "memory_consolidation_mixed_case", headers: http.Header{"x-openai-subagent": []string{"  MeMoRy_Consolidation  "}}, want: true},
+		{name: "memory_unrelated_prefix", headers: http.Header{"X-Openai-Subagent": []string{"memorylane"}}, want: false},
 		{name: "memgen_true", headers: http.Header{"X-OpenAI-Memgen-Request": []string{"true"}}, want: true},
 		{name: "memgen_upper_whitespace", headers: http.Header{"x-openai-memgen-request": []string{" TRUE "}}, want: true},
 		{name: "memgen_false", headers: http.Header{"X-OpenAI-Memgen-Request": []string{"false"}}, want: false},
@@ -166,5 +167,55 @@ func TestSessionAffinityAuxiliaryPreservesSameSessionConversationAlias(t *testin
 	secondPick, err := selector.Pick(context.Background(), "codex", "gpt-6.1-terra", secondOpts, []*Auth{authA, authB})
 	if err != nil || secondPick == nil || secondPick.ID != firstPick.ID {
 		t.Fatalf("second auxiliary pick = (%v, %v), want %s", secondPick, err, firstPick.ID)
+	}
+}
+
+func TestSessionAffinityAuxiliaryPreservesMessageHashContinuation(t *testing.T) {
+	t.Parallel()
+
+	disabled := false
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:         &RoundRobinSelector{},
+		TTL:              time.Minute,
+		SubagentAffinity: &disabled,
+	})
+	t.Cleanup(selector.Stop)
+
+	authA := &Auth{ID: "auth-a", Provider: "codex"}
+	authB := &Auth{ID: "auth-b", Provider: "codex"}
+
+	// First turn of an auxiliary SDK request without explicit session headers or
+	// caller scope has only system+user messages (msg:<short>).
+	firstOpts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-OpenAI-Memgen-Request": []string{"true"},
+		},
+		OriginalRequest: []byte(`{"messages":[{"role":"system","content":"You summarize memory."},{"role":"user","content":"turn one memory batch"}]}`),
+		Metadata:        map[string]any{},
+	}
+	firstPick, err := selector.Pick(context.Background(), "codex", "gpt-6.1-terra", firstOpts, []*Auth{authA, authB})
+	if err != nil || firstPick == nil {
+		t.Fatalf("first auxiliary msg-hash pick = (%v, %v), want non-nil auth", firstPick, err)
+	}
+
+	// Second turn appends the first assistant reply, so extractMessageHashIDs
+	// produces primary=msg:<full> and fallback=msg:<short> (distinct msg: IDs).
+	// It must hit the fallback binding and stay pinned to the worker's credential
+	// instead of cold-selecting under round-robin.
+	secondPayload := []byte(`{"messages":[{"role":"system","content":"You summarize memory."},{"role":"user","content":"turn one memory batch"},{"role":"assistant","content":"ack"},{"role":"user","content":"turn two follow-up"}]}`)
+	primaryID, fallbackID := extractMessageHashIDs(secondPayload)
+	if primaryID == "" || fallbackID == "" || primaryID == fallbackID {
+		t.Fatalf("expected distinct msg: primary/fallback IDs, got primary=%q fallback=%q", primaryID, fallbackID)
+	}
+	secondOpts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-OpenAI-Memgen-Request": []string{"true"},
+		},
+		OriginalRequest: secondPayload,
+		Metadata:        map[string]any{},
+	}
+	secondPick, err := selector.Pick(context.Background(), "codex", "gpt-6.1-terra", secondOpts, []*Auth{authA, authB})
+	if err != nil || secondPick == nil || secondPick.ID != firstPick.ID {
+		t.Fatalf("second auxiliary msg-hash pick = (%v, %v), want %s", secondPick, err, firstPick.ID)
 	}
 }
