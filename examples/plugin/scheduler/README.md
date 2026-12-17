@@ -1,5 +1,7 @@
 # Scheduler Plugin
 
+The default build exports both native ABI 1 and 2. New hosts select binary metadata and raw segments. Use `MODE=v2` only after upgrading all hosts. Build from `examples/plugin`; see the [build guide](../README.md).
+
 This plugin demonstrates the CLIProxyAPI C ABI scheduler capability from Go.
 
 It implements:

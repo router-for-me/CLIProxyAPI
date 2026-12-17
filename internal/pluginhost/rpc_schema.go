@@ -80,6 +80,7 @@ type rpcIdentifierResponse struct {
 }
 
 type rpcExecutorStreamResponse struct {
+	async             bool
 	Headers           http.Header                     `json:"headers,omitempty"`
 	Chunks            []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
 	Attribution       *pluginapi.UsageAttribution     `json:"attribution,omitempty"`

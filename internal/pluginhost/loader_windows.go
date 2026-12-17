@@ -4,12 +4,15 @@ package pluginhost
 
 import (
 	"context"
+
 	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2/native"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"golang.org/x/sys/windows"
@@ -56,6 +59,7 @@ var (
 type dynamicLibraryLoader struct{}
 
 type dynamicLibraryClient struct {
+	binary   *native.Client
 	dll      *syscall.DLL
 	tempPath string
 	digest   string
@@ -92,6 +96,9 @@ func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, err
 		if errLoad != nil {
 			return nil, errLoad
 		}
+	}
+	if p, errV2 := dll.FindProc("cliproxy_plugin_init_v2"); errV2 == nil {
+		return (&dynamicLibraryClient{dll: dll, tempPath: loadPath, digest: digest, host: host, pluginID: file.ID, instance: &hostCallbackInstance{}}).openBinary(unsafe.Pointer(p.Addr()))
 	}
 	proc, errProc := dll.FindProc("cliproxy_plugin_init")
 	if errProc != nil {
@@ -233,6 +240,10 @@ func (c *dynamicLibraryClient) close() {
 	if c.host != nil {
 		c.host.closeHostHTTPCallbackInstance(c.pluginID, c.instance)
 		c.host = nil
+	}
+	if c.binary != nil {
+		c.binary.Close()
+		return
 	}
 	if c.api.shutdown != 0 {
 		_, _, _ = syscall.SyscallN(c.api.shutdown)

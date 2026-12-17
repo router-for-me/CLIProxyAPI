@@ -313,6 +313,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 
 func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, method string, request rpcLifecycleRequest) (rpcRegistration, bool, error) {
 	var zero rpcRegistration
+	if b, ok := asBinary(client); ok {
+		return callBinary[rpcRegistration](ctx, b, method, request)
+	}
 	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
 	if errMarshal != nil {
 		return zero, false, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
@@ -337,6 +340,10 @@ func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, m
 
 func callPlugin[T any](ctx context.Context, client pluginClient, method string, request any) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, request)
+		return v, err
+	}
 	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
 	if errMarshal != nil {
 		return zero, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
@@ -346,6 +353,10 @@ func callPlugin[T any](ctx context.Context, client pluginClient, method string, 
 
 func callPluginRaw[T any](ctx context.Context, client pluginClient, method string, rawRequest []byte) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, rpcPatchInput{Body: rawRequest})
+		return v, err
+	}
 	rawResp, errCall := client.Call(ctx, method, rawRequest)
 	if errCall != nil {
 		return zero, errCall
