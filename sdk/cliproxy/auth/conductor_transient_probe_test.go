@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"testing"
@@ -79,10 +80,17 @@ func TestSingleCodexTransientProbeAdmissionAndBackoff(t *testing.T) {
 	}
 	winner := <-admitted
 	report(winner, http.StatusServiceUnavailable, nil)
-	inFlightScopeFromContext(winner).end()
 	if state.transientProbeDelay != 20*time.Second {
 		t.Fatalf("second delay = %v", state.transientProbeDelay)
 	}
+	if err := m.claimTransientProbe(winner, credential, model, cliproxyexecutor.Options{}); err == nil {
+		t.Fatal("retry admitted before the new backoff elapsed")
+	}
+	expire()
+	if err := m.claimTransientProbe(winner, credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("the same request could not claim a later probe: %v", err)
+	}
+	inFlightScopeFromContext(winner).end()
 	expire()
 	cancelled, cancelledScope := newRequest()
 	if err := m.claimTransientProbe(cancelled, credential, model, cliproxyexecutor.Options{}); err != nil {
@@ -141,7 +149,7 @@ func TestSingleCodexTransientProbeThroughPlugin(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
 	m.SetRetryConfig(0, 0, 0)
-	executor := newInFlightFailThenBlockExecutor("codex")
+	executor := &probeCountExecutor{inFlightFailThenBlockExecutor: newInFlightFailThenBlockExecutor("codex")}
 	m.RegisterExecutor(executor)
 	const authID = "single-probe-plugin-test"
 	const model = "gpt-6.2"
@@ -182,10 +190,58 @@ func TestSingleCodexTransientProbeThroughPlugin(t *testing.T) {
 	state.nonAuthNonCapacityCooldownUntil = past
 	m.mu.Unlock()
 
+	if _, err := m.ExecuteCount(context.Background(), []string{"codex"}, request, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("count after the cooldown did not reach the executor: %v", err)
+	}
+	if state.transientProbeDelay != transientProbeInitialDelay || state.transientProbeOwner != nil {
+		t.Fatal("count modified the pending probe")
+	}
+	executor.countErr = errors.New("tokenizer failed")
+	if _, err := m.ExecuteCount(context.Background(), []string{"codex"}, request, cliproxyexecutor.Options{}); !errors.Is(err, executor.countErr) {
+		t.Fatalf("count returned %v, want the local tokenizer error", err)
+	}
+	if state.transientProbeDelay != transientProbeInitialDelay || state.transientProbeOwner != nil {
+		t.Fatal("failed local count modified the pending probe")
+	}
+
 	if err := run(); err != nil || executor.calls.Load() != 2 {
 		t.Fatalf("probe did not pass the plugin, calls = %d, err = %v", executor.calls.Load(), err)
 	}
 	if err := run(); err != nil || executor.calls.Load() != 3 {
 		t.Fatalf("normal execution did not resume, calls = %d, err = %v", executor.calls.Load(), err)
+	}
+}
+
+type probeCountExecutor struct {
+	*inFlightFailThenBlockExecutor
+	countErr error
+}
+
+func (e *probeCountExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, e.countErr
+}
+
+func TestSingleCodexTransientProbeHonorsCoolingReload(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	const model = "gpt-6.2"
+	owner := m.beginInFlight("")
+	defer owner.end()
+	credential := &Auth{ID: "codex", Provider: "codex", Status: StatusActive}
+	state := ensureModelState(credential, model)
+	state.transientProbeDelay = transientProbeInitialDelay
+	state.transientProbeOwner = owner
+	state.NextRetryAfter = time.Now().Add(time.Second)
+	state.Unavailable = true
+	m.auths[credential.ID] = credential
+
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true, DisableCooling: true})
+	for range 2 {
+		scope := m.beginInFlight("")
+		defer scope.end()
+		ctx := contextWithInFlightScope(context.Background(), scope)
+		if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
+			t.Fatalf("probe gate still enabled after disabling cooling: %v", err)
+		}
 	}
 }

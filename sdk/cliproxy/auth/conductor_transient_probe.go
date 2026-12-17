@@ -45,6 +45,7 @@ func (p CredentialResultPolicy) qualifiesForTransientProbe(ctx context.Context, 
 
 func (s *ModelState) scheduleTransientProbe(now time.Time) time.Time {
 	s.transientProbeDelay = min(transientProbeMaxDelay, max(transientProbeInitialDelay, 2*s.transientProbeDelay))
+	s.transientProbeOwner = nil
 	return now.Add(s.transientProbeDelay)
 }
 
@@ -78,7 +79,7 @@ func (m *Manager) presentTransientProbeCandidate(req *pluginapi.SchedulerPickReq
 // claimTransientProbe serializes recovery admissions after normal selection,
 // including races where several requests were selected from the same snapshot.
 func (m *Manager) claimTransientProbe(ctx context.Context, selected *Auth, model string, opts cliproxyexecutor.Options) error {
-	if selected == nil || !m.singleCodexTransientProbeEnabled() {
+	if selected == nil || isCountTokensOperationMetadata(opts.Metadata) || !m.singleCodexTransientProbeEnabled() {
 		return nil
 	}
 	m.mu.Lock()
@@ -87,7 +88,7 @@ func (m *Manager) claimTransientProbe(ctx context.Context, selected *Auth, model
 		return nil
 	}
 	auth := m.auths[selected.ID]
-	if auth == nil {
+	if auth == nil || m.cooldownDisabledForAuth(auth) {
 		return nil
 	}
 	model = m.selectionModelForAuth(auth, model)
@@ -97,7 +98,7 @@ func (m *Manager) claimTransientProbe(ctx context.Context, selected *Auth, model
 	}
 	now := time.Now()
 	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, now, opts.Headers); blocked ||
-		isCountTokensOperationMetadata(opts.Metadata) || (state.transientProbeOwner != nil && !state.transientProbeOwner.ended.Load()) {
+		(state.transientProbeOwner != nil && !state.transientProbeOwner.ended.Load()) {
 		return &Error{Code: "auth_unavailable", Message: "Codex recovery probe pending", HTTPStatus: http.StatusServiceUnavailable}
 	}
 	scope := inFlightScopeFromContext(ctx)

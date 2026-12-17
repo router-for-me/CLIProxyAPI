@@ -2531,7 +2531,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	hadAccountRetry := auth.credentialRetryAfter.After(now)
 	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
 	probeFailure := policy.qualifiesForTransientProbe(ctx, result, responseHeaders)
-	probePending := policy.singleCodexTransientProbe && modelState != nil && modelState.transientProbeDelay > 0
+	probePending := policy.singleCodexTransientProbe && !policy.DisableCooling && modelState != nil && modelState.transientProbeDelay > 0
+	// Local token counting cannot determine whether inference has recovered.
+	if probePending && isCountTokensResult(result) && !result.CredentialScope &&
+		statusCodeFromResult(result.Error) == 0 && !isForceCooldownError(result.Error) &&
+		result.RetryAfter == nil && responseHeaders.Get("Retry-After") == "" {
+		return effect
+	}
 	probeOwner := inFlightScopeFromContext(ctx)
 	isProbeResult := probePending && probeOwner != nil && modelState.transientProbeOwner == probeOwner
 	if probeFailure && probePending && !isProbeResult {
