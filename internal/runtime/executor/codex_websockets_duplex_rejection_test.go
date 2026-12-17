@@ -132,6 +132,9 @@ func TestCodexDuplexRejectedCreateMetadata(t *testing.T) {
 				}
 				if kind == "response.failed" {
 					failed = true
+					if !activeFailure && (chunk.NativeKeyUsage == nil || !*chunk.NativeKeyUsage) {
+						t.Error("rejected create lost its native key attribution")
+					}
 					if ambiguous {
 						continue
 					}

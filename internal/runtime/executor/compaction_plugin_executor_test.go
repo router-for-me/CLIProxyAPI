@@ -925,6 +925,9 @@ func testDuplexExpandRejection(t *testing.T, initialNative bool) {
 			if chunk.Err != nil {
 				t.Fatalf("duplex stream emitted fatal chunk.Err: %v", chunk.Err)
 			}
+			if ojson.GetBytes(chunk.Payload, "type").String() == "error" && (chunk.NativeKeyUsage == nil || *chunk.NativeKeyUsage == initialNative) {
+				t.Error("local rejection lost the follow-up turn's native key attribution")
+			}
 			return chunk.Payload
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for duplex event")

@@ -61,6 +61,14 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		}
 		return coreusage.WithIsNativeKey(base, *native)
 	}
+	// Chunks leave the executor. Keep their attribution independent of retained turn settings.
+	frame := func(payload []byte, native *bool) cliproxyexecutor.StreamChunk {
+		chunk := cliproxyexecutor.StreamChunk{Payload: payload}
+		if native != nil {
+			chunk.NativeKeyUsage = new(*native)
+		}
+		return chunk
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	// This first frame was successfully written by ExecuteStream before handoff.
 	log.Infof("codex websockets: request forwarded session=%s auth=%s url=%s event=response.create", sess.sessionID, auth.ID, initial.wsURL)
@@ -186,6 +194,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			cancel()
 		}
 		fail := func(err error) { failWithClassification(err, false) }
+		// Local replies belong to the input being processed by this writer.
+		var writerNative *bool
 		emitDuplexError := func(status int, errType, code, param, message, eventID string) bool {
 			errBody := map[string]string{
 				"type":    errType,
@@ -208,7 +218,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			// Reader cleanup joins this writer before closing out. Cancellation must
 			// also release a local error blocked behind a disconnected downstream.
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: payload}:
+			case out <- frame(payload, writerNative):
 				consumedPayload = nil
 				return true
 			case <-streamCtx.Done():
@@ -258,6 +268,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return nil, false, false
 				}
 			}
+			writerNative = native
 			return native, true, true
 		}
 		finalBeforeHeaders := func(current, intercepted http.Header, clear []string) http.Header {
@@ -322,7 +333,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				"error": map[string]string{"type": "invalid_request_error", "message": msg},
 			})
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: payload}:
+			case out <- frame(payload, writerNative):
 				consumedPayload = nil
 				return true
 			case <-streamCtx.Done():
@@ -584,7 +595,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				for idx, chunk := range chunks {
 					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
+					case out <- frame(chunk, native):
 						if idx == 0 {
 							metadataMu.Lock()
 							localCompactionDeliveredAny = true
@@ -708,6 +719,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				payload := message.Payload
 				consumedPayload = payload
+				writerNative = nil
 				if !json.Valid(payload) {
 					if !reject("invalid websocket request JSON") {
 						return
@@ -1098,9 +1110,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					waitingParent = parent
 				}
 				metadataMu.Unlock()
-				observe(turnUsageContext(responseCtx, steerNative))
+				if steerNative == nil {
+					steerNative = current.nativeKeyUsage
+				}
+				observe(turnUsageContext(ctx, steerNative))
 				wakeWriter()
-				if !send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+				if !send(frame(payload, steerNative)) {
 					return
 				}
 				continue
@@ -1122,7 +1137,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// this already-started stream on another credential.
 					observe(responseCtx)
 					reporter.PublishFailure(ctx, credentialErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
+					chunk := frame(payload, current.nativeKeyUsage)
+					chunk.PairedTerminalError = true
+					if send(chunk) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
 					return
@@ -1162,7 +1179,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// guessing a scope, replaying input, or cooling the credential.
 					connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("cannot associate websocket failure with a response or pending create")}
 					reporter.PublishFailure(ctx, connectionErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+					if send(frame(payload, current.nativeKeyUsage)) {
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 					}
 					return
@@ -1247,7 +1264,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					e.duplexStateObserver("terminal_pending", false)
 				}
 			}
-			if !send(cliproxyexecutor.StreamChunk{Payload: helps.EnsureResponsesUsageDetails(payload), Incomplete: eventType == "response.incomplete"}) {
+			chunk := frame(helps.EnsureResponsesUsageDetails(payload), eventPrepared.nativeKeyUsage)
+			chunk.Incomplete = eventType == "response.incomplete"
+			if !send(chunk) {
 				return
 			}
 			if isCodexTerminalEventType(eventType) {
