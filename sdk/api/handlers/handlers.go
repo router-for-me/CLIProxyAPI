@@ -201,7 +201,9 @@ func buildErrorResponseBodyWithError(status int, errText string, err error, forc
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) {
+		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) ||
+			clienterror.IsCloudflareSignatureBlock(status, err) || clienterror.IsCloudflareSignatureBlockText(errText) ||
+			(authErr != nil && clienterror.IsCloudflareSignatureBlockText(authErr.Message)) {
 			code = "unauthorized_client"
 		} else {
 			code = "insufficient_quota"
