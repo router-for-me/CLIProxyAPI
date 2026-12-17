@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build cgo && !windows
 
 #include "bridge.h"
 extern int32_t cpaGoV2Call(uint64_t, uint32_t, void*, void*, uint64_t);

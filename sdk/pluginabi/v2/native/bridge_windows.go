@@ -1,4 +1,4 @@
-//go:build windows && !cgo
+//go:build windows
 
 package native
 
@@ -17,6 +17,9 @@ var callThunk = syscall.NewCallback(func(id, method, input, reply, t uintptr) ui
 	return uintptr(dispatch(uint64(id), uint32(method), unsafe.Pointer(input), unsafe.Pointer(reply), uint64(t)))
 })
 var replyThunk = syscall.NewCallback(func(t, f uintptr) uintptr {
+	if t == 0 {
+		return 1
+	}
 	if current, ok := stackThreads.Load(windows.GetCurrentThreadId()); !ok || current != uint64(t) {
 		return 1
 	}
@@ -31,11 +34,20 @@ func alloc(n uintptr) unsafe.Pointer {
 func free(p unsafe.Pointer)    { _ = windows.VirtualFree(uintptr(p), 0, windows.MEM_RELEASE) }
 func callAddr() unsafe.Pointer { return unsafe.Pointer(callThunk) }
 func stopAddr() unsafe.Pointer { return unsafe.Pointer(stopThunk) }
-func onCallStack() bool        { _, ok := stackThreads.Load(windows.GetCurrentThreadId()); return ok }
+func onCallStack() bool {
+	current, ok := stackThreads.Load(windows.GetCurrentThreadId())
+	return ok && current != uint64(0)
+}
 func callInit(fn, h, p unsafe.Pointer) int32 {
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	if h != nil {
+		pins.Pin(h)
+	}
+	if p != nil {
+		pins.Pin(p)
+	}
 	rc, _, _ := syscall.SyscallN(uintptr(fn), uintptr(h), uintptr(p))
-	runtime.KeepAlive(h)
-	runtime.KeepAlive(p)
 	return int32(rc)
 }
 func callRemote(fn unsafe.Pointer, id uint64, method uint32, p unsafe.Pointer, t uint64) int32 {
