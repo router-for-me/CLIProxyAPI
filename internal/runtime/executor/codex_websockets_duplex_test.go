@@ -290,6 +290,11 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 					}
 					event := ojson.GetBytes(chunk.Payload, "type").String()
 					id := ojson.GetBytes(chunk.Payload, "response.id").String()
+					if id == "r2" || ojson.GetBytes(chunk.Payload, "steer.id").Exists() {
+						if chunk.NativeKeyUsage == nil || *chunk.NativeKeyUsage == initialNative {
+							t.Errorf("chunk %s %s did not carry refreshed usage", event, id)
+						}
+					}
 					switch {
 					case event == "response.created" && id == "r1":
 						input <- core.WebsocketInput{Payload: steer}
