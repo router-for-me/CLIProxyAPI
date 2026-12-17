@@ -230,7 +230,11 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 		}
 		plugin.Capabilities.Executor = executor
 		plugin.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing = resp.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing
-		plugin.Capabilities.ExecutorReportsAntigravityBusinessAttempt = resp.Capabilities.ExecutorReportsAntigravityBusinessAttempt
+		// ABI v2 does not yet expose a host method for host.antigravity.record_business_attempt,
+		// so keep Manager's fallback attempt tracking enabled for binary v2 plugins.
+		if !usesV2(client) {
+			plugin.Capabilities.ExecutorReportsAntigravityBusinessAttempt = resp.Capabilities.ExecutorReportsAntigravityBusinessAttempt
+		}
 	}
 	if resp.Capabilities.RequestTranslator {
 		plugin.Capabilities.RequestTranslator = adapter
@@ -851,7 +855,7 @@ func (a *rpcPluginAdapter) Authenticate(ctx context.Context, req pluginapi.Front
 }
 
 func (a *rpcPluginAdapter) Execute(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	callbackID, closeCallback := a.openHostCallbackContext(withCallbackExecutionAuthID(ctx, req.AuthID))
 	defer closeCallback()
 	return callPlugin[pluginapi.ExecutorResponse](ctx, a.client, pluginabi.MethodExecutorExecute, rpcExecutorRequest{
 		ExecutorRequest: req,
@@ -860,7 +864,7 @@ func (a *rpcPluginAdapter) Execute(ctx context.Context, req pluginapi.ExecutorRe
 }
 
 func (a *rpcPluginAdapter) CountTokens(ctx context.Context, req pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	callbackID, closeCallback := a.openHostCallbackContext(withCallbackExecutionAuthID(ctx, req.AuthID))
 	defer closeCallback()
 	return callPlugin[pluginapi.ExecutorResponse](ctx, a.client, pluginabi.MethodExecutorCountTokens, rpcExecutorRequest{
 		ExecutorRequest: req,

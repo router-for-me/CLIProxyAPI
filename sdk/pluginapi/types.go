@@ -145,7 +145,9 @@ type Capabilities struct {
 	// ownership before sending requests upstream. Defaults to false.
 	ExecutorSupportsAntigravityCrossAccountSignatureScrubbing bool
 	// ExecutorReportsAntigravityBusinessAttempt declares that Executor explicitly reports
-	// when an Antigravity attempt crosses the business upstream send boundary. Defaults to false.
+	// when an Antigravity attempt crosses the business upstream send boundary (in-process
+	// via RecordAntigravityBusinessExecutionAttempt, or over RPC via the
+	// host.antigravity.record_business_attempt callback). Defaults to false.
 	ExecutorReportsAntigravityBusinessAttempt bool
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator
@@ -1496,6 +1498,16 @@ type HostRoutingResetCooldownResponse struct {
 	AuthIndex string `json:"auth_index"`
 	// Models lists the model keys whose routing state was reset.
 	Models []string `json:"models,omitempty"`
+}
+
+// HostAntigravityBusinessAttemptRequest reports that an Antigravity plugin executor
+// crossed the business upstream send boundary for the active execution callback context.
+type HostAntigravityBusinessAttemptRequest struct {
+	// HostCallbackID identifies the active host execution callback context.
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+	// AuthID optionally confirms the credential ID bound to the active execution attempt.
+	// When omitted, the host uses the credential ID bound to HostCallbackID.
+	AuthID string `json:"auth_id,omitempty"`
 }
 
 // HTTPWireProfile configures transport-level wire representation for plugin HTTP requests.

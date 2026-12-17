@@ -5693,3 +5693,199 @@ func TestExecutorAdapterAntigravitySignedHistoryFailover(t *testing.T) {
 		})
 	}
 }
+
+func TestHostCallbackAntigravityRecordBusinessAttemptValidation(t *testing.T) {
+	host := New()
+	t.Cleanup(host.ShutdownAll)
+
+	instanceA := &hostCallbackInstance{}
+	instanceB := &hostCallbackInstance{}
+
+	execCtx := withCallbackExecutionAuthID(context.Background(), "agy-auth-1")
+	execCallbackID, closeExec := host.openCallbackContextForPluginInstance(execCtx, "agy", instanceA)
+	defer closeExec()
+
+	nonExecCallbackID, closeNonExec := host.openCallbackContextForPluginInstance(context.Background(), "agy", instanceA)
+	defer closeNonExec()
+
+	callerA := withHostCallbackIdentity(context.Background(), "agy", instanceA)
+	callerB := withHostCallbackIdentity(context.Background(), "other-plugin", instanceB)
+	callerWrongInstance := withHostCallbackIdentity(context.Background(), "agy", instanceB)
+
+	call := func(ctx context.Context, req pluginapi.HostAntigravityBusinessAttemptRequest) error {
+		raw, errMarshal := json.Marshal(req)
+		if errMarshal != nil {
+			t.Fatalf("Marshal() error = %v", errMarshal)
+		}
+		_, errCall := host.callFromPlugin(ctx, pluginabi.MethodHostAntigravityRecordBusinessAttempt, raw)
+		return errCall
+	}
+
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{}); err == nil {
+		t.Fatal("missing host_callback_id succeeded, want error")
+	}
+	if err := call(callerB, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID, AuthID: "agy-auth-1"}); err == nil {
+		t.Fatal("foreign plugin callback succeeded, want error")
+	}
+	if err := call(callerWrongInstance, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID, AuthID: "agy-auth-1"}); err == nil {
+		t.Fatal("foreign instance callback succeeded, want error")
+	}
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: nonExecCallbackID, AuthID: "agy-auth-1"}); err == nil {
+		t.Fatal("non-executor callback context succeeded, want error")
+	}
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID, AuthID: "agy-auth-other"}); err == nil {
+		t.Fatal("mismatched auth_id succeeded, want error")
+	}
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID}); err != nil {
+		t.Fatalf("omitted auth_id callback error = %v, want nil", err)
+	}
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID, AuthID: "agy-auth-1"}); err != nil {
+		t.Fatalf("matching auth_id callback error = %v, want nil", err)
+	}
+
+	closeExec()
+	if err := call(callerA, pluginapi.HostAntigravityBusinessAttemptRequest{HostCallbackID: execCallbackID, AuthID: "agy-auth-1"}); err == nil {
+		t.Fatal("closed callback context succeeded, want error")
+	}
+}
+
+func TestExecutorAdapterAntigravityBusinessAttemptRelayForCreditsFallback(t *testing.T) {
+	const model = "claude-sonnet-5-5-high"
+	signedPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"thought":true,"thoughtSignature":"sig-account-a-private"}]},{"role":"user","parts":[{"text":"next"}]}]}}`)
+
+	for _, tc := range []struct {
+		name            string
+		reportViaRPC    bool
+		wantCreditsCall bool
+		wantExecCalls   int
+	}{
+		{
+			name:            "callback populates executedIDs and enables credits fallback",
+			reportViaRPC:    true,
+			wantCreditsCall: true,
+			wantExecCalls:   2,
+		},
+		{
+			name:            "missing callback prevents credits fallback when executor reports attempts",
+			reportViaRPC:    false,
+			wantCreditsCall: false,
+			wantExecCalls:   1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := New()
+			t.Cleanup(host.ShutdownAll)
+
+			var execCalls int
+			client := &lifecycleTestClient{call: func(_ context.Context, method string, rawReq []byte) ([]byte, error) {
+				switch method {
+				case pluginabi.MethodPluginRegister:
+					return marshalRPCResult(rpcRegistration{
+						SchemaVersion: pluginabi.SchemaVersion,
+						Metadata:      validTestPlugin("agy-credits").Metadata,
+						Capabilities: rpcCapabilities{
+							Executor:              true,
+							ExecutorModelScope:    pluginapi.ExecutorModelScopeOAuth,
+							ExecutorInputFormats:  []string{"gemini"},
+							ExecutorOutputFormats: []string{"gemini"},
+							ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: true,
+							ExecutorReportsAntigravityBusinessAttempt:                 true,
+						},
+					})
+				case pluginabi.MethodExecutorIdentifier:
+					return marshalRPCResult(rpcIdentifierResponse{Identifier: "antigravity"})
+				case pluginabi.MethodExecutorExecute:
+					var req rpcExecutorRequest
+					if errUnmarshal := json.Unmarshal(rawReq, &req); errUnmarshal != nil {
+						return nil, errUnmarshal
+					}
+					execCalls++
+					if execCalls == 1 {
+						if tc.reportViaRPC {
+							cbPayload, errMarshal := json.Marshal(pluginapi.HostAntigravityBusinessAttemptRequest{
+								HostCallbackID: req.HostCallbackID,
+								AuthID:         req.AuthID,
+							})
+							if errMarshal != nil {
+								return nil, errMarshal
+							}
+							callerCtx := withHostCallbackPluginID(context.Background(), "agy-credits")
+							if _, errCallback := host.callFromPlugin(callerCtx, pluginabi.MethodHostAntigravityRecordBusinessAttempt, cbPayload); errCallback != nil {
+								return nil, errCallback
+							}
+						}
+						return pluginabi.NewErrorEnvelope("resource_exhausted", "quota exhausted", http.StatusTooManyRequests)
+					}
+					return marshalRPCResult(pluginapi.ExecutorResponse{
+						Payload: []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok-credits"}]}}]}`),
+					})
+				default:
+					return marshalRPCResult(rpcEmptyResponse{})
+				}
+			}}
+
+			registered, errReg := registerRPCPlugin(context.Background(), host, "agy-credits", client, pluginabi.MethodPluginRegister, nil)
+			if errReg != nil {
+				t.Fatalf("registerRPCPlugin() error = %v", errReg)
+			}
+			setHostSnapshotForTest(host, true, capabilityRecord{
+				id:     "agy-credits",
+				plugin: registered,
+			})
+
+			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			manager.SetConfig(&config.Config{
+				QuotaExceeded: config.QuotaExceeded{AntigravityCredits: true},
+			})
+			host.RegisterExecutors(manager, nil)
+
+			authID := "agy-credits-auth-" + strings.ReplaceAll(tc.name, " ", "-")
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model, Type: "antigravity"}})
+			t.Cleanup(func() {
+				reg.UnregisterClient(authID)
+				coreauth.EvictAntigravityCreditsHint(authID)
+			})
+			regAuth, errAdd := manager.Register(context.Background(), &coreauth.Auth{
+				ID:       authID,
+				Provider: "antigravity",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"email":         "credits@example.com",
+					"project_id":    "proj-credits",
+					"refresh_token": "rt-credits",
+				},
+			})
+			if errAdd != nil {
+				t.Fatalf("manager.Register() error = %v", errAdd)
+			}
+			coreauth.SetAntigravityCreditsHintForAuth(regAuth, coreauth.AntigravityCreditsHint{
+				Known:           true,
+				Available:       true,
+				CreditAmount:    100,
+				MinCreditAmount: 1,
+				UpdatedAt:       time.Now(),
+			})
+
+			resp, errExec := manager.Execute(
+				context.Background(),
+				[]string{"antigravity"},
+				coreexecutor.Request{Model: model, Payload: signedPayload},
+				coreexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: signedPayload},
+			)
+			if tc.wantCreditsCall {
+				if errExec != nil {
+					t.Fatalf("manager.Execute() error = %v, want credits fallback success", errExec)
+				}
+				if !strings.Contains(string(resp.Payload), "ok-credits") {
+					t.Fatalf("manager.Execute() payload = %s, want ok-credits", resp.Payload)
+				}
+			} else if errExec == nil {
+				t.Fatal("manager.Execute() succeeded without business-attempt callback, want 429 error")
+			}
+			if execCalls != tc.wantExecCalls {
+				t.Fatalf("execCalls = %d, want %d", execCalls, tc.wantExecCalls)
+			}
+		})
+	}
+}

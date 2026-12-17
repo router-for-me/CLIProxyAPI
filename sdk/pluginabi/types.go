@@ -218,6 +218,8 @@ const (
 	MethodHostContextWait        = "host.context.wait"
 
 	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
+
+	MethodHostAntigravityRecordBusinessAttempt = "host.antigravity.record_business_attempt"
 )
 
 // ErrorCode constants define the machine-readable Error.Code values recognized

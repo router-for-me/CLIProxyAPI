@@ -13,6 +13,7 @@ import (
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	wire "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -1399,5 +1400,40 @@ func TestRegisterRPCPluginAntigravityExecutorCapabilities(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRegisterRPCPluginV2AntigravityExecutorCapabilities(t *testing.T) {
+	client := testBinaryClient{fn: func(f *wire.Frame, fn func(*wire.Frame) error) error {
+		reply, err := encodeV2(f.Key, wire.Success, rpcRegistration{
+			SchemaVersion: pluginabi.SchemaVersion,
+			Metadata: pluginapi.Metadata{
+				Name:             "agy",
+				Version:          "1.0.0",
+				Author:           "test",
+				GitHubRepository: "https://github.com/router-for-me/CLIProxyAPI",
+			},
+			Capabilities: rpcCapabilities{
+				Executor:              true,
+				ExecutorInputFormats:  []string{"gemini"},
+				ExecutorOutputFormats: []string{"gemini"},
+				ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: true,
+				ExecutorReportsAntigravityBusinessAttempt:                 true,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		return fn(reply)
+	}}
+	registered, errReg := registerRPCPlugin(context.Background(), nil, "agy", client, pluginabi.MethodPluginRegister, nil)
+	if errReg != nil {
+		t.Fatalf("registerRPCPlugin(v2) error = %v", errReg)
+	}
+	if !registered.Capabilities.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing {
+		t.Fatal("v2 scrubbing = false, want true")
+	}
+	if registered.Capabilities.ExecutorReportsAntigravityBusinessAttempt {
+		t.Fatal("v2 businessAttempt = true, want false until ABI v2 exposes host.antigravity.record_business_attempt")
 	}
 }
