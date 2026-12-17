@@ -286,6 +286,7 @@ func (h *GeminiAPIHandler) forwardInteractionsStream(c *gin.Context, flusher htt
 			if errMsg.StatusCode > 0 {
 				status = errMsg.StatusCode
 			}
+			status, _ = h.ResolveCooldownStatusCode(status, errMsg.Error)
 			errText := http.StatusText(status)
 			if errMsg.Error != nil && errMsg.Error.Error() != "" {
 				errText = errMsg.Error.Error()

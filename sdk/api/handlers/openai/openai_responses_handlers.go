@@ -1558,6 +1558,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if errMsg.StatusCode > 0 {
 			status = errMsg.StatusCode
 		}
+		status, _ = h.ResolveCooldownStatusCode(status, errMsg.Error)
 		errText := responsesStreamErrorText(errMsg, status)
 		h.logResponsesStreamError(c, framer, errMsg)
 		if framer.terminalEvent != "" {

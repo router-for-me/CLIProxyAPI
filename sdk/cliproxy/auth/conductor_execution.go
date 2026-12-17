@@ -2771,7 +2771,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if isCredentialTerminatedError(preferredErr) {
 					return nil, preferredErr
 				}
-				return nil, markHomeRetryRoundExhausted(preferredErr, homeCooldown.RetryAfter(), false)
+				return nil, markHomeRetryRoundExhaustedWithCooldown(preferredErr, homeCooldown.RetryAfter(), false, true)
 			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				if homeMode {
