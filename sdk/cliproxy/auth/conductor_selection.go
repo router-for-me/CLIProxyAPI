@@ -946,7 +946,11 @@ func (m *Manager) SetSelector(selector Selector) {
 		m.mu.Unlock()
 		return
 	}
+	if affinitySel, okAffinity := selector.(*SessionAffinitySelector); okAffinity && affinitySel != nil && !m.startedAt.IsZero() {
+		affinitySel.inheritHostStartedAt(m.startedAt)
+	}
 	m.selector = selector
+	m.selectorGeneration.Add(1)
 	m.mu.Unlock()
 
 	if oldSelector != nil {
@@ -1042,12 +1046,21 @@ func (m *Manager) InvalidateSessionAffinity(sessionID string) SessionAffinityInv
 		return SessionAffinityInvalidationResult{}
 	}
 	sel := m.Selector()
-	if invalidator, ok := sel.(interface {
+	var (
+		res                 SessionAffinityInvalidationResult
+		releasedBindingKeys []string
+	)
+	if affinity, ok := sel.(*SessionAffinitySelector); ok && affinity != nil {
+		res, releasedBindingKeys = affinity.invalidateSessionWithBindingKeys(sessionID)
+	} else if invalidator, ok := sel.(interface {
 		InvalidateSession(string) SessionAffinityInvalidationResult
 	}); ok && invalidator != nil {
-		return invalidator.InvalidateSession(sessionID)
+		res = invalidator.InvalidateSession(sessionID)
 	}
-	return SessionAffinityInvalidationResult{}
+	if res.Active {
+		m.releasePluginSessionBindingsForSession(sessionID, releasedBindingKeys...)
+	}
+	return res
 }
 
 // InvalidateAuthSessionAffinity releases all session-affinity bindings held by
@@ -1057,16 +1070,19 @@ func (m *Manager) InvalidateAuthSessionAffinity(authID string) SessionAffinityIn
 		return SessionAffinityInvalidationResult{}
 	}
 	sel := m.Selector()
+	var res SessionAffinityInvalidationResult
 	if invalidator, ok := sel.(interface {
 		InvalidateAuthCount(string) SessionAffinityInvalidationResult
 	}); ok && invalidator != nil {
-		return invalidator.InvalidateAuthCount(authID)
-	}
-	if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
+		res = invalidator.InvalidateAuthCount(authID)
+	} else if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateAuth(authID)
-		return SessionAffinityInvalidationResult{Active: true}
+		res = SessionAffinityInvalidationResult{Active: true}
 	}
-	return SessionAffinityInvalidationResult{}
+	if res.Active {
+		m.releasePluginSessionBindingsForAuth(authID)
+	}
+	return res
 }
 
 // SetStore swaps the underlying persistence store.
@@ -2712,9 +2728,11 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
 	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
 	selector := m.selector
+	selectorGen := m.selectorGeneration.Load()
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	executor, okExecutor := m.executorLocked(provider)
 	if !okExecutor {
@@ -2856,6 +2874,48 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
+		}
+		if sessionBindingRestorer != nil {
+			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
+				isSelectorCurrent: func() bool {
+					return m.selectorGeneration.Load() == selectorGen
+				},
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+					m.mu.RLock()
+					liveCandidates := make([]*Auth, 0, len(m.auths))
+					liveAffinity := make([]*Auth, 0, len(m.auths))
+					for _, cand := range m.auths {
+						if cand == nil || isAuthDisabled(cand) || canonicalSchedulingProvider(executorKeyFromAuth(cand)) != targetKey {
+							continue
+						}
+						if !eligibility.allows(cand, model) {
+							continue
+						}
+						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+							continue
+						}
+						liveAffinity = append(liveAffinity, cand)
+						if _, used := effectiveTried[cand.ID]; used {
+							continue
+						}
+						liveCandidates = append(liveCandidates, cand)
+					}
+					affinityCopy := cloneAuthSlice(liveAffinity)
+					if len(liveCandidates) == 0 {
+						m.mu.RUnlock()
+						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
+					}
+					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, provider, model, checkNow, schedulerAcross, opts.Headers)
+					m.mu.RUnlock()
+					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					if errFresh != nil {
+						return nil, affinityCopy, freshTransient, errFresh
+					}
+					return freshSelectorAuths, affinityCopy, freshTransient, nil
+				},
+			})
 		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
@@ -3235,9 +3295,11 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
 	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
 	selector := m.selector
+	selectorGen := m.selectorGeneration.Load()
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	candidates := make([]*Auth, 0, len(m.auths))
 	modelKey := strings.TrimSpace(model)
@@ -3383,6 +3445,55 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
+		}
+		if sessionBindingRestorer != nil {
+			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
+				isSelectorCurrent: func() bool {
+					return m.selectorGeneration.Load() == selectorGen
+				},
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+					m.mu.RLock()
+					liveCandidates := make([]*Auth, 0, len(m.auths))
+					liveAffinity := make([]*Auth, 0, len(m.auths))
+					for _, cand := range m.auths {
+						if cand == nil || isAuthDisabled(cand) {
+							continue
+						}
+						provKey := canonicalSchedulingProvider(executorKeyFromAuth(cand))
+						if _, okProv := providerSet[provKey]; !okProv {
+							continue
+						}
+						if _, okExec := m.executorLocked(provKey); !okExec {
+							continue
+						}
+						if !eligibility.allows(cand, model) {
+							continue
+						}
+						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+							continue
+						}
+						liveAffinity = append(liveAffinity, cand)
+						if _, used := effectiveTried[cand.ID]; used {
+							continue
+						}
+						liveCandidates = append(liveCandidates, cand)
+					}
+					affinityCopy := cloneAuthSlice(liveAffinity)
+					if len(liveCandidates) == 0 {
+						m.mu.RUnlock()
+						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
+					}
+					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, "mixed", model, checkNow, schedulerAcross, opts.Headers)
+					m.mu.RUnlock()
+					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					if errFresh != nil {
+						return nil, affinityCopy, freshTransient, errFresh
+					}
+					return freshSelectorAuths, affinityCopy, freshTransient, nil
+				},
+			})
 		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)

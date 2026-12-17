@@ -30,6 +30,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -3308,7 +3309,40 @@ func (m *Manager) updateSessionAffinity(result Result) {
 	if m == nil {
 		return
 	}
-	sel := m.Selector()
+	m.mu.RLock()
+	sel := m.selector
+	selGen := m.selectorGeneration.Load()
+	m.mu.RUnlock()
+	if affinity, ok := sel.(*SessionAffinitySelector); ok && affinity != nil {
+		obs, okObs := affinity.onResultWithExplicitBinding(result)
+		if okObs && obs != nil {
+			if restorer := snapshotSessionBindingRestorer(m.snapshotPluginSchedulerRef()); restorer != nil {
+				cacheRef := affinity.cache
+				stillValid := func() bool {
+					if m.selectorGeneration.Load() != selGen {
+						return false
+					}
+					return cacheRef == nil || !cacheRef.isReleasedAfterForModel(obs.AuthID, obs.GuardedSessionIDs, obs.TouchEpoch, obs.Model, obs.Provider, obs.CallerScope)
+				}
+				restorer.ObserveSessionBindingCommitted(pluginapi.SessionBindingRestoreEvent{
+					Kind:             pluginapi.SessionBindingRestoreEventCommitted,
+					BindingKey:       obs.BindingKey,
+					SessionKey:       obs.SessionKey,
+					AliasSessionKeys: obs.AliasSessionKeys,
+					Provider:         obs.Provider,
+					Model:            obs.Model,
+					AuthID:           obs.AuthID,
+					AffinityTTL:      obs.AffinityTTL,
+					ObservedAt:       obs.ObservedAt,
+					ExpiresAt:        obs.ExpiresAt,
+					HostStartedAt:    obs.HostStartedAt,
+					CrossAccount:     obs.CrossAccount,
+					Committed:        true,
+				}, stillValid)
+			}
+		}
+		return
+	}
 	if affinity, ok := sel.(interface {
 		OnResult(Result)
 	}); ok && affinity != nil {

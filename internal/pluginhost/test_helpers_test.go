@@ -290,6 +290,43 @@ func (l *testSymbolLookup) Call(ctx context.Context, method string, request []by
 			return nil, errObserve
 		}
 		return marshalRPCResult(rpcEmptyResponse{})
+	case pluginabi.MethodSessionBindingRestoreLookup:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var req pluginapi.SessionBindingRestoreLookupRequest
+		if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		resp, errLookup := l.active.Capabilities.SessionBindingRestorer.LookupSessionBindingRestore(ctx, req)
+		if errLookup != nil {
+			return nil, errLookup
+		}
+		return marshalRPCResult(resp)
+	case pluginabi.MethodSessionBindingRestoreEvent:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var event pluginapi.SessionBindingRestoreEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errObserve := l.active.Capabilities.SessionBindingRestorer.ObserveSessionBindingRestore(ctx, event); errObserve != nil {
+			return nil, errObserve
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
+	case pluginabi.MethodSessionBindingRestoreRelease:
+		if l.active.Capabilities.SessionBindingRestorer == nil {
+			return nil, fmt.Errorf("missing session binding restorer")
+		}
+		var event pluginapi.SessionBindingRestoreReleaseEvent
+		if errUnmarshal := json.Unmarshal(request, &event); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		if errRelease := l.active.Capabilities.SessionBindingRestorer.ReleaseSessionBindingRestore(ctx, event); errRelease != nil {
+			return nil, errRelease
+		}
+		return marshalRPCResult(rpcEmptyResponse{})
 	case pluginabi.MethodModelRoute:
 		if l.active.Capabilities.ModelRouter == nil {
 			return nil, fmt.Errorf("missing model router")

@@ -211,6 +211,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
 		}
 	}
+	if schemaVersion >= pluginabi.SchemaVersionSessionBindingRestore && resp.Capabilities.SessionBindingRestorer {
+		plugin.Capabilities.SessionBindingRestorer = adapter
+	}
 	if resp.Capabilities.ModelRouter {
 		plugin.Capabilities.ModelRouter = adapter
 	}
@@ -928,6 +931,29 @@ func (a *rpcPluginAdapter) ObserveSessionBindingOutcome(ctx context.Context, eve
 		return nil
 	}
 	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingOutcome, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) LookupSessionBindingRestore(ctx context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, error) {
+	if a == nil || a.client == nil {
+		return pluginapi.SessionBindingRestoreLookupResponse{}, nil
+	}
+	return callPlugin[pluginapi.SessionBindingRestoreLookupResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreLookup, req)
+}
+
+func (a *rpcPluginAdapter) ObserveSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreEvent, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) ReleaseSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreReleaseEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreRelease, event)
 	return errCall
 }
 

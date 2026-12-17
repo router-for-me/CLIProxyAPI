@@ -28,9 +28,12 @@ import (
 )
 
 const (
-	defaultSchedulerReloadWaitTimeout   = 10 * time.Second
-	defaultSessionBindingOutcomeTimeout = 5 * time.Second
-	maxConcurrentSessionBindingOutcomes = 16
+	defaultSchedulerReloadWaitTimeout         = 10 * time.Second
+	defaultSessionBindingOutcomeTimeout       = 5 * time.Second
+	maxConcurrentSessionBindingOutcomes       = 16
+	defaultSessionBindingRestoreLookupTimeout = 500 * time.Millisecond
+	defaultSessionBindingRestoreNotifyTimeout = 5 * time.Second
+	maxPendingSessionBindingRestoreEvents     = 256
 )
 
 // globalRuntimeGeneration provides strictly monotonic positive generation numbers
@@ -66,6 +69,7 @@ type loadedPlugin struct {
 	name              string
 	priority          int
 	runtimeGeneration uint64
+	configGeneration  uint64
 	artifactSHA256    string
 	configYAML        []byte
 	plugin            pluginapi.Plugin
@@ -105,51 +109,58 @@ type pluginLoadResult struct {
 }
 
 type Host struct {
-	applyMu                      chan struct{}
-	mu                           sync.Mutex
-	loader                       pluginLoader
-	loaded                       map[string]*loadedPlugin
-	retired                      map[string][]*loadedPlugin
-	loading                      map[string]*pluginLoadRequest
-	fused                        map[string]string
-	pluginFileVersions           map[string]string
-	activePluginVersions         map[string]string
-	activePluginPaths            map[string]string
-	cleanupFilesPending          bool
-	runtimeConfig                *config.Config
-	authManager                  *coreauth.Manager
-	modelExecutor                modelExecutor
-	modelClientIDs               map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
-	executorModelClientIDs       map[string]struct{}
-	modelProviders               map[string]string
-	modelProviderSets            map[string][]string
-	authCredentialProviders      map[string]map[string]string
-	modelRegistrations           map[string]pluginModelRegistration
-	pluginModelRegistrations     map[string][]pluginModelRegistration
-	providerModels               map[string][]*registryModelInfo
-	staticAppendProviderModels   map[string][]*registryModelInfo
-	executorProviders            map[string]struct{}
-	accessProviderKeys           map[string]struct{}
-	commandLineFlags             map[string]commandLineFlagRecord
-	commandLineHits              map[string]struct{}
-	managementRoutes             map[string]managementRouteRecord
-	reservedManagementRoutes     map[string]struct{}
-	resourceRoutes               map[string]resourceRouteRecord
-	managementRebuildSeq         uint64
-	streams                      *streamBridge
-	httpStreams                  *hostHTTPStreamBridge
-	httpOperations               *hostHTTPOperationBridge
-	modelStreams                 *modelStreamBridge
-	callbackContexts             *callbackContextRegistry
-	usageStates                  map[string]*pluginUsageState
-	schedulerReloads             map[string]*schedulerReloadState
-	schedulerReloadWaitTimeout   time.Duration
-	sessionBindingOutcomeSem     chan struct{}
-	sessionBindingOutcomeTimeout time.Duration
-	sessionBindingOutcomeCtx     context.Context
-	sessionBindingOutcomeCancel  context.CancelFunc
-	maxPendingUsageRecords       int
-	snapshot                     atomic.Value
+	applyMu                            chan struct{}
+	mu                                 sync.Mutex
+	loader                             pluginLoader
+	loaded                             map[string]*loadedPlugin
+	retired                            map[string][]*loadedPlugin
+	loading                            map[string]*pluginLoadRequest
+	fused                              map[string]string
+	pluginFileVersions                 map[string]string
+	activePluginVersions               map[string]string
+	activePluginPaths                  map[string]string
+	cleanupFilesPending                bool
+	runtimeConfig                      *config.Config
+	authManager                        *coreauth.Manager
+	modelExecutor                      modelExecutor
+	modelClientIDs                     map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
+	executorModelClientIDs             map[string]struct{}
+	modelProviders                     map[string]string
+	modelProviderSets                  map[string][]string
+	authCredentialProviders            map[string]map[string]string
+	modelRegistrations                 map[string]pluginModelRegistration
+	pluginModelRegistrations           map[string][]pluginModelRegistration
+	providerModels                     map[string][]*registryModelInfo
+	staticAppendProviderModels         map[string][]*registryModelInfo
+	executorProviders                  map[string]struct{}
+	accessProviderKeys                 map[string]struct{}
+	commandLineFlags                   map[string]commandLineFlagRecord
+	commandLineHits                    map[string]struct{}
+	managementRoutes                   map[string]managementRouteRecord
+	reservedManagementRoutes           map[string]struct{}
+	resourceRoutes                     map[string]resourceRouteRecord
+	managementRebuildSeq               uint64
+	streams                            *streamBridge
+	httpStreams                        *hostHTTPStreamBridge
+	httpOperations                     *hostHTTPOperationBridge
+	modelStreams                       *modelStreamBridge
+	callbackContexts                   *callbackContextRegistry
+	usageStates                        map[string]*pluginUsageState
+	schedulerReloads                   map[string]*schedulerReloadState
+	schedulerReloadWaitTimeout         time.Duration
+	sessionBindingOutcomeSem           chan struct{}
+	sessionBindingOutcomeTimeout       time.Duration
+	sessionBindingOutcomeCtx           context.Context
+	sessionBindingOutcomeCancel        context.CancelFunc
+	sessionBindingRestoreLookupTimeout time.Duration
+	sessionBindingRestoreNotifyTimeout time.Duration
+	sessionBindingRestoreCtx           context.Context
+	sessionBindingRestoreCancel        context.CancelFunc
+	sessionBindingRestoreDraining      bool
+	sessionBindingRestoreStates        map[string]*pluginSessionBindingRestoreState
+	sessionBindingRestoreSeq           atomic.Uint64
+	maxPendingUsageRecords             int
+	snapshot                           atomic.Value
 	// loadCleanupDoneHook, set by tests, runs after a late load cleanup dropped its load token.
 	loadCleanupDoneHook func()
 	// usageDrainWaitHook, set by tests, runs when beginUsageReplacement waits for admitted usage calls to drain.
@@ -162,45 +173,51 @@ type Host struct {
 
 func New() *Host {
 	outcomeCtx, outcomeCancel := context.WithCancel(context.Background())
+	restoreCtx, restoreCancel := context.WithCancel(context.Background())
 	h := &Host{
-		applyMu:                      make(chan struct{}, 1),
-		loader:                       defaultPluginLoader(),
-		loaded:                       make(map[string]*loadedPlugin),
-		retired:                      make(map[string][]*loadedPlugin),
-		loading:                      make(map[string]*pluginLoadRequest),
-		fused:                        make(map[string]string),
-		pluginFileVersions:           make(map[string]string),
-		activePluginVersions:         make(map[string]string),
-		activePluginPaths:            make(map[string]string),
-		cleanupFilesPending:          true,
-		modelClientIDs:               make(map[string]struct{}),
-		executorModelClientIDs:       make(map[string]struct{}),
-		modelProviders:               make(map[string]string),
-		modelProviderSets:            make(map[string][]string),
-		authCredentialProviders:      make(map[string]map[string]string),
-		modelRegistrations:           make(map[string]pluginModelRegistration),
-		pluginModelRegistrations:     make(map[string][]pluginModelRegistration),
-		providerModels:               make(map[string][]*registryModelInfo),
-		staticAppendProviderModels:   make(map[string][]*registryModelInfo),
-		executorProviders:            make(map[string]struct{}),
-		accessProviderKeys:           make(map[string]struct{}),
-		commandLineFlags:             make(map[string]commandLineFlagRecord),
-		commandLineHits:              make(map[string]struct{}),
-		managementRoutes:             make(map[string]managementRouteRecord),
-		reservedManagementRoutes:     make(map[string]struct{}),
-		resourceRoutes:               make(map[string]resourceRouteRecord),
-		streams:                      newStreamBridge(),
-		httpStreams:                  newHostHTTPStreamBridge(),
-		httpOperations:               newHostHTTPOperationBridge(),
-		modelStreams:                 newModelStreamBridge(),
-		callbackContexts:             newCallbackContextRegistry(),
-		usageStates:                  make(map[string]*pluginUsageState),
-		schedulerReloads:             make(map[string]*schedulerReloadState),
-		schedulerReloadWaitTimeout:   defaultSchedulerReloadWaitTimeout,
-		sessionBindingOutcomeSem:     make(chan struct{}, maxConcurrentSessionBindingOutcomes),
-		sessionBindingOutcomeTimeout: defaultSessionBindingOutcomeTimeout,
-		sessionBindingOutcomeCtx:     outcomeCtx,
-		sessionBindingOutcomeCancel:  outcomeCancel,
+		applyMu:                            make(chan struct{}, 1),
+		loader:                             defaultPluginLoader(),
+		loaded:                             make(map[string]*loadedPlugin),
+		retired:                            make(map[string][]*loadedPlugin),
+		loading:                            make(map[string]*pluginLoadRequest),
+		fused:                              make(map[string]string),
+		pluginFileVersions:                 make(map[string]string),
+		activePluginVersions:               make(map[string]string),
+		activePluginPaths:                  make(map[string]string),
+		cleanupFilesPending:                true,
+		modelClientIDs:                     make(map[string]struct{}),
+		executorModelClientIDs:             make(map[string]struct{}),
+		modelProviders:                     make(map[string]string),
+		modelProviderSets:                  make(map[string][]string),
+		authCredentialProviders:            make(map[string]map[string]string),
+		modelRegistrations:                 make(map[string]pluginModelRegistration),
+		pluginModelRegistrations:           make(map[string][]pluginModelRegistration),
+		providerModels:                     make(map[string][]*registryModelInfo),
+		staticAppendProviderModels:         make(map[string][]*registryModelInfo),
+		executorProviders:                  make(map[string]struct{}),
+		accessProviderKeys:                 make(map[string]struct{}),
+		commandLineFlags:                   make(map[string]commandLineFlagRecord),
+		commandLineHits:                    make(map[string]struct{}),
+		managementRoutes:                   make(map[string]managementRouteRecord),
+		reservedManagementRoutes:           make(map[string]struct{}),
+		resourceRoutes:                     make(map[string]resourceRouteRecord),
+		streams:                            newStreamBridge(),
+		httpStreams:                        newHostHTTPStreamBridge(),
+		httpOperations:                     newHostHTTPOperationBridge(),
+		modelStreams:                       newModelStreamBridge(),
+		callbackContexts:                   newCallbackContextRegistry(),
+		usageStates:                        make(map[string]*pluginUsageState),
+		schedulerReloads:                   make(map[string]*schedulerReloadState),
+		schedulerReloadWaitTimeout:         defaultSchedulerReloadWaitTimeout,
+		sessionBindingOutcomeSem:           make(chan struct{}, maxConcurrentSessionBindingOutcomes),
+		sessionBindingOutcomeTimeout:       defaultSessionBindingOutcomeTimeout,
+		sessionBindingOutcomeCtx:           outcomeCtx,
+		sessionBindingOutcomeCancel:        outcomeCancel,
+		sessionBindingRestoreLookupTimeout: defaultSessionBindingRestoreLookupTimeout,
+		sessionBindingRestoreNotifyTimeout: defaultSessionBindingRestoreNotifyTimeout,
+		sessionBindingRestoreCtx:           restoreCtx,
+		sessionBindingRestoreCancel:        restoreCancel,
+		sessionBindingRestoreStates:        make(map[string]*pluginSessionBindingRestoreState),
 	}
 	h.snapshot.Store(emptySnapshot())
 	return h
@@ -475,6 +492,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		}
 
 		recordPriority := item.Priority
+		reconfiguredNow := false
 		if !registeredNow {
 			if loadedNow {
 				continue
@@ -502,15 +520,24 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 				}
 				plugin = recoveredPlugin
 				recordPriority = recoveredPriority
+			} else {
+				reconfiguredNow = true
 			}
 		}
 		plugin.Metadata = clonePluginMetadata(plugin.Metadata)
+		var configGen uint64
 		h.mu.Lock()
 		if lp != nil {
 			lp.name = strings.TrimSpace(plugin.Metadata.Name)
 			if strings.TrimSpace(lp.version) == "" {
 				lp.version = strings.TrimSpace(plugin.Metadata.Version)
 			}
+			if loadedNow || reconfiguredNow {
+				lp.configGeneration++
+			} else if lp.configGeneration == 0 {
+				lp.configGeneration = 1
+			}
+			configGen = lp.configGeneration
 		}
 		h.mu.Unlock()
 		if loadedNow {
@@ -520,13 +547,14 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			hotReloadLogs = append(hotReloadLogs, hotReloadFields)
 		}
 		record := capabilityRecord{
-			id:       file.ID,
-			path:     file.Path,
-			version:  file.Version,
-			priority: recordPriority,
-			meta:     plugin.Metadata,
-			plugin:   plugin,
-			loaded:   lp,
+			id:               file.ID,
+			path:             file.Path,
+			version:          file.Version,
+			priority:         recordPriority,
+			configGeneration: configGen,
+			meta:             plugin.Metadata,
+			plugin:           plugin,
+			loaded:           lp,
 		}
 		h.updateActivePluginRecord(record)
 		if replaced != nil {
@@ -956,7 +984,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	targets := make([]pluginUnloadTarget, 0)
 	var loading map[string]*pluginLoadRequest
 	loadingInstances := make(map[string][]*hostCallbackInstance)
-	h.mu.Lock()
+	// Drain queued explicit session-binding releases and retain h.mu atomically
+	// into teardown so no release can slip in between drain completion and unload.
+	h.drainSessionBindingRestoreReleasesAndLock(ctx)
 	loading = make(map[string]*pluginLoadRequest, len(h.loading))
 	for id, request := range h.loading {
 		loading[id] = request
@@ -1012,11 +1042,18 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.activePluginPaths = make(map[string]string)
 	prevOutcomeCancel := h.sessionBindingOutcomeCancel
 	h.sessionBindingOutcomeCtx, h.sessionBindingOutcomeCancel = context.WithCancel(context.Background())
+	prevRestoreCancel := h.sessionBindingRestoreCancel
+	h.sessionBindingRestoreCtx, h.sessionBindingRestoreCancel = context.WithCancel(context.Background())
+	h.sessionBindingRestoreDraining = false
+	h.sessionBindingRestoreStates = make(map[string]*pluginSessionBindingRestoreState)
 	h.snapshot.Store(emptySnapshot())
 	h.mu.Unlock()
 
 	if prevOutcomeCancel != nil {
 		prevOutcomeCancel()
+	}
+	if prevRestoreCancel != nil {
+		prevRestoreCancel()
 	}
 	h.finishAllSchedulerReloads()
 	h.clearAllUsageReplacements()
@@ -1359,6 +1396,7 @@ func (h *Host) rollbackReplacement(lp *loadedPlugin, item runtimeItemConfig) (ca
 	configYAML := bytes.Clone(lp.configYAML)
 	previousPlugin := lp.plugin
 	needsRecovery := lp.needsRecovery
+	configGen := lp.configGeneration
 	h.mu.Unlock()
 	if len(configYAML) > 0 {
 		item.ConfigYAML = configYAML
@@ -1380,13 +1418,14 @@ func (h *Host) rollbackReplacement(lp *loadedPlugin, item runtimeItemConfig) (ca
 		return capabilityRecord{}, pluginFile{}, false
 	}
 	record := capabilityRecord{
-		id:       lp.id,
-		path:     lp.path,
-		version:  lp.version,
-		priority: item.Priority,
-		meta:     plugin.Metadata,
-		plugin:   plugin,
-		loaded:   lp,
+		id:               lp.id,
+		path:             lp.path,
+		version:          lp.version,
+		configGeneration: configGen,
+		priority:         item.Priority,
+		meta:             plugin.Metadata,
+		plugin:           plugin,
+		loaded:           lp,
 	}
 	h.updateActivePluginRecord(record)
 	return record, pluginFile{
@@ -1723,6 +1762,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.Scheduler != nil ||
 		caps.SchedulerContinuity != nil ||
 		caps.SessionBindingAdvisor != nil ||
+		caps.SessionBindingRestorer != nil ||
 		caps.ModelRouter != nil ||
 		caps.Executor != nil ||
 		caps.RequestTranslator != nil ||
