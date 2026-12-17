@@ -315,8 +315,7 @@ func applyCodexClientDisplayName(entry map[string]any, model map[string]any) {
 	}
 }
 
-// DevinServiceTiers builds rich catalog metadata from the same variants used by the executor.
-func DevinServiceTiers(modelID string) []any {
+func devinServiceTiers(modelID string) []any {
 	base := strings.ReplaceAll(modelID, ".", "-")
 	if len(registry.DevinFastUIDs(base)) == 0 {
 		return []any{}
@@ -329,12 +328,14 @@ func applyCodexClientDevinMetadata(entry map[string]any, id, metadataID string, 
 		return
 	}
 	if providersForModel == nil {
-		if tiers, ok := model["service_tiers"].([]any); ok {
-			entry["service_tiers"] = tiers
+		// Home exposes public aliases without route targets. A matching Codex
+		// template cannot establish Fast support for a Devin route.
+		if model["type"] == "devin" {
+			entry["service_tiers"] = []any{}
 		}
 	} else if allCodexClientProvidersAre(codexClientModelProviders(id, providersForModel), "devin") {
 		target := registry.GetGlobalRegistry().DevinRouteTarget(id, metadataID)
-		entry["service_tiers"] = DevinServiceTiers(target)
+		entry["service_tiers"] = devinServiceTiers(target)
 	}
 	displayName := stringModelValue(entry, "display_name")
 	if displayName == "" {

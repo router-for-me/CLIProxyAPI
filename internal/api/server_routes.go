@@ -984,7 +984,6 @@ func formatHomeCodexModel(entry homeModelEntry) map[string]any {
 	for _, p := range entry.providers {
 		if strings.EqualFold(p, "devin") {
 			model["type"] = "devin"
-			model["service_tiers"] = homeDevinServiceTiers(entry)
 			break
 		}
 	}
@@ -1008,26 +1007,6 @@ func formatHomeCodexModel(entry homeModelEntry) map[string]any {
 		model["supportedInputModalities"] = modalities
 	}
 	return model
-}
-
-func homeDevinServiceTiers(entry homeModelEntry) []any {
-	if len(entry.providers) != 1 {
-		return []any{}
-	}
-	id := entry.metadataModelID
-	if id == "" {
-		id = entry.id
-	}
-	for _, route := range entry.routes {
-		target := route.metadataModelID
-		if target == "" {
-			target = entry.id
-		}
-		if route.provider != "devin" || target != id {
-			return []any{}
-		}
-	}
-	return codexmodels.DevinServiceTiers(id)
 }
 
 func resolveHomeCodexInputModalities(entry homeModelEntry) ([]string, bool) {
