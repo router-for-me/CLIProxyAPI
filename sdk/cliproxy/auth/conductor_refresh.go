@@ -3017,6 +3017,12 @@ func (m *Manager) invalidateDisabledSessionAffinity(snapshot *Auth) {
 	if !stillCurrent || sel == nil {
 		return
 	}
+	if affinity, okAffinity := sel.(*SessionAffinitySelector); okAffinity && affinity != nil {
+		if released, protectedModels := affinity.invalidateDisabledAuthWithProtectedModels(snapshot.ID); released {
+			m.releasePluginSessionBindingsForAuth(snapshot.ID, protectedModels...)
+		}
+		return
+	}
 	if invalidator, ok := sel.(interface{ InvalidateDisabledAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateDisabledAuth(snapshot.ID)
 	}
