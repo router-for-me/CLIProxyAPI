@@ -561,29 +561,7 @@ func setClaudeUsageFromInteractionsDoc(doc *ojson.Doc, path string, usage ojson.
 	if !usage.Exists() {
 		return
 	}
-	outputTokens, hasOutput := firstUsageInt(usage, "output_tokens", "total_output_tokens")
-	if thoughtTokens, hasThought := firstUsageInt(usage, "reasoning_tokens", "total_thought_tokens"); hasThought && thoughtTokens > 0 {
-		addThought := !hasOutput
-		if hasOutput {
-			if totalTokens, hasTotal := firstUsageInt(usage, "total_tokens"); hasTotal && totalTokens > 0 {
-				// Separate reasoning leaves a gap between (input + output) and total_tokens;
-				// inclusive output already satisfies input + output == total_tokens.
-				rawInput, hasRawInput := firstUsageInt(usage, "total_input_tokens", "input_tokens", "prompt_tokens")
-				inNode := usage.Get("input_tokens")
-				inclusive := (hasRawInput && rawInput+outputTokens == totalTokens) ||
-					(inNode.Exists() && inNode.Int()+outputTokens == totalTokens)
-				addThought = !inclusive
-			} else {
-				// Without total_tokens, native Interactions total_output_tokens excludes
-				// total_thought_tokens, whereas OpenAI/Claude-style output_tokens already includes reasoning_tokens.
-				addThought = !usage.Get("output_tokens").Exists()
-			}
-		}
-		if addThought {
-			outputTokens += thoughtTokens
-			hasOutput = true
-		}
-	}
+	outputTokens, hasOutput := translatorcommon.InteractionsOutputTokens(usage)
 	cachedTokens, hasCached := firstUsageInt(usage, "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "total_cached_tokens")
 	cacheWriteTokens, hasCacheWrite := firstUsageInt(usage, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens")
 
