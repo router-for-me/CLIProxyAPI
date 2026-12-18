@@ -707,13 +707,9 @@ func (c *Client) GetAPIKeys() ([]string, error) {
 	return nil, err
 }
 
-// GetAgentConfigLink asks the server for a shared AgentConfig deep link for one client API key.
-func (c *Client) GetAgentConfigLink(apiKey, password string) (string, error) {
-	request := map[string]string{"api_key": apiKey}
-	if password != "" {
-		request["password"] = password
-	}
-	body, err := json.Marshal(request)
+// GetAgentConfigLink asks the server for an AgentConfig deep link carrying one client API key.
+func (c *Client) GetAgentConfigLink(apiKey string) (string, error) {
+	body, err := json.Marshal(map[string]string{"api_key": apiKey})
 	if err != nil {
 		return "", err
 	}

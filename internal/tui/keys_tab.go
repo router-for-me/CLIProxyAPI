@@ -32,12 +32,10 @@ type keysTabModel struct {
 	status       string
 
 	// Editing / Adding
-	editing           bool
-	adding            bool
-	editIdx           int
-	editInput         textinput.Model
-	agentConfigPrompt bool
-	agentConfigKey    string
+	editing   bool
+	adding    bool
+	editIdx   int
+	editInput textinput.Model
 	// pendingValue binds the key the user targeted when they pressed e/d, so a
 	// background refresh cannot make a later write hit a shifted entry.
 	pendingValue string
@@ -129,46 +127,6 @@ func (m keysTabModel) Update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 		return m, m.fetchKeys
 
 	case tea.KeyMsg:
-		// ---- AgentConfig password prompt ----
-		if m.agentConfigPrompt {
-			switch msg.String() {
-			case "enter":
-				password := m.editInput.Value()
-				key := m.agentConfigKey
-				m.agentConfigPrompt = false
-				m.agentConfigKey = ""
-				m.editInput.EchoMode = textinput.EchoNormal
-				m.editInput.Blur()
-				if password == "" {
-					m.status = errorStyle.Render(T("agentconfig_copy_failed") + ": " + T("agentconfig_password_required"))
-					m.viewport.SetContent(m.renderContent())
-					return m, nil
-				}
-				return m, func() tea.Msg {
-					link, err := m.client.GetAgentConfigLink(key, password)
-					if err != nil {
-						return keyActionMsg{err: fmt.Errorf("%s: %w", T("agentconfig_copy_failed"), err)}
-					}
-					if err := clipboard.WriteAll(link); err != nil {
-						return keyActionMsg{err: fmt.Errorf("%s: %w", T("copy_failed"), err)}
-					}
-					return keyActionMsg{action: T("agentconfig_copied")}
-				}
-			case "esc":
-				m.agentConfigPrompt = false
-				m.agentConfigKey = ""
-				m.editInput.EchoMode = textinput.EchoNormal
-				m.editInput.Blur()
-				m.viewport.SetContent(m.renderContent())
-				return m, nil
-			default:
-				var cmd tea.Cmd
-				m.editInput, cmd = m.editInput.Update(msg)
-				m.viewport.SetContent(m.renderContent())
-				return m, cmd
-			}
-		}
-
 		// ---- Editing / Adding mode ----
 		if m.editing || m.adding {
 			switch msg.String() {
@@ -284,18 +242,19 @@ func (m keysTabModel) Update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 			}
 			return m, nil
 		case "g":
-			// Ask for the export password, then copy an encrypted AgentConfig link carrying the key.
+			// Copy the selected key's AgentConfig import link to the clipboard.
 			if m.cursor < len(m.keys) {
-				m.agentConfigPrompt = true
-				m.agentConfigKey = m.keys[m.cursor]
-				m.editing = false
-				m.adding = false
-				m.editInput.SetValue("")
-				m.editInput.Prompt = T("agentconfig_password_prompt")
-				m.editInput.EchoMode = textinput.EchoPassword
-				m.editInput.Focus()
-				m.viewport.SetContent(m.renderContent())
-				return m, textinput.Blink
+				key := m.keys[m.cursor]
+				return m, func() tea.Msg {
+					link, err := m.client.GetAgentConfigLink(key)
+					if err != nil {
+						return keyActionMsg{err: fmt.Errorf("%s: %w", T("agentconfig_copy_failed"), err)}
+					}
+					if err := clipboard.WriteAll(link); err != nil {
+						return keyActionMsg{err: fmt.Errorf("%s: %w", T("copy_failed"), err)}
+					}
+					return keyActionMsg{action: T("agentconfig_copied")}
+				}
 			}
 			return m, nil
 		case "c":
@@ -404,15 +363,6 @@ func (m keysTabModel) renderContent() string {
 		sb.WriteString(m.editInput.View())
 		sb.WriteString("\n")
 		sb.WriteString(helpStyle.Render(T("enter_add")))
-		sb.WriteString("\n")
-	}
-
-	// AgentConfig export password input
-	if m.agentConfigPrompt {
-		sb.WriteString("\n")
-		sb.WriteString(m.editInput.View())
-		sb.WriteString("\n")
-		sb.WriteString(helpStyle.Render(T("agentconfig_password_hint")))
 		sb.WriteString("\n")
 	}
 

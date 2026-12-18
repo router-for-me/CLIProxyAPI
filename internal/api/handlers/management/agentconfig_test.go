@@ -53,8 +53,23 @@ func TestGetAgentConfigLink(t *testing.T) {
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		t.Fatalf("unmarshal bundle: %v", err)
 	}
-	if envelope["trust"] != "shared" || envelope["src"] != "cliproxyapi" || envelope["label"] != "Desk key" {
+	if envelope["trust"] != "self" || envelope["src"] != "cliproxyapi" || envelope["label"] != "Desk key" {
 		t.Fatalf("envelope = %#v", envelope)
+	}
+	payload, _ := envelope["payload"].(map[string]any)
+	ct, _ := payload["ct"].(string)
+	secretBytes, err := base64.StdEncoding.DecodeString(ct)
+	if err != nil {
+		t.Fatalf("decode ct: %v", err)
+	}
+	var secret struct {
+		Secrets map[string]map[string]string `json:"secrets"`
+	}
+	if err := json.Unmarshal(secretBytes, &secret); err != nil {
+		t.Fatalf("unmarshal secret: %v", err)
+	}
+	if secret.Secrets["cliproxyapi"]["apiKey"] != "sk-client-agentconfig-test" {
+		t.Fatalf("secrets = %#v", secret.Secrets)
 	}
 }
 
@@ -84,10 +99,10 @@ func TestGetAgentConfigLinkRejectsUnknownKeyAndMissingOrigin(t *testing.T) {
 	}
 }
 
-func TestGetAgentConfigLinkEncryptsAPIKeyWithPassword(t *testing.T) {
+func TestGetAgentConfigLinkIncludesAPIKey(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	h := NewHandler(&config.Config{
-		SDKConfig: config.SDKConfig{APIKeys: []string{"sk-client-agentconfig-encrypted"}},
+		SDKConfig: config.SDKConfig{APIKeys: []string{"sk-client-agentconfig-direct"}},
 		RemoteManagement: config.RemoteManagement{
 			BaseURL: "https://relay.example.com",
 		},
@@ -95,7 +110,7 @@ func TestGetAgentConfigLinkEncryptsAPIKeyWithPassword(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/agentconfig",
-		strings.NewReader(`{"api_key":"sk-client-agentconfig-encrypted","password":"backup-pass","models":["gpt-5.4"]}`))
+		strings.NewReader(`{"api_key":"sk-client-agentconfig-direct","models":["gpt-5.4"]}`))
 	h.GetAgentConfigLink(c)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
@@ -116,7 +131,21 @@ func TestGetAgentConfigLinkEncryptsAPIKeyWithPassword(t *testing.T) {
 		t.Fatalf("trust = %v, want self", envelope["trust"])
 	}
 	payload, _ := envelope["payload"].(map[string]any)
-	if payload["alg"] != "PBKDF2-SHA256-AES-256-GCM" {
+	if payload["alg"] != "none" {
 		t.Fatalf("payload = %#v", payload)
+	}
+	ct, _ := payload["ct"].(string)
+	secretBytes, err := base64.StdEncoding.DecodeString(ct)
+	if err != nil {
+		t.Fatalf("decode ct: %v", err)
+	}
+	var secret struct {
+		Secrets map[string]map[string]string `json:"secrets"`
+	}
+	if err := json.Unmarshal(secretBytes, &secret); err != nil {
+		t.Fatalf("unmarshal secret: %v", err)
+	}
+	if secret.Secrets["cliproxyapi"]["apiKey"] != "sk-client-agentconfig-direct" {
+		t.Fatalf("secrets = %#v", secret.Secrets)
 	}
 }
