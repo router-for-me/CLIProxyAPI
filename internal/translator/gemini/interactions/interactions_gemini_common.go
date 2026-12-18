@@ -949,6 +949,55 @@ func extractToolNameList(node ojson.Result) []string {
 	return names
 }
 
+func isInteractionsBuiltinToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "google_search", "web_search", "url_context", "code_execution", "google_maps", "file_search", "computer_use", "mcp_server":
+		return true
+	default:
+		return false
+	}
+}
+
+func geminiDocDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return nil
+	}
+	var declared map[string]struct{}
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			return true
+		}
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			if name := strings.TrimSpace(decl.Get("name").String()); name != "" {
+				if declared == nil {
+					declared = make(map[string]struct{})
+				}
+				declared[name] = struct{}{}
+			}
+			return true
+		})
+		return true
+	})
+	return declared
+}
+
+// partitionInteractionsAllowedTools separates function names eligible for Gemini's
+// functionDeclarations / allowedFunctionNames from built-in Interactions tool names
+// (which translate to non-function entries like googleSearch/urlContext/codeExecution).
+func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, hasBuiltin bool) {
+	declaredFuncs := geminiDocDeclaredFunctionNames(outDoc)
+	for _, name := range allowedNames {
+		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc && isInteractionsBuiltinToolName(name) {
+			hasBuiltin = true
+			continue
+		}
+		functionNames = append(functionNames, name)
+	}
+	return functionNames, hasBuiltin
+}
+
 func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 	cfg := firstExistingPath(root, []string{
 		"toolConfig.functionCallingConfig",
@@ -1062,19 +1111,32 @@ func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
 			}
 			mode = "AUTO"
 		}
+		functionNames, hasBuiltin := partitionInteractionsAllowedTools(outDoc, allowedNames)
 		switch mode {
 		case "NONE":
 			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
 		case "ANY", "VALIDATED":
+			if len(allowedNames) > 0 && len(functionNames) == 0 && hasBuiltin {
+				// Built-in tools (e.g. google_search) are not functionDeclarations;
+				// strip disallowed functions and avoid emitting invalid function-only restrictions.
+				filterGeminiDocFunctionDeclarations(outDoc, nil)
+				return
+			}
 			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
-			if len(allowedNames) > 0 {
-				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", allowedNames)
+			if len(functionNames) > 0 {
+				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
 			}
 		case "AUTO":
 			if len(allowedNames) > 0 {
+				if len(functionNames) == 0 && hasBuiltin {
+					// Strip disallowed functionDeclarations while keeping built-in tools,
+					// and avoid emitting function-only restrictions for built-in selections.
+					filterGeminiDocFunctionDeclarations(outDoc, nil)
+					return
+				}
 				// Gemini does not accept allowedFunctionNames with AUTO mode; narrow
 				// declared functions instead and fail closed when none match.
-				if filterGeminiDocFunctionDeclarations(outDoc, allowedNames) == 0 {
+				if filterGeminiDocFunctionDeclarations(outDoc, functionNames) == 0 {
 					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
 					return
 				}
