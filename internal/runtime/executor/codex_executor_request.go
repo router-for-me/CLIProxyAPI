@@ -702,7 +702,13 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
+	userAgent := codexUserAgent
+	// Cloaking must mask downstream identity, not the operator-configured
+	// OAuth identity. API-key credentials do not inherit OAuth defaults.
+	if configured, _ := codexHeaderDefaults(cfg, auth); configured != "" {
+		userAgent = configured
+	}
+	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
 }
 
