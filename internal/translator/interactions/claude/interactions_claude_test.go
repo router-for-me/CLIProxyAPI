@@ -1701,3 +1701,28 @@ func TestInteractionsClaudeGeminiThoughtSignatureRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestConvertClaudeRequestToInteractions_OfficialToolChoice(t *testing.T) {
+	cases := []struct {
+		name       string
+		toolChoice string
+		wantRaw    string
+	}{
+		{name: "auto", toolChoice: `{"type":"auto"}`, wantRaw: `"auto"`},
+		{name: "any", toolChoice: `{"type":"any"}`, wantRaw: `"any"`},
+		{name: "none", toolChoice: `{"type":"none"}`, wantRaw: `"none"`},
+		{name: "named tool", toolChoice: `{"type":"tool","name":"lookup"}`, wantRaw: `{"allowed_tools":{"mode":"any","tools":["lookup"]}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gemini-4-neon","tool_choice":` + tc.toolChoice + `,"messages":[{"role":"user","content":"hi"}]}`)
+			out, err := ConvertClaudeRequestToInteractions("gemini-4-neon", raw, false)
+			if err != nil {
+				t.Fatalf("ConvertClaudeRequestToInteractions error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice").Raw; got != tc.wantRaw {
+				t.Fatalf("generation_config.tool_choice = %s, want %s. Output: %s", got, tc.wantRaw, string(out))
+			}
+		})
+	}
+}

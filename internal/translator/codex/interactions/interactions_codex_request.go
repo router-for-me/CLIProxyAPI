@@ -119,8 +119,6 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 		{"text", "text"},
 		{"verbosity", "text.verbosity"},
 		{"truncation", "truncation"},
-		{"tool_choice", "tool_choice"},
-		{"toolChoice", "tool_choice"},
 	}
 	for _, sourcePath := range []string{"service_tier", "serviceTier"} {
 		if tier := translatorcommon.NormalizeCodexServiceTier(cfg.Get(sourcePath)); tier != "" {
@@ -128,13 +126,16 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 			break
 		}
 	}
-	hasToolChoice := false
 	for _, paths := range copyRawPaths {
 		if value := cfg.Get(paths.sourcePath); value.Exists() && !doc.Get(paths.targetPath).Exists() {
 			_ = doc.SetRawBytes(paths.targetPath, []byte(value.Raw))
-			if paths.targetPath == "tool_choice" {
-				hasToolChoice = true
-			}
+		}
+	}
+	hasToolChoice := false
+	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
+		if setInteractionsToolChoiceOnCodexDoc(doc, root, cfg.Get(sourcePath)) {
+			hasToolChoice = true
+			break
 		}
 	}
 	return hasToolChoice
@@ -375,6 +376,74 @@ func appendInteractionsFunctionResultToCodex(items *[][]byte, step ojson.Result)
 	*items = append(*items, itemDoc.Bytes())
 }
 
+func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}, declaredHosted map[string]struct{}) {
+	declaredFuncs = make(map[string]struct{})
+	declaredHosted = make(map[string]struct{})
+	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
+		tools.ForEach(func(_, tool ojson.Result) bool {
+			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
+				decls.ForEach(func(_, decl ojson.Result) bool {
+					if name := decl.Get("name").String(); strings.TrimSpace(name) != "" {
+						declaredFuncs[name] = struct{}{}
+					}
+					return true
+				})
+				return true
+			}
+			if decls := tool.Get("functionDeclarations"); decls.Exists() && decls.IsArray() {
+				decls.ForEach(func(_, decl ojson.Result) bool {
+					if name := decl.Get("name").String(); strings.TrimSpace(name) != "" {
+						declaredFuncs[name] = struct{}{}
+					}
+					return true
+				})
+				return true
+			}
+			if name := tool.Get("name").String(); strings.TrimSpace(name) != "" {
+				declaredFuncs[name] = struct{}{}
+				return true
+			}
+			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); translatorcommon.IsOpenAIResponsesHostedToolType(toolType) {
+				declaredHosted[toolType] = struct{}{}
+			}
+			return true
+		})
+	}
+	return declaredFuncs, declaredHosted
+}
+
+func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, toolChoice ojson.Result) bool {
+	parsed, ok := translatorcommon.ParseInteractionsToolChoice(toolChoice)
+	if !ok {
+		return false
+	}
+	declaredFuncs, declaredHosted := codexDeclaredToolMaps(root)
+	isHosted := func(name string) bool {
+		if _, isFunc := declaredFuncs[name]; isFunc {
+			return false
+		}
+		normalized := strings.ToLower(strings.TrimSpace(name))
+		if _, isDeclHosted := declaredHosted[normalized]; isDeclHosted {
+			return true
+		}
+		return translatorcommon.IsOpenAIResponsesHostedToolType(normalized)
+	}
+	parsed = parsed.MapAllowedTools(func(name string) string {
+		if _, isFunc := declaredFuncs[name]; isFunc {
+			return shortenCodexToolNameIfNeeded(name)
+		}
+		if isHosted(name) {
+			return name
+		}
+		// Drop Google-only Interactions built-in tool names that have no Codex declaration.
+		if translatorcommon.IsInteractionsBuiltinToolName(name) {
+			return ""
+		}
+		return shortenCodexToolNameIfNeeded(name)
+	})
+	return translatorcommon.SetOpenAIResponsesToolChoiceWithHostedDoc(doc, parsed, isHosted)
+}
+
 func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolChoice bool) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -384,32 +453,49 @@ func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolC
 		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	var toolItems [][]byte
+	hasFunctionDecl := false
+	appendMarshaled := func(decl map[string]any) {
+		if raw, errMarshal := json.Marshal(decl); errMarshal == nil {
+			toolItems = append(toolItems, raw)
+		}
+	}
 	tools.ForEach(func(_, tool ojson.Result) bool {
 		if decls := tool.Get("function_declarations"); decls.Exists() {
-			appendCodexToolDeclarations(&normalized, decls)
+			var batch []map[string]any
+			appendCodexToolDeclarations(&batch, decls)
+			for _, item := range batch {
+				appendMarshaled(item)
+				hasFunctionDecl = true
+			}
 			return true
 		}
 		if decls := tool.Get("functionDeclarations"); decls.Exists() {
-			appendCodexToolDeclarations(&normalized, decls)
+			var batch []map[string]any
+			appendCodexToolDeclarations(&batch, decls)
+			for _, item := range batch {
+				appendMarshaled(item)
+				hasFunctionDecl = true
+			}
 			return true
 		}
 		if name := tool.Get("name"); name.Exists() {
-			normalized = append(normalized, codexToolFromDeclaration(tool))
+			appendMarshaled(codexToolFromDeclaration(tool))
+			hasFunctionDecl = true
+			return true
+		}
+		if tool.IsObject() {
+			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); translatorcommon.IsOpenAIResponsesHostedToolType(toolType) {
+				toolItems = append(toolItems, []byte(strings.TrimSpace(tool.Raw)))
+			}
 		}
 		return true
 	})
-	if len(normalized) == 0 {
-		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
+	if len(toolItems) == 0 {
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
-		return
-	}
-	_ = doc.SetRawBytes("tools", raw)
-	if !hasToolChoice {
+	translatorcommon.SetRawArrayItemsDoc(doc, "tools", toolItems)
+	if hasFunctionDecl && !hasToolChoice {
 		_ = doc.Set("tool_choice", "auto")
 	}
 }
@@ -434,8 +520,10 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
 	}
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		_ = doc.SetRawBytes("tool_choice", []byte(toolChoice.Raw))
+	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
+		if setInteractionsToolChoiceOnCodexDoc(doc, root, root.Get(sourcePath)) {
+			break
+		}
 	}
 	for _, path := range []string{"parallel_tool_calls", "store", "metadata", "include", "truncation"} {
 		if value := root.Get(path); value.Exists() {
