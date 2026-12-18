@@ -439,32 +439,50 @@ func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolC
 		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	var toolItems [][]byte
+	hasFunctionDecl := false
+	appendMarshaled := func(decl map[string]any) {
+		if raw, errMarshal := json.Marshal(decl); errMarshal == nil {
+			toolItems = append(toolItems, raw)
+		}
+	}
 	tools.ForEach(func(_, tool ojson.Result) bool {
 		if decls := tool.Get("function_declarations"); decls.Exists() {
-			appendCodexToolDeclarations(&normalized, decls)
+			var batch []map[string]any
+			appendCodexToolDeclarations(&batch, decls)
+			for _, item := range batch {
+				appendMarshaled(item)
+				hasFunctionDecl = true
+			}
 			return true
 		}
 		if decls := tool.Get("functionDeclarations"); decls.Exists() {
-			appendCodexToolDeclarations(&normalized, decls)
+			var batch []map[string]any
+			appendCodexToolDeclarations(&batch, decls)
+			for _, item := range batch {
+				appendMarshaled(item)
+				hasFunctionDecl = true
+			}
 			return true
 		}
 		if name := tool.Get("name"); name.Exists() {
-			normalized = append(normalized, codexToolFromDeclaration(tool))
+			appendMarshaled(codexToolFromDeclaration(tool))
+			hasFunctionDecl = true
+			return true
+		}
+		if tool.IsObject() {
+			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); toolType != "" && toolType != "function" && toolType != "custom" {
+				toolItems = append(toolItems, []byte(strings.TrimSpace(tool.Raw)))
+			}
 		}
 		return true
 	})
-	if len(normalized) == 0 {
+	if len(toolItems) == 0 {
 		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
-		return
-	}
-	_ = doc.SetRawBytes("tools", raw)
-	if !hasToolChoice {
+	translatorcommon.SetRawArrayItemsDoc(doc, "tools", toolItems)
+	if hasFunctionDecl && !hasToolChoice {
 		_ = doc.Set("tool_choice", "auto")
 	}
 }

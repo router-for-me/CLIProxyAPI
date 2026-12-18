@@ -162,7 +162,7 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 				if !exists {
 					return "", translatorcommon.ToolChoiceReject
 				}
-				if ns != "" && (winner.Namespace != ns || winner.LocalName != localName) {
+				if (ns != "" || toolType == "function" || toolType == "custom") && (winner.Namespace != ns || winner.LocalName != localName) {
 					return "", translatorcommon.ToolChoiceReject
 				}
 				if (toolType == "function" || toolType == "custom") && winner.ToolType != "" && !strings.EqualFold(winner.ToolType, toolType) {

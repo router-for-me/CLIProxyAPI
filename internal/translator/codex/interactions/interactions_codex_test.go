@@ -840,11 +840,15 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 			t.Fatalf("allowed single hosted tool_choice = %s, want web_search selector. Output: %s", got, string(outAllowedSingle))
 		}
 
-		// allowed_tools mixing hosted tool + declared function
-		payloadMixed := []byte(`{"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["web_search","lookup"]}}}}`)
+		// allowed_tools mixing hosted tool + declared function preserves BOTH tools and tool_choice
+		payloadMixed := []byte(`{"input":"hi","tools":[{"type":"web_search","search_context_size":"low"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["web_search","lookup"]}}}}`)
 		outMixed, err := ConvertInteractionsRequestToCodex("codex-test", payloadMixed, false)
 		if err != nil {
 			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		toolsArr := ojson.GetBytesNoCopy(outMixed, "tools").Array()
+		if len(toolsArr) != 2 || toolsArr[0].Get("type").String() != "web_search" || toolsArr[0].Get("search_context_size").String() != "low" || toolsArr[1].Get("type").String() != "function" || toolsArr[1].Get("name").String() != "lookup" {
+			t.Fatalf("mixed hosted+function tools = %s, want [web_search, lookup]", ojson.GetBytesNoCopy(outMixed, "tools").Raw)
 		}
 		wantMixed := `{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search"},{"type":"function","name":"lookup"}]}`
 		if got := ojson.GetBytesNoCopy(outMixed, "tool_choice").Raw; got != wantMixed {

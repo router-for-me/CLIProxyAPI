@@ -1654,6 +1654,27 @@ func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
 			t.Fatalf("losing namespace child whitelist = %s, want none (fail closed). Output: %s", got, string(outCollision))
 		}
 
+		// Reverse collision: top-level namespace ops.read beats additional_tools direct ops__read; top-level ref must fail closed to "none".
+		reqReverseCollision := []byte(`{
+			"model": "gemini-4-neon",
+			"tools": [
+				{"type": "namespace", "name": "ops", "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}]}
+			],
+			"input": [
+				{"type": "additional_tools", "tools": [{"type": "function", "name": "ops__read", "parameters": {"type": "object"}}]},
+				{"type": "message", "role": "user", "content": "hi"}
+			],
+			"tool_choice": {
+				"type": "allowed_tools",
+				"mode": "required",
+				"tools": [{"type": "function", "name": "ops__read"}]
+			}
+		}`)
+		outReverseCollision, _ := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", reqReverseCollision, false)
+		if got := ojson.GetBytesNoCopy(outReverseCollision, "generation_config.tool_choice").Raw; got != `"none"` {
+			t.Fatalf("reverse collision top-level ref = %s, want none (fail closed). Output: %s", got, string(outReverseCollision))
+		}
+
 		// Type mismatch: custom tool wins, whitelist referencing function must fail closed to "none".
 		reqKindMismatch := []byte(`{
 			"model": "gemini-4-neon",
