@@ -1371,10 +1371,12 @@ oauth:
       # Identifier (agent_name_hint and User-Agent prefix) for Sign in with ChatGPT (SIWC) OAuth and API requests.
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
-      # Default headers for Codex OAuth model requests.
-      # These are used only for file-backed/OAuth Codex requests when the client
-      # does not send the header. `user-agent` applies to HTTP and websocket requests;
-      # `beta-features` only applies to websocket requests. They do not apply to api-keys.codex entries.
+      # Default headers for file-backed/OAuth Codex model requests.
+      # `user-agent` applies to HTTP and websocket requests and remains the forced
+      # OAuth identity when Codex cloaking is enabled; downstream identity headers
+      # still cannot override it. `beta-features` only applies to websocket requests
+      # when the client does not send the header.
+      # These defaults do not apply to api-keys.codex entries.
       # header-defaults:
       #   user-agent: "codex_cli_rs/0.114.0 (Mac OS 14.2.0; x86_64) vscode/1.111.0"
       #   beta-features: "multi_agent"
