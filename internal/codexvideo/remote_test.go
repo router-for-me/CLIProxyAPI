@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -240,6 +241,155 @@ func TestUploadWithoutModelAndC2PAReservation(t *testing.T) {
 	createBody := `{"file_name":"video.webm","file_size":5,"use_case":"codex"}`
 	assertJSONEqual(t, "create body", requests[0].Body, createBody)
 	assertJSONEqual(t, "finalize body", requests[2].Body, `{"pdf_c2pa_create_request":`+createBody+`}`)
+}
+
+func TestUploadAcceptsSameOriginUploadURL(t *testing.T) {
+	noSleep(t)
+	origin, err := url.Parse(backendBaseURL)
+	if err != nil {
+		t.Fatalf("parse backendBaseURL: %v", err)
+	}
+	cases := []struct {
+		name      string
+		uploadURL string
+	}{
+		{
+			name:      "backend base prefix",
+			uploadURL: backendBaseURL + "/fixture",
+		},
+		{
+			name:      "default port with escaped path and query",
+			uploadURL: "https://" + origin.Host + "/fixture/a%2Fb?first=c%2Fd&sig=x%2By%3D",
+		},
+		{
+			name:      "explicit port 443",
+			uploadURL: "https://" + origin.Host + ":443/fixture/a%2Fb?first=c%2Fd&sig=x%2By%3D",
+		},
+		{
+			name:      "case-insensitive host",
+			uploadURL: "https://" + strings.ToUpper(origin.Host) + "/fixture/a%2Fb?first=c%2Fd&sig=x%2By%3D",
+		},
+		{
+			name:      "case-insensitive host with explicit port 443",
+			uploadURL: "https://" + strings.ToUpper(origin.Host) + ":443/fixture",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &fakeTransport{}
+			transport.handle = func(req recordedRequest, index int) *http.Response {
+				switch index {
+				case 0:
+					if req.Method != http.MethodPost || req.URL != filesURL {
+						t.Fatalf("create request = %s %s, want POST %s", req.Method, req.URL, filesURL)
+					}
+					if req.Header.Get("Authorization") != "Bearer test-token" || req.Header.Get("ChatGPT-Account-ID") != "acct-1" {
+						t.Fatalf("create missing auth headers: %v", req.Header)
+					}
+					return response(200, "application/json", `{"file_id":"file_same","upload_url":"`+tc.uploadURL+`","upload_headers":{"Content-Type":"video/mp4","X-Upload-Meta":"ok","Authorization":"Bearer leaked","Proxy-Authorization":"Basic leaked","Cookie":"sid=secret","ChatGPT-Account-ID":"other","Host":"evil.example.com","Content-Length":"999","Transfer-Encoding":"chunked","Connection":"close"}}`)
+				case 1:
+					if req.Method != http.MethodPut || req.URL != tc.uploadURL || req.Body != "control" {
+						t.Fatalf("PUT request = %s %s body=%q, want PUT %s body=%q", req.Method, req.URL, req.Body, tc.uploadURL, "control")
+					}
+					for blocked := range blockedUploadHeader {
+						if got := req.Header.Get(blocked); got != "" {
+							t.Fatalf("PUT forwarded blocked header %q = %q", blocked, got)
+						}
+					}
+					if req.Header.Get("Content-Type") != "video/mp4" || req.Header.Get("X-Upload-Meta") != "ok" {
+						t.Fatalf("PUT dropped allowed upload headers: %v", req.Header)
+					}
+					if req.Header.Get("x-ms-blob-type") != "BlockBlob" || len(req.Header.Get("x-ms-client-request-id")) != 36 {
+						t.Fatalf("PUT missing blob headers: %v", req.Header)
+					}
+					return response(201, "", "")
+				case 2:
+					if req.Method != http.MethodPost || req.URL != filesURL+"/file_same/uploaded" {
+						t.Fatalf("finalize request = %s %s", req.Method, req.URL)
+					}
+					if req.Header.Get("Authorization") != "Bearer test-token" || req.Header.Get("ChatGPT-Account-ID") != "acct-1" {
+						t.Fatalf("finalize missing auth headers: %v", req.Header)
+					}
+					return response(200, "application/json", `{"status":"success","download_url":"https://files.oaiusercontent.com/file_same"}`)
+				}
+				return nil
+			}
+			ref, errUpload := newRemote(transport).Upload(t.Context(), []byte("control"), "gpt-6.3-astra")
+			if errUpload != nil {
+				t.Fatalf("Upload() error = %v", errUpload)
+			}
+			if ref != "sediment://file_same" {
+				t.Fatalf("Upload() = %q, want sediment://file_same", ref)
+			}
+			if got := len(transport.all()); got != 3 {
+				t.Fatalf("requests = %d, want 3", got)
+			}
+		})
+	}
+}
+
+func TestValidateUploadURLRejectsUnsafeSameOriginVariants(t *testing.T) {
+	origin, err := url.Parse(backendBaseURL)
+	if err != nil {
+		t.Fatalf("parse backendBaseURL: %v", err)
+	}
+	host := origin.Host
+	cases := []string{
+		"http://" + host + "/put",
+		"https://user@" + host + "/put",
+		"https://user:pass@" + host + "/put",
+		"https://" + host + "@evil.example.com/put",
+		"https://" + host + ".evil.example.com/put",
+		"https://sub." + host + "/put",
+		"https://not" + host + "/put",
+		"https://" + host + ":444/put",
+		"https://" + host + ":0443/put",
+		"https://" + host + ":/put",
+		"https://" + host + "./put",
+		"https://[" + host + "]/put",
+		"https://" + host,
+		"https://" + host + "/",
+		"https://" + host + "?sig=1",
+		"https://" + host + "/?sig=1",
+		"https://" + host + "/put#fragment",
+		"https://" + host + "/put#",
+		"https://127.0.0.1/put",
+		"https://[::1]/put",
+	}
+	for _, target := range cases {
+		t.Run(target, func(t *testing.T) {
+			if _, errValidate := validateUploadURL(target); errValidate == nil {
+				t.Fatalf("validateUploadURL(%q) error = nil, want rejection", target)
+			}
+		})
+	}
+}
+
+func TestUploadSameOriginDoesNotFollowRedirectsOrLeakSignature(t *testing.T) {
+	noSleep(t)
+	transport := &fakeTransport{}
+	transport.handle = func(req recordedRequest, index int) *http.Response {
+		switch index {
+		case 0:
+			return response(200, "application/json", `{"file_id":"file_same","upload_url":"`+backendBaseURL+`/fixture?sig=secret-signature"}`)
+		case 1:
+			if req.Method != http.MethodPut {
+				t.Fatalf("second request method = %s, want PUT", req.Method)
+			}
+			return response(http.StatusTemporaryRedirect, "", "", "Location", "https://evil.example.com/steal")
+		}
+		return nil
+	}
+	_, err := newRemote(transport).Upload(t.Context(), []byte("control"), "gpt-6.3-astra")
+	if err == nil {
+		t.Fatal("Upload() error = nil, want redirect failure")
+	}
+	if strings.Contains(err.Error(), "secret-signature") || strings.Contains(err.Error(), "evil.example.com") {
+		t.Fatalf("error leaks redirect or signature details: %v", err)
+	}
+	if got := len(transport.all()); got != 2 {
+		t.Fatalf("requests = %d, want 2 (create + blocked PUT redirect)", got)
+	}
 }
 
 func TestUploadRejectsUnsafeUploadURLs(t *testing.T) {

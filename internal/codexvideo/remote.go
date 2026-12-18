@@ -370,6 +370,14 @@ func validateUploadURL(raw string) (*url.URL, error) {
 	if port := parsed.Port(); port != "" && port != "443" {
 		return nil, errors.New("codexvideo: upload_url is not an allowed HTTPS upload URL")
 	}
+	// File creation may return a same-origin upload URL on the backend itself.
+	// Allow only the exact backend authority without trusting its subdomains.
+	if sameOriginUploadHost(parsed) {
+		if parsed.Path == "" || parsed.Path == "/" || parsed.Fragment != "" || strings.Contains(raw, "#") {
+			return nil, errors.New("codexvideo: upload_url is not an allowed HTTPS upload URL")
+		}
+		return parsed, nil
+	}
 	host := strings.ToLower(parsed.Hostname())
 	for _, suffix := range uploadHostSuffixes {
 		if len(host) > len(suffix) && strings.HasSuffix(host, suffix) && validHostLabels(strings.TrimSuffix(host, suffix)) {
@@ -377,6 +385,18 @@ func validateUploadURL(raw string) (*url.URL, error) {
 		}
 	}
 	return nil, errors.New("codexvideo: upload_url host is not a known upload host")
+}
+
+func sameOriginUploadHost(parsed *url.URL) bool {
+	origin, err := url.Parse(backendBaseURL)
+	if err != nil || origin.Scheme != "https" || origin.Host == "" {
+		return false
+	}
+	originHost := origin.Hostname()
+	if port := origin.Port(); port != "" && port != "443" {
+		return strings.EqualFold(parsed.Host, origin.Host)
+	}
+	return strings.EqualFold(parsed.Host, originHost) || strings.EqualFold(parsed.Host, originHost+":443")
 }
 
 func validHostLabels(prefix string) bool {

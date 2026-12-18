@@ -38,24 +38,25 @@ type sessionEntry struct {
 
 // SessionCache provides TTL-based session to auth mapping with automatic cleanup.
 type SessionCache struct {
-	mu                  sync.RWMutex
-	entries             map[string]sessionEntry
-	groups              map[string]sessionEntry
-	evictionOrder       *list.List
-	evictionElements    map[string]*list.Element
-	maxEntries          int
-	ttl                 time.Duration
-	nowFunc             func() time.Time
-	stopCh              chan struct{}
-	stopOnce            sync.Once
-	sessionGroups       map[string]map[string]struct{}
-	affinityAliasGroups map[string]map[string]struct{}
-	bindingSequence     uint64
-	invalidationEpoch   uint64
-	releasedSessions    *sessionReleaseTracker
-	releasedAuths       *sessionReleaseTracker
-	releasedHistory     *sessionHistoryTracker
-	protectModel        func(string) bool
+	mu                       sync.RWMutex
+	entries                  map[string]sessionEntry
+	groups                   map[string]sessionEntry
+	evictionOrder            *list.List
+	evictionElements         map[string]*list.Element
+	maxEntries               int
+	ttl                      time.Duration
+	nowFunc                  func() time.Time
+	stopCh                   chan struct{}
+	stopOnce                 sync.Once
+	sessionGroups            map[string]map[string]struct{}
+	affinityAliasGroups      map[string]map[string]struct{}
+	bindingSequence          uint64
+	invalidationEpoch        uint64
+	releasedSessions         *sessionReleaseTracker
+	releasedAuths            *sessionReleaseTracker
+	releasedUnprotectedAuths *authModelReleaseTracker
+	releasedHistory          *sessionHistoryTracker
+	protectModel             func(string) bool
 }
 
 type sessionReleaseEntry struct {
@@ -119,6 +120,161 @@ func (t *sessionReleaseTracker) epoch(key string) uint64 {
 		}
 	}
 	return t.evictedMaxEpoch
+}
+
+type authModelReleaseRecord struct {
+	epoch          uint64
+	excludedModels map[string]struct{}
+	shouldKeep     func(string) bool
+}
+
+type authModelReleaseEntry struct {
+	authID  string
+	records []authModelReleaseRecord
+}
+
+type authModelReleaseTracker struct {
+	maxEntries      int
+	order           *list.List
+	entries         map[string]*list.Element
+	evictedMaxEpoch uint64
+}
+
+func newAuthModelReleaseTracker(maxEntries int) *authModelReleaseTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxSessionEntries
+	}
+	return &authModelReleaseTracker{
+		maxEntries: maxEntries,
+		order:      list.New(),
+		entries:    make(map[string]*list.Element),
+	}
+}
+
+func isStringSetSuperset(superset, subset map[string]struct{}) bool {
+	if len(subset) == 0 {
+		return true
+	}
+	if len(superset) < len(subset) {
+		return false
+	}
+	for k := range subset {
+		if _, ok := superset[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *authModelReleaseTracker) record(authID string, epoch uint64, excludedModels map[string]struct{}, shouldKeep func(string) bool) {
+	if t == nil || authID == "" || epoch == 0 {
+		return
+	}
+	var excludedCopy map[string]struct{}
+	if len(excludedModels) > 0 {
+		excludedCopy = make(map[string]struct{}, len(excludedModels))
+		for k := range excludedModels {
+			if norm := canonicalModelLookupKey(k); norm != "" {
+				excludedCopy[norm] = struct{}{}
+			}
+		}
+	}
+	rec := authModelReleaseRecord{
+		epoch:          epoch,
+		excludedModels: excludedCopy,
+		shouldKeep:     shouldKeep,
+	}
+	if elem, ok := t.entries[authID]; ok {
+		entry := elem.Value.(authModelReleaseEntry)
+		if rec.shouldKeep == nil {
+			kept := entry.records[:0]
+			for _, older := range entry.records {
+				if older.shouldKeep == nil && isStringSetSuperset(older.excludedModels, rec.excludedModels) {
+					continue
+				}
+				kept = append(kept, older)
+			}
+			entry.records = kept
+		}
+		entry.records = append(entry.records, rec)
+		const maxRecordsPerAuth = 16
+		if len(entry.records) > maxRecordsPerAuth {
+			dropped := entry.records[0]
+			if dropped.epoch > t.evictedMaxEpoch {
+				t.evictedMaxEpoch = dropped.epoch
+			}
+			entry.records = append([]authModelReleaseRecord(nil), entry.records[1:]...)
+		}
+		elem.Value = entry
+		t.order.MoveToBack(elem)
+		return
+	}
+	elem := t.order.PushBack(authModelReleaseEntry{
+		authID:  authID,
+		records: []authModelReleaseRecord{rec},
+	})
+	t.entries[authID] = elem
+	for t.order.Len() > t.maxEntries {
+		oldest := t.order.Front()
+		if oldest == nil {
+			break
+		}
+		t.order.Remove(oldest)
+		if entry, ok := oldest.Value.(authModelReleaseEntry); ok {
+			delete(t.entries, entry.authID)
+			for _, older := range entry.records {
+				if older.epoch > t.evictedMaxEpoch {
+					t.evictedMaxEpoch = older.epoch
+				}
+			}
+		}
+	}
+}
+
+func (t *authModelReleaseTracker) clear(authID string) {
+	if t == nil || authID == "" {
+		return
+	}
+	if elem, ok := t.entries[authID]; ok {
+		t.order.Remove(elem)
+		delete(t.entries, authID)
+	}
+}
+
+func (t *authModelReleaseTracker) isReleasedAfter(authID string, minEpoch uint64, model string) bool {
+	if t == nil || authID == "" {
+		return false
+	}
+	if t.evictedMaxEpoch > minEpoch {
+		return true
+	}
+	elem, ok := t.entries[authID]
+	if !ok {
+		return false
+	}
+	entry, okEntry := elem.Value.(authModelReleaseEntry)
+	if !okEntry {
+		return false
+	}
+	modelKey := canonicalModelLookupKey(model)
+	for _, rec := range entry.records {
+		if rec.epoch <= minEpoch {
+			continue
+		}
+		if rec.shouldKeep != nil {
+			if model == "" || !rec.shouldKeep(model) {
+				return true
+			}
+			continue
+		}
+		if modelKey == "" {
+			return true
+		}
+		if _, excluded := rec.excludedModels[modelKey]; !excluded {
+			return true
+		}
+	}
+	return false
 }
 
 type sessionHistoryEntry struct {
@@ -258,9 +414,22 @@ func (c *SessionCache) ensureInitializedLocked() {
 	if c.releasedAuths == nil {
 		c.releasedAuths = newSessionReleaseTracker(c.maxEntries)
 	}
+	if c.releasedUnprotectedAuths == nil {
+		c.releasedUnprotectedAuths = newAuthModelReleaseTracker(c.maxEntries)
+	}
 	if c.releasedHistory == nil {
 		c.releasedHistory = newSessionHistoryTracker(c.maxEntries)
 	}
+}
+
+// TTL returns the configured session affinity lifetime.
+func (c *SessionCache) TTL() time.Duration {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ttl
 }
 
 // InvalidationEpoch returns the current monotonic invalidation epoch.
@@ -271,6 +440,34 @@ func (c *SessionCache) InvalidationEpoch() uint64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.invalidationEpoch
+}
+
+func (c *SessionCache) isReleasedAfter(authID string, sessionIDs []string, minEpoch uint64, scoped ...string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isReleasedAfterLocked(authID, sessionIDs, minEpoch, scoped...)
+}
+
+func (c *SessionCache) isReleasedAfterForModel(authID string, sessionIDs []string, minEpoch uint64, model string, scoped ...string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.isReleasedAfterForModelLocked(authID, sessionIDs, minEpoch, model, scoped...)
+}
+
+func (c *SessionCache) isReleasedAfterForModelLocked(authID string, sessionIDs []string, minEpoch uint64, model string, scoped ...string) bool {
+	if c.isReleasedAfterLocked(authID, sessionIDs, minEpoch, scoped...) {
+		return true
+	}
+	if c.releasedUnprotectedAuths != nil && c.releasedUnprotectedAuths.isReleasedAfter(authID, minEpoch, model) {
+		return true
+	}
+	return false
 }
 
 func (c *SessionCache) isReleasedAfterLocked(authID string, sessionIDs []string, minEpoch uint64, scoped ...string) bool {
@@ -946,6 +1143,65 @@ func (c *SessionCache) lookupExplicitAffinityLocked(sessionID, key, callerScope 
 // identity pointing to an auth ID not in replaceableAuthIDs. When an unexpected binding is
 // present, it leaves existing bindings untouched and returns concurrent=true so the caller
 // can adopt it or enforce rebind policy without overwriting it.
+func (c *SessionCache) peekConcurrentExplicitBinding(
+	replaceableAuthIDs map[string]struct{},
+	lookupPrimaryID, lookupPrimaryKey string,
+	lookupFallbackID, lookupFallbackKey string,
+	lookupAliasIDs, lookupAliasKeys []string,
+	agProviders map[string]struct{},
+	preferExactModel bool,
+	callerScopes ...string,
+) (concurrentExplicitBinding, bool) {
+	if c == nil {
+		return concurrentExplicitBinding{}, false
+	}
+	isReplaceable := func(id string) bool {
+		if id == "" {
+			return true
+		}
+		_, okReplace := replaceableAuthIDs[id]
+		return okReplace
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.now()
+	callerScope := sessionBindingCallerScope(callerScopes)
+
+	if matchedSID, matchedAliases, existingAuthID, existingProvider, existingXA, hit := c.lookupExplicitAffinityLocked(lookupPrimaryID, lookupPrimaryKey, callerScope, agProviders, preferExactModel, now); hit && !isReplaceable(existingAuthID) {
+		return concurrentExplicitBinding{
+			sessionID:    matchedSID,
+			aliases:      matchedAliases,
+			authID:       existingAuthID,
+			provider:     existingProvider,
+			crossAccount: existingXA,
+		}, true
+	}
+	for idx := 0; idx < len(lookupAliasKeys) && idx < len(lookupAliasIDs); idx++ {
+		if matchedSID, matchedAliases, existingAuthID, existingProvider, existingXA, hit := c.lookupExplicitAffinityLocked(lookupAliasIDs[idx], lookupAliasKeys[idx], callerScope, agProviders, preferExactModel, now); hit && !isReplaceable(existingAuthID) {
+			return concurrentExplicitBinding{
+				sessionID:    matchedSID,
+				aliases:      matchedAliases,
+				authID:       existingAuthID,
+				provider:     existingProvider,
+				crossAccount: existingXA,
+				fromAlias:    true,
+			}, true
+		}
+	}
+	if lookupFallbackKey != "" {
+		if matchedSID, matchedAliases, existingAuthID, existingProvider, existingXA, hit := c.lookupExplicitAffinityLocked(lookupFallbackID, lookupFallbackKey, callerScope, agProviders, preferExactModel, now); hit && !isReplaceable(existingAuthID) {
+			return concurrentExplicitBinding{
+				sessionID:    matchedSID,
+				aliases:      matchedAliases,
+				authID:       existingAuthID,
+				provider:     existingProvider,
+				crossAccount: existingXA,
+			}, true
+		}
+	}
+	return concurrentExplicitBinding{}, false
+}
+
 func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 	authID, provider, canonicalSessionID, canonicalCacheKey string,
 	crossAccount bool,
@@ -962,8 +1218,34 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 	preferExactModel bool,
 	callerScopes ...string,
 ) (bool, concurrentExplicitBinding, bool) {
+	bound, existing, concurrent, _ := c.setSessionAliasesPreserveForeignOwnersIfUnchangedWithEpoch(
+		authID, provider, canonicalSessionID, canonicalCacheKey,
+		crossAccount, primaryKeys, primaryKeySessionIDs, aliasCandidates,
+		minEpoch, guardedSessionIDs, replaceableAuthIDs,
+		lookupPrimaryID, lookupPrimaryKey, lookupFallbackID, lookupFallbackKey,
+		lookupAliasIDs, lookupAliasKeys, agProviders, preferExactModel, callerScopes...,
+	)
+	return bound, existing, concurrent
+}
+
+func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchangedWithEpoch(
+	authID, provider, canonicalSessionID, canonicalCacheKey string,
+	crossAccount bool,
+	primaryKeys []string,
+	primaryKeySessionIDs map[string]string,
+	aliasCandidates []sessionAliasCandidate,
+	minEpoch uint64,
+	guardedSessionIDs []string,
+	replaceableAuthIDs map[string]struct{},
+	lookupPrimaryID, lookupPrimaryKey string,
+	lookupFallbackID, lookupFallbackKey string,
+	lookupAliasIDs, lookupAliasKeys []string,
+	agProviders map[string]struct{},
+	preferExactModel bool,
+	callerScopes ...string,
+) (bool, concurrentExplicitBinding, bool, uint64) {
 	if c == nil || authID == "" {
-		return false, concurrentExplicitBinding{}, false
+		return false, concurrentExplicitBinding{}, false, 0
 	}
 	isReplaceable := func(id string) bool {
 		if id == "" {
@@ -985,7 +1267,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 			authID:       existingAuthID,
 			provider:     existingProvider,
 			crossAccount: existingXA,
-		}, true
+		}, true, c.invalidationEpoch
 	}
 	for idx := 0; idx < len(lookupAliasKeys) && idx < len(lookupAliasIDs); idx++ {
 		if matchedSID, matchedAliases, existingAuthID, existingProvider, existingXA, hit := c.lookupExplicitAffinityLocked(lookupAliasIDs[idx], lookupAliasKeys[idx], callerScope, agProviders, preferExactModel, now); hit && !isReplaceable(existingAuthID) {
@@ -996,7 +1278,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 				provider:     existingProvider,
 				crossAccount: existingXA,
 				fromAlias:    true,
-			}, true
+			}, true, c.invalidationEpoch
 		}
 	}
 	if lookupFallbackKey != "" {
@@ -1007,12 +1289,12 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 				authID:       existingAuthID,
 				provider:     existingProvider,
 				crossAccount: existingXA,
-			}, true
+			}, true, c.invalidationEpoch
 		}
 	}
 
-	if c.isReleasedAfterLocked(authID, guardedSessionIDs, minEpoch, provider, callerScope) {
-		return false, concurrentExplicitBinding{}, false
+	if c.isReleasedAfterForModelLocked(authID, guardedSessionIDs, minEpoch, sessionAffinityCacheKeyModel(canonicalCacheKey), provider, callerScope) {
+		return false, concurrentExplicitBinding{}, false, c.invalidationEpoch
 	}
 	if canonicalCacheKey != "" {
 		for _, primaryKey := range primaryKeys {
@@ -1028,7 +1310,7 @@ func (c *SessionCache) setSessionAliasesPreserveForeignOwnersIfUnchanged(
 	binding.provider = provider
 	binding.primaryKeySessionIDs = cloneStringMap(primaryKeySessionIDs)
 	c.setAliasesLocked(authID, binding, true, crossAccount, now, keys...)
-	return true, concurrentExplicitBinding{}, false
+	return true, concurrentExplicitBinding{}, false, c.invalidationEpoch
 }
 
 // setSessionAliasesAdoptedPreserveOtherLiveBindings refreshes or attaches only those primary
@@ -1437,6 +1719,26 @@ func sessionAffinityCacheKeyModel(cacheKey string) string {
 		return ""
 	}
 	return cacheKey[idx+2:]
+}
+
+func sessionAffinityCacheKeyProvider(cacheKey, callerScope string) string {
+	rest := cacheKey
+	if callerScope != "" {
+		prefix := callerScope + "\x00"
+		if !strings.HasPrefix(rest, prefix) {
+			return ""
+		}
+		rest = rest[len(prefix):]
+	}
+	idx := strings.Index(rest, "::")
+	if idx <= 0 {
+		return ""
+	}
+	prov := rest[:idx]
+	if strings.ContainsRune(prov, '\x00') {
+		return ""
+	}
+	return prov
 }
 
 func (c *SessionCache) isProtectedPeerModel(peer sessionEntry) bool {
@@ -1893,20 +2195,26 @@ func (c *SessionCache) latestParentAffinityAuth(parentSessionID string, provider
 
 // Touch refreshes the expiration for a session binding if it currently matches expectedAuthID.
 func (c *SessionCache) Touch(sessionID, expectedAuthID string) bool {
+	_, _, _, _, _, ok := c.touchWithDetails(sessionID, expectedAuthID)
+	return ok
+}
+
+func (c *SessionCache) touchWithDetails(sessionID, expectedAuthID string) (observedAt, expiresAt time.Time, epoch uint64, crossAccount bool, identitySessionIDs []string, ok bool) {
 	if c == nil || sessionID == "" || expectedAuthID == "" {
-		return false
+		return time.Time{}, time.Time{}, 0, false, nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
 	now := c.now()
-	entry, ok := c.entries[sessionID]
-	if !ok || entry.authID != expectedAuthID || !now.Before(entry.expiresAt) {
-		return false
+	entry, exists := c.entries[sessionID]
+	if !exists || entry.authID != expectedAuthID || !now.Before(entry.expiresAt) {
+		return time.Time{}, time.Time{}, 0, false, nil, false
 	}
+	expires := now.Add(c.ttl)
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(expectedAuthID, now.Add(c.ttl), aliases, entry.binding, entry.crossAccount, entry)
-	return true
+	c.replaceAliasGroupsLocked(expectedAuthID, expires, aliases, entry.binding, entry.crossAccount, entry)
+	return now, expires, c.invalidationEpoch, entry.crossAccount, bindingIdentitySessionIDs(entry.binding), true
 }
 
 // CompareAndDelete removes the session binding only if it is currently bound to expectedAuthID.
@@ -2047,6 +2355,7 @@ func (c *SessionCache) InvalidateAuthCount(authID string) int {
 	}
 	c.invalidationEpoch++
 	c.releasedAuths.record(authID, c.invalidationEpoch)
+	c.releasedUnprotectedAuths.clear(authID)
 	return removed
 }
 
@@ -2060,6 +2369,20 @@ func (c *SessionCache) InvalidateAuthUnprotectedCount(authID string, shouldKeep 
 	if shouldKeep == nil {
 		return c.InvalidateAuthCount(authID)
 	}
+	return c.invalidateAuthUnprotectedLockedHelper(authID, nil, shouldKeep)
+}
+
+func (c *SessionCache) invalidateAuthUnprotectedWithModels(authID string, excludedModels map[string]struct{}) int {
+	if c == nil || authID == "" {
+		return 0
+	}
+	if len(excludedModels) == 0 {
+		return c.InvalidateAuthCount(authID)
+	}
+	return c.invalidateAuthUnprotectedLockedHelper(authID, excludedModels, nil)
+}
+
+func (c *SessionCache) invalidateAuthUnprotectedLockedHelper(authID string, excludedModels map[string]struct{}, shouldKeep func(model string) bool) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
@@ -2070,9 +2393,22 @@ func (c *SessionCache) InvalidateAuthUnprotectedCount(authID string, shouldKeep 
 		}
 		keep := false
 		for _, alias := range group.aliases {
-			if model := sessionAffinityCacheKeyModel(alias); model != "" && shouldKeep(model) {
-				keep = true
-				break
+			model := sessionAffinityCacheKeyModel(alias)
+			if model == "" {
+				continue
+			}
+			if shouldKeep != nil {
+				if shouldKeep(model) {
+					keep = true
+					break
+				}
+				continue
+			}
+			if key := canonicalModelLookupKey(model); key != "" {
+				if _, ok := excludedModels[key]; ok {
+					keep = true
+					break
+				}
 			}
 		}
 		if keep {
@@ -2082,6 +2418,8 @@ func (c *SessionCache) InvalidateAuthUnprotectedCount(authID string, shouldKeep 
 		c.removeAliasGroupLocked(group)
 		removed++
 	}
+	c.invalidationEpoch++
+	c.releasedUnprotectedAuths.record(authID, c.invalidationEpoch, excludedModels, shouldKeep)
 	return removed
 }
 
@@ -2111,8 +2449,13 @@ func untypedCacheKeyMatchesAnySessionID(cacheKey string, targets map[string]stru
 // in sessionIDs, records the release epoch for each candidate ID to guard against
 // stale concurrent binds, and returns the number of removed bindings.
 func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
+	removed, _ := c.invalidateSessionsWithVerified(sessionIDs)
+	return removed
+}
+
+func (c *SessionCache) invalidateSessionsWithVerified(sessionIDs []string) (int, []string) {
 	if c == nil || len(sessionIDs) == 0 {
-		return 0
+		return 0, nil
 	}
 	targets := make(map[string]struct{}, len(sessionIDs))
 	for _, rawID := range sessionIDs {
@@ -2122,7 +2465,7 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 		}
 	}
 	if len(targets) == 0 {
-		return 0
+		return 0, nil
 	}
 
 	c.mu.Lock()
@@ -2181,6 +2524,8 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 		}
 	}
 	removed := 0
+	releasedBindingSeen := make(map[string]struct{})
+	var releasedBindingKeys []string
 	for _, group := range groupsSnapshot {
 		removeWholeGroup := false
 		var matchedAffinityOnlyKeys []string
@@ -2228,6 +2573,27 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 		}
 
 		if removeWholeGroup {
+			if group.binding.sessionID != "" && len(group.aliases) > 0 {
+				identities := bindingIdentitySessionIDs(group.binding)
+				for _, aliasKey := range group.aliases {
+					modelKey := sessionAffinityCacheKeyModel(aliasKey)
+					routeProvider := sessionAffinityCacheKeyProvider(aliasKey, group.binding.callerScope)
+					if routeProvider == "" {
+						routeProvider = group.binding.provider
+					}
+					for _, sid := range identities {
+						bk := ExplicitSessionBindingKey(group.binding.callerScope, routeProvider, modelKey, sid)
+						if bk == "" {
+							continue
+						}
+						if _, exists := releasedBindingSeen[bk]; exists {
+							continue
+						}
+						releasedBindingSeen[bk] = struct{}{}
+						releasedBindingKeys = append(releasedBindingKeys, bk)
+					}
+				}
+			}
 			c.recordReleasedGroupHistoryLocked(group)
 			c.removeAliasGroupLocked(group)
 			removed++
@@ -2256,7 +2622,7 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 			removed++
 		}
 	}
-	return removed
+	return removed, releasedBindingKeys
 }
 
 // Stop terminates the background cleanup goroutine.

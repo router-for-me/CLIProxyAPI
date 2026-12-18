@@ -35,17 +35,19 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 		version:           "1.0.0",
 		priority:          priority,
 		runtimeGeneration: nextPluginRuntimeGeneration(),
+		configGeneration:  1,
 		plugin:            plugin,
 		registered:        true,
 	}
 	record := capabilityRecord{
-		id:       id,
-		path:     lp.path,
-		version:  lp.version,
-		meta:     plugin.Metadata,
-		plugin:   plugin,
-		priority: priority,
-		loaded:   lp,
+		id:               id,
+		path:             lp.path,
+		version:          lp.version,
+		configGeneration: lp.configGeneration,
+		meta:             plugin.Metadata,
+		plugin:           plugin,
+		priority:         priority,
+		loaded:           lp,
 	}
 	records = append(records, record)
 	sortRecords(records)

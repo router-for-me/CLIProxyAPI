@@ -117,6 +117,7 @@ import "C"
 import (
 	"bytes"
 	"context"
+
 	"errors"
 	"fmt"
 	"io"
@@ -128,12 +129,15 @@ import (
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2/native"
 )
 
 const (
 	pluginDlopenProbeEnv       = "CLIPROXY_PLUGIN_DLOPEN_PROBE"
 	pluginDlopenProbeStatusEnv = "CLIPROXY_PLUGIN_DLOPEN_PROBE_STATUS"
 	probeStatusStarted         = "started"
+	probeStatusV2Init          = "initializing_v2"
 	probeStatusLoaded          = "loaded"
 	probeStatusDlopenNull      = "dlopen_null"
 	maxPluginProbeOutputBytes  = 64 * 1024
@@ -147,6 +151,20 @@ var (
 	unixDlopen            = defaultUnixDlopen
 )
 
+func lookupUnix(handle unsafe.Pointer) (unsafe.Pointer, uint32, error) {
+	lookup := func(name string) unsafe.Pointer {
+		sym := C.CString(name)
+		defer C.free(unsafe.Pointer(sym))
+		return C.cliproxy_dlsym(handle, sym)
+	}
+	v2 := lookup("cliproxy_plugin_init_v2")
+	if v2 != nil {
+		return v2, 2, nil
+	}
+	v1 := lookup("cliproxy_plugin_init")
+	version, err := chooseEntry(false, v1 != nil)
+	return v1, version, err
+}
 func defaultUnixDlopen(path string) unsafe.Pointer {
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
@@ -162,6 +180,7 @@ func init() {
 type dynamicLibraryLoader struct{}
 
 type dynamicLibraryClient struct {
+	binary   *native.Client
 	handle   unsafe.Pointer
 	tempPath string
 	digest   string
@@ -192,11 +211,12 @@ func (dynamicLibraryLoader) Open(file pluginFile, host *Host) (pluginClient, err
 	// the client logically and deliberately leak the mapped image together
 	// with any host callback state the runtime may reference.
 
-	cSymbol := C.CString("cliproxy_plugin_init")
-	initSymbol := C.cliproxy_dlsym(handle, cSymbol)
-	C.free(unsafe.Pointer(cSymbol))
-	if initSymbol == nil {
-		return nil, fmt.Errorf("missing cliproxy_plugin_init: %s", dlerrorString())
+	initSymbol, version, errLookup := lookupUnix(handle)
+	if errLookup != nil {
+		return nil, errLookup
+	}
+	if version == 2 {
+		return (&dynamicLibraryClient{handle: handle, tempPath: loadPath, digest: digest, host: host, pluginID: file.ID, instance: &hostCallbackInstance{}}).openBinary(initSymbol)
 	}
 
 	hostAPI := (*C.cliproxy_host_api)(C.malloc(C.size_t(unsafe.Sizeof(C.cliproxy_host_api{}))))
@@ -315,6 +335,10 @@ func (c *dynamicLibraryClient) close() {
 		c.host.closeHostHTTPCallbackInstance(c.pluginID, c.instance)
 		c.host = nil
 	}
+	if c.binary != nil {
+		c.binary.Close()
+		return
+	}
 	if c.api.shutdown != nil {
 		C.cliproxy_shutdown_plugin(c.api.shutdown)
 		c.api.shutdown = nil
@@ -397,10 +421,16 @@ func runPluginDlopenProbe(probePath string) {
 		C.cliproxy_probe_exit(0)
 		return
 	}
-	cSymbol := C.CString("cliproxy_plugin_init")
-	initSymbol := C.cliproxy_dlsym(handle, cSymbol)
-	C.free(unsafe.Pointer(cSymbol))
-	if initSymbol != nil {
+	initSymbol, version, _ := lookupUnix(handle)
+	if version == 2 {
+		writeProbeStatus(statusPath, probeStatusV2Init)
+		probe, err := native.Open(initSymbol, nil)
+		if err != nil {
+			C.cliproxy_probe_exit(1)
+			return
+		}
+		probe.Close()
+	} else if initSymbol != nil {
 		_ = C.cliproxy_probe_init_and_shutdown(initSymbol, C.uint32_t(pluginHostABIVersion))
 	}
 	writeProbeStatus(statusPath, probeStatusLoaded)
@@ -537,7 +567,7 @@ func probePluginLibrary(sourcePath, loadPath string) error {
 			return nil
 		case probeStatusDlopenNull:
 			return nil
-		case probeStatusStarted:
+		case probeStatusStarted, probeStatusV2Init:
 			detail := "preflight probe exited prematurely before completing initialization"
 			if firstLine := firstNonEmptyLine(stderrText); firstLine != "" {
 				detail = fmt.Sprintf("%s: %s", detail, firstLine)
@@ -550,7 +580,8 @@ func probePluginLibrary(sourcePath, loadPath string) error {
 	}
 
 	detail := describePluginProbeFailure(errRun, stderrText)
-	if statusText == probeStatusStarted && isCacheablePluginProbeFailure(errRun, stderrText) {
+	// Initializers may have external side effects. Never probe a second shadow after entering v2.
+	if statusText == probeStatusV2Init || statusText == probeStatusStarted && isCacheablePluginProbeFailure(errRun, stderrText) {
 		probedPluginShadows.Store(cacheKey, detail)
 	}
 	return fmt.Errorf("dlopen %s: %s", sourcePath, detail)

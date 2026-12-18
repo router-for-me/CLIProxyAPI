@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +113,22 @@ type SDKConfig struct {
 	// NonStreamKeepAliveInterval controls how often blank lines are emitted for non-streaming responses.
 	// <= 0 disables keep-alives. Value is in seconds.
 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
+
+	// CooldownStatusCode configures the client-facing HTTP status code returned
+	// when all eligible credentials for a model are cooling down.
+	// 0 (default) keeps HTTP 429 Too Many Requests; values in [400, 599] are
+	// honored as-is, and out-of-range values fall back to 429.
+	CooldownStatusCode int `yaml:"cooldown-status-code" json:"cooldown-status-code"`
+}
+
+// EffectiveCooldownStatusCode returns the client-facing HTTP status code used
+// for model/pool cooldown responses. Values in [400, 599] are honored as-is;
+// 0 (default) and any out-of-range value fall back to HTTP 429 Too Many Requests.
+func (c *SDKConfig) EffectiveCooldownStatusCode() int {
+	if c == nil || c.CooldownStatusCode < http.StatusBadRequest || c.CooldownStatusCode > 599 {
+		return http.StatusTooManyRequests
+	}
+	return c.CooldownStatusCode
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS handshake bound

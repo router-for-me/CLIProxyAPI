@@ -118,6 +118,10 @@ type Capabilities struct {
 	// notifications for validated recommendations returned by this plugin's
 	// SessionBindingAdvisor (schema v15+).
 	SessionBindingOutcomeObserver SessionBindingOutcomeObserver
+	// SessionBindingRestorer optionally participates in restoring eligible explicit
+	// native session bindings after a proxy restart without changing scheduler.pick
+	// payloads or disabling host.affinity.lookup (schema v16+).
+	SessionBindingRestorer SessionBindingRestorer
 	// ModelRouter routes matching requests to a plugin executor, the router's own executor,
 	// or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouter ModelRouter
@@ -635,6 +639,140 @@ type SessionBindingOutcomeEvent struct {
 // outcomes for validated recommendations returned by the same plugin's SessionBindingAdvisor.
 type SessionBindingOutcomeObserver interface {
 	ObserveSessionBindingOutcome(context.Context, SessionBindingOutcomeEvent) error
+}
+
+const (
+	// SessionBindingRestoreEventCommitted reports a confirmed, committed explicit
+	// session binding after a successful request served by the bound credential.
+	// One-off fallbacks that preserve an existing binding never emit this event.
+	SessionBindingRestoreEventCommitted = "committed"
+	// SessionBindingRestoreEventRestored reports that a plugin's restore suggestion
+	// was validated and committed into native session affinity by the host.
+	SessionBindingRestoreEventRestored = "restored"
+)
+
+// SessionBindingRestoreLookupRequest asks an opted-in plugin whether it holds a
+// still-valid pre-restart binding hint for an eligible explicit session miss.
+// It carries only opaque scoped keys, host affinity timing, and minimal candidate
+// metadata without raw session IDs, request bodies, or credential contents.
+type SessionBindingRestoreLookupRequest struct {
+	// Plugin is the metadata of the plugin being consulted.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// BindingKey is a stable opaque key scoped to caller, provider, routing model,
+	// and explicit session identity.
+	BindingKey string `json:"binding_key"`
+	// SessionKey is a stable opaque key derived solely from the explicit session
+	// identity so explicit session releases can invalidate persisted entries even
+	// when the host's in-memory cache is empty.
+	SessionKey string `json:"session_key,omitempty"`
+	// AliasSessionKeys lists opaque keys derived from verified identity-equivalent
+	// aliases (for example verified Antigravity FNV aliases), excluding affinity-only aliases.
+	AliasSessionKeys []string `json:"alias_session_keys,omitempty"`
+	// Provider is the normalized routing provider for this selection.
+	Provider string `json:"provider"`
+	// Model is the canonical routing model namespace for this selection.
+	Model string `json:"model,omitempty"`
+	// AffinityTTL is the host's configured native session-affinity lifetime.
+	AffinityTTL time.Duration `json:"affinity_ttl"`
+	// HostStartedAt is the timestamp when the current host session-affinity
+	// instance started (unchanged across plugin reloads).
+	HostStartedAt time.Time `json:"host_started_at,omitempty"`
+	// Now is the host's reference timestamp for this lookup.
+	Now time.Time `json:"now,omitempty"`
+	// Candidates lists currently eligible credentials across priority tiers
+	// with minimal metadata (ID, Provider, Priority only).
+	Candidates []SchedulerAuthCandidate `json:"candidates,omitempty"`
+}
+
+// SessionBindingRestoreLookupResponse returns a persisted pre-restart candidate
+// suggestion or abstains when Handled is false.
+type SessionBindingRestoreLookupResponse struct {
+	// AuthID identifies the suggested credential from Request.Candidates.
+	AuthID string `json:"auth_id,omitempty"`
+	// Handled reports whether the plugin is suggesting a candidate.
+	// False means abstain and continue normal selection.
+	Handled bool `json:"handled,omitempty"`
+	// LastActiveAt is the timestamp when the pre-restart binding was last active
+	// or confirmed. The host enforces that it predates HostStartedAt and has not
+	// exceeded AffinityTTL.
+	LastActiveAt time.Time `json:"last_active_at,omitempty"`
+	// ExpiresAt optionally reports the stored expiration timestamp; when set,
+	// the host enforces both LastActiveAt + AffinityTTL and ExpiresAt.
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// CrossAccount reports whether the persisted binding already experienced a
+	// cross-account failover so provider-specific failover limits stay enforced.
+	CrossAccount bool `json:"cross_account,omitempty"`
+}
+
+// SessionBindingRestoreEvent records a committed explicit session binding or a
+// host-confirmed restore for plugins persisting session hints across restarts.
+type SessionBindingRestoreEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// Kind is SessionBindingRestoreEventCommitted or SessionBindingRestoreEventRestored.
+	Kind string `json:"kind"`
+	// BindingKey matches SessionBindingRestoreLookupRequest.BindingKey for the same scope.
+	BindingKey string `json:"binding_key"`
+	// SessionKey matches SessionBindingRestoreLookupRequest.SessionKey for the same session.
+	SessionKey string `json:"session_key"`
+	// AliasSessionKeys lists opaque keys for verified identity-equivalent aliases so
+	// explicit release by a verified alias can invalidate persisted records even on empty cache.
+	// Plugins updating an existing BindingKey record should preserve/union previously stored
+	// AliasSessionKeys alongside any keys in the new event.
+	AliasSessionKeys []string `json:"alias_session_keys,omitempty"`
+	// Provider is the normalized routing provider for this binding.
+	Provider string `json:"provider"`
+	// Model is the canonical routing model namespace for this binding.
+	Model string `json:"model,omitempty"`
+	// AuthID is the committed credential ID for this explicit session binding.
+	AuthID string `json:"auth_id"`
+	// AffinityTTL is the host's configured native session-affinity lifetime.
+	AffinityTTL time.Duration `json:"affinity_ttl,omitempty"`
+	// ObservedAt is the host timestamp when the binding was confirmed or refreshed.
+	ObservedAt time.Time `json:"observed_at,omitempty"`
+	// ExpiresAt is the host-computed expiration timestamp for this binding.
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// HostStartedAt identifies the current host session-affinity startup boundary.
+	HostStartedAt time.Time `json:"host_started_at,omitempty"`
+	// CrossAccount records whether this binding already experienced a cross-account failover.
+	CrossAccount bool `json:"cross_account,omitempty"`
+	// Committed reports that this event represents a committed session binding
+	// rather than a one-off fallback.
+	Committed bool `json:"committed"`
+	// Sequence is a strictly monotonic per-host event sequence number ordered with
+	// SessionBindingRestoreReleaseEvent.Sequence.
+	Sequence uint64 `json:"sequence,omitempty"`
+}
+
+// SessionBindingRestoreReleaseEvent informs an opted-in plugin that explicit
+// session-affinity invalidation occurred so matching persisted hints must be
+// invalidated even when the host's in-memory cache was empty.
+type SessionBindingRestoreReleaseEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// SessionKeys lists opaque session keys whose persisted hints must be invalidated.
+	SessionKeys []string `json:"session_keys,omitempty"`
+	// BindingKeys lists exact scoped opaque binding keys to invalidate without disturbing
+	// unrelated caller or provider namespaces.
+	BindingKeys []string `json:"binding_keys,omitempty"`
+	// AuthID, when non-empty, invalidates persisted hints pointing to this credential.
+	AuthID string `json:"auth_id,omitempty"`
+	// ExcludeModels lists canonical routing models protected from credential-disable
+	// invalidation (for example per-model rebind-on: never entries).
+	ExcludeModels []string `json:"exclude_models,omitempty"`
+	// ReleasedAt is the host timestamp when the explicit release occurred.
+	ReleasedAt time.Time `json:"released_at,omitempty"`
+	// Sequence is a strictly monotonic per-host event sequence number ordered with
+	// SessionBindingRestoreEvent.Sequence.
+	Sequence uint64 `json:"sequence,omitempty"`
+}
+
+// SessionBindingRestorer optionally participates in restoring eligible explicit
+// native session bindings after a proxy restart (schema v16+).
+type SessionBindingRestorer interface {
+	LookupSessionBindingRestore(context.Context, SessionBindingRestoreLookupRequest) (SessionBindingRestoreLookupResponse, error)
+	ObserveSessionBindingRestore(context.Context, SessionBindingRestoreEvent) error
+	ReleaseSessionBindingRestore(context.Context, SessionBindingRestoreReleaseEvent) error
 }
 
 // Scheduler chooses an auth candidate before the built-in scheduler runs.
