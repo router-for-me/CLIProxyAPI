@@ -3325,3 +3325,309 @@ func TestConvertInteractionsResponseToGemini_FunctionResultNormalizedToObject(t 
 		})
 	}
 }
+
+func TestConvertGeminiRequestToInteractionsToolConfig(t *testing.T) {
+	tests := []struct {
+		name            string
+		payload         string
+		wantChoiceRaw   string
+		wantChoiceEmpty bool
+		wantTemp        float64
+		checkTemp       bool
+	}{
+		{
+			name:          "AUTO string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}`,
+			wantChoiceRaw: `"auto"`,
+		},
+		{
+			name:          "ANY string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "NONE string mode",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"NONE"}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:          "VALIDATED string mode with whitespace",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":" validated "}}}`,
+			wantChoiceRaw: `"validated"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 1 (AUTO)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":1}}}`,
+			wantChoiceRaw: `"auto"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 2 (ANY)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":2}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 3 (NONE)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":3}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:          "ProtoJSON integer mode 4 (VALIDATED)",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":4}}}`,
+			wantChoiceRaw: `"validated"`,
+		},
+		{
+			name:          "ANY with allowedFunctionNames",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["getWeather"," searchDocs ","",123]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"any","tools":["getWeather","searchDocs"]}}`,
+		},
+		{
+			name:          "VALIDATED with snake_case tool_config and allowed_function_names",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tool_config":{"function_calling_config":{"mode":"VALIDATED","allowed_function_names":["toolA","toolB"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"validated","tools":["toolA","toolB"]}}`,
+		},
+		{
+			name:          "mixed camel/snake path AUTO with whitelist",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"function_calling_config":{"mode":"AUTO","allowed_function_names":["readFile"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["readFile"]}}`,
+		},
+		{
+			name:          "mixed snake/camel path NONE ignores whitelist",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tool_config":{"functionCallingConfig":{"mode":"NONE","allowedFunctionNames":["readFile"]}}}`,
+			wantChoiceRaw: `"none"`,
+		},
+		{
+			name:            "MODE_UNSPECIFIED without whitelist omits tool_choice",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED"}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:            "numeric 0 without whitelist omits tool_choice",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":0}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:          "omitted mode with whitelist defaults to auto",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}`,
+		},
+		{
+			name:          "MODE_UNSPECIFIED with whitelist defaults to auto",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}`,
+		},
+		{
+			name:            "unknown mode with whitelist does not infer mode",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"UNKNOWN_MODE","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:            "non-integer numeric mode is rejected",
+			payload:         `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":2.5}}}`,
+			wantChoiceEmpty: true,
+		},
+		{
+			name:          "empty whitelist falls back to plain mode string",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["", "   "]}}}`,
+			wantChoiceRaw: `"any"`,
+		},
+		{
+			name:          "native toolConfig overrides existing generationConfig.toolChoice while preserving sibling fields",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.4,"toolChoice":"none"},"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["lookup"]}}}`,
+			wantChoiceRaw: `{"allowed_tools":{"mode":"any","tools":["lookup"]}}`,
+			wantTemp:      0.4,
+			checkTemp:     true,
+		},
+		{
+			name:          "unspecified toolConfig preserves existing generationConfig.toolChoice",
+			payload:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.7,"toolChoice":"none"},"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED"}}}`,
+			wantChoiceRaw: `"none"`,
+			wantTemp:      0.7,
+			checkTemp:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", []byte(tt.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+			}
+			got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice")
+			if tt.wantChoiceEmpty {
+				if got.Exists() {
+					t.Fatalf("generation_config.tool_choice = %s, want omitted. Output: %s", got.Raw, string(out))
+				}
+			} else if got.Raw != tt.wantChoiceRaw {
+				t.Fatalf("generation_config.tool_choice = %s, want %s. Output: %s", got.Raw, tt.wantChoiceRaw, string(out))
+			}
+			if tt.checkTemp {
+				if temp := ojson.GetBytesNoCopy(out, "generation_config.temperature").Float(); temp != tt.wantTemp {
+					t.Fatalf("generation_config.temperature = %v, want %v. Output: %s", temp, tt.wantTemp, string(out))
+				}
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		payload       string
+		wantMode      string
+		wantAllowed   []string
+		wantDeclNames []string
+		checkDecls    bool
+		wantHasSearch bool
+	}{
+		{
+			name:     "string validated mode",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":"validated"},"input":"hi"}`,
+			wantMode: "VALIDATED",
+		},
+		{
+			name:        "allowed_tools any with multiple tools",
+			payload:     `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["toolA","toolB"]}}},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"toolA", "toolB"},
+		},
+		{
+			name:        "camelCase allowedTools validated",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"allowedTools":{"mode":"validated","tools":["toolA"]}},"input":"hi"}`,
+			wantMode:    "VALIDATED",
+			wantAllowed: []string{"toolA"},
+		},
+		{
+			name:     "allowed_tools none drops whitelist",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"none","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:          "allowed_tools auto filters functionDeclarations and omits allowedFunctionNames",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}},{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode:      "AUTO",
+			wantDeclNames: []string{"toolA"},
+			checkDecls:    true,
+			wantHasSearch: true,
+		},
+		{
+			name:          "allowed_tools auto with zero matches fails closed to NONE",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["missingTool"]}}},"input":"hi"}`,
+			wantMode:      "NONE",
+			wantDeclNames: nil,
+			checkDecls:    true,
+		},
+		{
+			name:          "allowed_tools auto with empty tools keeps AUTO without filtering",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":[]}}},"input":"hi"}`,
+			wantMode:      "AUTO",
+			wantDeclNames: []string{"toolA"},
+			checkDecls:    true,
+		},
+		{
+			name:        "top-level tool_choice takes precedence over generation_config.tool_choice",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"allowed_tools":{"mode":"any","tools":["primary"]}},"generation_config":{"tool_choice":"none"},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"primary"},
+		},
+		{
+			name:        "legacy OpenAI function object compatibility preserved",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"type":"function","function":{"name":"lookup"}},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"lookup"},
+		},
+		{
+			name:        "legacy Claude tool object compatibility preserved",
+			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"type":"tool","name":"search"},"input":"hi"}`,
+			wantMode:    "ANY",
+			wantAllowed: []string{"search"},
+		},
+		{
+			name:     "unknown allowed_tools mode is ignored",
+			payload:  `{"model":"gemini-3.5-flash","generation_config":{"tool_choice":{"allowed_tools":{"mode":"bogus","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", []byte(tt.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+			}
+			if ojson.GetBytesNoCopy(out, "generationConfig.toolChoice").Exists() {
+				t.Fatalf("generationConfig.toolChoice must not remain. Output: %s", string(out))
+			}
+			gotMode := ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.mode").String()
+			if gotMode != tt.wantMode {
+				t.Fatalf("toolConfig.functionCallingConfig.mode = %q, want %q. Output: %s", gotMode, tt.wantMode, string(out))
+			}
+			allowedNode := ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.allowedFunctionNames")
+			if len(tt.wantAllowed) == 0 {
+				if allowedNode.Exists() {
+					t.Fatalf("allowedFunctionNames = %s, want omitted. Output: %s", allowedNode.Raw, string(out))
+				}
+			} else {
+				arr := allowedNode.Array()
+				if len(arr) != len(tt.wantAllowed) {
+					t.Fatalf("allowedFunctionNames len = %d, want %d. Output: %s", len(arr), len(tt.wantAllowed), string(out))
+				}
+				for i, want := range tt.wantAllowed {
+					if arr[i].String() != want {
+						t.Fatalf("allowedFunctionNames[%d] = %q, want %q", i, arr[i].String(), want)
+					}
+				}
+			}
+			if tt.checkDecls {
+				var gotDecls []string
+				hasSearch := false
+				ojson.GetBytesNoCopy(out, "tools").ForEach(func(_, entry ojson.Result) bool {
+					if entry.Get("googleSearch").Exists() {
+						hasSearch = true
+					}
+					entry.Get("functionDeclarations").ForEach(func(_, decl ojson.Result) bool {
+						gotDecls = append(gotDecls, decl.Get("name").String())
+						return true
+					})
+					return true
+				})
+				if len(gotDecls) != len(tt.wantDeclNames) {
+					t.Fatalf("functionDeclarations = %v, want %v. Output: %s", gotDecls, tt.wantDeclNames, string(out))
+				}
+				for i, want := range tt.wantDeclNames {
+					if gotDecls[i] != want {
+						t.Fatalf("functionDeclarations[%d] = %q, want %q", i, gotDecls[i], want)
+					}
+				}
+				if tt.wantHasSearch && !hasSearch {
+					t.Fatalf("expected googleSearch tool to be preserved. Output: %s", string(out))
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiInteractionsToolConfigRoundTrip(t *testing.T) {
+	for _, mode := range []string{"ANY", "VALIDATED"} {
+		t.Run(mode, func(t *testing.T) {
+			orig := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"alpha","parameters":{"type":"object"}},{"name":"beta","parameters":{"type":"object"}}]}],"toolConfig":{"functionCallingConfig":{"mode":"` + mode + `","allowedFunctionNames":["alpha","beta"]}}}`)
+			inter, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", orig, false)
+			if err != nil {
+				t.Fatalf("Gemini->Interactions error: %v", err)
+			}
+			back, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", inter, false)
+			if err != nil {
+				t.Fatalf("Interactions->Gemini error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.mode").String(); got != mode {
+				t.Fatalf("round-trip mode = %q, want %q. Output: %s", got, mode, string(back))
+			}
+			allowed := ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.allowedFunctionNames").Array()
+			if len(allowed) != 2 || allowed[0].String() != "alpha" || allowed[1].String() != "beta" {
+				t.Fatalf("round-trip allowedFunctionNames = %s, want [alpha beta]", ojson.GetBytesNoCopy(back, "toolConfig.functionCallingConfig.allowedFunctionNames").Raw)
+			}
+			if ojson.GetBytesNoCopy(back, "generationConfig.toolChoice").Exists() {
+				t.Fatalf("generationConfig.toolChoice leaked in round-trip: %s", string(back))
+			}
+		})
+	}
+}
