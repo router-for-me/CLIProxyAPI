@@ -818,4 +818,37 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 			t.Fatalf("tool_choice.name = %q, want %q. Output: %s", got, wantName, string(out))
 		}
 	})
+
+	t.Run("native hosted tool types are preserved instead of wrapped as functions", func(t *testing.T) {
+		// Direct hosted-tool choice
+		payloadDirect := []byte(`{"input":"hi","tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"}}`)
+		outDirect, err := ConvertInteractionsRequestToCodex("codex-test", payloadDirect, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outDirect, "tool_choice").Raw; got != `{"type":"web_search"}` {
+			t.Fatalf("direct hosted tool_choice = %s, want web_search selector. Output: %s", got, string(outDirect))
+		}
+
+		// allowed_tools with hosted tool (required single -> direct hosted choice)
+		payloadAllowedSingle := []byte(`{"input":"hi","tools":[{"type":"web_search"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`)
+		outAllowedSingle, err := ConvertInteractionsRequestToCodex("codex-test", payloadAllowedSingle, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outAllowedSingle, "tool_choice").Raw; got != `{"type":"web_search"}` {
+			t.Fatalf("allowed single hosted tool_choice = %s, want web_search selector. Output: %s", got, string(outAllowedSingle))
+		}
+
+		// allowed_tools mixing hosted tool + declared function
+		payloadMixed := []byte(`{"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["web_search","lookup"]}}}}`)
+		outMixed, err := ConvertInteractionsRequestToCodex("codex-test", payloadMixed, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		wantMixed := `{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search"},{"type":"function","name":"lookup"}]}`
+		if got := ojson.GetBytesNoCopy(outMixed, "tool_choice").Raw; got != wantMixed {
+			t.Fatalf("mixed hosted+function tool_choice = %s, want %s. Output: %s", got, wantMixed, string(outMixed))
+		}
+	})
 }

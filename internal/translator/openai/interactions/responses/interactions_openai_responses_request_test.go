@@ -1634,6 +1634,41 @@ func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(outAllowed, "generation_config.tool_choice").Raw; got != `{"allowed_tools":{"mode":"any","tools":["search"]}}` {
 			t.Fatalf("devin filtered allowed_tools = %s, want only search", got)
 		}
+
+		// Collision: top-level ops__read beats namespace child ops.read; whitelist referencing ops.read must fail closed to "none".
+		reqCollision := []byte(`{
+			"model": "gemini-4-neon",
+			"input": "hi",
+			"tools": [
+				{"type": "function", "name": "ops__read", "parameters": {"type": "object"}},
+				{"type": "namespace", "name": "ops", "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}]}
+			],
+			"tool_choice": {
+				"type": "allowed_tools",
+				"mode": "auto",
+				"tools": [{"type": "function", "namespace": "ops", "name": "read"}]
+			}
+		}`)
+		outCollision, _ := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", reqCollision, false)
+		if got := ojson.GetBytesNoCopy(outCollision, "generation_config.tool_choice").Raw; got != `"none"` {
+			t.Fatalf("losing namespace child whitelist = %s, want none (fail closed). Output: %s", got, string(outCollision))
+		}
+
+		// Type mismatch: custom tool wins, whitelist referencing function must fail closed to "none".
+		reqKindMismatch := []byte(`{
+			"model": "gemini-4-neon",
+			"input": "hi",
+			"tools": [{"type": "custom", "name": "exec"}],
+			"tool_choice": {
+				"type": "allowed_tools",
+				"mode": "required",
+				"tools": [{"type": "function", "name": "exec"}]
+			}
+		}`)
+		outKindMismatch, _ := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", reqKindMismatch, false)
+		if got := ojson.GetBytesNoCopy(outKindMismatch, "generation_config.tool_choice").Raw; got != `"none"` {
+			t.Fatalf("tool kind mismatch whitelist = %s, want none (fail closed). Output: %s", got, string(outKindMismatch))
+		}
 	})
 
 	t.Run("Interactions ToolChoiceConfig translates accurately to OpenAI Responses", func(t *testing.T) {

@@ -131,11 +131,17 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 			_ = doc.SetRawBytes(paths.targetPath, []byte(value.Raw))
 		}
 	}
+	isHosted := codexHostedToolPredicate(root)
 	hasToolChoice := false
 	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
 		if parsed, ok := translatorcommon.ParseInteractionsToolChoice(cfg.Get(sourcePath)); ok {
-			parsed = parsed.MapAllowedTools(shortenCodexToolNameIfNeeded)
-			if translatorcommon.SetOpenAIResponsesToolChoiceDoc(doc, parsed) {
+			parsed = parsed.MapAllowedTools(func(name string) string {
+				if isHosted(name) {
+					return name
+				}
+				return shortenCodexToolNameIfNeeded(name)
+			})
+			if translatorcommon.SetOpenAIResponsesToolChoiceWithHostedDoc(doc, parsed, isHosted) {
 				hasToolChoice = true
 				break
 			}
@@ -379,6 +385,51 @@ func appendInteractionsFunctionResultToCodex(items *[][]byte, step ojson.Result)
 	*items = append(*items, itemDoc.Bytes())
 }
 
+func codexHostedToolPredicate(root ojson.Result) func(string) bool {
+	declaredFuncs := make(map[string]struct{})
+	declaredHosted := make(map[string]struct{})
+	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
+		tools.ForEach(func(_, tool ojson.Result) bool {
+			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
+				decls.ForEach(func(_, decl ojson.Result) bool {
+					if name := decl.Get("name").String(); strings.TrimSpace(name) != "" {
+						declaredFuncs[name] = struct{}{}
+					}
+					return true
+				})
+				return true
+			}
+			if decls := tool.Get("functionDeclarations"); decls.Exists() && decls.IsArray() {
+				decls.ForEach(func(_, decl ojson.Result) bool {
+					if name := decl.Get("name").String(); strings.TrimSpace(name) != "" {
+						declaredFuncs[name] = struct{}{}
+					}
+					return true
+				})
+				return true
+			}
+			if name := tool.Get("name").String(); strings.TrimSpace(name) != "" {
+				declaredFuncs[name] = struct{}{}
+				return true
+			}
+			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); toolType != "" && toolType != "function" && toolType != "custom" {
+				declaredHosted[toolType] = struct{}{}
+			}
+			return true
+		})
+	}
+	return func(name string) bool {
+		if _, isFunc := declaredFuncs[name]; isFunc {
+			return false
+		}
+		normalized := strings.ToLower(strings.TrimSpace(name))
+		if _, isDeclHosted := declaredHosted[normalized]; isDeclHosted {
+			return true
+		}
+		return translatorcommon.IsOpenAIResponsesHostedToolType(normalized)
+	}
+}
+
 func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolChoice bool) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -438,10 +489,16 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
 	}
+	isHosted := codexHostedToolPredicate(root)
 	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
 		if parsed, ok := translatorcommon.ParseInteractionsToolChoice(root.Get(sourcePath)); ok {
-			parsed = parsed.MapAllowedTools(shortenCodexToolNameIfNeeded)
-			translatorcommon.SetOpenAIResponsesToolChoiceDoc(doc, parsed)
+			parsed = parsed.MapAllowedTools(func(name string) string {
+				if isHosted(name) {
+					return name
+				}
+				return shortenCodexToolNameIfNeeded(name)
+			})
+			translatorcommon.SetOpenAIResponsesToolChoiceWithHostedDoc(doc, parsed, isHosted)
 			break
 		}
 	}

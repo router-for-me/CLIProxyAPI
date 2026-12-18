@@ -147,18 +147,36 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	}
 	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		if parsed, ok := translatorcommon.ParseOpenAIToolChoiceToInteractions(toolChoice, func(ns, name string) (string, bool) {
+		winners := util.CollectResponsesToolWinners(root)
+		if parsed, ok := translatorcommon.ParseOpenAIToolChoiceToInteractionsWithOutcome(toolChoice, func(toolType, ns, name string) (string, translatorcommon.ToolChoiceTransformOutcome) {
 			localName := name
+			qualified := name
 			if ns != "" && name != "" {
-				name = util.QualifyResponsesNamespaceToolName(ns, name)
+				qualified = util.QualifyResponsesNamespaceToolName(ns, name)
 			}
-			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(ns, localName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", name)) {
-				return "", false
+			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(ns, localName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", qualified)) {
+				return "", translatorcommon.ToolChoiceOmit
 			}
-			if forAntigravity && name != "" {
-				name = translatorcommon.AntigravityToolNameToUpstream(name)
+			if len(winners) > 0 {
+				winner, exists := winners[qualified]
+				if !exists {
+					return "", translatorcommon.ToolChoiceReject
+				}
+				if ns != "" && (winner.Namespace != ns || winner.LocalName != localName) {
+					return "", translatorcommon.ToolChoiceReject
+				}
+				if (toolType == "function" || toolType == "custom") && winner.ToolType != "" && !strings.EqualFold(winner.ToolType, toolType) {
+					return "", translatorcommon.ToolChoiceReject
+				}
 			}
-			return name, name != ""
+			mapped := qualified
+			if forAntigravity && mapped != "" {
+				mapped = translatorcommon.AntigravityToolNameToUpstream(mapped)
+			}
+			if mapped == "" {
+				return "", translatorcommon.ToolChoiceReject
+			}
+			return mapped, translatorcommon.ToolChoiceKeep
 		}); ok {
 			translatorcommon.SetInteractionsToolChoiceDoc(outDoc, "generation_config.tool_choice", parsed)
 		}
