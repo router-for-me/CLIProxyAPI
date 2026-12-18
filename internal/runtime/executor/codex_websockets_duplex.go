@@ -1160,11 +1160,16 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					automaticActive = false
 					terminalDeliveryPending = true
 				}
+				interrupted := responseActive && eventReporter != reporter
 				metadataMu.Unlock()
 				if credentialFailure {
 					// Preserve account cooldown and stop the socket even when the frame has no clear owner.
 					observe(eventCtx)
 					eventReporter.PublishFailure(eventCtx, credentialErr)
+					if interrupted {
+						// Closing the socket also ends the active response before its terminal event.
+						reporter.PublishFailure(responseCtx, credentialErr)
+					}
 					chunk := frame(payload, eventPrepared.nativeKeyUsage)
 					chunk.PairedTerminalError = true
 					if send(chunk) {

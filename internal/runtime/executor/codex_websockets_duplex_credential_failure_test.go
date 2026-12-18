@@ -168,8 +168,15 @@ func TestCodexDuplexLaterCredentialFailure(t *testing.T) {
 						t.Errorf("observed %d failure events, want 1", observed)
 					}
 					if queued {
-						if record := capture.await(t); !record.Failed || record.IsNativeKey != wantNative {
+						record := capture.await(t)
+						if !record.Failed || record.IsNativeKey != wantNative {
 							t.Errorf("usage failed=%t native key=%t, want true, %t", record.Failed, record.IsNativeKey, wantNative)
+						}
+						if rejectedCreate {
+							interrupted := capture.await(t)
+							if !interrupted.Failed || interrupted.IsNativeKey != initialNative || interrupted.RequestID == record.RequestID {
+								t.Error("interrupted response did not retain its own failure record and native key status")
+							}
 						}
 					}
 					if !payloadSeen || !terminalSeen {
