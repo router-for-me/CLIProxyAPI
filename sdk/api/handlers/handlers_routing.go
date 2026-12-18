@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -182,6 +183,35 @@ func providerHasOpenAIImageModelInfo(provider, normalizedModel, originalRequeste
 		}
 	}
 	return false
+}
+
+// filterExecutionProvidersForGeminiAction keeps only providers whose executor dispatches
+// native Gemini actions (embeddings and Decisions). Built-in providers such as
+// OpenAI-compatible endpoints would otherwise translate the native payload as chat and
+// post an empty /chat/completions request, so reject the route instead of degrading
+// silently. Plugin executors declare the Gemini input/output formats through the same
+// capability interface.
+func filterExecutionProvidersForGeminiAction(action string, providers []string, manager *coreauth.Manager) ([]string, *interfaces.ErrorMessage) {
+	if strings.TrimSpace(action) == "" || len(providers) == 0 {
+		return providers, nil
+	}
+	filtered := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "home") {
+			filtered = append(filtered, provider)
+			continue
+		}
+		if manager != nil && manager.SupportsGeminiNativeActionForProviders([]string{provider}) {
+			filtered = append(filtered, provider)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error:      fmt.Errorf("native gemini action %q is not supported by the selected provider", strings.TrimSpace(action)),
+		}
+	}
+	return filtered, nil
 }
 
 func supportsNativeInteractionsEntryProtocol(entryProtocol string) bool {
@@ -542,6 +572,11 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 	addCallerScopeMetadata(meta, execOptions.CallerScope)
 	meta[coreexecutor.RequestedModelMetadataKey] = modelName
 	addModelExecutionSourceMetadata(meta, execOptions.InternalSource)
+	// The stored path is the wildcard models route, so the native action is the only way
+	// router rules can tell embedContent, batchEmbedContents, and decisions apart.
+	if action := strings.TrimSpace(execOptions.Action); action != "" {
+		meta[coreexecutor.RequestActionMetadataKey] = action
+	}
 	resp, ok := routeModel(ctx, host, pluginapi.ModelRouteRequest{
 		SourceFormat:   handlerType,
 		RequestedModel: modelName,

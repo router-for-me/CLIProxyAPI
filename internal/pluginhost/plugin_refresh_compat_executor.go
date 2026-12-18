@@ -172,3 +172,12 @@ func (e *pluginRefreshCompatExecutor) SupportsApplyPatch() bool {
 	support, okSupport := e.inner.(coreauth.ApplyPatchSupport)
 	return okSupport && support.SupportsApplyPatch()
 }
+
+// SupportsGeminiNativeAction delegates only the inner executor's optional contract.
+func (e *pluginRefreshCompatExecutor) SupportsGeminiNativeAction() bool {
+	if e == nil || e.inner == nil {
+		return false
+	}
+	support, okSupport := e.inner.(coreauth.GeminiNativeActionSupport)
+	return okSupport && support.SupportsGeminiNativeAction()
+}

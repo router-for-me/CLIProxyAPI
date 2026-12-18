@@ -14,6 +14,19 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+// ParsePluginExecutorActionResponseUsage extracts token usage from a non-streaming plugin
+// executor response that belongs to a specific model action. Native Decisions responses
+// expose snake_case totals under a top-level "usage" object, which the Gemini chat parser
+// cannot read, so they must be parsed by action rather than by protocol alone.
+func ParsePluginExecutorActionResponseUsage(protocol, action string, payload []byte) usage.Detail {
+	if IsGeminiDecisionsAction(action) {
+		if detail := ParseGeminiDecisionsUsage(payload); hasNonZeroTokenUsage(detail) {
+			return detail
+		}
+	}
+	return ParsePluginExecutorResponseUsage(protocol, payload)
+}
+
 // ParsePluginExecutorResponseUsage extracts token usage from a non-streaming plugin executor response.
 func ParsePluginExecutorResponseUsage(protocol string, payload []byte) usage.Detail {
 	if len(payload) == 0 {

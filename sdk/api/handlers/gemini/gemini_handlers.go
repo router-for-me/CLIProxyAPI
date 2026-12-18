@@ -19,6 +19,7 @@ import (
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 )
 
@@ -120,6 +121,17 @@ func (h *GeminiAPIHandler) GeminiGetHandler(c *gin.Context) {
 		if name, ok := targetModel["name"].(string); ok && name != "" && !strings.HasPrefix(name, "models/") {
 			targetModel["name"] = "models/" + name
 		}
+		// Single-model responses return a copy of the registry entry, so they need the
+		// same generateContent fallback as the list endpoint for chat entries that
+		// declare no generation methods.
+		if _, ok := targetModel["supportedGenerationMethods"]; !ok {
+			normalized := make(map[string]any, len(targetModel)+1)
+			for k, v := range targetModel {
+				normalized[k] = v
+			}
+			normalized["supportedGenerationMethods"] = []string{"generateContent"}
+			targetModel = normalized
+		}
 		c.JSON(http.StatusOK, targetModel)
 		return
 	}
@@ -179,6 +191,8 @@ func (h *GeminiAPIHandler) GeminiHandler(c *gin.Context) {
 		h.handleStreamGenerateContent(c, modelName, rawJSON)
 	case "countTokens":
 		h.handleCountTokens(c, modelName, rawJSON)
+	case helps.GeminiEmbedContentAction, helps.GeminiBatchEmbedContentsAction:
+		h.handleEmbedding(c, modelName, method, rawJSON)
 	default:
 		c.JSON(http.StatusNotFound, handlers.ErrorResponse{
 			Error: handlers.ErrorDetail{
@@ -354,6 +368,32 @@ func (h *GeminiAPIHandler) handleCountTokens(c *gin.Context, modelName string, r
 	alt := h.GetAlt(c)
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	resp, upstreamHeaders, errMsg := h.ExecuteCountWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, alt)
+	if errMsg != nil {
+		h.WriteErrorResponse(c, errMsg)
+		cliCancel(errMsg.Error)
+		return
+	}
+	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
+	_, _ = c.Writer.Write(resp)
+	cliCancel()
+}
+
+// handleEmbedding handles native embedding requests for Gemini models.
+// It forwards the upstream embedding response unchanged because embedding
+// payloads and responses are not chat-completions payloads.
+//
+// Parameters:
+//   - c: The Gin context for the request
+//   - modelName: The name of the Gemini embedding model to use
+//   - method: The embedding action (embedContent or batchEmbedContents)
+//   - rawJSON: The raw JSON request body containing the native embedding payload
+func (h *GeminiAPIHandler) handleEmbedding(c *gin.Context, modelName, method string, rawJSON []byte) {
+	c.Header("Content-Type", "application/json")
+	alt := h.GetAlt(c)
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
+	resp, upstreamHeaders, errMsg := h.ExecuteGeminiActionWithAuthManager(cliCtx, h.HandlerType(), modelName, method, rawJSON, alt)
+	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(errMsg.Error)
