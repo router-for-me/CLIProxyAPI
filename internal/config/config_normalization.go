@@ -84,6 +84,14 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
 }
 
+// SanitizeClientCodex trims and deduplicates configured client.codex string lists.
+func (cfg *Config) SanitizeClientCodex() {
+	if cfg == nil {
+		return
+	}
+	cfg.Client.Codex.ExtraUserAgents = NormalizeCodexExtraUserAgents(cfg.Client.Codex.ExtraUserAgents)
+}
+
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
 // configured Claude fingerprint baseline values, normalizes the native
 // entrypoint and beta override lists, and resets an unknown client-request-id

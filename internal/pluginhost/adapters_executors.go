@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -1015,7 +1018,7 @@ func executorNativeStreamResponseTranslatorExists(from, to sdktranslator.Format)
 
 func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepared preparedExecutorCall, payload []byte, stream bool, param *any) []byte {
 	if prepared.requestedFormat == "" || prepared.outputFormat == prepared.requestedFormat {
-		out := bytes.Clone(payload)
+		out := adapterBody(payload, a.executor)
 		if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 			out = helps.EnsureResponsesUsageDetails(out)
 		}
@@ -1077,8 +1080,11 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 	if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
 		in = deframeExecutorSSEChunks(ctx, in)
 	}
+	attempt, cancelAttempt := context.WithCancel(ctx)
+	ctx = pluginwire.WithAttempt(attempt)
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
+		defer cancelAttempt()
 		defer close(out)
 		var param any
 		for {
@@ -1248,7 +1254,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 		reporter.StartResponseTTFT()
 	}
 
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, nil, errLocal
@@ -1387,7 +1393,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.StartResponseTTFT()
 	}
 
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return nil, nil, errLocal
@@ -1617,7 +1623,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					return
 				}
 				mapped = coreexecutor.StreamChunk{
-					Payload: bytes.Clone(chunk.Payload),
+					Payload: adapterBody(chunk.Payload, a.executor),
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
@@ -1763,7 +1769,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, errLocal
@@ -1858,7 +1864,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		Method:       req.Method,
 		URL:          req.URL.String(),
 		Headers:      cloneHeader(req.Header),
-		Body:         bytes.Clone(body),
+		Body:         adapterBody(body, a.executor),
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(authMetadata(auth)),
 		Attributes:   authAttributes(auth),
@@ -1875,13 +1881,16 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		StatusCode: status,
 		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		Header:     cloneHeader(pluginResp.Headers),
-		Body:       io.NopCloser(bytes.NewReader(bytes.Clone(pluginResp.Body))),
+		Body:       io.NopCloser(bytes.NewReader(adapterBody(pluginResp.Body, a.executor))),
 		Request:    req,
 	}
 	return resp, nil
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {
+	return buildExecutorRequestForCall(host, provider, auth, req, opts, false)
+}
+func buildExecutorRequestForCall(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, binary bool) pluginapi.ExecutorRequest {
 	return pluginapi.ExecutorRequest{
 		AuthID:          authID(auth),
 		AuthProvider:    authProvider(auth),
@@ -1891,9 +1900,9 @@ func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req 
 		Alt:             opts.Alt,
 		Headers:         cloneHeader(opts.Headers),
 		Query:           cloneValues(opts.Query),
-		OriginalRequest: bytes.Clone(opts.OriginalRequest),
+		OriginalRequest: bodyForCall(opts.OriginalRequest, binary, true),
 		SourceFormat:    opts.SourceFormat.String(),
-		Payload:         bytes.Clone(req.Payload),
+		Payload:         bodyForCall(req.Payload, binary, true),
 		Metadata:        mergeExecutorMetadata(req.Metadata, opts.Metadata),
 		StorageJSON:     storageJSONFromAuth(auth),
 		AuthMetadata:    cloneAnyMap(authMetadata(auth)),
@@ -1993,7 +2002,7 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 					return
 				}
 				mapped = coreexecutor.StreamChunk{
-					Payload: bytes.Clone(chunk.Payload),
+					Payload: adapterBody(chunk.Payload, a.executor),
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}

@@ -183,6 +183,7 @@ type homeRetryRoundExhaustedError struct {
 	retryAfter    time.Duration
 	hasRetryAfter bool
 	retryNow      bool
+	modelCooldown bool
 }
 
 func (e *homeRetryRoundExhaustedError) Error() string {
@@ -207,14 +208,22 @@ func (e *homeRetryRoundExhaustedError) RetryAfter() *time.Duration {
 	return &value
 }
 
+func (e *homeRetryRoundExhaustedError) IsModelCooldown() bool {
+	return e != nil && e.modelCooldown && statusCodeFromError(e.cause) == http.StatusTooManyRequests
+}
+
 func markHomeRetryRoundExhausted(err error, retryAfter *time.Duration, retryNow bool) error {
+	return markHomeRetryRoundExhaustedWithCooldown(err, retryAfter, retryNow, false)
+}
+
+func markHomeRetryRoundExhaustedWithCooldown(err error, retryAfter *time.Duration, retryNow bool, modelCooldown bool) error {
 	if err == nil {
 		return nil
 	}
 	upstreamAttempt := hasUpstreamExecutionAttempt(err)
 	upstreamProvider := upstreamAttemptProviderFromError(err)
 	err = unwrapUpstreamExecutionAttempt(err)
-	marked := &homeRetryRoundExhaustedError{cause: err, retryNow: retryNow}
+	marked := &homeRetryRoundExhaustedError{cause: err, retryNow: retryNow, modelCooldown: modelCooldown}
 	if retryAfter != nil {
 		marked.retryAfter = *retryAfter
 		marked.hasRetryAfter = true

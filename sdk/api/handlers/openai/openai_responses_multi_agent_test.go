@@ -432,3 +432,49 @@ func TestResponsesSanitizesOrphanToolOutputsThroughHTTPAndCompact(t *testing.T) 
 		}
 	}
 }
+
+func TestPrepareCodexMultiAgentV2AndContextHonorExtraUserAgents(t *testing.T) {
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Client: sdkconfig.ClientConfig{
+			Codex: sdkconfig.CodexClientConfig{
+				OptimizeMultiAgentV2: true,
+				ExtraUserAgents:      []string{"orca_desktop"},
+			},
+		},
+	}, nil)
+	handler := NewOpenAIResponsesAPIHandler(base)
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	request.Header.Set("User-Agent", "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)")
+	ginContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginContext.Request = request
+
+	payload := []byte(`{"tools":[{"type":"function","name":"send_message","parameters":{"properties":{"message":{"encrypted":true}}}}]}`)
+	got := handler.prepareCodexMultiAgentV2Tools(ginContext, payload)
+	if ojson.GetBytesNoCopy(got, "tools.0.parameters.properties.message.encrypted").Exists() {
+		t.Fatalf("extra UA did not strip message.encrypted: %s", got)
+	}
+	if _, exists := ginContext.Get(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey); !exists {
+		t.Fatal("extra UA did not receive prepared marker")
+	}
+
+	cliCtx, cancel := handler.GetContextWithCancel(handler, ginContext, context.Background())
+	defer cancel()
+	if !coreauth.IsCodexClientRequest(cliCtx) {
+		t.Fatal("GetContextWithCancel did not mark configured extra UA as Codex client request")
+	}
+
+	// Verify GetContextWithCancel also snapshots an explicit empty ExtraUserAgents list
+	// so later retries or hot reloads cannot switch an in-flight request's identity.
+	emptyBase := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	emptyHandler := NewOpenAIResponsesAPIHandler(emptyBase)
+	emptyCtx, emptyCancel := emptyHandler.GetContextWithCancel(emptyHandler, ginContext, context.Background())
+	defer emptyCancel()
+	preservedCtx := coreauth.WithCodexExtraUserAgentsIfUnset(emptyCtx, []string{"orca_desktop"})
+	if got := coreauth.CodexExtraUserAgentsFromContext(preservedCtx); len(got) != 0 {
+		t.Fatalf("GetContextWithCancel did not snapshot empty ExtraUserAgents: got %#v", got)
+	}
+	if coreauth.IsCodexClientRequest(preservedCtx, request.Header) {
+		t.Fatal("request started with empty ExtraUserAgents switched to Codex client after hot reload")
+	}
+}

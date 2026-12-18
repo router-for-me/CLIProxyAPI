@@ -25,12 +25,14 @@ func (c *Client) SupportsDecisions() bool {
 func (c *Client) updateSchedulerProtocol(raw []byte) error {
 	var features struct {
 		SchedulerProtocol int64 `yaml:"home-scheduler-protocol"`
+		HeartbeatProtocol int   `yaml:"home-heartbeat-protocol"`
 		Decisions         bool  `yaml:"home-decisions"`
 	}
 	if errDecode := yaml.Unmarshal(raw, &features); errDecode != nil {
 		return fmt.Errorf("home: decode scheduler capabilities: %w", errDecode)
 	}
 	c.decisions.Store(features.Decisions)
+	c.clientHeartbeat.Store(features.HeartbeatProtocol == 1)
 	c.schedulerProtocol.Store(features.SchedulerProtocol)
 	return nil
 }

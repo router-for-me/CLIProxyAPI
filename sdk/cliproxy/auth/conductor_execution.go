@@ -449,12 +449,34 @@ func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), "openai-image")
 }
 
+func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, checkGinOnAttach bool, clientHeaders ...http.Header) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	extra, hasExtraSnapshot := codexExtraUserAgentsSnapshotFromContext(ctx)
+	attachedFromManager := false
+	if !hasExtraSnapshot {
+		if m != nil {
+			if cfg := m.runtimeConfigSnapshot(); cfg != nil {
+				extra = cfg.Client.Codex.ExtraUserAgents
+			}
+		}
+		ctx = WithCodexExtraUserAgents(ctx, extra)
+		extra, _ = codexExtraUserAgentsSnapshotFromContext(ctx)
+		attachedFromManager = true
+	}
+	if isImage {
+		return WithCodexClientRequest(ctx, true)
+	}
+	return WithCodexClientRequest(ctx, isCodexClientRequestWithExtra(ctx, extra, attachedFromManager && checkGinOnAttach, clientHeaders...))
+}
+
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
-	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
@@ -657,7 +679,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	ctx = context.WithValue(ctx, countRequestContextKey{}, true)
 	req, opts = cliproxysession.Enrich(req, opts)
-	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, false, true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
@@ -754,7 +776,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
-	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
@@ -2749,7 +2771,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if isCredentialTerminatedError(preferredErr) {
 					return nil, preferredErr
 				}
-				return nil, markHomeRetryRoundExhausted(preferredErr, homeCooldown.RetryAfter(), false)
+				return nil, markHomeRetryRoundExhaustedWithCooldown(preferredErr, homeCooldown.RetryAfter(), false, true)
 			}
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
 				if homeMode {
@@ -4705,6 +4727,7 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	if ctx == nil {
 		ctx = req.Context()
 	}
+	ctx = m.withCodexClientRequest(ctx, false, true, req.Header)
 	return exec.HttpRequest(m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{}), auth, req)
 }
 

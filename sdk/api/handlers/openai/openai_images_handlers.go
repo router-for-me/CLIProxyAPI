@@ -503,9 +503,9 @@ func xaiImagesAspectRatioFromSize(size string, fallback string) string {
 	switch size {
 	case "1024x1024", "2048x2048", "1:1":
 		return "1:1"
-	case "1792x1024", "16:9":
+	case "1792x1024", "1920x1080", "16:9":
 		return "16:9"
-	case "1024x1792", "9:16":
+	case "1024x1792", "1080x1920", "9:16":
 		return "9:16"
 	case "9:20":
 		return "9:20"
@@ -525,7 +525,8 @@ func xaiImagesResolution(raw string, size string, fallback string) string {
 	case "1k", "2k":
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
-	if strings.Contains(strings.ToLower(strings.TrimSpace(size)), "2048") {
+	size = strings.ToLower(strings.TrimSpace(size))
+	if size == "1920x1080" || size == "1080x1920" || strings.Contains(size, "2048") {
 		return "2k"
 	}
 	return fallback

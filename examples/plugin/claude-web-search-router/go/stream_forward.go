@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -23,25 +21,25 @@ type rpcStreamCloseRequest struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func emitPluginStreamChunk(streamID string, payload []byte) error {
+func emitPluginStreamChunk(ctx context.Context, streamID string, payload []byte) error {
 	if strings.TrimSpace(streamID) == "" {
 		return fmt.Errorf("plugin stream id is required")
 	}
-	_, errCall := callHost(pluginabi.MethodHostStreamEmit, rpcStreamEmitRequest{
+	errCall := hostFromContext(ctx).Do(pluginabi.MethodHostStreamEmit, rpcStreamEmitRequest{
 		StreamID: streamID,
 		Payload:  payload,
-	})
+	}, nil)
 	return errCall
 }
 
-func closePluginStream(streamID, errMsg string) {
+func closePluginStream(ctx context.Context, streamID, errMsg string) {
 	if strings.TrimSpace(streamID) == "" {
 		return
 	}
-	_, _ = callHost(pluginabi.MethodHostStreamClose, rpcStreamCloseRequest{
+	_ = hostFromContext(ctx).Do(pluginabi.MethodHostStreamClose, rpcStreamCloseRequest{
 		StreamID: streamID,
 		Error:    strings.TrimSpace(errMsg),
-	})
+	}, nil)
 }
 
 func looksLikeOpenAIResponsesSSE(payload []byte) bool {
@@ -93,7 +91,7 @@ func runOrderedExecutionPlansStream(ctx context.Context, exec pluginapi.Executor
 				lastErr = errRun
 				continue
 			}
-			if errEmit := emitPluginStreamChunk(pluginStreamID, payload); errEmit != nil {
+			if errEmit := emitPluginStreamChunk(ctx, pluginStreamID, payload); errEmit != nil {
 				return errEmit
 			}
 			recordBackendSuccess(backend)
@@ -123,7 +121,8 @@ func runOrderedExecutionPlansStream(ctx context.Context, exec pluginapi.Executor
 }
 
 func hostModelStreamForwardClaude(ctx context.Context, hostCallbackID, execModel string, body []byte, pluginStreamID string) (int, error) {
-	raw, errCall := callHost(pluginabi.MethodHostModelExecuteStream, hostModelExecutionRequest{
+	var resp pluginapi.HostModelStreamResponse
+	errCall := hostFromContext(ctx).Do(pluginabi.MethodHostModelExecuteStream, hostModelExecutionRequest{
 		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
 			EntryProtocol: "claude",
 			ExitProtocol:  "claude",
@@ -132,32 +131,25 @@ func hostModelStreamForwardClaude(ctx context.Context, hostCallbackID, execModel
 			Body:          body,
 		},
 		HostCallbackID: hostCallbackID,
-	})
+	}, &resp)
 	if errCall != nil {
 		return hostHTTPStatusFromError(errCall), errCall
 	}
-	var resp pluginapi.HostModelStreamResponse
-	if errDecode := json.Unmarshal(raw, &resp); errDecode != nil {
-		return 0, errDecode
-	}
 	if resp.StatusCode >= 400 {
-		_ = closeHostModelStream(resp.StreamID)
+		_ = closeHostModelStream(ctx, resp.StreamID)
 		return resp.StatusCode, fmt.Errorf("host model status %d", resp.StatusCode)
 	}
 	if strings.TrimSpace(resp.StreamID) == "" {
 		return 0, fmt.Errorf("host model stream: empty stream_id")
 	}
-	defer func() { _ = closeHostModelStream(resp.StreamID) }()
+	defer func() { _ = closeHostModelStream(ctx, resp.StreamID) }()
 
 	firstPayload := true
 	for {
-		chunkRaw, errRead := callHost(pluginabi.MethodHostModelStreamRead, pluginapi.HostModelStreamReadRequest{StreamID: resp.StreamID})
+		var chunk pluginapi.HostModelStreamReadResponse
+		errRead := hostFromContext(ctx).Do(pluginabi.MethodHostModelStreamRead, pluginapi.HostModelStreamReadRequest{StreamID: resp.StreamID}, &chunk)
 		if errRead != nil {
 			return hostHTTPStatusFromError(errRead), errRead
-		}
-		var chunk pluginapi.HostModelStreamReadResponse
-		if errDecode := json.Unmarshal(chunkRaw, &chunk); errDecode != nil {
-			return 0, errDecode
 		}
 		if chunk.Error != "" {
 			code := hostHTTPStatusFromError(fmt.Errorf("%s", chunk.Error))
@@ -168,7 +160,7 @@ func hostModelStreamForwardClaude(ctx context.Context, hostCallbackID, execModel
 				return 0, fmt.Errorf("host model stream returned OpenAI Responses SSE instead of Claude Messages SSE")
 			}
 			firstPayload = false
-			if errEmit := emitPluginStreamChunk(pluginStreamID, bytes.Clone(chunk.Payload)); errEmit != nil {
+			if errEmit := emitPluginStreamChunk(ctx, pluginStreamID, chunk.Payload); errEmit != nil {
 				return 0, errEmit
 			}
 		}

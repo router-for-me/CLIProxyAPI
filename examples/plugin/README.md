@@ -2,6 +2,21 @@
 
 This directory contains standard dynamic library plugin examples for the CLIProxyAPI C ABI.
 
+## Native ABI selection
+
+All 22 families (52 implementations) build with both entry points by default. The host selects `cliproxy_plugin_init_v2` when present, and never retries a failed call through v1. Use dual artifacts during rolling CLIProxyAPI and CLIProxyAPIHome upgrades. Publish v2-only artifacts only after every loading host has been upgraded. Artifact versions and the plugin distribution protocol do not select an ABI.
+
+V2 uses [Protobuf metadata](../../sdk/pluginabi/v2/contract.proto) and separate raw segments in both directions. Body bytes are not encoded in a JSON envelope. Inputs are immutable and expire at native return. Go handlers may borrow synchronously or decode owned data before starting a worker. Keep only the scoped host client, stream and callback IDs, and owned data. Reply once before returning; an async stream must explicitly select ASYNC and its independent producer can request activation on its first emit or close. Never wait on the initiating stack. Send structured failures with status, scope and retry information; the JSON envelope examples below apply only to ABI 1.
+
+Build with Go 1.26.10+, CGO, a C compiler, CMake, Rust/Cargo and a static protobuf-c 1.5.2 installation (set `CMAKE_PREFIX_PATH` for a private prefix). Generation also needs Python 3 and protoc. From the repository root:
+
+    make -C examples/plugin build MODE=dual GROUP=all
+    make -C examples/plugin build MODE=v2 GROUP=simple
+    make -C examples/plugin check
+    python3 examples/plugin/scripts/generate_examples.py --check
+
+Groups are generated, simple, special, streams and all. Default output goes to `bin/`; v2-only builds go to `bin/v2/` using Go tag `cpa_v2_only`, CMake option `CPA_V2_ONLY` or Rust feature `v2-only`. Native checks use Unix local test hosts, not a running server. Regenerate constant frames with `scripts/generate_examples.py` and the skeleton with `scripts/generate_simple.py`. The generated examples compile fixed metadata offline. For dynamic replies see `simple/`.
+
 ## Layout
 
 - `simple/`: full provider-native skeleton that declares every supported capability.
@@ -119,7 +134,7 @@ plugins:
 
 When a plugin executor encounters an upstream failure (such as `401 Unauthorized` for invalid credentials, `403 Forbidden` for model permission/quota limits, or `429 Too Many Requests` for rate limits), it should report the HTTP status code in the error envelope:
 
-- In the JSON RPC error envelope, set the `http_status` field inside the `error` object (`pluginabi.Error.HTTPStatus`).
+- In the ABI 1 JSON RPC error envelope, set the `http_status` field inside the `error` object (`pluginabi.Error.HTTPStatus`).
 - If `http_status` is omitted or `0`, CPA defaults to returning HTTP `500 Internal Server Error` (`server_error` / `internal_server_error`), which clients typically treat as a temporary gateway outage and retry with backoff.
 - When `http_status` is set, CPA maps the status into client-visible error responses:
   - `401` -> HTTP 401 with `type: "authentication_error"`, `code: "invalid_api_key"`
@@ -128,9 +143,9 @@ When a plugin executor encounters an upstream failure (such as `401 Unauthorized
   - `404` -> HTTP 404 with `type: "invalid_request_error"`, `code: "model_not_found"`
   - `>=500` -> HTTP 5xx with `type: "server_error"`, `code: "internal_server_error"`
 - **Important**: Both non-streaming (`executor.execute`) and streaming (`executor.execute_stream`) call sites must include `http_status` so failures are classified consistently.
-- Because native dynamic library plugins communicate across the C ABI via serialized JSON buffers, the status code must be encoded in the serialized JSON envelope (e.g. using `pluginabi.NewErrorEnvelope` or a custom envelope struct with an `http_status` field). Returning an unmarshaled Go error does not traverse the C ABI boundary.
+- Because ABI 1 plugins communicate across the C ABI via serialized JSON buffers, the status code must be encoded in the serialized JSON envelope (e.g. using `pluginabi.NewErrorEnvelope` or a custom envelope struct with an `http_status` field). Returning an unmarshaled Go error does not traverse the C ABI boundary.
 
-Go plugins can import `github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi` and use `pluginabi.NewErrorEnvelope(code, message, httpStatus)`:
+Go plugins can import `github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi` and use `pluginabi.NewErrorEnvelope(code, message, httpStatus)`:
 
 ```go
 // Recommended: construct an error envelope directly using sdk/pluginabi

@@ -329,6 +329,10 @@ CLIProxyAPI のアカウントプール向けのネイティブ macOS メニュ�
 
 AI 支援による部品作成、リファレンスデザインの採用、および配置・配線の同時最適化を備えたネイティブ macOS 向け回路図・PCB 設計アプリ。CLIProxyAPI をネイティブサポートしており、AI 支援機能をお使いの AI プロバイダーに接続できます。
 
+### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
+
+CLIProxyAPI の `/v1/models` エンドポイントからモデルを自動検出し、`opencode.json` に静的な `models` や `variants` を手書きせずに実行時注入する [OpenCode](https://opencode.ai) 向けプラグイン（`opencode-models-discovery`）。内蔵の `modelInfoFormat: "cliproxyapi"` により、`models.dev` の基本メタデータと CLIProxyAPI の `/v1/models?client_version=...` カタログを組み合わせ、コンテキスト／出力上限および `supported_reasoning_levels` 推論レベルを自動で反映します。
+
 > [!NOTE]
 > CLIProxyAPIをベースにプロジェクトを開発した場合は、PRを送ってこのリストに追加してください。
 

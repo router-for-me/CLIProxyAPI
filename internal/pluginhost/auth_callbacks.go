@@ -60,11 +60,19 @@ func (h *Host) callHostAuthList(ctx context.Context, request []byte) ([]byte, er
 			return nil, fmt.Errorf("decode host auth list request: %w", errUnmarshal)
 		}
 	}
+	out, err := h.handleHostAuthList(ctx, rpcEmptyResponse{})
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthList(ctx context.Context, req rpcEmptyResponse) (any, error) {
 	entries, errList := h.listAuthFiles()
 	if errList != nil {
 		return nil, errList
 	}
-	return marshalRPCResult(rpcHostAuthListResponse{Files: entries})
+	return rpcHostAuthListResponse{Files: entries}, nil
 }
 
 func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, error) {
@@ -73,6 +81,14 @@ func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, err
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth get request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthGet(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthGet(ctx context.Context, req rpcHostAuthGetRequest) (any, error) {
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		return nil, fmt.Errorf("auth_index is required")
@@ -86,12 +102,12 @@ func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, err
 		name = strings.TrimSpace(auth.ID)
 	}
 	path := strings.TrimSpace(authAttribute(auth, "path"))
-	return marshalRPCResult(rpcHostAuthGetResponse{
+	return rpcHostAuthGetResponse{
 		AuthIndex: authIndex,
 		Name:      name,
 		Path:      path,
 		JSON:      json.RawMessage(rawJSON),
-	})
+	}, nil
 }
 
 func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]byte, error) {
@@ -100,6 +116,14 @@ func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]by
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth get runtime request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthGetRuntime(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthGetRuntime(ctx context.Context, req rpcHostAuthGetRequest) (any, error) {
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		return nil, fmt.Errorf("auth_index is required")
@@ -112,7 +136,7 @@ func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]by
 	if entry == nil {
 		return nil, fmt.Errorf("auth runtime info not found for auth_index %s", authIndex)
 	}
-	return marshalRPCResult(pluginapi.HostAuthGetRuntimeResponse{Auth: *entry})
+	return pluginapi.HostAuthGetRuntimeResponse{Auth: *entry}, nil
 }
 
 func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, error) {
@@ -120,6 +144,14 @@ func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, er
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth save request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthSave(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthSave(ctx context.Context, req pluginapi.HostAuthSaveRequest) (any, error) {
 	name, rawJSON, errValidate := validateHostAuthSaveRequest(req)
 	if errValidate != nil {
 		return nil, errValidate
@@ -128,10 +160,10 @@ func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, er
 	if errSave != nil {
 		return nil, errSave
 	}
-	return marshalRPCResult(pluginapi.HostAuthSaveResponse{
+	return pluginapi.HostAuthSaveResponse{
 		Name: name,
 		Path: path,
-	})
+	}, nil
 }
 
 func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, error) {
@@ -142,6 +174,14 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 			return nil, fmt.Errorf("decode host auth models request: %w", errUnmarshal)
 		}
 	}
+	out, err := h.handleHostAuthModels(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthModels(ctx context.Context, req pluginapi.HostAuthModelsRequest) (any, error) {
 	reg := registry.GetGlobalRegistry()
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex != "" {
@@ -149,15 +189,15 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 		if errGet != nil {
 			return nil, errGet
 		}
-		return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+		return pluginapi.HostAuthModelsResponse{
 			Credentials: []pluginapi.HostAuthModels{buildHostAuthModels(auth, reg)},
-		})
+		}, nil
 	}
 	manager := h.currentAuthManager()
 	if manager == nil {
-		return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+		return pluginapi.HostAuthModelsResponse{
 			Credentials: []pluginapi.HostAuthModels{},
-		})
+		}, nil
 	}
 	auths := manager.List()
 	credentials := make([]pluginapi.HostAuthModels, 0, len(auths))
@@ -178,9 +218,9 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 		}
 		return credentials[i].AuthIndex < credentials[j].AuthIndex
 	})
-	return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+	return pluginapi.HostAuthModelsResponse{
 		Credentials: credentials,
-	})
+	}, nil
 }
 
 func buildHostAuthModels(auth *coreauth.Auth, reg *registry.ModelRegistry) pluginapi.HostAuthModels {
