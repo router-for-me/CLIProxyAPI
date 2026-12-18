@@ -1355,3 +1355,101 @@ func TestConvertOpenAIResponsesRequestToInteractions_CustomGrammarToolPreservesF
 		t.Errorf("interactions plain custom description = %q, want %q", got, "Plain custom tool.")
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_StopSequences(t *testing.T) {
+	tests := []struct {
+		name    string
+		model   string
+		payload string
+		want    []string
+	}{
+		{
+			name:    "single string stop normalized to array",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":"END"}`,
+			want:    []string{"END"},
+		},
+		{
+			name:    "whitespace and newline stop sequences preserved verbatim",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":["\n\n"," ","END"]}`,
+			want:    []string{"\n\n", " ", "END"},
+		},
+		{
+			name:    "mixed array filters non-strings and empty strings",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":["",123,"STOP",null,"DONE"]}`,
+			want:    []string{"STOP", "DONE"},
+		},
+		{
+			name:    "stop_sequences array accepted when stop absent",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop_sequences":["HALT","\n"]}`,
+			want:    []string{"HALT", "\n"},
+		},
+		{
+			name:    "stop_sequences single string normalized to array",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop_sequences":"HALT"}`,
+			want:    []string{"HALT"},
+		},
+		{
+			name:    "stop takes precedence over stop_sequences without merging",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":["PRIMARY"],"stop_sequences":["FALLBACK"]}`,
+			want:    []string{"PRIMARY"},
+		},
+		{
+			name:    "null or empty stop falls back to stop_sequences",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":null,"stop_sequences":["FALLBACK"]}`,
+			want:    []string{"FALLBACK"},
+		},
+		{
+			name:    "empty stop array falls back to stop_sequences",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":[""],"stop_sequences":["FALLBACK"]}`,
+			want:    []string{"FALLBACK"},
+		},
+		{
+			name:    "invalid stop and absent stop_sequences omits generation_config.stop_sequences",
+			model:   "gemini-4-neon",
+			payload: `{"model":"gemini-4-neon","input":"hi","stop":123}`,
+			want:    nil,
+		},
+		{
+			name:    "antigravity strips stop_sequences",
+			model:   "antigravity-preview-05-2026",
+			payload: `{"model":"antigravity-preview-05-2026","input":"hi","stop_sequences":["END"]}`,
+			want:    nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := ConvertOpenAIResponsesRequestToInteractions(tt.model, []byte(tt.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+			}
+			gotNode := ojson.GetBytesNoCopy(out, "generation_config.stop_sequences")
+			if len(tt.want) == 0 {
+				if gotNode.Exists() {
+					t.Fatalf("generation_config.stop_sequences = %s, want omitted. Output: %s", gotNode.Raw, string(out))
+				}
+				return
+			}
+			if !gotNode.IsArray() {
+				t.Fatalf("generation_config.stop_sequences = %s (type=%s), want JSON array. Output: %s", gotNode.Raw, gotNode.Type, string(out))
+			}
+			arr := gotNode.Array()
+			if len(arr) != len(tt.want) {
+				t.Fatalf("stop_sequences len = %d, want %d. Output: %s", len(arr), len(tt.want), string(out))
+			}
+			for i, want := range tt.want {
+				if arr[i].String() != want {
+					t.Fatalf("stop_sequences[%d] = %q, want %q", i, arr[i].String(), want)
+				}
+			}
+		})
+	}
+}

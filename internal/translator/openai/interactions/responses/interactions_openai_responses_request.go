@@ -210,8 +210,12 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 		if frequencyPenalty := root.Get("frequency_penalty"); frequencyPenalty.Exists() {
 			_ = outDoc.Set("generation_config.frequency_penalty", frequencyPenalty.Float())
 		}
-		if stop := root.Get("stop"); stop.Exists() {
-			_ = outDoc.SetRaw("generation_config.stop_sequences", stop.Raw)
+		sequences := translatorcommon.OpenAIStopSequences(root.Get("stop"))
+		if len(sequences) == 0 {
+			sequences = translatorcommon.OpenAIStopSequences(root.Get("stop_sequences"))
+		}
+		if len(sequences) > 0 {
+			_ = outDoc.Set("generation_config.stop_sequences", sequences)
 		}
 	}
 	if errDrops := drops.Err(); errDrops != nil {
