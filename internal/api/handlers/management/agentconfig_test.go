@@ -83,3 +83,40 @@ func TestGetAgentConfigLinkRejectsUnknownKeyAndMissingOrigin(t *testing.T) {
 		t.Fatalf("missing origin status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestGetAgentConfigLinkEncryptsAPIKeyWithPassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewHandler(&config.Config{
+		SDKConfig: config.SDKConfig{APIKeys: []string{"sk-client-agentconfig-encrypted"}},
+		RemoteManagement: config.RemoteManagement{
+			BaseURL: "https://relay.example.com",
+		},
+	}, "", nil)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/agentconfig",
+		strings.NewReader(`{"api_key":"sk-client-agentconfig-encrypted","password":"backup-pass","models":["gpt-5.4"]}`))
+	h.GetAgentConfigLink(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var got agentConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(got.URL, agentconfig.LinkPrefix))
+	if err != nil {
+		t.Fatalf("decode link: %v", err)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatalf("unmarshal bundle: %v", err)
+	}
+	if envelope["trust"] != "self" {
+		t.Fatalf("trust = %v, want self", envelope["trust"])
+	}
+	payload, _ := envelope["payload"].(map[string]any)
+	if payload["alg"] != "PBKDF2-SHA256-AES-256-GCM" {
+		t.Fatalf("payload = %#v", payload)
+	}
+}

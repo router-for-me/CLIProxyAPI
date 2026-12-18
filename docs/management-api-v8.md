@@ -171,7 +171,7 @@ retain the corresponding business operation's fields.
 | --- | --- | --- |
 | `/config/upstream/<provider>` | GET, PUT, PATCH, DELETE | Manage shared provider settings. |
 | `/server/server-id` | GET | Get the active deployment UUID. |
-| `/agentconfig` | POST | Export a shared AgentConfig Bundle deep link and `.acfg` envelope for a client API key. |
+| `/agentconfig` | POST | Export an AgentConfig Bundle deep link and `.acfg` envelope for a client API key; pass `password` to encrypt the API key into a `self` bundle. |
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |

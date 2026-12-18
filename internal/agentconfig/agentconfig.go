@@ -7,6 +7,11 @@
 package agentconfig
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -25,11 +30,13 @@ const (
 	MaxLinkBundleChars = 20_000
 	MaxModelIDChars    = 256
 	MaxLabelChars      = 80
+	PBKDF2Iterations   = 100000
 )
 
 var (
-	ErrMissingBaseURL = errors.New("agentconfig: gateway base URL is missing")
-	ErrTooLarge       = errors.New("agentconfig: bundle is too large for an agentconfig deep link")
+	ErrMissingBaseURL  = errors.New("agentconfig: gateway base URL is missing")
+	ErrMissingPassword = errors.New("agentconfig: a password is required to export credentials")
+	ErrTooLarge        = errors.New("agentconfig: bundle is too large for an agentconfig deep link")
 )
 
 // Options describes one exported gateway configuration.
@@ -44,6 +51,10 @@ type Options struct {
 	BaseURL string
 	// Models are model IDs offered to the importer. Patterns are dropped.
 	Models []string
+	// APIKey is exported as an encrypted self bundle when non-empty; Password is required.
+	APIKey string
+	// Password encrypts the secret section when APIKey is present.
+	Password string
 	// Now overrides the envelope creation timestamp; zero uses the current time.
 	Now time.Time
 }
@@ -75,8 +86,11 @@ type secretSection struct {
 }
 
 type payload struct {
-	Alg string `json:"alg"`
-	CT  string `json:"ct"`
+	Alg        string `json:"alg"`
+	Iterations int    `json:"iterations,omitempty"`
+	Salt       string `json:"salt,omitempty"`
+	IV         string `json:"iv,omitempty"`
+	CT         string `json:"ct"`
 }
 
 type publicSection struct {
@@ -121,9 +135,51 @@ func Build(opts Options) (Result, error) {
 		ProviderHints: []providerHint{{Provider: provider, BaseURL: endpoint}},
 		Secrets:       map[string]any{},
 	}
+	trust := "shared"
+	apiKey := strings.TrimSpace(opts.APIKey)
+	payloadEnvelope := payload{Alg: "none"}
+	if apiKey != "" {
+		if opts.Password == "" {
+			return Result{}, ErrMissingPassword
+		}
+		secret.Secrets[provider] = map[string]string{"apiKey": apiKey}
+		trust = "self"
+	}
 	secretJSON, err := json.Marshal(secret)
 	if err != nil {
 		return Result{}, err
+	}
+	if apiKey != "" {
+		salt := make([]byte, 16)
+		iv := make([]byte, 12)
+		if _, err := rand.Read(salt); err != nil {
+			return Result{}, err
+		}
+		if _, err := rand.Read(iv); err != nil {
+			return Result{}, err
+		}
+		derived, err := pbkdf2.Key(sha256.New, opts.Password, salt, PBKDF2Iterations, 32)
+		if err != nil {
+			return Result{}, err
+		}
+		block, err := aes.NewCipher(derived)
+		if err != nil {
+			return Result{}, err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return Result{}, err
+		}
+		ciphertext := gcm.Seal(nil, iv, secretJSON, nil)
+		payloadEnvelope = payload{
+			Alg:        "PBKDF2-SHA256-AES-256-GCM",
+			Iterations: PBKDF2Iterations,
+			Salt:       base64.StdEncoding.EncodeToString(salt),
+			IV:         base64.StdEncoding.EncodeToString(iv),
+			CT:         base64.StdEncoding.EncodeToString(ciphertext),
+		}
+	} else {
+		payloadEnvelope.CT = base64.StdEncoding.EncodeToString(secretJSON)
 	}
 
 	now := opts.Now
@@ -136,13 +192,10 @@ func Build(opts Options) (Result, error) {
 		Created:      now.UnixMilli(),
 		Label:        label,
 		Src:          source,
-		Trust:        "shared",
+		Trust:        trust,
 		Capabilities: []string{},
-		Payload: payload{
-			Alg: "none",
-			CT:  base64.StdEncoding.EncodeToString(secretJSON),
-		},
-		Pub: publicSection{},
+		Payload:      payloadEnvelope,
+		Pub:          publicSection{},
 	}
 	if len(models) > 0 {
 		bundle.Capabilities = []string{"models"}

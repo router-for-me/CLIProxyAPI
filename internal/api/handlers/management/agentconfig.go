@@ -17,10 +17,11 @@ const agentConfigProvider = "cliproxyapi"
 const agentConfigRequestBodyLimit = 8 << 10
 
 type agentConfigRequest struct {
-	APIKey  string   `json:"api_key"`
-	Label   string   `json:"label"`
-	BaseURL string   `json:"base_url"`
-	Models  []string `json:"models"`
+	APIKey   string   `json:"api_key"`
+	Label    string   `json:"label"`
+	BaseURL  string   `json:"base_url"`
+	Models   []string `json:"models"`
+	Password string   `json:"password"`
 }
 
 type agentConfigResponse struct {
@@ -91,17 +92,24 @@ func (h *Handler) GetAgentConfigLink(c *gin.Context) {
 	if req.Label == "" {
 		req.Label = "CLIProxyAPI"
 	}
-	result, err := agentconfig.Build(agentconfig.Options{
+	options := agentconfig.Options{
 		Provider: agentConfigProvider,
 		Source:   agentConfigProvider,
 		Label:    req.Label,
 		BaseURL:  baseURL,
 		Models:   models,
-	})
+		Password: req.Password,
+	}
+	if req.Password != "" {
+		options.APIKey = req.APIKey
+	}
+	result, err := agentconfig.Build(options)
 	if err != nil {
 		switch err {
 		case agentconfig.ErrMissingBaseURL:
 			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "invalid_agentconfig_request", "error_message": "Gateway address is missing"})
+		case agentconfig.ErrMissingPassword:
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "agentconfig_password_required", "error_message": "A password is required to export credentials"})
 		case agentconfig.ErrTooLarge:
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"ok": false, "error": "agentconfig_bundle_too_large", "error_message": "Bundle is too large for an agentconfig deep link"})
 		default:

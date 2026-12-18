@@ -1,6 +1,10 @@
 package agentconfig
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha256"
 	"fmt"
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -123,5 +127,53 @@ func TestBuildRejectsOversizedLink(t *testing.T) {
 	}
 	if _, err := Build(Options{Provider: "clirelay", BaseURL: "https://relay.example.com", Models: models}); err != ErrTooLarge {
 		t.Fatalf("error = %v, want %v", err, ErrTooLarge)
+	}
+}
+
+func TestBuildEncryptedSelfBundleCarriesAPIKey(t *testing.T) {
+	res, err := Build(Options{
+		Provider: "clirelay",
+		BaseURL:  "https://relay.example.com",
+		Label:    "Desk key",
+		Models:   []string{"gpt-5.4"},
+		APIKey:   "sk-secret-agentconfig",
+		Password: "backup-pass",
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	env := decodeEnvelope(t, res.Link)
+	if env.Trust != "self" || env.Payload.Alg != "PBKDF2-SHA256-AES-256-GCM" || env.Payload.Iterations != PBKDF2Iterations {
+		t.Fatalf("envelope = %+v", env)
+	}
+	salt, _ := base64.StdEncoding.DecodeString(env.Payload.Salt)
+	iv, _ := base64.StdEncoding.DecodeString(env.Payload.IV)
+	ct, _ := base64.StdEncoding.DecodeString(env.Payload.CT)
+	if len(salt) != 16 || len(iv) != 12 || len(ct) < 16 {
+		t.Fatalf("payload lengths = %d/%d/%d", len(salt), len(iv), len(ct))
+	}
+	key, err := pbkdf2.Key(sha256.New, "backup-pass", salt, env.Payload.Iterations, 32)
+	if err != nil {
+		t.Fatalf("pbkdf2: %v", err)
+	}
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	plain, err := gcm.Open(nil, iv, ct, nil)
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	var secret secretSection
+	if err := json.Unmarshal(plain, &secret); err != nil {
+		t.Fatalf("unmarshal secret: %v", err)
+	}
+	providerSecret, ok := secret.Secrets["clirelay"].(map[string]any)
+	if !ok || providerSecret["apiKey"] != "sk-secret-agentconfig" {
+		t.Fatalf("secrets = %#v", secret.Secrets)
+	}
+}
+
+func TestBuildCredentialsRequirePassword(t *testing.T) {
+	if _, err := Build(Options{Provider: "clirelay", BaseURL: "https://relay.example.com", APIKey: "sk-secret"}); err != ErrMissingPassword {
+		t.Fatalf("error = %v, want %v", err, ErrMissingPassword)
 	}
 }
