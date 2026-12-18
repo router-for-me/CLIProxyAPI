@@ -72,6 +72,7 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 	copyGeminiSystemInstructionToInteractionsDoc(outDoc, root)
 	copyGeminiGenerationConfigToInteractionsDoc(outDoc, root)
 	copyGeminiToolsToInteractionsDoc(outDoc, root)
+	copyGeminiToolConfigToInteractionsDoc(outDoc, root)
 	inputItems := translatorcommon.NewRawArrayItems(root.Get("contents.#").Int())
 	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
 		role := content.Get("role").String()
@@ -820,6 +821,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 		}
 		_ = outDoc.Delete("generationConfig.thinkingSummaries")
 	}
+	if genNode := outDoc.Get("generationConfig"); genNode.Exists() && genNode.IsObject() && len(genNode.Map()) == 0 {
+		_ = outDoc.Delete("generationConfig")
+	}
 }
 
 func interactionsThinkingSummariesIncludeThoughts(summary ojson.Result) (bool, bool) {
@@ -861,47 +865,307 @@ func copyInteractionsResponseModalitiesDoc(outDoc *ojson.Doc, root ojson.Result)
 	}
 }
 
+// normalizeGeminiFunctionCallingMode maps a Gemini FunctionCallingConfig.mode
+// (string enum or ProtoJSON integer enum 0..4) to its canonical lowercase
+// Interactions tool_choice mode ("auto", "any", "none", "validated").
+// Unspecified values return ("", true) to distinguish from unknown values ("", false).
+func normalizeGeminiFunctionCallingMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	switch mode.Type {
+	case ojson.String:
+		switch strings.ToUpper(strings.TrimSpace(mode.String())) {
+		case "", "MODE_UNSPECIFIED", "0":
+			return "", true
+		case "AUTO", "1":
+			return "auto", true
+		case "ANY", "2":
+			return "any", true
+		case "NONE", "3":
+			return "none", true
+		case "VALIDATED", "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	case ojson.Number:
+		switch strings.TrimSpace(mode.Raw) {
+		case "0":
+			return "", true
+		case "1":
+			return "auto", true
+		case "2":
+			return "any", true
+		case "3":
+			return "none", true
+		case "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+func normalizeInteractionsToolChoiceMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	if mode.Type != ojson.String {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode.String())) {
+	case "":
+		return "", true
+	case "none":
+		return "NONE", true
+	case "auto":
+		return "AUTO", true
+	case "required", "any":
+		return "ANY", true
+	case "validated":
+		return "VALIDATED", true
+	default:
+		return "", false
+	}
+}
+
+func extractToolNameList(node ojson.Result) []string {
+	if !node.Exists() || !node.IsArray() {
+		return nil
+	}
+	var names []string
+	node.ForEach(func(_, item ojson.Result) bool {
+		if item.Type != ojson.String {
+			return true
+		}
+		if name := strings.TrimSpace(item.String()); name != "" {
+			names = append(names, name)
+		}
+		return true
+	})
+	return names
+}
+
+func isInteractionsBuiltinToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "google_search", "web_search", "url_context", "code_execution", "google_maps", "file_search", "computer_use", "mcp_server":
+		return true
+	default:
+		return false
+	}
+}
+
+func geminiDocDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return nil
+	}
+	var declared map[string]struct{}
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			return true
+		}
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			if name := strings.TrimSpace(decl.Get("name").String()); name != "" {
+				if declared == nil {
+					declared = make(map[string]struct{})
+				}
+				declared[name] = struct{}{}
+			}
+			return true
+		})
+		return true
+	})
+	return declared
+}
+
+// partitionInteractionsAllowedTools separates function names eligible for Gemini's
+// functionDeclarations / allowedFunctionNames from built-in Interactions tool names
+// (which translate to non-function entries like googleSearch/urlContext/codeExecution).
+func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, hasBuiltin bool) {
+	declaredFuncs := geminiDocDeclaredFunctionNames(outDoc)
+	for _, name := range allowedNames {
+		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc && isInteractionsBuiltinToolName(name) {
+			hasBuiltin = true
+			continue
+		}
+		functionNames = append(functionNames, name)
+	}
+	return functionNames, hasBuiltin
+}
+
+func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
+	cfg := firstExistingPath(root, []string{
+		"toolConfig.functionCallingConfig",
+		"toolConfig.function_calling_config",
+		"tool_config.functionCallingConfig",
+		"tool_config.function_calling_config",
+	})
+	if !cfg.Exists() || !cfg.IsObject() {
+		return
+	}
+	mode, known := normalizeGeminiFunctionCallingMode(cfg.Get("mode"))
+	if !known {
+		return
+	}
+	allowedNames := extractToolNameList(firstExistingPath(cfg, []string{
+		"allowedFunctionNames",
+		"allowed_function_names",
+	}))
+	if mode == "none" {
+		_ = outDoc.Set("generation_config.tool_choice", "none")
+		return
+	}
+	if len(allowedNames) > 0 {
+		effectiveMode := mode
+		if effectiveMode == "" {
+			effectiveMode = "auto"
+		}
+		choiceDoc := ojson.NewDocString(`{"allowed_tools":{"mode":"","tools":[]}}`)
+		_ = choiceDoc.Set("allowed_tools.mode", effectiveMode)
+		_ = choiceDoc.Set("allowed_tools.tools", allowedNames)
+		_ = outDoc.SetRawBytes("generation_config.tool_choice", choiceDoc.Bytes())
+		return
+	}
+	if mode != "" {
+		_ = outDoc.Set("generation_config.tool_choice", mode)
+	}
+}
+
+func filterGeminiDocFunctionDeclarations(outDoc *ojson.Doc, allowedNames []string) int {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return 0
+	}
+	allowedSet := make(map[string]struct{}, len(allowedNames))
+	for _, name := range allowedNames {
+		allowedSet[name] = struct{}{}
+	}
+	var filteredTools [][]byte
+	matchedCount := 0
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			filteredTools = append(filteredTools, []byte(entry.Raw))
+			return true
+		}
+		var keptDecls [][]byte
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			name := strings.TrimSpace(decl.Get("name").String())
+			if _, ok := allowedSet[name]; ok {
+				keptDecls = append(keptDecls, []byte(decl.Raw))
+				matchedCount++
+			}
+			return true
+		})
+		if len(keptDecls) > 0 {
+			entryDoc := ojson.NewDoc([]byte(entry.Raw))
+			translatorcommon.SetRawArrayItemsDoc(entryDoc, "functionDeclarations", keptDecls)
+			filteredTools = append(filteredTools, entryDoc.Bytes())
+		} else if len(entry.Map()) > 1 {
+			entryDoc := ojson.NewDoc([]byte(entry.Raw))
+			_ = entryDoc.Delete("functionDeclarations")
+			filteredTools = append(filteredTools, entryDoc.Bytes())
+		}
+		return true
+	})
+	if len(filteredTools) > 0 {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", filteredTools)
+	} else {
+		_ = outDoc.Delete("tools")
+	}
+	return matchedCount
+}
+
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := root.Get("tool_choice")
+	toolChoice := firstExistingPath(root, []string{
+		"tool_choice",
+		"generation_config.tool_choice",
+		"generationConfig.toolChoice",
+	})
 	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
+		return
 	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
+	if toolChoice.Type == ojson.String {
+		if mode, _ := normalizeInteractionsToolChoiceMode(toolChoice); mode != "" {
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+		}
+		return
 	}
-	if !toolChoice.Exists() {
+	if !toolChoice.IsObject() {
+		return
+	}
+	if allowedTools := firstExistingPath(toolChoice, []string{"allowed_tools", "allowedTools"}); allowedTools.Exists() && allowedTools.IsObject() {
+		mode, known := normalizeInteractionsToolChoiceMode(allowedTools.Get("mode"))
+		if !known {
+			return
+		}
+		allowedNames := extractToolNameList(allowedTools.Get("tools"))
+		if mode == "" {
+			if len(allowedNames) == 0 {
+				return
+			}
+			mode = "AUTO"
+		}
+		functionNames, hasBuiltin := partitionInteractionsAllowedTools(outDoc, allowedNames)
+		switch mode {
+		case "NONE":
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+		case "ANY", "VALIDATED":
+			if len(allowedNames) > 0 && len(functionNames) == 0 && hasBuiltin {
+				// Built-in tools (e.g. google_search) are not functionDeclarations;
+				// strip disallowed functions and avoid emitting invalid function-only restrictions.
+				filterGeminiDocFunctionDeclarations(outDoc, nil)
+				return
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+			if len(functionNames) > 0 {
+				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
+			}
+		case "AUTO":
+			if len(allowedNames) > 0 {
+				if len(functionNames) == 0 && hasBuiltin {
+					// Strip disallowed functionDeclarations while keeping built-in tools,
+					// and avoid emitting function-only restrictions for built-in selections.
+					filterGeminiDocFunctionDeclarations(outDoc, nil)
+					return
+				}
+				// Gemini does not accept allowedFunctionNames with AUTO mode; narrow
+				// declared functions instead and fail closed when none match.
+				if filterGeminiDocFunctionDeclarations(outDoc, functionNames) == 0 {
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					return
+				}
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "AUTO")
+		}
 		return
 	}
 	mode := ""
 	var allowedNames []string
-	if toolChoice.Type == ojson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
+	toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
+	switch toolType {
+	case "none":
+		mode = "NONE"
+	case "auto":
+		mode = "AUTO"
+	case "required", "any":
+		mode = "ANY"
+	case "validated":
+		mode = "VALIDATED"
+	case "function":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
-	} else if toolChoice.IsObject() {
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		case "tool":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
+	case "tool":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
 	}
 	if mode == "" {
