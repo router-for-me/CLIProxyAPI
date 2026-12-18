@@ -79,7 +79,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 			providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
 		}
 		if errMsg == nil {
-			providers, errMsg = filterExecutionProvidersForGeminiAction(execOptions.Action, providers)
+			providers, errMsg = filterExecutionProvidersForGeminiAction(execOptions.Action, providers, h.AuthManager)
 		}
 	}
 	if errMsg != nil {

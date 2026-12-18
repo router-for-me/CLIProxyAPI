@@ -1204,3 +1204,7 @@ func ensureColonSpacedJSON(payload []byte) []byte {
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *AIStudioExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// SupportsGeminiNativeAction reports that this executor dispatches native Gemini
+// embedding and Decisions actions.
+func (e *AIStudioExecutor) SupportsGeminiNativeAction() bool { return e != nil }

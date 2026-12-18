@@ -2143,6 +2143,9 @@ func (e *GeminiVertexExecutor) resolveVertexConfig(auth *cliproxyauth.Auth) *con
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *GeminiVertexExecutor) SupportsApplyPatch() bool { return e != nil }
 
+// SupportsGeminiNativeAction reports that Vertex rejects native Gemini actions with 501.
+func (e *GeminiVertexExecutor) SupportsGeminiNativeAction() bool { return false }
+
 func shouldExecuteVertexInteractions(auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
 	return opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth)
 }

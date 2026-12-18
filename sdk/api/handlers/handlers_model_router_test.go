@@ -659,7 +659,7 @@ func TestHandlerModelRouterRejectsNativeActionToNonGeminiProvider(t *testing.T) 
 	host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
 		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider, Target: "openai-compatible-other"}, true
 	}
-	executor := &modelExecutionCaptureExecutor{provider: "openai-compatible-other"}
+	executor := &modelExecutionCaptureExecutor{provider: "openai-compatible-other", nativeActionUnsupported: true}
 	handler := newModelExecutionHandler(t, "gemini-embedding-001", executor, &sdkconfig.SDKConfig{})
 	handler.SetModelRouterHost(host)
 

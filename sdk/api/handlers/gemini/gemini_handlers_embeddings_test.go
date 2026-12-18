@@ -31,6 +31,9 @@ type embeddingCaptureGeminiExecutor struct {
 
 func (*embeddingCaptureGeminiExecutor) Identifier() string { return "gemini" }
 
+// SupportsGeminiNativeAction marks the test executor as a native Gemini action target.
+func (*embeddingCaptureGeminiExecutor) SupportsGeminiNativeAction() bool { return true }
+
 func (e *embeddingCaptureGeminiExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	e.mu.Lock()
 	e.req = coreexecutor.Request{Model: req.Model, Payload: append([]byte(nil), req.Payload...), Metadata: req.Metadata}

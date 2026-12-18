@@ -31,6 +31,9 @@ type decisionsCaptureExecutor struct {
 
 func (*decisionsCaptureExecutor) Identifier() string { return "gemini" }
 
+// SupportsGeminiNativeAction marks the test executor as a native Gemini action target.
+func (*decisionsCaptureExecutor) SupportsGeminiNativeAction() bool { return true }
+
 func (e *decisionsCaptureExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
 	e.mu.Lock()
 	e.calls++

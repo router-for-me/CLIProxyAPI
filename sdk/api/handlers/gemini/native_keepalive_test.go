@@ -29,6 +29,9 @@ type nativeKeepAliveExecutor struct {
 
 func (*nativeKeepAliveExecutor) Identifier() string { return "gemini" }
 
+// SupportsGeminiNativeAction marks the test executor as a native Gemini action target.
+func (*nativeKeepAliveExecutor) SupportsGeminiNativeAction() bool { return true }
+
 func (e *nativeKeepAliveExecutor) Execute(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
 	e.startOnce.Do(func() { close(e.started) })
 	select {

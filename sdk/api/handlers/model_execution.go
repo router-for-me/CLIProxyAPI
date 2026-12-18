@@ -231,6 +231,14 @@ func (h *BaseAPIHandler) ExecuteProtocolStreamWithAuthManager(ctx context.Contex
 	if !req.Stream {
 		return ModelExecutionStream{}, modelExecutionModeError("ExecuteProtocolStreamWithAuthManager requires Stream=true")
 	}
+	// Native model actions (embeddings, decisions) are non-streaming: a streamed
+	// request would fall back to the chat streaming path and drop the action.
+	if action := strings.TrimSpace(req.Action); action != "" {
+		return ModelExecutionStream{}, &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error:      fmt.Errorf("native model action %q is not supported on streaming host execution", action),
+		}
+	}
 	allowImageModel := isModelExecutionImageProtocol(req.EntryProtocol) || isModelExecutionImageProtocol(req.ExitProtocol)
 	dataChan, headers, errChan := h.executeStreamWithAuthManagerFormats(ctx, req.EntryProtocol, req.ExitProtocol, req.Model, cloneBytes(req.Body), req.Alt, allowImageModel, modelExecutionOptions{
 		Headers:            req.Headers,

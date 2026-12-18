@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -184,18 +185,23 @@ func providerHasOpenAIImageModelInfo(provider, normalizedModel, originalRequeste
 	return false
 }
 
-// filterExecutionProvidersForGeminiAction keeps only providers that dispatch native
-// Gemini actions (embeddings and Decisions). Built-in providers such as OpenAI-compatible
-// endpoints would otherwise translate the native payload as chat and post an empty
-// /chat/completions request, so reject the route instead of degrading silently.
-func filterExecutionProvidersForGeminiAction(action string, providers []string) ([]string, *interfaces.ErrorMessage) {
+// filterExecutionProvidersForGeminiAction keeps only providers whose executor dispatches
+// native Gemini actions (embeddings and Decisions). Built-in providers such as
+// OpenAI-compatible endpoints would otherwise translate the native payload as chat and
+// post an empty /chat/completions request, so reject the route instead of degrading
+// silently. Plugin executors declare the Gemini input/output formats through the same
+// capability interface.
+func filterExecutionProvidersForGeminiAction(action string, providers []string, manager *coreauth.Manager) ([]string, *interfaces.ErrorMessage) {
 	if strings.TrimSpace(action) == "" || len(providers) == 0 {
 		return providers, nil
 	}
 	filtered := make([]string, 0, len(providers))
 	for _, provider := range providers {
-		switch strings.ToLower(strings.TrimSpace(provider)) {
-		case "gemini", "gemini-interactions", "aistudio", "home":
+		if strings.EqualFold(strings.TrimSpace(provider), "home") {
+			filtered = append(filtered, provider)
+			continue
+		}
+		if manager != nil && manager.SupportsGeminiNativeActionForProviders([]string{provider}) {
 			filtered = append(filtered, provider)
 		}
 	}

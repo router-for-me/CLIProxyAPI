@@ -594,6 +594,17 @@ type executorAdapter struct {
 	outputFormats     []sdktranslator.Format
 }
 
+// SupportsGeminiNativeAction reports that the plugin declares the Gemini format
+// for both input and output, which is what native embedding/Decisions payloads
+// require to avoid chat translation.
+func (a *executorAdapter) SupportsGeminiNativeAction() bool {
+	if a == nil {
+		return false
+	}
+	return executorFormatContains(a.inputFormats, sdktranslator.FormatGemini) &&
+		executorFormatContains(a.outputFormats, sdktranslator.FormatGemini)
+}
+
 func (a *executorAdapter) Identifier() string {
 	if a == nil {
 		return ""

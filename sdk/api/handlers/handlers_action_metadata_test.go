@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -101,6 +102,35 @@ func TestParsePluginExecutorActionResponseUsageWithoutAction(t *testing.T) {
 
 // TestExecuteModelStreamRejectsNativeAction guards the streaming host callback: native
 // actions are non-streaming, and streaming them would silently run the chat path.
+
+// TestExecuteProtocolStreamRejectsNativeAction guards the route-level streaming entry:
+// native Gemini actions are non-streaming and must be rejected instead of falling into
+// the chat streaming pipeline.
+func TestExecuteProtocolStreamRejectsNativeAction(t *testing.T) {
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	for _, action := range []string{helps.GeminiEmbedContentAction, helps.GeminiBatchEmbedContentsAction, helps.GeminiDecisionsAction} {
+		t.Run(action, func(t *testing.T) {
+			_, errMsg := handler.ExecuteProtocolStreamWithAuthManager(t.Context(), ProtocolExecutionRequest{
+				EntryProtocol: "gemini",
+				ExitProtocol:  "gemini",
+				Model:         "gemini-embedding-001",
+				Stream:        true,
+				Body:          []byte(`{}`),
+				Action:        action,
+			})
+			if errMsg == nil {
+				t.Fatal("ExecuteProtocolStreamWithAuthManager() error = nil, want native action rejected")
+			}
+			if errMsg.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", errMsg.StatusCode)
+			}
+			if !strings.Contains(errMsg.Error.Error(), action) {
+				t.Fatalf("error = %v, want it to name the action %q", errMsg.Error, action)
+			}
+		})
+	}
+}
+
 func TestExecuteModelStreamRejectsNativeAction(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	for _, action := range []string{helps.GeminiEmbedContentAction, helps.GeminiBatchEmbedContentsAction, helps.GeminiDecisionsAction} {

@@ -1685,3 +1685,7 @@ func newGeminiStatusErr(statusCode int, headers http.Header, body []byte) status
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *GeminiExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// SupportsGeminiNativeAction reports that this executor dispatches native Gemini
+// embedding and Decisions actions. Vertex overrides this to false.
+func (e *GeminiExecutor) SupportsGeminiNativeAction() bool { return e != nil }
