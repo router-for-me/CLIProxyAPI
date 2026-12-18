@@ -63,20 +63,18 @@ func IsInteractionsBuiltinToolName(name string) bool {
 }
 
 // IsOpenAIResponsesHostedToolType reports whether toolType identifies a native
-// OpenAI Responses / Codex hosted tool rather than a user-declared function.
+// OpenAI Responses / Codex hosted tool rather than a Google-only Interactions
+// built-in or user-declared function.
 func IsOpenAIResponsesHostedToolType(toolType string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(toolType))
 	if normalized == "" {
 		return false
 	}
-	if IsInteractionsBuiltinToolName(normalized) {
-		return true
-	}
 	if strings.HasPrefix(normalized, "web_search_preview") {
 		return true
 	}
 	switch normalized {
-	case "code_interpreter", "computer_use_preview", "image_generation", "mcp", "tool_search", "local_shell", "shell", "apply_patch":
+	case "web_search", "file_search", "code_interpreter", "computer_use", "computer_use_preview", "image_generation", "mcp", "tool_search", "local_shell", "shell", "apply_patch":
 		return true
 	default:
 		return false
@@ -291,7 +289,7 @@ func ParseOpenAIToolChoiceToInteractionsWithOutcome(toolChoice ojson.Result, tra
 			HasWhitelist: true,
 		}, true
 	default:
-		if IsOpenAIResponsesHostedToolType(toolType) {
+		if IsOpenAIResponsesHostedToolType(toolType) || IsInteractionsBuiltinToolName(toolType) {
 			mapped, outcome := applyTransform(toolType, "", toolType)
 			switch outcome {
 			case ToolChoiceOmit:
@@ -331,7 +329,7 @@ func extractToolChoiceRef(entry ojson.Result) (entryType string, ns string, name
 		entry.Get("custom.namespace"),
 	))
 	if name == "" && entryType != "" && entryType != "function" && entryType != "custom" && entryType != "tool" {
-		if IsOpenAIResponsesHostedToolType(entryType) {
+		if IsOpenAIResponsesHostedToolType(entryType) || IsInteractionsBuiltinToolName(entryType) {
 			name = entryType
 		}
 	}

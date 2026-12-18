@@ -854,5 +854,26 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(outMixed, "tool_choice").Raw; got != wantMixed {
 			t.Fatalf("mixed hosted+function tool_choice = %s, want %s. Output: %s", got, wantMixed, string(outMixed))
 		}
+
+		// Google-only Interactions built-in (google_search) mixed with function must not leak into Codex tools or tool_choice
+		payloadGoogleMixed := []byte(`{"input":"hi","tools":[{"type":"google_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)
+		outGoogleMixed, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleMixed, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		googleTools := ojson.GetBytesNoCopy(outGoogleMixed, "tools").Array()
+		if len(googleTools) != 1 || googleTools[0].Get("type").String() != "function" || googleTools[0].Get("name").String() != "lookup" {
+			t.Fatalf("google_search leaked into Codex tools = %s, want only [lookup]", ojson.GetBytesNoCopy(outGoogleMixed, "tools").Raw)
+		}
+
+		// Whitelist referencing only Google-only built-in fails closed to none in Codex
+		payloadGoogleOnlyChoice := []byte(`{"input":"hi","tools":[{"type":"google_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["google_search"]}}}}`)
+		outGoogleOnlyChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleOnlyChoice, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("google_search-only whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyChoice))
+		}
 	})
 }
