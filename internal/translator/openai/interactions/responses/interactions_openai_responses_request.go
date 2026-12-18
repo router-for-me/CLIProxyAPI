@@ -147,33 +147,20 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	}
 	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		if toolChoice.IsObject() {
-			tcRaw := []byte(toolChoice.Raw)
-			fnName := firstNonEmpty(toolChoice.Get("function.name").String(), toolChoice.Get("name").String(), toolChoice.Get("custom.name").String())
-			ns := firstNonEmpty(toolChoice.Get("namespace").String(), toolChoice.Get("function.namespace").String(), toolChoice.Get("custom.namespace").String())
-			if ns != "" && fnName != "" {
-				fnName = util.QualifyResponsesNamespaceToolName(ns, fnName)
+		if parsed, ok := translatorcommon.ParseOpenAIToolChoiceToInteractions(toolChoice, func(ns, name string) (string, bool) {
+			localName := name
+			if ns != "" && name != "" {
+				name = util.QualifyResponsesNamespaceToolName(ns, name)
 			}
-			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(ns, fnName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", fnName)) {
-				tcRaw = nil
+			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(ns, localName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", name)) {
+				return "", false
 			}
-			if forAntigravity && fnName != "" {
-				fnName = translatorcommon.AntigravityToolNameToUpstream(fnName)
+			if forAntigravity && name != "" {
+				name = translatorcommon.AntigravityToolNameToUpstream(name)
 			}
-			if fnName != "" && tcRaw != nil {
-				if toolChoice.Get("function.name").Exists() {
-					tcRaw, _ = ojson.SetBytes(tcRaw, "function.name", fnName)
-				} else if toolChoice.Get("name").Exists() {
-					tcRaw, _ = ojson.SetBytes(tcRaw, "name", fnName)
-				} else if toolChoice.Get("custom.name").Exists() {
-					tcRaw, _ = ojson.SetBytes(tcRaw, "custom.name", fnName)
-				}
-			}
-			if tcRaw != nil {
-				_ = outDoc.SetRawBytes("generation_config.tool_choice", tcRaw)
-			}
-		} else {
-			_ = outDoc.SetRaw("generation_config.tool_choice", toolChoice.Raw)
+			return name, name != ""
+		}); ok {
+			translatorcommon.SetInteractionsToolChoiceDoc(outDoc, "generation_config.tool_choice", parsed)
 		}
 	}
 	if effort := root.Get("reasoning.effort"); effort.Exists() && effort.Type == ojson.String {
@@ -252,10 +239,11 @@ func ConvertInteractionsRequestToOpenAIResponses(modelName string, inputRawJSON 
 		setInteractionsInputOnResponsesDoc(outDoc, input, forAntigravity)
 	}
 	appendInteractionsToolsToResponsesDoc(outDoc, root.Get("tools"), forAntigravity)
-	if toolChoice := root.Get("generation_config.tool_choice"); toolChoice.Exists() {
-		_ = outDoc.SetRaw("tool_choice", toolChoice.Raw)
-	} else if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		_ = outDoc.SetRaw("tool_choice", toolChoice.Raw)
+	if parsed, ok := translatorcommon.ParseInteractionsToolChoice(translatorcommon.FindInteractionsToolChoice(root)); ok {
+		if forAntigravity {
+			parsed = parsed.MapAllowedTools(translatorcommon.AntigravityUpstreamToolNameToClient)
+		}
+		translatorcommon.SetOpenAIResponsesToolChoiceDoc(outDoc, parsed)
 	}
 	if effort := interactionsThinkingEffort(root); effort != "" {
 		_ = outDoc.Set("reasoning.effort", effort)

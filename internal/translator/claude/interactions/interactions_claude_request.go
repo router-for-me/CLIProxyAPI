@@ -32,6 +32,7 @@ func convertInteractionsRequestToClaude(modelName string, inputRawJSON []byte, s
 	run.end()
 	translatorcommon.SetRawArrayItemsDoc(outDoc, "messages", messageAccumulator.Messages())
 	copyInteractionsToolsToClaudeDoc(outDoc, root)
+	copyInteractionsToolChoiceToClaudeDoc(outDoc, root)
 	return outDoc.Bytes(), run.drops.Err()
 }
 
@@ -84,12 +85,8 @@ func copyInteractionsGenerationConfigToClaudeDoc(outDoc *ojson.Doc, root ojson.R
 		copyJSONFieldDoc(outDoc, cfg, "stop_sequences", "stop_sequences")
 		copyJSONFieldDoc(outDoc, cfg, "stopSequences", "stop_sequences")
 		copyInteractionsThinkingConfigToClaudeDoc(outDoc, cfg)
-		copyInteractionsToolChoiceToClaudeDoc(outDoc, cfg.Get("tool_choice"))
-		copyInteractionsToolChoiceToClaudeDoc(outDoc, cfg.Get("toolChoice"))
 	}
 	copyInteractionsReasoningToClaudeDoc(outDoc, root.Get("reasoning"))
-	copyInteractionsToolChoiceToClaudeDoc(outDoc, root.Get("tool_choice"))
-	copyInteractionsToolChoiceToClaudeDoc(outDoc, root.Get("toolChoice"))
 }
 
 func copyJSONFieldDoc(outDoc *ojson.Doc, root ojson.Result, from, to string) {
@@ -410,36 +407,72 @@ func interactionsClaudeTool(tool ojson.Result) []byte {
 	return convertedDoc.Bytes()
 }
 
-func copyInteractionsToolChoiceToClaudeDoc(outDoc *ojson.Doc, toolChoice ojson.Result) {
-	if !toolChoice.Exists() {
+func filterClaudeDocTools(outDoc *ojson.Doc, allowedNames []string) int {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return 0
+	}
+	allowedSet := make(map[string]struct{}, len(allowedNames))
+	for _, name := range allowedNames {
+		if sanitized := util.SanitizeClaudeFunctionName(name); sanitized != "" {
+			allowedSet[sanitized] = struct{}{}
+		}
+	}
+	var kept [][]byte
+	tools.ForEach(func(_, tool ojson.Result) bool {
+		name := strings.TrimSpace(tool.Get("name").String())
+		if _, ok := allowedSet[name]; ok {
+			kept = append(kept, []byte(tool.Raw))
+		}
+		return true
+	})
+	if len(kept) > 0 {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", kept)
+	} else {
+		_ = outDoc.Delete("tools")
+	}
+	return len(kept)
+}
+
+func copyInteractionsToolChoiceToClaudeDoc(outDoc *ojson.Doc, root ojson.Result) {
+	parsed, ok := translatorcommon.ParseInteractionsToolChoice(translatorcommon.FindInteractionsToolChoice(root))
+	if !ok {
 		return
 	}
-	switch toolChoice.Type {
-	case ojson.String:
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "auto":
-			_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
-		case "required", "any":
-			_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
+	switch parsed.Mode {
+	case "none":
+		_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+	case "any", "auto", "validated":
+		claudeMode := `{"type":"auto"}`
+		if parsed.Mode == "any" {
+			claudeMode = `{"type":"any"}`
 		}
-	case ojson.JSON:
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "auto":
-			_ = outDoc.SetRaw("tool_choice", `{"type":"auto"}`)
-		case "required", "any":
-			_ = outDoc.SetRaw("tool_choice", `{"type":"any"}`)
-		case "function", "tool":
-			name := toolChoice.Get("name").String()
-			if name == "" {
-				name = toolChoice.Get("function.name").String()
-			}
-			if name != "" {
-				choice := []byte(`{"type":"tool","name":""}`)
-				choice, _ = ojson.SetBytes(choice, "name", util.SanitizeClaudeFunctionName(name))
-				_ = outDoc.SetRawBytes("tool_choice", choice)
-			}
+		if !parsed.HasWhitelist {
+			_ = outDoc.SetRaw("tool_choice", claudeMode)
+			return
 		}
+		if len(parsed.AllowedTools) == 0 {
+			_ = outDoc.Delete("tools")
+			_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+			return
+		}
+		if parsed.Mode == "any" && len(parsed.AllowedTools) == 1 {
+			sanitized := util.SanitizeClaudeFunctionName(parsed.AllowedTools[0])
+			hasDeclaredTools := outDoc.Get("tools").IsArray() || (root.Get("tools").IsArray() && len(root.Get("tools").Array()) > 0)
+			if hasDeclaredTools && filterClaudeDocTools(outDoc, parsed.AllowedTools) == 0 {
+				_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+				return
+			}
+			choiceDoc := ojson.NewDocString(`{"type":"tool","name":""}`)
+			_ = choiceDoc.Set("name", sanitized)
+			_ = outDoc.SetRawBytes("tool_choice", choiceDoc.Bytes())
+			return
+		}
+		if filterClaudeDocTools(outDoc, parsed.AllowedTools) == 0 {
+			_ = outDoc.SetRaw("tool_choice", `{"type":"none"}`)
+			return
+		}
+		_ = outDoc.SetRaw("tool_choice", claudeMode)
 	}
 }
 

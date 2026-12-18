@@ -119,8 +119,6 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 		{"text", "text"},
 		{"verbosity", "text.verbosity"},
 		{"truncation", "truncation"},
-		{"tool_choice", "tool_choice"},
-		{"toolChoice", "tool_choice"},
 	}
 	for _, sourcePath := range []string{"service_tier", "serviceTier"} {
 		if tier := translatorcommon.NormalizeCodexServiceTier(cfg.Get(sourcePath)); tier != "" {
@@ -128,12 +126,18 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 			break
 		}
 	}
-	hasToolChoice := false
 	for _, paths := range copyRawPaths {
 		if value := cfg.Get(paths.sourcePath); value.Exists() && !doc.Get(paths.targetPath).Exists() {
 			_ = doc.SetRawBytes(paths.targetPath, []byte(value.Raw))
-			if paths.targetPath == "tool_choice" {
+		}
+	}
+	hasToolChoice := false
+	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
+		if parsed, ok := translatorcommon.ParseInteractionsToolChoice(cfg.Get(sourcePath)); ok {
+			parsed = parsed.MapAllowedTools(shortenCodexToolNameIfNeeded)
+			if translatorcommon.SetOpenAIResponsesToolChoiceDoc(doc, parsed) {
 				hasToolChoice = true
+				break
 			}
 		}
 	}
@@ -434,8 +438,12 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
 	}
-	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		_ = doc.SetRawBytes("tool_choice", []byte(toolChoice.Raw))
+	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
+		if parsed, ok := translatorcommon.ParseInteractionsToolChoice(root.Get(sourcePath)); ok {
+			parsed = parsed.MapAllowedTools(shortenCodexToolNameIfNeeded)
+			translatorcommon.SetOpenAIResponsesToolChoiceDoc(doc, parsed)
+			break
+		}
 	}
 	for _, path := range []string{"parallel_tool_calls", "store", "metadata", "include", "truncation"} {
 		if value := root.Get(path); value.Exists() {

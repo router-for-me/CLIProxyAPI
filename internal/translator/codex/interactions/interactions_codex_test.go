@@ -761,3 +761,61 @@ func TestConvertCodexResponseToInteractions_RefusalStreamAndNonStream(t *testing
 		}
 	})
 }
+
+func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    string
+		wantChoice string
+	}{
+		{
+			name:       "any maps to required",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":"any"}}`,
+			wantChoice: `"required"`,
+		},
+		{
+			name:       "validated degrades to auto",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":"validated"}}`,
+			wantChoice: `"auto"`,
+		},
+		{
+			name:       "single any maps to Responses function choice",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["lookup"]}}}}`,
+			wantChoice: `{"type":"function","name":"lookup"}`,
+		},
+		{
+			name:       "single auto maps to allowed_tools auto",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["lookup"]}}}}`,
+			wantChoice: `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"lookup"}]}`,
+		},
+		{
+			name:       "top-level multi any maps to allowed_tools required",
+			payload:    `{"input":"hi","tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}],"tool_choice":{"allowed_tools":{"mode":"any","tools":["a","b"]}}}`,
+			wantChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+				t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+			}
+		})
+	}
+
+	t.Run("long mcp tool name is shortened consistently in tools and tool_choice", func(t *testing.T) {
+		longName := "mcp__very_long_server_namespace_prefix_exceeding_sixty_four_bytes__run_action"
+		wantName := shortenCodexToolNameIfNeeded(longName)
+		payload := []byte(`{"input":"hi","tools":[{"type":"function","name":"` + longName + `","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["` + longName + `"]}}}}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != wantName {
+			t.Fatalf("tool_choice.name = %q, want %q. Output: %s", got, wantName, string(out))
+		}
+	})
+}
