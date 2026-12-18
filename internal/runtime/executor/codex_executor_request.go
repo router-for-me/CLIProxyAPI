@@ -702,7 +702,11 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cl
 	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
+	userAgent := codexUserAgent
+	if cfgUserAgent, _ := codexHeaderDefaults(cfg, auth); cfgUserAgent != "" {
+		userAgent = cfgUserAgent
+	}
+	headers.Set("User-Agent", userAgent)
 	headers.Set("Originator", codexOriginator)
 }
 
