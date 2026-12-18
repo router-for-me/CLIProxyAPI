@@ -433,6 +433,12 @@ type CodexConfig struct {
 	UpstreamRequestCompressionMinBytes int `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
 	// DisableCodexCloaking disables forcing the official Codex identity headers on HTTP/SSE and WebSocket requests.
 	DisableCodexCloaking bool `yaml:"disable-codex-cloaking" json:"disable-codex-cloaking"`
+	// CloakingUserAgent overrides the User-Agent forced by Codex cloaking.
+	// An empty value keeps the built-in Codex identity.
+	CloakingUserAgent string `yaml:"cloaking-user-agent,omitempty" json:"cloaking-user-agent,omitempty"`
+	// CloakingOriginator overrides the Originator forced by Codex cloaking.
+	// An empty value keeps the built-in Codex identity.
+	CloakingOriginator string `yaml:"cloaking-originator,omitempty" json:"cloaking-originator,omitempty"`
 	// StreamBootstrapBuffering holds back the frames that arrive before generation starts, none of
 	// which the client has seen anything from - the handshake (response.created, response.in_progress,
 	// the websocket metadata frames), keepalive heartbeats, and the *.added announcements of an item
@@ -1250,6 +1256,14 @@ type CodexKey struct {
 	// DisableCodexCloaking optionally overrides the global codex.disable-codex-cloaking for this credential.
 	// True disables cloaking; false explicitly enables cloaking; omitted inherits global codex.disable-codex-cloaking.
 	DisableCodexCloaking *bool `yaml:"disable-codex-cloaking,omitempty" json:"disable-codex-cloaking,omitempty"`
+
+	// CloakingUserAgent optionally overrides the cloaking User-Agent for this credential.
+	// An empty value inherits upstream.codex.cloaking-user-agent.
+	CloakingUserAgent string `yaml:"cloaking-user-agent,omitempty" json:"cloaking-user-agent,omitempty"`
+
+	// CloakingOriginator optionally overrides the cloaking Originator for this credential.
+	// An empty value inherits upstream.codex.cloaking-originator.
+	CloakingOriginator string `yaml:"cloaking-originator,omitempty" json:"cloaking-originator,omitempty"`
 
 	// DisableImageGeneration optionally overrides the global multimedia.disable-image-generation
 	// for this credential (false, true, "chat", or "passthrough"). Omitted inherits the global value.

@@ -494,6 +494,11 @@ upstream:
     websocket-compression: true
     # Disable forcing the official Codex User-Agent and Originator headers on HTTP/SSE and WebSocket requests.
     disable-codex-cloaking: false
+    # Optional identity overrides for the headers forced while Codex cloaking is enabled.
+    # Both apply to HTTP/SSE and WebSocket requests and replace the caller's headers.
+    # Leave empty to keep the built-in Codex identity; a matching per-key setting overrides these defaults.
+    # cloaking-user-agent: "codex_cli_rs/0.178.0 (Mac OS 27.2.1; arm64) iTerm.app/3.6.11"
+    # cloaking-originator: "codex_cli_rs"
     # Hold back the frames that carry nothing the client has seen - the handshake (response.created,
     # response.in_progress, the websocket metadata frames), keepalive heartbeats, and the *.added
     # announcements of an item or part that is still empty - until the upstream emits its first
@@ -868,6 +873,10 @@ upstream:
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
 #         # If the client did not send the specified header, the header is omitted.
 #         # X-Claude-Code-Session-Id: "$ABC" # copies client's "ABC" header
+#       # Optional identity overrides used while Codex cloaking is enabled.
+#       # Empty values inherit upstream.codex.cloaking-user-agent / cloaking-originator.
+#       cloaking-user-agent: "codex_cli_rs/0.178.0 (Mac OS 27.2.1; arm64) iTerm.app/3.6.11"
+#       cloaking-originator: "codex_cli_rs"
 #       proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
 #       # proxy-url: "direct" # optional: explicit direct connect for this credential
 #       # Optional connection reuse for this credential group. Writing the block is the opt-in;

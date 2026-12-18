@@ -1,6 +1,10 @@
 package credentials
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
 
 func TestExecutionOptionsFromConfigUsesOneCompatibilityKey(t *testing.T) {
 	key := map[string]any{"api-key": "private", "weight": 0, "connection-pool": map[string]any{"enabled": false}}
@@ -52,6 +56,28 @@ func TestExecutionOptionsUseProviderNormalization(t *testing.T) {
 	model, _ := models[0].(map[string]any)
 	if model["name"] != "upstream" || model["alias"] != "alias" {
 		t.Fatal("Vertex model fields were not normalized")
+	}
+}
+
+func TestExecutionOptionsPreserveCodexCloakingIdentity(t *testing.T) {
+	source := map[string]any{
+		"cloaking-user-agent": " codex_cli_rs/0.178.0 ",
+		"cloaking-originator": " codex_cli_rs ",
+	}
+	options, err := ExecutionOptionsFromConfig("codex", source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options["cloaking-user-agent"] != "codex_cli_rs/0.178.0" || options["cloaking-originator"] != "codex_cli_rs" {
+		t.Fatalf("cloaking identity was dropped or not normalized: %v", options)
+	}
+
+	attrs := map[string]string{}
+	if err := DispatchOptions("codex", options, attrs, map[string]any{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if attrs[auth.AttributeCodexCloakUserAgent] != "codex_cli_rs/0.178.0" || attrs[auth.AttributeCodexCloakOriginator] != "codex_cli_rs" {
+		t.Fatalf("cloaking identity attributes were not projected: %v", attrs)
 	}
 }
 

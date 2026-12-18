@@ -698,12 +698,43 @@ func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
 	return false
 }
 
+func codexCloakingHeaders(cfg *config.Config, auth *cliproxyauth.Auth) (string, string) {
+	userAgent := codexUserAgent
+	originator := codexOriginator
+	if cfg != nil {
+		if value := strings.TrimSpace(cfg.Codex.CloakingUserAgent); value != "" {
+			userAgent = value
+		}
+		if value := strings.TrimSpace(cfg.Codex.CloakingOriginator); value != "" {
+			originator = value
+		}
+		if entry := resolveCodexKeyConfig(cfg, auth); entry != nil {
+			if value := strings.TrimSpace(entry.CloakingUserAgent); value != "" {
+				userAgent = value
+			}
+			if value := strings.TrimSpace(entry.CloakingOriginator); value != "" {
+				originator = value
+			}
+		}
+	}
+	if auth != nil {
+		if value := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeCodexCloakUserAgent]); value != "" {
+			userAgent = value
+		}
+		if value := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeCodexCloakOriginator]); value != "" {
+			originator = value
+		}
+	}
+	return userAgent, originator
+}
+
 func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth) {
 	if headers == nil || cfg == nil || isCodexCloakingDisabled(cfg, auth) {
 		return
 	}
-	headers.Set("User-Agent", codexUserAgent)
-	headers.Set("Originator", codexOriginator)
+	userAgent, originator := codexCloakingHeaders(cfg, auth)
+	headers.Set("User-Agent", userAgent)
+	headers.Set("Originator", originator)
 }
 
 func normalizeCodexInstructions(body []byte, nativeRequest ...bool) []byte {
