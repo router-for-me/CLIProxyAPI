@@ -170,7 +170,8 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 	case "step.stop":
 		return interactionsStepStopToClaude(root, st)
 	case "interaction.completed", "finish":
-		return appendClaudeMessageDelta(nil, root, st)
+		out := appendClaudeMessageDelta(nil, root, st)
+		return appendClaudeMessageStop(out, st)
 	case "response.failed", "interaction.failed":
 		return appendClaudeError(nil, root, st)
 	case "done":

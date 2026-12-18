@@ -215,6 +215,48 @@ data: [DONE]`),
 	if payload := findClaudeEventPayload(out, "message_stop"); ojson.GetBytesNoCopy(payload, "type").String() != "message_stop" {
 		t.Fatalf("message_stop payload = %s", payload)
 	}
+	stopCount := 0
+	for _, frame := range out {
+		if bytes.Contains(frame, []byte("event: message_stop")) {
+			stopCount++
+		}
+	}
+	if stopCount != 1 {
+		t.Fatalf("message_stop count = %d, want 1 (must not duplicate on trailing [DONE])", stopCount)
+	}
+}
+
+func TestConvertInteractionsResponseToClaudeStreamEmitsMessageStopWithoutDone(t *testing.T) {
+	var param any
+	var out [][]byte
+	chunks := [][]byte{
+		[]byte(`event: interaction.created
+data: {"interaction":{"id":"interaction_no_done","model":"gemini-4-neon"},"event_type":"interaction.created"}`),
+		[]byte(`event: step.start
+data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}`),
+		[]byte(`event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"hello"},"event_type":"step.delta"}`),
+		[]byte(`event: step.stop
+data: {"index":0,"event_type":"step.stop"}`),
+		[]byte(`event: interaction.completed
+data: {"interaction":{"id":"interaction_no_done","model":"gemini-4-neon","status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":7}},"event_type":"interaction.completed"}`),
+	}
+	for _, chunk := range chunks {
+		out = append(out, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, chunk, &param)...)
+	}
+	if payload := findClaudeEventPayload(out, "message_delta"); ojson.GetBytesNoCopy(payload, "usage.output_tokens").Int() != 7 {
+		t.Fatalf("message_delta payload = %s", payload)
+	}
+	if payload := findClaudeEventPayload(out, "message_stop"); ojson.GetBytesNoCopy(payload, "type").String() != "message_stop" {
+		t.Fatalf("expected message_stop on interaction.completed without [DONE], got %s", payload)
+	}
+	// Trailing [DONE] or done event after interaction.completed must remain a no-op.
+	if extra := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte("data: [DONE]"), &param); len(extra) != 0 {
+		t.Fatalf("expected no duplicate events on trailing [DONE], got %d", len(extra))
+	}
+	if extra := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"done"}`), &param); len(extra) != 0 {
+		t.Fatalf("expected no duplicate events on trailing done event, got %d", len(extra))
+	}
 }
 
 func TestConvertInteractionsResponseToClaudeStreamToolCall(t *testing.T) {
