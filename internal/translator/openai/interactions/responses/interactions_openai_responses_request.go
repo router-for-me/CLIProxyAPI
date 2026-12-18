@@ -829,15 +829,30 @@ func responsesToolOutputTextBlock(text string) []byte {
 	return doc.Bytes()
 }
 
+func responsesToolOutputStringField(value ojson.Result) string {
+	if value.Type != ojson.String {
+		return ""
+	}
+	return strings.TrimSpace(value.String())
+}
+
 func responsesToolOutputImagePartToInteractions(part ojson.Result) ([]byte, bool) {
 	outDoc := ojson.NewDocString(`{"type":"image"}`)
-	imageURL := firstNonEmpty(part.Get("image_url").String(), part.Get("image_url.url").String(), part.Get("url").String(), part.Get("uri").String())
+	imageURL := firstNonEmpty(
+		responsesToolOutputStringField(part.Get("image_url.url")),
+		responsesToolOutputStringField(part.Get("image_url")),
+		responsesToolOutputStringField(part.Get("url")),
+		responsesToolOutputStringField(part.Get("uri")),
+	)
 	if mimeType, data, ok := parseDataURL(imageURL); ok {
+		if data == "" {
+			return nil, false
+		}
 		_ = outDoc.Set("mime_type", mimeType)
 		_ = outDoc.Set("data", data)
 		return outDoc.Bytes(), true
 	}
-	if data := part.Get("data").String(); data != "" {
+	if data := responsesToolOutputStringField(part.Get("data")); data != "" {
 		if mimeType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String()); mimeType != "" {
 			_ = outDoc.Set("mime_type", mimeType)
 		}
@@ -903,7 +918,7 @@ func isValidInteractionsContentPart(part ojson.Result) bool {
 	case "text":
 		return part.Get("text").Type == ojson.String
 	case "image", "document", "audio", "video":
-		return part.Get("data").String() != "" || part.Get("uri").String() != ""
+		return responsesToolOutputStringField(part.Get("data")) != "" || responsesToolOutputStringField(part.Get("uri")) != ""
 	default:
 		return false
 	}

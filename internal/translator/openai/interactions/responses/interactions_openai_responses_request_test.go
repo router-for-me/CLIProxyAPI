@@ -1562,4 +1562,43 @@ func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *tes
 			t.Fatalf("plain string = %q, want ok", got)
 		}
 	})
+
+	t.Run("nested image_url object empty data URL and non-string native data degrade safely", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-4-neon",
+			"input": [
+				{"type": "function_call", "call_id": "call_2", "name": "inspect", "arguments": "{}"},
+				{
+					"type": "function_call_output",
+					"call_id": "call_2",
+					"output": [
+						{"type": "input_image", "image_url": {"url": "https://example.com/nested.png"}},
+						{"type": "input_image", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+						{"type": "input_image", "image_url": "data:image/png;base64,"},
+						{"type": "document", "data": {"title": "Spec"}}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
+		if len(items) != 4 {
+			t.Fatalf("result len = %d, want 4. Output: %s", len(items), string(out))
+		}
+		if items[0].Get("type").String() != "image" || items[0].Get("uri").String() != "https://example.com/nested.png" {
+			t.Fatalf("items[0] = %s, want image with nested uri", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "image" || items[1].Get("mime_type").String() != "image/png" || items[1].Get("data").String() != "iVBORw0KGgo=" {
+			t.Fatalf("items[1] = %s, want inline image from nested data URL", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "text" {
+			t.Fatalf("items[2] = %s, want text fallback for empty data URL", items[2].Raw)
+		}
+		if items[3].Get("type").String() != "text" {
+			t.Fatalf("items[3] = %s, want text fallback for non-string document data object", items[3].Raw)
+		}
+	})
 }
