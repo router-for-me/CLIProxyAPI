@@ -799,8 +799,158 @@ func responsesFunctionOutputToInteractions(item ojson.Result, functionNamesByCal
 	if !result.Exists() {
 		result = item.Get("result")
 	}
+	if result.IsArray() && responsesToolOutputHasContentParts(result) {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "result", responsesToolOutputArrayToInteractions(result))
+		return outDoc.Bytes()
+	}
 	setJSONValueDoc(outDoc, "result", result, `{}`)
 	return outDoc.Bytes()
+}
+
+func responsesToolOutputHasContentParts(arr ojson.Result) bool {
+	found := false
+	arr.ForEach(func(_, part ojson.Result) bool {
+		if !part.IsObject() {
+			return true
+		}
+		switch part.Get("type").String() {
+		case "input_text", "output_text", "input_image", "output_image", "input_file", "input_audio":
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func responsesToolOutputTextBlock(text string) []byte {
+	doc := ojson.NewDocString(`{"type":"text","text":""}`)
+	_ = doc.Set("text", text)
+	return doc.Bytes()
+}
+
+func responsesToolOutputImagePartToInteractions(part ojson.Result) ([]byte, bool) {
+	outDoc := ojson.NewDocString(`{"type":"image"}`)
+	imageURL := firstNonEmpty(part.Get("image_url").String(), part.Get("image_url.url").String(), part.Get("url").String(), part.Get("uri").String())
+	if mimeType, data, ok := parseDataURL(imageURL); ok {
+		_ = outDoc.Set("mime_type", mimeType)
+		_ = outDoc.Set("data", data)
+		return outDoc.Bytes(), true
+	}
+	if data := part.Get("data").String(); data != "" {
+		if mimeType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String()); mimeType != "" {
+			_ = outDoc.Set("mime_type", mimeType)
+		}
+		_ = outDoc.Set("data", data)
+		return outDoc.Bytes(), true
+	}
+	if imageURL != "" {
+		if mimeType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String()); mimeType != "" {
+			_ = outDoc.Set("mime_type", mimeType)
+		}
+		_ = outDoc.Set("uri", imageURL)
+		return outDoc.Bytes(), true
+	}
+	return nil, false
+}
+
+func responsesToolOutputFilePartToInteractions(part ojson.Result) ([]byte, bool) {
+	filename := part.Get("filename").String()
+	fallbackMIMEType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String())
+	outDoc := ojson.NewDocString(`{"type":"document"}`)
+	if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, fallbackMIMEType, part.Get("file_data").String()); ok {
+		_ = outDoc.Set("mime_type", mimeType)
+		_ = outDoc.Set("data", data)
+		return outDoc.Bytes(), true
+	}
+	if fileURL := firstNonEmpty(part.Get("file_url").String(), part.Get("uri").String(), part.Get("url").String()); fileURL != "" {
+		if fallbackMIMEType != "" {
+			_ = outDoc.Set("mime_type", fallbackMIMEType)
+		}
+		_ = outDoc.Set("uri", fileURL)
+		return outDoc.Bytes(), true
+	}
+	return nil, false
+}
+
+func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool) {
+	audio := part.Get("input_audio")
+	data := firstNonEmpty(audio.Get("data").String(), part.Get("data").String())
+	uri := firstNonEmpty(audio.Get("uri").String(), part.Get("uri").String(), part.Get("url").String())
+	if data == "" && uri == "" {
+		return nil, false
+	}
+	outDoc := ojson.NewDocString(`{"type":"audio"}`)
+	mimeType := firstNonEmpty(audio.Get("mime_type").String(), part.Get("mime_type").String(), part.Get("mimeType").String())
+	if mimeType == "" {
+		if format := firstNonEmpty(audio.Get("format").String(), part.Get("format").String()); format != "" {
+			mimeType = responsesInputAudioMIMEType(format)
+		}
+	}
+	if mimeType != "" {
+		_ = outDoc.Set("mime_type", mimeType)
+	}
+	if data != "" {
+		_ = outDoc.Set("data", data)
+	} else {
+		_ = outDoc.Set("uri", uri)
+	}
+	return outDoc.Bytes(), true
+}
+
+func isValidInteractionsContentPart(part ojson.Result) bool {
+	switch part.Get("type").String() {
+	case "text":
+		return part.Get("text").Type == ojson.String
+	case "image", "document", "audio", "video":
+		return part.Get("data").String() != "" || part.Get("uri").String() != ""
+	default:
+		return false
+	}
+}
+
+func responsesToolOutputArrayToInteractions(arr ojson.Result) [][]byte {
+	items := make([][]byte, 0, arr.Get("#").Int())
+	arr.ForEach(func(_, part ojson.Result) bool {
+		if part.Type == ojson.String {
+			items = append(items, responsesToolOutputTextBlock(part.String()))
+			return true
+		}
+		if !part.IsObject() {
+			items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+			return true
+		}
+		switch part.Get("type").String() {
+		case "input_text", "output_text":
+			items = append(items, responsesToolOutputTextBlock(part.Get("text").String()))
+		case "input_image", "output_image":
+			if converted, ok := responsesToolOutputImagePartToInteractions(part); ok {
+				items = append(items, converted)
+			} else {
+				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+			}
+		case "input_file":
+			if converted, ok := responsesToolOutputFilePartToInteractions(part); ok {
+				items = append(items, converted)
+			} else {
+				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+			}
+		case "input_audio":
+			if converted, ok := responsesToolOutputAudioPartToInteractions(part); ok {
+				items = append(items, converted)
+			} else {
+				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+			}
+		default:
+			if isValidInteractionsContentPart(part) {
+				items = append(items, []byte(strings.TrimSpace(part.Raw)))
+			} else {
+				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+			}
+		}
+		return true
+	})
+	return items
 }
 
 // responsesReasoningToInteractions restores supported signatures on tool-call turns.

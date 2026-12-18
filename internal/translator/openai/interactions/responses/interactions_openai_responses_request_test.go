@@ -1453,3 +1453,113 @@ func TestConvertOpenAIResponsesRequestToInteractions_StopSequences(t *testing.T)
 		})
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *testing.T) {
+	t.Run("function_call_output converts multimodal parts to official Interactions content blocks", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-4-neon",
+			"input": [
+				{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+				{
+					"type": "function_call_output",
+					"call_id": "call_1",
+					"output": [
+						{"type": "input_text", "text": "screenshot"},
+						{"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+						{"type": "input_image", "image_url": "https://example.com/a.png"},
+						{"type": "input_file", "filename": "doc.pdf", "file_data": "data:application/pdf;base64,JVBERi0="},
+						{"type": "input_file", "file_url": "https://example.com/doc.pdf"},
+						{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+						{"type": "input_file", "file_id": "file_only_id"},
+						{"type": "image", "mime_type": "image/webp", "data": "UklGRg=="},
+						"plain note",
+						{"meta": 42}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
+		if len(items) != 10 {
+			t.Fatalf("result len = %d, want 10. Output: %s", len(items), string(out))
+		}
+		if items[0].Get("type").String() != "text" || items[0].Get("text").String() != "screenshot" {
+			t.Fatalf("items[0] = %s, want text block", items[0].Raw)
+		}
+		if items[1].Get("type").String() != "image" || items[1].Get("mime_type").String() != "image/png" || items[1].Get("data").String() != "iVBORw0KGgo=" {
+			t.Fatalf("items[1] = %s, want inline image block", items[1].Raw)
+		}
+		if items[2].Get("type").String() != "image" || items[2].Get("uri").String() != "https://example.com/a.png" || items[2].Get("image_url").Exists() {
+			t.Fatalf("items[2] = %s, want image block with official uri field", items[2].Raw)
+		}
+		if items[3].Get("type").String() != "document" || items[3].Get("mime_type").String() != "application/pdf" || items[3].Get("data").String() != "JVBERi0=" {
+			t.Fatalf("items[3] = %s, want inline document block", items[3].Raw)
+		}
+		if items[4].Get("type").String() != "document" || items[4].Get("uri").String() != "https://example.com/doc.pdf" || items[4].Get("file_url").Exists() {
+			t.Fatalf("items[4] = %s, want document block with official uri field", items[4].Raw)
+		}
+		if items[5].Get("type").String() != "audio" || items[5].Get("mime_type").String() != "audio/wav" || items[5].Get("data").String() != "UklGRg==" {
+			t.Fatalf("items[5] = %s, want inline audio block", items[5].Raw)
+		}
+		if items[6].Get("type").String() != "text" || !strings.Contains(items[6].Get("text").String(), "file_only_id") {
+			t.Fatalf("items[6] = %s, want informative text fallback for unconvertible file_id", items[6].Raw)
+		}
+		if items[7].Get("type").String() != "image" || items[7].Get("mime_type").String() != "image/webp" || items[7].Get("data").String() != "UklGRg==" {
+			t.Fatalf("items[7] = %s, want existing Interactions image block preserved", items[7].Raw)
+		}
+		if items[8].Get("type").String() != "text" || items[8].Get("text").String() != "plain note" {
+			t.Fatalf("items[8] = %s, want string converted to text block", items[8].Raw)
+		}
+		if items[9].Get("type").String() != "text" || items[9].Get("text").String() != `{"meta": 42}` {
+			t.Fatalf("items[9] = %s, want mixed object serialized as text block", items[9].Raw)
+		}
+	})
+
+	t.Run("custom_tool_call_output also converts multimodal parts", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-4-neon",
+			"input": [
+				{"type": "custom_tool_call", "call_id": "call_c1", "name": "capture", "input": "screen"},
+				{"type": "custom_tool_call_output", "call_id": "call_c1", "output": [{"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"}]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		part := ojson.GetBytesNoCopy(out, "input.1.result.0")
+		if part.Get("type").String() != "image" || part.Get("mime_type").String() != "image/jpeg" || part.Get("data").String() != "/9j/" {
+			t.Fatalf("custom_tool_call_output result.0 = %s, want inline jpeg image", part.Raw)
+		}
+	})
+
+	t.Run("ordinary data arrays strings and objects stay unchanged", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-4-neon",
+			"input": [
+				{"type": "function_call", "call_id": "c1", "name": "list", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "c1", "output": [{"id": 1, "text": "keep-raw"}]},
+				{"type": "function_call", "call_id": "c2", "name": "nums", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "c2", "output": [1, 2, 3]},
+				{"type": "function_call", "call_id": "c3", "name": "plain", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "c3", "output": "ok"}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.1.result.0.id").Int(); got != 1 {
+			t.Fatalf("ordinary object array was mutated: %s", ojson.GetBytesNoCopy(out, "input.1.result").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.3.result").Raw; got != "[1, 2, 3]" {
+			t.Fatalf("primitive array = %s, want [1, 2, 3]", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "input.5.result").String(); got != "ok" {
+			t.Fatalf("plain string = %q, want ok", got)
+		}
+	})
+}
