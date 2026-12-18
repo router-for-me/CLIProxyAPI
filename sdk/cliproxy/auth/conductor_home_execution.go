@@ -239,6 +239,19 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			selection.End("missing_execution_target")
 			return cliproxyexecutor.Response{}, &Error{Code: "executor_not_found", Message: "executor not registered"}
 		}
+		// Native Gemini actions (embedContent, batchEmbedContents, decisions) carry
+		// non-chat payloads that only Gemini-family executors can dispatch. Home picks
+		// the executor for an alias at dispatch time, so validate it before running it;
+		// otherwise a chat-only provider would translate the payload and call its chat
+		// endpoint instead of returning an error.
+		if action := GeminiNativeActionFromRequest(req); action != "" && !executorSupportsGeminiNativeAction(selection.Executor) {
+			selection.End("native_action_unsupported")
+			return cliproxyexecutor.Response{}, &Error{
+				Code:       "native_action_unsupported",
+				Message:    fmt.Sprintf("native gemini action %q is not supported by provider %s", action, selection.Provider),
+				HTTPStatus: http.StatusBadRequest,
+			}
+		}
 		m.observeHomeRetryLimit(auth, selection, homeRetryLimit)
 		if _, seen := tried[auth.ID]; seen {
 			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "repeated_auth"); errEnd != nil {
