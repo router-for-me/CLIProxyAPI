@@ -58,8 +58,10 @@ func TranslateRequestWithCodexMultiAgentV2(ctx context.Context, headers http.Hea
 // TranslateRequestWithCodexMultiAgentV2ForExecutor applies Codex client
 // compatibility while respecting the actual target executor identity.
 func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream bool) []byte {
-	if IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
-		payload = NormalizeCodexToolIntegerTypes(payload, headers)
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
+	extraUAs := codexExtraUserAgents(cfg)
+	if IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
+		payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 	}
 	return multiagentv2.TranslateRequestWithCodexMultiAgentV2(ctx, headers, cfg, from, to, model, payload, stream)
 }
@@ -67,6 +69,7 @@ func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, heade
 // TranslateRequestEnvelopeWithCodexMultiAgentV2 normalizes official Codex
 // multi-agent input while preserving the complete request envelope.
 func TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx context.Context, headers http.Header, cfg *config.Config, from, to sdktranslator.Format, req sdktranslator.RequestEnvelope) sdktranslator.RequestEnvelope {
+	req.Body = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, req.Body)
 	return multiagentv2.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, headers, cfg, from, to, req)
 }
 
@@ -167,10 +170,12 @@ func TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx 
 }
 
 func translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat, skipCodexIntNorm bool) ([]byte, bool, error) {
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
 	if !isCompat || (to == sdktranslator.FormatCodex && from != sdktranslator.FormatClaude) {
 		translated := sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: payload}
-		if !skipCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
-			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers)
+		extraUAs := codexExtraUserAgents(cfg)
+		if !skipCodexIntNorm && IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
+			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers, extraUAs...)
 		}
 		translated = multiagentv2.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, headers, cfg, from, to, translated)
 		return translated.Body, translated.ConfigurationUpdatesChanged, translated.Err
@@ -198,10 +203,12 @@ func TranslateRequestReturningError(ctx context.Context, headers http.Header, cf
 }
 
 func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) ([]byte, error) {
-	needsIntNorm := IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model)
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
+	extraUAs := codexExtraUserAgents(cfg)
+	needsIntNorm := IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model)
 	if !isCompat {
 		if needsIntNorm {
-			payload = NormalizeCodexToolIntegerTypes(payload, headers)
+			payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 		}
 		return translateRequestWithCodexMultiAgentV2Checked(ctx, headers, cfg, from, to, model, payload, stream)
 	}
@@ -209,7 +216,7 @@ func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context
 		if len(payload) > 0 {
 			doc := ojson.NewDoc(payload)
 			changed := false
-			if needsIntNorm && NormalizeCodexToolIntegerTypesDoc(doc, headers) {
+			if needsIntNorm && NormalizeCodexToolIntegerTypesDoc(doc, headers, extraUAs...) {
 				changed = true
 			}
 			if RewriteCodexOrphanDelegationInputDoc(doc, ctx, headers, cfg) {
@@ -225,7 +232,7 @@ func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context
 			}
 		}
 	} else if needsIntNorm {
-		payload = NormalizeCodexToolIntegerTypes(payload, headers)
+		payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 	}
 
 	var translated []byte
@@ -240,7 +247,7 @@ func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context
 	case from == sdktranslator.FormatClaude && to == sdktranslator.FormatOpenAI:
 		translated, convertErr = openaiclaude.ConvertClaudeRequestToOpenAIWithCompat(model, payload, stream)
 	case from == sdktranslator.FormatOpenAI && to == sdktranslator.FormatClaude:
-		translated, convertErr = openaichatclaude.ConvertOpenAIRequestToClaudeWithCompat(model, payload, stream)
+		translated, convertErr = openaichatclaude.ConvertOpenAIRequestToClaudeWithCompatContext(ctx, model, payload, stream)
 	case from == sdktranslator.FormatOpenAIResponse && to == sdktranslator.FormatClaude:
 		translated, convertErr = responsesclaude.ConvertOpenAIResponsesRequestToClaudeWithCompatContext(ctx, model, payload, stream)
 	default:

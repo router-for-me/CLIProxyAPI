@@ -1511,6 +1511,8 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		{name: "streaming message too big", provider: "codex", stream: true, err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "non-streaming plain bad request", err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming plain bad request", stream: true, err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
+		{name: "non-streaming method not allowed", provider: "xai", err: &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "status 405"}, wantStatus: http.StatusMethodNotAllowed},
+		{name: "streaming method not allowed", stream: true, err: &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "Method Not Allowed"}, wantStatus: http.StatusMethodNotAllowed},
 		{name: "non-streaming conflict", err: conflictErr, wantStatus: http.StatusConflict},
 		{name: "streaming conflict", stream: true, err: conflictErr, wantStatus: http.StatusConflict},
 		{name: "streaming conflict after payload", stream: true, streamAfterPayload: true, err: conflictErr, wantStatus: http.StatusConflict},
@@ -2012,6 +2014,49 @@ func TestManager_MarkResult_RequestScopedNotFoundDoesNotCooldownAuth(t *testing.
 	}
 	if state := updated.ModelStates[model]; state != nil {
 		t.Fatalf("expected request-scoped 404 to avoid model cooldown state, got %#v", state)
+	}
+}
+
+func TestPlainModelNotFoundPreservesStandaloneDispatch(t *testing.T) {
+	previous := quotaCooldownDisabled.Swap(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	for _, tc := range []struct {
+		name           string
+		status         int
+		count, blocked bool
+	}{
+		{"generate-400", 400, false, false}, {"generate-404", 404, false, true},
+		{"count-400", 400, true, false}, {"count-404", 404, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			a := &Auth{ID: tc.name, Provider: "claude"}
+			const model = "plain-not-found"
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+			executor := &authFallbackExecutor{id: a.Provider}
+			invoke := m.Execute
+			fail := map[string]error{a.ID: &Error{HTTPStatus: tc.status, Message: "model_not_found"}}
+			if tc.count {
+				executor.countTokenErrors, invoke = fail, m.ExecuteCount
+			} else {
+				executor.executeErrors = fail
+			}
+			m.RegisterExecutor(executor)
+			if _, err := m.Register(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			req := cliproxyexecutor.Request{Model: model}
+			if _, err := invoke(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("expected upstream failure")
+			}
+			delete(fail, a.ID)
+			_, err := m.Execute(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{})
+			if (err != nil) != tc.blocked {
+				t.Fatalf("next generation error = %v, want blocked=%t", err, tc.blocked)
+			}
+		})
 	}
 }
 
@@ -2517,6 +2562,25 @@ func TestManager_RecordResult_AvailabilityNeutralSkipsSchedulerUpdate(t *testing
 	m.scheduler.mu.Unlock()
 	if after != before {
 		t.Fatal("availability-neutral result unexpectedly replaced scheduler auth snapshot")
+	}
+}
+
+func TestMethodNotAllowedHomeFeedback(t *testing.T) {
+	upstream := &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "status 405"}
+	failure := UsageFailureFromError("xai", upstream, nil)
+	if failure.StatusCode != upstream.HTTPStatus || failure.Body != upstream.Message || failure.Code != ErrorCodeRequestScoped || failure.CredentialScope {
+		t.Fatalf("unexpected Home failure: %+v", failure)
+	}
+
+	// Older CPA nodes sent only the status and body for unsupported endpoints.
+	for _, code := range []string{"", failure.Code} {
+		auth := &Auth{ID: "video-auth", Provider: "xai", Status: StatusActive}
+		result := Result{AuthID: auth.ID, Provider: auth.Provider, Model: "grok-imagine-video",
+			Error: &Error{HTTPStatus: failure.StatusCode, Message: failure.Body, Code: code}}
+		effect := ApplyCredentialFeedback(auth, result, time.Now(), CredentialResultPolicy{})
+		if !IsRequestScopedFeedback(result.Error) || effect.SchedulingChanged || auth.Unavailable || !auth.NextRetryAfter.IsZero() || auth.ModelStates[result.Model] != nil {
+			t.Fatalf("405 with code %q changed availability: %+v", code, effect)
+		}
 	}
 }
 

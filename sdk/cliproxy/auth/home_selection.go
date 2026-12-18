@@ -443,7 +443,7 @@ func cloneRetainedHomeAuthForRoute(auth *Auth, routeModel string) *Auth {
 	_, routeSuffix := splitRecognizedHomeReasoningSuffix(routeModel)
 	auth.Attributes[homeUpstreamModelAttributeKey] = upstreamBase + routeSuffix
 	if strings.EqualFold(strings.TrimSpace(auth.Attributes[homeForceMappingAttributeKey]), "true") {
-		auth.Attributes[homeOriginalAliasAttributeKey] = strings.TrimSpace(rewriteModelForAuth(routeModel, auth))
+		auth.Attributes[homeOriginalAliasAttributeKey] = strings.TrimSpace(RewriteModelForAuth(routeModel, auth))
 	}
 	return auth
 }

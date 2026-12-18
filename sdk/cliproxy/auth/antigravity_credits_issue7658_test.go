@@ -1173,7 +1173,7 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			}
 		})
 
-		t.Run(mode+"/validation_required_beats_continue_rule", func(t *testing.T) {
+		t.Run(mode+"/validation_required_continue_rule_overrides", func(t *testing.T) {
 			cfg := &internalconfig.Config{
 				OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
 					"antigravity": {
@@ -1204,17 +1204,30 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 
 			ctx := WithAntigravityCredits(context.Background())
 			req := cliproxyexecutor.Request{Model: model}
+			var payload []byte
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
+				var res *cliproxyexecutor.StreamResult
+				res, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
+				if errRun == nil {
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							errRun = chunk.Err
+							break
+						}
+						payload = append(payload, chunk.Payload...)
+					}
+				}
 			} else {
-				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
+				var resp cliproxyexecutor.Response
+				resp, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
+				payload = resp.Payload
 			}
-			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != "VALIDATION_REQUIRED" {
-				t.Errorf("error = %v, want original forbidden response", errRun)
+			if errRun != nil || string(payload) != "ok-"+authIDs[1] {
+				t.Errorf("result = (%q, %v), want (%q, nil)", string(payload), errRun, "ok-"+authIDs[1])
 			}
-			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
-				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			if calls := exec.CreditsCalls(); len(calls) != 2 || calls[0] != authIDs[0] || calls[1] != authIDs[1] {
+				t.Errorf("credits calls = %v, want [%s %s]", calls, authIDs[0], authIDs[1])
 			}
 			if calls := exec.NormalCalls(); len(calls) != 0 {
 				t.Errorf("calls without billing authorization = %v, want none", calls)

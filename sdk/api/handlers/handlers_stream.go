@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
@@ -256,22 +257,45 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 
 	passthroughHeadersEnabled := executionPassthroughHeaders(h.CurrentConfig(), execOptions.InternalSource)
 	interceptorHost := h.interceptorHost()
-	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost)
+	skipInterceptorPluginID := execOptions.SkipInterceptorPluginID
+	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost, skipInterceptorPluginID)
+	isolatesRequestBodies := hostIsolatesInterceptorRequestBodies(interceptorHost)
 	rawStreamHeaders := cloneHeader(streamResult.Headers)
 	baseStreamHeaders := cloneHeader(streamResult.Headers)
-	// Request headers and request bodies are stream-invariant. Keep a private snapshot
-	// and clone into each interceptor call so plugins cannot mutate shared storage.
-	// Schema v3+ payload chunks omit these bodies (host also strips per plugin).
+	// Request headers and request bodies are stream-invariant. When the host isolates
+	// request bodies atomically per snapshot, pass slices read-only with zero handler
+	// clones; otherwise clone only when active non-skipped interceptors require them.
 	var streamRequestHeaders http.Header
 	var streamOriginalRequest []byte
 	var streamRequestBody []byte
+	var streamRequestBodiesSnapshotted bool
+	streamPayloadCtx := ctx
 	applyStreamHeaders := func(headers http.Header) {
 		rawStreamHeaders = finalInterceptorHeaders(rawStreamHeaders, headers)
 	}
 	if streamInterceptorsActive {
 		streamRequestHeaders = cloneHeader(opts.Headers)
-		streamOriginalRequest = cloneBytes(opts.OriginalRequest)
-		streamRequestBody = cloneBytes(req.Payload)
+		var headerInitOriginalRequest []byte
+		var headerInitRequestBody []byte
+		if isolatesRequestBodies {
+			headerInitOriginalRequest = opts.OriginalRequest
+			headerInitRequestBody = req.Payload
+		} else {
+			includeHeaderInitBodies := streamChunkHeaderInitIncludesRequestBody(interceptorHost, skipInterceptorPluginID)
+			includePayloadBodies := streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID)
+			if includePayloadBodies {
+				streamOriginalRequest = cloneBytes(opts.OriginalRequest)
+				streamRequestBody = cloneBytes(req.Payload)
+				streamRequestBodiesSnapshotted = true
+				if includeHeaderInitBodies {
+					headerInitOriginalRequest = cloneBytes(streamOriginalRequest)
+					headerInitRequestBody = cloneBytes(streamRequestBody)
+				}
+			} else if includeHeaderInitBodies {
+				headerInitOriginalRequest = cloneBytes(opts.OriginalRequest)
+				headerInitRequestBody = cloneBytes(req.Payload)
+			}
+		}
 		intercepted := interceptStreamChunk(ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
 			RequestID:       lifecycle.requestID(),
 			SourceFormat:    responseProtocol,
@@ -279,12 +303,21 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			RequestedModel:  originalRequestedModel,
 			RequestHeaders:  cloneHeader(streamRequestHeaders),
 			ResponseHeaders: cloneHeader(rawStreamHeaders),
-			OriginalRequest: cloneBytes(streamOriginalRequest),
-			RequestBody:     cloneBytes(streamRequestBody),
+			OriginalRequest: headerInitOriginalRequest,
+			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        opts.Metadata,
 		}, execOptions.SkipInterceptorPluginID)
 		applyStreamHeaders(intercepted.Headers)
+		// Snapshot synchronously before returning to the caller if a legacy (< v3)
+		// stream interceptor is active after header-init; never retain caller-owned
+		// request-body slices into the async stream goroutine.
+		if !streamRequestBodiesSnapshotted && streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID) {
+			streamOriginalRequest = cloneBytes(opts.OriginalRequest)
+			streamRequestBody = cloneBytes(req.Payload)
+			streamRequestBodiesSnapshotted = true
+		}
+		streamPayloadCtx = withStreamChunkPayloadRequestBodiesUnavailable(ctx, !streamRequestBodiesSnapshotted)
 	}
 	upstreamHeaders := downstreamHeadersAfterInterceptors(baseStreamHeaders, rawStreamHeaders, passthroughHeadersEnabled)
 	if upstreamHeaders == nil && (passthroughHeadersEnabled || streamInterceptorsActive) {
@@ -401,12 +434,17 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 				if streamChunkPayloadIncludesHistory(interceptorHost) {
 					chunkReq.HistoryChunks = cloneByteSlices(historyChunks)
 				}
-				// Schema v3+ omits bodies here (one header-init clone only).
-				if streamChunkPayloadIncludesRequestBody(interceptorHost) {
+				// Schema v3+ omits bodies here. Only a private snapshot captured synchronously
+				// before returning may be delivered on async payload chunks, so late-loaded
+				// legacy plugins never read caller-reused buffers.
+				if isolatesRequestBodies {
+					chunkReq.OriginalRequest = streamOriginalRequest
+					chunkReq.RequestBody = streamRequestBody
+				} else if streamRequestBodiesSnapshotted && streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID) {
 					chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 					chunkReq.RequestBody = cloneBytes(streamRequestBody)
 				}
-				intercepted := interceptStreamChunk(ctx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+				intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
 				applyStreamHeaders(intercepted.Headers)
 				if len(intercepted.Body) > 0 {
 					payload = cloneBytes(intercepted.Body)
@@ -479,7 +517,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
-	if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, routeDecision); errMsg != nil {
+	if errMsg := validateForcedProviderRoute(entryProtocol, execOptions, routeDecision); errMsg != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
 		close(errChan)
@@ -496,6 +534,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+	explicitProvider := strings.TrimSpace(execOptions.ForcedProvider) != "" || strings.TrimSpace(routeDecision.Provider) != ""
+	providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
+	if errMsg != nil {
+		errChan := make(chan *interfaces.ErrorMessage, 1)
+		errChan <- errMsg
+		close(errChan)
+		return nil, nil, errChan
+	}
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
@@ -556,7 +602,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	grant, errGrant := h.authorizeHomeLocalExecution(ctx, modelName, opts, execOptions.SkipRouterPluginID)
 	if errGrant == nil && grant != nil {
-		errGrant = validateNativeInteractionsExecution(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin})
+		errGrant = validateForcedProviderRoute(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin})
 	}
 	if errGrant != nil {
 		lifecycle.completeError(ctx, errGrant)
@@ -603,7 +649,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	passthroughHeadersEnabled := executionPassthroughHeaders(h.CurrentConfig(), execOptions.InternalSource)
 	interceptorHost := h.interceptorHost()
-	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost)
+	skipInterceptorPluginID := execOptions.SkipInterceptorPluginID
+	streamInterceptorsActive := streamInterceptorsEnabled(interceptorHost, skipInterceptorPluginID)
+	isolatesRequestBodies := hostIsolatesInterceptorRequestBodies(interceptorHost)
 	// Resolve bootstrap retries and header initialization before returning so the
 	// returned header snapshot is never modified by the stream goroutine.
 	rawStreamHeaders := cloneHeader(streamResult.Headers)
@@ -617,12 +665,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	streamClosedBeforeRead := false
 	streamCanceledBeforeRead := false
 	streamHeaderInitialized := false
-	// Request headers/bodies are stream-invariant after after-auth capture. Keep a private
-	// snapshot and clone into each interceptor call so plugins cannot mutate shared storage.
-	// Schema v3+ payload chunks omit these bodies (host also strips per plugin).
+	// Request headers/bodies are stream-invariant after after-auth capture. When the
+	// host isolates request bodies atomically per snapshot, pass slices read-only with
+	// zero handler clones; otherwise clone only when active non-skipped interceptors need them.
 	var streamRequestHeaders http.Header
 	var streamOriginalRequest []byte
 	var streamRequestBody []byte
+	var streamRequestBodiesSnapshotted bool
+	streamPayloadCtx := ctx
 
 	applyStreamHeaders := func(headers http.Header) {
 		rawStreamHeaders = finalInterceptorHeaders(rawStreamHeaders, headers)
@@ -634,8 +684,35 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 		executedReq, executedOpts := executedRequest()
 		streamRequestHeaders = cloneHeader(executedOpts.Headers)
-		streamOriginalRequest = cloneBytes(executedOpts.OriginalRequest)
-		streamRequestBody = cloneBytes(executedReq.Payload)
+		var headerInitOriginalRequest []byte
+		var headerInitRequestBody []byte
+		if isolatesRequestBodies {
+			streamOriginalRequest = nil
+			streamRequestBody = nil
+			streamRequestBodiesSnapshotted = false
+			headerInitOriginalRequest = executedOpts.OriginalRequest
+			headerInitRequestBody = executedReq.Payload
+		} else {
+			includeHeaderInitBodies := streamChunkHeaderInitIncludesRequestBody(interceptorHost, skipInterceptorPluginID)
+			includePayloadBodies := streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID)
+			if includePayloadBodies {
+				streamOriginalRequest = cloneBytes(executedOpts.OriginalRequest)
+				streamRequestBody = cloneBytes(executedReq.Payload)
+				streamRequestBodiesSnapshotted = true
+				if includeHeaderInitBodies {
+					headerInitOriginalRequest = cloneBytes(streamOriginalRequest)
+					headerInitRequestBody = cloneBytes(streamRequestBody)
+				}
+			} else {
+				streamOriginalRequest = nil
+				streamRequestBody = nil
+				streamRequestBodiesSnapshotted = false
+				if includeHeaderInitBodies {
+					headerInitOriginalRequest = cloneBytes(executedOpts.OriginalRequest)
+					headerInitRequestBody = cloneBytes(executedReq.Payload)
+				}
+			}
+		}
 		intercepted := interceptStreamChunk(ctx, interceptorHost, pluginapi.StreamChunkInterceptRequest{
 			RequestID:       lifecycle.requestID(),
 			SourceFormat:    responseProtocol,
@@ -643,12 +720,21 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			RequestedModel:  originalRequestedModel,
 			RequestHeaders:  cloneHeader(streamRequestHeaders),
 			ResponseHeaders: cloneHeader(rawStreamHeaders),
-			OriginalRequest: cloneBytes(streamOriginalRequest),
-			RequestBody:     cloneBytes(streamRequestBody),
+			OriginalRequest: headerInitOriginalRequest,
+			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        executedOpts.Metadata,
 		}, execOptions.SkipInterceptorPluginID)
 		applyStreamHeaders(intercepted.Headers)
+		// Snapshot synchronously before returning to the caller if a legacy (< v3)
+		// stream interceptor is active after header-init; never retain caller-owned
+		// request-body slices into the async stream goroutine.
+		if !streamRequestBodiesSnapshotted && streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID) {
+			streamOriginalRequest = cloneBytes(executedOpts.OriginalRequest)
+			streamRequestBody = cloneBytes(executedReq.Payload)
+			streamRequestBodiesSnapshotted = true
+		}
+		streamPayloadCtx = withStreamChunkPayloadRequestBodiesUnavailable(ctx, !streamRequestBodiesSnapshotted)
 		streamHeaderInitialized = true
 	}
 
@@ -677,12 +763,17 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if streamChunkPayloadIncludesHistory(interceptorHost) {
 				chunkReq.HistoryChunks = cloneByteSlices(historyChunks)
 			}
-			// Schema v3+ omits bodies here (one header-init clone only).
-			if streamChunkPayloadIncludesRequestBody(interceptorHost) {
+			// Schema v3+ omits bodies here. Only a private snapshot captured synchronously
+			// before returning may be delivered on async payload chunks, so late-loaded
+			// legacy plugins never read caller-reused buffers.
+			if isolatesRequestBodies {
+				chunkReq.OriginalRequest = streamOriginalRequest
+				chunkReq.RequestBody = streamRequestBody
+			} else if streamRequestBodiesSnapshotted && streamChunkPayloadIncludesRequestBody(interceptorHost, skipInterceptorPluginID) {
 				chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 				chunkReq.RequestBody = cloneBytes(streamRequestBody)
 			}
-			intercepted := interceptStreamChunk(ctx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+			intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
 			applyStreamHeaders(intercepted.Headers)
 			if len(intercepted.Body) > 0 {
 				payload = cloneBytes(intercepted.Body)
@@ -811,6 +902,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		rawStreamHeaders = cloneHeader(retryResult.Headers)
 		baseStreamHeaders = cloneHeader(retryResult.Headers)
 		streamHeaderInitialized = false
+		streamOriginalRequest = nil
+		streamRequestBody = nil
+		streamRequestBodiesSnapshotted = false
+		streamPayloadCtx = ctx
 		streamClosedBeforeRead = false
 		bootstrapStreamErr = nil
 		bootstrapPayload = nil

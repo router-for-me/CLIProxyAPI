@@ -16,10 +16,10 @@ func TestClaudeUserAgentWithEntrypoint(t *testing.T) {
 		entrypoint string
 		want       string
 	}{
-		{"claude-cli/2.1.321 (external, cli)", "sdk-cli", "claude-cli/2.1.321 (external, sdk-cli)"},
+		{"claude-cli/2.1.351 (external, cli)", "sdk-cli", "claude-cli/2.1.351 (external, sdk-cli)"},
 		{"claude-cli/2.1.326 (external, cli, agent-sdk/0.3.1)", "sdk-cli", "claude-cli/2.1.326 (external, sdk-cli, agent-sdk/0.3.1)"},
-		{"claude-cli/2.1.321 (external, sdk-cli)", "cli", "claude-cli/2.1.321 (external, cli)"},
-		{"claude-cli/2.1.321 (external, cli)", "", "claude-cli/2.1.321 (external, cli)"},
+		{"claude-cli/2.1.351 (external, sdk-cli)", "cli", "claude-cli/2.1.351 (external, cli)"},
+		{"claude-cli/2.1.351 (external, cli)", "", "claude-cli/2.1.351 (external, cli)"},
 		{"custom-client/1.0", "sdk-cli", "custom-client/1.0"},
 	}
 	for _, tc := range cases {

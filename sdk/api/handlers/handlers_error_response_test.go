@@ -1156,3 +1156,211 @@ func TestBuildErrorResponseBodyWithError_TOSViolationNonJSONPreservesCodeAndAppe
 		}
 	})
 }
+
+func TestWriteErrorResponse_DevinContentPolicyUses403UnauthorizedClient(t *testing.T) {
+	const devinPolicyMsg = "devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."
+
+	t.Run("write_error_response_returns_403_and_unauthorized_client", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		handler := NewBaseAPIHandlers(nil, nil)
+		handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusForbidden,
+			Error:      errors.New(devinPolicyMsg),
+		})
+
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, recorder.Body.String())
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, recorder.Body.String())
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, recorder.Body.String())
+		}
+		if payload.Error.Message != devinPolicyMsg {
+			t.Fatalf("message = %q, want %q", payload.Error.Message, devinPolicyMsg)
+		}
+	})
+
+	t.Run("build_error_response_body_without_error_cause_uses_unauthorized_client", func(t *testing.T) {
+		body := BuildErrorResponseBody(http.StatusForbidden, devinPolicyMsg)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("response_body_only_error_uses_unauthorized_client", func(t *testing.T) {
+		err := responseBodyOnlyTestError{
+			status: http.StatusForbidden,
+			body:   []byte(devinPolicyMsg),
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, "Forbidden", err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("other_403_paths_remain_insufficient_quota", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{
+				name: "generic_forbidden",
+				msg:  "model access is not allowed for this account",
+			},
+			{
+				name: "devin_mcp_config_permission_denied",
+				msg:  "devin upstream error (permission_denied): Unable to process request due to an MCP configuration issue.",
+			},
+			{
+				name: "non_devin_provider_content_policy_permission_denied",
+				msg:  "permission_denied: Your request was blocked by our content policy.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.msg, errors.New(tc.msg))
+				var payload ErrorResponse
+				if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+					t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+				}
+				if payload.Error.Type != "permission_error" {
+					t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+				}
+				if payload.Error.Code != "insufficient_quota" {
+					t.Fatalf("code = %q, want insufficient_quota (body=%s)", payload.Error.Code, string(body))
+				}
+			})
+		}
+	})
+}
+
+func TestWriteErrorResponse_CloudflareSignatureBlockUses403UnauthorizedClient(t *testing.T) {
+	const cf1010Msg = "error code: 1010"
+
+	t.Run("write_error_response_returns_403_and_unauthorized_client", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		handler := NewBaseAPIHandlers(nil, nil)
+		handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusForbidden,
+			Error:      errors.New(cf1010Msg),
+		})
+
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, recorder.Body.String())
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, recorder.Body.String())
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, recorder.Body.String())
+		}
+		if payload.Error.Message != cf1010Msg {
+			t.Fatalf("message = %q, want %q", payload.Error.Message, cf1010Msg)
+		}
+	})
+
+	t.Run("build_error_response_body_without_error_cause_uses_unauthorized_client", func(t *testing.T) {
+		body := BuildErrorResponseBody(http.StatusForbidden, cf1010Msg)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("response_body_only_error_uses_unauthorized_client", func(t *testing.T) {
+		err := responseBodyOnlyTestError{
+			status: http.StatusForbidden,
+			body:   []byte(cf1010Msg),
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, "Forbidden", err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("wrapped_auth_error_uses_unauthorized_client", func(t *testing.T) {
+		err := &coreauth.Error{
+			Code:       coreauth.ErrorCodeRequestScoped,
+			HTTPStatus: http.StatusForbidden,
+			Message:    cf1010Msg,
+		}
+		body := BuildErrorResponseBodyWithError(http.StatusForbidden, err.Error(), err)
+		var payload ErrorResponse
+		if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+		}
+		if payload.Error.Type != "permission_error" {
+			t.Fatalf("type = %q, want permission_error (body=%s)", payload.Error.Type, string(body))
+		}
+		if payload.Error.Code != "unauthorized_client" {
+			t.Fatalf("code = %q, want unauthorized_client (body=%s)", payload.Error.Code, string(body))
+		}
+	})
+
+	t.Run("non_1010_403_paths_remain_insufficient_quota", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{name: "prefix_collision_10100", msg: "error code: 10100"},
+			{name: "unrelated_prose", msg: "account disabled: error code: 1010"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := BuildErrorResponseBodyWithError(http.StatusForbidden, tc.msg, errors.New(tc.msg))
+				var payload ErrorResponse
+				if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+					t.Fatalf("unmarshal error body: %v (body=%s)", errUnmarshal, string(body))
+				}
+				if payload.Error.Code != "insufficient_quota" {
+					t.Fatalf("code = %q, want insufficient_quota (body=%s)", payload.Error.Code, string(body))
+				}
+			})
+		}
+	})
+}

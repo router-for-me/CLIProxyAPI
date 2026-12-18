@@ -19,26 +19,63 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 	if h == nil {
 		return
 	}
-	record := capabilityRecord{
-		id:       id,
-		path:     "test/" + id,
-		version:  "1.0.0",
-		meta:     plugin.Metadata,
-		plugin:   plugin,
-		priority: priority,
+	existing := h.activeRecords()
+	records := make([]capabilityRecord, 0, len(existing)+1)
+	for _, item := range existing {
+		if item.id == id {
+			continue
+		}
+		records = append(records, item)
 	}
-	records := append(h.activeRecords(), record)
 	h.mu.Lock()
-	h.loaded[id] = &loadedPlugin{
-		id:         id,
-		name:       plugin.Metadata.Name,
-		path:       record.path,
-		version:    record.version,
-		plugin:     plugin,
-		registered: true,
+	lp := &loadedPlugin{
+		id:                id,
+		name:              plugin.Metadata.Name,
+		path:              "test/" + id,
+		version:           "1.0.0",
+		priority:          priority,
+		runtimeGeneration: nextPluginRuntimeGeneration(),
+		configGeneration:  1,
+		plugin:            plugin,
+		registered:        true,
 	}
+	record := capabilityRecord{
+		id:               id,
+		path:             lp.path,
+		version:          lp.version,
+		configGeneration: lp.configGeneration,
+		meta:             plugin.Metadata,
+		plugin:           plugin,
+		priority:         priority,
+		loaded:           lp,
+	}
+	records = append(records, record)
+	sortRecords(records)
+	delete(h.fused, id)
+	h.loaded[id] = lp
+	h.managementRebuildSeq++
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
+	h.mu.Unlock()
+}
+
+// SetPluginArtifactSHA256ForTest sets the loaded binary SHA-256 digest of a test-registered plugin.
+func (h *Host) SetPluginArtifactSHA256ForTest(id string, digest string) {
+	if h == nil {
+		return
+	}
+	id = strings.TrimSpace(id)
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	h.mu.Lock()
+	if lp := h.loaded[id]; lp != nil {
+		lp.artifactSHA256 = digest
+	}
+	for key, routeRecord := range h.managementRoutes {
+		if routeRecord.pluginID == id {
+			routeRecord.artifactSHA256 = digest
+			h.managementRoutes[key] = routeRecord
+		}
+	}
 	h.mu.Unlock()
 }
 

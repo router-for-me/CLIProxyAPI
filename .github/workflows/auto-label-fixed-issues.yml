@@ -1,0 +1,453 @@
+name: auto-label-fixed-issues
+
+on:
+  push:
+    branches:
+      - dev
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  label-fixed-issues:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Label referenced issues as Fixed
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const TARGET_LABEL = "Fixed";
+            const ZERO_SHA = "0000000000000000000000000000000000000000";
+            const WEBHOOK_COMMIT_CAP = 2048;
+            const { owner, repo } = context.repo;
+            const currentRepo = `${owner}/${repo}`.toLowerCase();
+            const apiBaseUrl = (context.apiUrl || "https://api.github.com").replace(/\/+$/, "");
+            const expectedRepoUrl = `${apiBaseUrl}/repos/${owner}/${repo}`.toLowerCase();
+
+            if (context.payload.deleted) {
+              core.info("Branch deletion event; nothing to do.");
+              return;
+            }
+
+            const isRateLimitError = (error) => {
+              const status = error?.status;
+              const headers = error?.response?.headers || {};
+              if (status === 429) {
+                return true;
+              }
+              if (status === 403) {
+                return (
+                  headers["x-ratelimit-remaining"] === "0" ||
+                  Boolean(headers["retry-after"]) ||
+                  /rate limit/i.test(String(error?.message || ""))
+                );
+              }
+              return false;
+            };
+
+            const isFatalAuthError = (error) => {
+              const status = error?.status;
+              return status === 401 || (status === 403 && !isRateLimitError(error));
+            };
+
+            const commitMessagesBySha = new Map();
+            const addCommit = (sha, message) => {
+              if (!message || typeof message !== "string") {
+                return;
+              }
+              const key = sha || `anon:${commitMessagesBySha.size}`;
+              if (!commitMessagesBySha.has(key)) {
+                commitMessagesBySha.set(key, message);
+              }
+            };
+
+            const payloadCommits = Array.isArray(context.payload.commits)
+              ? context.payload.commits
+              : [];
+            for (const commit of payloadCommits) {
+              addCommit(commit?.id, commit?.message);
+            }
+
+            const before = context.payload.before;
+            const after = context.payload.after || context.sha;
+            const hasValidRange =
+              Boolean(before) &&
+              before !== ZERO_SHA &&
+              Boolean(after) &&
+              after !== ZERO_SHA &&
+              before !== after;
+
+            if ((!before || before === ZERO_SHA) && payloadCommits.length >= WEBHOOK_COMMIT_CAP) {
+              core.warning(
+                `Branch creation push reached the ${WEBHOOK_COMMIT_CAP}-commit webhook payload cap; older commits in this push may be truncated.`,
+              );
+            }
+
+            let compareError = null;
+            // Query the Compare API when the webhook commits array is empty or may be truncated.
+            if (hasValidRange && (payloadCommits.length === 0 || payloadCommits.length >= 20)) {
+              try {
+                const perPage = 100;
+                const seenCompareShas = new Set();
+                let page = 1;
+                let totalCommits = null;
+                let paginationStalled = false;
+
+                while (true) {
+                  const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                    owner,
+                    repo,
+                    basehead: `${before}...${after}`,
+                    per_page: perPage,
+                    page,
+                  });
+
+                  const commits = Array.isArray(data.commits) ? data.commits : [];
+                  const prevCompareCount = seenCompareShas.size;
+                  for (const commit of commits) {
+                    if (commit?.sha) {
+                      seenCompareShas.add(commit.sha);
+                    }
+                    addCommit(commit?.sha, commit?.commit?.message);
+                  }
+
+                  if (typeof data.total_commits === "number") {
+                    totalCommits = data.total_commits;
+                  }
+
+                  if (
+                    commits.length > 0 &&
+                    seenCompareShas.size === prevCompareCount &&
+                    commits.some((commit) => Boolean(commit?.sha))
+                  ) {
+                    paginationStalled = true;
+                    break;
+                  }
+
+                  if (
+                    commits.length === 0 ||
+                    commits.length < perPage ||
+                    (totalCommits !== null && seenCompareShas.size >= totalCommits)
+                  ) {
+                    break;
+                  }
+                  page += 1;
+                }
+
+                if (
+                  paginationStalled &&
+                  (totalCommits === null ||
+                    (seenCompareShas.size < totalCommits && commitMessagesBySha.size < totalCommits))
+                ) {
+                  compareError = `Compare API pagination stalled for ${before}...${after} at page ${page} (${seenCompareShas.size}/${totalCommits ?? "unknown"} unique commits).`;
+                  core.error(compareError);
+                } else if (
+                  totalCommits !== null &&
+                  seenCompareShas.size < totalCommits &&
+                  commitMessagesBySha.size < totalCommits
+                ) {
+                  compareError = `Incomplete commit comparison for ${before}...${after}: fetched ${seenCompareShas.size}/${totalCommits} unique commit(s) (collected ${commitMessagesBySha.size}).`;
+                  core.error(compareError);
+                }
+              } catch (error) {
+                compareError = `Failed to compare commits for ${before}...${after}: ${error.message}`;
+                if (isRateLimitError(error) || isFatalAuthError(error)) {
+                  core.setFailed(compareError);
+                  return;
+                }
+                core.error(compareError);
+              }
+            }
+
+            if (commitMessagesBySha.size === 0) {
+              if (compareError) {
+                core.setFailed(compareError);
+              } else {
+                core.info("No pushed commits found; nothing to do.");
+              }
+              return;
+            }
+
+            const findClosingTicks = (line, start, tickCount) => {
+              let pos = start;
+              while (pos < line.length) {
+                const idx = line.indexOf("`", pos);
+                if (idx === -1) {
+                  return -1;
+                }
+                let len = 0;
+                while (idx + len < line.length && line[idx + len] === "`") {
+                  len += 1;
+                }
+                if (len === tickCount) {
+                  return idx;
+                }
+                pos = idx + len;
+              }
+              return -1;
+            };
+
+            const stripInlineCode = (line) => {
+              let out = "";
+              let i = 0;
+              while (i < line.length) {
+                if (line[i] !== "`") {
+                  out += line[i];
+                  i += 1;
+                  continue;
+                }
+                let tickCount = 0;
+                while (i + tickCount < line.length && line[i + tickCount] === "`") {
+                  tickCount += 1;
+                }
+                const closeIdx = findClosingTicks(line, i + tickCount, tickCount);
+                if (closeIdx === -1) {
+                  out += "`".repeat(tickCount);
+                  i += tickCount;
+                } else {
+                  // Use a non-matching sentinel so removing code never merges adjacent tokens into a valid reference.
+                  out += "\u0000";
+                  i = closeIdx + tickCount;
+                }
+              }
+              return out;
+            };
+
+            const sanitizeMessage = (message) => {
+              const lines = message.split(/\r?\n/);
+              const result = [];
+              let activeFenceChar = null;
+              let activeFenceLen = 0;
+
+              for (const line of lines) {
+                const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+                if (activeFenceChar) {
+                  if (
+                    fenceMatch &&
+                    fenceMatch[1][0] === activeFenceChar &&
+                    fenceMatch[1].length >= activeFenceLen &&
+                    fenceMatch[2].trim() === ""
+                  ) {
+                    activeFenceChar = null;
+                    activeFenceLen = 0;
+                  }
+                  result.push("\u0000");
+                  continue;
+                }
+
+                if (fenceMatch && !(fenceMatch[1][0] === "`" && fenceMatch[2].includes("`"))) {
+                  activeFenceChar = fenceMatch[1][0];
+                  activeFenceLen = fenceMatch[1].length;
+                  result.push("\u0000");
+                  continue;
+                }
+
+                if (/^[ \t]*Revert(?:[ \t]*:|[ \t]+")/i.test(line)) {
+                  continue;
+                }
+
+                const withoutCode = stripInlineCode(line);
+                const withoutQuotes = withoutCode
+                  .replace(/"[^"\r\n]*"/g, "\u0000")
+                  .replace(/(?<![A-Za-z0-9])'[^'\r\n]*'(?![A-Za-z0-9])/g, "\u0000");
+                result.push(withoutQuotes);
+              }
+
+              return result.join("\n");
+            };
+
+            const negationPrefixRegex =
+              /(?:^|[\s([{"'.,;:/-])(?:not|no|never|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|neither|nor)(?:[ \t]+(?:yet|fully|completely|entirely|actually|really|properly|truly))?[ \t]+$/i;
+            const numBoundary = "(?![A-Za-z0-9_]|\\.\\d|/\\d)";
+            const refPattern =
+              `(?:https?://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9]\\d*${numBoundary}|(?<![A-Za-z0-9_./-])(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9]\\d*${numBoundary})`;
+            const keywordPattern = "(?:closes|fixed|fixes)";
+            const kwSep = "(?:[ \\t]*:[ \\t]*|[ \\t]+)";
+            const listSep = "[ \\t]*(?:[,;][ \\t]*(?:and\\b[ \\t]*)?|\\band\\b[ \\t]+|&[ \\t]*)";
+            const clauseRegex = new RegExp(
+              `(?<![A-Za-z0-9_-])${keywordPattern}\\b${kwSep}(${refPattern}(?:${listSep}${refPattern})*)`,
+              "gi",
+            );
+            const itemRegex = new RegExp(
+              `https?://github\\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([1-9]\\d*)${numBoundary}|(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9]\\d*)${numBoundary}`,
+              "gi",
+            );
+
+            const issueNumbers = new Set();
+            for (const rawMessage of commitMessagesBySha.values()) {
+              const message = sanitizeMessage(rawMessage);
+              clauseRegex.lastIndex = 0;
+              let clauseMatch;
+              while ((clauseMatch = clauseRegex.exec(message)) !== null) {
+                const recent = message.slice(
+                  Math.max(0, clauseMatch.index - 128),
+                  clauseMatch.index,
+                );
+                const prefix = recent.slice(recent.lastIndexOf("\n") + 1);
+                if (negationPrefixRegex.test(prefix)) {
+                  continue;
+                }
+
+                const clauseRefs = clauseMatch[1];
+                itemRegex.lastIndex = 0;
+                let itemMatch;
+                while ((itemMatch = itemRegex.exec(clauseRefs)) !== null) {
+                  const ownerRepo = itemMatch[1] || itemMatch[3];
+                  const numberStr = itemMatch[2] || itemMatch[4];
+                  if (!ownerRepo || ownerRepo.toLowerCase() === currentRepo) {
+                    issueNumbers.add(Number.parseInt(numberStr, 10));
+                  }
+                }
+              }
+            }
+
+            const sortedIssues = Array.from(issueNumbers).sort((a, b) => a - b);
+            if (sortedIssues.length === 0) {
+              core.info(
+                `Inspected ${commitMessagesBySha.size} commit(s); no same-repository Closes/Fixed issue references found.`,
+              );
+              if (compareError) {
+                core.setFailed(compareError);
+              }
+              return;
+            }
+
+            core.info(
+              `Inspected ${commitMessagesBySha.size} commit(s); found candidate issue reference(s): ${sortedIssues.map((n) => `#${n}`).join(", ")}.`,
+            );
+
+            let resolvedTargetLabel = null;
+            const ensureTargetLabelExists = async () => {
+              if (resolvedTargetLabel) {
+                return resolvedTargetLabel;
+              }
+              try {
+                const { data: label } = await github.rest.issues.getLabel({
+                  owner,
+                  repo,
+                  name: TARGET_LABEL,
+                });
+                if (
+                  !label ||
+                  typeof label.name !== "string" ||
+                  label.name.toLowerCase() !== TARGET_LABEL.toLowerCase()
+                ) {
+                  const err = new Error(
+                    `Unexpected response when verifying label "${TARGET_LABEL}": got "${label?.name}".`,
+                  );
+                  err.fatal = true;
+                  throw err;
+                }
+                resolvedTargetLabel = label.name;
+                return resolvedTargetLabel;
+              } catch (error) {
+                if (error?.status === 404) {
+                  const err = new Error(
+                    `Required label "${TARGET_LABEL}" does not exist in ${owner}/${repo}.`,
+                  );
+                  err.fatal = true;
+                  throw err;
+                }
+                throw error;
+              }
+            };
+
+            const failures = [];
+            for (const issueNumber of sortedIssues) {
+              try {
+                let issue;
+                try {
+                  const response = await github.rest.issues.get({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                  });
+                  issue = response.data;
+                } catch (error) {
+                  if (error?.status === 404 || error?.status === 410) {
+                    core.info(
+                      `Skipping #${issueNumber}: issue not found (HTTP ${error.status}).`,
+                    );
+                    continue;
+                  }
+                  throw error;
+                }
+
+                if (
+                  !issue ||
+                  typeof issue.repository_url !== "string" ||
+                  issue.repository_url.toLowerCase() !== expectedRepoUrl ||
+                  issue.number !== issueNumber
+                ) {
+                  core.info(
+                    `Skipping #${issueNumber}: issue identity mismatch (repository_url=${issue?.repository_url}, number=${issue?.number}).`,
+                  );
+                  continue;
+                }
+
+                if (issue.pull_request) {
+                  core.info(`Skipping #${issueNumber}: pull request, not an issue.`);
+                  continue;
+                }
+
+                const currentLabels = (issue.labels || [])
+                  .map((label) => (typeof label === "string" ? label : label?.name))
+                  .filter(Boolean);
+
+                const hasFixedLabel = currentLabels.some(
+                  (name) => name.toLowerCase() === TARGET_LABEL.toLowerCase(),
+                );
+
+                if (hasFixedLabel) {
+                  core.info(
+                    `Skipping issue #${issueNumber}: already has "${TARGET_LABEL}" label (current: [${currentLabels.join(", ")}]).`,
+                  );
+                  continue;
+                }
+
+                const labelToApply = await ensureTargetLabelExists();
+                const { data: updatedLabels } = await github.rest.issues.setLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  labels: [labelToApply],
+                });
+
+                const verified =
+                  Array.isArray(updatedLabels) &&
+                  updatedLabels.length === 1 &&
+                  updatedLabels[0]?.name?.toLowerCase() === TARGET_LABEL.toLowerCase();
+
+                if (!verified) {
+                  const returnedNames = Array.isArray(updatedLabels)
+                    ? updatedLabels.map((label) => label?.name).filter(Boolean)
+                    : [];
+                  throw new Error(
+                    `Unexpected labels after update on #${issueNumber}: [${returnedNames.join(", ")}]`,
+                  );
+                }
+
+                core.info(
+                  `Updated issue #${issueNumber}: replaced labels [${currentLabels.join(", ")}] with ["${labelToApply}"].`,
+                );
+              } catch (error) {
+                const message = `Failed to process issue #${issueNumber}: ${error.message}`;
+                core.error(message);
+                failures.push(message);
+                if (error?.fatal || isRateLimitError(error) || isFatalAuthError(error)) {
+                  core.error(
+                    "Stopping remaining issue updates due to fatal error, rate limit, or authorization failure.",
+                  );
+                  break;
+                }
+              }
+            }
+
+            if (compareError) {
+              failures.unshift(compareError);
+            }
+
+            if (failures.length > 0) {
+              core.setFailed(failures.join("; "));
+            }

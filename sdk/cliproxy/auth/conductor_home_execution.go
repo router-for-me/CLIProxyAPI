@@ -220,7 +220,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				if isCredentialTerminatedError(preferredErr) {
 					return cliproxyexecutor.Response{}, preferredErr
 				}
-				return cliproxyexecutor.Response{}, markHomeRetryRoundExhausted(preferredErr, homeCooldown.RetryAfter(), false)
+				return cliproxyexecutor.Response{}, markHomeRetryRoundExhaustedWithCooldown(preferredErr, homeCooldown.RetryAfter(), false, true)
 			}
 			if shouldReturnLastErrorOnPickFailure(true, lastErr, errSelection) {
 				if isCredentialTerminatedError(preferredErr) {
@@ -360,7 +360,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			m.reportHomeResult(execCtx, result, auth)
 			releaseAttempt()
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
-			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(selection.Provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+			if shouldWrapRequestScopedContinueError(selection.Provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
 			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
@@ -514,7 +514,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
 				warnLogUpstreamFailure(execCtx, entry, selection.Provider, upstreamModel, preparedAuth, durationHomeExec, errExecute)
 			}
-			result := Result{AuthID: preparedAuth.ID, Provider: selection.Provider, Model: resultModel, RouteModel: routeModel, Success: errExecute == nil, CompletedResponse: errExecute == nil && !countTokens && !response.Incomplete && isCompletedExecutionPayload(response.Payload), Options: execOpts, SkipQuotaObservation: countTokens, AccessToken: authAccessTokenForRequest(execCtx, preparedAuth, execOpts.Headers), RefreshToken: authRefreshToken(preparedAuth), CredentialVersion: preparedAuth.CredentialVersion, RegistrationEpoch: preparedAuth.RegistrationEpoch}
+			result := Result{AuthID: preparedAuth.ID, Provider: selection.Provider, Model: resultModel, RouteModel: routeModel, Success: errExecute == nil, CompletedResponse: errExecute == nil && !countTokens && !response.Incomplete && isCompletedExecutionPayload(response.Payload), Options: execOpts, SkipQuotaObservation: countTokens, startedAt: startHomeExec, AccessToken: authAccessTokenForRequest(execCtx, preparedAuth, execOpts.Headers), RefreshToken: authRefreshToken(preparedAuth), CredentialVersion: preparedAuth.CredentialVersion, RegistrationEpoch: preparedAuth.RegistrationEpoch}
 			if errExecute == nil {
 				m.reportHomeResult(execCtx, result, preparedAuth)
 				releaseAttempt()
@@ -545,6 +545,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			}
 			m.reportHomeResult(execCtx, result, preparedAuth)
 			roundTiming.Observe(errExecute)
+			if shouldWrapRequestScopedContinueError(selection.Provider, errExecute, action, okAction) {
+				errExecute = wrapRequestScopedContinueError(errExecute)
+			}
 			if isRequestStopError(errExecute) {
 				errExecute = annotateTrustedRetryAfterByHint(errExecute)
 				syncPreferredUpstreamError(&upstreamErr, errExecute)
@@ -667,7 +670,7 @@ func wrapHomeStream(ctx context.Context, result *cliproxyexecutor.StreamResult, 
 }
 
 func sanitizeDownstreamWebsocketFallbackRequest(ctx context.Context, auth *Auth, req cliproxyexecutor.Request) cliproxyexecutor.Request {
-	if !cliproxyexecutor.DownstreamWebsocket(ctx) || authWebsocketsEnabled(auth) || len(req.Payload) == 0 {
+	if !cliproxyexecutor.DownstreamWebsocket(ctx) || AuthWebsocketsEnabled(auth) || len(req.Payload) == 0 {
 		return req
 	}
 	updated, errDelete := ojson.DeleteBytes(req.Payload, "generate")

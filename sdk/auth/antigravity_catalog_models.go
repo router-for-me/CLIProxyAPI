@@ -272,7 +272,8 @@ func aicodeExperienceIndex(experiences []AICodeExperience, denied map[string]str
 func mergeAICodeThinkingGroups(out *AntigravityModelCapabilityHints, cfg *AICodeConfigResponse) {
 	add := func(group, level string) {
 		variant := group + "-" + level
-		if group == "" || level == "" || out.ModelEnums[variant] == "" || out.CatalogModels[variant].OutputTokenLimit <= 0 {
+		_, hasModelID := out.ModelIDs[variant]
+		if group == "" || level == "" || (!hasModelID && out.ModelEnums[variant] == "") || out.CatalogModels[variant].OutputTokenLimit <= 0 {
 			return
 		}
 		if out.ThinkingGroups == nil {

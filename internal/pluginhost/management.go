@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/htmlsanitize"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -21,12 +23,44 @@ const (
 	legacyPluginRoutePrefix = "/plugins"
 )
 
+const (
+	ScopedManagementHeaderGeneration = "X-CPA-Plugin-Generation"
+	ScopedManagementHeaderSHA256     = "X-CPA-Plugin-SHA256"
+
+	ScopedManagementErrInvalidPluginID    = "invalid_plugin_id"
+	ScopedManagementErrInvalidPath        = "invalid_plugin_route_path"
+	ScopedManagementErrInvalidGeneration  = "invalid_plugin_generation"
+	ScopedManagementErrRouteNotFound      = "plugin_route_not_found"
+	ScopedManagementErrRouteOwnerMismatch = "plugin_route_owner_mismatch"
+	ScopedManagementErrPluginFused        = "plugin_fused"
+	ScopedManagementErrGenerationMismatch = "plugin_generation_mismatch"
+	ScopedManagementErrArtifactMismatch   = "plugin_artifact_mismatch"
+)
+
+// ScopedManagementRequest defines the atomic identity assertions for plugin-scoped route invocation.
+type ScopedManagementRequest struct {
+	PluginID           string
+	Subpath            string
+	RawSubpath         string
+	ExpectedGeneration uint64
+	ExpectedSHA256     string
+}
+
+// ScopedManagementError describes a deterministic rejection returned before invoking a plugin handler.
+type ScopedManagementError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
 type managementRouteRecord struct {
-	pluginID      string
-	path          string
-	version       string
-	schemaVersion uint32
-	route         pluginapi.ManagementRoute
+	pluginID          string
+	path              string
+	version           string
+	schemaVersion     uint32
+	runtimeGeneration uint64
+	artifactSHA256    string
+	route             pluginapi.ManagementRoute
 }
 
 type resourceRouteRecord struct {
@@ -36,25 +70,72 @@ type resourceRouteRecord struct {
 	route    pluginapi.ResourceRoute
 }
 
+// UpdateReservedManagementRoutes stores the active core reserved Management API routes
+// and immediately prunes any conflicting plugin routes before an out-of-lock rebuild finishes.
+func (h *Host) UpdateReservedManagementRoutes(reserved map[string]struct{}) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.setReservedManagementRoutesLocked(reserved)
+	h.managementRebuildSeq++
+	h.pruneReservedManagementRoutesLocked()
+}
+
+func (h *Host) setReservedManagementRoutesLocked(reserved map[string]struct{}) {
+	if len(reserved) == 0 {
+		return
+	}
+	copied := make(map[string]struct{}, len(reserved))
+	for key := range reserved {
+		copied[key] = struct{}{}
+	}
+	h.reservedManagementRoutes = copied
+}
+
+func (h *Host) pruneReservedManagementRoutesLocked() {
+	if len(h.reservedManagementRoutes) == 0 {
+		return
+	}
+	for key, routeRecord := range h.managementRoutes {
+		if isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+			delete(h.managementRoutes, key)
+		}
+	}
+}
+
 // RegisterManagementRoutes rebuilds the plugin-owned Management API and resource route tables.
 func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string]struct{}) {
 	if h == nil {
 		return
 	}
 
+	h.mu.Lock()
+	h.setReservedManagementRoutesLocked(reserved)
+	h.pruneReservedManagementRoutesLocked()
+	effectiveReserved := make(map[string]struct{}, len(h.reservedManagementRoutes))
+	for key := range h.reservedManagementRoutes {
+		effectiveReserved[key] = struct{}{}
+	}
+	h.managementRebuildSeq++
+	seq := h.managementRebuildSeq
+	records := h.activeRecordsFromSnapshotLocked(h.Snapshot())
+	h.mu.Unlock()
+
 	nextRoutes := make(map[string]managementRouteRecord)
 	nextResources := make(map[string]resourceRouteRecord)
-	for _, record := range h.activeRecords() {
+	for _, record := range records {
 		plugin := record.plugin.Capabilities.ManagementAPI
 		if plugin == nil || h.isPluginFused(record.id) {
 			continue
 		}
-		resp, errRegister := h.callManagementRegistrar(ctx, record, plugin)
+		runtimeGeneration, artifactSHA256 := h.pluginRuntimeIdentity(record)
+		resp, errRegister := h.callManagementRegistrar(ctx, record, runtimeGeneration, plugin)
 		if errRegister != nil {
 			log.Warnf("pluginhost: management registrar %s failed: %v", record.id, errRegister)
 			continue
 		}
-
 		for _, item := range resp.Routes {
 			method, path, okRoute := normalizeManagementRoute(item)
 			if !okRoute {
@@ -68,7 +149,7 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 				continue
 			}
 			key := managementRouteKey(method, path)
-			if _, exists := reserved[key]; exists {
+			if isReservedManagementRoute(effectiveReserved, method, path) {
 				log.Warnf("pluginhost: plugin %s management route %s conflicts with an existing route and was skipped", record.id, key)
 				continue
 			}
@@ -79,11 +160,13 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 			item.Method = method
 			item.Path = path
 			nextRoutes[key] = managementRouteRecord{
-				pluginID:      record.id,
-				path:          record.path,
-				version:       record.version,
-				schemaVersion: record.plugin.SchemaVersion,
-				route:         item,
+				pluginID:          record.id,
+				path:              record.path,
+				version:           record.version,
+				schemaVersion:     record.plugin.SchemaVersion,
+				runtimeGeneration: runtimeGeneration,
+				artifactSHA256:    artifactSHA256,
+				route:             item,
 			}
 		}
 
@@ -95,18 +178,34 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 	}
 
 	h.mu.Lock()
+	if h.managementRebuildSeq != seq {
+		h.mu.Unlock()
+		return
+	}
+	for key, routeRecord := range nextRoutes {
+		if isReservedManagementRoute(h.reservedManagementRoutes, routeRecord.route.Method, routeRecord.route.Path) {
+			delete(nextRoutes, key)
+			continue
+		}
+		if routeRecord.runtimeGeneration != 0 {
+			lp := h.loaded[routeRecord.pluginID]
+			if lp == nil || lp.runtimeGeneration != routeRecord.runtimeGeneration {
+				delete(nextRoutes, key)
+			}
+		}
+	}
 	h.managementRoutes = nextRoutes
 	h.resourceRoutes = nextResources
 	h.mu.Unlock()
 }
 
-func (h *Host) callManagementRegistrar(ctx context.Context, record capabilityRecord, plugin pluginapi.ManagementAPI) (resp pluginapi.ManagementRegistrationResponse, err error) {
+func (h *Host) callManagementRegistrar(ctx context.Context, record capabilityRecord, runtimeGeneration uint64, plugin pluginapi.ManagementAPI) (resp pluginapi.ManagementRegistrationResponse, err error) {
 	if h == nil || plugin == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
 		return pluginapi.ManagementRegistrationResponse{}, nil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "ManagementAPI.RegisterManagement", recovered)
+			h.fusePluginForGeneration(record.id, runtimeGeneration, "ManagementAPI.RegisterManagement", recovered)
 			resp = pluginapi.ManagementRegistrationResponse{}
 			err = fmt.Errorf("management registrar panic: %v", recovered)
 		}
@@ -130,7 +229,7 @@ func normalizeManagementRoute(item pluginapi.ManagementRoute) (string, string, b
 		return "", "", false
 	}
 
-	path := strings.TrimSpace(item.Path)
+	path := strings.Trim(item.Path, " \t\r\n")
 	if path == "" {
 		return "", "", false
 	}
@@ -141,17 +240,137 @@ func normalizeManagementRoute(item pluginapi.ManagementRoute) (string, string, b
 		path = strings.TrimPrefix(path, managementBasePath)
 	}
 	path = strings.TrimRight(path, "/")
-	if path == "" {
+	if !isCanonicalManagementSubpath(path) {
 		return "", "", false
 	}
 	fullPath := managementBasePath + path
 	if !strings.HasPrefix(fullPath, managementBasePath+"/") {
 		return "", "", false
 	}
-	if strings.ContainsAny(fullPath, " \t\r\n") || strings.Contains(fullPath, ":") || strings.Contains(fullPath, "*") {
-		return "", "", false
-	}
 	return method, fullPath, true
+}
+
+func isCanonicalManagementSubpath(subpath string) bool {
+	if len(subpath) <= 1 || !strings.HasPrefix(subpath, "/") || strings.HasSuffix(subpath, "/") || !utf8.ValidString(subpath) {
+		return false
+	}
+	if strings.Contains(subpath, "..") || strings.Contains(subpath, "//") {
+		return false
+	}
+	for _, r := range subpath {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		switch r {
+		case ':', '*', '%', '\\', ';', '?', '#':
+			return false
+		}
+	}
+	for _, segment := range strings.Split(subpath[1:], "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func isScopedManagementMethodAllowed(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPluginAuthURLManagementPath(fullPath string) bool {
+	const prefix, suffix = "/v0/management/", "-auth-url"
+	trimmed := strings.TrimSpace(fullPath)
+	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, suffix) {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), suffix)))
+	if provider == "" {
+		return false
+	}
+	for _, r := range provider {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9':
+		case r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isReservedManagementRoute(reserved map[string]struct{}, method, fullPath string) bool {
+	if len(reserved) == 0 {
+		return false
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	fullPath = strings.TrimSpace(fullPath)
+	if _, exists := reserved[managementRouteKey(method, fullPath)]; exists {
+		return true
+	}
+	for pattern := range reserved {
+		if !strings.Contains(pattern, ":") && !strings.Contains(pattern, "*") {
+			continue
+		}
+		reservedMethod, reservedPath, okSplit := strings.Cut(pattern, " ")
+		if !okSplit || !strings.EqualFold(strings.TrimSpace(reservedMethod), method) {
+			continue
+		}
+		if matchReservedManagementPattern(strings.TrimSpace(reservedPath), fullPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchReservedManagementPattern(patternPath, candidatePath string) bool {
+	patTrimmed := strings.Trim(patternPath, "/")
+	candTrimmed := strings.Trim(candidatePath, "/")
+	if patTrimmed == "" || candTrimmed == "" {
+		return patTrimmed == candTrimmed
+	}
+	patSegments := strings.Split(patTrimmed, "/")
+	candSegments := strings.Split(candTrimmed, "/")
+	for i, patSegment := range patSegments {
+		if strings.HasPrefix(patSegment, "*") {
+			return i < len(candSegments)
+		}
+		if i >= len(candSegments) {
+			return false
+		}
+		if strings.HasPrefix(patSegment, ":") {
+			if candSegments[i] == "" {
+				return false
+			}
+			continue
+		}
+		if patSegment != candSegments[i] {
+			return false
+		}
+	}
+	return len(patSegments) == len(candSegments)
+}
+
+func (h *Host) pluginRuntimeIdentity(record capabilityRecord) (uint64, string) {
+	if record.loaded != nil {
+		return record.loaded.runtimeGeneration, record.loaded.artifactSHA256
+	}
+	if h == nil {
+		return 0, ""
+	}
+	h.mu.Lock()
+	lp := h.loaded[record.id]
+	h.mu.Unlock()
+	if lp == nil {
+		return 0, ""
+	}
+	return lp.runtimeGeneration, lp.artifactSHA256
 }
 
 func routeDeclaresLegacyMenuResource(method string, item pluginapi.ManagementRoute) bool {
@@ -242,24 +461,10 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 
-	var body []byte
-	if r.Body != nil {
-		var errRead error
-		body, errRead = io.ReadAll(r.Body)
-		if errRead != nil {
-			status := http.StatusBadRequest
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(errRead, &maxBytesErr) {
-				status = http.StatusRequestEntityTooLarge
-			}
-			http.Error(w, "failed to read plugin management request body", status)
-			return true
-		}
-		if errClose := r.Body.Close(); errClose != nil {
-			log.Warnf("pluginhost: failed to close plugin management request body: %v", errClose)
-		}
+	body, okBody := readManagementHTTPRequestBody(w, r)
+	if !okBody {
+		return true
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	resp, errHandle := h.callManagementHandler(r.Context(), record, pluginapi.ManagementRequest{
 		Method:  r.Method,
@@ -273,10 +478,216 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 		http.Error(w, "plugin management handler failed", http.StatusBadGateway)
 		return true
 	}
-	if managementResponseEscapesHTML(record.schemaVersion) {
-		resp.Body = escapeManagementResponseBody(resp)
+	writeManagementHTTPResponse(w, record.schemaVersion, resp)
+	return true
+}
+
+// ServeScopedManagementHTTP atomically verifies plugin route ownership, fused state,
+// runtime generation, and optional artifact SHA-256 before invoking a plugin management route.
+// It never falls back to core Management API handlers or plugin OAuth URL dispatch.
+func (h *Host) ServeScopedManagementHTTP(w http.ResponseWriter, r *http.Request, scope ScopedManagementRequest) *ScopedManagementError {
+	if h == nil || w == nil || r == nil || r.URL == nil {
+		return &ScopedManagementError{
+			StatusCode: http.StatusNotFound,
+			Code:       ScopedManagementErrRouteNotFound,
+			Message:    "plugin management route not found",
+		}
+	}
+	pluginID := strings.TrimSpace(scope.PluginID)
+	if !ValidatePluginID(pluginID) {
+		return &ScopedManagementError{
+			StatusCode: http.StatusBadRequest,
+			Code:       ScopedManagementErrInvalidPluginID,
+			Message:    "invalid plugin id",
+		}
+	}
+	if !isCanonicalManagementSubpath(scope.Subpath) || (scope.RawSubpath != "" && !isCanonicalManagementSubpath(scope.RawSubpath)) {
+		return &ScopedManagementError{
+			StatusCode: http.StatusBadRequest,
+			Code:       ScopedManagementErrInvalidPath,
+			Message:    "invalid plugin management route path",
+		}
+	}
+	if scope.ExpectedGeneration == 0 {
+		return &ScopedManagementError{
+			StatusCode: http.StatusBadRequest,
+			Code:       ScopedManagementErrInvalidGeneration,
+			Message:    "valid X-CPA-Plugin-Generation header is required",
+		}
 	}
 
+	fullPath := managementBasePath + scope.Subpath
+	key := managementRouteKey(r.Method, fullPath)
+	expectedSHA256 := strings.ToLower(strings.TrimSpace(scope.ExpectedSHA256))
+
+	h.mu.Lock()
+	record, errScope := h.resolveScopedManagementRecordLocked(key, r.Method, fullPath, pluginID, scope.ExpectedGeneration, expectedSHA256)
+	h.mu.Unlock()
+	if errScope != nil {
+		return errScope
+	}
+
+	body, okBody := readManagementHTTPRequestBody(w, r)
+	if !okBody {
+		return nil
+	}
+
+	headers := cloneHeader(r.Header)
+	headers.Del(ScopedManagementHeaderGeneration)
+	headers.Del(ScopedManagementHeaderSHA256)
+
+	resp, errScope, errHandle := h.callScopedManagementHandler(r.Context(), record, pluginID, scope.ExpectedGeneration, expectedSHA256, pluginapi.ManagementRequest{
+		Method:  r.Method,
+		Path:    fullPath,
+		Headers: headers,
+		Query:   cloneValues(r.URL.Query()),
+		Body:    bytes.Clone(body),
+	})
+	if errScope != nil {
+		return errScope
+	}
+	if errHandle != nil {
+		log.Warnf("pluginhost: scoped management handler %s failed: %v", record.pluginID, errHandle)
+		http.Error(w, "plugin management handler failed", http.StatusBadGateway)
+		return nil
+	}
+	writeManagementHTTPResponse(w, record.schemaVersion, resp)
+	return nil
+}
+
+func (h *Host) resolveScopedManagementRecordLocked(key, method, fullPath, pluginID string, expectedGeneration uint64, expectedSHA256 string) (managementRouteRecord, *ScopedManagementError) {
+	if !isScopedManagementMethodAllowed(method) || isPluginAuthURLManagementPath(fullPath) || isReservedManagementRoute(h.reservedManagementRoutes, method, fullPath) {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusNotFound,
+			Code:       ScopedManagementErrRouteNotFound,
+			Message:    "plugin management route not found",
+		}
+	}
+	record, okRoute := h.managementRoutes[key]
+	if !okRoute {
+		if h.isPluginFusedLocked(pluginID) {
+			return managementRouteRecord{}, &ScopedManagementError{
+				StatusCode: http.StatusConflict,
+				Code:       ScopedManagementErrPluginFused,
+				Message:    "plugin is fused",
+			}
+		}
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusNotFound,
+			Code:       ScopedManagementErrRouteNotFound,
+			Message:    "plugin management route not found",
+		}
+	}
+	if record.pluginID != pluginID {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusConflict,
+			Code:       ScopedManagementErrRouteOwnerMismatch,
+			Message:    "plugin management route belongs to another plugin",
+		}
+	}
+	if h.isPluginFusedLocked(record.pluginID) {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusConflict,
+			Code:       ScopedManagementErrPluginFused,
+			Message:    "plugin is fused",
+		}
+	}
+	lp := h.loaded[record.pluginID]
+	if lp == nil || !h.pluginIdentityCurrentLocked(record.pluginID, record.path, record.version) {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusConflict,
+			Code:       ScopedManagementErrGenerationMismatch,
+			Message:    "plugin runtime instance changed",
+		}
+	}
+	if lp.runtimeGeneration == 0 || lp.runtimeGeneration != expectedGeneration || record.runtimeGeneration != expectedGeneration {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusConflict,
+			Code:       ScopedManagementErrGenerationMismatch,
+			Message:    "plugin runtime generation mismatch",
+		}
+	}
+	if expectedSHA256 != "" {
+		activeDigest := strings.ToLower(strings.TrimSpace(lp.artifactSHA256))
+		recordDigest := strings.ToLower(strings.TrimSpace(record.artifactSHA256))
+		if activeDigest == "" || activeDigest != expectedSHA256 || (recordDigest != "" && recordDigest != expectedSHA256) {
+			return managementRouteRecord{}, &ScopedManagementError{
+				StatusCode: http.StatusConflict,
+				Code:       ScopedManagementErrArtifactMismatch,
+				Message:    "plugin artifact SHA-256 mismatch",
+			}
+		}
+	}
+	if record.route.Handler == nil {
+		return managementRouteRecord{}, &ScopedManagementError{
+			StatusCode: http.StatusNotFound,
+			Code:       ScopedManagementErrRouteNotFound,
+			Message:    "plugin management route not found",
+		}
+	}
+	return record, nil
+}
+
+func (h *Host) callScopedManagementHandler(
+	ctx context.Context,
+	record managementRouteRecord,
+	pluginID string,
+	expectedGeneration uint64,
+	expectedSHA256 string,
+	req pluginapi.ManagementRequest,
+) (resp pluginapi.ManagementResponse, errScope *ScopedManagementError, err error) {
+	if h == nil || record.route.Handler == nil {
+		return pluginapi.ManagementResponse{}, &ScopedManagementError{
+			StatusCode: http.StatusNotFound,
+			Code:       ScopedManagementErrRouteNotFound,
+			Message:    "plugin management route not found",
+		}, nil
+	}
+	key := managementRouteKey(req.Method, req.Path)
+	h.mu.Lock()
+	currentRecord, errCurrent := h.resolveScopedManagementRecordLocked(key, req.Method, req.Path, pluginID, expectedGeneration, expectedSHA256)
+	h.mu.Unlock()
+	if errCurrent != nil {
+		return pluginapi.ManagementResponse{}, errCurrent, nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			h.fusePluginForGeneration(currentRecord.pluginID, currentRecord.runtimeGeneration, "ManagementHandler.HandleManagement", recovered)
+			resp = pluginapi.ManagementResponse{}
+			errScope = nil
+			err = fmt.Errorf("management handler panic: %v", recovered)
+		}
+	}()
+	resp, err = currentRecord.route.Handler.HandleManagement(ctx, req)
+	return resp, nil, err
+}
+
+func readManagementHTTPRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	var body []byte
+	if r.Body != nil {
+		var errRead error
+		body, errRead = io.ReadAll(r.Body)
+		if errRead != nil {
+			status := http.StatusBadRequest
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(errRead, &maxBytesErr) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "failed to read plugin management request body", status)
+			return nil, false
+		}
+		if errClose := r.Body.Close(); errClose != nil {
+			log.Warnf("pluginhost: failed to close plugin management request body: %v", errClose)
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return body, true
+}
+
+func writeManagementHTTPResponse(w http.ResponseWriter, schemaVersion uint32, resp pluginapi.ManagementResponse) {
+	if managementResponseEscapesHTML(schemaVersion) {
+		resp.Body = escapeManagementResponseBody(resp)
+	}
 	for keyHeader, values := range resp.Headers {
 		for _, value := range values {
 			w.Header().Add(keyHeader, value)
@@ -290,7 +701,6 @@ func (h *Host) ServeManagementHTTP(w http.ResponseWriter, r *http.Request) bool 
 	if _, errWrite := w.Write(resp.Body); errWrite != nil {
 		log.Warnf("pluginhost: failed to write plugin management response: %v", errWrite)
 	}
-	return true
 }
 
 // ServeResourceHTTP dispatches an unauthenticated browser-navigable resource request to a plugin route.
@@ -343,7 +753,7 @@ func (h *Host) callManagementHandler(ctx context.Context, record managementRoute
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.pluginID, "ManagementHandler.HandleManagement", recovered)
+			h.fusePluginForGeneration(record.pluginID, record.runtimeGeneration, "ManagementHandler.HandleManagement", recovered)
 			resp = pluginapi.ManagementResponse{}
 			err = fmt.Errorf("management handler panic: %v", recovered)
 		}

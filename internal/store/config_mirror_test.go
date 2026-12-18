@@ -88,7 +88,7 @@ func TestRemoteConfigSharedMirrorSeed(t *testing.T) {
 
 func TestRemoteConfigPreparationRejectsUnsafeDocumentsBeforeWriting(t *testing.T) {
 	for _, tc := range []struct{ name, raw, reason string }{
-		{"embedded plaintext", seedTestPlaintextConfig("management") + "---\nAuthorization: Bearer " + seedTestPlaintextSecret + "\n", "present elsewhere"},
+		{"later management key", mirrorTestInitial + "---\n" + seedTestPlaintextConfig("management"), "plaintext remote management key"},
 		{"shadowed duplicate", mirrorTestInitial + "---\n<<: {nested: {x: one, x: two}}\nnested: ok\n", "document 2: mapping key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
