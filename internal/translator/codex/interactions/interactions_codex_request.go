@@ -492,7 +492,6 @@ func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolC
 		return true
 	})
 	if len(toolItems) == 0 {
-		_ = doc.SetRawBytes("tools", []byte(tools.Raw))
 		return
 	}
 	translatorcommon.SetRawArrayItemsDoc(doc, "tools", toolItems)

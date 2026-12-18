@@ -875,5 +875,28 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(outGoogleOnlyChoice, "tool_choice").Raw; got != `"none"` {
 			t.Fatalf("google_search-only whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyChoice))
 		}
+
+		// Pure Google-only built-in declaration without tool_choice must not fall back to raw tools
+		payloadGoogleOnlyNoChoice := []byte(`{"input":"Search today's news","tools":[{"type":"google_search"}]}`)
+		outGoogleOnlyNoChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyNoChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outGoogleOnlyNoChoice, "tools").Exists() {
+			t.Fatalf("pure google_search declaration must not leak into Codex tools: %s", string(outGoogleOnlyNoChoice))
+		}
+
+		// Pure Google-only built-in declaration with allowed_tools must omit tools and fail closed to none
+		payloadGoogleOnlyWithChoice := []byte(`{"input":"Search today's news","tools":[{"type":"google_search"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["google_search"]}}}}`)
+		outGoogleOnlyWithChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyWithChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outGoogleOnlyWithChoice, "tools").Exists() {
+			t.Fatalf("pure google_search declaration with whitelist must not leak into Codex tools: %s", string(outGoogleOnlyWithChoice))
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleOnlyWithChoice, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("pure google_search whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyWithChoice))
+		}
 	})
 }
