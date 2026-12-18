@@ -81,6 +81,10 @@ func ConvertInteractionsResponseToGeminiNonStream(_ context.Context, modelName s
 	return out
 }
 
+func GeminiTokenCount(_ context.Context, count int64) []byte {
+	return translatorcommon.GeminiTokenCountJSON(count)
+}
+
 func ConvertInteractionsRequestToInteractions(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
 	_ = modelName
 	_ = stream

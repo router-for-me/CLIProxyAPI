@@ -141,6 +141,10 @@ func ConvertInteractionsResponseToClaudeNonStream(_ context.Context, modelName s
 	return outDoc.Bytes()
 }
 
+func ClaudeTokenCount(_ context.Context, count int64) []byte {
+	return translatorcommon.ClaudeInputTokensJSON(count)
+}
+
 func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *interactionsToClaudeStreamState) [][]byte {
 	payload := interactionsSSEPayload(rawJSON)
 	if len(payload) == 0 {
