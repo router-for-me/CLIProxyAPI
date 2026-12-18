@@ -1117,7 +1117,7 @@ func rebuildClaudeMetadataUserID(existing, deviceID, accountUUID, sessionID stri
 			}
 			switch key {
 			case "device_id", "account_uuid", "session_id":
-			default:
+			case "parent_session_id":
 				extras = append(extras, claudeJSONMember{key: key, value: value})
 			}
 		}

@@ -1,5 +1,7 @@
 # Host Callback Auth Files Plugin
 
+The default build exports both native ABI 1 and 2. New hosts select binary metadata and raw segments. Use `MODE=v2` only after upgrading all hosts. Build from `examples/plugin`; see the [build guide](../README.md).
+
 This Go-only plugin demonstrates how a plugin-owned browser resource can call the host auth file callbacks:
 
 - `host.auth.list`

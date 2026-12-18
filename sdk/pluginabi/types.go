@@ -55,7 +55,11 @@ const (
 	// capabilities.session_binding_advisor, reusing the scheduler.pick RPC transport
 	// with minimal cross-priority candidate context while keeping host.affinity.lookup
 	// enabled when no full scheduler is active.
-	SchemaVersion uint32 = 14
+	// Version 15 adds opt-in terminal binding outcome reporting for session_binding_advisor
+	// plugins via capabilities.session_binding_outcome_observer and session_binding.outcome.
+	// Version 16 adds opt-in post-restart explicit session binding restore via
+	// capabilities.session_binding_restorer and the session_binding.restore.* methods.
+	SchemaVersion uint32 = 16
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -100,6 +104,14 @@ const (
 	// may opt into advising native session affinity new/replacement bindings via
 	// capabilities.session_binding_advisor while reusing the scheduler.pick RPC transport.
 	SchemaVersionSessionBindingAdvisor uint32 = 14
+	// SchemaVersionSessionBindingOutcomeObserver is the first schema version where a
+	// session_binding_advisor plugin may opt into session_binding.outcome notifications
+	// via capabilities.session_binding_outcome_observer.
+	SchemaVersionSessionBindingOutcomeObserver uint32 = 15
+	// SchemaVersionSessionBindingRestore is the first schema version where a plugin
+	// may opt into post-restart native explicit session binding restore via
+	// capabilities.session_binding_restorer and session_binding.restore.* methods.
+	SchemaVersionSessionBindingRestore uint32 = 16
 )
 
 const (
@@ -127,6 +139,14 @@ const (
 	MethodSchedulerPickCancel = "scheduler.pick.cancel"
 	// MethodSchedulerContinuity asks a scheduler plugin whether a request should proceed, wait, or disable continuity.
 	MethodSchedulerContinuity = "scheduler.continuity"
+	// MethodSessionBindingOutcome delivers the terminal native session-binding outcome for an advisor recommendation.
+	MethodSessionBindingOutcome = "session_binding.outcome"
+	// MethodSessionBindingRestoreLookup asks an opted-in plugin for a pre-restart explicit binding suggestion.
+	MethodSessionBindingRestoreLookup = "session_binding.restore.lookup"
+	// MethodSessionBindingRestoreEvent delivers committed explicit binding or host-confirmed restore notifications.
+	MethodSessionBindingRestoreEvent = "session_binding.restore.event"
+	// MethodSessionBindingRestoreRelease notifies an opted-in plugin that persisted hints must be invalidated.
+	MethodSessionBindingRestoreRelease = "session_binding.restore.release"
 	// MethodModelRoute asks a router plugin to select a plugin executor for a matching request.
 	MethodModelRoute = "model.route"
 

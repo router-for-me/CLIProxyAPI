@@ -1260,7 +1260,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	)
 	headers := http.Header{"X-Claude-Code-Session-Id": []string{"claude-attribution-session"}}
 
-	turn1Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=11111; cc_prompt_id=prompt-1;"},{"type":"text","text":"You are Claude Code."}],"thinking":{"type":"enabled"}}`)
+	turn1Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=11111; cc_prompt_id=prompt-1;"},{"type":"text","text":"You are Claude Code."}],"thinking":{"type":"enabled"}}`)
 	turn1Doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"first prompt"}]}]}`)
 	scope1, replayReq1, _, errPrepare1 := prepareGeminiTopLevelReasoningReplayPayloadDoc(
 		context.Background(),
@@ -1277,7 +1277,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	accumulator1.Commit(context.Background())
 
 	// Next prompt updates per-request cch and cc_prompt_id in the attribution system block.
-	turn2Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]},{"role":"assistant","content":[{"type":"text","text":"first reply"}]},{"role":"user","content":[{"type":"text","text":"second prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=22222; cc_prompt_id=prompt-2;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled"}}`)
+	turn2Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]},{"role":"assistant","content":[{"type":"text","text":"first reply"}]},{"role":"user","content":[{"type":"text","text":"second prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=22222; cc_prompt_id=prompt-2;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled"}}`)
 	turn2Doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"first prompt"}]},{"role":"model","parts":[{"text":"first reply"}]},{"role":"user","parts":[{"text":"second prompt"}]}]}`)
 	scope2, _, changed2, errPrepare2 := prepareGeminiTopLevelReasoningReplayPayloadDoc(
 		context.Background(),
@@ -1313,7 +1313,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	}
 
 	// Auxiliary requests with different non-attribution system prompts must remain separated.
-	titleOriginal := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=33333; cc_prompt_id=prompt-3;"},{"type":"text","text":"Generate a concise title that summarizes this session."}]}`)
+	titleOriginal := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=33333; cc_prompt_id=prompt-3;"},{"type":"text","text":"Generate a concise title that summarizes this session."}]}`)
 	titleScope := antigravityReasoningReplayScopeFromRequest(
 		context.Background(),
 		model,
@@ -1327,12 +1327,12 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 }
 
 func TestAntigravityClaudeReplaySystemLaneAttributionEdgeCases(t *testing.T) {
-	stringOnly := []byte(`{"system":"x-anthropic-billing-header: cc_version=2.1.321; cch=11111;"}`)
+	stringOnly := []byte(`{"system":"x-anthropic-billing-header: cc_version=2.1.351; cch=11111;"}`)
 	if lane := antigravityClaudeReplaySystemLane(stringOnly); lane != "" {
 		t.Fatalf("attribution-only string system lane = %q, want empty", lane)
 	}
 
-	arrayOnly := []byte(`{"system":[{"type":"text","text":"  x-anthropic-billing-header: cc_version=2.1.321; cch=11111;"}]}`)
+	arrayOnly := []byte(`{"system":[{"type":"text","text":"  x-anthropic-billing-header: cc_version=2.1.351; cch=11111;"}]}`)
 	if lane := antigravityClaudeReplaySystemLane(arrayOnly); lane != "" {
 		t.Fatalf("attribution-only array system lane = %q, want empty", lane)
 	}
@@ -1342,8 +1342,8 @@ func TestAntigravityClaudeReplaySystemLaneAttributionEdgeCases(t *testing.T) {
 		t.Fatal("non-attribution string system lane = empty, want non-empty hash")
 	}
 
-	withAttrA := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cch=aaaaa; cc_prompt_id=p1;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}]}`)
-	withAttrB := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cch=bbbbb; cc_prompt_id=p2;"},{"type":"text","text":"You are Claude Code."}]}`)
+	withAttrA := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cch=aaaaa; cc_prompt_id=p1;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}]}`)
+	withAttrB := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cch=bbbbb; cc_prompt_id=p2;"},{"type":"text","text":"You are Claude Code."}]}`)
 	withoutAttr := []byte(`{"system":[{"type":"text","text":"You are Claude Code."}]}`)
 	laneA := antigravityClaudeReplaySystemLane(withAttrA)
 	laneB := antigravityClaudeReplaySystemLane(withAttrB)

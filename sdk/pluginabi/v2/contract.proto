@@ -1,0 +1,132 @@
+syntax = "proto2";
+package cpa;
+option go_package = "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2/pb";
+
+// Method IDs are scoped by call direction. Never reuse an assigned ID.
+enum PluginMethod {
+    P_INVALID = 0;
+    P_PLUGIN_REGISTER = 1;
+    P_PLUGIN_QUIESCE = 2;
+    P_PLUGIN_RECONFIGURE = 3;
+    P_PLUGIN_SHUTDOWN = 4;
+    P_MODEL_REGISTER = 5;
+    P_MODEL_STATIC = 6;
+    P_MODEL_FOR_AUTH = 7;
+    P_AUTH_IDENTIFIER = 8;
+    P_AUTH_PARSE = 9;
+    P_AUTH_LOGIN_START = 10;
+    P_AUTH_LOGIN_POLL = 11;
+    P_AUTH_REFRESH = 12;
+    P_FRONTEND_AUTH_IDENTIFIER = 13;
+    P_FRONTEND_AUTH_AUTHENTICATE = 14;
+    P_SCHEDULER_PICK = 15;
+    P_SCHEDULER_PICK_CANCEL = 16;
+    P_SCHEDULER_CONTINUITY = 17;
+    P_SESSION_BINDING_OUTCOME = 18;
+    P_SESSION_BINDING_RESTORE_LOOKUP = 19;
+    P_SESSION_BINDING_RESTORE_EVENT = 20;
+    P_SESSION_BINDING_RESTORE_RELEASE = 21;
+    P_MODEL_ROUTE = 22;
+    P_EXECUTOR_IDENTIFIER = 23;
+    P_EXECUTOR_EXECUTE = 24;
+    P_EXECUTOR_EXECUTE_STREAM = 25;
+    P_EXECUTOR_COUNT_TOKENS = 26;
+    P_EXECUTOR_HTTP_REQUEST = 27;
+    P_REQUEST_TRANSLATE = 28;
+    P_REQUEST_NORMALIZE = 29;
+    P_REQUEST_INTERCEPT_BEFORE = 30;
+    P_REQUEST_INTERCEPT_AFTER = 31;
+    P_REQUEST_PATCH_BODY_BEFORE = 32;
+    P_REQUEST_PATCH_BODY_AFTER = 33;
+    P_REQUEST_COMPLETE = 34;
+    P_RESPONSE_TRANSLATE = 35;
+    P_RESPONSE_NORMALIZE_BEFORE = 36;
+    P_RESPONSE_NORMALIZE_AFTER = 37;
+    P_RESPONSE_INTERCEPT_AFTER = 38;
+    P_RESPONSE_INTERCEPT_STREAM_CHUNK = 39;
+    P_WEBSOCKET_RESPONSE_EVENT = 40;
+    P_COMPACTION_COMPACT = 41;
+    P_COMPACTION_SEAL = 42;
+    P_COMPACTION_EXPAND = 43;
+    P_THINKING_IDENTIFIER = 44;
+    P_THINKING_APPLY = 45;
+    P_USAGE_HANDLE = 46;
+    P_COMMAND_LINE_REGISTER = 47;
+    P_COMMAND_LINE_EXECUTE = 48;
+    P_MANAGEMENT_REGISTER = 49;
+    P_MANAGEMENT_HANDLE = 50;
+    P_QUOTA_IDENTIFIER = 51;
+    P_QUOTA_DESCRIBE = 52;
+    P_QUOTA_FETCH = 53;
+    P_QUOTA_RESET = 54;
+}
+enum HostMethod {
+    H_INVALID = 0;
+    H_HTTP_DO = 1;
+    H_HTTP_DO_STREAM = 2;
+    H_HTTP_OPERATION_OPEN = 3;
+    H_HTTP_CANCEL = 4;
+    H_HTTP_STREAM_READ = 5;
+    H_HTTP_STREAM_CLOSE = 6;
+    H_MODEL_EXECUTE = 7;
+    H_MODEL_EXECUTE_STREAM = 8;
+    H_MODEL_STREAM_READ = 9;
+    H_MODEL_STREAM_CLOSE = 10;
+    H_STREAM_EMIT = 11;
+    H_STREAM_CLOSE = 12;
+    H_LOG = 13;
+    H_AUTH_LIST = 14;
+    H_AUTH_GET = 15;
+    H_AUTH_GET_RUNTIME = 16;
+    H_AUTH_SAVE = 17;
+    H_AUTH_MODELS = 18;
+    H_AFFINITY_LOOKUP = 19;
+    H_CONTEXT_DONE = 20;
+    H_CONTEXT_WAIT = 21;
+    H_ROUTING_RESET_COOLDOWN = 22;
+}
+
+// Byte fields refer to the current frame, never to an earlier call.
+message SegmentRef {
+    required uint32 index = 1;
+    required uint64 offset = 2;
+    required uint64 length = 3;
+}
+message Failure {
+    required string code = 1;
+    required string message = 2;
+    optional bool retryable = 3;
+    optional int32 http_status = 4;
+    optional int64 retry_after_seconds = 5;
+    optional bool credential_scoped = 6;
+}
+// Use explicit presence to preserve null vs. empty lists, objects and bytes.
+message List { repeated Value values = 1; }
+message Record { repeated Field fields = 1; }
+message Field {
+    required string name = 1;
+    required Value value = 2;
+}
+message Value {
+    oneof kind {
+        bool null = 1;
+        bool boolean = 2;
+        sint64 integer = 3;
+        uint64 unsigned = 4;
+        double number = 5;
+        string text = 6;
+        SegmentRef segment = 7;
+        Record object = 8;
+        List list = 9;
+        bytes timestamp = 10;
+        Failure error = 11;
+    }
+}
+enum StreamMode { INLINE = 1; ASYNC = 2; }
+// The native method and frame kind determine the concrete record schema.
+message Message {
+    optional Record fields = 1;
+    optional bool reuse_body = 2;
+    optional StreamMode stream_mode = 3;
+    optional bool wait_for_activation = 4;
+}

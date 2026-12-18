@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"fmt"
+	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -58,6 +59,9 @@ type RegisteredPluginInfo = internalpluginhost.RegisteredPluginInfo
 
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
 type RegisteredPluginMenu = internalpluginhost.RegisteredPluginMenu
+
+// RegisteredPluginManagementRoute describes an active plugin-owned Management API route.
+type RegisteredPluginManagementRoute = internalpluginhost.RegisteredPluginManagementRoute
 
 // AuthProviderEntry describes user-facing display metadata for one OAuth login entry.
 type AuthProviderEntry = pluginapi.AuthProviderEntry
@@ -244,6 +248,49 @@ func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.Scheduler
 		return pluginapi.SchedulerPickResponse{}, false, nil
 	}
 	return h.inner.AdviseSessionBinding(ctx, req)
+}
+
+// AdviseSessionBindingWithOutcome asks active session-binding advisor plugins for a preferred
+// candidate ID and optionally returns a private single-use reporter for the originating advisor
+// when it opted into outcome notifications.
+func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerPickResponse{}, false, nil, nil
+	}
+	return h.inner.AdviseSessionBindingWithOutcome(ctx, req)
+}
+
+// HasSessionBindingRestorer reports whether any active non-scheduler plugin opts into
+// post-restart native explicit session binding restore and no full scheduler is active.
+func (h *Host) HasSessionBindingRestorer() bool {
+	return h != nil && h.inner != nil && h.inner.HasSessionBindingRestorer()
+}
+
+// LookupSessionBindingRestore asks active opted-in restorer plugins for a persisted
+// pre-restart candidate suggestion on an eligible explicit session miss.
+func (h *Host) LookupSessionBindingRestore(ctx context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, func(observedAt, expiresAt time.Time, crossAccount bool, stillValid func() bool), error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SessionBindingRestoreLookupResponse{}, false, nil, nil
+	}
+	return h.inner.LookupSessionBindingRestore(ctx, req)
+}
+
+// ObserveSessionBindingCommitted notifies active opted-in restorer plugins about a
+// confirmed, committed explicit session binding.
+func (h *Host) ObserveSessionBindingCommitted(event pluginapi.SessionBindingRestoreEvent, stillValid func() bool) {
+	if h == nil || h.inner == nil {
+		return
+	}
+	h.inner.ObserveSessionBindingCommitted(event, stillValid)
+}
+
+// ReleaseSessionBindingRestore notifies active opted-in restorer plugins that an explicit
+// session or credential release occurred so persisted hints are invalidated.
+func (h *Host) ReleaseSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreReleaseEvent) {
+	if h == nil || h.inner == nil {
+		return
+	}
+	h.inner.ReleaseSessionBindingRestore(ctx, event)
 }
 
 // SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
