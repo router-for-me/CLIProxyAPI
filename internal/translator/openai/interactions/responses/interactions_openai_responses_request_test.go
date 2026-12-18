@@ -880,6 +880,93 @@ func TestConvertOpenAIResponsesRequestToInteractions_AntigravityDoesNotFilterDev
 	}
 }
 
+func TestConvertOpenAIResponsesRequestToInteractions_NonDevinModelsPreserveToolsAndDescriptions(t *testing.T) {
+	const rawExecDesc = "Runs a command in a bash shell, returning output or a session ID for ongoing interaction."
+	const rawStdinDesc = "Writes characters to an existing unified exec session and returns recent output."
+	payload := []byte(`{
+		"tools": [
+			{
+				"type": "namespace",
+				"name": "mcp__codex_app",
+				"tools": [
+					{
+						"type": "function",
+						"name": "automation_update",
+						"description": "Recurring automations",
+						"parameters": {"type": "object"}
+					}
+				]
+			},
+			{
+				"type": "function",
+				"name": "exec_command",
+				"description": "` + rawExecDesc + `"
+			},
+			{
+				"type": "function",
+				"name": "write_stdin",
+				"description": "` + rawStdinDesc + `"
+			}
+		],
+		"tool_choice": {
+			"type": "function",
+			"name": "automation_update",
+			"namespace": "mcp__codex_app"
+		},
+		"input": "hello"
+	}`)
+
+	for _, model := range []string{"gemini-4-neon", "agy/gemini-4-neon", "gemini-3.5-flash"} {
+		t.Run(model, func(t *testing.T) {
+			out, err := ConvertOpenAIResponsesRequestToInteractions(model, payload, false)
+			if err != nil {
+				t.Fatalf("ConvertOpenAIResponsesRequestToInteractions(%q) error: %v", model, err)
+			}
+			descs := make(map[string]string)
+			ojson.GetBytesNoCopy(out, "tools").ForEach(func(_, tool ojson.Result) bool {
+				descs[tool.Get("name").String()] = tool.Get("description").String()
+				return true
+			})
+			if _, ok := descs["mcp__codex_app__automation_update"]; !ok {
+				t.Fatalf("model %q: expected mcp__codex_app__automation_update to be preserved. Output: %s", model, string(out))
+			}
+			if descs["exec_command"] != rawExecDesc {
+				t.Fatalf("model %q: exec_command description = %q, want %q", model, descs["exec_command"], rawExecDesc)
+			}
+			if descs["write_stdin"] != rawStdinDesc {
+				t.Fatalf("model %q: write_stdin description = %q, want %q", model, descs["write_stdin"], rawStdinDesc)
+			}
+			if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice.name").String(); got != "mcp__codex_app__automation_update" {
+				t.Fatalf("model %q: generation_config.tool_choice.name = %q, want mcp__codex_app__automation_update. Output: %s", model, got, string(out))
+			}
+		})
+	}
+
+	t.Run("replayDevin applies Devin tool rules even for unprefixed model", func(t *testing.T) {
+		out, err := convertOpenAIResponsesRequestToInteractions("swe-2", payload, false, true)
+		if err != nil {
+			t.Fatalf("convertOpenAIResponsesRequestToInteractions(replayDevin=true) error: %v", err)
+		}
+		descs := make(map[string]string)
+		ojson.GetBytesNoCopy(out, "tools").ForEach(func(_, tool ojson.Result) bool {
+			descs[tool.Get("name").String()] = tool.Get("description").String()
+			return true
+		})
+		if _, ok := descs["mcp__codex_app__automation_update"]; ok {
+			t.Fatalf("expected automation_update to be filtered when replayDevin=true. Output: %s", string(out))
+		}
+		if !strings.Contains(descs["exec_command"], "an session ID") {
+			t.Fatalf("expected exec_command description to be sanitized when replayDevin=true, got %q", descs["exec_command"])
+		}
+		if !strings.Contains(descs["write_stdin"], "to a existing") {
+			t.Fatalf("expected write_stdin description to be sanitized when replayDevin=true, got %q", descs["write_stdin"])
+		}
+		if tc := ojson.GetBytesNoCopy(out, "generation_config.tool_choice"); tc.Exists() {
+			t.Fatalf("expected generation_config.tool_choice to be omitted for filtered tool, got %s", tc.Raw)
+		}
+	})
+}
+
 func TestConvertOpenAIResponsesRequestKeepsDevinSealedReasoning(t *testing.T) {
 	raw := []byte(`{
 		"model":"swe-2",

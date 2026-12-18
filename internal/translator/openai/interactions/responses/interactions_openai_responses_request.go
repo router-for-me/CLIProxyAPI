@@ -141,7 +141,7 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	}
 	forAntigravity := isAntigravityModel(model)
 	devinModel := isDevinModel(model)
-	forDevin := devinModel || !forAntigravity
+	forDevin := devinModel || replayDevin
 	if input.Exists() {
 		setResponsesInputOnInteractionsDoc(outDoc, input, skipLeadingInput, preservedLeadingSteps, forAntigravity, replayDevin, devinModel, &drops)
 	}
