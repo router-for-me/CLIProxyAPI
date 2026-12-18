@@ -1123,6 +1123,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			metadataMu.Lock()
 			isInitialResponse := firstResponse
 			metadataMu.Unlock()
+			eventPrepared, eventReporter := current, reporter
+			eventCtx := responseCtx
 			if !isInitialResponse && (eventType == "error" || eventType == "response.failed") {
 				var credentialErr error
 				if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -1131,23 +1133,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					credentialErr = streamErr
 				}
 				var status interface{ StatusCode() int }
-				if errors.As(credentialErr, &status) && (status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden || status.StatusCode() == http.StatusTooManyRequests) {
-					// Account health is independent of which queued request failed.
-					// The conductor records the original classification without replaying
-					// this already-started stream on another credential.
-					observe(responseCtx)
-					reporter.PublishFailure(ctx, credentialErr)
-					chunk := frame(payload, current.nativeKeyUsage)
-					chunk.PairedTerminalError = true
-					if send(chunk) {
-						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
-					}
-					return
-				}
-			}
-			eventPrepared, eventReporter := current, reporter
-			eventCtx := responseCtx
-			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
+				credentialFailure := errors.As(credentialErr, &status) &&
+					(status.StatusCode() == http.StatusUnauthorized || status.StatusCode() == http.StatusForbidden || status.StatusCode() == http.StatusTooManyRequests)
 				failedID := ojson.GetBytesNoCopy(payload, "response.id").String()
 				if failedID == "" {
 					failedID = ojson.GetBytesNoCopy(payload, "response_id").String()
@@ -1159,18 +1146,32 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				currentFailure := failedID != "" && failedID == responseID
 				ambiguous := failedID == "" && ((len(pending) > 0 && responseActive) || len(unacknowledgedSteers) > 0)
 				if len(pending) > 0 && !currentFailure && !ambiguous {
-					eventPrepared, pending = pending[0], pending[1:]
+					eventPrepared = pending[0]
 					eventCtx = turnUsageContext(ctx, eventPrepared.nativeKeyUsage)
 					eventReporter = helps.NewExecutorUsageReporter(turnUsageContext(followupCtx, eventPrepared.nativeKeyUsage), e, req.Model, auth)
 					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
 					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
-					terminalDeliveryPending = true
-				} else if !ambiguous {
+					if !credentialFailure {
+						pending = pending[1:]
+						terminalDeliveryPending = true
+					}
+				} else if !ambiguous && !credentialFailure {
 					responseActive = false
 					automaticActive = false
 					terminalDeliveryPending = true
 				}
 				metadataMu.Unlock()
+				if credentialFailure {
+					// Preserve account cooldown and stop the socket even when the frame has no clear owner.
+					observe(eventCtx)
+					eventReporter.PublishFailure(eventCtx, credentialErr)
+					chunk := frame(payload, eventPrepared.nativeKeyUsage)
+					chunk.PairedTerminalError = true
+					if send(chunk) {
+						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
+					}
+					return
+				}
 				wakeWriter()
 				if ambiguous {
 					observe(responseCtx)
