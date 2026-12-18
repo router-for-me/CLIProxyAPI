@@ -393,6 +393,88 @@ func TestConvertInteractionsResponseToClaude_IncompleteMaxTokens(t *testing.T) {
 	}
 }
 
+func TestConvertInteractionsResponseToClaude_StopReasons(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       string
+		finishReason string
+		withToolCall bool
+		want         string
+	}{
+		{name: "incomplete content_filter maps to refusal", status: "incomplete", finishReason: "content_filter", want: "refusal"},
+		{name: "safety uppercase with whitespace maps to refusal", status: "completed", finishReason: " SAFETY ", want: "refusal"},
+		{name: "image_prohibited_content maps to refusal", status: "incomplete", finishReason: "image_prohibited_content", want: "refusal"},
+		{name: "refusal overrides tool call", status: "incomplete", finishReason: "content_filter", withToolCall: true, want: "refusal"},
+		{name: "max_output_tokens overrides tool call", status: "incomplete", finishReason: "max_output_tokens", withToolCall: true, want: "max_tokens"},
+		{name: "incomplete without finish_reason maps to max_tokens", status: "incomplete", want: "max_tokens"},
+		{name: "normal tool call maps to tool_use", status: "requires_action", withToolCall: true, want: "tool_use"},
+		{name: "normal completion maps to end_turn", status: "completed", want: "end_turn"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stepsJSON := `[{"type":"model_output","content":[{"type":"text","text":"hello"}]}]`
+			if tt.withToolCall {
+				stepsJSON = `[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":{"q":"x"}}]`
+			}
+			metaDoc := ojson.NewDocString(`{"id":"i1","model":"gemini-4-neon","usage":{"total_input_tokens":3,"total_output_tokens":4}}`)
+			if tt.status != "" {
+				_ = metaDoc.Set("status", tt.status)
+			}
+			if tt.finishReason != "" {
+				_ = metaDoc.Set("finish_reason", tt.finishReason)
+			}
+			nonStreamDoc := ojson.NewDoc(metaDoc.Bytes())
+			_ = nonStreamDoc.SetRaw("steps", stepsJSON)
+
+			nonStreamOut := ConvertInteractionsResponseToClaudeNonStream(context.Background(), "gemini-4-neon", nil, nil, nonStreamDoc.Bytes(), nil)
+			if got := ojson.GetBytesNoCopy(nonStreamOut, "stop_reason").String(); got != tt.want {
+				t.Fatalf("non-stream stop_reason = %q, want %q. Output: %s", got, tt.want, string(nonStreamOut))
+			}
+
+			var param any
+			var outStream [][]byte
+			chunks := [][]byte{
+				[]byte(`data: {"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-neon"}}`),
+			}
+			if tt.withToolCall {
+				chunks = append(chunks,
+					[]byte(`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":{"q":"x"}}}`),
+					[]byte(`data: {"event_type":"step.stop","index":0}`),
+				)
+			} else {
+				chunks = append(chunks,
+					[]byte(`data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}`),
+					[]byte(`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hello"}}`),
+					[]byte(`data: {"event_type":"step.stop","index":0}`),
+				)
+			}
+			completedDoc := ojson.NewDocString(`{"event_type":"interaction.completed"}`)
+			_ = completedDoc.SetRawBytes("interaction", metaDoc.Bytes())
+			chunks = append(chunks, append([]byte("data: "), completedDoc.Bytes()...), []byte("data: [DONE]"))
+			for _, chunk := range chunks {
+				outStream = append(outStream, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, chunk, &param)...)
+			}
+			deltaCount, stopCount := 0, 0
+			for _, frame := range outStream {
+				if bytes.Contains(frame, []byte("event: message_delta")) {
+					deltaCount++
+				}
+				if bytes.Contains(frame, []byte("event: message_stop")) {
+					stopCount++
+				}
+			}
+			if deltaCount != 1 || stopCount != 1 {
+				t.Fatalf("message_delta=%d, message_stop=%d, want 1 and 1", deltaCount, stopCount)
+			}
+			msgDelta := findClaudeEventPayload(outStream, "message_delta")
+			if got := ojson.GetBytesNoCopy(msgDelta, "delta.stop_reason").String(); got != tt.want {
+				t.Fatalf("stream delta.stop_reason = %q, want %q. Payload: %s", got, tt.want, string(msgDelta))
+			}
+		})
+	}
+}
+
 func findClaudeEventPayload(events [][]byte, eventName string) []byte {
 	prefix := []byte("data:")
 	for _, event := range events {

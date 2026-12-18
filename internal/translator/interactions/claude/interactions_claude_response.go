@@ -129,14 +129,7 @@ func ConvertInteractionsResponseToClaudeNonStream(_ context.Context, modelName s
 	if len(contentBlocks) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "content", contentBlocks)
 	}
-	if sawToolCall {
-		_ = outDoc.Set("stop_reason", "tool_use")
-	}
-	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
-	finishReason := firstNonEmpty(interaction.Get("finish_reason").String(), root.Get("finish_reason").String())
-	if status == "incomplete" || finishReason == "length" || finishReason == "max_tokens" {
-		_ = outDoc.Set("stop_reason", "max_tokens")
-	}
+	_ = outDoc.Set("stop_reason", resolveInteractionsClaudeStopReason(root, interaction, sawToolCall))
 	setClaudeUsageFromInteractionsDoc(outDoc, "usage", translatorcommon.InteractionsUsage(root))
 	return outDoc.Bytes()
 }
@@ -511,19 +504,36 @@ func appendClaudeMessageDelta(out [][]byte, root ojson.Result, st *interactionsT
 	out = appendClaudeCompletedSteps(out, root, st)
 	out = appendClaudeContentBlockStop(out, st)
 	payloadDoc := ojson.NewDocString(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
-	if st.SawToolCall {
-		_ = payloadDoc.Set("delta.stop_reason", "tool_use")
-	}
 	interaction := root.Get("interaction")
-	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
-	finishReason := firstNonEmpty(interaction.Get("finish_reason").String(), root.Get("finish_reason").String())
-	if status == "incomplete" || finishReason == "length" || finishReason == "max_tokens" {
-		_ = payloadDoc.Set("delta.stop_reason", "max_tokens")
-	}
+	_ = payloadDoc.Set("delta.stop_reason", resolveInteractionsClaudeStopReason(root, interaction, st.SawToolCall))
 	setClaudeUsageFromInteractionsDoc(payloadDoc, "usage", translatorcommon.InteractionsUsage(root))
 	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "message_delta", payloadDoc.Bytes(), 3))
 	st.Completed = true
 	return out
+}
+
+func resolveInteractionsClaudeStopReason(root, interaction ojson.Result, sawToolCall bool) string {
+	finishReason := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		interaction.Get("finish_reason").String(),
+		root.Get("finish_reason").String(),
+	)))
+	switch finishReason {
+	case "content_filter", "safety", "recitation", "prohibited_content", "spii", "blocklist", "image_safety", "image_prohibited_content", "malformed_response", "refusal":
+		return "refusal"
+	case "length", "max_tokens", "max_output_tokens":
+		return "max_tokens"
+	}
+	status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		interaction.Get("status").String(),
+		root.Get("status").String(),
+	)))
+	if status == "incomplete" {
+		return "max_tokens"
+	}
+	if sawToolCall {
+		return "tool_use"
+	}
+	return "end_turn"
 }
 
 func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
