@@ -626,55 +626,122 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	return stripTrailingOpenAIResponsesModelPrefill(result), drops.Err()
 }
 
+var geminiImageStaticChannels = []string{
+	"gemini",
+	"vertex",
+	"aistudio",
+	"antigravity",
+	"gemini-cli",
+}
+
+func isGeminiImageCapableModelInfo(info *registry.ModelInfo) bool {
+	if info == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(info.Type)) {
+	case "gemini", "vertex", "aistudio", "antigravity", "gemini-cli":
+	default:
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "imagen-") {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.MetadataModelID)), "imagen-") {
+		return false
+	}
+	hasImageOut := false
+	for _, mod := range info.SupportedOutputModalities {
+		if strings.EqualFold(strings.TrimSpace(mod), "image") {
+			hasImageOut = true
+			break
+		}
+	}
+	if !hasImageOut {
+		return false
+	}
+	if len(info.SupportedGenerationMethods) > 0 {
+		supportsGC := false
+		for _, m := range info.SupportedGenerationMethods {
+			if strings.EqualFold(strings.TrimSpace(m), "generateContent") {
+				supportsGC = true
+				break
+			}
+		}
+		if !supportsGC {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupGeminiImageStaticModel(modelID string) bool {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return false
+	}
+	parsed := strings.TrimSpace(thinking.ParseSuffix(modelID).ModelName)
+	if parsed == "" {
+		parsed = modelID
+	}
+	for _, channel := range geminiImageStaticChannels {
+		if isGeminiImageCapableModelInfo(registry.LookupStaticModelInfoByChannel(parsed, channel)) {
+			return true
+		}
+	}
+	return false
+}
+
 // ModelSupportsImageGeneration reports whether modelID supports native Gemini
-// generateContent image output according to the registry/static catalog.
+// generateContent image output according to Gemini-scoped registry entries or static catalog.
 func ModelSupportsImageGeneration(modelID string) bool {
 	trimmed := strings.TrimSpace(modelID)
 	if trimmed == "" {
 		return false
 	}
-	base := thinking.ParseSuffix(trimmed).ModelName
+	base := strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)
 	plain := base
 	if idx := strings.LastIndex(plain, "/"); idx >= 0 {
 		plain = plain[idx+1:]
 	}
 	plain = strings.TrimPrefix(strings.TrimSpace(plain), "models/")
-	candidates := []string{trimmed, base, plain}
-	for _, cand := range candidates {
-		cand = strings.TrimSpace(cand)
+	plainBase := strings.TrimSpace(thinking.ParseSuffix(plain).ModelName)
+	rawCandidates := []string{trimmed, base, plain, plainBase}
+	candidates := make([]string, 0, len(rawCandidates))
+	for _, cand := range rawCandidates {
 		if cand == "" {
 			continue
 		}
-		info := registry.LookupModelInfo(cand)
-		if info == nil {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "imagen-") {
-			return false
-		}
-		hasImageOut := false
-		for _, mod := range info.SupportedOutputModalities {
-			if strings.EqualFold(strings.TrimSpace(mod), "image") {
-				hasImageOut = true
+		duplicate := false
+		for _, existing := range candidates {
+			if existing == cand {
+				duplicate = true
 				break
 			}
 		}
-		if !hasImageOut {
-			return false
+		if !duplicate {
+			candidates = append(candidates, cand)
 		}
-		if len(info.SupportedGenerationMethods) > 0 {
-			supportsGC := false
-			for _, m := range info.SupportedGenerationMethods {
-				if strings.EqualFold(strings.TrimSpace(m), "generateContent") {
-					supportsGC = true
-					break
+	}
+
+	modelRegistry := registry.GetGlobalRegistry()
+	for _, cand := range candidates {
+		for _, provider := range modelRegistry.GetModelProviders(cand) {
+			info := modelRegistry.GetModelInfo(cand, provider)
+			if isGeminiImageCapableModelInfo(info) {
+				return true
+			}
+			if info != nil && len(info.SupportedOutputModalities) == 0 && strings.TrimSpace(info.MetadataModelID) != "" {
+				switch strings.ToLower(strings.TrimSpace(info.Type)) {
+				case "gemini", "vertex", "aistudio", "antigravity", "gemini-cli":
+					if lookupGeminiImageStaticModel(info.MetadataModelID) {
+						return true
+					}
 				}
 			}
-			if !supportsGC {
-				return false
-			}
 		}
-		return true
+		if lookupGeminiImageStaticModel(cand) {
+			return true
+		}
 	}
 	return false
 }
