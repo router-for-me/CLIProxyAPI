@@ -87,7 +87,8 @@ func IsInteractionsTokenEvent(payload []byte) bool {
 		case "thought_signature":
 			return false
 		default:
-			return interactionsContentHasSubstantivePayload(delta.Get("content"))
+			return interactionsContentHasSubstantivePayload(delta) ||
+				interactionsContentHasSubstantivePayload(delta.Get("content"))
 		}
 	case "step.start", "step.stop":
 		return interactionsStepHasSubstantivePayload(root.Get("step"))
