@@ -27,7 +27,10 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 	}
 	modelRegistry := registry.GetGlobalRegistry()
 	response := codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
-	available := h != nil && h.BaseAPIHandler != nil && h.AuthManager.HasCodexUltrafast()
+	var available func(string) bool
+	if h != nil && h.BaseAPIHandler != nil {
+		available = h.AuthManager.HasCodexUltrafast
+	}
 	codexmodels.ApplyUltrafastAvailability(response, available)
 	return response
 }

@@ -28,7 +28,7 @@ func TestUltrafastCatalogAvailability(t *testing.T) {
 			wantService := available && hasUltrafast()
 			wantSpeed := available && slices.Contains(speeds, "ultrafast")
 			wantFast := slices.Contains(speeds, "fast")
-			ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, available)
+			ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, func(string) bool { return available })
 			if got := hasUltrafast(); got != wantService {
 				t.Errorf("%s: service_tiers contains ultrafast = %v, want %v", slug, got, wantService)
 			}
@@ -42,7 +42,7 @@ func TestUltrafastCatalogAvailability(t *testing.T) {
 
 func TestUltrafastCatalogPreservesMissingServiceTiers(t *testing.T) {
 	model := map[string]any{"additional_speed_tiers": []any{"fast", "ultrafast"}}
-	ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, false)
+	ApplyUltrafastAvailability(map[string]any{"models": []map[string]any{model}}, nil)
 	if _, ok := model["service_tiers"]; ok {
 		t.Error("filter added a missing service_tiers field")
 	}

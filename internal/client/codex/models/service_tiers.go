@@ -3,12 +3,13 @@ package models
 import "slices"
 
 // ApplyUltrafastAvailability updates the catalog for eligible Codex models.
-func ApplyUltrafastAvailability(response map[string]any, available bool) {
-	if available {
-		return
-	}
+func ApplyUltrafastAvailability(response map[string]any, available func(string) bool) {
 	models, _ := response["models"].([]map[string]any)
 	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		if available != nil && available(slug) {
+			continue
+		}
 		if tiers, ok := model["service_tiers"].([]any); ok {
 			filtered := make([]any, 0, len(tiers))
 			for _, raw := range tiers {

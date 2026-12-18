@@ -20,11 +20,12 @@ func TestHasCodexUltrafastIsConservativeInHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.HasCodexUltrafast() {
+	registerSchedulerModels(t, "codex", "home-model", "promax-home-check")
+	if !m.HasCodexUltrafast("home-model") {
 		t.Fatal("local ProMax not detected")
 	}
 	m.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
-	if m.HasCodexUltrafast() {
+	if m.HasCodexUltrafast("home-model") {
 		t.Fatal("Home must not advertise without remote evidence")
 	}
 }
@@ -267,5 +268,47 @@ func TestUltrafastImageGenerationFallback(t *testing.T) {
 		} else if !isRequestScopedError(err) || statusCodeFromError(err) != http.StatusNotFound {
 			t.Fatalf("expected request-scoped 404 when all credentials disable images, got %v", err)
 		}
+	}
+}
+
+func TestUltrafastQuotaBindingAfterRecovery(t *testing.T) {
+	for _, path := range []string{"single", "mixed"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := WithSkipPersist(context.Background())
+			model := "ultrafast-" + uuid.NewString()
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{RebindOn: SessionAffinityRebindOnQuota})
+			t.Cleanup(selector.Stop)
+			m := NewManager(nil, selector, nil)
+			m.RegisterExecutor(&schedulerTestExecutor{provider: "codex"})
+			for plan, priority := range map[string]string{"pro": "10", "promax": "0"} {
+				a := &Auth{ID: model + plan, Provider: "codex", Status: StatusActive, Attributes: map[string]string{"plan_type": plan, "auth_kind": "oauth", "priority": priority}}
+				if _, err := m.Register(ctx, a); err != nil {
+					t.Fatal(err)
+				}
+				registerSchedulerModels(t, "codex", model, a.ID)
+			}
+			pick := func(tier, want string) {
+				t.Helper()
+				opts := core.Options{Headers: http.Header{"Session-Id": {"quota-session"}}, Metadata: map[string]any{core.ServiceTierMetadataKey: tier}}
+				var got *Auth
+				var err error
+				if path == "single" {
+					got, _, err = m.pickNext(ctx, "codex", model, opts, nil)
+				} else {
+					got, _, _, err = m.pickNextMixed(ctx, []string{"codex"}, model, opts, nil)
+				}
+				if err != nil || got == nil {
+					t.Fatalf("%s pick failed: %v", tier, err)
+				}
+				if got.ID != model+want {
+					t.Fatalf("%s pick = %s, want %s", tier, got.ID, model+want)
+				}
+			}
+			pick("priority", "pro")
+			m.MarkResult(ctx, Result{AuthID: model + "pro", Provider: "codex", Model: model, Error: &Error{HTTPStatus: http.StatusBadGateway}})
+			pick("ultrafast", "promax")
+			m.MarkResult(ctx, Result{AuthID: model + "pro", Provider: "codex", Model: model, Success: true})
+			pick("priority", "pro")
+		})
 	}
 }

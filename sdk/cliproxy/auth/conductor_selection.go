@@ -226,10 +226,15 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 }
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
+	return e.matchesPreference(auth) && e.meetsRequirements(auth, model)
+}
+
+func (e authSelectionEligibility) matchesPreference(auth *Auth) bool {
+	return !e.preferCodexUltrafast || auth.SupportsCodexUltrafast()
+}
+
+func (e authSelectionEligibility) meetsRequirements(auth *Auth, model string) bool {
 	if auth == nil {
-		return false
-	}
-	if e.preferCodexUltrafast && !auth.SupportsCodexUltrafast() {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
@@ -2736,13 +2741,20 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(candidate, model) {
+		if !eligibility.meetsRequirements(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
 			}
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		// Classify retained bindings before narrowing the pool to the preferred tier.
+		if trackTransientAffinity && (pinnedAuthID == "" || candidate.ID == pinnedAuthID) {
+			affinityCandidates = append(affinityCandidates, candidate)
+		}
+		if !eligibility.matchesPreference(candidate) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -2752,9 +2764,6 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
-		}
-		if trackTransientAffinity {
-			affinityCandidates = append(affinityCandidates, candidate)
 		}
 		if used {
 			continue
@@ -3269,13 +3278,20 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if _, ok := m.executorLocked(providerKey); !ok {
 			continue
 		}
-		if !eligibility.allows(candidate, model) {
+		if !eligibility.meetsRequirements(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
 			}
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		// Classify retained bindings before narrowing the pool to the preferred tier.
+		if trackTransientAffinity && (pinnedAuthID == "" || candidate.ID == pinnedAuthID) {
+			affinityCandidates = append(affinityCandidates, candidate)
+		}
+		if !eligibility.matchesPreference(candidate) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -3285,9 +3301,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
-		}
-		if trackTransientAffinity {
-			affinityCandidates = append(affinityCandidates, candidate)
 		}
 		if used {
 			continue
