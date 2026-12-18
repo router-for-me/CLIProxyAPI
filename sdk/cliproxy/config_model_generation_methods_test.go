@@ -37,15 +37,18 @@ func TestBuildGeminiConfigModelsKeepsNativeGenerationMethods(t *testing.T) {
 	}
 }
 
-func TestBuildGeminiConfigModelsKeepsChatMethodsUnchanged(t *testing.T) {
+// TestBuildGeminiConfigModelsKeepsChatMethods guards single-model Gemini responses:
+// GeminiGetHandler serves the registry map without the list endpoint's generateContent
+// fallback, so configured chat models must retain the static catalog methods.
+func TestBuildGeminiConfigModelsKeepsChatMethods(t *testing.T) {
 	models := buildGeminiConfigModels(&config.GeminiKey{Models: []config.GeminiModel{
 		{Name: "gemini-2.5-pro"},
 		{Name: "gemini-2.5-pro", Alias: "gemini-custom-alias"},
 	}})
+	want := []string{"generateContent", "countTokens", "createCachedContent", "batchGenerateContent"}
 	for _, info := range models {
-		if len(info.SupportedGenerationMethods) != 0 {
-			t.Errorf("%s supportedGenerationMethods = %v, want none so chat entries keep the default surface",
-				info.ID, info.SupportedGenerationMethods)
+		if !reflect.DeepEqual(info.SupportedGenerationMethods, want) {
+			t.Errorf("%s supportedGenerationMethods = %v, want %v", info.ID, info.SupportedGenerationMethods, want)
 		}
 	}
 }

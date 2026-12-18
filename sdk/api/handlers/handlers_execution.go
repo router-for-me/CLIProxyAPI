@@ -78,6 +78,9 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 			explicitProvider := strings.TrimSpace(execOptions.ForcedProvider) != "" || strings.TrimSpace(routeDecision.Provider) != ""
 			providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
 		}
+		if errMsg == nil {
+			providers, errMsg = filterExecutionProvidersForGeminiAction(execOptions.Action, providers)
+		}
 	}
 	if errMsg != nil {
 		return nil, nil, errMsg

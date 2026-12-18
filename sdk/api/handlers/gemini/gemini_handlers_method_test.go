@@ -17,6 +17,44 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+// TestGeminiGetHandlerDefaultsMissingGenerationMethodsToGenerateContent guards the single-model
+// lookup: unlike the list endpoint, GeminiGetHandler returns the registry entry directly,
+// so a configured chat model without declared generation methods must still advertise the
+// default generateContent surface.
+func TestGeminiGetHandlerDefaultsMissingGenerationMethodsToGenerateContent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const clientID = "gemini-get-handler-chat-model-test"
+	registryRef := registry.GetGlobalRegistry()
+	registryRef.RegisterClient(clientID, "gemini", []*registry.ModelInfo{{
+		ID:   "gemini-configured-chat",
+		Name: "models/gemini-configured-chat",
+	}})
+	t.Cleanup(func() {
+		registryRef.UnregisterClient(clientID)
+	})
+
+	h := NewGeminiAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	router := gin.New()
+	router.GET("/v1beta/models/*action", h.GeminiGetHandler)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/models/gemini-configured-chat", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var response struct {
+		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+	}
+	if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &response); errUnmarshal != nil {
+		t.Fatalf("decode response: %v", errUnmarshal)
+	}
+	if len(response.SupportedGenerationMethods) != 1 || response.SupportedGenerationMethods[0] != "generateContent" {
+		t.Fatalf("supportedGenerationMethods = %v, want [generateContent]", response.SupportedGenerationMethods)
+	}
+}
+
 func TestGeminiHandlerUnsupportedMethodReturnsError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

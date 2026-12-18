@@ -184,6 +184,30 @@ func providerHasOpenAIImageModelInfo(provider, normalizedModel, originalRequeste
 	return false
 }
 
+// filterExecutionProvidersForGeminiAction keeps only providers that dispatch native
+// Gemini actions (embeddings and Decisions). Built-in providers such as OpenAI-compatible
+// endpoints would otherwise translate the native payload as chat and post an empty
+// /chat/completions request, so reject the route instead of degrading silently.
+func filterExecutionProvidersForGeminiAction(action string, providers []string) ([]string, *interfaces.ErrorMessage) {
+	if strings.TrimSpace(action) == "" || len(providers) == 0 {
+		return providers, nil
+	}
+	filtered := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "gemini", "gemini-interactions", "aistudio", "home":
+			filtered = append(filtered, provider)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error:      fmt.Errorf("native gemini action %q is not supported by the selected provider", strings.TrimSpace(action)),
+		}
+	}
+	return filtered, nil
+}
+
 func supportsNativeInteractionsEntryProtocol(entryProtocol string) bool {
 	switch entryProtocol {
 	case Interactions, OpenAI, OpenaiResponse, Claude, Gemini:

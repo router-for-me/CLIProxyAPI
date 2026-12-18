@@ -50,6 +50,9 @@ type ProtocolExecutionRequest struct {
 	Query              url.Values
 	Alt                string
 	Path               string
+	// Action carries a native Gemini model action (for example embedContent or
+	// decisions) so route-level callers keep the native execution path.
+	Action string
 }
 
 // ModelExecutionRequest describes an internal model execution request.
@@ -210,6 +213,7 @@ func (h *BaseAPIHandler) ExecuteProtocolWithAuthManager(ctx context.Context, req
 		ForcedProvider:     req.ForcedProvider,
 		AuthSelectionModel: req.AuthSelectionModel,
 		Path:               strings.TrimSpace(req.Path),
+		Action:             strings.TrimSpace(req.Action),
 	})
 	if errMsg != nil {
 		return ModelExecutionResponse{}, errMsg

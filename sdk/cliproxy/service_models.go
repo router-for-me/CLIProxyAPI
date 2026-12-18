@@ -854,11 +854,16 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 			if len(info.SupportedOutputModalities) == 0 && len(staticInfo.SupportedOutputModalities) > 0 {
 				info.SupportedOutputModalities = append([]string(nil), staticInfo.SupportedOutputModalities...)
 			}
-			// Configured chat entries must stay advertised as generateContent only, while
-			// native catalog entries (embeddings, decisions) keep declaring their real
-			// actions; otherwise the catalog misreports them.
+			// Native catalog entries (embeddings, decisions) keep declaring their real
+			// actions; otherwise the catalog misreports them. Chat entries keep the
+			// static methods where the catalog declares them, because single-model
+			// responses serve the registry map without the list endpoint's chat
+			// fallback; entries the catalog leaves empty stay empty for the same
+			// generateContent default.
 			if methods := registry.NativeModelGenerationMethods(staticInfo.SupportedGenerationMethods); len(methods) > 0 {
 				info.SupportedGenerationMethods = methods
+			} else if len(staticInfo.SupportedGenerationMethods) > 0 {
+				info.SupportedGenerationMethods = append([]string(nil), staticInfo.SupportedGenerationMethods...)
 			}
 		}
 		out = append(out, info)

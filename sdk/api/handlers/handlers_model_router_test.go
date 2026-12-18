@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -645,6 +646,41 @@ func TestHandlerModelRouterProviderRouteUsesAuthManager(t *testing.T) {
 	}
 	if host.lastPluginID != "" {
 		t.Fatalf("plugin executor path was used (plugin id = %q); want provider path via AuthManager", host.lastPluginID)
+	}
+}
+
+// TestHandlerModelRouterRejectsNativeActionToNonGeminiProvider guards the router path:
+// when a model-router rule targets a built-in provider that cannot dispatch native Gemini
+// actions (for example openai-compatible), the native payload must be rejected before it
+// reaches that provider's chat translation.
+func TestHandlerModelRouterRejectsNativeActionToNonGeminiProvider(t *testing.T) {
+	host := &handlerDirectExecutorRouteHost{}
+	host.hasRouters = true
+	host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider, Target: "openai-compatible-other"}, true
+	}
+	executor := &modelExecutionCaptureExecutor{provider: "openai-compatible-other"}
+	handler := newModelExecutionHandler(t, "gemini-embedding-001", executor, &sdkconfig.SDKConfig{})
+	handler.SetModelRouterHost(host)
+
+	resp, errMsg := handler.ExecuteModel(t.Context(), ModelExecutionRequest{
+		EntryProtocol: "gemini",
+		ExitProtocol:  "gemini",
+		Model:         "gemini-embedding-001",
+		Body:          []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+		Action:        helps.GeminiEmbedContentAction,
+	})
+	if errMsg == nil {
+		t.Fatalf("ExecuteModel() = %+v, want native action rejected for non-Gemini routed provider", resp)
+	}
+	if errMsg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; error=%v", errMsg.StatusCode, http.StatusBadRequest, errMsg.Error)
+	}
+	if !host.called {
+		t.Fatal("model router was not consulted")
+	}
+	if gotReq, _ := executor.captured(); gotReq.Model != "" {
+		t.Fatalf("executor request = %+v, want no execution", gotReq)
 	}
 }
 

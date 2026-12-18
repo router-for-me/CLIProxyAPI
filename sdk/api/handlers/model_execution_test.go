@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -1787,6 +1788,72 @@ func TestExecuteGeminiActionWithAuthManagerCarriesActionInRequestMetadata(t *tes
 				t.Fatalf("opts.Metadata[action] = %#v, want %q", gotOpts.Metadata[coreexecutor.RequestActionMetadataKey], action)
 			}
 		})
+	}
+}
+
+// TestExecuteGeminiActionRejectsNonGeminiProvider guards native payload routing: a native
+// embedding or Decisions action routed to a built-in provider that lacks native dispatch
+// (for example an OpenAI-compatible endpoint) must be rejected before chat translation,
+// otherwise the upstream would receive an empty /chat/completions request.
+func TestExecuteGeminiActionRejectsNonGeminiProvider(t *testing.T) {
+	const model = "gemini-embedding-001"
+	for _, tc := range []struct {
+		name     string
+		provider string
+		action   string
+	}{
+		{name: "embedContent to claude", provider: "claude", action: helps.GeminiEmbedContentAction},
+		{name: "batchEmbedContents to codex", provider: "codex", action: helps.GeminiBatchEmbedContentsAction},
+		{name: "decisions to claude", provider: "claude", action: helps.GeminiDecisionsAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			executor := &modelExecutionCaptureExecutor{
+				provider: tc.provider,
+				execute: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+					called = true
+					return coreexecutor.Response{}, nil
+				},
+			}
+			handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+			_, _, errMsg := handler.ExecuteGeminiActionWithAuthManager(t.Context(), "gemini", model, tc.action, []byte(`{"content":{"parts":[{"text":"hi"}]}}`), "")
+			if errMsg == nil {
+				t.Fatal("ExecuteGeminiActionWithAuthManager() error = nil, want non-Gemini provider rejected")
+			}
+			if errMsg.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d; error=%v", errMsg.StatusCode, http.StatusBadRequest, errMsg.Error)
+			}
+			if called {
+				t.Fatal("executor executed, want non-Gemini provider rejected before dispatch")
+			}
+		})
+	}
+}
+
+func TestExecuteGeminiActionForcedNonGeminiProviderIsRejected(t *testing.T) {
+	const model = "gemini-embedding-001"
+	called := false
+	executor := &modelExecutionCaptureExecutor{
+		provider: "gemini",
+		execute: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+			called = true
+			return coreexecutor.Response{}, nil
+		},
+	}
+	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+	resp, errMsg := handler.ExecuteProtocolWithAuthManager(t.Context(), ProtocolExecutionRequest{
+		EntryProtocol:  "gemini",
+		ExitProtocol:   "gemini",
+		ForcedProvider: "openai-compatible-other",
+		Model:          model,
+		Body:           []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+		Action:         helps.GeminiEmbedContentAction,
+	})
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("ExecuteProtocolWithAuthManager() = (%+v, %+v), want 400 for forced non-Gemini provider", resp, errMsg)
+	}
+	if called {
+		t.Fatal("executor executed, want forced non-Gemini provider rejected before dispatch")
 	}
 }
 

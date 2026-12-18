@@ -121,6 +121,17 @@ func (h *GeminiAPIHandler) GeminiGetHandler(c *gin.Context) {
 		if name, ok := targetModel["name"].(string); ok && name != "" && !strings.HasPrefix(name, "models/") {
 			targetModel["name"] = "models/" + name
 		}
+		// Single-model responses return a copy of the registry entry, so they need the
+		// same generateContent fallback as the list endpoint for chat entries that
+		// declare no generation methods.
+		if _, ok := targetModel["supportedGenerationMethods"]; !ok {
+			normalized := make(map[string]any, len(targetModel)+1)
+			for k, v := range targetModel {
+				normalized[k] = v
+			}
+			normalized["supportedGenerationMethods"] = []string{"generateContent"}
+			targetModel = normalized
+		}
 		c.JSON(http.StatusOK, targetModel)
 		return
 	}
