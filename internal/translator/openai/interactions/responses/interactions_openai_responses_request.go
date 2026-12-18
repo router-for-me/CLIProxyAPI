@@ -2,6 +2,7 @@ package responses
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -145,10 +146,15 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 	if input.Exists() {
 		setResponsesInputOnInteractionsDoc(outDoc, input, skipLeadingInput, preservedLeadingSteps, forAntigravity, replayDevin, devinModel, &drops)
 	}
-	appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
+	winners := appendResponsesToolsToInteractionsDoc(outDoc, root, forAntigravity, forDevin)
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		winners := util.CollectResponsesToolWinners(root)
+		hasDeclaredTools := len(winners) > 0 || (root.Get("tools").IsArray() && len(root.Get("tools").Array()) > 0)
 		if parsed, ok := translatorcommon.ParseOpenAIToolChoiceToInteractionsWithOutcome(toolChoice, func(toolType, ns, name string) (string, translatorcommon.ToolChoiceTransformOutcome) {
+			// appendResponsesToolsToInteractionsDoc only declares function/custom tools;
+			// reject hosted-tool selectors rather than emitting undeclared tool references.
+			if toolType != "" && toolType != "function" && toolType != "custom" && toolType != "tool" {
+				return "", translatorcommon.ToolChoiceReject
+			}
 			localName := name
 			qualified := name
 			if ns != "" && name != "" {
@@ -157,7 +163,7 @@ func convertOpenAIResponsesRequestToInteractions(modelName string, inputRawJSON 
 			if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(ns, localName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", qualified)) {
 				return "", translatorcommon.ToolChoiceOmit
 			}
-			if len(winners) > 0 {
+			if hasDeclaredTools {
 				winner, exists := winners[qualified]
 				if !exists {
 					return "", translatorcommon.ToolChoiceReject
@@ -256,10 +262,19 @@ func ConvertInteractionsRequestToOpenAIResponses(modelName string, inputRawJSON 
 	if input := root.Get("input"); input.Exists() {
 		setInteractionsInputOnResponsesDoc(outDoc, input, forAntigravity)
 	}
-	appendInteractionsToolsToResponsesDoc(outDoc, root.Get("tools"), forAntigravity)
+	emittedTools := appendInteractionsToolsToResponsesDoc(outDoc, root.Get("tools"), forAntigravity)
 	if parsed, ok := translatorcommon.ParseInteractionsToolChoice(translatorcommon.FindInteractionsToolChoice(root)); ok {
 		if forAntigravity {
 			parsed = parsed.MapAllowedTools(translatorcommon.AntigravityUpstreamToolNameToClient)
+		}
+		hasInputTools := root.Get("tools").IsArray() && len(root.Get("tools").Array()) > 0
+		if parsed.HasWhitelist && hasInputTools {
+			parsed = parsed.MapAllowedTools(func(name string) string {
+				if _, ok := emittedTools[name]; ok {
+					return name
+				}
+				return ""
+			})
 		}
 		translatorcommon.SetOpenAIResponsesToolChoiceDoc(outDoc, parsed)
 	}
@@ -820,7 +835,7 @@ func responsesToolOutputHasContentParts(arr ojson.Result) bool {
 			return true
 		}
 		switch part.Get("type").String() {
-		case "input_text", "output_text", "input_image", "output_image", "input_file", "input_audio":
+		case "input_text", "output_text", "input_image", "input_file", "input_audio":
 			found = true
 			return false
 		}
@@ -842,14 +857,21 @@ func responsesToolOutputStringField(value ojson.Result) string {
 	return strings.TrimSpace(value.String())
 }
 
+// responsesToolOutputUnconvertibleFallback produces a compact placeholder
+// without serializing raw Base64 media payloads as plain text.
+func responsesToolOutputUnconvertibleFallback(partType string, part ojson.Result) []byte {
+	if fileID := responsesToolOutputStringField(part.Get("file_id")); fileID != "" {
+		return responsesToolOutputTextBlock(fmt.Sprintf("[%s: file_id=%s]", partType, fileID))
+	}
+	return responsesToolOutputTextBlock(fmt.Sprintf("[unconvertible %s]", partType))
+}
+
 func responsesToolOutputImagePartToInteractions(part ojson.Result) ([]byte, bool) {
+	imageURL := responsesToolOutputStringField(part.Get("image_url"))
+	if imageURL == "" {
+		return nil, false
+	}
 	outDoc := ojson.NewDocString(`{"type":"image"}`)
-	imageURL := firstNonEmpty(
-		responsesToolOutputStringField(part.Get("image_url.url")),
-		responsesToolOutputStringField(part.Get("image_url")),
-		responsesToolOutputStringField(part.Get("url")),
-		responsesToolOutputStringField(part.Get("uri")),
-	)
 	if mimeType, data, ok := parseDataURL(imageURL); ok {
 		if data == "" {
 			return nil, false
@@ -858,65 +880,87 @@ func responsesToolOutputImagePartToInteractions(part ojson.Result) ([]byte, bool
 		_ = outDoc.Set("data", data)
 		return outDoc.Bytes(), true
 	}
-	if data := responsesToolOutputStringField(part.Get("data")); data != "" {
-		if mimeType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String()); mimeType != "" {
-			_ = outDoc.Set("mime_type", mimeType)
-		}
-		_ = outDoc.Set("data", data)
-		return outDoc.Bytes(), true
-	}
-	if imageURL != "" {
-		if mimeType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String()); mimeType != "" {
-			_ = outDoc.Set("mime_type", mimeType)
-		}
-		_ = outDoc.Set("uri", imageURL)
-		return outDoc.Bytes(), true
-	}
-	return nil, false
+	_ = outDoc.Set("uri", imageURL)
+	return outDoc.Bytes(), true
 }
 
 func responsesToolOutputFilePartToInteractions(part ojson.Result) ([]byte, bool) {
-	filename := part.Get("filename").String()
-	fallbackMIMEType := firstNonEmpty(part.Get("mime_type").String(), part.Get("mimeType").String())
+	filename := responsesToolOutputStringField(part.Get("filename"))
 	outDoc := ojson.NewDocString(`{"type":"document"}`)
-	if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, fallbackMIMEType, part.Get("file_data").String()); ok {
-		_ = outDoc.Set("mime_type", mimeType)
-		_ = outDoc.Set("data", data)
-		return outDoc.Bytes(), true
-	}
-	if fileURL := firstNonEmpty(part.Get("file_url").String(), part.Get("uri").String(), part.Get("url").String()); fileURL != "" {
-		if fallbackMIMEType != "" {
-			_ = outDoc.Set("mime_type", fallbackMIMEType)
+	if fileData := responsesToolOutputStringField(part.Get("file_data")); fileData != "" {
+		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok && data != "" {
+			_ = outDoc.Set("mime_type", mimeType)
+			_ = outDoc.Set("data", data)
+			return outDoc.Bytes(), true
 		}
+		return nil, false
+	}
+	if fileURL := responsesToolOutputStringField(part.Get("file_url")); fileURL != "" {
 		_ = outDoc.Set("uri", fileURL)
 		return outDoc.Bytes(), true
 	}
 	return nil, false
 }
 
+func normalizeInteractionsAudioMIMEType(mimeType string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "audio/pcm":
+		return "audio/l16", true
+	case "audio/mp4":
+		return "audio/m4a", false
+	default:
+		return strings.ToLower(strings.TrimSpace(mimeType)), false
+	}
+}
+
 func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool) {
-	audio := part.Get("input_audio")
-	data := firstNonEmpty(audio.Get("data").String(), part.Get("data").String())
-	uri := firstNonEmpty(audio.Get("uri").String(), part.Get("uri").String(), part.Get("url").String())
-	if data == "" && uri == "" {
-		return nil, false
-	}
-	outDoc := ojson.NewDocString(`{"type":"audio"}`)
-	mimeType := firstNonEmpty(audio.Get("mime_type").String(), part.Get("mime_type").String(), part.Get("mimeType").String())
-	if mimeType == "" {
-		if format := firstNonEmpty(audio.Get("format").String(), part.Get("format").String()); format != "" {
-			mimeType = responsesInputAudioMIMEType(format)
+	// Official OpenAI Responses ResponseInputAudioURLParam: audio_url (base64 data URL) + optional format object.
+	if audioURL := responsesToolOutputStringField(part.Get("audio_url")); audioURL != "" {
+		mimeType, data, ok := parseDataURL(audioURL)
+		if !ok || data == "" {
+			return nil, false
 		}
-	}
-	if mimeType != "" {
-		_ = outDoc.Set("mime_type", mimeType)
-	}
-	if data != "" {
+		sampleRate := int64(0)
+		isRawPCM := false
+		if fmtObj := part.Get("format"); fmtObj.IsObject() {
+			if fmtType := responsesToolOutputStringField(fmtObj.Get("type")); fmtType != "" {
+				mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(fmtType)
+			}
+			if sr := fmtObj.Get("sample_rate"); sr.Exists() && sr.Int() > 0 {
+				sampleRate = sr.Int()
+			}
+		} else {
+			mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(mimeType)
+		}
+		outDoc := ojson.NewDocString(`{"type":"audio"}`)
+		if mimeType != "" {
+			_ = outDoc.Set("mime_type", mimeType)
+		}
+		if isRawPCM {
+			_ = outDoc.Set("channels", 1)
+		}
+		if sampleRate > 0 {
+			_ = outDoc.Set("sample_rate", sampleRate)
+		}
 		_ = outDoc.Set("data", data)
-	} else {
-		_ = outDoc.Set("uri", uri)
+		return outDoc.Bytes(), true
 	}
-	return outDoc.Bytes(), true
+	// Official OpenAI Responses ResponseInputAudioParam: input_audio.{data, format}.
+	if audio := part.Get("input_audio"); audio.IsObject() {
+		data := responsesToolOutputStringField(audio.Get("data"))
+		if data == "" {
+			return nil, false
+		}
+		outDoc := ojson.NewDocString(`{"type":"audio"}`)
+		if format := responsesToolOutputStringField(audio.Get("format")); format != "" {
+			if mimeType := responsesInputAudioMIMEType(format); mimeType != "" {
+				_ = outDoc.Set("mime_type", mimeType)
+			}
+		}
+		_ = outDoc.Set("data", data)
+		return outDoc.Bytes(), true
+	}
+	return nil, false
 }
 
 func isValidInteractionsContentPart(part ojson.Result) bool {
@@ -931,7 +975,7 @@ func isValidInteractionsContentPart(part ojson.Result) bool {
 }
 
 func responsesToolOutputArrayToInteractions(arr ojson.Result) [][]byte {
-	items := make([][]byte, 0, arr.Get("#").Int())
+	items := make([][]byte, 0, 4)
 	arr.ForEach(func(_, part ojson.Result) bool {
 		if part.Type == ojson.String {
 			items = append(items, responsesToolOutputTextBlock(part.String()))
@@ -941,26 +985,27 @@ func responsesToolOutputArrayToInteractions(arr ojson.Result) [][]byte {
 			items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
 			return true
 		}
-		switch part.Get("type").String() {
+		partType := part.Get("type").String()
+		switch partType {
 		case "input_text", "output_text":
 			items = append(items, responsesToolOutputTextBlock(part.Get("text").String()))
-		case "input_image", "output_image":
+		case "input_image":
 			if converted, ok := responsesToolOutputImagePartToInteractions(part); ok {
 				items = append(items, converted)
 			} else {
-				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+				items = append(items, responsesToolOutputUnconvertibleFallback(partType, part))
 			}
 		case "input_file":
 			if converted, ok := responsesToolOutputFilePartToInteractions(part); ok {
 				items = append(items, converted)
 			} else {
-				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+				items = append(items, responsesToolOutputUnconvertibleFallback(partType, part))
 			}
 		case "input_audio":
 			if converted, ok := responsesToolOutputAudioPartToInteractions(part); ok {
 				items = append(items, converted)
 			} else {
-				items = append(items, responsesToolOutputTextBlock(strings.TrimSpace(part.Raw)))
+				items = append(items, responsesToolOutputUnconvertibleFallback(partType, part))
 			}
 		default:
 			if isValidInteractionsContentPart(part) {
@@ -1053,32 +1098,28 @@ func interactionsTextStep(stepType, text string) []byte {
 	return stepDoc.Bytes()
 }
 
-func appendResponsesToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result, forAntigravity bool, forDevin bool) {
+func appendResponsesToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result, forAntigravity bool, forDevin bool) map[string]util.ResponsesToolDescriptor {
 	if !root.Exists() {
-		return
+		return nil
 	}
 	targetRoot := root
 	if root.IsArray() {
 		targetRoot = ojson.Parse(`{"tools":` + root.Raw + `}`)
 	}
-	descriptors := util.CollectResponsesToolDescriptors(targetRoot)
-	if len(descriptors) == 0 {
-		return
-	}
 	winners := util.CollectResponsesToolWinners(targetRoot)
+	if len(winners) == 0 {
+		return nil
+	}
+	ordered := make([]util.ResponsesToolDescriptor, 0, len(winners))
+	for _, winner := range winners {
+		ordered = append(ordered, winner)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].Order < ordered[j].Order
+	})
 
-	seenNames := make(map[string]struct{})
 	var toolItems [][]byte
-	for _, descriptor := range descriptors {
-		winner, ok := winners[descriptor.Name]
-		if !ok || winner.Order != descriptor.Order {
-			continue
-		}
-		if _, seen := seenNames[descriptor.Name]; seen {
-			continue
-		}
-		seenNames[descriptor.Name] = struct{}{}
-
+	for _, descriptor := range ordered {
 		if forDevin && (translatorcommon.IsDevinCodexAppAutomationUpdate(descriptor.Namespace, descriptor.LocalName) || translatorcommon.IsDevinCodexAppAutomationUpdate("", descriptor.Name)) {
 			continue
 		}
@@ -1123,6 +1164,7 @@ func appendResponsesToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result,
 	if len(toolItems) > 0 {
 		_ = outDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(toolItems))
 	}
+	return winners
 }
 
 func setInteractionsInputOnResponsesDoc(outDoc *ojson.Doc, input ojson.Result, forAntigravity bool) {
@@ -1334,19 +1376,22 @@ func interactionsFunctionResultToResponses(item ojson.Result, forAntigravity boo
 	return outDoc.Bytes()
 }
 
-func appendInteractionsToolsToResponsesDoc(outDoc *ojson.Doc, tools ojson.Result, forAntigravity bool) {
+func appendInteractionsToolsToResponsesDoc(outDoc *ojson.Doc, tools ojson.Result, forAntigravity bool) map[string]struct{} {
 	if !tools.Exists() || !tools.IsArray() {
-		return
+		return nil
 	}
 	var toolItems [][]byte
+	emitted := make(map[string]struct{})
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		if converted, ok := responsesToolFromInteractionsTool(tool, forAntigravity); ok {
+		if converted, name, ok := responsesToolFromInteractionsTool(tool, forAntigravity); ok {
 			toolItems = append(toolItems, converted)
+			emitted[name] = struct{}{}
 		}
 		if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
 			decls.ForEach(func(_, decl ojson.Result) bool {
-				if converted, ok := responsesToolFromInteractionsTool(decl, forAntigravity); ok {
+				if converted, name, ok := responsesToolFromInteractionsTool(decl, forAntigravity); ok {
 					toolItems = append(toolItems, converted)
+					emitted[name] = struct{}{}
 				}
 				return true
 			})
@@ -1356,12 +1401,13 @@ func appendInteractionsToolsToResponsesDoc(outDoc *ojson.Doc, tools ojson.Result
 	if len(toolItems) > 0 {
 		_ = outDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(toolItems))
 	}
+	return emitted
 }
 
-func responsesToolFromInteractionsTool(tool ojson.Result, forAntigravity bool) ([]byte, bool) {
+func responsesToolFromInteractionsTool(tool ojson.Result, forAntigravity bool) ([]byte, string, bool) {
 	name := firstNonEmpty(tool.Get("name").String(), tool.Get("function.name").String())
 	if name == "" {
-		return nil, false
+		return nil, "", false
 	}
 	if forAntigravity {
 		name = translatorcommon.AntigravityUpstreamToolNameToClient(name)
@@ -1370,7 +1416,7 @@ func responsesToolFromInteractionsTool(tool ojson.Result, forAntigravity bool) (
 	_ = outDoc.Set("name", name)
 	copyOptionalStringDoc(outDoc, "description", firstExisting(tool.Get("description"), tool.Get("function.description")))
 	copyOptionalRawDoc(outDoc, "parameters", firstExisting(tool.Get("parameters"), tool.Get("function.parameters"), tool.Get("parametersJsonSchema")))
-	return outDoc.Bytes(), true
+	return outDoc.Bytes(), name, true
 }
 
 func interactionsContentTexts(content ojson.Result) []string {

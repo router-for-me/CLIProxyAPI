@@ -163,9 +163,16 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 	case "step.stop":
 		return interactionsStepStopToClaude(root, st)
 	case "interaction.completed", "finish":
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			root.Get("interaction.status").String(),
+			root.Get("status").String(),
+		)))
+		if status == "failed" || status == "cancelled" {
+			return appendClaudeError(nil, root, st)
+		}
 		out := appendClaudeMessageDelta(nil, root, st)
 		return appendClaudeMessageStop(out, st)
-	case "response.failed", "interaction.failed":
+	case "error", "response.failed", "interaction.failed":
 		return appendClaudeError(nil, root, st)
 	case "done":
 		return appendClaudeMessageStop(nil, st)
@@ -558,17 +565,35 @@ func appendClaudeError(out [][]byte, root ojson.Result, st *interactionsToClaude
 	if !errNode.Exists() {
 		errNode = root.Get("interaction.error")
 	}
-	msg := errNode.Get("message").String()
-	if msg == "" {
-		msg = "upstream error occurred"
+	if !errNode.Exists() {
+		errNode = root.Get("interaction.errors.0")
 	}
-	errType := errNode.Get("type").String()
+	if !errNode.Exists() {
+		errNode = root.Get("errors.0")
+	}
+	msg := strings.TrimSpace(errNode.Get("message").String())
+	if msg == "" {
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			root.Get("interaction.status").String(),
+			root.Get("status").String(),
+		)))
+		switch status {
+		case "cancelled":
+			msg = "interaction cancelled"
+		case "failed":
+			msg = "interaction failed"
+		default:
+			msg = "upstream error occurred"
+		}
+	}
+	errType := strings.TrimSpace(errNode.Get("type").String())
 	if errType == "" {
 		errType = "api_error"
 	}
 	payloadDoc := ojson.NewDocString(`{"type":"error","error":{"type":"","message":""}}`)
 	_ = payloadDoc.Set("error.type", errType)
 	_ = payloadDoc.Set("error.message", msg)
+	st.Done = true
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", payloadDoc.Bytes(), 3))
 }
 

@@ -1726,3 +1726,46 @@ func TestConvertClaudeRequestToInteractions_OfficialToolChoice(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertInteractionsResponseToClaude_ErrorAndFailedStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		event   string
+		wantMsg string
+	}{
+		{
+			name:    "official error event emits Claude error and suppresses trailing DONE",
+			event:   `{"event_type":"error","error":{"code":"internal","message":"upstream failed"}}`,
+			wantMsg: "upstream failed",
+		},
+		{
+			name:    "interaction.completed with failed status and errors array emits Claude error",
+			event:   `{"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed","errors":[{"code":"server_error","message":"backend crashed"}]}}`,
+			wantMsg: "backend crashed",
+		},
+		{
+			name:    "interaction.completed with cancelled status emits Claude error",
+			event:   `{"event_type":"interaction.completed","interaction":{"id":"i2","status":"cancelled"}}`,
+			wantMsg: "interaction cancelled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var param any
+			_ = ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`{"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-neon"}}`), &param)
+			events := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(tc.event), &param)
+			combined := string(bytes.Join(events, nil))
+			if !strings.Contains(combined, "event: error") || !strings.Contains(combined, tc.wantMsg) {
+				t.Fatalf("expected Claude error event containing %q, got: %s", tc.wantMsg, combined)
+			}
+			if strings.Contains(combined, "message_stop") || strings.Contains(combined, "end_turn") {
+				t.Fatalf("failed/cancelled stream must not emit message_stop or end_turn: %s", combined)
+			}
+			doneEvents := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte("[DONE]"), &param)
+			if len(doneEvents) != 0 {
+				t.Fatalf("trailing [DONE] after error emitted unexpected events: %s", string(bytes.Join(doneEvents, nil)))
+			}
+		})
+	}
+}

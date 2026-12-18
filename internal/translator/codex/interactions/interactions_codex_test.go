@@ -898,5 +898,31 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(outGoogleOnlyWithChoice, "tool_choice").Raw; got != `"none"` {
 			t.Fatalf("pure google_search whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyWithChoice))
 		}
+
+		// Google FileSearch (file_search_store_names) must NOT be passed through to Codex, while OpenAI FileSearch (vector_store_ids) IS preserved.
+		payloadGoogleFS := []byte(`{"input":"find doc","tools":[{"type":"file_search","file_search_store_names":["fileSearchStores/s1"]},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["file_search"]}}}}`)
+		outGoogleFS, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleFS, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		fsTools := ojson.GetBytesNoCopy(outGoogleFS, "tools").Array()
+		if len(fsTools) != 1 || fsTools[0].Get("name").String() != "lookup" {
+			t.Fatalf("Google file_search leaked into Codex tools = %s, want only [lookup]", ojson.GetBytesNoCopy(outGoogleFS, "tools").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleFS, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("Google file_search whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleFS))
+		}
+
+		payloadOpenAIFS := []byte(`{"input":"find doc","tools":[{"type":"file_search","vector_store_ids":["vs_123"]}],"tool_choice":{"type":"file_search"}}`)
+		outOpenAIFS, err := ConvertInteractionsRequestToCodex("codex-test", payloadOpenAIFS, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outOpenAIFS, "tools.0.type").String() != "file_search" || ojson.GetBytesNoCopy(outOpenAIFS, "tools.0.vector_store_ids.0").String() != "vs_123" {
+			t.Fatalf("OpenAI file_search was not preserved: %s", string(outOpenAIFS))
+		}
+		if got := ojson.GetBytesNoCopy(outOpenAIFS, "tool_choice").Raw; got != `{"type":"file_search"}` {
+			t.Fatalf("OpenAI file_search tool_choice = %s, want file_search selector", got)
+		}
 	})
 }
