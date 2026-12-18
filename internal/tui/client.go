@@ -707,6 +707,36 @@ func (c *Client) GetAPIKeys() ([]string, error) {
 	return nil, err
 }
 
+// GetAgentConfigLink asks the server for a shared AgentConfig deep link for one client API key.
+func (c *Client) GetAgentConfigLink(apiKey string) (string, error) {
+	body, err := json.Marshal(map[string]string{"api_key": apiKey})
+	if err != nil {
+		return "", err
+	}
+	data, code, _, err := c.doRequest(http.MethodPost, "/v8/management/agentconfig", strings.NewReader(string(body)))
+	if err != nil {
+		return "", err
+	}
+	if code >= 400 {
+		return "", fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(data)))
+	}
+	var response struct {
+		URL  string `json:"url"`
+		Link string `json:"link"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return "", err
+	}
+	link := strings.TrimSpace(response.URL)
+	if link == "" {
+		link = strings.TrimSpace(response.Link)
+	}
+	if link == "" {
+		return "", fmt.Errorf("AgentConfig link is empty")
+	}
+	return link, nil
+}
+
 // replaceAPIKeys writes the complete access.api-keys list through the v8
 // config endpoint. The ETag captured on the read is sent as If-Match so a
 // write is rejected with 412 if another client saved after the read. A 405/501
