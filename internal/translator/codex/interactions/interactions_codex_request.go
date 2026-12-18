@@ -376,6 +376,29 @@ func appendInteractionsFunctionResultToCodex(items *[][]byte, step ojson.Result)
 	*items = append(*items, itemDoc.Bytes())
 }
 
+// isCodexPassthroughHostedTool reports whether tool is a native OpenAI Responses
+// / Codex hosted tool declaration safe to forward to Codex. Google Interactions
+// built-in schemas that share a type name (e.g. Google file_search using
+// file_search_store_names instead of OpenAI vector_store_ids) are rejected.
+func isCodexPassthroughHostedTool(tool ojson.Result) (string, bool) {
+	if !tool.IsObject() {
+		return "", false
+	}
+	toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
+	if !translatorcommon.IsOpenAIResponsesHostedToolType(toolType) {
+		return "", false
+	}
+	if toolType == "file_search" {
+		if tool.Get("file_search_store_names").Exists() || !tool.Get("vector_store_ids").IsArray() {
+			return "", false
+		}
+	}
+	if toolType == "computer_use" && tool.Get("excluded_predefined_functions").Exists() {
+		return "", false
+	}
+	return toolType, true
+}
+
 func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}, declaredHosted map[string]struct{}) {
 	declaredFuncs = make(map[string]struct{})
 	declaredHosted = make(map[string]struct{})
@@ -403,7 +426,7 @@ func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}
 				declaredFuncs[name] = struct{}{}
 				return true
 			}
-			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); translatorcommon.IsOpenAIResponsesHostedToolType(toolType) {
+			if toolType, ok := isCodexPassthroughHostedTool(tool); ok {
 				declaredHosted[toolType] = struct{}{}
 			}
 			return true
@@ -418,6 +441,7 @@ func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, tool
 		return false
 	}
 	declaredFuncs, declaredHosted := codexDeclaredToolMaps(root)
+	hasInputTools := root.Get("tools").IsArray() && len(root.Get("tools").Array()) > 0
 	isHosted := func(name string) bool {
 		if _, isFunc := declaredFuncs[name]; isFunc {
 			return false
@@ -425,6 +449,9 @@ func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, tool
 		normalized := strings.ToLower(strings.TrimSpace(name))
 		if _, isDeclHosted := declaredHosted[normalized]; isDeclHosted {
 			return true
+		}
+		if hasInputTools {
+			return false
 		}
 		return translatorcommon.IsOpenAIResponsesHostedToolType(normalized)
 	}
@@ -435,8 +462,8 @@ func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, tool
 		if isHosted(name) {
 			return name
 		}
-		// Drop Google-only Interactions built-in tool names that have no Codex declaration.
-		if translatorcommon.IsInteractionsBuiltinToolName(name) {
+		// Drop Google-only or unsupported hosted tool names when no Codex declaration exists.
+		if translatorcommon.IsInteractionsBuiltinToolName(name) || (hasInputTools && translatorcommon.IsOpenAIResponsesHostedToolType(name)) {
 			return ""
 		}
 		return shortenCodexToolNameIfNeeded(name)
@@ -484,10 +511,8 @@ func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolC
 			hasFunctionDecl = true
 			return true
 		}
-		if tool.IsObject() {
-			if toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String())); translatorcommon.IsOpenAIResponsesHostedToolType(toolType) {
-				toolItems = append(toolItems, []byte(strings.TrimSpace(tool.Raw)))
-			}
+		if _, ok := isCodexPassthroughHostedTool(tool); ok {
+			toolItems = append(toolItems, []byte(strings.TrimSpace(tool.Raw)))
 		}
 		return true
 	})

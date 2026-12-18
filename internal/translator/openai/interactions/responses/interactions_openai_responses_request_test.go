@@ -1575,7 +1575,7 @@ func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *tes
 		}
 	})
 
-	t.Run("nested image_url object empty data URL and non-string native data degrade safely", func(t *testing.T) {
+	t.Run("official Responses audio_url pcm format and non-base64 fallbacks", func(t *testing.T) {
 		payload := []byte(`{
 			"model": "gemini-4-neon",
 			"input": [
@@ -1584,8 +1584,10 @@ func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *tes
 					"type": "function_call_output",
 					"call_id": "call_2",
 					"output": [
-						{"type": "input_image", "image_url": {"url": "https://example.com/nested.png"}},
-						{"type": "input_image", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+						{"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="},
+						{"type": "input_audio", "audio_url": "data:audio/pcm;base64,AAAA", "format": {"type": "audio/pcm", "sample_rate": 16000}},
+						{"type": "input_audio", "file_id": "file_aud_1"},
+						{"type": "input_audio", "audio_url": "data:audio/wav;base64,"},
 						{"type": "input_image", "image_url": "data:image/png;base64,"},
 						{"type": "document", "data": {"title": "Spec"}}
 					]
@@ -1597,20 +1599,26 @@ func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *tes
 			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
 		}
 		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
-		if len(items) != 4 {
-			t.Fatalf("result len = %d, want 4. Output: %s", len(items), string(out))
+		if len(items) != 6 {
+			t.Fatalf("result len = %d, want 6. Output: %s", len(items), string(out))
 		}
-		if items[0].Get("type").String() != "image" || items[0].Get("uri").String() != "https://example.com/nested.png" {
-			t.Fatalf("items[0] = %s, want image with nested uri", items[0].Raw)
+		if items[0].Get("type").String() != "audio" || items[0].Get("mime_type").String() != "audio/wav" || items[0].Get("data").String() != "UklGRg==" {
+			t.Fatalf("items[0] = %s, want official audio_url wav block", items[0].Raw)
 		}
-		if items[1].Get("type").String() != "image" || items[1].Get("mime_type").String() != "image/png" || items[1].Get("data").String() != "iVBORw0KGgo=" {
-			t.Fatalf("items[1] = %s, want inline image from nested data URL", items[1].Raw)
+		if items[1].Get("type").String() != "audio" || items[1].Get("mime_type").String() != "audio/l16" || items[1].Get("channels").Int() != 1 || items[1].Get("sample_rate").Int() != 16000 || items[1].Get("data").String() != "AAAA" {
+			t.Fatalf("items[1] = %s, want audio/l16 raw PCM block with sample_rate=16000 channels=1", items[1].Raw)
 		}
-		if items[2].Get("type").String() != "text" {
-			t.Fatalf("items[2] = %s, want text fallback for empty data URL", items[2].Raw)
+		if items[2].Get("type").String() != "text" || items[2].Get("text").String() != "[input_audio: file_id=file_aud_1]" {
+			t.Fatalf("items[2] = %s, want compact file_id placeholder", items[2].Raw)
 		}
-		if items[3].Get("type").String() != "text" {
-			t.Fatalf("items[3] = %s, want text fallback for non-string document data object", items[3].Raw)
+		if items[3].Get("type").String() != "text" || items[3].Get("text").String() != "[unconvertible input_audio]" {
+			t.Fatalf("items[3] = %s, want compact unconvertible placeholder without raw base64", items[3].Raw)
+		}
+		if items[4].Get("type").String() != "text" || items[4].Get("text").String() != "[unconvertible input_image]" {
+			t.Fatalf("items[4] = %s, want compact unconvertible image placeholder", items[4].Raw)
+		}
+		if items[5].Get("type").String() != "text" {
+			t.Fatalf("items[5] = %s, want text fallback for non-string document data object", items[5].Raw)
 		}
 	})
 }
@@ -1690,6 +1698,30 @@ func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
 		if got := ojson.GetBytesNoCopy(outKindMismatch, "generation_config.tool_choice").Raw; got != `"none"` {
 			t.Fatalf("tool kind mismatch whitelist = %s, want none (fail closed). Output: %s", got, string(outKindMismatch))
 		}
+
+		// Hosted tool only (not emitted into Interactions tools): must fail closed to "none" rather than emitting undeclared tool.
+		reqHostedOnly := []byte(`{
+			"model": "gemini-4-neon",
+			"input": "hi",
+			"tools": [{"type": "web_search"}],
+			"tool_choice": {"type": "web_search"}
+		}`)
+		outHostedOnly, _ := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", reqHostedOnly, false)
+		if got := ojson.GetBytesNoCopy(outHostedOnly, "generation_config.tool_choice").Raw; got != `"none"` {
+			t.Fatalf("undeclared hosted tool choice = %s, want none. Output: %s", got, string(outHostedOnly))
+		}
+
+		// Mixed hosted + declared function in allowed_tools: keep only declared function.
+		reqMixedHosted := []byte(`{
+			"model": "gemini-4-neon",
+			"input": "hi",
+			"tools": [{"type": "web_search"}, {"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+			"tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "web_search"}, {"type": "function", "name": "lookup"}]}
+		}`)
+		outMixedHosted, _ := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", reqMixedHosted, false)
+		if got := ojson.GetBytesNoCopy(outMixedHosted, "generation_config.tool_choice").Raw; got != `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}` {
+			t.Fatalf("mixed hosted+function allowed_tools = %s, want only lookup. Output: %s", got, string(outMixedHosted))
+		}
 	})
 
 	t.Run("Interactions ToolChoiceConfig translates accurately to OpenAI Responses", func(t *testing.T) {
@@ -1718,5 +1750,16 @@ func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("dropped Google built-in tool in Interactions->Responses fails closed to none", func(t *testing.T) {
+			raw := []byte(`{"model":"gpt-test","input":"hi","tools":[{"type":"google_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["google_search"]}}}}`)
+			out, err := ConvertInteractionsRequestToOpenAIResponses("gpt-test", raw, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != `"none"` {
+				t.Fatalf("dropped google_search tool_choice = %s, want none. Output: %s", got, string(out))
+			}
+		})
 	})
 }

@@ -949,12 +949,24 @@ func extractToolNameList(node ojson.Result) []string {
 	return names
 }
 
-func isInteractionsBuiltinToolName(name string) bool {
+func geminiBuiltinToolKey(name string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "google_search", "web_search", "url_context", "code_execution", "google_maps", "file_search", "computer_use", "mcp_server":
-		return true
+	case "google_search", "web_search", "googlesearch":
+		return "googleSearch", true
+	case "url_context", "urlcontext":
+		return "urlContext", true
+	case "code_execution", "codeexecution":
+		return "codeExecution", true
+	case "google_maps", "googlemaps":
+		return "googleMaps", true
+	case "file_search", "filesearch":
+		return "fileSearch", true
+	case "computer_use", "computeruse":
+		return "computerUse", true
+	case "mcp_server", "mcpserver":
+		return "mcpServer", true
 	default:
-		return false
+		return "", false
 	}
 }
 
@@ -985,17 +997,22 @@ func geminiDocDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
 
 // partitionInteractionsAllowedTools separates function names eligible for Gemini's
 // functionDeclarations / allowedFunctionNames from built-in Interactions tool names
-// (which translate to non-function entries like googleSearch/urlContext/codeExecution).
-func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, hasBuiltin bool) {
+// mapped to their Gemini GenerateContent tool keys (googleSearch, urlContext, etc.).
+func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, allowedBuiltinKeys map[string]struct{}) {
 	declaredFuncs := geminiDocDeclaredFunctionNames(outDoc)
 	for _, name := range allowedNames {
-		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc && isInteractionsBuiltinToolName(name) {
-			hasBuiltin = true
-			continue
+		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc {
+			if builtinKey, ok := geminiBuiltinToolKey(name); ok {
+				if allowedBuiltinKeys == nil {
+					allowedBuiltinKeys = make(map[string]struct{})
+				}
+				allowedBuiltinKeys[builtinKey] = struct{}{}
+				continue
+			}
 		}
 		functionNames = append(functionNames, name)
 	}
-	return functionNames, hasBuiltin
+	return functionNames, allowedBuiltinKeys
 }
 
 func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
@@ -1036,39 +1053,76 @@ func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result)
 	}
 }
 
-func filterGeminiDocFunctionDeclarations(outDoc *ojson.Doc, allowedNames []string) int {
+func filterGeminiDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedBuiltinKeys map[string]struct{}, filterFunctions bool) (matchedFuncs int, matchedBuiltins int) {
 	tools := outDoc.Get("tools")
 	if !tools.Exists() || !tools.IsArray() {
-		return 0
+		return 0, 0
 	}
-	allowedSet := make(map[string]struct{}, len(allowedNames))
-	for _, name := range allowedNames {
-		allowedSet[name] = struct{}{}
+	allowedFuncSet := make(map[string]struct{}, len(allowedFunctions))
+	for _, name := range allowedFunctions {
+		allowedFuncSet[name] = struct{}{}
 	}
 	var filteredTools [][]byte
-	matchedCount := 0
 	tools.ForEach(func(_, entry ojson.Result) bool {
-		decls := entry.Get("functionDeclarations")
-		if !decls.Exists() || !decls.IsArray() {
-			filteredTools = append(filteredTools, []byte(entry.Raw))
+		if !entry.IsObject() {
 			return true
 		}
-		var keptDecls [][]byte
-		decls.ForEach(func(_, decl ojson.Result) bool {
-			name := strings.TrimSpace(decl.Get("name").String())
-			if _, ok := allowedSet[name]; ok {
-				keptDecls = append(keptDecls, []byte(decl.Raw))
-				matchedCount++
+		if rawType := strings.TrimSpace(entry.Get("type").String()); rawType != "" && !entry.Get("functionDeclarations").Exists() {
+			canonicalKey, ok := geminiBuiltinToolKey(rawType)
+			if !ok {
+				canonicalKey = rawType
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			} else if _, allowedFn := allowedFuncSet[rawType]; allowedFn {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			}
+			return true
+		}
+		entryDoc := ojson.NewDocString("{}")
+		keptKeys := 0
+		entry.ForEach(func(key, val ojson.Result) bool {
+			k := key.String()
+			if k == "functionDeclarations" && val.IsArray() {
+				if !filterFunctions {
+					val.ForEach(func(_, decl ojson.Result) bool {
+						if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+							matchedFuncs++
+						}
+						return true
+					})
+					_ = entryDoc.SetRaw(k, val.Raw)
+					keptKeys++
+					return true
+				}
+				var keptDecls [][]byte
+				val.ForEach(func(_, decl ojson.Result) bool {
+					if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+						keptDecls = append(keptDecls, []byte(decl.Raw))
+						matchedFuncs++
+					}
+					return true
+				})
+				if len(keptDecls) > 0 {
+					translatorcommon.SetRawArrayItemsDoc(entryDoc, k, keptDecls)
+					keptKeys++
+				}
+				return true
+			}
+			canonicalKey, ok := geminiBuiltinToolKey(k)
+			if !ok {
+				canonicalKey = k
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				_ = entryDoc.SetRaw(k, val.Raw)
+				keptKeys++
+				matchedBuiltins++
 			}
 			return true
 		})
-		if len(keptDecls) > 0 {
-			entryDoc := ojson.NewDoc([]byte(entry.Raw))
-			translatorcommon.SetRawArrayItemsDoc(entryDoc, "functionDeclarations", keptDecls)
-			filteredTools = append(filteredTools, entryDoc.Bytes())
-		} else if len(entry.Map()) > 1 {
-			entryDoc := ojson.NewDoc([]byte(entry.Raw))
-			_ = entryDoc.Delete("functionDeclarations")
+		if keptKeys > 0 {
 			filteredTools = append(filteredTools, entryDoc.Bytes())
 		}
 		return true
@@ -1078,7 +1132,7 @@ func filterGeminiDocFunctionDeclarations(outDoc *ojson.Doc, allowedNames []strin
 	} else {
 		_ = outDoc.Delete("tools")
 	}
-	return matchedCount
+	return matchedFuncs, matchedBuiltins
 }
 
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
@@ -1104,40 +1158,62 @@ func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
 		if !known {
 			return
 		}
-		allowedNames := extractToolNameList(allowedTools.Get("tools"))
+		toolsField := allowedTools.Get("tools")
+		hasToolsArray := toolsField.Exists() && toolsField.IsArray()
+		allowedNames := extractToolNameList(toolsField)
 		if mode == "" {
 			if len(allowedNames) == 0 {
+				if hasToolsArray {
+					_ = outDoc.Delete("tools")
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				}
 				return
 			}
 			mode = "AUTO"
 		}
-		functionNames, hasBuiltin := partitionInteractionsAllowedTools(outDoc, allowedNames)
+		functionNames, allowedBuiltinKeys := partitionInteractionsAllowedTools(outDoc, allowedNames)
 		switch mode {
 		case "NONE":
 			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
 		case "ANY", "VALIDATED":
-			if len(allowedNames) > 0 && len(functionNames) == 0 && hasBuiltin {
-				// Built-in tools (e.g. google_search) are not functionDeclarations;
-				// strip disallowed functions and avoid emitting invalid function-only restrictions.
-				filterGeminiDocFunctionDeclarations(outDoc, nil)
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
 				return
+			}
+			if len(allowedNames) > 0 {
+				if len(functionNames) == 0 && len(allowedBuiltinKeys) > 0 {
+					_, matchedBuiltins := filterGeminiDocTools(outDoc, nil, allowedBuiltinKeys, true)
+					if matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					}
+					return
+				}
+				if outDoc.Get("tools").IsArray() {
+					matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, false)
+					if matchedFuncs == 0 && matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+						return
+					}
+				}
 			}
 			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
 			if len(functionNames) > 0 {
 				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
 			}
 		case "AUTO":
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
 			if len(allowedNames) > 0 {
-				if len(functionNames) == 0 && hasBuiltin {
-					// Strip disallowed functionDeclarations while keeping built-in tools,
-					// and avoid emitting function-only restrictions for built-in selections.
-					filterGeminiDocFunctionDeclarations(outDoc, nil)
+				matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, true)
+				if matchedFuncs == 0 && matchedBuiltins == 0 {
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
 					return
 				}
-				// Gemini does not accept allowedFunctionNames with AUTO mode; narrow
-				// declared functions instead and fail closed when none match.
-				if filterGeminiDocFunctionDeclarations(outDoc, functionNames) == 0 {
-					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				if matchedFuncs == 0 && matchedBuiltins > 0 {
 					return
 				}
 			}

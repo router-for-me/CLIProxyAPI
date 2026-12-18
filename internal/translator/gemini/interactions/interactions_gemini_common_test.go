@@ -3502,12 +3502,12 @@ func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
 			wantMode: "NONE",
 		},
 		{
-			name:          "allowed_tools auto filters functionDeclarations and omits allowedFunctionNames",
+			name:          "allowed_tools auto filters functionDeclarations and strips unauthorized builtin tools",
 			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}},{"type":"function","name":"toolB","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["toolA"]}}},"input":"hi"}`,
 			wantMode:      "AUTO",
 			wantDeclNames: []string{"toolA"},
 			checkDecls:    true,
-			wantHasSearch: true,
+			wantHasSearch: false,
 		},
 		{
 			name:          "allowed_tools auto with zero matches fails closed to NONE",
@@ -3517,11 +3517,28 @@ func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
 			checkDecls:    true,
 		},
 		{
-			name:          "allowed_tools auto with empty tools keeps AUTO without filtering",
+			name:          "allowed_tools auto with empty tools fails closed to NONE",
 			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":[]}}},"input":"hi"}`,
-			wantMode:      "AUTO",
+			wantMode:      "NONE",
+			wantDeclNames: nil,
+			checkDecls:    true,
+		},
+		{
+			name:          "allowed_tools auto with url_context strips unauthorized google_search",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"url_context"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["url_context"]}}},"input":"hi"}`,
+			wantMode:      "",
+			wantDeclNames: nil,
+			checkDecls:    true,
+			wantHasSearch: false,
+		},
+		{
+			name:          "allowed_tools any with function only strips unauthorized google_search",
+			payload:       `{"model":"gemini-3.5-flash","tools":[{"type":"google_search"},{"type":"function","name":"toolA","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["toolA"]}}},"input":"hi"}`,
+			wantMode:      "ANY",
+			wantAllowed:   []string{"toolA"},
 			wantDeclNames: []string{"toolA"},
 			checkDecls:    true,
+			wantHasSearch: false,
 		},
 		{
 			name:        "top-level tool_choice takes precedence over generation_config.tool_choice",
@@ -3631,12 +3648,48 @@ func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
 						t.Fatalf("functionDeclarations[%d] = %q, want %q", i, gotDecls[i], want)
 					}
 				}
-				if tt.wantHasSearch && !hasSearch {
-					t.Fatalf("expected googleSearch tool to be preserved. Output: %s", string(out))
+				if hasSearch != tt.wantHasSearch {
+					t.Fatalf("hasSearch = %v, want %v. Output: %s", hasSearch, tt.wantHasSearch, string(out))
 				}
 			}
 		})
 	}
+
+	t.Run("allowed_tools preserves whitelisted file_search google_maps computer_use and url_context", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-3.5-flash",
+			"tools": [
+				{"type": "google_search"},
+				{"type": "file_search", "file_search_store_names": ["fileSearchStores/s1"], "top_k": 5},
+				{"type": "google_maps", "enable_widget": true},
+				{"type": "computer_use", "environment": "browser", "excluded_predefined_functions": ["drag"]},
+				{"type": "url_context"}
+			],
+			"generation_config": {
+				"tool_choice": {
+					"allowed_tools": {"mode": "any", "tools": ["file_search", "url_context"]}
+				}
+			},
+			"input": "Find the document"
+		}`)
+		out, err := ConvertInteractionsRequestToGemini("gemini-3.5-flash", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.mode").Exists() {
+			t.Fatalf("expected no functionCallingConfig mode for built-in only whitelist, got: %s", string(out))
+		}
+		toolsArr := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(toolsArr) != 2 {
+			t.Fatalf("tools len = %d, want 2 (fileSearch + urlContext). Output: %s", len(toolsArr), string(out))
+		}
+		if toolsArr[0].Get("type").String() != "file_search" || toolsArr[0].Get("file_search_store_names.0").String() != "fileSearchStores/s1" {
+			t.Fatalf("tools[0] = %s, want retained file_search tool with store names", toolsArr[0].Raw)
+		}
+		if !toolsArr[1].Get("urlContext").Exists() {
+			t.Fatalf("tools[1] = %s, want urlContext", toolsArr[1].Raw)
+		}
+	})
 }
 
 func TestGeminiInteractionsToolConfigRoundTrip(t *testing.T) {
