@@ -25,7 +25,8 @@ func convertInteractionsRequestToCodex(modelName string, inputRawJSON []byte, st
 	if stream || root.Get("stream").Bool() {
 		_ = outDoc.Set("stream", true)
 	}
-	hasToolChoice := copyInteractionsGenerationConfigToCodexDoc(outDoc, root)
+	copyInteractionsGenerationConfigToCodexDoc(outDoc, root)
+	hasToolChoice := setInteractionsToolChoiceOnCodexDoc(outDoc, root, translatorcommon.FindInteractionsToolChoice(root))
 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, inputRawJSON)
 	systemText := interactionsCodexSystemText(root)
 	inputSize := root.Get("input.#").Int()
@@ -76,7 +77,7 @@ func interactionsCodexSystemText(root ojson.Result) string {
 	return ""
 }
 
-func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Result) bool {
+func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Result) {
 	cfg := root.Get("generation_config")
 	if !cfg.Exists() {
 		cfg = root.Get("generationConfig")
@@ -85,7 +86,7 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 		if reasoning := root.Get("reasoning"); reasoning.Exists() {
 			_ = doc.SetRawBytes("reasoning", []byte(reasoning.Raw))
 		}
-		return false
+		return
 	}
 	if reasoning := cfg.Get("reasoning"); reasoning.Exists() {
 		_ = doc.SetRawBytes("reasoning", []byte(reasoning.Raw))
@@ -131,14 +132,6 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 			_ = doc.SetRawBytes(paths.targetPath, []byte(value.Raw))
 		}
 	}
-	hasToolChoice := false
-	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
-		if setInteractionsToolChoiceOnCodexDoc(doc, root, cfg.Get(sourcePath)) {
-			hasToolChoice = true
-			break
-		}
-	}
-	return hasToolChoice
 }
 
 func interactionsCodexReasoningEffort(cfg ojson.Result) string {
@@ -544,11 +537,6 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 	}
 	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
-	}
-	for _, sourcePath := range []string{"tool_choice", "toolChoice"} {
-		if setInteractionsToolChoiceOnCodexDoc(doc, root, root.Get(sourcePath)) {
-			break
-		}
 	}
 	for _, path := range []string{"parallel_tool_calls", "store", "metadata", "include", "truncation"} {
 		if value := root.Get(path); value.Exists() {
