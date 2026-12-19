@@ -36,6 +36,7 @@ func CredentialCooldowns(auth *Auth, now time.Time, coolingDisabled bool) []Cool
 // CredentialResultPolicy contains the configuration that affects an execution outcome.
 // Hosts resolve credential-specific overrides before entering their storage transaction.
 type CredentialResultPolicy struct {
+	singleCodexTransientProbe     bool
 	CodexModelLevelCooling        bool
 	DisableCooling                bool
 	DevinModelLevelCooling        bool

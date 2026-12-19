@@ -2441,6 +2441,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		policy.singleCodexTransientProbe = auth.Provider == "codex" && m.singleCodexTransientProbeEnabled() && m.hasSingleEnabledCodexLocked()
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
@@ -2530,6 +2531,19 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	}
 	hadAccountRetry := auth.credentialRetryAfter.After(now)
 	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
+	probeFailure := policy.qualifiesForTransientProbe(ctx, result, responseHeaders)
+	probePending := policy.singleCodexTransientProbe && !policy.DisableCooling && modelState != nil && modelState.transientProbeDelay > 0
+	// Local token counting cannot determine whether inference has recovered.
+	if probePending && isCountTokensResult(result) && !result.CredentialScope &&
+		statusCodeFromResult(result.Error) == 0 && !isForceCooldownError(result.Error) &&
+		result.RetryAfter == nil && responseHeaders.Get("Retry-After") == "" {
+		return effect
+	}
+	probeOwner := inFlightScopeFromContext(ctx)
+	isProbeResult := probePending && probeOwner != nil && modelState.transientProbeOwner == probeOwner
+	if probeFailure && probePending && !isProbeResult {
+		return effect
+	}
 
 	// retainModelCooldown pins a still-live model cooldown against a success
 	// from an execution dispatched before that cooldown was recorded. Such a
@@ -2544,6 +2558,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			retainModelCooldown = false
 		}
 	}
+	retainModelCooldown = retainModelCooldown || (probePending && !isProbeResult && !result.OperatorVerify)
 	retainAuthCooldown := modelKey == "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
 		isAuthActiveCooldown(auth, now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 	retainCredentialRetry := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
@@ -2679,6 +2694,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 
 				statusCode := statusCodeFromResult(result.Error)
+				if !probeFailure {
+					state.clearTransientProbe()
+				}
 				if isModelSupportResultError(result.Error) {
 					if disableCooling {
 						state.NextRetryAfter = time.Time{}
@@ -2922,7 +2940,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if isTransientCooldownStatus(statusCode) {
 							retryAfter = result.RetryAfter
 						}
-						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						if probeFailure {
+							state.NextRetryAfter = state.scheduleTransientProbe(now)
+						} else {
+							state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						}
 						state.Unavailable = !state.NextRetryAfter.IsZero()
 					}
 					if !isQuotaCooldownResultError(result.Error) {
@@ -3748,6 +3770,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.LastError = nil
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
+	state.clearTransientProbe()
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
 	state.AccountEventAt = time.Time{}
