@@ -27,7 +27,7 @@ func TestDevinPublishedModelRoutes(t *testing.T) {
 	const baseSource = "devin/swe-2"
 	const alias = "team/chat"
 	const prefixedAlias = "team/" + alias
-	const excludedSource = "devin/swe-1-6-slow"
+	const excludedSource = "devin/swe-1-6"
 	var excluded []string
 	for _, model := range registry.GetDevinModels() {
 		id := "devin/" + model.ID

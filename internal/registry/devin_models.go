@@ -32,34 +32,8 @@ var devinCatalogStore = &devinModelsStore{}
 
 func init() {
 	if _, err := loadDevinModelsFromBytes(embeddedDevinModelsJSON, "embed"); err != nil {
-		log.Warnf("registry: failed to parse embedded devin_models.json (will rely on legacy definitions, built-ins, and remote refresh): %v", err)
+		log.Warnf("registry: failed to parse embedded devin_models.json (will rely on legacy definitions and remote refresh): %v", err)
 	}
-}
-
-const devinBuiltinSWE16SlowID = "swe-1-6-slow"
-
-func devinBuiltinSWE16SlowModelInfo() *ModelInfo {
-	return &ModelInfo{
-		ID:                         devinBuiltinSWE16SlowID,
-		Object:                     "model",
-		Type:                       "devin",
-		OwnedBy:                    "cognition",
-		DisplayName:                "SWE-1.6 Slow",
-		ContextLength:              200000,
-		MaxCompletionTokens:        64000,
-		InputTokenLimit:            200000,
-		OutputTokenLimit:           64000,
-		SupportedInputModalities:   []string{"text", "image"},
-		SupportedOutputModalities:  []string{"text"},
-		SupportedGenerationMethods: []string{"generateContent", "countTokens"},
-	}
-}
-
-// WithDevinBuiltins injects hard-coded Devin model definitions that should
-// not depend on remote or embedded devin_models.json updates. Built-ins replace
-// any matching IDs already present in the provided slice.
-func WithDevinBuiltins(models []*ModelInfo) []*ModelInfo {
-	return upsertModelInfos(models, devinBuiltinSWE16SlowModelInfo())
 }
 
 // GetDevinModels returns a copy of the active Devin model catalog.
@@ -85,10 +59,10 @@ func devinModelDefinitions() []*ModelInfo {
 				model.ID = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model.ID)), "devin/")
 			}
 		}
-		return WithDevinBuiltins(models)
+		return models
 	}
 
-	return WithDevinBuiltins(nil)
+	return nil
 }
 
 // LookupDevinModel looks up a model definition from the active Devin catalog.
@@ -138,8 +112,6 @@ func loadDevinModelsFromBytes(data []byte, source string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
-
-	models = WithDevinBuiltins(models)
 
 	clonedData := append([]byte(nil), data...)
 	devinCatalogStore.mu.Lock()
