@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -97,6 +98,26 @@ type dynamicHostCallbackEntry struct {
 
 type hostCallbackPluginIDKey struct{}
 type hostCallbackInstanceKey struct{}
+type callbackExecutionAuthIDKey struct{}
+
+func withCallbackExecutionAuthID(ctx context.Context, authID string) context.Context {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, callbackExecutionAuthIDKey{}, authID)
+}
+
+func callbackExecutionAuthIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	authID, _ := ctx.Value(callbackExecutionAuthIDKey{}).(string)
+	return strings.TrimSpace(authID)
+}
 
 type hostCallbackInstance struct {
 	closed atomic.Bool
@@ -192,6 +213,8 @@ func (h *Host) callFromPlugin(ctx context.Context, method string, request []byte
 		return h.callHostContextWait(ctx, request)
 	case pluginabi.MethodHostRoutingResetCooldown:
 		return h.callHostRoutingResetCooldown(ctx, request)
+	case pluginabi.MethodHostAntigravityRecordBusinessAttempt:
+		return h.callHostAntigravityRecordBusinessAttempt(ctx, request)
 	default:
 		return nil, fmt.Errorf("unsupported host callback %s", method)
 	}
@@ -670,6 +693,30 @@ func (h *Host) resolveOwnedCallbackContext(ctx context.Context, callbackID strin
 		return nil, nil, false, fmt.Errorf("host callback ID does not belong to the calling plugin instance")
 	}
 	return targetCtx, closedCh, true, nil
+}
+
+func (h *Host) callHostAntigravityRecordBusinessAttempt(ctx context.Context, request []byte) ([]byte, error) {
+	var req pluginapi.HostAntigravityBusinessAttemptRequest
+	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+		return nil, fmt.Errorf("decode host antigravity business attempt request: %w", errUnmarshal)
+	}
+	targetCtx, _, exists, errResolve := h.resolveOwnedCallbackContext(ctx, req.HostCallbackID)
+	if errResolve != nil {
+		return nil, errResolve
+	}
+	if !exists {
+		return nil, fmt.Errorf("host callback context is closed")
+	}
+	expectedAuthID := callbackExecutionAuthIDFromContext(targetCtx)
+	if expectedAuthID == "" {
+		return nil, fmt.Errorf("host callback context is not bound to an authenticated executor call")
+	}
+	authID := strings.TrimSpace(req.AuthID)
+	if authID != "" && authID != expectedAuthID {
+		return nil, fmt.Errorf("auth_id does not match active execution credential")
+	}
+	coreauth.RecordAntigravityBusinessExecutionAttempt(targetCtx, expectedAuthID)
+	return marshalRPCResult(rpcEmptyResponse{})
 }
 
 func (h *Host) callHostContextDone(ctx context.Context, request []byte) ([]byte, error) {
