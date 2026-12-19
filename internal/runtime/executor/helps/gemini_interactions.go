@@ -192,16 +192,10 @@ func SanitizeGeminiInteractionsToolSchemasDoc(doc *ojson.Doc) bool {
 			continue
 		}
 		for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
-			params := tool.Get(field)
-			if !params.Exists() || !params.IsObject() {
-				continue
-			}
-			cleaned := util.StripDanglingJSONSchemaRefs(params.Raw)
-			if cleaned == params.Raw {
-				continue
-			}
-			if errSet := doc.SetRaw(fmt.Sprintf("tools.%d.%s", idx, field), cleaned); errSet == nil {
-				changed = true
+			if params := tool.Get(field); params.Exists() && params.IsObject() {
+				if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s", idx, field)) {
+					changed = true
+				}
 			}
 		}
 		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
@@ -214,16 +208,10 @@ func SanitizeGeminiInteractionsToolSchemasDoc(doc *ojson.Doc) bool {
 					continue
 				}
 				for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
-					params := decl.Get(field)
-					if !params.Exists() || !params.IsObject() {
-						continue
-					}
-					cleaned := util.StripDanglingJSONSchemaRefs(params.Raw)
-					if cleaned == params.Raw {
-						continue
-					}
-					if errSet := doc.SetRaw(fmt.Sprintf("tools.%d.%s.%d.%s", idx, declKey, j, field), cleaned); errSet == nil {
-						changed = true
+					if params := decl.Get(field); params.Exists() && params.IsObject() {
+						if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s.%d.%s", idx, declKey, j, field)) {
+							changed = true
+						}
 					}
 				}
 			}

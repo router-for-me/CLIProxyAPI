@@ -383,6 +383,28 @@ func firstExistingPath(root ojson.Result, paths []string) ojson.Result {
 	return ojson.Result{}
 }
 
+func firstNonNullPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.Type != ojson.Null {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func buildInteractionsFunctionToolFromGemini(node ojson.Result) []byte {
+	entryDoc := ojson.NewDocString(`{"type":"function","name":""}`)
+	_ = entryDoc.Set("name", node.Get("name").String())
+	if desc := node.Get("description"); desc.Exists() {
+		_ = entryDoc.Set("description", desc.String())
+	}
+	if params := firstNonNullPath(node, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"}); params.Exists() {
+		_ = entryDoc.SetRaw("parameters", params.Raw)
+		normalizeGeminiFunctionParametersJSONSchemaDoc(entryDoc, "parameters")
+	}
+	return entryDoc.Bytes()
+}
+
 func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -392,29 +414,24 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	var normalizedItems [][]byte
+	appendBuiltin := func(toolType string, cfg ojson.Result) {
+		if raw, errMarshal := json.Marshal(geminiBuiltinToolToInteractionsEntry(toolType, cfg)); errMarshal == nil {
+			normalizedItems = append(normalizedItems, raw)
+		}
+	}
 	tools.ForEach(func(_, tool ojson.Result) bool {
 		if uc := firstExistingPath(tool, []string{"urlContext", "url_context"}); uc.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("url_context", uc))
+			appendBuiltin("url_context", uc)
 		}
 		if ce := firstExistingPath(tool, []string{"codeExecution", "code_execution"}); ce.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("code_execution", ce))
+			appendBuiltin("code_execution", ce)
 		}
 		if gs := firstExistingPath(tool, []string{"googleSearch", "google_search"}); gs.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("google_search", gs))
+			appendBuiltin("google_search", gs)
 		}
 		if name := tool.Get("name"); name.Exists() {
-			entry := map[string]any{
-				"type": "function",
-				"name": name.String(),
-			}
-			if desc := tool.Get("description"); desc.Exists() {
-				entry["description"] = desc.String()
-			}
-			if params := firstExistingPath(tool, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() && params.Type != ojson.Null {
-				entry["parameters"] = json.RawMessage(normalizeGeminiFunctionParametersJSONSchema(params.Raw))
-			}
-			normalized = append(normalized, entry)
+			normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(tool))
 			return true
 		}
 		decls := tool.Get("functionDeclarations")
@@ -422,33 +439,18 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 			decls = tool.Get("function_declarations")
 		}
 		decls.ForEach(func(_, decl ojson.Result) bool {
-			if name := decl.Get("name"); name.Exists() {
-				entry := map[string]any{
-					"type": "function",
-					"name": name.String(),
-				}
-				if desc := decl.Get("description"); desc.Exists() {
-					entry["description"] = desc.String()
-				}
-				if params := firstExistingPath(decl, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() && params.Type != ojson.Null {
-					entry["parameters"] = json.RawMessage(normalizeGeminiFunctionParametersJSONSchema(params.Raw))
-				}
-				normalized = append(normalized, entry)
+			if decl.Get("name").Exists() {
+				normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(decl))
 			}
 			return true
 		})
 		return true
 	})
-	if len(normalized) == 0 {
+	if len(normalizedItems) == 0 {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = outDoc.SetRaw("tools", tools.Raw)
-		return
-	}
-	_ = outDoc.SetRawBytes("tools", raw)
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", normalizedItems)
 }
 
 func geminiBuiltinToolToInteractionsEntry(toolType string, cfg ojson.Result) map[string]any {
@@ -1299,38 +1301,72 @@ func toSnakeCase(s string) string {
 	return strings.ToLower(out.String())
 }
 
-func normalizeGeminiFunctionParametersJSONSchema(raw string) string {
-	normalized := util.NormalizeJSONSchemaNumericConstraints(raw)
-	return util.StripDanglingJSONSchemaRefs(normalized)
+func normalizeGeminiFunctionParametersJSONSchemaDoc(doc *ojson.Doc, path string) bool {
+	changed := util.NormalizeJSONSchemaNumericConstraintsDoc(doc, path)
+	if util.NormalizeJSONSchemaProtobufTypesDoc(doc, path) {
+		changed = true
+	}
+	if util.StripDanglingJSONSchemaRefsDoc(doc, path) {
+		changed = true
+	}
+	return changed
 }
 
 func normalizeGeminiFunctionDeclarationDoc(decl ojson.Result) []byte {
 	if !decl.IsObject() {
 		return []byte(decl.Raw)
 	}
-	params := firstExistingPath(decl, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"})
-	needsRewrite := decl.Get("parameters").Exists() || decl.Get("parameters_json_schema").Exists()
-	cleaned := ""
-	if params.Exists() {
-		if params.Type == ojson.Null {
-			needsRewrite = true
-		} else {
-			cleaned = normalizeGeminiFunctionParametersJSONSchema(params.Raw)
-			if cleaned != params.Raw {
-				needsRewrite = true
-			}
+	pjs := decl.Get("parametersJsonSchema")
+	pjsSnake := decl.Get("parameters_json_schema")
+	protoParams := decl.Get("parameters")
+
+	hasNonNullPJS := pjs.Exists() && pjs.Type != ojson.Null
+	hasNonNullPJSSnake := pjsSnake.Exists() && pjsSnake.Type != ojson.Null
+
+	// Preserve valid Gemini Protobuf Schema passthroughs (e.g. uppercase OBJECT/STRING
+	// types or nullable:true without JSON-Schema-only keywords) on their native
+	// parameters carrier instead of re-homing them onto parametersJsonSchema.
+	if !hasNonNullPJS && !hasNonNullPJSSnake && protoParams.Exists() && protoParams.Type != ojson.Null && util.IsGeminiProtobufSchema(protoParams) {
+		if !pjs.Exists() && !pjsSnake.Exists() {
+			return []byte(decl.Raw)
 		}
-	}
-	if !needsRewrite {
-		return []byte(decl.Raw)
-	}
-	declDoc := ojson.NewDocString(decl.Raw)
-	_ = util.DeleteJSONDocIfExists(declDoc, "parameters")
-	_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
-	if params.Exists() && params.Type != ojson.Null {
-		_ = declDoc.SetRaw("parametersJsonSchema", cleaned)
-	} else {
+		declDoc := ojson.NewDocString(decl.Raw)
 		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	params := firstNonNullPath(decl, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"})
+	if !params.Exists() {
+		if !pjs.Exists() && !pjsSnake.Exists() && !protoParams.Exists() {
+			return []byte(decl.Raw)
+		}
+		declDoc := ojson.NewDocString(decl.Raw)
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	declDoc := ojson.NewDocString(decl.Raw)
+	mutated := false
+	if protoParams.Exists() {
+		_ = declDoc.Delete("parameters")
+		mutated = true
+	}
+	if pjsSnake.Exists() {
+		_ = declDoc.Delete("parameters_json_schema")
+		mutated = true
+	}
+	if !hasNonNullPJS {
+		_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+		mutated = true
+	}
+	if normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema") {
+		mutated = true
+	}
+	if !mutated {
+		return []byte(decl.Raw)
 	}
 	return declDoc.Bytes()
 }
@@ -1418,8 +1454,9 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 				if desc := tool.Get("description"); desc.Exists() {
 					_ = declDoc.Set("description", desc.String())
 				}
-				if params := firstExistingPath(tool, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() && params.Type != ojson.Null {
-					_ = declDoc.SetRaw("parametersJsonSchema", normalizeGeminiFunctionParametersJSONSchema(params.Raw))
+				if params := firstNonNullPath(tool, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() {
+					_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+					normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema")
 				}
 				entryDoc := ojson.NewDocString(`{"functionDeclarations":[]}`)
 				translatorcommon.SetRawArrayItemsDoc(entryDoc, "functionDeclarations", [][]byte{declDoc.Bytes()})

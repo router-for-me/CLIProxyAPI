@@ -41,11 +41,24 @@ var jsonSchemaSingleSubschemaKeywords = map[string]struct{}{
 
 // maxDanglingRefCleanupPasses bounds convergence passes when removing a
 // combinator branch shifts array indices referenced by another local pointer.
-const maxDanglingRefCleanupPasses = 8
+const maxDanglingRefCleanupPasses = 16
 
 type jsonSchemaResource struct {
-	root    ojson.Result
-	anchors map[string]struct{}
+	root          ojson.Result
+	docPath       string
+	anchors       map[string]struct{}
+	allowLegacyID bool
+}
+
+type refPointerRewrite struct {
+	docPath string
+	newRef  string // empty means delete docPath
+}
+
+type referencedCompactionPlan struct {
+	rewrites    []refPointerRewrite
+	keptDeletes []string
+	dropDeletes []string // descending index order
 }
 
 // StripDanglingJSONSchemaRefs removes unresolvable local fragment $ref pointers
@@ -61,22 +74,76 @@ func StripDanglingJSONSchemaRefs(raw string) string {
 	if raw == "" || !strings.Contains(raw, `"$ref"`) {
 		return raw
 	}
-
 	root := ojson.Parse(raw)
 	if !root.IsObject() {
 		return raw
 	}
+	doc := ojson.NewDocString(raw)
+	if !StripDanglingJSONSchemaRefsDoc(doc, "") {
+		return raw
+	}
+	return doc.String()
+}
 
-	var doc *ojson.Doc
-	current := root
+// StripDanglingJSONSchemaRefsDoc performs dangling local $ref cleanup in place
+// on doc at basePath (or the document root when basePath is empty). It returns
+// true if any edit was applied to doc, leaving valid schemas untouched.
+func StripDanglingJSONSchemaRefsDoc(doc *ojson.Doc, basePath string) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	current := schemaNodeAtPathDoc(doc, basePath)
+	if !current.IsObject() || !strings.Contains(current.Raw, `"$ref"`) {
+		return false
+	}
+
+	allowLegacyID := usesLegacyDraftIDKeyword(current)
+	modified := false
+
 	for pass := 0; pass < maxDanglingRefCleanupPasses; pass++ {
-		resource := newJSONSchemaResource(current)
-		deletes, _ := planDanglingRefDeletes(current, "", resource, true)
+		resource := newJSONSchemaResource(current, basePath, allowLegacyID)
+		var refCompact *referencedCompactionPlan
+		deletes, _ := planDanglingRefDeletes(current, basePath, "", resource, true, pass+1 < maxDanglingRefCleanupPasses, &refCompact)
+
+		if refCompact != nil {
+			applied := false
+			for _, rw := range refCompact.rewrites {
+				if rw.docPath == "" {
+					continue
+				}
+				if rw.newRef == "" {
+					if doc.Delete(rw.docPath) == nil {
+						applied = true
+					}
+				} else {
+					if doc.Set(rw.docPath, rw.newRef) == nil {
+						applied = true
+					}
+				}
+			}
+			for _, p := range refCompact.keptDeletes {
+				if p != "" && doc.Delete(p) == nil {
+					applied = true
+				}
+			}
+			for _, p := range refCompact.dropDeletes {
+				if p != "" && doc.Delete(p) == nil {
+					applied = true
+				}
+			}
+			if !applied {
+				break
+			}
+			modified = true
+			current = schemaNodeAtPathDoc(doc, basePath)
+			if !current.IsObject() {
+				break
+			}
+			continue
+		}
+
 		if len(deletes) == 0 {
 			break
-		}
-		if doc == nil {
-			doc = ojson.NewDocString(raw)
 		}
 		applied := false
 		for _, path := range deletes {
@@ -90,39 +157,63 @@ func StripDanglingJSONSchemaRefs(raw string) string {
 		if !applied {
 			break
 		}
-		current = doc.Get("@this")
+		modified = true
+		current = schemaNodeAtPathDoc(doc, basePath)
 		if !current.IsObject() {
 			break
 		}
 	}
 
-	if doc == nil {
-		return raw
+	if !modified {
+		return false
 	}
 
 	if current.IsObject() {
 		var emptyDefs []string
-		collectEmptyJSONSchemaDefPaths(current, "", &emptyDefs)
+		collectEmptyJSONSchemaDefPaths(current, basePath, &emptyDefs)
 		for _, path := range emptyDefs {
 			_ = doc.Delete(path)
 		}
 	}
 
-	return doc.String()
+	return true
 }
 
-func newJSONSchemaResource(root ojson.Result) *jsonSchemaResource {
+func schemaNodeAtPathDoc(doc *ojson.Doc, basePath string) ojson.Result {
+	if basePath == "" {
+		return doc.Get("@this")
+	}
+	return doc.Get(basePath)
+}
+
+func usesLegacyDraftIDKeyword(root ojson.Result) bool {
+	schemaURI, ok := lookupObjectMember(root, "$schema")
+	if !ok || schemaURI.Type != ojson.String {
+		return false
+	}
+	lower := strings.ToLower(schemaURI.Str)
+	return strings.Contains(lower, "draft-04") || strings.Contains(lower, "draft-03")
+}
+
+func newJSONSchemaResource(root ojson.Result, docPath string, allowLegacyID bool) *jsonSchemaResource {
 	anchors := make(map[string]struct{})
-	collectJSONSchemaResourceAnchors(root, anchors, true)
+	collectJSONSchemaResourceAnchors(root, anchors, true, allowLegacyID)
 	return &jsonSchemaResource{
-		root:    root,
-		anchors: anchors,
+		root:          root,
+		docPath:       docPath,
+		anchors:       anchors,
+		allowLegacyID: allowLegacyID,
 	}
 }
 
-func hasEmbeddedResourceID(node ojson.Result) bool {
-	for _, idKey := range []string{"$id", "id"} {
-		if idVal, ok := lookupObjectMember(node, idKey); ok && idVal.Type == ojson.String {
+func hasEmbeddedResourceID(node ojson.Result, allowLegacyID bool) bool {
+	if idVal, ok := lookupObjectMember(node, "$id"); ok && idVal.Type == ojson.String {
+		if idVal.Str != "" && !strings.HasPrefix(idVal.Str, "#") {
+			return true
+		}
+	}
+	if allowLegacyID {
+		if idVal, ok := lookupObjectMember(node, "id"); ok && idVal.Type == ojson.String {
 			if idVal.Str != "" && !strings.HasPrefix(idVal.Str, "#") {
 				return true
 			}
@@ -132,13 +223,14 @@ func hasEmbeddedResourceID(node ojson.Result) bool {
 }
 
 // collectJSONSchemaResourceAnchors gathers $anchor, $dynamicAnchor, and Draft-07
-// fragment $id/#anchor declarations belonging to the current schema resource,
-// stopping at nested subschemas that establish their own $id resource scope.
-func collectJSONSchemaResourceAnchors(node ojson.Result, anchors map[string]struct{}, isResourceRoot bool) {
+// fragment $id/#anchor (or Draft-04 fragment id/#anchor) declarations belonging to
+// the current schema resource, stopping at nested subschemas that establish their
+// own resource scope.
+func collectJSONSchemaResourceAnchors(node ojson.Result, anchors map[string]struct{}, isResourceRoot, allowLegacyID bool) {
 	if !node.IsObject() {
 		return
 	}
-	if !isResourceRoot && hasEmbeddedResourceID(node) {
+	if !isResourceRoot && hasEmbeddedResourceID(node, allowLegacyID) {
 		return
 	}
 
@@ -150,8 +242,13 @@ func collectJSONSchemaResourceAnchors(node ojson.Result, anchors map[string]stru
 				anchors[val.Str] = struct{}{}
 			}
 			return true
-		case "$id", "id":
+		case "$id":
 			if val.Type == ojson.String && strings.HasPrefix(val.Str, "#") && len(val.Str) > 1 {
+				anchors[val.Str[1:]] = struct{}{}
+			}
+			return true
+		case "id":
+			if allowLegacyID && val.Type == ojson.String && strings.HasPrefix(val.Str, "#") && len(val.Str) > 1 {
 				anchors[val.Str[1:]] = struct{}{}
 			}
 			return true
@@ -164,7 +261,7 @@ func collectJSONSchemaResourceAnchors(node ojson.Result, anchors map[string]stru
 			if val.IsObject() {
 				val.ForEach(func(_, child ojson.Result) bool {
 					if child.IsObject() {
-						collectJSONSchemaResourceAnchors(child, anchors, false)
+						collectJSONSchemaResourceAnchors(child, anchors, false, allowLegacyID)
 					}
 					return true
 				})
@@ -173,62 +270,73 @@ func collectJSONSchemaResourceAnchors(node ojson.Result, anchors map[string]stru
 			if val.IsArray() {
 				val.ForEach(func(_, elem ojson.Result) bool {
 					if elem.IsObject() {
-						collectJSONSchemaResourceAnchors(elem, anchors, false)
+						collectJSONSchemaResourceAnchors(elem, anchors, false, allowLegacyID)
 					}
 					return true
 				})
 			}
 		case "not":
 			if val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, anchors, false)
+				collectJSONSchemaResourceAnchors(val, anchors, false, allowLegacyID)
 			}
 		case "items":
 			if val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, anchors, false)
+				collectJSONSchemaResourceAnchors(val, anchors, false, allowLegacyID)
 			} else if val.IsArray() {
 				val.ForEach(func(_, elem ojson.Result) bool {
 					if elem.IsObject() {
-						collectJSONSchemaResourceAnchors(elem, anchors, false)
+						collectJSONSchemaResourceAnchors(elem, anchors, false, allowLegacyID)
 					}
 					return true
 				})
 			}
 		default:
 			if _, isSingle := jsonSchemaSingleSubschemaKeywords[key]; isSingle && val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, anchors, false)
+				collectJSONSchemaResourceAnchors(val, anchors, false, allowLegacyID)
 			}
 		}
 		return true
 	})
 }
 
+func appendJSONPointerSegment(basePointer, segment string) string {
+	escaped := strings.ReplaceAll(strings.ReplaceAll(segment, "~", "~0"), "/", "~1")
+	return basePointer + "/" + escaped
+}
+
 // planDanglingRefDeletes computes an ordered list of ojson.Doc delete paths for
-// one cleanup pass. Edits inside kept array elements are emitted before any
-// element deletions on that array, and array element deletions are emitted in
-// descending index order so every path stays index-valid when applied.
-func planDanglingRefDeletes(node ojson.Result, path string, resource *jsonSchemaResource, isResourceRoot bool) (deletes []string, becameEmpty bool) {
-	if !node.IsObject() {
+// one cleanup pass. If compacting a combinator array would shift indices referenced
+// by another local JSON Pointer within the same resource, it populates refCompact
+// so those pointers are rewritten atomically before the array elements are deleted.
+func planDanglingRefDeletes(node ojson.Result, docPath, relPointer string, resource *jsonSchemaResource, isResourceRoot, hasNextPass bool, refCompact **referencedCompactionPlan) (deletes []string, becameEmpty bool) {
+	if !node.IsObject() || *refCompact != nil {
 		return nil, false
 	}
 	activeResource := resource
-	if !isResourceRoot && hasEmbeddedResourceID(node) {
-		activeResource = newJSONSchemaResource(node)
+	activePointer := relPointer
+	if !isResourceRoot && hasEmbeddedResourceID(node, resource.allowLegacyID) {
+		activeResource = newJSONSchemaResource(node, docPath, resource.allowLegacyID)
+		activePointer = ""
 	}
 
 	deletedKeys := make(map[string]struct{})
 	lostConstraint := false
 
 	node.ForEach(func(keyRes, val ojson.Result) bool {
+		if *refCompact != nil {
+			return false
+		}
 		key := keyRes.Str
 		if isLiteralValueKeyword(key) {
 			return true
 		}
-		childPath := joinPath(path, ojson.Escape(key))
+		childDocPath := joinPath(docPath, ojson.Escape(key))
+		childPointer := appendJSONPointerSegment(activePointer, key)
 
 		switch key {
 		case "$ref":
 			if val.Type == ojson.String && isLocalRefDangling(val.Str, activeResource) {
-				deletes = append(deletes, childPath)
+				deletes = append(deletes, childDocPath)
 				deletedKeys[key] = struct{}{}
 				lostConstraint = true
 			}
@@ -238,11 +346,15 @@ func planDanglingRefDeletes(node ojson.Result, path string, resource *jsonSchema
 				return true
 			}
 			val.ForEach(func(nameRes, child ojson.Result) bool {
+				if *refCompact != nil {
+					return false
+				}
 				if !child.IsObject() {
 					return true // array dependencies or boolean schemas are not object subschemas
 				}
-				entryPath := joinPath(childPath, ojson.Escape(nameRes.Str))
-				childDeletes, _ := planDanglingRefDeletes(child, entryPath, activeResource, false)
+				entryDocPath := joinPath(childDocPath, ojson.Escape(nameRes.Str))
+				entryPointer := appendJSONPointerSegment(childPointer, nameRes.Str)
+				childDeletes, _ := planDanglingRefDeletes(child, entryDocPath, entryPointer, activeResource, false, hasNextPass, refCompact)
 				deletes = append(deletes, childDeletes...)
 				return true
 			})
@@ -254,36 +366,72 @@ func planDanglingRefDeletes(node ojson.Result, path string, resource *jsonSchema
 			elems := val.Array()
 			var keptDeletes []string
 			var dropIndices []int
+			droppedSet := make(map[int]bool)
 			for idx, elem := range elems {
+				if *refCompact != nil {
+					return false
+				}
 				if !elem.IsObject() {
 					continue
 				}
-				elemPath := joinPath(childPath, strconv.Itoa(idx))
-				elemDeletes, elemEmpty := planDanglingRefDeletes(elem, elemPath, activeResource, false)
+				idxStr := strconv.Itoa(idx)
+				elemDocPath := joinPath(childDocPath, idxStr)
+				elemPointer := childPointer + "/" + idxStr
+				elemDeletes, elemEmpty := planDanglingRefDeletes(elem, elemDocPath, elemPointer, activeResource, false, hasNextPass, refCompact)
+				if *refCompact != nil {
+					return false
+				}
 				if elemEmpty {
 					dropIndices = append(dropIndices, idx)
+					droppedSet[idx] = true
 					continue
 				}
 				keptDeletes = append(keptDeletes, elemDeletes...)
 			}
 			if len(dropIndices) == len(elems) && len(elems) > 0 {
-				deletes = append(deletes, childPath)
+				deletes = append(deletes, childDocPath)
 				deletedKeys[key] = struct{}{}
 				lostConstraint = true
+			} else if len(dropIndices) > 0 {
+				indexMap := make([]int, len(elems))
+				nextIdx := 0
+				for i := range elems {
+					if droppedSet[i] {
+						indexMap[i] = -1
+						continue
+					}
+					indexMap[i] = nextIdx
+					nextIdx++
+				}
+				rewrites := collectCombinatorPointerRewrites(activeResource.root, activeResource.docPath, childPointer, indexMap, len(elems), activeResource.allowLegacyID, hasNextPass)
+				dropDeletes := make([]string, 0, len(dropIndices))
+				for i := len(dropIndices) - 1; i >= 0; i-- {
+					dropDeletes = append(dropDeletes, joinPath(childDocPath, strconv.Itoa(dropIndices[i])))
+				}
+				if len(rewrites) > 0 {
+					*refCompact = &referencedCompactionPlan{
+						rewrites:    rewrites,
+						keptDeletes: keptDeletes,
+						dropDeletes: dropDeletes,
+					}
+					return false
+				}
+				deletes = append(deletes, keptDeletes...)
+				deletes = append(deletes, dropDeletes...)
 			} else {
 				deletes = append(deletes, keptDeletes...)
-				for i := len(dropIndices) - 1; i >= 0; i-- {
-					deletes = append(deletes, joinPath(childPath, strconv.Itoa(dropIndices[i])))
-				}
 			}
 
 		case "not":
 			if !val.IsObject() {
 				return true
 			}
-			childDeletes, childEmpty := planDanglingRefDeletes(val, childPath, activeResource, false)
+			childDeletes, childEmpty := planDanglingRefDeletes(val, childDocPath, childPointer, activeResource, false, hasNextPass, refCompact)
+			if *refCompact != nil {
+				return false
+			}
 			if childEmpty {
-				deletes = append(deletes, childPath)
+				deletes = append(deletes, childDocPath)
 				deletedKeys[key] = struct{}{}
 				lostConstraint = true
 			} else {
@@ -295,39 +443,187 @@ func planDanglingRefDeletes(node ojson.Result, path string, resource *jsonSchema
 				return true
 			}
 			for idx, elem := range val.Array() {
+				if *refCompact != nil {
+					return false
+				}
 				if !elem.IsObject() {
 					continue
 				}
-				elemPath := joinPath(childPath, strconv.Itoa(idx))
-				elemDeletes, _ := planDanglingRefDeletes(elem, elemPath, activeResource, false)
+				idxStr := strconv.Itoa(idx)
+				elemDocPath := joinPath(childDocPath, idxStr)
+				elemPointer := childPointer + "/" + idxStr
+				elemDeletes, _ := planDanglingRefDeletes(elem, elemDocPath, elemPointer, activeResource, false, hasNextPass, refCompact)
 				deletes = append(deletes, elemDeletes...)
 			}
 
 		case "items":
 			if val.IsObject() {
-				childDeletes, _ := planDanglingRefDeletes(val, childPath, activeResource, false)
+				childDeletes, _ := planDanglingRefDeletes(val, childDocPath, childPointer, activeResource, false, hasNextPass, refCompact)
 				deletes = append(deletes, childDeletes...)
 			} else if val.IsArray() {
 				for idx, elem := range val.Array() {
+					if *refCompact != nil {
+						return false
+					}
 					if !elem.IsObject() {
 						continue
 					}
-					elemPath := joinPath(childPath, strconv.Itoa(idx))
-					elemDeletes, _ := planDanglingRefDeletes(elem, elemPath, activeResource, false)
+					idxStr := strconv.Itoa(idx)
+					elemDocPath := joinPath(childDocPath, idxStr)
+					elemPointer := childPointer + "/" + idxStr
+					elemDeletes, _ := planDanglingRefDeletes(elem, elemDocPath, elemPointer, activeResource, false, hasNextPass, refCompact)
 					deletes = append(deletes, elemDeletes...)
 				}
 			}
 
 		default:
 			if _, isSingle := jsonSchemaSingleSubschemaKeywords[key]; isSingle && val.IsObject() {
-				childDeletes, _ := planDanglingRefDeletes(val, childPath, activeResource, false)
+				childDeletes, _ := planDanglingRefDeletes(val, childDocPath, childPointer, activeResource, false, hasNextPass, refCompact)
 				deletes = append(deletes, childDeletes...)
 			}
 		}
 		return true
 	})
 
+	if *refCompact != nil {
+		return nil, false
+	}
 	return deletes, lostConstraint && isRemainingSchemaEmptyOrAnnotationOnly(node, deletedKeys)
+}
+
+// collectCombinatorPointerRewrites scans a schema resource for local JSON
+// Pointer $refs targeting elements of combPointer and returns atomic rewrites
+// preserving each kept element's target and invalidating dropped element refs.
+func collectCombinatorPointerRewrites(resourceRoot ojson.Result, resourceDocPath, combPointer string, indexMap []int, origLen int, allowLegacyID, hasNextPass bool) []refPointerRewrite {
+	prefix := combPointer + "/"
+	var rewrites []refPointerRewrite
+	var walk func(node ojson.Result, docPath string, isRoot bool)
+	walk = func(node ojson.Result, docPath string, isRoot bool) {
+		if !node.IsObject() {
+			return
+		}
+		if !isRoot && hasEmbeddedResourceID(node, allowLegacyID) {
+			return
+		}
+		node.ForEach(func(keyRes, val ojson.Result) bool {
+			key := keyRes.Str
+			if isLiteralValueKeyword(key) {
+				return true
+			}
+			childPath := joinPath(docPath, ojson.Escape(key))
+			switch key {
+			case "$ref":
+				if val.Type != ojson.String {
+					return true
+				}
+				if newRef, needsRewrite := rewriteCombinatorElementRef(val.Str, combPointer, prefix, indexMap, origLen, hasNextPass); needsRewrite {
+					rewrites = append(rewrites, refPointerRewrite{docPath: childPath, newRef: newRef})
+				}
+			case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies":
+				if val.IsObject() {
+					val.ForEach(func(nameRes, child ojson.Result) bool {
+						if child.IsObject() {
+							walk(child, joinPath(childPath, ojson.Escape(nameRes.Str)), false)
+						}
+						return true
+					})
+				}
+			case "oneOf", "anyOf", "allOf", "prefixItems":
+				if val.IsArray() {
+					for idx, elem := range val.Array() {
+						if elem.IsObject() {
+							walk(elem, joinPath(childPath, strconv.Itoa(idx)), false)
+						}
+					}
+				}
+			case "not":
+				if val.IsObject() {
+					walk(val, childPath, false)
+				}
+			case "items":
+				if val.IsObject() {
+					walk(val, childPath, false)
+				} else if val.IsArray() {
+					for idx, elem := range val.Array() {
+						if elem.IsObject() {
+							walk(elem, joinPath(childPath, strconv.Itoa(idx)), false)
+						}
+					}
+				}
+			default:
+				if _, isSingle := jsonSchemaSingleSubschemaKeywords[key]; isSingle && val.IsObject() {
+					walk(val, childPath, false)
+				}
+			}
+			return true
+		})
+	}
+	walk(resourceRoot, resourceDocPath, true)
+	return rewrites
+}
+
+func rewriteCombinatorElementRef(ref, combPointer, prefix string, indexMap []int, origLen int, hasNextPass bool) (string, bool) {
+	if !strings.HasPrefix(ref, "#") || ref == "#" {
+		return "", false
+	}
+	rawFragment := ref[1:]
+	if strings.HasPrefix(rawFragment, prefix) {
+		rest := rawFragment[len(prefix):]
+		idxToken := rest
+		suffix := ""
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			idxToken = rest[:slash]
+			suffix = rest[slash:]
+		}
+		if oldIdx, err := strconv.Atoi(idxToken); err == nil && oldIdx >= 0 && oldIdx < len(indexMap) {
+			newIdx := indexMap[oldIdx]
+			if newIdx == oldIdx {
+				return "", false
+			}
+			if newIdx < 0 {
+				if hasNextPass {
+					return "#" + combPointer + "/" + strconv.Itoa(origLen) + suffix, true
+				}
+				return "", true // delete directly when no further pass remains
+			}
+			return "#" + combPointer + "/" + strconv.Itoa(newIdx) + suffix, true
+		}
+	}
+
+	decodedFragment, err := url.PathUnescape(rawFragment)
+	if err != nil || !strings.HasPrefix(decodedFragment, prefix) {
+		return "", false
+	}
+	rest := decodedFragment[len(prefix):]
+	idxToken := rest
+	suffix := ""
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		idxToken = rest[:slash]
+		suffix = rest[slash:]
+	}
+	oldIdx, err := strconv.Atoi(idxToken)
+	if err != nil || oldIdx < 0 || oldIdx >= len(indexMap) {
+		return "", false
+	}
+	newIdx := indexMap[oldIdx]
+	if newIdx == oldIdx {
+		return "", false
+	}
+	if newIdx < 0 {
+		if hasNextPass {
+			return "#" + encodeJSONPointerFragment(combPointer+"/"+strconv.Itoa(origLen)+suffix), true
+		}
+		return "", true
+	}
+	return "#" + encodeJSONPointerFragment(combPointer+"/"+strconv.Itoa(newIdx)+suffix), true
+}
+
+func encodeJSONPointerFragment(pointer string) string {
+	parts := strings.Split(pointer, "/")
+	for i := 1; i < len(parts); i++ {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
 }
 
 func isRemainingSchemaEmptyOrAnnotationOnly(node ojson.Result, deletedKeys map[string]struct{}) bool {
@@ -527,4 +823,128 @@ func lookupObjectMember(obj ojson.Result, targetKey string) (ojson.Result, bool)
 
 func unescapeJSONPointerToken(token string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
+}
+
+// protoUppercaseSchemaTypes maps uppercase Google Protobuf Schema.Type enum
+// string spellings to standard lowercase JSON Schema type names.
+var protoUppercaseSchemaTypes = map[string]string{
+	"STRING":  "string",
+	"NUMBER":  "number",
+	"INTEGER": "integer",
+	"BOOLEAN": "boolean",
+	"ARRAY":   "array",
+	"OBJECT":  "object",
+	"NULL":    "null",
+}
+
+// protoOnlySchemaKeywords are OpenAPI 3.0 / Google Protobuf Schema fields that
+// are not standard JSON Schema Draft 2020-12 keywords.
+var protoOnlySchemaKeywords = map[string]struct{}{
+	"nullable":          {},
+	"any_of":            {},
+	"min_length":        {},
+	"max_length":        {},
+	"min_items":         {},
+	"max_items":         {},
+	"min_properties":    {},
+	"max_properties":    {},
+	"property_ordering": {},
+}
+
+// jsonSchemaOnlyKeywords are JSON Schema keywords unsupported by Google's
+// Protobuf Schema message (FunctionDeclaration.parameters).
+var jsonSchemaOnlyKeywords = map[string]struct{}{
+	"$ref":                  {},
+	"$defs":                 {},
+	"definitions":           {},
+	"oneOf":                 {},
+	"allOf":                 {},
+	"not":                   {},
+	"additionalProperties":  {},
+	"additionalItems":       {},
+	"$schema":               {},
+	"$id":                   {},
+	"$anchor":               {},
+	"$dynamicAnchor":        {},
+	"const":                 {},
+	"exclusiveMinimum":      {},
+	"exclusiveMaximum":      {},
+	"multipleOf":            {},
+	"uniqueItems":           {},
+	"contains":              {},
+	"minContains":           {},
+	"maxContains":           {},
+	"dependentRequired":     {},
+	"patternProperties":     {},
+	"prefixItems":           {},
+	"dependentSchemas":      {},
+	"dependencies":          {},
+	"if":                    {},
+	"then":                  {},
+	"else":                  {},
+	"propertyNames":         {},
+	"unevaluatedProperties": {},
+	"unevaluatedItems":      {},
+	"contentSchema":         {},
+}
+
+// IsGeminiProtobufSchema reports whether node uses Google Protobuf Schema
+// conventions (uppercase type names such as OBJECT/STRING or Protobuf-only
+// fields such as nullable/any_of) without any JSON-Schema-only keywords.
+func IsGeminiProtobufSchema(node ojson.Result) bool {
+	if !node.IsObject() {
+		return false
+	}
+	hasProtoFeature := false
+	hasJSONSchemaOnly := false
+	walkJSONSchemaFields(node, "", func(key string, val ojson.Result, _ string) {
+		if hasJSONSchemaOnly {
+			return
+		}
+		if _, isJSONOnly := jsonSchemaOnlyKeywords[key]; isJSONOnly {
+			hasJSONSchemaOnly = true
+			return
+		}
+		if _, isProtoOnly := protoOnlySchemaKeywords[key]; isProtoOnly {
+			hasProtoFeature = true
+			return
+		}
+		if key == "type" {
+			if val.IsArray() {
+				hasJSONSchemaOnly = true
+				return
+			}
+			if val.Type == ojson.String {
+				if _, isUpper := protoUppercaseSchemaTypes[val.Str]; isUpper {
+					hasProtoFeature = true
+				}
+			}
+		}
+	})
+	return hasProtoFeature && !hasJSONSchemaOnly
+}
+
+// NormalizeJSONSchemaProtobufTypesDoc lowercases uppercase Google Protobuf
+// Schema.Type enum string spellings (STRING, OBJECT, etc.) on schema "type"
+// keywords in place on doc at basePath.
+func NormalizeJSONSchemaProtobufTypesDoc(doc *ojson.Doc, basePath string) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	node := schemaNodeAtPathDoc(doc, basePath)
+	if !node.IsObject() {
+		return false
+	}
+	changed := false
+	walkJSONSchemaFields(node, basePath, func(key string, val ojson.Result, path string) {
+		if key != "type" || val.Type != ojson.String {
+			return
+		}
+		if lower, ok := protoUppercaseSchemaTypes[val.Str]; ok {
+			if doc.Set(path, lower) == nil {
+				changed = true
+			}
+		}
+	})
+	return changed
 }

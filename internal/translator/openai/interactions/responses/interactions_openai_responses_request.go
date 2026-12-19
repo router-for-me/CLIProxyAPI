@@ -1154,7 +1154,8 @@ func appendResponsesToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result,
 		} else {
 			params := util.ResponsesToolParameters(descriptor.Tool)
 			if params.Exists() {
-				_ = itemDoc.SetRaw("parameters", util.StripDanglingJSONSchemaRefs(params.Raw))
+				_ = itemDoc.SetRaw("parameters", params.Raw)
+				util.StripDanglingJSONSchemaRefsDoc(itemDoc, "parameters")
 			}
 		}
 

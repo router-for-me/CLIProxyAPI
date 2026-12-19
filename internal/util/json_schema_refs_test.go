@@ -76,6 +76,14 @@ func TestStripDanglingJSONSchemaRefs_PreservesValidSchemasByteForByte(t *testing
 			input: `{"type":"object","properties":{"sub":{"$id":"https://example.com/sub","type":"object","properties":{"x":{"$ref":"#/$defs/Local"}},"$defs":{"Local":{"type":"string"}}}}}`,
 		},
 		{
+			name:  "draft 2020-12 ignores legacy id keyword on subschema",
+			input: `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"Text":{"type":"string"}},"properties":{"x":{"id":"field-x","$ref":"#/$defs/Text"}}}`,
+		},
+		{
+			name:  "default dialect without $schema ignores legacy id keyword on subschema",
+			input: `{"type":"object","$defs":{"Text":{"type":"string"}},"properties":{"x":{"id":"field-x","$ref":"#/$defs/Text"}}}`,
+		},
+		{
 			name:  "external URI ref left untouched",
 			input: `{"type":"object","properties":{"ext":{"$ref":"https://example.com/common.json#/$defs/Thing"}}}`,
 		},
@@ -228,18 +236,63 @@ func TestStripDanglingJSONSchemaRefs_CombinatorsAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("revalidates index-based pointers after combinator branch removal for idempotency", func(t *testing.T) {
-		input := `{"oneOf":[{"$ref":"#/$defs/Missing"},{"type":"string"}],"properties":{"x":{"$ref":"#/oneOf/1"}}}`
+	t.Run("draft-04 dialect honors legacy id resource boundary", func(t *testing.T) {
+		input := `{"$schema":"http://json-schema.org/draft-04/schema#","type":"object","definitions":{"Outer":{"type":"string"}},"properties":{"sub":{"id":"https://example.com/sub","type":"object","properties":{"bad":{"$ref":"#/definitions/Outer"},"good":{"$ref":"#/definitions/Inner"}},"definitions":{"Inner":{"type":"integer"}}}}}`
+		got := StripDanglingJSONSchemaRefs(input)
+		parsed := ojson.Parse(got)
+		if parsed.Get("properties.sub.properties.bad.$ref").Exists() {
+			t.Fatalf("draft-04 id resource must isolate outer ref: %s", got)
+		}
+		if parsed.Get("properties.sub.properties.good.$ref").String() != "#/definitions/Inner" {
+			t.Fatalf("draft-04 id resource local ref lost: %s", got)
+		}
+	})
+
+	t.Run("preserves JSON Pointer targets and invalidates dropped targets when compacting combinator arrays", func(t *testing.T) {
+		input := `{"$defs":{"C":{"oneOf":[{"$ref":"#/$defs/Missing"},{"type":"object","properties":{"name":{"type":"string"}}},{"type":"integer"}]}},"properties":{"kept":{"$ref":"#/$defs/C/oneOf/1"},"keptNested":{"$ref":"#/$defs/C/oneOf/1/properties/name"},"droppedProp":{"$ref":"#/$defs/C/oneOf/0"},"droppedComb":{"anyOf":[{"$ref":"#/$defs/C/oneOf/0"},{"type":"boolean"}]}}}`
 		first := StripDanglingJSONSchemaRefs(input)
 		parsed := ojson.Parse(first)
-		if parsed.Get("oneOf.#").Int() != 1 || parsed.Get("oneOf.0.type").String() != "string" {
-			t.Fatalf("unexpected oneOf: %s", first)
+		if parsed.Get("$defs.C.oneOf.#").Int() != 2 || parsed.Get("$defs.C.oneOf.0.properties.name.type").String() != "string" || parsed.Get("$defs.C.oneOf.1.type").String() != "integer" {
+			t.Fatalf("unexpected compacted oneOf: %s", first)
 		}
-		if parsed.Get("properties.x.$ref").Exists() {
-			t.Fatalf("stale #/oneOf/1 ref should be stripped after oneOf[0] removal: %s", first)
+		if got := parsed.Get("properties.kept.$ref").String(); got != "#/$defs/C/oneOf/0" {
+			t.Fatalf("properties.kept.$ref = %q, want #/$defs/C/oneOf/0; got=%s", got, first)
+		}
+		if got := parsed.Get("properties.keptNested.$ref").String(); got != "#/$defs/C/oneOf/0/properties/name" {
+			t.Fatalf("properties.keptNested.$ref = %q, want #/$defs/C/oneOf/0/properties/name; got=%s", got, first)
+		}
+		if parsed.Get("properties.droppedProp.$ref").Exists() {
+			t.Fatalf("properties.droppedProp.$ref must be stripped instead of retargeting to oneOf[1]: %s", first)
+		}
+		if parsed.Get("properties.droppedComb.anyOf.#").Int() != 1 || parsed.Get("properties.droppedComb.anyOf.0.type").String() != "boolean" {
+			t.Fatalf("dropped combinator branch ref not pruned from anyOf: %s", first)
 		}
 		if second := StripDanglingJSONSchemaRefs(first); second != first {
 			t.Fatalf("not idempotent:\nfirst:  %s\nsecond: %s", first, second)
+		}
+	})
+
+	t.Run("rewrites percent-encoded index pointers when compacting combinator arrays", func(t *testing.T) {
+		input := `{"oneOf":[{"$ref":"#/$defs/Missing"},{"type":"string"},{"type":"boolean"}],"properties":{"x":{"$ref":"#/oneOf/%31"}}}`
+		got := StripDanglingJSONSchemaRefs(input)
+		parsed := ojson.Parse(got)
+		if parsed.Get("properties.x.$ref").String() != "#/oneOf/0" {
+			t.Fatalf("percent-encoded index pointer not rewritten: %s", got)
+		}
+		if parsed.Get("oneOf.0.type").String() != "string" {
+			t.Fatalf("compacted oneOf[0] mismatch: %s", got)
+		}
+	})
+
+	t.Run("StripDanglingJSONSchemaRefsDoc edits nested path in place on caller doc", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"tools":[{"name":"a","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}`)
+		if !StripDanglingJSONSchemaRefsDoc(doc, "tools.0.parameters") {
+			t.Fatalf("expected StripDanglingJSONSchemaRefsDoc to report modification")
+		}
+		out := doc.String()
+		params := ojson.Get(out, "tools.0.parameters")
+		if params.Get("oneOf").Exists() || params.Get("$defs").Exists() || params.Get("type").String() != "object" {
+			t.Fatalf("nested path not cleaned in place: %s", out)
 		}
 	})
 

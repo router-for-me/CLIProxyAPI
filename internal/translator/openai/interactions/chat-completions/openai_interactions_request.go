@@ -416,7 +416,8 @@ func openAIChatToolToInteractions(tool ojson.Result, forAntigravity bool) ([]byt
 		_ = outDoc.Set("description", desc.String())
 	}
 	if parameters := firstExisting(tool.Get("function.parameters"), tool.Get("parameters")); parameters.Exists() {
-		_ = outDoc.SetRaw("parameters", util.StripDanglingJSONSchemaRefs(parameters.Raw))
+		_ = outDoc.SetRaw("parameters", parameters.Raw)
+		util.StripDanglingJSONSchemaRefsDoc(outDoc, "parameters")
 	}
 	return outDoc.Bytes(), true
 }
