@@ -155,11 +155,13 @@ management:
 
 # Client authentication for the proxy API. These are not upstream provider keys.
 access:
-  # API keys for authentication
+  # API keys for authentication. An entry is a plain key or a {key, name} mapping;
+  # the name labels that key's usage records.
   api-keys:
     - "your-api-key-1"
     - "your-api-key-2"
-    - "your-api-key-3"
+    - key: "your-api-key-3"
+      name: "laptop-claude-code"
 
 # Optional credential concurrency and observation contracts.
 
