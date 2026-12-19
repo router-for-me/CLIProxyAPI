@@ -124,6 +124,8 @@ func run() (exitStatus int) {
 	var oauthCallbackPort int
 	var loginProxyURL string
 	var antigravityLogin bool
+	var antigravityAuthMode string
+	var antigravityProjectID string
 	var kimiLogin bool
 	var kimiAILogin bool
 	var xaiLogin bool
@@ -157,6 +159,8 @@ func run() (exitStatus int) {
 	flag.IntVar(&oauthCallbackPort, "oauth-callback-port", 0, "Override OAuth callback port (defaults to provider-specific port)")
 	flag.StringVar(&loginProxyURL, "login-proxy", "", "Proxy URL used for the OAuth login flow and saved as the new credential's proxy_url (http, https, socks5, socks5h)")
 	flag.BoolVar(&antigravityLogin, "antigravity-login", false, "Login to Antigravity using OAuth")
+	flag.StringVar(&antigravityAuthMode, "antigravity-auth-mode", "", "Account type for -antigravity-login: personal_consumer or business_licensed_enterprise (default keeps the consumer flow)")
+	flag.StringVar(&antigravityProjectID, "antigravity-project-id", "", "Google Cloud project that holds the enterprise licence (required with -antigravity-auth-mode business_licensed_enterprise)")
 	flag.BoolVar(&kimiLogin, "kimi-login", false, "Login to Kimi (.com) using OAuth")
 	flag.BoolVar(&kimiAILogin, "kimi-ai-login", false, "Login to Kimi.ai using OAuth")
 	flag.BoolVar(&xaiLogin, "xai-login", false, "Login to xAI using OAuth")
@@ -637,9 +641,11 @@ func run() (exitStatus int) {
 
 	// Create login options to be used in authentication flows.
 	options := &cmd.LoginOptions{
-		NoBrowser:    noBrowser,
-		CallbackPort: oauthCallbackPort,
-		ProxyURL:     loginProxyURL,
+		NoBrowser:            noBrowser,
+		CallbackPort:         oauthCallbackPort,
+		ProxyURL:             loginProxyURL,
+		AntigravityAuthMode:  antigravityAuthMode,
+		AntigravityProjectID: antigravityProjectID,
 	}
 
 	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin

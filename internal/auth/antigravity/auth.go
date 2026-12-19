@@ -1331,6 +1331,10 @@ type LoginProject struct {
 	CurrentTierUpgradeType string
 	PaidTierUpgradeType    string
 	Region                 string
+	// AuthMode is the auth_mode chosen for the login; empty keeps the stored value.
+	AuthMode string
+	// LicenseLocation is the location of the verified enterprise licence.
+	LicenseLocation string
 }
 
 // FetchLoginProject validates the project and eligibility before persisting a new login.

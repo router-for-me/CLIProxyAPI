@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"unicode"
 
@@ -57,7 +58,7 @@ const (
 	AntigravityAuthModeBusinessAgentPlatformPaygo = "business_agent_platform_paygo"
 	// AntigravityAuthModeBusinessLicensedEnterprise is the Hub 2.36.0 enterprise auth_mode
 	// that keeps X-Goog-User-Project on businessaicode hosts and omits it on cloudcode-pa.
-	AntigravityAuthModeBusinessLicensedEnterprise = "business_licensed_enterprise"
+	AntigravityAuthModeBusinessLicensedEnterprise = antigravity.AuthModeBusinessLicensedEnterprise
 )
 
 // ShouldOmitAntigravityUserProjectHeader reports whether X-Goog-User-Project
@@ -71,7 +72,7 @@ func ShouldOmitAntigravityUserProjectHeader(auth *cliproxyauth.Auth, targetURL s
 // AICode host where request metadata labels move into X-Aicode-* headers and
 // sessionId is omitted from the request proto.
 func IsAntigravityBusinessAICodeHost(rawURL string) bool {
-	return strings.Contains(extractAntigravityLowerHostname(rawURL), "businessaicode")
+	return antigravity.IsBusinessAICodeBaseURL(rawURL)
 }
 
 // IsAntigravityPreprodAICodeHost reports whether rawURL targets a preprod
@@ -374,5 +375,12 @@ func AntigravityAICodeCacheKey(auth *cliproxyauth.Auth, sigGrantIdentity string)
 	if identity == "" {
 		identity = "anon"
 	}
-	return fmt.Sprintf("%s|%s|epoch:%d", identity, bindingScope, auth.RegistrationEpoch)
+	key := fmt.Sprintf("%s|%s|epoch:%d", identity, bindingScope, auth.RegistrationEpoch)
+	// Tokens, scope cooldowns and exchange guards recorded for one token scope
+	// must not gate another: a credential switched to Business AICode needs
+	// cloud-platform, and a denial of the AICode scope says nothing about it.
+	if _, business := ResolveAntigravityAICodeBaseURLForAuth(os.Getenv("AICODE_ENDPOINT_URL"), auth); business {
+		key = antigravity.AICodeTokenFlightKey(key, antigravity.AICodeTokenScope(true))
+	}
+	return key
 }

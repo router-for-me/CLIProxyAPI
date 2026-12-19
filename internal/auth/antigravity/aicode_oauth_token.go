@@ -23,6 +23,12 @@ var ErrInvalidAICodeToken = errors.New("aicode token exchange returned an invali
 // ParseAICodeTokenGrant validates a successful local OAuth response. Callers
 // handle HTTP/RPC failures, credential binding, and cache policy separately.
 func ParseAICodeTokenGrant(body []byte) (string, int64, error) {
+	return ParseAICodeTokenGrantForScope(body, AICodeScope)
+}
+
+// ParseAICodeTokenGrantForScope validates a downscoped token response that must
+// grant exactly wantScope (see AICodeTokenScope).
+func ParseAICodeTokenGrantForScope(body []byte, wantScope string) (string, int64, error) {
 	if !ojson.ValidBytes(body) {
 		return "", 0, errors.New("aicode token exchange returned invalid JSON")
 	}
@@ -60,7 +66,7 @@ func ParseAICodeTokenGrant(body []byte) (string, int64, error) {
 		return "", 0, errors.New("aicode token exchange returned an invalid scope field type")
 	}
 	grantedScopes := strings.Fields(scope.Str)
-	if len(grantedScopes) != 1 || grantedScopes[0] != AICodeScope {
+	if len(grantedScopes) != 1 || grantedScopes[0] != wantScope {
 		return "", 0, ErrUnusableAICodeTokenGrant
 	}
 	return strings.Clone(accessToken), expiresIn, nil

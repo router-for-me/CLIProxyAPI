@@ -51,6 +51,10 @@ type antigravityLoginOAuthService interface {
 	FetchLoginProject(context.Context, string) (antigravity.LoginProject, error)
 }
 
+type antigravityEnterpriseLoginOAuthService interface {
+	FetchEnterpriseLoginProject(ctx context.Context, refreshToken, projectID string) (antigravity.LoginProject, error)
+}
+
 type antigravityPKCEOAuthService interface {
 	BuildAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
 	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
@@ -604,6 +608,12 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
 				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
 			}
+			if errors.Is(errSave, sdkAuth.ErrAntigravityEnterpriseLoginRequired) {
+				sessionErr = fmt.Sprintf("%s: this account is stored as an enterprise subscription; sign in again with auth_mode business_licensed_enterprise and its project_id", failSaveMessage)
+			}
+			if errors.Is(errSave, errAntigravityQuotaProjectConflict) {
+				sessionErr = antigravityQuotaProjectConflictMessage
+			}
 			FailOAuthSessionCommit(state, sessionErr)
 			return "", false
 		}
@@ -761,9 +771,143 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	h.requestAntigravityToken(c, false)
 }
 
+// antigravityLoginOptions is the account type chosen for a v8 Antigravity login.
+type antigravityLoginOptions struct {
+	authMode  string
+	projectID string
+}
+
+// resolveAntigravityLoginOptions reads auth_mode and project_id from the v8
+// login request. A targeted re-login without an explicit mode keeps the
+// enterprise mode and project of the credential being recovered.
+func (h *Handler) resolveAntigravityLoginOptions(c *gin.Context) (antigravityLoginOptions, error) {
+	extra := oauthSessionExtraMetadataFromContext(c)
+	read := func(key string) (string, error) {
+		if raw, exists := extra[key]; exists && raw != nil {
+			value, ok := raw.(string)
+			if !ok {
+				return "", fmt.Errorf("invalid %s", key)
+			}
+			return strings.TrimSpace(value), nil
+		}
+		return strings.TrimSpace(c.Query(key)), nil
+	}
+	rawMode, errMode := read("auth_mode")
+	if errMode != nil {
+		return antigravityLoginOptions{}, errMode
+	}
+	rawProject, errProject := read("project_id")
+	if errProject != nil {
+		return antigravityLoginOptions{}, errProject
+	}
+	mode, okMode := antigravity.NormalizeLoginAuthMode(rawMode)
+	if !okMode {
+		return antigravityLoginOptions{}, fmt.Errorf("invalid auth_mode")
+	}
+	opts := antigravityLoginOptions{authMode: mode}
+	var existing *coreauth.Auth
+	if h != nil && h.authManager != nil {
+		if target, hasTarget := oauthSessionTargetFromContext(c); hasTarget {
+			existing, _ = h.authManager.GetByID(target.AuthID)
+		}
+	}
+	if mode == "" && coreauth.IsAntigravityEnterpriseAuth(existing) {
+		opts.authMode = antigravity.AuthModeBusinessLicensedEnterprise
+		if rawProject == "" {
+			rawProject = coreauth.ResolveAntigravityAICodeQuotaProject(existing)
+		}
+	}
+	if opts.authMode != antigravity.AuthModeBusinessLicensedEnterprise {
+		return opts, nil
+	}
+	if rawProject == "" {
+		return antigravityLoginOptions{}, fmt.Errorf("project_id is required for enterprise login")
+	}
+	opts.projectID = antigravity.NormalizeQuotaProjectID(rawProject)
+	if !antigravity.ValidLoginProjectID(opts.projectID) {
+		return antigravityLoginOptions{}, fmt.Errorf("invalid project_id")
+	}
+	if antigravityQuotaProjectAttributeConflict(existing, opts.projectID) {
+		return antigravityLoginOptions{}, errors.New(antigravityQuotaProjectConflictMessage)
+	}
+	return opts, nil
+}
+
+const antigravityQuotaProjectConflictMessage = "project_id conflicts with the quota_project configured for this credential"
+
+// errAntigravityQuotaProjectConflict fails a save whose final credential has an
+// administrator quota_project other than the project the login verified.
+var errAntigravityQuotaProjectConflict = errors.New(antigravityQuotaProjectConflictMessage)
+
+// antigravityCredentialForSubject returns the registered Antigravity credential
+// bound to the verified Google subject. A login is saved over that credential
+// whatever its file is called, so the ID a first login would get does not find
+// it. Email never identifies it. More than one match returns nil; the save then
+// fails with the recovery error.
+func (h *Handler) antigravityCredentialForSubject(subject string) *coreauth.Auth {
+	binding := antigravity.LoginAccountBinding(subject)
+	if binding == "" || h == nil || h.authManager == nil {
+		return nil
+	}
+	var found *coreauth.Auth
+	for _, candidate := range h.authManager.List() {
+		if candidate == nil || !strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			continue
+		}
+		if stored, _ := candidate.Metadata[antigravity.LoginAccountBindingKey].(string); strings.TrimSpace(stored) != binding {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = candidate
+	}
+	return found
+}
+
+// antigravityLoginSaveQuotaProjectConflict is the last check before an
+// untargeted login is written. Only here is the credential the save replaces
+// final, because the store may adopt a record it proved to be the same account
+// under another file name.
+func (h *Handler) antigravityLoginSaveQuotaProjectConflict(prepared *coreauth.Auth) error {
+	if h == nil || h.authManager == nil || prepared == nil || !coreauth.IsAntigravityEnterpriseAuth(prepared) {
+		return nil
+	}
+	existing, ok := h.authManager.GetByID(prepared.ID)
+	if !ok {
+		return nil
+	}
+	verified, _ := prepared.Metadata["project_id"].(string)
+	if antigravityQuotaProjectAttributeConflict(existing, antigravity.NormalizeQuotaProjectID(verified)) {
+		return errAntigravityQuotaProjectConflict
+	}
+	return nil
+}
+
+// antigravityQuotaProjectAttributeConflict reports whether an administrator
+// quota_project attribute on the runtime credential would override projectID.
+// Attributes outrank everything a login persists, so a different value would
+// send requests to a project whose licence the login never verified.
+func antigravityQuotaProjectAttributeConflict(existing *coreauth.Auth, projectID string) bool {
+	if existing == nil {
+		return false
+	}
+	pinned := antigravity.NormalizeQuotaProjectID(existing.Attributes["quota_project"])
+	return pinned != "" && pinned != projectID
+}
+
 func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
+
+	var loginOpts antigravityLoginOptions
+	if v8Login {
+		var errOptions error
+		if loginOpts, errOptions = h.resolveAntigravityLoginOptions(c); errOptions != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errOptions.Error()})
+			return
+		}
+	}
 
 	fmt.Println("Initializing Antigravity authentication...")
 
@@ -806,6 +950,16 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 
 	RegisterOAuthSessionWithProxy(state, "antigravity", sessionProxyURL)
 	respPayload := gin.H{"status": "ok", "url": authURL, "state": state}
+	// Acknowledge the account type this session completes. A server that
+	// predates these options accepts and ignores them, so a client that asked
+	// for an enterprise login treats a response without the acknowledgment as
+	// a consumer login and refuses it.
+	if loginOpts.authMode != "" {
+		respPayload["auth_mode"] = loginOpts.authMode
+	}
+	if loginOpts.projectID != "" {
+		respPayload["project_id"] = loginOpts.projectID
+	}
 	bindOAuthSessionTarget(c, state, respPayload)
 
 	isWebUI := isWebUIRequest(c)
@@ -915,7 +1069,7 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		}
 
 		if v8Login {
-			h.completeAntigravityV8Login(ctx, credentialCtx, authSvc, tokenResp, state, sessionProxyURL)
+			h.completeAntigravityV8Login(ctx, credentialCtx, authSvc, tokenResp, state, sessionProxyURL, loginOpts)
 			return
 		}
 
@@ -990,7 +1144,27 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	c.JSON(200, respPayload)
 }
 
-func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string) {
+// inheritStoredAntigravityEnterpriseLogin gives an untargeted login that named
+// no account type the enterprise mode and project of the credential already
+// stored for the signed-in account, as a targeted re-login does. Without it the
+// login would verify a consumer project while the save keeps the stored
+// enterprise route.
+func (h *Handler) inheritStoredAntigravityEnterpriseLogin(opts antigravityLoginOptions, subject string) antigravityLoginOptions {
+	if opts.authMode != "" {
+		return opts
+	}
+	existing := h.antigravityCredentialForSubject(subject)
+	if !coreauth.IsAntigravityEnterpriseAuth(existing) {
+		return opts
+	}
+	projectID := antigravity.NormalizeQuotaProjectID(coreauth.ResolveAntigravityAICodeQuotaProject(existing))
+	if !antigravity.ValidLoginProjectID(projectID) {
+		return opts
+	}
+	return antigravityLoginOptions{authMode: antigravity.AuthModeBusinessLicensedEnterprise, projectID: projectID}
+}
+
+func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context, authSvc antigravityOAuthService, token *antigravity.TokenResponse, state, sessionProxyURL string, opts antigravityLoginOptions) {
 	service, ok := authSvc.(antigravityLoginOAuthService)
 	if !ok {
 		SetOAuthSessionError(state, "Antigravity login verification unavailable")
@@ -1002,15 +1176,44 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		SetOAuthSessionError(state, "Failed to verify Google account identity")
 		return
 	}
-	project, errProject := service.FetchLoginProject(credentialCtx, accessToken)
-	if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
-		SetOAuthSessionError(state, "Failed to verify project or account eligibility")
-		return
+	opts = h.inheritStoredAntigravityEnterpriseLogin(opts, subject)
+	var project antigravity.LoginProject
+	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
+		enterpriseSvc, okEnterprise := authSvc.(antigravityEnterpriseLoginOAuthService)
+		if !okEnterprise {
+			SetOAuthSessionError(state, "Antigravity enterprise login verification unavailable")
+			return
+		}
+		var errEnterprise error
+		project, errEnterprise = enterpriseSvc.FetchEnterpriseLoginProject(credentialCtx, token.RefreshToken, opts.projectID)
+		if errEnterprise != nil || !antigravity.ValidLoginProjectID(project.ID) {
+			if errEnterprise != nil {
+				log.Warnf("antigravity: enterprise licence verification failed: %s", redactSessionProxyInString(errEnterprise.Error(), sessionProxyURL))
+			}
+			SetOAuthSessionError(state, "Failed to verify the enterprise licence for this project")
+			return
+		}
+	} else {
+		var errProject error
+		project, errProject = service.FetchLoginProject(credentialCtx, accessToken)
+		if errProject != nil || !antigravity.ValidLoginProjectID(project.ID) {
+			SetOAuthSessionError(state, "Failed to verify project or account eligibility")
+			return
+		}
+		project.AuthMode = opts.authMode
 	}
 	record := sdkAuth.BuildAntigravityLoginAuth(token, email, subject, project)
 	if record == nil || credentialCtx.Err() != nil {
 		SetOAuthSessionError(state, "Incomplete or expired login credential")
 		return
+	}
+	if opts.authMode == antigravity.AuthModeBusinessLicensedEnterprise {
+		// An untargeted login resolves its credential only once the account is
+		// known. The save rechecks the credential it finally replaces.
+		if antigravityQuotaProjectAttributeConflict(h.antigravityCredentialForSubject(subject), project.ID) {
+			SetOAuthSessionError(state, antigravityQuotaProjectConflictMessage)
+			return
+		}
 	}
 	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
 	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {

@@ -33,6 +33,13 @@ func TestAntigravityAICodeHostAndURLResolution(t *testing.T) {
 			t.Fatalf("IsAntigravityBusinessAICodeHost(%q) = %v, want %v", tc.url, got, tc.isBusiness)
 		}
 	}
+	// An administrator endpoint that fronts Business AICode under another domain
+	// is framed as Business, and the persisted scope and route checks use the
+	// same classification.
+	const proxied = "https://businessaicode.proxy.example"
+	if !IsAntigravityBusinessAICodeHost(proxied) || !antigravity.IsBusinessAICodeBaseURL(proxied) {
+		t.Fatalf("%s must classify as Business AICode for execution and for persisted checks", proxied)
+	}
 
 	// ResolveAntigravityAICodeBaseURL honors env override > custom AICode host > default personal endpoint.
 	if base, biz := ResolveAntigravityAICodeBaseURL("https://businessaicode.googleapis.com/", "https://aicode.googleapis.com"); base != "https://businessaicode.googleapis.com" || !biz {
