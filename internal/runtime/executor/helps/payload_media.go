@@ -38,6 +38,11 @@ func ApplyMediaPayloadConfig(cfg *config.Config, executor, model, protocol strin
 	if !multipartBody || bytes.Equal(out, view) {
 		return outOrBody(out, body, multipartBody), contentType, nil
 	}
+	return EncodeMultipartPayload(out)
+}
+
+// EncodeMultipartPayload frames finalized media fields without changing their values.
+func EncodeMultipartPayload(out []byte) ([]byte, string, error) {
 	var buffer bytes.Buffer
 	writer := multipart.NewWriter(&buffer)
 	for key, value := range util.ParseGJSONBytesNoCopy(out).Map() {

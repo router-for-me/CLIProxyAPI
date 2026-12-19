@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -316,6 +317,11 @@ func (s *Server) maxRequestBodyBytesMiddleware() gin.HandlerFunc {
 			}()
 		}
 		maxBytes := s.maxRequestBodyBytes()
+		// Bound uploads before an auth plugin or request logger can buffer the body.
+		audioUpload := c.Request.Method == http.MethodPost && c.FullPath() == "/v1/audio/transcriptions"
+		if audioUpload && (maxBytes <= 0 || maxBytes > transcription.MaxBodyBytes) {
+			maxBytes = transcription.MaxBodyBytes
+		}
 		if maxBytes <= 0 {
 			c.Next()
 			return
@@ -323,6 +329,12 @@ func (s *Server) maxRequestBodyBytesMiddleware() gin.HandlerFunc {
 		c.Set(handlers.MaxRequestBodyBytesContextKey, maxBytes)
 		if c.Request.ContentLength > maxBytes {
 			closeUnconsumedRequestOnAbort(c)
+			if audioUpload {
+				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, handlers.ErrorResponse{
+					Error: handlers.ErrorDetail{Message: "transcription request too large", Type: "invalid_request_error"},
+				})
+				return
+			}
 			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
 				"error": "http: request body too large",
 			})
