@@ -229,6 +229,20 @@ func TestManagerPublishDropsKeyNameWhenCapturedKeyChanges(t *testing.T) {
 	}
 }
 
+func TestManagerPublishDropsKeyNameWhenUncapturedKeyChanges(t *testing.T) {
+	ctx := WithAPIKey(context.Background(), "named-key")
+	ctx = WithKeyName(ctx, "laptop-claude-code")
+	ctx = WithAPIKey(ctx, "other-key")
+
+	got := publishAndReceive(t, ctx, Record{Provider: "openai", Model: "gpt-5.4"})
+	if got.APIKey != "other-key" || got.KeyName != "" {
+		t.Fatalf("got (APIKey, KeyName) = (%q, %q), want (other-key, empty)", got.APIKey, got.KeyName)
+	}
+	if captured := KeyNameFromContext(CaptureIdentity(ctx)); captured != "" {
+		t.Fatalf("captured KeyName = %q, want empty", captured)
+	}
+}
+
 type notifyUsagePlugin struct {
 	delivered chan struct{}
 }

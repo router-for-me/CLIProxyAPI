@@ -161,6 +161,13 @@ type executionTraceIDContextKey struct{}
 type selectionIDContextKey struct{}
 type apiKeyContextKey struct{}
 type keyNameContextKey struct{}
+
+// keyNameBinding ties a key name to the key that was in ctx when the name was
+// set, so a later WithAPIKey for a different key never inherits the name.
+type keyNameBinding struct {
+	apiKey string
+	name   string
+}
 type accessProviderContextKey struct{}
 type isNativeKeyContextKey struct{}
 type capturedIdentityContextKey struct{}
@@ -437,7 +444,7 @@ func WithKeyName(ctx context.Context, keyName string) context.Context {
 		ctx = context.Background()
 	}
 	keyName = strings.TrimSpace(keyName)
-	ctx = context.WithValue(ctx, keyNameContextKey{}, keyName)
+	ctx = context.WithValue(ctx, keyNameContextKey{}, keyNameBinding{apiKey: APIKeyFromContext(ctx), name: keyName})
 	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
 		cloned := holder.snapshot()
 		cloned.keyName = keyName
@@ -580,8 +587,11 @@ func KeyNameFromContext(ctx context.Context) string {
 		holder.mu.RUnlock()
 		return name
 	}
-	if name, ok := ctx.Value(keyNameContextKey{}).(string); ok {
-		return name
+	if binding, ok := ctx.Value(keyNameContextKey{}).(keyNameBinding); ok {
+		if binding.apiKey != APIKeyFromContext(ctx) {
+			return ""
+		}
+		return binding.name
 	}
 	if ginCtx := contextValueGetter(ctx); ginCtx != nil {
 		if v, exists := ginCtx.Get(KeyNameGinKey); exists {
