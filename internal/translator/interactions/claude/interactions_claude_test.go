@@ -1729,24 +1729,82 @@ func TestConvertClaudeRequestToInteractions_OfficialToolChoice(t *testing.T) {
 
 func TestConvertInteractionsResponseToClaude_ErrorAndFailedStatus(t *testing.T) {
 	cases := []struct {
-		name    string
-		event   string
-		wantMsg string
+		name     string
+		event    string
+		wantType string
+		wantMsg  string
 	}{
 		{
-			name:    "official error event emits Claude error and suppresses trailing DONE",
-			event:   `{"event_type":"error","error":{"code":"internal","message":"upstream failed"}}`,
-			wantMsg: "upstream failed",
+			name:     "official error event emits Claude error and suppresses trailing DONE",
+			event:    `{"event_type":"error","error":{"code":"internal","message":"upstream failed"}}`,
+			wantType: "api_error",
+			wantMsg:  "upstream failed",
 		},
 		{
-			name:    "interaction.completed with failed status and errors array emits Claude error",
-			event:   `{"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed","errors":[{"code":"server_error","message":"backend crashed"}]}}`,
-			wantMsg: "backend crashed",
+			name:     "official error.code rate_limit_exceeded maps to rate_limit_error",
+			event:    `{"event_type":"error","error":{"code":"rate_limit_exceeded","message":"quota exceeded"}}`,
+			wantType: "rate_limit_error",
+			wantMsg:  "quota exceeded",
 		},
 		{
-			name:    "interaction.completed with cancelled status emits Claude error",
-			event:   `{"event_type":"interaction.completed","interaction":{"id":"i2","status":"cancelled"}}`,
-			wantMsg: "interaction cancelled",
+			name:     "official error.code invalid_request maps to invalid_request_error",
+			event:    `{"event_type":"error","error":{"code":"invalid_request","message":"bad input"}}`,
+			wantType: "invalid_request_error",
+			wantMsg:  "bad input",
+		},
+		{
+			name:     "official numeric gRPC code 8 maps to rate_limit_error",
+			event:    `{"event_type":"error","error":{"code":8,"message":"resource exhausted"}}`,
+			wantType: "rate_limit_error",
+			wantMsg:  "resource exhausted",
+		},
+		{
+			name:     "official error.code unavailable maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":"unavailable","message":"temporarily unavailable"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "temporarily unavailable",
+		},
+		{
+			name:     "HTTP 408 string code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":"408","message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 408 numeric code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":408,"message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 529 string code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":"529","message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
+			name:     "HTTP 529 numeric code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":529,"message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
+			name:     "explicit error.type takes precedence over error.code",
+			event:    `{"event_type":"error","error":{"type":"overloaded_error","code":"invalid_request","message":"busy"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "busy",
+		},
+		{
+			name:     "interaction.completed with failed status and errors array emits Claude error",
+			event:    `{"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed","errors":[{"code":"server_error","message":"backend crashed"}]}}`,
+			wantType: "api_error",
+			wantMsg:  "backend crashed",
+		},
+		{
+			name:     "interaction.completed with cancelled status emits Claude error",
+			event:    `{"event_type":"interaction.completed","interaction":{"id":"i2","status":"cancelled"}}`,
+			wantType: "api_error",
+			wantMsg:  "interaction cancelled",
 		},
 	}
 
@@ -1758,6 +1816,10 @@ func TestConvertInteractionsResponseToClaude_ErrorAndFailedStatus(t *testing.T) 
 			combined := string(bytes.Join(events, nil))
 			if !strings.Contains(combined, "event: error") || !strings.Contains(combined, tc.wantMsg) {
 				t.Fatalf("expected Claude error event containing %q, got: %s", tc.wantMsg, combined)
+			}
+			payload := findClaudeEventPayload(events, "error")
+			if gotType := ojson.GetBytesNoCopy(payload, "error.type").String(); gotType != tc.wantType {
+				t.Fatalf("error.type = %q, want %q. Payload: %s", gotType, tc.wantType, string(payload))
 			}
 			if strings.Contains(combined, "message_stop") || strings.Contains(combined, "end_turn") {
 				t.Fatalf("failed/cancelled stream must not emit message_stop or end_turn: %s", combined)
