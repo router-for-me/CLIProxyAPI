@@ -14,6 +14,8 @@ type CloakConfig = internalconfig.CloakConfig
 
 type SDKConfig = internalconfig.SDKConfig
 
+type ClientAPIKey = internalconfig.ClientAPIKey
+
 type Config = internalconfig.Config
 
 type ModelCatalogs = internalconfig.ModelCatalogs

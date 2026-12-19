@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // Client wraps HTTP calls to the management API.
@@ -689,10 +690,10 @@ func (c *Client) GetLogs(after int64, limit int) ([]string, int64, error) {
 // GetAPIKeys fetches the list of API keys.
 // API returns {"api-keys": [...]} on v0; the v8 equivalent is the bare array at
 // /v8/management/config/access/api-keys.
-func (c *Client) GetAPIKeys() ([]string, error) {
+func (c *Client) GetAPIKeys() ([]config.ClientAPIKey, error) {
 	value, code, err := c.v8ConfigGet("access/api-keys")
 	if err == nil {
-		return stringSlice(value)
+		return clientAPIKeys(value)
 	}
 	if err == errV8ConfigNodeMissing {
 		return nil, nil
@@ -702,7 +703,7 @@ func (c *Client) GetAPIKeys() ([]string, error) {
 		if errGet != nil {
 			return nil, errGet
 		}
-		return stringSlice(wrapper["api-keys"])
+		return clientAPIKeys(wrapper["api-keys"])
 	}
 	return nil, err
 }
@@ -712,7 +713,7 @@ func (c *Client) GetAPIKeys() ([]string, error) {
 // write is rejected with 412 if another client saved after the read. A 405/501
 // write status means this specific route is unimplemented and falls back to
 // the supplied v0 operation; 412 and other statuses are surfaced.
-func (c *Client) replaceAPIKeys(keys []string, etag string, v0 func() error) error {
+func (c *Client) replaceAPIKeys(keys []config.ClientAPIKey, etag string, v0 func() error) error {
 	body, _ := json.Marshal(keys)
 	headers := http.Header{}
 	if etag != "" {
@@ -734,7 +735,7 @@ func (c *Client) replaceAPIKeys(keys []string, etag string, v0 func() error) err
 // mutateAPIKeys reads the current access.api-keys list, applies mutator, and
 // writes it back conditionally so concurrent edits are not silently lost.
 // It falls back to the v0 contract only when v8 is unsupported.
-func (c *Client) mutateAPIKeys(mutator func(keys []string) ([]string, error), v0 func() error) error {
+func (c *Client) mutateAPIKeys(mutator func(keys []config.ClientAPIKey) ([]config.ClientAPIKey, error), v0 func() error) error {
 	keys, etag, code, err := c.apiKeysV8()
 	if err == nil {
 		if etag == "" {
@@ -755,8 +756,8 @@ func (c *Client) mutateAPIKeys(mutator func(keys []string) ([]string, error), v0
 // AddAPIKey adds a new API key. On v8 it appends to access.api-keys; on v0 it
 // falls back to the legacy patch contract.
 func (c *Client) AddAPIKey(key string) error {
-	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
-		return append(keys, key), nil
+	return c.mutateAPIKeys(func(keys []config.ClientAPIKey) ([]config.ClientAPIKey, error) {
+		return append(keys, config.ClientAPIKey{Key: key}), nil
 	}, func() error {
 		body := map[string]any{"old": nil, "new": key}
 		jsonBody, _ := json.Marshal(body)
@@ -765,19 +766,19 @@ func (c *Client) AddAPIKey(key string) error {
 	})
 }
 
-// EditAPIKey replaces an API key at the given index. expected is the key value
-// the caller displayed when the user chose this index; if the server list no
-// longer has that value at this position the write is refused instead of
-// silently editing a shifted entry.
+// EditAPIKey replaces the key value at the given index and keeps its name.
+// expected is the key value the caller displayed when the user chose this
+// index; if the server list no longer has that value at this position the
+// write is refused instead of silently editing a shifted entry.
 func (c *Client) EditAPIKey(index int, newValue string, expected ...string) error {
-	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
+	return c.mutateAPIKeys(func(keys []config.ClientAPIKey) ([]config.ClientAPIKey, error) {
 		if index < 0 || index >= len(keys) {
 			return nil, fmt.Errorf("index %d out of range", index)
 		}
-		if len(expected) > 0 && keys[index] != expected[0] {
+		if len(expected) > 0 && keys[index].Key != expected[0] {
 			return nil, fmt.Errorf("api-keys changed since selection (entry at index %d no longer matches); please refresh", index)
 		}
-		keys[index] = newValue
+		keys[index].Key = newValue
 		return keys, nil
 	}, func() error {
 		body := map[string]any{"index": index, "value": newValue}
@@ -791,11 +792,11 @@ func (c *Client) EditAPIKey(index int, newValue string, expected ...string) erro
 // value shown to the user, so a concurrent reorder/delete is refused rather
 // than removing the wrong entry.
 func (c *Client) DeleteAPIKey(index int, expected ...string) error {
-	return c.mutateAPIKeys(func(keys []string) ([]string, error) {
+	return c.mutateAPIKeys(func(keys []config.ClientAPIKey) ([]config.ClientAPIKey, error) {
 		if index < 0 || index >= len(keys) {
 			return nil, fmt.Errorf("index %d out of range", index)
 		}
-		if len(expected) > 0 && keys[index] != expected[0] {
+		if len(expected) > 0 && keys[index].Key != expected[0] {
 			return nil, fmt.Errorf("api-keys changed since selection (entry at index %d no longer matches); please refresh", index)
 		}
 		return append(keys[:index], keys[index+1:]...), nil
@@ -815,7 +816,7 @@ func (c *Client) DeleteAPIKey(index int, expected ...string) error {
 // config snapshot it came from, so a subsequent replace is conditional on that
 // same version. Reading the root document (rather than the child node) keeps
 // the list value and its version consistent even when the node is absent.
-func (c *Client) apiKeysV8() ([]string, string, int, error) {
+func (c *Client) apiKeysV8() ([]config.ClientAPIKey, string, int, error) {
 	data, code, hdr, err := c.doRequest("GET", "/v8/management/config", nil)
 	etag := ""
 	if hdr != nil {
@@ -835,11 +836,13 @@ func (c *Client) apiKeysV8() ([]string, string, int, error) {
 	if access, ok := doc["access"].(map[string]any); ok {
 		node = access["api-keys"]
 	}
-	keys, err := stringSlice(node)
+	keys, err := clientAPIKeys(node)
 	return keys, etag, code, err
 }
 
-func stringSlice(v any) ([]string, error) {
+// clientAPIKeys converts a decoded api-keys list, whose entries are strings or
+// {key, name} objects, into typed keys.
+func clientAPIKeys(v any) ([]config.ClientAPIKey, error) {
 	if v == nil {
 		return nil, nil
 	}
@@ -847,7 +850,7 @@ func stringSlice(v any) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []string
+	var out []config.ClientAPIKey
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}

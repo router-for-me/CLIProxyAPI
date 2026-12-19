@@ -31,7 +31,7 @@ func TestCopilotDecisionsHTTP(t *testing.T) {
 		{Name: "copilot/" + chat, Alias: alias, Fork: true},
 		{Name: "copilot/" + native, Alias: speechAlias, Fork: true},
 	}}}
-	cfg.APIKeys = []string{"cpa-test-key"}
+	cfg.APIKeys = []config.ClientAPIKey{{Key: "cpa-test-key"}}
 	cfg.AuthDir = t.TempDir()
 	rules := []config.PayloadModelRule{{Name: "copilot/" + native, Protocol: "openai-decisions", Match: []map[string]any{{"model": native}}}}
 	cfg.Payload.Override = []config.PayloadRule{{Models: rules, Params: map[string]any{"questions.1.instructions": "Is this urgent?"}}}

@@ -154,18 +154,43 @@ func (h *Handler) deleteFromStringList(c *gin.Context, targetOf func() *[]string
 	c.JSON(400, gin.H{"error": "missing index or value"})
 }
 
-// api-keys
-func (h *Handler) GetAPIKeys(c *gin.Context) { c.JSON(200, gin.H{"api-keys": h.cfg.APIKeys}) }
+// api-keys: the retired v0 routes keep their string-list contract. Edits keep the
+// name of every key that survives, so only a replaced key loses its name.
+func (h *Handler) GetAPIKeys(c *gin.Context) {
+	c.JSON(200, gin.H{"api-keys": config.ClientAPIKeyValues(h.cfg.APIKeys)})
+}
 func (h *Handler) PutAPIKeys(c *gin.Context) {
 	h.putStringList(c, func(v []string) {
-		h.cfg.APIKeys = append([]string(nil), v...)
+		h.cfg.APIKeys = withKnownKeyNames(v, h.cfg.APIKeys)
 	}, nil)
 }
 func (h *Handler) PatchAPIKeys(c *gin.Context) {
-	h.patchStringList(c, func() *[]string { return &h.cfg.APIKeys }, func() {})
+	var keys []string
+	h.patchStringList(c, func() *[]string {
+		keys = config.ClientAPIKeyValues(h.cfg.APIKeys)
+		return &keys
+	}, func() { h.cfg.APIKeys = withKnownKeyNames(keys, h.cfg.APIKeys) })
 }
 func (h *Handler) DeleteAPIKeys(c *gin.Context) {
-	h.deleteFromStringList(c, func() *[]string { return &h.cfg.APIKeys }, func() {})
+	var keys []string
+	h.deleteFromStringList(c, func() *[]string {
+		keys = config.ClientAPIKeyValues(h.cfg.APIKeys)
+		return &keys
+	}, func() { h.cfg.APIKeys = withKnownKeyNames(keys, h.cfg.APIKeys) })
+}
+
+func withKnownKeyNames(keys []string, previous []config.ClientAPIKey) []config.ClientAPIKey {
+	names := make(map[string]string, len(previous))
+	for _, entry := range previous {
+		if _, seen := names[entry.Key]; !seen {
+			names[entry.Key] = entry.Name
+		}
+	}
+	out := make([]config.ClientAPIKey, len(keys))
+	for i, key := range keys {
+		out[i] = config.ClientAPIKey{Key: key, Name: names[key]}
+	}
+	return out
 }
 
 // gemini-api-key: []GeminiKey

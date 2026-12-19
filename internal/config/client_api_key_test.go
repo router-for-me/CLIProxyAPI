@@ -8,6 +8,37 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestParseConfigAcceptsPlainAndNamedClientAPIKeys(t *testing.T) {
+	cfg, err := ParseConfigBytes([]byte(`
+access:
+  api-keys:
+    - plain-key
+    - key: named-key
+      name: laptop-claude-code
+`))
+	if err != nil {
+		t.Fatalf("ParseConfigBytes: %v", err)
+	}
+	want := []ClientAPIKey{{Key: "plain-key"}, {Key: "named-key", Name: "laptop-claude-code"}}
+	if !reflect.DeepEqual(cfg.APIKeys, want) {
+		t.Fatalf("APIKeys = %#v, want %#v", cfg.APIKeys, want)
+	}
+}
+
+func TestParseConfigRejectsMalformedClientAPIKeys(t *testing.T) {
+	cases := map[string]string{
+		"sequence entry":      "access:\n  api-keys:\n    - [nested, list]\n",
+		"mapping without key": "access:\n  api-keys:\n    - name: orphan\n",
+	}
+	for name, doc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseConfigBytes([]byte(doc)); err == nil {
+				t.Fatal("ParseConfigBytes accepted a malformed api-keys entry")
+			}
+		})
+	}
+}
+
 func TestClientAPIKeysMarshalYAMLKeepsUnnamedKeysScalar(t *testing.T) {
 	out, err := yaml.Marshal([]ClientAPIKey{{Key: "plain-a"}, {Key: "named", Name: "ci"}, {Key: "plain-b"}})
 	if err != nil {

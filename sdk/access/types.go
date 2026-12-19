@@ -30,6 +30,9 @@ const (
 
 	// DefaultAccessProviderName is applied when no provider name is supplied.
 	DefaultAccessProviderName = "config-inline"
+
+	// MetadataKeyName is the Result.Metadata entry holding the matched client key's configured name.
+	MetadataKeyName = "key-name"
 )
 
 // MakeInlineAPIKeyProvider constructs an inline API key provider configuration.

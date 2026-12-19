@@ -9,13 +9,14 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // keysTabModel displays and manages API keys.
 type keysTabModel struct {
 	client       *Client
 	viewport     viewport.Model
-	keys         []string
+	keys         []config.ClientAPIKey
 	gemini       []map[string]any
 	interactions []map[string]any
 	claude       []map[string]any
@@ -42,7 +43,7 @@ type keysTabModel struct {
 }
 
 type keysDataMsg struct {
-	apiKeys      []string
+	apiKeys      []config.ClientAPIKey
 	gemini       []map[string]any
 	interactions []map[string]any
 	claude       []map[string]any
@@ -225,8 +226,8 @@ func (m keysTabModel) Update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 				m.editing = true
 				m.adding = false
 				m.editIdx = m.cursor
-				m.pendingValue = m.keys[m.cursor]
-				m.editInput.SetValue(m.keys[m.cursor])
+				m.pendingValue = m.keys[m.cursor].Key
+				m.editInput.SetValue(m.keys[m.cursor].Key)
 				m.editInput.Prompt = T("edit_key_prompt")
 				m.editInput.Focus()
 				m.viewport.SetContent(m.renderContent())
@@ -237,14 +238,14 @@ func (m keysTabModel) Update(msg tea.Msg) (keysTabModel, tea.Cmd) {
 			// Delete selected key
 			if m.cursor < len(m.keys) {
 				m.confirm = m.cursor
-				m.pendingValue = m.keys[m.cursor]
+				m.pendingValue = m.keys[m.cursor].Key
 				m.viewport.SetContent(m.renderContent())
 			}
 			return m, nil
 		case "c":
 			// Copy selected key to clipboard
 			if m.cursor < len(m.keys) {
-				key := m.keys[m.cursor]
+				key := m.keys[m.cursor].Key
 				if err := clipboard.WriteAll(key); err != nil {
 					m.status = errorStyle.Render(T("copy_failed") + ": " + err.Error())
 				} else {
@@ -314,7 +315,8 @@ func (m keysTabModel) renderContent() string {
 		sb.WriteString("\n")
 	}
 
-	for i, key := range m.keys {
+	for i, entry := range m.keys {
+		key := entry.Key
 		cursor := "  "
 		rowStyle := lipgloss.NewStyle()
 		if i == m.cursor {
@@ -323,6 +325,9 @@ func (m keysTabModel) renderContent() string {
 		}
 
 		row := fmt.Sprintf("%s%d. %s", cursor, i+1, maskKey(key))
+		if entry.Name != "" {
+			row += "  " + entry.Name
+		}
 		sb.WriteString(rowStyle.Render(row))
 		sb.WriteString("\n")
 

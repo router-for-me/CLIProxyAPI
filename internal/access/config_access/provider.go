@@ -7,6 +7,7 @@ import (
 
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	log "github.com/sirupsen/logrus"
 )
 
 // Register ensures the config-access provider is available to the access manager.
@@ -30,19 +31,16 @@ func Register(cfg *sdkconfig.SDKConfig) {
 
 type provider struct {
 	name string
-	keys map[string]struct{}
+	// keys maps each accepted key to its configured name ("" when unnamed).
+	keys map[string]string
 }
 
-func newProvider(name string, keys []string) *provider {
+func newProvider(name string, keys map[string]string) *provider {
 	providerName := strings.TrimSpace(name)
 	if providerName == "" {
 		providerName = sdkaccess.DefaultAccessProviderName
 	}
-	keySet := make(map[string]struct{}, len(keys))
-	for _, key := range keys {
-		keySet[key] = struct{}{}
-	}
-	return &provider{name: providerName, keys: keySet}
+	return &provider{name: providerName, keys: keys}
 }
 
 func (p *provider) Identifier() string {
@@ -89,13 +87,15 @@ func (p *provider) Authenticate(_ context.Context, r *http.Request) (*sdkaccess.
 		if candidate.value == "" {
 			continue
 		}
-		if _, ok := p.keys[candidate.value]; ok {
+		if keyName, ok := p.keys[candidate.value]; ok {
+			metadata := map[string]string{"source": candidate.source}
+			if keyName != "" {
+				metadata[sdkaccess.MetadataKeyName] = keyName
+			}
 			return &sdkaccess.Result{
 				Provider:  p.Identifier(),
 				Principal: candidate.value,
-				Metadata: map[string]string{
-					"source": candidate.source,
-				},
+				Metadata:  metadata,
 			}, nil
 		}
 	}
@@ -117,25 +117,25 @@ func extractBearerToken(header string) string {
 	return strings.TrimSpace(parts[1])
 }
 
-func normalizeKeys(keys []string) []string {
-	if len(keys) == 0 {
-		return nil
-	}
-	normalized := make([]string, 0, len(keys))
-	seen := make(map[string]struct{}, len(keys))
-	for _, key := range keys {
-		trimmedKey := strings.TrimSpace(key)
-		if trimmedKey == "" {
+// normalizeKeys maps each trimmed, non-empty key to its trimmed name.
+// A repeated key keeps the first entry's name.
+func normalizeKeys(keys []sdkconfig.ClientAPIKey) map[string]string {
+	normalized := make(map[string]string, len(keys))
+	conflictingNames := false
+	for _, entry := range keys {
+		key := strings.TrimSpace(entry.Key)
+		if key == "" {
 			continue
 		}
-		if _, exists := seen[trimmedKey]; exists {
+		name := strings.TrimSpace(entry.Name)
+		if firstName, exists := normalized[key]; exists {
+			conflictingNames = conflictingNames || firstName != name
 			continue
 		}
-		seen[trimmedKey] = struct{}{}
-		normalized = append(normalized, trimmedKey)
+		normalized[key] = name
 	}
-	if len(normalized) == 0 {
-		return nil
+	if conflictingNames {
+		log.Warn("api-keys: a key is listed more than once with different names; using the first entry's name")
 	}
 	return normalized
 }

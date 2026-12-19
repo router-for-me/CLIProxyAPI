@@ -49,7 +49,7 @@ api-keys:
 		t.Fatal(err)
 	}
 	cfg.AuthDir = t.TempDir()
-	cfg.APIKeys = []string{"test-client"}
+	cfg.APIKeys = []config.ClientAPIKey{{Key: "test-client"}}
 	m := coreauth.NewManager(nil, nil, nil)
 	m.SetConfig(cfg)
 	s := &Service{cfg: cfg, coreManager: m}

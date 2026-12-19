@@ -116,7 +116,7 @@ func TestServerWebsocketTunnel_TLSWithoutALPNClosesRawTransport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			apiSrv := newTestTunnelAPIServer(t, &config.Config{
-				SDKConfig: config.SDKConfig{APIKeys: []string{"key"}},
+				SDKConfig: config.SDKConfig{APIKeys: []config.ClientAPIKey{{Key: "key"}}},
 			})
 			baseListener, errListen := net.Listen("tcp", "127.0.0.1:0")
 			if errListen != nil {
