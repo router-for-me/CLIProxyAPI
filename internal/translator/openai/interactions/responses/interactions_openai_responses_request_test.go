@@ -1621,6 +1621,58 @@ func TestConvertOpenAIResponsesRequestToInteractions_MultimodalToolOutput(t *tes
 			t.Fatalf("items[5] = %s, want text fallback for non-string document data object", items[5].Raw)
 		}
 	})
+
+	t.Run("audio tool outputs normalize pcm16 container formats and format objects without type", func(t *testing.T) {
+		payload := []byte(`{
+			"model": "gemini-4-neon",
+			"input": [
+				{"type": "function_call", "call_id": "call_3", "name": "listen", "arguments": "{}"},
+				{
+					"type": "function_call_output",
+					"call_id": "call_3",
+					"output": [
+						{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "pcm16"}},
+						{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "m4a"}},
+						{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "mp4"}},
+						{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "ogg"}},
+						{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "webm"}},
+						{"type": "input_audio", "audio_url": "data:audio/pcm;base64,AAAA", "format": {"sample_rate": 24000}}
+					]
+				}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		items := ojson.GetBytesNoCopy(out, "input.1.result").Array()
+		if len(items) != 6 {
+			t.Fatalf("result len = %d, want 6. Output: %s", len(items), string(out))
+		}
+		if items[0].Get("mime_type").String() != "audio/l16" || items[0].Get("channels").Int() != 1 {
+			t.Fatalf("items[0] = %s, want audio/l16 with channels=1", items[0].Raw)
+		}
+		for idx, wantMIME := range []string{"audio/m4a", "audio/m4a", "audio/ogg", "audio/webm"} {
+			if got := items[idx+1].Get("mime_type").String(); got != wantMIME {
+				t.Fatalf("items[%d].mime_type = %q, want %q", idx+1, got, wantMIME)
+			}
+		}
+		if items[5].Get("mime_type").String() != "audio/l16" || items[5].Get("channels").Int() != 1 || items[5].Get("sample_rate").Int() != 24000 {
+			t.Fatalf("items[5] = %s, want audio/l16 with channels=1 and sample_rate=24000", items[5].Raw)
+		}
+	})
+
+	t.Run("user message input_audio pcm16 normalizes to audio/l16 with channels=1", func(t *testing.T) {
+		payload := []byte(`{"model":"gemini-4-neon","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"pcm16"}}]}]}`)
+		out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-4-neon", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+		}
+		part := ojson.GetBytesNoCopy(out, "input.0.content.0")
+		if part.Get("type").String() != "audio" || part.Get("mime_type").String() != "audio/l16" || part.Get("channels").Int() != 1 || part.Get("data").String() != "AAAA" {
+			t.Fatalf("part = %s, want audio/l16 with channels=1", part.Raw)
+		}
+	})
 }
 
 func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
