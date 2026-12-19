@@ -217,3 +217,26 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 		}
 	})
 }
+
+func TestSanitizeGeminiInteractionsToolSchemasDoc_Issue9166(t *testing.T) {
+	validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+	raw := []byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"broken","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}},{"type":"function","name":"valid","parameters":` + validSchema + `}]}`)
+
+	doc := ojson.NewDoc(raw)
+	if !SanitizeGeminiInteractionsToolSchemasDoc(doc) {
+		t.Fatalf("expected dangling schema to trigger sanitization")
+	}
+	out := doc.Bytes()
+	broken := ojson.GetBytesNoCopy(out, "tools.0.parameters")
+	if broken.Get("oneOf").Exists() || broken.Get("$defs").Exists() || broken.Get("type").String() != "object" {
+		t.Fatalf("broken tool schema not sanitized: %s", broken.Raw)
+	}
+	if got := ojson.GetBytesNoCopy(out, "tools.1.parameters").Raw; got != validSchema {
+		t.Fatalf("valid tool schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
+	}
+
+	cleanDoc := ojson.NewDoc([]byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"valid","parameters":` + validSchema + `}]}`))
+	if SanitizeGeminiInteractionsToolSchemasDoc(cleanDoc) {
+		t.Fatalf("expected valid schema to be a no-op")
+	}
+}

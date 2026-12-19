@@ -1763,3 +1763,51 @@ func TestOpenAIResponsesInteractionsToolChoiceOfficialSpec(t *testing.T) {
 		})
 	})
 }
+
+func TestConvertOpenAIResponsesRequestToInteractions_DanglingAndValidRefs_Issue9166(t *testing.T) {
+	validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"object","properties":{"id":{"type":"string"}}}}}`
+	payload := []byte(`{
+		"model": "gemini-3.8-flash",
+		"input": "hi",
+		"tools": [
+			{
+				"type": "function",
+				"name": "mcp__codex_app__automation_update",
+				"description": "Manage automations",
+				"parameters": {
+					"type": "object",
+					"properties": {},
+					"oneOf": [
+						{ "$ref": "#/$defs/__schema0" },
+						{ "$ref": "#/$defs/__schema3" }
+					],
+					"$defs": {}
+				}
+			},
+			{
+				"type": "function",
+				"name": "valid_ref_tool",
+				"description": "Uses valid local refs",
+				"parameters": ` + validSchema + `
+			}
+		]
+	}`)
+
+	out, err := ConvertOpenAIResponsesRequestToInteractions("gemini-3.8-flash", payload, false)
+	if err != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToInteractions error: %v", err)
+	}
+
+	brokenParams := ojson.GetBytesNoCopy(out, "tools.0.parameters")
+	if brokenParams.Get("type").String() != "object" || !brokenParams.Get("properties").IsObject() {
+		t.Fatalf("broken tool parameters lost base object: %s", brokenParams.Raw)
+	}
+	if brokenParams.Get("oneOf").Exists() || brokenParams.Get("$defs").Exists() {
+		t.Fatalf("dangling oneOf/$defs leaked to Interactions: %s", brokenParams.Raw)
+	}
+
+	validParams := ojson.GetBytesNoCopy(out, "tools.1.parameters")
+	if validParams.Raw != validSchema {
+		t.Fatalf("valid local $ref/$defs mutated:\ngot:  %s\nwant: %s", validParams.Raw, validSchema)
+	}
+}
