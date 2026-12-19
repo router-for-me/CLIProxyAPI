@@ -1,10 +1,13 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,6 +19,88 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
+
+// DevinAccountIdentity returns the opaque user ID and organization scope.
+func DevinAccountIdentity(record *coreauth.Auth) (userID, orgID string) {
+	if record == nil {
+		return "", ""
+	}
+	userID = cmp.Or(metadataStringValue(record.Metadata, "user_id"), strings.TrimSpace(record.Attributes["user_id"]))
+	orgID = cmp.Or(metadataStringValue(record.Metadata, "org_id"), strings.TrimSpace(record.Attributes["org_id"]))
+	return userID, orgID
+}
+
+// PrepareDevinLogin reports whether it restored an existing OAuth credential's
+// ID and settings, including files originally named after the display name.
+func PrepareDevinLogin(ctx context.Context, store coreauth.Store, record *coreauth.Auth) (bool, error) {
+	if record == nil || !strings.EqualFold(record.Provider, "devin") || record.AuthKind() != coreauth.AuthKindOAuth {
+		return false, nil
+	}
+	if store == nil {
+		return false, errors.New("missing Devin credential store")
+	}
+	entries, err := store.List(ctx)
+	if errors.Is(err, os.ErrNotExist) {
+		// The file store creates the auth directory on the first save.
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("list Devin credentials: %w", err)
+	}
+	var match *coreauth.Auth
+	for _, existing := range entries {
+		if existing == nil {
+			continue
+		}
+		name := cmp.Or(existing.FileName, existing.ID)
+		if !sameDevinAccount(record, existing) {
+			if strings.EqualFold(name, record.FileName) {
+				return false, errors.New("Devin credential filename is already in use by a different identity")
+			}
+			continue
+		}
+		if match != nil {
+			return false, errors.New("multiple Devin credentials match this account; select a credential to reauthenticate")
+		}
+		if !filepath.IsLocal(name) {
+			return false, errors.New("invalid stored Devin credential filename")
+		}
+		match = existing
+	}
+	if match == nil {
+		return false, nil
+	}
+	record.FileName = cmp.Or(match.FileName, match.ID)
+	record.ID = cmp.Or(match.ID, record.FileName)
+	// A failed profile lookup must not erase IDs for a recognized session.
+	for _, key := range []string{"user_id", "org_id"} {
+		if metadataStringValue(record.Metadata, key) == "" {
+			delete(record.Metadata, key)
+		}
+	}
+	coreauth.MergeExistingAuthMetadata(record, match.Metadata)
+	if record.Attributes != nil {
+		record.Attributes["user_id"], record.Attributes["org_id"] = DevinAccountIdentity(record)
+	}
+	return true, nil
+}
+
+func sameDevinAccount(record, existing *coreauth.Auth) bool {
+	if !strings.EqualFold(existing.Provider, "devin") || existing.AuthKind() != coreauth.AuthKindOAuth {
+		return false
+	}
+	user, org := DevinAccountIdentity(record)
+	oldUser, oldOrg := DevinAccountIdentity(existing)
+	if user != "" && oldUser != "" && user != oldUser || org != "" && oldOrg != "" && org != oldOrg {
+		return false
+	}
+	if user != "" && user == oldUser && org == oldOrg {
+		return true
+	}
+	// Only the same permanent session can bridge missing identifiers.
+	session := metadataStringValue(record.Metadata, "session_token")
+	return session != "" && session == metadataStringValue(existing.Metadata, "session_token")
+}
 
 // DevinAuthenticator implements OAuth and headless authentication for Devin / Cognition.
 type DevinAuthenticator struct {

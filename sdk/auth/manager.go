@@ -84,12 +84,12 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 	if strings.EqualFold(record.Provider, "antigravity") {
 		return m.saveAntigravityLogin(ctx, cfg, record, loginProxyURL)
 	}
-	if strings.EqualFold(record.Provider, googleultraauth.ProviderID) {
-		if cfg != nil {
-			if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
-				dirSetter.SetBaseDir(cfg.AuthDir)
-			}
+	if cfg != nil {
+		if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
+			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
+	}
+	if strings.EqualFold(record.Provider, googleultraauth.ProviderID) {
 		matched, filenameConflict, errMatch := googleultraauth.FindMatchingCredential(ctx, m.store, record)
 		if errMatch != nil {
 			return record, "", errMatch
@@ -110,10 +110,9 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			record.ID = subFile
 		}
 	}
-	if cfg != nil {
-		if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
-			dirSetter.SetBaseDir(cfg.AuthDir)
-		}
+	if restored, errPrepare := PrepareDevinLogin(ctx, m.store, record); errPrepare != nil {
+		return record, "", errPrepare
+	} else if !restored && cfg != nil {
 		if strings.TrimSpace(cfg.AuthDir) != "" {
 			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
 			if targetFile == "" {

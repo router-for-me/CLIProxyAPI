@@ -1,6 +1,7 @@
 package devin
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -31,44 +32,31 @@ func (s *DevinAuthService) CreateAuthRecord(ctx context.Context, token string) (
 	}
 
 	var email, plan string
+	userID = strings.TrimSpace(userID)
+	orgID = strings.TrimSpace(orgID)
 	if userStatus != nil {
-		if userName == "" {
-			userName = userStatus.UserName
-		}
-		if userID == "" {
-			userID = userStatus.UserID
-		}
-		if orgID == "" {
-			orgID = userStatus.OrgID
-		}
+		userName = cmp.Or(userName, userStatus.UserName)
+		userID = cmp.Or(userID, strings.TrimSpace(userStatus.UserID))
+		orgID = cmp.Or(orgID, strings.TrimSpace(userStatus.OrgID))
 		email = userStatus.Email
 		plan = userStatus.Plan
 	}
 
-	identifier := userName
-	if identifier == "" {
-		identifier = userID
+	// One user can have separate subscriptions in different organizations.
+	// Length-prefix the user ID and hash the pair for filesystem-safe names.
+	kind, identity := "uid", fmt.Sprintf("%d:%s%s", len(userID), userID, orgID)
+	if userID == "" {
+		kind, identity = "session", sessionToken
 	}
-	if identifier == "" {
-		// Avoid overwriting another account when profile lookup is unavailable.
-		digest := sha256.Sum256([]byte(sessionToken))
-		identifier = fmt.Sprintf("user-%x", digest[:8])
+	digest := sha256.Sum256([]byte(identity))
+	fileName := fmt.Sprintf("devin-%s-%x.json", kind, digest[:16])
+	displayName := cmp.Or(userName, userID)
+	if displayName == "" {
+		displayName = fmt.Sprintf("user-%x", digest[:8])
 	}
-	// Upstream profile values must never introduce path components into filenames.
-	fileIdentifier := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' || r == '@' {
-			return r
-		}
-		return '_'
-	}, identifier)
-	if fileIdentifier != identifier || len(fileIdentifier) > 160 {
-		digest := sha256.Sum256([]byte(identifier))
-		fileIdentifier = fmt.Sprintf("user-%x", digest[:8])
-	}
-	fileName := fmt.Sprintf("devin-%s.json", fileIdentifier)
-	label := fmt.Sprintf("Devin (%s)", identifier)
+	label := fmt.Sprintf("Devin (%s)", displayName)
 	if email != "" {
-		label = fmt.Sprintf("Devin (%s - %s)", identifier, email)
+		label = fmt.Sprintf("Devin (%s - %s)", displayName, email)
 	}
 
 	attributes := map[string]string{

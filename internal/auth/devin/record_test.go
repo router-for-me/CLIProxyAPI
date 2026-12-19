@@ -41,15 +41,21 @@ func TestCreateAuthRecord(t *testing.T) {
 				t.Fatal(errRecord)
 			}
 			wantName := "profile-user"
+			wantID := "profile-id"
 			if !profileAvailable {
 				wantName = "testuser"
+				wantID = "user-id-456"
 			}
-			if record.Provider != "devin" || record.FileName != "devin-"+wantName+".json" || record.ID != record.FileName {
+			if record.Provider != "devin" || record.FileName == "" || record.ID != record.FileName {
 				t.Fatalf("unexpected record identity: %s %s", record.Provider, record.FileName)
+			}
+			if record.Label != "Devin ("+wantName+" - testuser@example.com)" {
+				t.Fatalf("unexpected display label: %q", record.Label)
 			}
 			for key, want := range map[string]string{
 				"api_key":       "devin-session-token$eyJ.test.token",
 				"session_token": "devin-session-token$eyJ.test.token",
+				"user_id":       wantID,
 				"auth_kind":     "oauth", "user_name": wantName, "email": "testuser@example.com", "plan": "Pro",
 			} {
 				if record.Attributes[key] != want || record.Metadata[key] != want {
@@ -63,37 +69,44 @@ func TestCreateAuthRecord(t *testing.T) {
 	}
 }
 
-func TestCreateAuthRecordSafeFallbackFilename(t *testing.T) {
-	for _, userName := range []string{"", "../../outside/file", `..\outside\file`, strings.Repeat("x", 300)} {
-		t.Run(userName, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v3/self" {
-					_ = json.NewEncoder(w).Encode(map[string]string{"user_name": userName})
-					return
-				}
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}))
-			defer server.Close()
-			svc := NewDevinAuthService(server.Client())
-			svc.apiBaseURL = server.URL
-			svc.serverBaseURL = server.URL
-			record, errRecord := svc.CreateAuthRecord(context.Background(), "eyJ.first.token")
-			if errRecord != nil {
-				t.Fatal(errRecord)
+func TestCreateAuthRecordUsesUserID(t *testing.T) {
+	identity := func(id, org, name, token string) string {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v3/self" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"user_id": id, "org_id": org, "user_name": name})
+				return
 			}
-			if record.FileName != filepath.Base(record.FileName) || strings.ContainsAny(record.FileName, `/\`) || len(record.FileName) > 200 {
-				t.Fatalf("unsafe credential filename: %q", record.FileName)
-			}
-			if userName == "" {
-				second, errSecond := svc.CreateAuthRecord(context.Background(), "eyJ.second.token")
-				if errSecond != nil {
-					t.Fatal(errSecond)
-				}
-				if second.FileName == record.FileName {
-					t.Fatal("different unknown accounts overwrite the same file")
-				}
-			}
-		})
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		svc := NewDevinAuthService(server.Client())
+		svc.apiBaseURL, svc.serverBaseURL = server.URL, server.URL
+		record, err := svc.CreateAuthRecord(t.Context(), token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.ID != record.FileName || record.ID == "" || record.FileName != filepath.Base(record.FileName) ||
+			strings.ContainsAny(record.FileName, `/\`) || len(record.FileName) > 200 {
+			t.Fatalf("invalid auth identity: %q, %q", record.ID, record.FileName)
+		}
+		return record.ID
+	}
+	first := identity("account-a", "work", "Shared", "eyJ.first.token")
+	if strings.EqualFold(first, identity("account-b", "work", "Shared", "eyJ.second.token")) {
+		t.Error("different users with the same display name share a file")
+	}
+	if first == identity("account-a", "personal", "Shared", "eyJ.second.token") {
+		t.Error("different organizations share a file")
+	}
+	if first != identity("account-a", "work", "Renamed", "eyJ.new.token") {
+		t.Error("renaming a user and renewing the token changed the auth ID")
+	}
+	if identity("", "work", "Shared", "eyJ.first.token") == identity("  ", "work", "Shared", "eyJ.second.token") {
+		t.Error("display name used as identity without a user ID")
+	}
+	for _, id := range []string{"../../outside/file", `..\outside\file`, strings.Repeat("x", 300)} {
+		identity(id, "", "", "eyJ.first.token")
 	}
 	if _, errRecord := NewDevinAuthService(nil).CreateAuthRecord(context.Background(), ""); errRecord == nil {
 		t.Fatal("empty token accepted")
