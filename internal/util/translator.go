@@ -284,19 +284,28 @@ func forEachClaudeInlineToolAdditionDefinition(rawJSON []byte, fn func(def ojson
 			return true
 		}
 		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() != "tool_addition" {
-				return true
-			}
-			toolSpec := part.Get("tool")
-			if toolSpec.Get("type").String() == "tool_definition" || toolSpec.Get("definition").IsObject() {
-				if def := toolSpec.Get("definition"); def.IsObject() {
-					fn(def)
-				}
+			if def, ok := ClaudeInlineToolAdditionDefinition(part); ok {
+				fn(def)
 			}
 			return true
 		})
 		return true
 	})
+}
+
+// ClaudeInlineToolAdditionDefinition returns the tool definition a
+// tool_addition content block carries by value. Callers accept it only from
+// role=system messages.
+func ClaudeInlineToolAdditionDefinition(part ojson.Result) (ojson.Result, bool) {
+	if part.Get("type").String() != "tool_addition" {
+		return ojson.Result{}, false
+	}
+	toolSpec := part.Get("tool")
+	if toolSpec.Get("type").String() != "tool_definition" && !toolSpec.Get("definition").IsObject() {
+		return ojson.Result{}, false
+	}
+	def := toolSpec.Get("definition")
+	return def, def.IsObject()
 }
 
 func toolNameMapFromClaudeRequest(rawJSON []byte, rejectAmbiguous bool) map[string]string {
