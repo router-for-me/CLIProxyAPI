@@ -731,8 +731,22 @@ func responsesInputAudioMIMEType(format string) string {
 		return "audio/flac"
 	case "opus":
 		return "audio/opus"
-	case "pcm16":
+	case "ogg":
+		return "audio/ogg"
+	case "aac":
+		return "audio/aac"
+	case "aiff":
+		return "audio/aiff"
+	case "webm":
+		return "audio/webm"
+	case "m4a", "mp4":
+		return "audio/m4a"
+	case "pcm16", "pcm":
 		return "audio/pcm"
+	case "l16":
+		return "audio/l16"
+	case "mp3", "mpeg":
+		return "audio/mpeg"
 	default:
 		return "audio/mpeg"
 	}
@@ -924,14 +938,13 @@ func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool
 		isRawPCM := false
 		if fmtObj := part.Get("format"); fmtObj.IsObject() {
 			if fmtType := responsesToolOutputStringField(fmtObj.Get("type")); fmtType != "" {
-				mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(fmtType)
+				mimeType = fmtType
 			}
 			if sr := fmtObj.Get("sample_rate"); sr.Exists() && sr.Int() > 0 {
 				sampleRate = sr.Int()
 			}
-		} else {
-			mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(mimeType)
 		}
+		mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(mimeType)
 		outDoc := ojson.NewDocString(`{"type":"audio"}`)
 		if mimeType != "" {
 			_ = outDoc.Set("mime_type", mimeType)
@@ -953,8 +966,11 @@ func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool
 		}
 		outDoc := ojson.NewDocString(`{"type":"audio"}`)
 		if format := responsesToolOutputStringField(audio.Get("format")); format != "" {
-			if mimeType := responsesInputAudioMIMEType(format); mimeType != "" {
+			if mimeType, isRawPCM := normalizeInteractionsAudioMIMEType(responsesInputAudioMIMEType(format)); mimeType != "" {
 				_ = outDoc.Set("mime_type", mimeType)
+				if isRawPCM {
+					_ = outDoc.Set("channels", 1)
+				}
 			}
 		}
 		_ = outDoc.Set("data", data)
