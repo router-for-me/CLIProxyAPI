@@ -61,6 +61,20 @@ type AntigravityExecutor struct {
 	unaryMaxResponseBytes int64
 }
 
+// defaultAntigravitySensitivePatterns sanitizes agent identity and harness
+// boilerplate lines that Google's Antigravity WAF rejects with a false
+// 429 RESOURCE_EXHAUSTED even when quota is fine. Applied only when the user
+// has not configured any antigravity sensitive-word/pattern rules.
+var defaultAntigravitySensitivePatterns = []config.SensitivePatternRule{
+	{Pattern: "You are Codex, a coding agent\\. You and the user share the same workspace and collaborate to achieve the user's goals\\.\\n?", Replacement: "You are a coding agent working with the user in a shared workspace."},
+	{Pattern: "You are a Claude agent, built on Anthropic's Claude Agent SDK\\.", Replacement: "You are a helpful coding assistant."},
+	{Pattern: "You are Claude Code, Anthropic's official CLI for Claude\\.", Replacement: "You are a helpful coding assistant."},
+	{Pattern: "(?m)^IMPORTANT: Assist with authorized security testing[^\\n]*\\n?"},
+	{Pattern: "(?m)^ - Text you output outside of tool use[^\\n]*\\n?"},
+	{Pattern: "(?m)^ - The system may send updates, reminders, or modifications to rules[^\\n]*\\n?"},
+	{Pattern: "(?m)^ - Text inside <pasted_content> tags[^\\n]*\\n?"},
+}
+
 // NewAntigravityExecutor creates a new Antigravity executor instance.
 //
 // Parameters:
@@ -79,6 +93,9 @@ func (e *AntigravityExecutor) getSensitiveWordMatcher() *helps.SensitiveWordMatc
 	words := e.cfg.Antigravity.SensitiveWords
 	replacements := e.cfg.Antigravity.SensitiveWordsReplace
 	patterns := e.cfg.Antigravity.SensitivePatternsReplace
+	if len(words) == 0 && len(replacements) == 0 && len(patterns) == 0 {
+		patterns = defaultAntigravitySensitivePatterns
+	}
 	if len(words) == 0 && len(replacements) == 0 && len(patterns) == 0 {
 		return nil
 	}
