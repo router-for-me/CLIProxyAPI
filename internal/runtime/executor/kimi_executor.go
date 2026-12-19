@@ -626,7 +626,7 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	url := helps.ResolveKimiResponsesURL(auth)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai-response", opts.SourceFormat.String(), "", doc, req.Payload, requestedModel, requestPath, opts.Headers)
 	body := doc.Bytes()
-	reporter.SetTranslatedReasoningEffort(body, e.Identifier())
+	reporter.SetTranslatedReasoningEffort(body, sdktranslator.FormatCodex.String())
 	httpReq, errNewRequest := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if errNewRequest != nil {
 		return resp, errNewRequest
@@ -760,7 +760,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 	url := helps.ResolveKimiResponsesURL(auth)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, "openai-response", opts.SourceFormat.String(), "", doc, req.Payload, requestedModel, requestPath, opts.Headers)
 	body := doc.Bytes()
-	reporter.SetTranslatedReasoningEffort(body, e.Identifier())
+	reporter.SetTranslatedReasoningEffort(body, sdktranslator.FormatCodex.String())
 	httpReq, errNewRequest := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if errNewRequest != nil {
 		return nil, errNewRequest

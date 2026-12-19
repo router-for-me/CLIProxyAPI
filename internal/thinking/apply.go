@@ -992,6 +992,12 @@ func extractGeminiConfigFromGetter(get func(string) ojson.Result, provider strin
 			"request.generationConfig.thinking_config",
 			"request.generation_config.thinking_config",
 			"request.generation_config.thinkingConfig",
+			// Flattened AICode/v1alpha wire payloads hoist generationConfig
+			// to the root; canonical request.* prefixes above still win.
+			"generationConfig.thinkingConfig",
+			"generationConfig.thinking_config",
+			"generation_config.thinking_config",
+			"generation_config.thinkingConfig",
 		}
 	}
 

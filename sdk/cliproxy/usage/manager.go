@@ -54,6 +54,10 @@ type Record struct {
 	Source            string
 	// ReasoningEffort stores the translated upstream thinking level for request event logs.
 	ReasoningEffort string
+	// ReasoningEffortSent stores the post-clamp effort written into the final
+	// outbound request. It is never the client-requested value; it is empty when
+	// the applier produced no thinking config to record.
+	ReasoningEffortSent string
 	// ServiceTier stores the client-requested service tier.
 	ServiceTier string
 	// EffectiveServiceTier stores the tier in the final outbound request after
