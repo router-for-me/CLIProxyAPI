@@ -3717,3 +3717,170 @@ func TestGeminiInteractionsToolConfigRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertInteractionsRequestToGemini_FunctionParametersJsonSchema_Issue9166(t *testing.T) {
+	t.Run("maps Interactions function parameters to Gemini parametersJsonSchema preserving valid local $ref and $defs", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"object","properties":{"id":{"type":"string"}}}}}`
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","name":"create_item","description":"Create an item","parameters":` + validSchema + `}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parameters").Exists() {
+			t.Fatalf("expected mutually-exclusive Protobuf parameters omitted, got: %s", decl.Raw)
+		}
+		gotSchema := decl.Get("parametersJsonSchema")
+		if !gotSchema.Exists() {
+			t.Fatalf("expected parametersJsonSchema, got: %s", decl.Raw)
+		}
+		if gotSchema.Raw != validSchema {
+			t.Fatalf("parametersJsonSchema mutated valid local $ref/$defs:\ngot:  %s\nwant: %s", gotSchema.Raw, validSchema)
+		}
+	})
+
+	t.Run("strips dangling $ref and empty $defs on Interactions function tool", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","name":"mcp__codex_app__automation_update","description":"Manage automations","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"},{"$ref":"#/$defs/__schema3"}],"$defs":{}}}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parameters").Exists() {
+			t.Fatalf("expected parameters omitted, got: %s", decl.Raw)
+		}
+		schema := decl.Get("parametersJsonSchema")
+		if !schema.Exists() || schema.Get("type").String() != "object" {
+			t.Fatalf("expected object parametersJsonSchema, got: %s", decl.Raw)
+		}
+		if schema.Get("oneOf").Exists() || schema.Get("$defs").Exists() {
+			t.Fatalf("dangling oneOf/$defs leaked: %s", schema.Raw)
+		}
+	})
+
+	t.Run("normalizes functionDeclarations and function_declarations passthrough and mixed tools array", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"camel_fn","parameters":` + validSchema + `}],"googleSearch":{}},{"function_declarations":[{"name":"snake_fn","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]},{"type":"url_context"}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		tools := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(tools) != 3 {
+			t.Fatalf("tools len = %d, want 3; out=%s", len(tools), string(out))
+		}
+		camelDecl := tools[0].Get("functionDeclarations.0")
+		if camelDecl.Get("parameters").Exists() || camelDecl.Get("parametersJsonSchema").Raw != validSchema {
+			t.Fatalf("camel_fn declaration mismatch: %s", camelDecl.Raw)
+		}
+		if !tools[0].Get("googleSearch").Exists() {
+			t.Fatalf("composite googleSearch lost on tools[0]: %s", tools[0].Raw)
+		}
+		snakeDecl := tools[1].Get("functionDeclarations.0")
+		if snakeDecl.Get("parameters").Exists() || snakeDecl.Get("parametersJsonSchema.oneOf").Exists() || snakeDecl.Get("parametersJsonSchema.$defs").Exists() {
+			t.Fatalf("snake_fn declaration mismatch: %s", snakeDecl.Raw)
+		}
+		if !tools[2].Get("urlContext").Exists() {
+			t.Fatalf("trailing url_context not normalized: %s", tools[2].Raw)
+		}
+	})
+
+	t.Run("Gemini to Interactions strips dangling $ref while preserving valid local $ref/$defs", func(t *testing.T) {
+		validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+		input := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"valid_fn","parameters_json_schema":` + validSchema + `},{"name":"broken_fn","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}]}`)
+
+		out, err := ConvertGeminiRequestToInteractions("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.0.parameters").Raw; got != validSchema {
+			t.Fatalf("valid_fn parameters = %s, want %s", got, validSchema)
+		}
+		broken := ojson.GetBytesNoCopy(out, "tools.1.parameters")
+		if broken.Get("oneOf").Exists() || broken.Get("$defs").Exists() || broken.Get("type").String() != "object" {
+			t.Fatalf("broken_fn parameters not cleaned: %s", broken.Raw)
+		}
+	})
+
+	t.Run("preserves native Protobuf Schema passthrough on functionDeclarations while normalizing hybrid and numeric schemas", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"proto_fn","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING","nullable":true}}}},{"name":"hybrid_fn","parameters":{"type":"OBJECT","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"STRING"}}}},{"name":"numeric_dangling_fn","parameters":{"type":6,"properties":{"q":{"type":1,"minLength":"3"}},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decls := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations").Array()
+		if len(decls) != 3 {
+			t.Fatalf("decls len = %d, want 3; out=%s", len(decls), string(out))
+		}
+		if decls[0].Get("parametersJsonSchema").Exists() || decls[0].Get("parameters.type").String() != "OBJECT" || !decls[0].Get("parameters.properties.q.nullable").Bool() {
+			t.Fatalf("pure Protobuf functionDeclaration should stay on parameters: %s", decls[0].Raw)
+		}
+		if decls[1].Get("parameters").Exists() || decls[1].Get("parametersJsonSchema.type").String() != "object" || decls[1].Get("parametersJsonSchema.$defs.Item.type").String() != "string" {
+			t.Fatalf("hybrid declaration should normalize uppercase types on parametersJsonSchema: %s", decls[1].Raw)
+		}
+		p2 := decls[2].Get("parametersJsonSchema")
+		if decls[2].Get("parameters").Exists() || p2.Get("type").String() != "object" || p2.Get("properties.q.type").String() != "string" || p2.Get("properties.q.minLength").Int() != 3 || p2.Get("oneOf").Exists() || p2.Get("$defs").Exists() {
+			t.Fatalf("numeric + dangling ref declaration not normalized cleanly: %s", decls[2].Raw)
+		}
+	})
+
+	t.Run("skips explicit null parameter carriers and detects exclusiveMinimum/type-array hybrid schemas", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"proto_with_null_pjs","parameters":{"type":"OBJECT","properties":{"q":{"type":"STRING"}}},"parametersJsonSchema":null},{"name":"hybrid_json_constraints","parameters":{"type":"OBJECT","properties":{"amount":{"type":"NUMBER","exclusiveMinimum":0},"id":{"type":["string","null"]}}}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decls := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations").Array()
+		if len(decls) != 2 {
+			t.Fatalf("decls len = %d, want 2; out=%s", len(decls), string(out))
+		}
+		if decls[0].Get("parametersJsonSchema").Exists() || decls[0].Get("parameters.type").String() != "OBJECT" {
+			t.Fatalf("explicit null parametersJsonSchema must not drop valid Protobuf parameters: %s", decls[0].Raw)
+		}
+		if decls[1].Get("parameters").Exists() || decls[1].Get("parametersJsonSchema.type").String() != "object" || decls[1].Get("parametersJsonSchema.properties.amount.type").String() != "number" {
+			t.Fatalf("hybrid exclusiveMinimum/type-array declaration must normalize onto parametersJsonSchema: %s", decls[1].Raw)
+		}
+	})
+
+	t.Run("strips Interactions type discriminator from function_declarations and functionDeclarations wrappers", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","function_declarations":[{"name":"snake_wrapped","parameters":{"type":"object"}}]},{"type":"function","functionDeclarations":[{"name":"camel_wrapped","parameters":{"type":"object"}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		tools := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(tools) != 2 {
+			t.Fatalf("tools len = %d, want 2; out=%s", len(tools), string(out))
+		}
+		for i, tool := range tools {
+			if tool.Get("type").Exists() {
+				t.Fatalf("tools[%d] leaked Interactions type discriminator: %s", i, tool.Raw)
+			}
+			if !tool.Get("functionDeclarations.0.parametersJsonSchema").Exists() {
+				t.Fatalf("tools[%d] missing parametersJsonSchema: %s", i, tool.Raw)
+			}
+		}
+	})
+
+	t.Run("preserves Vertex Protobuf Schema with additionalProperties and falls back to camelCase builtin tool config when snake_case is null", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"vertex_proto","parameters":{"type":"OBJECT","additionalProperties":false,"properties":{"q":{"type":"STRING","nullable":true}}}}]},{"type":"google_search","google_search":null,"googleSearch":{"mode":"search"}}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() || decl.Get("parameters.type").String() != "OBJECT" || !decl.Get("parameters.properties.q.nullable").Bool() {
+			t.Fatalf("Vertex Protobuf schema with additionalProperties should stay on parameters: %s", decl.Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.1.googleSearch.mode").String(); got != "search" {
+			t.Fatalf("googleSearch fallback mode = %q, want search; out=%s", got, string(out))
+		}
+	})
+}

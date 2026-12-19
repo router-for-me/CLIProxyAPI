@@ -583,6 +583,7 @@ func copyClaudeToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		}
 		if schema := tool.Get("input_schema"); schema.Exists() && schema.IsObject() {
 			_ = itemDoc.SetRaw("parameters", schema.Raw)
+			util.StripDanglingJSONSchemaRefsDoc(itemDoc, "parameters")
 		}
 		toolItems = append(toolItems, itemDoc.Bytes())
 		return true
