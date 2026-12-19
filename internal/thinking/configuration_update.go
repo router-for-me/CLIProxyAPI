@@ -67,10 +67,21 @@ func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo 
 	if !skipBaseline {
 		paths = append(paths, "reasoning.effort")
 	}
+	// Codex replays every earlier configuration_update with the thread; only the
+	// last update with an effort belongs to this turn.
+	replayed := map[string]bool{}
+	lastUpdate := ""
 	if input := doc.Get("input"); input.IsArray() {
 		input.ForEach(func(index, item ojson.Result) bool {
 			if item.Get("type").String() == "configuration_update" {
-				paths = append(paths, "input."+strconv.FormatInt(index.Int(), 10)+".reasoning.effort")
+				path := "input." + strconv.FormatInt(index.Int(), 10) + ".reasoning.effort"
+				paths = append(paths, path)
+				if effort := item.Get("reasoning.effort"); effort.Type == ojson.String && strings.TrimSpace(effort.String()) != "" {
+					if lastUpdate != "" {
+						replayed[lastUpdate] = true
+					}
+					lastUpdate = path
+				}
 			}
 			return true
 		})
@@ -85,6 +96,13 @@ func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo 
 		config := ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.ToLower(strings.TrimSpace(effort.String())))}
 		validated, errValidate := ValidateConfig(config, modelInfo, fromFormat, toFormat, false)
 		if errValidate != nil {
+			// A thread can switch models, so a replayed update may name an effort
+			// the current model does not offer, e.g. "disabled" from a Persistent
+			// turn on GPT-6.3 Astra after switching to GPT-6.2 Astra. Leave such
+			// history as sent; unknown values are still rejected.
+			if replayed[path] && isCodexWireEffort(config.Level) {
+				continue
+			}
 			return modified, errValidate
 		}
 
@@ -103,6 +121,16 @@ func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo 
 		}
 	}
 	return modified, nil
+}
+
+// isCodexWireEffort reports whether level is an effort Codex sends on the wire:
+// a ranked level or "disabled", its encoding of Persistent mode.
+func isCodexWireEffort(level ThinkingLevel) bool {
+	switch level {
+	case LevelNone, LevelMinimal, LevelLow, LevelMedium, LevelHigh, LevelXHigh, LevelMax, "disabled":
+		return true
+	}
+	return false
 }
 
 // CollapseConfigurationUpdates removes every configuration_update input item.
