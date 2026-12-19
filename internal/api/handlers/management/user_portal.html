@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLIProxyAPI – My accounts</title>
+<style>
+  :root { color-scheme: light dark; --muted: #888; --line: #8884; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+  section { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  input, select, button { font: inherit; padding: .4rem .6rem; }
+  input[type=password], input[type=text] { width: 100%; box-sizing: border-box; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: .35rem .25rem; border-bottom: 1px solid var(--line); }
+  .muted { color: var(--muted); }
+  .row { display: flex; gap: .5rem; align-items: center; }
+  .error { color: #d33; }
+  .hidden { display: none; }
+  code { font-size: 1.1em; }
+</style>
+</head>
+<body>
+<h1>My accounts</h1>
+<p class="muted">Connect your own provider accounts. Requests made with your API key only use the accounts you connect here.</p>
+
+<section id="login">
+  <label for="key">Your proxy API key</label>
+  <div class="row"><input id="key" type="password" autocomplete="current-password"><button id="signin">Sign in</button></div>
+  <p id="login-error" class="error"></p>
+</section>
+
+<div id="app" class="hidden">
+  <p>Signed in as <strong id="user"></strong> <button id="signout">Sign out</button></p>
+
+  <section>
+    <h2>Connected accounts</h2>
+    <table><thead><tr><th>Provider</th><th>Account</th><th>Status</th><th></th></tr></thead><tbody id="files"></tbody></table>
+    <p id="empty" class="muted hidden">No accounts connected yet.</p>
+  </section>
+
+  <section>
+    <h2>Connect an account</h2>
+    <div class="row"><select id="provider"></select><button id="connect">Connect</button></div>
+    <div id="flow" class="hidden">
+      <p>1. Open <a id="flow-url" target="_blank" rel="noopener">the sign-in page</a> and sign in.</p>
+      <p id="flow-code" class="hidden">Enter this code when asked: <code id="flow-user-code"></code></p>
+      <div id="flow-paste">
+        <p>2. If your browser ends on a page that fails to load (for example <code>localhost</code>), copy the full address from the address bar and paste it here:</p>
+        <div class="row"><input id="redirect" type="text" placeholder="http://localhost:.../callback?code=...&state=..."><button id="submit-redirect">Submit</button></div>
+      </div>
+      <p id="flow-status" class="muted">Waiting for sign-in…</p>
+      <button id="cancel">Cancel</button>
+    </div>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let apiKey = localStorage.getItem("cpaUserKey") || "";
+let pollTimer = null;
+let state = "";
+
+async function api(method, path, body) {
+  const res = await fetch("api" + path, {
+    method,
+    headers: { "Authorization": "Bearer " + apiKey, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function signIn() {
+  $("login-error").textContent = "";
+  try {
+    const me = await api("GET", "/me");
+    localStorage.setItem("cpaUserKey", apiKey);
+    $("user").textContent = me.user;
+    $("provider").innerHTML = me.providers.map((p) => `<option>${p}</option>`).join("");
+    $("login").classList.add("hidden");
+    $("app").classList.remove("hidden");
+    await refresh();
+  } catch (e) {
+    $("login-error").textContent = e.message;
+  }
+}
+
+async function refresh() {
+  const { files } = await api("GET", "/credentials");
+  const tbody = $("files");
+  tbody.innerHTML = "";
+  for (const f of files) {
+    const tr = document.createElement("tr");
+    for (const text of [f.provider, f.email || f.label || f.name, f.disabled ? "disabled" : f.status]) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.appendChild(td);
+    }
+    const td = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.textContent = "Remove";
+    btn.onclick = async () => {
+      if (!confirm("Remove " + (f.email || f.name) + "?")) return;
+      await api("DELETE", "/credentials?name=" + encodeURIComponent(f.name));
+      await refresh();
+    };
+    td.appendChild(btn);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  $("empty").classList.toggle("hidden", files.length > 0);
+}
+
+function endFlow(message) {
+  clearInterval(pollTimer);
+  pollTimer = null;
+  state = "";
+  $("flow-status").textContent = message;
+  $("cancel").classList.add("hidden");
+}
+
+async function connect() {
+  try {
+    const res = await api("POST", "/oauth/start", { provider: $("provider").value });
+    state = res.state;
+    $("flow").classList.remove("hidden");
+    $("cancel").classList.remove("hidden");
+    $("flow-url").href = res.url;
+    $("flow-code").classList.toggle("hidden", !res.user_code);
+    $("flow-user-code").textContent = res.user_code || "";
+    $("flow-paste").classList.toggle("hidden", res.flow === "device" || !!res.user_code);
+    $("flow-status").textContent = "Waiting for sign-in…";
+    window.open(res.url, "_blank", "noopener");
+    clearInterval(pollTimer);
+    pollTimer = setInterval(poll, 2000);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function poll() {
+  if (!state) return;
+  try {
+    const res = await api("GET", "/oauth/status?state=" + encodeURIComponent(state));
+    if (res.status === "ok" && res.adopted === false) {
+      // Saved but not yet usable for requests: wait for runtime adoption.
+      if (res.adoption_error) {
+        endFlow("Account saved but could not be activated: " + res.adoption_error);
+        await refresh();
+      } else {
+        $("flow-status").textContent = "Activating account…";
+      }
+    } else if (res.status === "ok") {
+      endFlow("Account connected.");
+      await refresh();
+    } else if (res.status === "error") {
+      endFlow("Sign-in failed: " + res.error);
+    }
+  } catch (e) {
+    endFlow("Sign-in failed: " + e.message);
+  }
+}
+
+$("signin").onclick = () => { apiKey = $("key").value.trim(); signIn(); };
+$("key").onkeydown = (e) => { if (e.key === "Enter") $("signin").click(); };
+$("signout").onclick = () => { localStorage.removeItem("cpaUserKey"); location.reload(); };
+$("connect").onclick = connect;
+$("submit-redirect").onclick = async () => {
+  try {
+    await api("POST", "/oauth/callback", { redirect_url: $("redirect").value.trim(), state });
+    $("flow-status").textContent = "Finishing sign-in…";
+    $("redirect").value = "";
+  } catch (e) {
+    alert(e.message);
+  }
+};
+$("cancel").onclick = async () => {
+  if (state) await api("DELETE", "/oauth/session?state=" + encodeURIComponent(state)).catch(() => {});
+  endFlow("Cancelled.");
+};
+
+if (apiKey) signIn();
+</script>
+</body>
+</html>

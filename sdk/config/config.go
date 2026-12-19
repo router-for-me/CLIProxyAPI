@@ -13,6 +13,7 @@ type RequestScopedErrorRule = internalconfig.RequestScopedErrorRule
 type CloakConfig = internalconfig.CloakConfig
 
 type SDKConfig = internalconfig.SDKConfig
+type AccessUser = internalconfig.AccessUser
 
 type Config = internalconfig.Config
 type AntigravityConfig = internalconfig.AntigravityConfig

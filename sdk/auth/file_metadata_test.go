@@ -113,3 +113,13 @@ func TestSyncOAuthModelAttributesReplacesVertexRules(t *testing.T) {
 		t.Fatal("alias update replaced unrelated operator settings")
 	}
 }
+
+func TestApplyOAuthFileMetadataInheritsFileOwnerForPluginCredential(t *testing.T) {
+	a := &coreauth.Auth{Provider: "example", Metadata: map[string]any{"type": "example"}}
+	if err := ApplyOAuthFileMetadata(a, map[string]any{"type": "example", "owner": "alice"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := coreauth.AuthOwner(a); got != "alice" {
+		t.Fatalf("AuthOwner() = %q, want alice", got)
+	}
+}

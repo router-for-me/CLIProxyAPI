@@ -58,6 +58,7 @@ type oauthSession struct {
 	Metadata        map[string]any
 	SIWC            *siwcBindSession
 	Target          *oauthRecoveryTarget
+	Owner           string
 	AuthID          string
 	SavedGrantHash  string
 	Saved           bool
@@ -320,6 +321,21 @@ func (s *oauthSessionStore) SetTarget(state string, target oauthRecoveryTarget) 
 	s.sessions[state] = session
 }
 
+func (s *oauthSessionStore) SetOwner(state, owner string) {
+	state = strings.TrimSpace(state)
+	if state == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[state]
+	if !ok || session.Completed {
+		return
+	}
+	session.Owner = owner
+	s.sessions[state] = session
+}
+
 func (s *oauthSessionStore) MarkAdopted(state string, adoptedVersion, adoptedEpoch uint64) {
 	state = strings.TrimSpace(state)
 	if state == "" {
@@ -544,6 +560,15 @@ func SetOAuthSessionTarget(state string, target oauthRecoveryTarget) {
 
 func GetOAuthSessionTarget(state string) (oauthRecoveryTarget, bool) {
 	return oauthSessions.GetTarget(state)
+}
+
+// GetOAuthSessionOwner returns the access user that started the OAuth session, if any.
+func GetOAuthSessionOwner(state string) string {
+	session, ok := oauthSessions.Get(strings.TrimSpace(state))
+	if !ok {
+		return ""
+	}
+	return session.Owner
 }
 
 func CompleteOAuthSessionsByProvider(provider string) int {

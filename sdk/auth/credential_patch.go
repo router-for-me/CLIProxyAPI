@@ -196,6 +196,8 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 				}
 			}
 			coreauth.ApplyCustomHeadersFromMetadata(a)
+		case coreauth.MetadataKeyOwner:
+			coreauth.ApplyAuthOwnerMetadata(a)
 		case "priority":
 			syncAuthFilePriorityAttribute(a)
 		case "weight":
