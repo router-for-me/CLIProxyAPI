@@ -810,6 +810,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 	if toolChoice := genCfg.Get("toolChoice"); toolChoice.Exists() {
 		_ = outDoc.Delete("generationConfig.toolChoice")
 	}
+	if toolChoice := genCfg.Get("tool_choice"); toolChoice.Exists() {
+		_ = outDoc.Delete("generationConfig.tool_choice")
+	}
 	if thinkingLevel := genCfg.Get("thinkingLevel"); thinkingLevel.Exists() {
 		_ = outDoc.SetRaw("generationConfig.thinkingConfig.thinkingLevel", thinkingLevel.Raw)
 		_ = outDoc.Delete("generationConfig.thinkingLevel")
@@ -1143,11 +1146,7 @@ func filterGeminiDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedB
 }
 
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := firstExistingPath(root, []string{
-		"tool_choice",
-		"generation_config.tool_choice",
-		"generationConfig.toolChoice",
-	})
+	toolChoice := translatorcommon.FindInteractionsToolChoice(root)
 	if !toolChoice.Exists() {
 		return
 	}
