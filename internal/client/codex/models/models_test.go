@@ -1652,6 +1652,77 @@ func assertCPAWebSearchCapability(t *testing.T, model map[string]any, want bool,
 	}
 }
 
+func TestCodexClientModelsResponse_DevinServiceTiers(t *testing.T) {
+	for _, tc := range []struct {
+		id              string
+		providers, want []string
+	}{
+		{"devin/swe-2-1", []string{"devin"}, []string{"priority:Fast"}},
+		{"channel/devin/swe-2", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/swe-2-1-priority", []string{"devin"}, nil},
+		{"devin/claude-opus-5-5", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/gpt-5.5", []string{"devin"}, []string{"priority:Fast"}},
+		{"devin/gpt-5-4-mini", []string{"devin"}, nil},
+		{"devin/swe-2-lightning", []string{"devin"}, nil},
+		{"devin/gemini-4-carbon", []string{"devin"}, nil},
+		{"devin/gpt-5.5", []string{"devin", "codex"}, nil},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			resp := BuildResponse([]map[string]any{{"id": tc.id}}, func(string) []string { return tc.providers }, false)
+			models := resp["models"].([]map[string]any)
+			if len(models) != 1 {
+				t.Fatalf("model count = %d, want 1", len(models))
+			}
+			var got []string
+			for _, tier := range models[0]["service_tiers"].([]any) {
+				fields := tier.(map[string]any)
+				got = append(got, stringModelValue(fields, "id")+":"+stringModelValue(fields, "name"))
+				if stringModelValue(fields, "description") == "" {
+					t.Errorf("incomplete service tier: %v", fields)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("service tiers = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDevinServiceTierSharedAlias(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const alias = "shared-devin-model"
+	for _, tc := range []struct {
+		first, second string
+		wantFast      bool
+	}{
+		{"gemini-4-carbon", "gpt-6-astra", false},
+		{"gpt-6-astra", "gemini-4-carbon", false},
+		{"gpt-6-astra", "swe-2-1", false},
+		{"gpt-6-astra", "gpt-6-astra", true},
+	} {
+		t.Run(tc.first+"/"+tc.second, func(t *testing.T) {
+			for i, target := range []string{tc.first, tc.second} {
+				client := fmt.Sprintf("%s-%d", t.Name(), i)
+				reg.RegisterClient(client, "devin", []*registry.ModelInfo{{
+					ID: alias, Type: "devin", SourceModelID: "devin/" + target, MetadataModelID: target,
+				}})
+				t.Cleanup(func() { reg.UnregisterClient(client) })
+			}
+			resp := BuildResponse([]map[string]any{{"id": alias}}, reg.GetModelProviders, false)
+			tiers := resp["models"].([]map[string]any)[0]["service_tiers"].([]any)
+			if (len(tiers) > 0) != tc.wantFast {
+				t.Fatalf("service tiers = %v, want Fast = %t", tiers, tc.wantFast)
+			}
+			reg.UnregisterClient(t.Name() + "-1")
+			remaining := BuildResponse([]map[string]any{{"id": alias}}, reg.GetModelProviders, false)
+			tiers = remaining["models"].([]map[string]any)[0]["service_tiers"].([]any)
+			if (len(tiers) > 0) != (tc.first == "gpt-6-astra") {
+				t.Fatalf("after unregistering %s, %s tiers = %v", tc.second, tc.first, tiers)
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_DevinDisplayName(t *testing.T) {
 	availableModels := []map[string]any{
 		// 1. Template Devin model with explicit display_name

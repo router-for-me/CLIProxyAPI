@@ -2401,6 +2401,9 @@ func TestModelsWithClientVersion_DevinDisplayName(t *testing.T) {
 	if got, _ := swe2["display_name"].(string); got != "SWE-2 (Devin)" {
 		t.Fatalf("devin/swe-2 display_name = %q, want SWE-2 (Devin)", got)
 	}
+	if tiers, _ := swe2["service_tiers"].([]any); len(tiers) != 1 || !hasCodexServiceTier(tiers, "priority") {
+		t.Fatalf("unexpected SWE-2 tiers: %v", tiers)
+	}
 
 	astra, ok := bySlug["devin/gpt-6-astra"]
 	if !ok {
@@ -2419,18 +2422,19 @@ func TestModelsWithClientVersion_DevinDisplayName(t *testing.T) {
 	}
 }
 
-func TestHomeCodexClientModels_DevinDisplayName(t *testing.T) {
-	entries := []homeModelEntry{
-		{
-			id:          "devin/swe-2",
-			displayName: "SWE-2",
-			providers:   []string{"devin"},
-		},
-		{
-			id:          "home-regular",
-			displayName: "Home Regular",
-			providers:   []string{"openai"},
-		},
+func TestHomeCodexClientModels_DevinMetadata(t *testing.T) {
+	// Home deduplicates public IDs and omits the underlying route targets.
+	entries, err := decodeHomeModels([]byte(`{
+		"devin":[
+			{"id":"devin/swe-2","display_name":"SWE-2"},
+			{"id":"gpt-6-astra","display_name":"Gemini 4 Carbon"},
+			{"id":"gpt-5.5"}
+		],
+		"codex":[{"id":"team/gpt-5.5"}],
+		"openai":[{"id":"home-regular","display_name":"Home Regular"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
 	}
 	models := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
@@ -2448,6 +2452,14 @@ func TestHomeCodexClientModels_DevinDisplayName(t *testing.T) {
 	}
 	if got, _ := bySlug["devin/swe-2"]["display_name"].(string); got != "SWE-2 (Devin)" {
 		t.Fatalf("devin/swe-2 display_name = %q, want SWE-2 (Devin)", got)
+	}
+	for _, id := range []string{"devin/swe-2", "gpt-6-astra", "gpt-5.5"} {
+		if tiers, ok := bySlug[id]["service_tiers"].([]any); !ok || len(tiers) != 0 {
+			t.Errorf("Home Devin model %q service_tiers = %v, want []", id, bySlug[id]["service_tiers"])
+		}
+	}
+	if tiers, _ := bySlug["team/gpt-5.5"]["service_tiers"].([]any); !hasCodexServiceTier(tiers, "priority") {
+		t.Errorf("Home Codex model lost its priority tier: %v", tiers)
 	}
 	if got, _ := bySlug["home-regular"]["display_name"].(string); got != "Home Regular" {
 		t.Fatalf("home-regular display_name = %q, want Home Regular", got)
