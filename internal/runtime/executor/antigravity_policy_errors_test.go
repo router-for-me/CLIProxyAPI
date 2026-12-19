@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -1603,6 +1604,74 @@ func TestAntigravityHub2360HardBilling402AndDiagnostics(t *testing.T) {
 		for k, v := range matched.Data {
 			if strings.Contains(fmt.Sprint(v), "secret-bearer-token-never-log") {
 				t.Fatalf("secret token leaked in log field %q", k)
+			}
+		}
+	})
+
+	t.Run("applyAntigravityUpstreamError logs VALIDATION_REQUIRED metadata with inline secrets redacted", func(t *testing.T) {
+		hook := &safetySignalLogHook{}
+		log.AddHook(hook)
+		t.Cleanup(func() {
+			hooks := log.StandardLogger().Hooks
+			for _, level := range hook.Levels() {
+				filtered := hooks[level][:0]
+				for _, existing := range hooks[level] {
+					if existing != hook {
+						filtered = append(filtered, existing)
+					}
+				}
+				hooks[level] = filtered
+			}
+		})
+
+		exec := NewAntigravityExecutor(&config.Config{})
+		auth := newIssue7882Auth("diag-auth-validation", "https://example.invalid")
+		auth.Metadata["access_token"] = "secret-bearer-token-never-log"
+		pltSecret := strings.Repeat("B", 700)
+		link := "https://accounts.google.com/signin/continue?plt=" + pltSecret
+		longMsg := "Verify your account to continue: " + strings.Repeat("v", 700)
+		body := []byte(`{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_error_message":"` + longMsg + `","validation_learn_more_link_text":"Learn more","validation_url":"` + link + `"}}]}}`)
+
+		_ = exec.applyAntigravityUpstreamError(context.Background(), auth, "gemini-4-neon", false, antigravityReasoningReplayScope{}, http.StatusForbidden, http.Header{}, body)
+
+		hook.mu.Lock()
+		entries := append([]*log.Entry(nil), hook.entries...)
+		hook.mu.Unlock()
+
+		var validation map[string]string
+		var diagnostic *log.Entry
+		for _, entry := range entries {
+			if value, ok := entry.Data["validation_required"].(map[string]string); ok {
+				validation, diagnostic = value, entry
+				break
+			}
+		}
+		if validation == nil {
+			t.Fatalf("missing structured diagnostic Warn log with validation_required; entries=%d", len(entries))
+		}
+		rendered, err := (&logging.LogFormatter{}).Format(diagnostic)
+		if err != nil {
+			t.Fatalf("LogFormatter.Format() error = %v", err)
+		}
+		wantRedactedURL := "https://accounts.google.com/signin/continue?plt=[REDACTED]"
+		if !strings.Contains(string(rendered), longMsg) {
+			t.Fatalf("the written log line drops the validation message: %s", rendered)
+		}
+		if !strings.Contains(string(rendered), wantRedactedURL) {
+			t.Fatalf("the written log line drops the redacted verification link: %s", rendered)
+		}
+		if strings.Contains(string(rendered), pltSecret) {
+			t.Fatalf("raw plt token leaked into formatted log line: %s", rendered)
+		}
+		if validation["validation_url"] != wantRedactedURL {
+			t.Fatalf("validation_url = %q, want %q", validation["validation_url"], wantRedactedURL)
+		}
+		if validation["validation_learn_more_link_text"] != "Learn more" {
+			t.Fatalf("validation_learn_more_link_text = %q, want %q", validation["validation_learn_more_link_text"], "Learn more")
+		}
+		for _, value := range validation {
+			if strings.Contains(value, "secret-bearer-token-never-log") || strings.Contains(value, pltSecret) {
+				t.Fatal("secret token leaked in validation_required")
 			}
 		}
 	})

@@ -59,6 +59,7 @@ var logFieldOrder = []string{
 	"credential", "auth_id", "auth_index", "connection", "proxy_scheme", "remote_transport",
 	"operation", "upstream_host", "reused", "was_idle", "idle_time",
 	"media_session_id", "call_id", "peer", "state", "reason",
+	"status", "trace_id", "sherlog_link", "pa_id", "validation_required",
 }
 
 var quotedLogFields = map[string]struct{}{
