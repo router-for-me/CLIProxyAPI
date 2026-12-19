@@ -762,6 +762,96 @@ func TestConvertCodexResponseToInteractions_RefusalStreamAndNonStream(t *testing
 	})
 }
 
+func TestConvertInteractionsRequestToCodex_ExcludesNamedBuiltins(t *testing.T) {
+	t.Run("named mcp_server and client tool_search are not converted to Codex functions", func(t *testing.T) {
+		payload := []byte(`{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"tool_search","execution":"client","name":"find_tools","description":"search tools","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "tools").Exists() {
+			t.Fatalf("named built-in tools must not leak into Codex tools: %s", string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "tool_choice").Exists() {
+			t.Fatalf("tool_choice must not default to auto when only unsupported built-in tools exist: %s", string(out))
+		}
+	})
+
+	t.Run("whitelist referencing only excluded built-ins fails closed to none", func(t *testing.T) {
+		payload := []byte(`{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"tool_search","execution":"client","name":"find_tools"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["my_mcp","find_tools"]}}}}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.#").Int(); got != 1 || ojson.GetBytesNoCopy(out, "tools.0.name").String() != "lookup" {
+			t.Fatalf("tools = %s, want only [lookup]", ojson.GetBytesNoCopy(out, "tools").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("tool_choice = %s, want none when whitelist only references excluded built-ins", got)
+		}
+	})
+
+	t.Run("bare any fails closed when all tools are filtered out", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			payload    string
+			wantChoice string
+			wantTools  int64
+		}{
+			{
+				name:       "only named mcp_server with any",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"weather_service","url":"https://example.com/mcp"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"none"`,
+				wantTools:  0,
+			},
+			{
+				name:       "only client tool_search with any",
+				payload:    `{"input":"hi","tools":[{"type":"tool_search","execution":"client","name":"find_tools"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"none"`,
+				wantTools:  0,
+			},
+			{
+				name:       "named mcp_server plus valid function with any stays required",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"weather_service","url":"https://example.com/mcp"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  1,
+			},
+			{
+				name:       "no tools with any keeps existing required behavior",
+				payload:    `{"input":"hi","generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  0,
+			},
+			{
+				name:       "unnamed server tool_search stays hosted",
+				payload:    `{"input":"hi","tools":[{"type":"tool_search","execution":"server"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  1,
+			},
+			{
+				name:       "whitelist mixing excluded builtin and valid function keeps only valid function",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["my_mcp","lookup"]}}}}`,
+				wantChoice: `{"type":"function","name":"lookup"}`,
+				wantTools:  1,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+				if err != nil {
+					t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "tools.#").Int(); got != tc.wantTools {
+					t.Fatalf("tools len = %d, want %d. Output: %s", got, tc.wantTools, string(out))
+				}
+				if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+					t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+				}
+			})
+		}
+	})
+}
+
 func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 	cases := []struct {
 		name       string
