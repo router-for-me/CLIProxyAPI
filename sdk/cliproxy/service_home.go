@@ -725,7 +725,7 @@ func (s *Service) runHomeConfigWorkerWithSupervisor(lifetimeCtx, homeCtx context
 				if s.coreManager != nil {
 					s.homeDispatchBundle = s.coreManager.PublishHomeDispatch(client, registry, generation)
 				}
-				home.SetCurrent(client)
+				home.PublishCurrent(client, homeCtx.Done())
 				if s.homeLogForwarder == nil {
 					s.homeLogForwarder = startHomeLogForwarder(0)
 				}
