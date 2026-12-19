@@ -435,3 +435,59 @@ func TestGeminiStreamGenerateContentPostThoughtMalformedFunctionCallThroughAntig
 		t.Fatalf("APIError = %+v, want 502 UNAVAILABLE containing MALFORMED_FUNCTION_CALL", apiErrors[0])
 	}
 }
+
+func TestGeminiStreamQuotaErrorBeforeFirstPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		wantDetails int
+	}{
+		{"openai", `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`, 0},
+		{"openai_without_code", `{"error":{"message":"slow down","type":"rate_limit_error"}}`, 0},
+		{"google", `{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer upstream.Close()
+
+			model := "gemini-stream-quota-" + tc.name
+			exec := executor.NewOpenAICompatExecutor("quota-provider", &config.Config{})
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.RegisterExecutor(exec)
+			auth := &coreauth.Auth{
+				ID: model, Provider: exec.Identifier(), Status: coreauth.StatusActive,
+				Attributes: map[string]string{"base_url": upstream.URL, "api_key": "fixture"},
+			}
+			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+			defer registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+
+			h := NewGeminiAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+			router := gin.New()
+			router.POST("/v1beta/models/*action", h.GeminiHandler)
+			req := httptest.NewRequest(http.MethodPost, "/v1beta/models/"+model+":streamGenerateContent?alt=sse",
+				strings.NewReader(`{"contents":[{"parts":[{"text":"hi"}]}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "30" {
+				t.Fatalf("status = %d, headers = %v, body = %s", rec.Code, rec.Header(), rec.Body)
+			}
+			var resp goGenAIResponseWithError
+			if errDecode := json.Unmarshal(rec.Body.Bytes(), &resp); errDecode != nil {
+				t.Fatalf("decode Google error: %v, body = %s", errDecode, rec.Body)
+			}
+			if e := resp.ErrorInfo; e == nil || e.Code != 429 || e.Status != "RESOURCE_EXHAUSTED" || e.Message != "slow down" || len(e.Details) != tc.wantDetails {
+				t.Fatalf("unexpected quota error: %s", rec.Body)
+			}
+		})
+	}
+}

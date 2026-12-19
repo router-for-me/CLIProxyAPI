@@ -189,6 +189,23 @@ func (h *GeminiAPIHandler) GeminiHandler(c *gin.Context) {
 	}
 }
 
+// writeGeminiStreamError handles failures before the stream commits HTTP headers.
+func (h *GeminiAPIHandler) writeGeminiStreamError(c *gin.Context, msg *interfaces.ErrorMessage) {
+	if msg != nil && msg.StatusCode == http.StatusTooManyRequests && !msg.DirectResponse && msg.Error != nil {
+		// OpenAI quota errors can carry a string code that Google SDKs cannot decode.
+		// Keep the original error for Retry-After handling and leave native errors intact.
+		raw := msg.Error.Error()
+		if upstream := ojson.Parse(raw).Get("error"); upstream.Get("message").Type == ojson.String && !upstream.Get("status").Exists() {
+			normalized := *msg
+			normalized.DirectResponse = true
+			normalized.Body = buildGeminiErrorResponseBody(msg.StatusCode, raw)
+			normalized.Headers = http.Header{"Content-Type": {"application/json"}}
+			msg = &normalized
+		}
+	}
+	h.WriteErrorResponse(c, msg)
+}
+
 // handleStreamGenerateContent handles streaming content generation requests for Gemini models.
 // This function establishes a Server-Sent Events connection and streams the generated content
 // back to the client in real-time. It supports both SSE format and direct streaming based
@@ -277,7 +294,7 @@ func (h *GeminiAPIHandler) handleStreamGenerateContent(c *gin.Context, modelName
 				return
 			}
 			// Upstream failed immediately. Return proper error status and JSON.
-			h.WriteErrorResponse(c, errMsg)
+			h.writeGeminiStreamError(c, errMsg)
 			if errMsg != nil {
 				cliCancel(errMsg.Error)
 			} else {
@@ -296,7 +313,7 @@ func (h *GeminiAPIHandler) handleStreamGenerateContent(c *gin.Context, modelName
 						h.forwardGeminiStream(c, flusher, alt, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors)
 						return
 					}
-					h.WriteErrorResponse(c, errMsg)
+					h.writeGeminiStreamError(c, errMsg)
 					if errMsg != nil {
 						cliCancel(errMsg.Error)
 					} else {
