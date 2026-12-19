@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -774,6 +775,11 @@ func TestXAIExecutor_ExpandsPluginCapsulePreservesNativeCapsuleAndCompactPassthr
 }
 
 func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectionOpen(t *testing.T) {
+	t.Run("native_to_plugin", func(t *testing.T) { testDuplexExpandRejection(t, true) })
+	t.Run("plugin_to_native", func(t *testing.T) { testDuplexExpandRejection(t, false) })
+}
+
+func testDuplexExpandRejection(t *testing.T, initialNative bool) {
 	allowTurn2Complete := make(chan struct{})
 	var turn2Closed atomic.Bool
 	closeTurn2 := func() {
@@ -840,6 +846,34 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 		}
 	})
 	ctx = cliproxyexecutor.WithWebsocketInput(cliproxyexecutor.WithDownstreamWebsocket(ctx), input)
+	ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", initialNative)
+	ctx = cliproxyexecutor.WithWebsocketTurnUsageAuthorizer(ctx, func(payload []byte) (*bool, []byte, error) {
+		native := initialNative
+		if strings.HasPrefix(ojson.GetBytes(payload, "event_id").String(), "evt_bad_") {
+			native = !initialNative
+		}
+		return &native, nil, nil
+	})
+	checkNative := func(ctx context.Context, stage string, want bool) {
+		if got, ok := coreusage.IsNativeKeyFromContext(ctx); !ok || got != want {
+			t.Errorf("%s native key = %v (present %v), want %v", stage, got, ok, want)
+		}
+	}
+	var before, after atomic.Int32
+	intercept := func(stage string, calls *atomic.Int32) func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+		return func(ctx context.Context, req cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+			eventID := ojson.GetBytes(req.Body, "event_id").String()
+			if eventID != "" {
+				calls.Add(1)
+				want := !initialNative
+				if eventID == "evt_good_after" {
+					want = initialNative
+				}
+				checkNative(ctx, stage+" "+eventID, want)
+			}
+			return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+		}
+	}
 
 	exec := NewCodexWebsocketsExecutor(&config.Config{Codex: config.CodexConfig{ResponseSteering: true}})
 	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
@@ -857,11 +891,14 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 		Payload: []byte(`{"model":"gpt-6-astra","input":[],"instructions":"base"}`),
 	}
 	opts := cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FromString("codex"),
-		Metadata:     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "duplex-f4-session"},
+		SourceFormat:                 sdktranslator.FromString("codex"),
+		Metadata:                     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "duplex-f4-session"},
+		RequestBeforeAuthInterceptor: intercept("before", &before),
+		RequestAfterAuthInterceptor:  intercept("after", &after),
 		CompactionHooks: &cliproxyexecutor.CompactionHooks{
-			Expand: func(_ context.Context, expandReq cliproxyexecutor.CompactionExpandHookRequest) cliproxyexecutor.CompactionExpandHookResponse {
+			Expand: func(ctx context.Context, expandReq cliproxyexecutor.CompactionExpandHookRequest) cliproxyexecutor.CompactionExpandHookResponse {
 				if expandReq.EncryptedContent == "bad-capsule-f4" {
+					checkNative(ctx, "expand "+expandReq.ItemID, !initialNative)
 					return cliproxyexecutor.CompactionExpandHookResponse{
 						Handled:          true,
 						Reject:           true,
@@ -887,6 +924,9 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 			}
 			if chunk.Err != nil {
 				t.Fatalf("duplex stream emitted fatal chunk.Err: %v", chunk.Err)
+			}
+			if ojson.GetBytes(chunk.Payload, "type").String() == "error" && (chunk.NativeKeyUsage == nil || *chunk.NativeKeyUsage == initialNative) {
+				t.Error("local rejection lost the follow-up turn's native key attribution")
 			}
 			return chunk.Payload
 		case <-ctx.Done():
@@ -939,6 +979,9 @@ func TestCodexWebsocketsDuplex_ExpandRejectionEmitsPerTurnErrorAndKeepsConnectio
 	completedEvt := waitEventType("response.completed")
 	if ojson.GetBytes(completedEvt, "response.id").String() != "r_after_reject" {
 		t.Fatalf("final completed event = %s", string(completedEvt))
+	}
+	if before.Load() != 3 || after.Load() != 3 {
+		t.Errorf("interceptor calls before=%d after=%d, want 3 each", before.Load(), after.Load())
 	}
 	closeInput()
 }

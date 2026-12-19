@@ -401,6 +401,8 @@ type StreamChunk struct {
 	Incomplete bool
 	// Err reports any terminal error encountered while producing chunks.
 	Err error
+	// NativeKeyUsage overrides usage attribution for this frame only. Nil inherits the stream identity.
+	NativeKeyUsage *bool `json:"-"`
 }
 
 // StreamResult wraps the streaming response, providing both the chunk channel

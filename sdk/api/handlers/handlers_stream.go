@@ -742,9 +742,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		responseSSEValidator = &sseJSONValidationState{}
 	}
 
-	transformStreamPayload := func(payload []byte, chunkIndex *int, historyChunks [][]byte) ([]byte, bool, *interfaces.ErrorMessage) {
+	transformStreamPayload := func(chunk coreexecutor.StreamChunk, chunkIndex *int, historyChunks [][]byte) ([]byte, bool, *interfaces.ErrorMessage) {
 		applyStreamHeaderInit()
-		payload = cloneBytes(payload)
+		payload := cloneBytes(chunk.Payload)
 		if streamInterceptorsActive {
 			chunkReq := pluginapi.StreamChunkInterceptRequest{
 				RequestID:       lifecycle.requestID(),
@@ -772,7 +772,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 				chunkReq.RequestBody = cloneBytes(streamRequestBody)
 			}
-			intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+			chunkCtx := streamPayloadCtx
+			if chunk.NativeKeyUsage != nil {
+				chunkCtx = coreusage.WithIsNativeKey(chunkCtx, *chunk.NativeKeyUsage)
+			}
+			intercepted := interceptStreamChunk(chunkCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
 			applyStreamHeaders(intercepted.Headers)
 			if len(intercepted.Body) > 0 {
 				payload = cloneBytes(intercepted.Body)
@@ -821,7 +825,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if len(chunk.Payload) == 0 {
 				continue
 			}
-			payload, deliverable, errMsg := transformStreamPayload(chunk.Payload, &bootstrapChunkIndex, bootstrapHistoryChunks)
+			payload, deliverable, errMsg := transformStreamPayload(chunk, &bootstrapChunkIndex, bootstrapHistoryChunks)
 			if errMsg != nil {
 				bootstrapErr = errMsg
 				return
@@ -1032,7 +1036,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if len(chunk.Payload) == 0 {
 				continue
 			}
-			payload, deliverable, errMsg := transformStreamPayload(chunk.Payload, &chunkIndex, historyChunks)
+			payload, deliverable, errMsg := transformStreamPayload(chunk, &chunkIndex, historyChunks)
 			if errMsg != nil {
 				completionOutcome = pluginapi.RequestCompletionFailed
 				completionStatus = errMsg.StatusCode

@@ -19,6 +19,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -1132,6 +1133,54 @@ func TestHandlerStreamInterceptorLegacySchemaClonesRequestBodiesOnPayloadChunks(
 	}
 	if &payloadBodies[0][0] == &payloadBodies[1][0] {
 		t.Fatal("payload OriginalRequest slices alias across chunks; want fresh clones")
+	}
+}
+
+func TestHandlerStreamInterceptorUsesFrameIdentity(t *testing.T) {
+	for _, initial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initial_%t", initial), func(t *testing.T) {
+			model := "handler-interceptor-frame-identity"
+			override := !initial
+			executor := &interceptorCaptureExecutor{
+				stream: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+					chunks := make(chan coreexecutor.StreamChunk, 3)
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("first"), NativeKeyUsage: &override}
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("second"), NativeKeyUsage: &override}
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("inherited")}
+					close(chunks)
+					return &coreexecutor.StreamResult{Chunks: chunks}, nil
+				},
+			}
+			handler := newInterceptorHandler(t, model, executor, &sdkconfig.SDKConfig{})
+			seen := 0
+			handler.SetPluginHost(&handlerInterceptorTestHost{
+				interceptStreamChunk: func(ctx context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+					want := initial
+					if req.ChunkIndex != pluginapi.StreamChunkHeaderInitIndex {
+						seen++
+						if string(req.Body) != "inherited" {
+							want = override
+						}
+					}
+					if got, ok := coreusage.IsNativeKeyFromContext(ctx); !ok || got != want {
+						t.Errorf("chunk %d native key = %v (set=%v), want %v", req.ChunkIndex, got, ok, want)
+					}
+					return pluginapi.StreamChunkInterceptResponse{Body: req.Body}
+				},
+			})
+			ctx := coreusage.WithCapturedIdentity(context.Background(), "client", "plugin:test:policy", initial)
+			data, _, errs := handler.ExecuteStreamWithAuthManager(ctx, "openai", model, []byte(fmt.Sprintf(`{"model":%q}`, model)), "")
+			for range data {
+			}
+			for msg := range errs {
+				if msg != nil {
+					t.Fatal(msg)
+				}
+			}
+			if seen != 3 {
+				t.Fatalf("intercepted %d payloads, want 3", seen)
+			}
+		})
 	}
 }
 

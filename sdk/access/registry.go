@@ -18,6 +18,9 @@ type Result struct {
 	Provider  string
 	Principal string
 	Metadata  map[string]string
+	// NativeKeyUsage indicates that the config provider independently verified
+	// this principal for usage attribution. It does not change request ownership.
+	NativeKeyUsage bool
 }
 
 var (
@@ -77,6 +80,14 @@ func ClearExclusiveProvider() {
 	registryMu.Lock()
 	exclusiveProvider = ""
 	registryMu.Unlock()
+}
+
+// ConfigAPIKeyProvider returns the registered config provider for usage validation,
+// even when an exclusive provider handles authentication.
+func ConfigAPIKeyProvider() Provider {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	return registry[AccessProviderTypeConfigAPIKey]
 }
 
 // RegisteredProviders returns the global provider instances in registration order.
