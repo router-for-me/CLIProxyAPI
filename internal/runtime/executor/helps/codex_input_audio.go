@@ -36,7 +36,7 @@ func NormalizeCodexInputAudioDoc(doc *ojson.Doc) bool {
 		return false
 	}
 	input := doc.Get("input")
-	if !input.IsArray() {
+	if !input.IsArray() || (!strings.Contains(input.Raw, "input_audio") && !strings.Contains(input.Raw, "\\u")) {
 		return false
 	}
 

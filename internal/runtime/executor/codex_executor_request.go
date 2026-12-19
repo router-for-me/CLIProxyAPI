@@ -59,6 +59,10 @@ func translateCodexRequestPairWithUpdateIntentContext(ctx context.Context, from,
 		translated := sdktranslator.TranslateRequestEnvelope(ctx, from, to, sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: raw})
 		return translated.Body, translated.ConfigurationUpdatesChanged, translated.Err
 	}
+	if len(originalPayload) == 0 {
+		body, changed, err := translate(payload)
+		return nil, body, changed, err
+	}
 	if bytes.Equal(originalPayload, payload) {
 		body, changed, err := translate(payload)
 		return body, body, changed, err
@@ -225,6 +229,10 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 }
 
 func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
+	return e.cacheHelperDocWithInputItems(ctx, from, url, req, doc, nil, auth, headerSets...)
+}
+
+func (e *CodexExecutor) cacheHelperDocWithInputItems(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, inputItems []ojson.Result, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
 	var headers http.Header
 	if len(headerSets) > 0 {
 		headers = headerSets[0]
@@ -236,7 +244,11 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if cacheID != "" {
 		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
 	}
-	helps.SanitizeCodexInputItemIDsDoc(doc)
+	if inputItems != nil {
+		helps.SanitizeCodexInputItemIDsDocWithItems(doc, inputItems)
+	} else {
+		helps.SanitizeCodexInputItemIDsDoc(doc)
+	}
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
@@ -808,14 +820,18 @@ func ensureWebSearchToolForHistoryDoc(doc *ojson.Doc, headers http.Header) bool 
 
 	if isCodexResponsesLiteRequestDoc(doc, headers) {
 		items := input.Array()
-		rebuilt := make([]string, 0, len(items))
-		for _, item := range items {
+		var dropIndices []int
+		for idx, item := range items {
 			if strings.TrimSpace(item.Get("type").String()) == "web_search_call" {
-				continue
+				dropIndices = append(dropIndices, idx)
 			}
-			rebuilt = append(rebuilt, item.Raw)
 		}
-		return doc.SetRawBytes("input", []byte("["+strings.Join(rebuilt, ",")+"]")) == nil
+		for i := len(dropIndices) - 1; i >= 0; i-- {
+			if errDel := doc.Delete("input." + strconv.Itoa(dropIndices[i])); errDel != nil {
+				return false
+			}
+		}
+		return len(dropIndices) > 0
 	}
 
 	if !tools.Exists() || !tools.IsArray() {
@@ -959,7 +975,7 @@ func normalizeCodexImageGenerationToolsDoc(doc *ojson.Doc) bool {
 	}
 	stripAtPath("tools")
 	input := doc.Get("input")
-	if input.IsArray() {
+	if input.IsArray() && (strings.Contains(input.Raw, "additional_tools") || strings.Contains(input.Raw, "\\u")) {
 		for idx, item := range input.Array() {
 			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
 				continue

@@ -30,9 +30,12 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	originalTranslatedForPayload := append([]byte(nil), body...)
-	if len(opts.OriginalRequest) > 0 {
-		originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
+	var originalTranslatedForPayload []byte
+	if helps.HasConfiguredPayloadRules(e.cfg) {
+		originalTranslatedForPayload = append([]byte(nil), body...)
+		if len(opts.OriginalRequest) > 0 {
+			originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
+		}
 	}
 
 	doc := ojson.NewDoc(body)
