@@ -747,8 +747,19 @@ func newSidebandDialer(proxyURL string) *websocket.Dialer {
 				return socksDialer.Dial(network, address)
 			}
 		}
-	case "http", "https":
+	case "http":
 		dialer.Proxy = http.ProxyURL(setting.URL)
+	case "https":
+		// gorilla/websocket v1.5.3 refuses an https:// proxy ("proxy: unknown scheme: https"):
+		// tunnel through proxyutil's CONNECT dialer, which opens TLS to the proxy first.
+		connectDialer, _, errDialer := proxyutil.BuildDialer(proxyURL)
+		contextDialer, ok := connectDialer.(xproxy.ContextDialer)
+		if errDialer != nil || !ok {
+			log.Errorf("codex live sideband: create HTTPS proxy dialer failed: %v", errDialer)
+			return dialer
+		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = contextDialer.DialContext
 	default:
 		log.Errorf("codex live sideband: unsupported proxy scheme: %s", setting.URL.Scheme)
 	}
