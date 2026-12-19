@@ -1765,6 +1765,30 @@ func TestConvertInteractionsResponseToClaude_ErrorAndFailedStatus(t *testing.T) 
 			wantMsg:  "temporarily unavailable",
 		},
 		{
+			name:     "HTTP 408 string code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":"408","message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 408 numeric code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":408,"message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 529 string code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":"529","message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
+			name:     "HTTP 529 numeric code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":529,"message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
 			name:     "explicit error.type takes precedence over error.code",
 			event:    `{"event_type":"error","error":{"type":"overloaded_error","code":"invalid_request","message":"busy"}}`,
 			wantType: "overloaded_error",

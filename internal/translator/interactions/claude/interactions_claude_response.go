@@ -613,9 +613,9 @@ func resolveInteractionsClaudeErrorType(errNode ojson.Result) string {
 		return "conflict_error"
 	case "rate_limit_exceeded", "rate_limit_error", "resource_exhausted", "too_many_requests", "8", "429":
 		return "rate_limit_error"
-	case "deadline_exceeded", "timeout", "timeout_error", "4", "504":
+	case "deadline_exceeded", "timeout", "timeout_error", "4", "408", "504":
 		return "timeout_error"
-	case "unavailable", "overloaded", "overloaded_error", "14", "503":
+	case "unavailable", "overloaded", "overloaded_error", "14", "503", "529":
 		return "overloaded_error"
 	default:
 		return "api_error"
