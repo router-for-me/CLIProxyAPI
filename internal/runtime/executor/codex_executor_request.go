@@ -182,7 +182,8 @@ func normalizeCodexHTTPOptionsDoc(doc *ojson.Doc, stream bool) {
 
 func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, doc *ojson.Doc, headers http.Header) (string, error) {
 	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	if isClaude {
 		modelName := ""
 		if doc != nil {
 			modelName = strings.TrimSpace(doc.Get("model").String())
@@ -197,9 +198,10 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 		if ok && cached.ID != "" {
 			return cached.ID, nil
 		}
-	} else if isChat || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+	}
+	if isChat || isClaude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
 		key := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key").String()
-		if isChat {
+		if isChat || isClaude {
 			key = strings.TrimSpace(key)
 		}
 		if key != "" {
@@ -208,6 +210,11 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 	}
 	if sessionID := helps.ProviderSessionUUID("codex", req.Metadata); sessionID != "" {
 		return sessionID, nil
+	}
+	if isChat || isClaude {
+		if sessionID := helps.CodexHeaderSessionUUID(ctx, req.Metadata); sessionID != "" {
+			return sessionID, nil
+		}
 	}
 	if isChat {
 		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
