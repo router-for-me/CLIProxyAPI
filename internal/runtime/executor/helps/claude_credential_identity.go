@@ -952,7 +952,10 @@ func ApplyClaudeCredentialMetadataDoc(doc *ojson.Doc, auth *cliproxyauth.Auth, s
 	}
 	accountUUID := ClaudeCredentialAccountUUID(auth)
 	if accountUUID == "" {
-		return "", fmt.Errorf("apply Claude credential metadata: account UUID is empty")
+		// The account is unknown, for example because its profile could not be
+		// fetched. The caller's identity is the best available one, so leave it
+		// untouched and let Messages decide whether the access token is valid.
+		return deviceID, nil
 	}
 
 	encoded, errIdentity := rebuildClaudeMetadataUserID(existing, deviceID, accountUUID, sessionID)
