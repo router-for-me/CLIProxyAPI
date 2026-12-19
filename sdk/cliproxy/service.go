@@ -117,6 +117,7 @@ type Service struct {
 
 	// copilotCatalogs owns provider-local discovery; protected by cfgMu.
 	copilotCatalogs *copilotCatalogRefresher
+	vertexCatalogs  sync.Map // auth ID -> *vertexCatalog
 
 	// cooldownStateStore persists runtime cooldown state when enabled.
 	cooldownStateStore coreauth.CooldownStateStore

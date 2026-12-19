@@ -2098,6 +2098,63 @@ func vertexBaseURL(location string) string {
 	return fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 }
 
+// ListModels prepares the service account request once and reuses its bearer token across pages.
+func (e *GeminiVertexExecutor) ListModels(ctx context.Context, auth *cliproxyauth.Auth) ([]string, error) {
+	if key, _ := vertexAPICreds(auth); key != "" || !hasVertexServiceAccount(auth) {
+		return nil, nil
+	}
+	location, _ := auth.Metadata["location"].(string)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, vertexBaseURL(location)+"/v1beta1/publishers/google/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = e.PrepareRequest(req, auth); err != nil {
+		return nil, err
+	}
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	seen := make(map[string]bool)
+	var ids []string
+	for {
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("vertex: list publisher models: HTTP %d", resp.StatusCode)
+		}
+		var result struct {
+			PublisherModels []struct{ Name string }
+			NextPageToken   string
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, model := range result.PublisherModels {
+			name := strings.TrimSpace(model.Name)
+			if _, resource, ok := strings.Cut(name, "/publishers/"); ok {
+				name = "publishers/" + resource
+			}
+			id, google := strings.CutPrefix(helps.NormalizeVertexOpenAPIModel(name), "google/")
+			if google && id != "" && !strings.Contains(id, "/") {
+				ids = append(ids, id)
+			}
+		}
+		page := result.NextPageToken
+		if page == "" {
+			return ids, nil
+		}
+		if seen[page] {
+			return nil, errors.New("vertex: repeated page token")
+		}
+		seen[page] = true
+		req = req.Clone(ctx)
+		req.URL.RawQuery = "pageToken=" + url.QueryEscape(page)
+	}
+}
+
 func vertexAccessToken(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, saJSON []byte) (string, error) {
 	// Token exchange stays on the credential or global proxy. The execution proxy
 	// applies only to the model request that follows.

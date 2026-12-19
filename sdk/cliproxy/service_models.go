@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
@@ -10,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -126,7 +128,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		} else {
-			models = appendVertexServiceAccountModels(cfg, a, models)
+			models = appendVertexServiceAccountModels(cfg, a, models, s.vertexModelIDs(ctx, cfg, a))
 		}
 	case "aistudio":
 		models = registry.GetAIStudioModels()
@@ -892,7 +894,42 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	return models
 }
 
-func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo) []*ModelInfo {
+type vertexCatalog struct {
+	mu             sync.Mutex
+	epoch, version uint64
+	expires        time.Time
+	ids            []string
+}
+
+// Refresh on registration, including catalog reloads and credential changes.
+func (s *Service) vertexModelIDs(ctx context.Context, cfg *config.Config, a *coreauth.Auth) []string {
+	if sa, _ := a.Metadata["service_account"].(map[string]any); len(sa) == 0 {
+		return nil
+	}
+	value, _ := s.vertexCatalogs.LoadOrStore(a.ID, &vertexCatalog{})
+	c := value.(*vertexCatalog)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch == a.RegistrationEpoch && c.version == a.CredentialVersion && time.Now().Before(c.expires) {
+		return c.ids
+	}
+	if s.coreManager != nil {
+		ctx = s.coreManager.WithAuthTransport(ctx, a)
+	}
+	ids, err := executor.NewGeminiVertexExecutor(cfg).ListModels(ctx, a)
+	if ctx.Err() != nil {
+		return nil
+	}
+	ttl := registry.ModelsRefreshInterval
+	if err != nil || len(ids) == 0 {
+		ttl = 5 * time.Minute
+	}
+	c.epoch, c.version = a.RegistrationEpoch, a.CredentialVersion
+	c.ids, c.expires = ids, time.Now().Add(ttl)
+	return ids
+}
+
+func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo, discovered []string) []*ModelInfo {
 	if a == nil {
 		return baseModels
 	}
@@ -961,6 +998,9 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 		addName(aliasEntry.Name)
 	}
 
+	for _, id := range discovered {
+		addName(id)
+	}
 	if len(extraNames) == 0 {
 		return baseModels
 	}
