@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -30,6 +31,26 @@ import (
 )
 
 var benchmarkBuildCodexWebsocketRequestBodyOutput []byte
+
+func TestCodexWebsocketProxyHop(t *testing.T) {
+	const base = "https://proxy.example/v1"
+	for _, tc := range []struct {
+		name string
+		cred *cliproxyauth.Auth
+		want bool
+	}{
+		{"custom API key", codexAPIKeyTestAuth(base), true},
+		{"default API key", codexAPIKeyTestAuth(""), false},
+		{"OAuth", codexOAuthTestAuth(base), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := applyCodexWebsocketHeaders(t.Context(), nil, tc.cred, "test-token", &config.Config{}, false)
+			if got := httpwire.IsProxyLoop(headers); got != tc.want {
+				t.Fatalf("local proxy hop = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestBuildCodexWebsocketRequestBodyPreservesPreviousResponseID(t *testing.T) {
 	body := []byte(`{"model":"gpt-5-codex","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-1"}]}`)

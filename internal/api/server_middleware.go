@@ -505,6 +505,15 @@ func closeUnconsumedRequestOnAbort(c *gin.Context) {
 
 func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if httpwire.IsProxyLoop(c.Request.Header) {
+			closeUnconsumedRequestOnAbort(c)
+			c.AbortWithStatusJSON(http.StatusLoopDetected, gin.H{"error": gin.H{
+				"message": "Upstream request returned to this proxy. Check the configured base URL.",
+				"type":    "server_error",
+				"code":    "upstream_proxy_loop",
+			}})
+			return
+		}
 		if manager == nil {
 			middleware.CaptureAuthenticatedRequestBody(c)
 			if c.IsAborted() {
