@@ -68,6 +68,10 @@ func TestStripDanglingJSONSchemaRefs_PreservesValidSchemasByteForByte(t *testing
 			input: `{"type":"object","properties":{"a":{"$ref":"#myAnchor"},"b":{"$ref":"#legacyAnchor"},"c":{"$ref":"#dynAnchor"}},"$defs":{"A":{"$anchor":"myAnchor","type":"string"},"B":{"$id":"#legacyAnchor","type":"integer"},"C":{"$dynamicAnchor":"dynAnchor","type":"boolean"}}}`,
 		},
 		{
+			name:  "valid Draft-07 same-document absolute $id with fragment anchor",
+			input: `{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.com/schema","type":"object","definitions":{"T":{"$id":"https://example.com/schema#Text","type":"string"}},"properties":{"x":{"$ref":"#Text"}}}`,
+		},
+		{
 			name:  "valid full-fragment percent-encoded JSON Pointers",
 			input: `{"type":"object","properties":{"a":{"$ref":"#%2F%24defs%2FX"},"b":{"$ref":"#/$defs%2FX"}},"$defs":{"X":{"type":"string"}}}`,
 		},
@@ -269,6 +273,24 @@ func TestStripDanglingJSONSchemaRefs_CombinatorsAndEdgeCases(t *testing.T) {
 		}
 		if second := StripDanglingJSONSchemaRefs(first); second != first {
 			t.Fatalf("not idempotent:\nfirst:  %s\nsecond: %s", first, second)
+		}
+	})
+
+	t.Run("preserves empty $defs when another valid $ref directly targets #/$defs", func(t *testing.T) {
+		input := `{"type":"object","$defs":{},"properties":{"keep":{"$ref":"#/$defs"},"drop":{"$ref":"#/$defs/Missing"}}}`
+		got := StripDanglingJSONSchemaRefs(input)
+		parsed := ojson.Parse(got)
+		if !parsed.Get("$defs").Exists() {
+			t.Fatalf("referenced empty $defs must not be pruned: %s", got)
+		}
+		if parsed.Get("properties.keep.$ref").String() != "#/$defs" {
+			t.Fatalf("valid ref to #/$defs lost: %s", got)
+		}
+		if parsed.Get("properties.drop.$ref").Exists() {
+			t.Fatalf("dangling ref not stripped: %s", got)
+		}
+		if second := StripDanglingJSONSchemaRefs(got); second != got {
+			t.Fatalf("not idempotent:\nfirst:  %s\nsecond: %s", got, second)
 		}
 	})
 

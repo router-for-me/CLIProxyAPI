@@ -1411,12 +1411,13 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		toolType := tool.Get("type").String()
 		if decls := tool.Get("functionDeclarations"); decls.Exists() {
 			itemDoc := ojson.NewDocString(tool.Raw)
+			if tool.Get("type").Exists() {
+				_ = itemDoc.Delete("type")
+			}
 			if decls.IsArray() {
 				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
 			}
-			if toolType == "" {
-				normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
-			}
+			normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
 			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			return true
 		}
@@ -1443,10 +1444,11 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
 				itemDoc := ojson.NewDocString(tool.Raw)
 				_ = itemDoc.Delete("function_declarations")
-				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
-				if toolType == "" {
-					normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
+				if tool.Get("type").Exists() {
+					_ = itemDoc.Delete("type")
 				}
+				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
+				normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
 				normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			} else if name := tool.Get("name"); name.Exists() {
 				declDoc := ojson.NewDocString(`{}`)

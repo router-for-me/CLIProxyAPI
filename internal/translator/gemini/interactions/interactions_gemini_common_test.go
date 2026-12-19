@@ -3846,4 +3846,25 @@ func TestConvertInteractionsRequestToGemini_FunctionParametersJsonSchema_Issue91
 			t.Fatalf("hybrid exclusiveMinimum/type-array declaration must normalize onto parametersJsonSchema: %s", decls[1].Raw)
 		}
 	})
+
+	t.Run("strips Interactions type discriminator from function_declarations and functionDeclarations wrappers", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"type":"function","function_declarations":[{"name":"snake_wrapped","parameters":{"type":"object"}}]},{"type":"function","functionDeclarations":[{"name":"camel_wrapped","parameters":{"type":"object"}}]}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		tools := ojson.GetBytesNoCopy(out, "tools").Array()
+		if len(tools) != 2 {
+			t.Fatalf("tools len = %d, want 2; out=%s", len(tools), string(out))
+		}
+		for i, tool := range tools {
+			if tool.Get("type").Exists() {
+				t.Fatalf("tools[%d] leaked Interactions type discriminator: %s", i, tool.Raw)
+			}
+			if !tool.Get("functionDeclarations.0.parametersJsonSchema").Exists() {
+				t.Fatalf("tools[%d] missing parametersJsonSchema: %s", i, tool.Raw)
+			}
+		}
+	})
 }
