@@ -576,6 +576,12 @@ func (h *BaseAPIHandler) interceptorHost() PluginInterceptorHost {
 	return host
 }
 
+// HasResponseInterceptors reports whether a configured plugin host intercepts responses,
+// including model lists.
+func (h *BaseAPIHandler) HasResponseInterceptors() bool {
+	return responseInterceptorsEnabled(h.interceptorHost(), "")
+}
+
 func responseInterceptorsEnabled(host PluginInterceptorHost, skipPluginID string) bool {
 	if host == nil {
 		return false
