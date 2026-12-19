@@ -925,4 +925,44 @@ func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
 			t.Fatalf("OpenAI file_search tool_choice = %s, want file_search selector", got)
 		}
 	})
+
+	t.Run("generation_config.tool_choice takes precedence over top-level fallback", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			payload    string
+			wantChoice string
+		}{
+			{
+				name:       "generation_config.tool_choice beats top-level tool_choice",
+				payload:    `{"input":"hi","generation_config":{"tool_choice":"none"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"none"`,
+			},
+			{
+				name:       "generation_config.toolChoice camelCase honored over top-level",
+				payload:    `{"input":"hi","generation_config":{"toolChoice":"none"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"none"`,
+			},
+			{
+				name:       "generationConfig.tool_choice honored over top-level",
+				payload:    `{"input":"hi","generationConfig":{"tool_choice":"validated"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"auto"`,
+			},
+			{
+				name:       "top-level tool_choice remains fallback when generation_config omits it",
+				payload:    `{"input":"hi","generation_config":{"max_output_tokens":16},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"required"`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+				if err != nil {
+					t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+					t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+				}
+			})
+		}
+	})
 }
