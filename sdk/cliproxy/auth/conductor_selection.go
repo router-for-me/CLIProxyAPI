@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestmeta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -140,6 +141,36 @@ func isBuiltInSelector(selector Selector) bool {
 
 type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
+type preferCodexUltrafastContextKey struct{}
+
+func (m *Manager) shouldProbeCodexUltrafast(providers []string, model string, opts cliproxyexecutor.Options) bool {
+	if m.HomeEnabled() {
+		return false
+	}
+	tier, intercepted := opts.Metadata[cliproxyexecutor.InterceptedServiceTierMetadataKey].(string)
+	if !intercepted {
+		tier = serviceTierFromOptions(opts)
+		if tier == "" {
+			tier = requestmeta.ServiceTier(opts.OriginalRequest, opts.SourceFormat)
+		}
+	}
+	if !strings.EqualFold(tier, "ultrafast") {
+		return false
+	}
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity.rebindNeverForModel(model) {
+		// The ProMax filter could hide the credential required by a retained binding.
+		_, retained := affinity.peekRequestBinding(providers, model, opts)
+		return !retained
+	}
+	return true
+}
+
+func canFallbackFromCodexUltrafast(err error) bool {
+	if err == nil || isSchedulerRejectError(err) || isRequestStopError(err) || isRequestScopedError(err) || isUnboundKeepaliveError(err) {
+		return false
+	}
+	return isAuthNotFoundError(err) || isAuthUnavailableError(err)
+}
 
 type authSelectionEligibility struct {
 	decisions                 bool
@@ -148,6 +179,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	preferCodexUltrafast      bool
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -208,6 +240,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 		globalImageGenDisabledAll: globalDisableImageGenerationAllFromMetadata(opts.Metadata),
 	}
 	if ctx != nil {
+		eligibility.preferCodexUltrafast, _ = ctx.Value(preferCodexUltrafastContextKey{}).(bool)
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
@@ -225,6 +258,14 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 }
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
+	return e.matchesPreference(auth) && e.meetsRequirements(auth, model)
+}
+
+func (e authSelectionEligibility) matchesPreference(auth *Auth) bool {
+	return !e.preferCodexUltrafast || auth.SupportsCodexUltrafast()
+}
+
+func (e authSelectionEligibility) meetsRequirements(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
 	}
@@ -275,10 +316,10 @@ func (e authSelectionEligibility) imageGenerationDisabledError() error {
 }
 
 func (e authSelectionEligibility) noCandidateError(tried map[string]struct{}, skippedImageGenDisabled bool) error {
-	if e.decisions && len(tried) == 0 {
+	if e.decisions && !e.preferCodexUltrafast && len(tried) == 0 {
 		return &Error{Code: "model_not_found", Message: "no account supports /v1/decisions for the requested model", HTTPStatus: http.StatusNotFound}
 	}
-	if e.requireImageGeneration && len(tried) == 0 && (e.globalImageGenDisabledAll || skippedImageGenDisabled) {
+	if e.requireImageGeneration && !e.preferCodexUltrafast && len(tried) == 0 && (e.globalImageGenDisabledAll || skippedImageGenDisabled) {
 		return e.imageGenerationDisabledError()
 	}
 	return &Error{Code: "auth_not_found", Message: "no auth available"}
@@ -2769,13 +2810,20 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(candidate, model) {
+		if !eligibility.meetsRequirements(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
 			}
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		// Classify retained bindings before narrowing the pool to the preferred tier.
+		if trackTransientAffinity && (pinnedAuthID == "" || candidate.ID == pinnedAuthID) {
+			affinityCandidates = append(affinityCandidates, candidate)
+		}
+		if !eligibility.matchesPreference(candidate) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -2785,9 +2833,6 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
-		}
-		if trackTransientAffinity {
-			affinityCandidates = append(affinityCandidates, candidate)
 		}
 		if used {
 			continue
@@ -3133,6 +3178,19 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 }
 
 func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.EqualFold(provider, "codex") && m.shouldProbeCodexUltrafast([]string{provider}, model, opts) {
+		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
+		if selected, executor, err := m.pickNextEligible(preferred, provider, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
+			return selected, executor, err
+		}
+	}
+	return m.pickNextEligible(ctx, provider, model, opts, tried)
+}
+
+func (m *Manager) pickNextEligible(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3340,13 +3398,20 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if _, ok := m.executorLocked(providerKey); !ok {
 			continue
 		}
-		if !eligibility.allows(candidate, model) {
+		if !eligibility.meetsRequirements(candidate, model) {
 			if eligibility.disallowsForImageGeneration(candidate) && (modelKey == "" || m.authSupportsRouteModel(registryRef, candidate, model)) {
 				skippedImageGenDisabled = true
 			}
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		// Classify retained bindings before narrowing the pool to the preferred tier.
+		if trackTransientAffinity && (pinnedAuthID == "" || candidate.ID == pinnedAuthID) {
+			affinityCandidates = append(affinityCandidates, candidate)
+		}
+		if !eligibility.matchesPreference(candidate) {
 			continue
 		}
 		_, used := tried[candidate.ID]
@@ -3356,9 +3421,6 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
-		}
-		if trackTransientAffinity {
-			affinityCandidates = append(affinityCandidates, candidate)
 		}
 		if used {
 			continue
@@ -3498,7 +3560,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		if _, bareWeighted := selector.(*WeightedRoundRobinSelector); bareWeighted {
+		_, bareWeighted := selector.(*WeightedRoundRobinSelector)
+		preferUltrafastWebsocket := eligibility.preferCodexUltrafast && isBuiltInSelector(selector) && cliproxyexecutor.DownstreamWebsocket(ctx)
+		if bareWeighted || preferUltrafastWebsocket {
 			// Match the scheduler's single-provider transport preference after
 			// excluding providers without an executor.
 			singleProvider := ""
@@ -3512,8 +3576,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				}
 				singleProvider = providerKey
 			}
-			if singleProvider != "" {
+			if bareWeighted && singleProvider != "" {
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
+			} else if preferUltrafastWebsocket {
+				selectorAuths = preferCodexWebsocketAuths(selectorCtx, singleProvider, selectorAuths)
 			}
 		}
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
@@ -3556,6 +3622,26 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 }
 
 func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasCodexProvider := false
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "codex") {
+			hasCodexProvider = true
+			break
+		}
+	}
+	if hasCodexProvider && m.shouldProbeCodexUltrafast(providers, model, opts) {
+		preferred := context.WithValue(ctx, preferCodexUltrafastContextKey{}, true)
+		if selected, executor, provider, err := m.pickNextMixedEligible(preferred, providers, model, opts, tried); !canFallbackFromCodexUltrafast(err) {
+			return selected, executor, provider, err
+		}
+	}
+	return m.pickNextMixedEligible(ctx, providers, model, opts, tried)
+}
+
+func (m *Manager) pickNextMixedEligible(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	opts.EnsureMetadata()
 	clearSchedulerSelectionID(opts.Metadata)
 	if m.HomeEnabled() {
@@ -3986,6 +4072,11 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
 }
 
 func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, err error) {
+	if ctx != nil {
+		if preferred, _ := ctx.Value(preferCodexUltrafastContextKey{}).(bool); preferred {
+			return
+		}
+	}
 	if m == nil || err == nil || !isAuthUnavailableError(err) {
 		return
 	}

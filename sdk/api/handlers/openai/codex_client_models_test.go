@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -448,5 +449,61 @@ func TestOpenAIModelsPiOpenAIGrammarToolsDistinctFromBridgedApplyPatch(t *testin
 				t.Errorf("version %q model %v leaked supports_openai_grammar_tools = %#v", version, entry["slug"], val)
 			}
 		}
+	}
+}
+
+func TestCodexUltrafastPerRoute(t *testing.T) {
+	const base = "gpt-6.2-sol"
+	reg := registry.GetGlobalRegistry()
+	manager := auth.NewManager(nil, nil, nil)
+	want := map[string]bool{}
+	for _, tc := range []struct {
+		prefix, plan string
+		disabled     bool
+	}{
+		{"pro", "pro", false},
+		{"promax", "promax", false},
+		{"disabled", "promax", true},
+	} {
+		id := "catalog-" + tc.prefix
+		account := &auth.Auth{
+			ID: id, Provider: "codex", Prefix: tc.prefix,
+			Status: auth.StatusActive, Disabled: tc.disabled,
+			Attributes: map[string]string{"auth_kind": "oauth", "plan_type": tc.plan},
+		}
+		if _, err := manager.Register(auth.WithSkipPersist(t.Context()), account); err != nil {
+			t.Fatal(err)
+		}
+		routes := []*registry.ModelInfo{
+			{ID: tc.prefix + "/" + base, MetadataModelID: base},
+			{ID: tc.prefix + "/alias", MetadataModelID: base},
+		}
+		reg.RegisterClient(id, "codex", routes)
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+		for _, route := range routes {
+			want[route.ID] = tc.prefix == "promax"
+		}
+	}
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&config.SDKConfig{}, manager))
+	models, _ := handler.codexClientModelsResponse("0.153.4")["models"].([]map[string]any)
+	for _, model := range models {
+		slug, _ := model["slug"].(string)
+		expected, ok := want[slug]
+		if !ok {
+			continue
+		}
+		delete(want, slug)
+		tiers, _ := model["service_tiers"].([]any)
+		speeds, _ := model["additional_speed_tiers"].([]any)
+		service := slices.ContainsFunc(tiers, func(raw any) bool {
+			tier, _ := raw.(map[string]any)
+			return tier["id"] == "ultrafast"
+		})
+		if service != expected || slices.Contains(speeds, "ultrafast") != expected {
+			t.Errorf("%s: Ultrafast service=%v speeds=%v, want %v", slug, service, speeds, expected)
+		}
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing routes: %v", want)
 	}
 }

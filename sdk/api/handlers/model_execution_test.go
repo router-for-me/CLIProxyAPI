@@ -192,6 +192,54 @@ func newModelExecutionHandler(t *testing.T, model string, executor *modelExecuti
 	return NewBaseAPIHandlers(cfg, manager)
 }
 
+func TestInteractionsUltrafastRoutesToProMax(t *testing.T) {
+	const model = "interactions-service-tier-model"
+	ctx := context.Background()
+	executor := &modelExecutionCaptureExecutor{
+		execute: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(auth.ID)}, nil
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	for plan, priority := range map[string]string{"pro": "10", "promax": "0"} {
+		auth := &coreauth.Auth{
+			ID: "interactions-tier-" + plan, Provider: "codex", Status: coreauth.StatusActive,
+			Attributes: map[string]string{"plan_type": plan, "auth_kind": "oauth", "priority": priority},
+		}
+		if _, err := manager.Register(ctx, auth); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	for _, tc := range []struct {
+		name, protocol, body, tier, plan string
+	}{
+		{"snake case", constant.Interactions, `{"generation_config":{"service_tier":"ultrafast"}}`, "ultrafast", "promax"},
+		{"camel case", constant.Interactions, `{"generationConfig":{"serviceTier":" UltraFast "}}`, "UltraFast", "promax"},
+		{"top-level priority wins", constant.Interactions, `{"service_tier":"priority","generation_config":{"service_tier":"ultrafast"}}`, "priority", "pro"},
+		{"unsupported top level is ignored for selection", constant.Interactions, `{"service_tier":"default","generation_config":{"service_tier":"ultrafast"}}`, "ultrafast", "promax"},
+		{"snake case config wins", constant.Interactions, `{"generation_config":{},"generationConfig":{"serviceTier":"ultrafast"}}`, "auto", "pro"},
+		{"other protocol ignores nested tier", constant.OpenaiResponse, `{"generation_config":{"service_tier":"ultrafast"}}`, "auto", "pro"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _, errMsg := handler.ExecuteWithAuthManager(ctx, tc.protocol, model, []byte(tc.body), "")
+			if errMsg != nil {
+				t.Fatalf("ExecuteWithAuthManager() error = %v", errMsg.Error)
+			}
+			_, opts := executor.captured()
+			if got := opts.Metadata[coreexecutor.ServiceTierMetadataKey]; got != tc.tier {
+				t.Errorf("service tier metadata = %q, want %q", got, tc.tier)
+			}
+			if want := "interactions-tier-" + tc.plan; string(body) != want {
+				t.Errorf("selected %q, want %q", body, want)
+			}
+		})
+	}
+}
+
 func TestExecuteModelCarriesEntryAndExitProtocols(t *testing.T) {
 	model := "model-execution-nonstream-model"
 	requestBody := []byte(fmt.Sprintf(`{"model":%q}`, model))

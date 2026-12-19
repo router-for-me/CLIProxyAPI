@@ -814,7 +814,8 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 }
 
 func wrapImageGenerationNoCandidateError(err error, eligibility authSelectionEligibility, tried map[string]struct{}, hasDisabledCandidate func() bool) error {
-	if !eligibility.requireImageGeneration || len(tried) > 0 || err == nil {
+	// Only the full pool can establish that all credentials disable image generation.
+	if eligibility.preferCodexUltrafast || !eligibility.requireImageGeneration || len(tried) > 0 || err == nil {
 		return err
 	}
 	var authErr *Error

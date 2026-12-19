@@ -672,6 +672,9 @@ func TestCodexDuplexQueuedCreateDoesNotBlockSubsequentSteer(t *testing.T) {
 			t.Errorf("expected response.steer to arrive before blocked create, got: %s", steerFrame)
 			return
 		}
+		if got := ojson.GetBytes(steerFrame, "service_tier").String(); got != "priority" {
+			t.Errorf("steer tier = %q, want priority", got)
+		}
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.steer.accepted","steer":{"id":"s2","previous_response_id":"auto-1"}}`))
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"auto-1","output":[]}}`))
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"auto-2","previous_response_id":"auto-1","output":[]}}`))
@@ -685,6 +688,9 @@ func TestCodexDuplexQueuedCreateDoesNotBlockSubsequentSteer(t *testing.T) {
 		}
 		if got := ojson.GetBytes(nextCreate, "type").String(); got != "response.create" {
 			t.Errorf("queued create type = %q, want response.create", got)
+		}
+		if got := ojson.GetBytes(nextCreate, "service_tier").String(); got != "priority" {
+			t.Errorf("create tier = %q, want priority", got)
 		}
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"r2","output":[]}}`))
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r2","output":[]}}`))
@@ -700,7 +706,7 @@ func TestCodexDuplexQueuedCreateDoesNotBlockSubsequentSteer(t *testing.T) {
 
 	exec := NewCodexWebsocketsExecutor(&config.Config{Codex: config.CodexConfig{ResponseSteering: true}})
 	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-	auth := &cliproxyauth.Auth{ID: "steer-blocking-test", Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL, "websockets": "true"}}
+	auth := &cliproxyauth.Auth{ID: "steer-blocking-test", Provider: "codex", Attributes: map[string]string{"base_url": server.URL, "websockets": "true", "plan_type": "pro"}, Metadata: map[string]any{"access_token": "test"}}
 	req := core.Request{
 		Model:   "gpt-6-astra",
 		Payload: []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"start"}]}`),
@@ -723,8 +729,8 @@ func TestCodexDuplexQueuedCreateDoesNotBlockSubsequentSteer(t *testing.T) {
 		}
 		if eventType == "response.created" && eventID == "auto-1" {
 			// During automatic successor generation, send a create first, followed by steer:
-			input <- core.WebsocketInput{Payload: []byte(`{"type":"response.create","model":"gpt-6-astra","previous_response_id":"auto-1","input":[{"role":"user","content":"queued next"}]}`)}
-			input <- core.WebsocketInput{Payload: []byte(`{"type":"response.steer","previous_response_id":"auto-1","input":"steer 2 in flight"}`)}
+			input <- core.WebsocketInput{Payload: []byte(`{"type":"response.create","model":"gpt-6-astra","service_tier":"ultrafast","previous_response_id":"auto-1","input":[{"role":"user","content":"queued next"}]}`)}
+			input <- core.WebsocketInput{Payload: []byte(`{"type":"response.steer","service_tier":"ultrafast","previous_response_id":"auto-1","input":"steer 2 in flight"}`)}
 		}
 		if eventType == "response.completed" && eventID == "r2" {
 			cancel()

@@ -151,7 +151,7 @@ func TestSetReasoningEffortMetadataSupportsOpenAIResponses(t *testing.T) {
 func TestSetServiceTierMetadataExtractsValue(t *testing.T) {
 	meta := make(map[string]any)
 
-	setServiceTierMetadata(meta, []byte(`{"service_tier":"priority"}`))
+	setServiceTierMetadata(meta, "openai-response", []byte(`{"service_tier":"priority"}`))
 
 	gotServiceTier := meta[coreexecutor.ServiceTierMetadataKey]
 	if gotServiceTier != "priority" {
@@ -162,7 +162,7 @@ func TestSetServiceTierMetadataExtractsValue(t *testing.T) {
 func TestSetServiceTierMetadataDefaultsWhenMissing(t *testing.T) {
 	meta := make(map[string]any)
 
-	setServiceTierMetadata(meta, []byte(`{"model":"gpt-5.4"}`))
+	setServiceTierMetadata(meta, "openai-response", []byte(`{"model":"gpt-5.4"}`))
 
 	gotServiceTier := meta[coreexecutor.ServiceTierMetadataKey]
 	if gotServiceTier != "auto" {
@@ -173,7 +173,7 @@ func TestSetServiceTierMetadataDefaultsWhenMissing(t *testing.T) {
 func TestSetServiceTierMetadataPreservesExplicitDefault(t *testing.T) {
 	meta := make(map[string]any)
 
-	setServiceTierMetadata(meta, []byte(`{"service_tier":"default"}`))
+	setServiceTierMetadata(meta, "openai-response", []byte(`{"service_tier":"default"}`))
 
 	if gotServiceTier := meta[coreexecutor.ServiceTierMetadataKey]; gotServiceTier != "default" {
 		t.Fatalf("ServiceTierMetadataKey = %v, want %q", gotServiceTier, "default")
