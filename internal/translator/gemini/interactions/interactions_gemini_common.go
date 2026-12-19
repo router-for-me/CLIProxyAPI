@@ -1143,11 +1143,7 @@ func filterGeminiDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedB
 }
 
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := firstExistingPath(root, []string{
-		"tool_choice",
-		"generation_config.tool_choice",
-		"generationConfig.toolChoice",
-	})
+	toolChoice := translatorcommon.FindInteractionsToolChoice(root)
 	if !toolChoice.Exists() {
 		return
 	}

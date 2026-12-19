@@ -3541,10 +3541,19 @@ func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
 			wantHasSearch: false,
 		},
 		{
-			name:        "top-level tool_choice takes precedence over generation_config.tool_choice",
-			payload:     `{"model":"gemini-3.5-flash","tool_choice":{"allowed_tools":{"mode":"any","tools":["primary"]}},"generation_config":{"tool_choice":"none"},"input":"hi"}`,
-			wantMode:    "ANY",
-			wantAllowed: []string{"primary"},
+			name:     "generation_config.tool_choice takes precedence over top-level tool_choice",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":{"allowed_tools":{"mode":"any","tools":["primary"]}},"generation_config":{"tool_choice":"none"},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:     "generation_config.toolChoice camelCase honored over top-level fallback",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":"any","generation_config":{"toolChoice":"none"},"input":"hi"}`,
+			wantMode: "NONE",
+		},
+		{
+			name:     "generationConfig.tool_choice honored over top-level fallback",
+			payload:  `{"model":"gemini-3.5-flash","tool_choice":"any","generationConfig":{"tool_choice":"validated"},"input":"hi"}`,
+			wantMode: "VALIDATED",
 		},
 		{
 			name:        "legacy OpenAI function object compatibility preserved",
