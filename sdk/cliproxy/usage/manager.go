@@ -40,6 +40,8 @@ type Record struct {
 	Model        string
 	Alias        string
 	APIKey       string
+	// KeyName is the configured name of the client API key, empty for unnamed keys.
+	KeyName string
 	// IsNativeKey reports whether the client API key was authenticated by CPA's native config provider.
 	IsNativeKey bool
 	// AccessProvider identifies the client request authentication provider (e.g. "config-inline" or plugin ID).
@@ -158,16 +160,34 @@ type executionRequestIDContextKey struct{}
 type executionTraceIDContextKey struct{}
 type selectionIDContextKey struct{}
 type apiKeyContextKey struct{}
+type keyNameContextKey struct{}
 type accessProviderContextKey struct{}
 type isNativeKeyContextKey struct{}
 type capturedIdentityContextKey struct{}
 
+// KeyNameGinKey is the gin.Context key holding the authenticated client key's configured name.
+const KeyNameGinKey = "userApiKeyName"
+
 type capturedIdentityHolder struct {
-	mu             sync.RWMutex
-	apiKey         string
+	mu     sync.RWMutex
+	apiKey string
+	// keyName always belongs to apiKey; replacing the key clears it.
+	keyName        string
 	accessProvider string
 	isNativeKey    bool
 	hasNativeKey   bool
+}
+
+func (h *capturedIdentityHolder) snapshot() *capturedIdentityHolder {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return &capturedIdentityHolder{
+		apiKey:         h.apiKey,
+		keyName:        h.keyName,
+		accessProvider: h.accessProvider,
+		isNativeKey:    h.isNativeKey,
+		hasNativeKey:   h.hasNativeKey,
+	}
 }
 
 // WithExecutionRequestID attaches a specific execution instance request ID to the context.
@@ -382,14 +402,8 @@ func WithAccessProvider(ctx context.Context, provider string) context.Context {
 	}
 	ctx = context.WithValue(ctx, accessProviderContextKey{}, provider)
 	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
-		holder.mu.RLock()
-		cloned := &capturedIdentityHolder{
-			apiKey:         holder.apiKey,
-			accessProvider: provider,
-			isNativeKey:    holder.isNativeKey,
-			hasNativeKey:   holder.hasNativeKey,
-		}
-		holder.mu.RUnlock()
+		cloned := holder.snapshot()
+		cloned.accessProvider = provider
 		ctx = context.WithValue(ctx, capturedIdentityContextKey{}, cloned)
 	}
 	return ctx
@@ -406,14 +420,27 @@ func WithAPIKey(ctx context.Context, apiKey string) context.Context {
 	}
 	ctx = context.WithValue(ctx, apiKeyContextKey{}, apiKey)
 	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
-		holder.mu.RLock()
-		cloned := &capturedIdentityHolder{
-			apiKey:         apiKey,
-			accessProvider: holder.accessProvider,
-			isNativeKey:    holder.isNativeKey,
-			hasNativeKey:   holder.hasNativeKey,
+		cloned := holder.snapshot()
+		if cloned.apiKey != apiKey {
+			cloned.keyName = ""
 		}
-		holder.mu.RUnlock()
+		cloned.apiKey = apiKey
+		ctx = context.WithValue(ctx, capturedIdentityContextKey{}, cloned)
+	}
+	return ctx
+}
+
+// WithKeyName stores the configured name of the client API key in ctx. Set it
+// after WithAPIKey for the same key; an empty name clears an earlier one.
+func WithKeyName(ctx context.Context, keyName string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	keyName = strings.TrimSpace(keyName)
+	ctx = context.WithValue(ctx, keyNameContextKey{}, keyName)
+	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
+		cloned := holder.snapshot()
+		cloned.keyName = keyName
 		ctx = context.WithValue(ctx, capturedIdentityContextKey{}, cloned)
 	}
 	return ctx
@@ -425,8 +452,10 @@ func WithCapturedIdentity(ctx context.Context, apiKey, accessProvider string, is
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	apiKey = strings.TrimSpace(apiKey)
 	holder := &capturedIdentityHolder{
-		apiKey:         strings.TrimSpace(apiKey),
+		apiKey:         apiKey,
+		keyName:        KeyNameForAPIKey(ctx, apiKey),
 		accessProvider: strings.TrimSpace(accessProvider),
 	}
 	if len(isNativeKey) > 0 {
@@ -474,8 +503,12 @@ func SetCapturedAPIKey(ctx context.Context, apiKey string) {
 		return
 	}
 	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
+		apiKey = strings.TrimSpace(apiKey)
 		holder.mu.Lock()
-		holder.apiKey = strings.TrimSpace(apiKey)
+		if holder.apiKey != apiKey {
+			holder.keyName = ""
+		}
+		holder.apiKey = apiKey
 		holder.mu.Unlock()
 	}
 }
@@ -536,6 +569,40 @@ func APIKeyFromContext(ctx context.Context) string {
 	return apiKeyFromGinContext(ctx)
 }
 
+// KeyNameFromContext returns the configured name of the client API key stored in ctx or gin.Context.
+func KeyNameFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
+		holder.mu.RLock()
+		name := holder.keyName
+		holder.mu.RUnlock()
+		return name
+	}
+	if name, ok := ctx.Value(keyNameContextKey{}).(string); ok {
+		return name
+	}
+	if ginCtx := contextValueGetter(ctx); ginCtx != nil {
+		if v, exists := ginCtx.Get(KeyNameGinKey); exists {
+			if name, ok := v.(string); ok {
+				return strings.TrimSpace(name)
+			}
+		}
+	}
+	return ""
+}
+
+// KeyNameForAPIKey returns the key name in ctx only when ctx holds that same
+// key, so a name is never reported next to a different key.
+func KeyNameForAPIKey(ctx context.Context, apiKey string) string {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" || APIKeyFromContext(ctx) != apiKey {
+		return ""
+	}
+	return KeyNameFromContext(ctx)
+}
+
 // AccessProviderFromContext returns the client authentication provider stored in ctx.
 func AccessProviderFromContext(ctx context.Context) string {
 	if ctx == nil {
@@ -574,14 +641,8 @@ func WithIsNativeKey(ctx context.Context, isNative bool) context.Context {
 	}
 	ctx = context.WithValue(ctx, isNativeKeyContextKey{}, isNative)
 	if holder, ok := ctx.Value(capturedIdentityContextKey{}).(*capturedIdentityHolder); ok && holder != nil {
-		holder.mu.RLock()
-		cloned := &capturedIdentityHolder{
-			apiKey:         holder.apiKey,
-			accessProvider: holder.accessProvider,
-			isNativeKey:    isNative,
-			hasNativeKey:   true,
-		}
-		holder.mu.RUnlock()
+		cloned := holder.snapshot()
+		cloned.isNativeKey, cloned.hasNativeKey = isNative, true
 		ctx = context.WithValue(ctx, capturedIdentityContextKey{}, cloned)
 	}
 	return ctx
@@ -769,6 +830,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		if key := APIKeyFromContext(ctx); key != "" {
 			record.APIKey = key
 		}
+	}
+	if strings.TrimSpace(record.KeyName) == "" {
+		record.KeyName = KeyNameForAPIKey(ctx, record.APIKey)
 	}
 	if strings.TrimSpace(record.AccessProvider) == "" {
 		if provider := AccessProviderFromContext(ctx); provider != "" {

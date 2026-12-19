@@ -190,6 +190,45 @@ func TestManagerPublishBackfillsContextAuthFields(t *testing.T) {
 	}
 }
 
+func publishAndReceive(t *testing.T, ctx context.Context, record Record) Record {
+	t.Helper()
+	mgr := NewManager(10)
+	t.Cleanup(mgr.Stop)
+	plugin := &captureUsagePlugin{records: make(chan Record, 1)}
+	mgr.Register(plugin)
+	mgr.Publish(ctx, record)
+	select {
+	case got := <-plugin.records:
+		return got
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for usage record")
+		return Record{}
+	}
+}
+
+func TestManagerPublishBackfillsKeyNameFromCapturedIdentity(t *testing.T) {
+	ctx := WithAPIKey(context.Background(), "named-key")
+	ctx = WithKeyName(ctx, "laptop-claude-code")
+	ctx = CaptureIdentity(ctx)
+
+	got := publishAndReceive(t, ctx, Record{Provider: "openai", Model: "gpt-5.4"})
+	if got.KeyName != "laptop-claude-code" {
+		t.Fatalf("got.KeyName = %q, want laptop-claude-code", got.KeyName)
+	}
+}
+
+func TestManagerPublishDropsKeyNameWhenCapturedKeyChanges(t *testing.T) {
+	ctx := WithAPIKey(context.Background(), "named-key")
+	ctx = WithKeyName(ctx, "laptop-claude-code")
+	ctx = CaptureIdentity(ctx)
+	SetCapturedAPIKey(ctx, "other-key")
+
+	got := publishAndReceive(t, ctx, Record{Provider: "openai", Model: "gpt-5.4"})
+	if got.APIKey != "other-key" || got.KeyName != "" {
+		t.Fatalf("got (APIKey, KeyName) = (%q, %q), want (other-key, empty)", got.APIKey, got.KeyName)
+	}
+}
+
 type notifyUsagePlugin struct {
 	delivered chan struct{}
 }

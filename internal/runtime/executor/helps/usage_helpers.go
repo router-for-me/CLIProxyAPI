@@ -49,6 +49,7 @@ type UsageReporter struct {
 	requestScopedRules   []internalconfig.RequestScopedErrorRule
 	authType             string
 	apiKey               string
+	keyName              string
 	accessProvider       string
 	isNativeKey          bool
 	sessionID            string
@@ -148,6 +149,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		alias:            strings.TrimSpace(alias),
 		requestedAt:      time.Now(),
 		apiKey:           apiKey,
+		keyName:          usage.KeyNameForAPIKey(ctx, apiKey),
 		accessProvider:   accessProvider,
 		isNativeKey:      isNativeKey,
 		sessionID:        sessionID,
@@ -834,6 +836,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Alias:                r.alias,
 		Source:               r.source,
 		APIKey:               r.apiKey,
+		KeyName:              r.keyName,
 		IsNativeKey:          r.isNativeKey,
 		AccessProvider:       r.accessProvider,
 		SessionID:            r.sessionID,
