@@ -1271,3 +1271,81 @@ func TestAICodeMendelPreservesIndependentFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistedAntigravityCatalogModelsRoundTrip(t *testing.T) {
+	hints := AntigravityModelCapabilityHints{
+		ModelIDs: map[string]struct{}{
+			"gemini-4-neon-medium": {},
+			"gemini-4-neon-empty":  {},
+		},
+		UnavailableModelIDs: map[string]struct{}{
+			"gemini-4-legacy-disabled": {},
+		},
+		CatalogModels: map[string]AntigravityCatalogModel{
+			"gemini-4-neon-medium": {
+				DisplayName:      "Gemini 4 Neon (Medium)",
+				Description:      "Balanced Neon tier",
+				InputTokenLimit:  1048576,
+				OutputTokenLimit: 65536,
+				InputModalities:  []string{"text", "image", "invalid"},
+				OutputModalities: []string{"text"},
+				ThinkingLevels:   []string{"medium", "HIGH", "not-a-level"},
+			},
+			"gemini-4-neon-empty": {},
+			"unlisted-model": {
+				DisplayName: "Must Be Filtered",
+			},
+			"bad id with spaces": {
+				DisplayName: "Must Be Rejected",
+			},
+		},
+	}
+
+	serialized := BuildPersistedAntigravityCapabilityHints("proj-catalog", AntigravityModelBaseURLDaily, hints)
+	rawBytes, errMarshal := json.Marshal(serialized)
+	if errMarshal != nil {
+		t.Fatalf("json.Marshal() error = %v", errMarshal)
+	}
+	var decoded map[string]any
+	if errUnmarshal := json.Unmarshal(rawBytes, &decoded); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal() error = %v", errUnmarshal)
+	}
+
+	parsed, ok := ParsePersistedAntigravityCapabilityHints(map[string]any{
+		AntigravityPersistedHintsMetaKey: decoded,
+	}, "proj-catalog", AntigravityModelBaseURLDaily)
+	if !ok {
+		t.Fatal("ParsePersistedAntigravityCapabilityHints() = false, want true")
+	}
+	if len(parsed.CatalogModels) != 2 {
+		t.Fatalf("len(CatalogModels) = %d, want 2 (%#v)", len(parsed.CatalogModels), parsed.CatalogModels)
+	}
+	got, okNeon := parsed.CatalogModels["gemini-4-neon-medium"]
+	if !okNeon {
+		t.Fatal("missing gemini-4-neon-medium descriptor")
+	}
+	if got.DisplayName != "Gemini 4 Neon (Medium)" || got.Description != "Balanced Neon tier" {
+		t.Fatalf("text fields = (%q, %q)", got.DisplayName, got.Description)
+	}
+	if got.InputTokenLimit != 1048576 || got.OutputTokenLimit != 65536 {
+		t.Fatalf("limits = (%d, %d), want (1048576, 65536)", got.InputTokenLimit, got.OutputTokenLimit)
+	}
+	if !slices.Equal(got.InputModalities, []string{"image", "text"}) {
+		t.Fatalf("InputModalities = %#v, want [image text]", got.InputModalities)
+	}
+	if !slices.Equal(got.OutputModalities, []string{"text"}) {
+		t.Fatalf("OutputModalities = %#v, want [text]", got.OutputModalities)
+	}
+	if !slices.Equal(got.ThinkingLevels, []string{"medium", "high"}) {
+		t.Fatalf("ThinkingLevels = %#v, want [medium high]", got.ThinkingLevels)
+	}
+	if _, okEmpty := parsed.CatalogModels["gemini-4-neon-empty"]; !okEmpty {
+		t.Fatal("empty catalog descriptor should be preserved when present in model_ids")
+	}
+	if _, leaked := parsed.CatalogModels["unlisted-model"]; leaked {
+		t.Fatal("unlisted-model leaked into CatalogModels")
+	}
+	if _, okUnavailable := parsed.UnavailableModelIDs["gemini-4-legacy-disabled"]; !okUnavailable {
+		t.Fatal("UnavailableModelIDs lost gemini-4-legacy-disabled across persistence round-trip")
+	}
+}
