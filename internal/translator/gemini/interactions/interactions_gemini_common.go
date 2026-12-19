@@ -810,6 +810,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 	if toolChoice := genCfg.Get("toolChoice"); toolChoice.Exists() {
 		_ = outDoc.Delete("generationConfig.toolChoice")
 	}
+	if toolChoice := genCfg.Get("tool_choice"); toolChoice.Exists() {
+		_ = outDoc.Delete("generationConfig.tool_choice")
+	}
 	if thinkingLevel := genCfg.Get("thinkingLevel"); thinkingLevel.Exists() {
 		_ = outDoc.SetRaw("generationConfig.thinkingConfig.thinkingLevel", thinkingLevel.Raw)
 		_ = outDoc.Delete("generationConfig.thinkingLevel")

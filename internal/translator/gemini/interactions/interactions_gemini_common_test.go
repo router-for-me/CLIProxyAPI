@@ -3616,6 +3616,9 @@ func TestConvertInteractionsRequestToGeminiToolChoiceConfig(t *testing.T) {
 			if ojson.GetBytesNoCopy(out, "generationConfig.toolChoice").Exists() {
 				t.Fatalf("generationConfig.toolChoice must not remain. Output: %s", string(out))
 			}
+			if ojson.GetBytesNoCopy(out, "generationConfig.tool_choice").Exists() {
+				t.Fatalf("generationConfig.tool_choice must not remain. Output: %s", string(out))
+			}
 			gotMode := ojson.GetBytesNoCopy(out, "toolConfig.functionCallingConfig.mode").String()
 			if gotMode != tt.wantMode {
 				t.Fatalf("toolConfig.functionCallingConfig.mode = %q, want %q. Output: %s", gotMode, tt.wantMode, string(out))
