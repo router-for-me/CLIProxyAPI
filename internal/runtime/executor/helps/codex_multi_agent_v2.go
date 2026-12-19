@@ -36,6 +36,12 @@ func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, heade
 	return multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg)
 }
 
+// RewriteCodexMultiAgentV2CompatInputDoc normalizes task input and strips private
+// metadata in place for official Codex clients with multi-agent v2 enabled.
+func RewriteCodexMultiAgentV2CompatInputDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
+	return multiagentv2.RewriteCodexMultiAgentV2CompatInputDoc(doc, ctx, headers, cfg)
+}
+
 // RewriteCodexOrphanDelegationInput converts orphan Codex delegation outputs into
 // standard user messages when orphan delegation compatibility is enabled and the
 // request carries the X-Openai-Subagent: collab_spawn header.

@@ -93,6 +93,15 @@ func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, heade
 	return rewriteCodexAgentMessageInputDoc(doc, optimizeEnabled, compatMode)
 }
 
+// RewriteCodexMultiAgentV2CompatInputDoc normalizes task input and strips private
+// metadata only when the official Codex multi-agent v2 client gate is enabled.
+func RewriteCodexMultiAgentV2CompatInputDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
+	if !codexMultiAgentV2Enabled(ctx, headers, cfg) {
+		return false
+	}
+	return RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg, true)
+}
+
 // RewriteCodexOrphanDelegationInputForConfig applies RewriteCodexOrphanDelegationInput
 // based on cfg.Codex.OrphanDelegationCompatibility and the X-Openai-Subagent header.
 func RewriteCodexOrphanDelegationInputForConfig(ctx context.Context, headers http.Header, payload []byte, cfg *config.Config) []byte {
