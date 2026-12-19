@@ -718,9 +718,19 @@ func responsesAudioPartToInteractions(part ojson.Result) ([]byte, bool) {
 	outDoc := ojson.NewDocString(`{"type":"audio","data":""}`)
 	_ = outDoc.Set("data", data)
 	if format := firstNonEmpty(audio.Get("format").String(), part.Get("format").String()); format != "" {
-		_ = outDoc.Set("mime_type", responsesInputAudioMIMEType(format))
+		setInteractionsAudioFormatDoc(outDoc, responsesInputAudioMIMEType(format))
 	}
 	return outDoc.Bytes(), true
+}
+
+func setInteractionsAudioFormatDoc(outDoc *ojson.Doc, mimeType string) {
+	normalized, isRawPCM := normalizeInteractionsAudioMIMEType(mimeType)
+	if normalized != "" {
+		_ = outDoc.Set("mime_type", normalized)
+	}
+	if isRawPCM {
+		_ = outDoc.Set("channels", 1)
+	}
 }
 
 func responsesInputAudioMIMEType(format string) string {
@@ -935,7 +945,6 @@ func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool
 			return nil, false
 		}
 		sampleRate := int64(0)
-		isRawPCM := false
 		if fmtObj := part.Get("format"); fmtObj.IsObject() {
 			if fmtType := responsesToolOutputStringField(fmtObj.Get("type")); fmtType != "" {
 				mimeType = fmtType
@@ -944,14 +953,8 @@ func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool
 				sampleRate = sr.Int()
 			}
 		}
-		mimeType, isRawPCM = normalizeInteractionsAudioMIMEType(mimeType)
 		outDoc := ojson.NewDocString(`{"type":"audio"}`)
-		if mimeType != "" {
-			_ = outDoc.Set("mime_type", mimeType)
-		}
-		if isRawPCM {
-			_ = outDoc.Set("channels", 1)
-		}
+		setInteractionsAudioFormatDoc(outDoc, mimeType)
 		if sampleRate > 0 {
 			_ = outDoc.Set("sample_rate", sampleRate)
 		}
@@ -966,12 +969,7 @@ func responsesToolOutputAudioPartToInteractions(part ojson.Result) ([]byte, bool
 		}
 		outDoc := ojson.NewDocString(`{"type":"audio"}`)
 		if format := responsesToolOutputStringField(audio.Get("format")); format != "" {
-			if mimeType, isRawPCM := normalizeInteractionsAudioMIMEType(responsesInputAudioMIMEType(format)); mimeType != "" {
-				_ = outDoc.Set("mime_type", mimeType)
-				if isRawPCM {
-					_ = outDoc.Set("channels", 1)
-				}
-			}
+			setInteractionsAudioFormatDoc(outDoc, responsesInputAudioMIMEType(format))
 		}
 		_ = outDoc.Set("data", data)
 		return outDoc.Bytes(), true
