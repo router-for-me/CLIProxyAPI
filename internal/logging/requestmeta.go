@@ -5,11 +5,28 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type endpointKey struct{}
 type responseStatusKey struct{}
 type responseHeadersKey struct{}
+type headerObserverKey struct{}
+
+// WithHeaderObserver lets a consumer timestamp incremental metadata without
+// retaining entire responses. The observer must not modify the headers.
+func WithHeaderObserver(ctx context.Context, observe func(http.Header, time.Time)) context.Context {
+	return context.WithValue(ctx, headerObserverKey{}, observe)
+}
+
+func observeHeaders(ctx context.Context, h http.Header) time.Time {
+	at := time.Now()
+	if f, ok := ctx.Value(headerObserverKey{}).(func(http.Header, time.Time)); ok {
+		f(h, at)
+	}
+	return at
+}
+
 type clientRequestMetadataKey struct{}
 
 // ClientRequestMetadata stores immutable downstream request metadata for asynchronous consumers.
@@ -30,8 +47,9 @@ type responseStatusHolder struct {
 }
 
 type responseHeadersHolder struct {
-	mu      sync.RWMutex
-	headers http.Header
+	mu         sync.RWMutex
+	headers    http.Header
+	receivedAt time.Time
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {
@@ -120,9 +138,11 @@ func SetResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
+	receivedAt := observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
 	holder.headers = cloneHTTPHeader(headers)
+	holder.receivedAt = receivedAt
 }
 
 // MergeResponseHeaders adds headers observed after the initial HTTP response,
@@ -135,8 +155,10 @@ func MergeResponseHeaders(ctx context.Context, headers http.Header) {
 	if !ok || holder == nil {
 		return
 	}
+	receivedAt := observeHeaders(ctx, headers)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
+	holder.receivedAt = receivedAt
 	if holder.headers == nil {
 		holder.headers = make(http.Header, len(headers))
 	}
@@ -161,16 +183,22 @@ func GetResponseStatus(ctx context.Context) int {
 }
 
 func GetResponseHeaders(ctx context.Context) http.Header {
+	headers, _ := GetResponseHeadersWithTime(ctx)
+	return headers
+}
+
+// GetResponseHeadersWithTime returns a snapshot and its latest receipt time.
+func GetResponseHeadersWithTime(ctx context.Context) (http.Header, time.Time) {
 	if ctx == nil {
-		return nil
+		return nil, time.Time{}
 	}
 	holder, ok := ctx.Value(responseHeadersKey{}).(*responseHeadersHolder)
 	if !ok || holder == nil {
-		return nil
+		return nil, time.Time{}
 	}
 	holder.mu.RLock()
 	defer holder.mu.RUnlock()
-	return cloneHTTPHeader(holder.headers)
+	return cloneHTTPHeader(holder.headers), holder.receivedAt
 }
 
 func cloneHTTPHeader(src http.Header) http.Header {

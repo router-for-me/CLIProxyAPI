@@ -9,6 +9,15 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+// FetchRoutingBuckets uses the same quota provider and HTTP settings as management.
+func (h *Host) FetchRoutingBuckets(ctx context.Context, a *coreauth.Auth) (pluginapi.QuotaFetchResponse, bool, error) {
+	if h == nil || !h.HasQuotaProviderContext(ctx, a.Provider) {
+		return pluginapi.QuotaFetchResponse{}, false, nil
+	}
+	a.EnsureIndex()
+	return h.FetchQuota(ctx, pluginapi.QuotaFetchRequest{AuthID: a.ID, AuthIndex: a.Index, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes, HTTPClient: h.newHTTPClient(a, a.Provider)})
+}
+
 // RegisterPluginForTest registers a plugin directly on the host for testing.
 func (h *Host) RegisterPluginForTest(id string, plugin pluginapi.Plugin) {
 	h.RegisterPluginWithPriorityForTest(id, 1, plugin)

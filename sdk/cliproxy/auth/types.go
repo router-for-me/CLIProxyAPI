@@ -55,6 +55,8 @@ func GetRequestInfo(ctx context.Context) *RequestInfo {
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
+	resets            *resetBook
+	resetOwnerVersion uint64
 	// ID uniquely identifies the auth record across restarts.
 	ID string `json:"id"`
 	// RegistrationEpoch tracks monotonic registration cycles across unregister/re-register.
@@ -388,6 +390,8 @@ type QuotaState struct {
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
+	// Outcome of the response that supplied Signals, independent of later requests.
+	observation quotaObservation
 }
 
 // Clone returns an independent copy of the quota state.

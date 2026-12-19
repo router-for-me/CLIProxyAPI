@@ -42,6 +42,7 @@ func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	router.PUT("/v8/management/config/*path", h.ConfigV8)
 	router.DELETE("/v8/management/config/*path", h.ConfigV8)
 	router.PUT("/v0/management/request-retry", h.PutRequestRetry)
+	router.PUT("/v0/management/routing/strategy", h.PutRoutingStrategy)
 	request := func(method, url, body string, status int) {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -69,7 +70,8 @@ func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request(http.MethodPatch, "/v8/management/config", `{"routing":{"retry":{"request-retry":0}},"oauth":{"providers":{"aistudio":{"ws-auth":false}}}}`, 200)
+	request(http.MethodPut, "/v0/management/routing/strategy", `{"value":"earliest-reset"}`, 400)
+	request(http.MethodPatch, "/v8/management/config", `{"routing":{"strategy":"earliest-reset","retry":{"request-retry":0}},"oauth":{"providers":{"aistudio":{"ws-auth":false}}}}`, 200)
 	updatedFile, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +90,7 @@ func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.RequestRetry != 0 || loaded.WebsocketAuth || len(loaded.APIKeys) != 1 {
+	if loaded.Routing.Strategy != "earliest-reset" || loaded.RequestRetry != 0 || loaded.WebsocketAuth || len(loaded.APIKeys) != 1 {
 		t.Fatal("v8 patch lost effective values")
 	}
 	request(http.MethodPut, "/v0/management/request-retry", `{"value":5}`, 200)

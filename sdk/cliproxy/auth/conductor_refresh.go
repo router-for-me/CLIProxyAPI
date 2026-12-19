@@ -104,6 +104,7 @@ func (m *Manager) StartAutoRefresh(parent context.Context, interval time.Duratio
 
 	loop.rebuild(time.Now())
 	go loop.run(ctx)
+	go m.pollResets(ctx)
 }
 
 // StopAutoRefresh cancels the background refresh loop, if running.

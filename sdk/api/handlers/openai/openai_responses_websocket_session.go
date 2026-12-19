@@ -194,6 +194,9 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	if auth == nil {
 		return false
 	}
+	if h != nil && h.BaseAPIHandler != nil && h.AuthManager.ResetBlocked(auth, resolvedModelName, now) {
+		return false
+	}
 	providerKey := strings.TrimSpace(strings.ToLower(auth.Provider))
 	if _, ok := providerSet[providerKey]; !ok {
 		return false
