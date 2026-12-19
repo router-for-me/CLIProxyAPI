@@ -386,15 +386,24 @@ func isCodexPassthroughHostedTool(tool ojson.Result) (string, bool) {
 			return "", false
 		}
 	}
+	if toolType == "tool_search" && (tool.Get("name").Exists() || strings.EqualFold(strings.TrimSpace(tool.Get("execution").String()), "client")) {
+		return "", false
+	}
 	if toolType == "computer_use" && tool.Get("excluded_predefined_functions").Exists() {
 		return "", false
 	}
 	return toolType, true
 }
 
-func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}, declaredHosted map[string]struct{}) {
+func isInteractionsFunctionTool(tool ojson.Result) bool {
+	toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
+	return toolType == "" || toolType == "function"
+}
+
+func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}, declaredHosted map[string]struct{}, excludedNamed map[string]struct{}) {
 	declaredFuncs = make(map[string]struct{})
 	declaredHosted = make(map[string]struct{})
+	excludedNamed = make(map[string]struct{})
 	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
 		tools.ForEach(func(_, tool ojson.Result) bool {
 			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
@@ -416,8 +425,11 @@ func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}
 				return true
 			}
 			if name := tool.Get("name").String(); strings.TrimSpace(name) != "" {
-				declaredFuncs[name] = struct{}{}
-				return true
+				if isInteractionsFunctionTool(tool) {
+					declaredFuncs[name] = struct{}{}
+					return true
+				}
+				excludedNamed[name] = struct{}{}
 			}
 			if toolType, ok := isCodexPassthroughHostedTool(tool); ok {
 				declaredHosted[toolType] = struct{}{}
@@ -425,7 +437,7 @@ func codexDeclaredToolMaps(root ojson.Result) (declaredFuncs map[string]struct{}
 			return true
 		})
 	}
-	return declaredFuncs, declaredHosted
+	return declaredFuncs, declaredHosted, excludedNamed
 }
 
 func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, toolChoice ojson.Result) bool {
@@ -433,8 +445,13 @@ func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, tool
 	if !ok {
 		return false
 	}
-	declaredFuncs, declaredHosted := codexDeclaredToolMaps(root)
+	declaredFuncs, declaredHosted, excludedNamed := codexDeclaredToolMaps(root)
 	hasInputTools := root.Get("tools").IsArray() && len(root.Get("tools").Array()) > 0
+	// If every declared tool was filtered out, fail closed instead of leaving a
+	// dangling "required" that could force an auto-injected hosted tool.
+	if hasInputTools && parsed.Mode == "any" && len(declaredFuncs) == 0 && len(declaredHosted) == 0 {
+		parsed = translatorcommon.InteractionsToolChoice{Mode: "none"}
+	}
 	isHosted := func(name string) bool {
 		if _, isFunc := declaredFuncs[name]; isFunc {
 			return false
@@ -454,6 +471,9 @@ func setInteractionsToolChoiceOnCodexDoc(doc *ojson.Doc, root ojson.Result, tool
 		}
 		if isHosted(name) {
 			return name
+		}
+		if _, isExcluded := excludedNamed[name]; isExcluded {
+			return ""
 		}
 		// Drop Google-only or unsupported hosted tool names when no Codex declaration exists.
 		if translatorcommon.IsInteractionsBuiltinToolName(name) || (hasInputTools && translatorcommon.IsOpenAIResponsesHostedToolType(name)) {
@@ -499,7 +519,7 @@ func copyInteractionsToolsToCodexDoc(doc *ojson.Doc, root ojson.Result, hasToolC
 			}
 			return true
 		}
-		if name := tool.Get("name"); name.Exists() {
+		if tool.Get("name").Exists() && isInteractionsFunctionTool(tool) {
 			appendMarshaled(codexToolFromDeclaration(tool))
 			hasFunctionDecl = true
 			return true
