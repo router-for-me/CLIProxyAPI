@@ -21,6 +21,60 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestStoredConfigV8(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	h := &Handler{cfg: &config.Config{}, configFilePath: path}
+	router := gin.New()
+	router.GET("/config.stored.yaml", h.GetStoredConfigV8)
+	router.GET("/config.yaml", h.ConfigV8)
+	read := func(url, match string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		if match != "" {
+			req.Header.Set("If-Match", match)
+		}
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != status {
+			t.Fatalf("%s returned %d, want %d", url, rr.Code, status)
+		}
+		return rr
+	}
+
+	const legacy = "# backup\r\nport:    8317\r\n"
+	const stored = "/config.stored.yaml"
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := read(stored, "", http.StatusOK)
+	tag := first.Header().Get("ETag")
+	if first.Body.String() != legacy || first.Header().Get("X-CPA-Config-Layout") != "legacy" ||
+		first.Header().Get("Cache-Control") != "no-store" || tag != configV8ETag(config.ComputeSourceHash([]byte(legacy))) {
+		t.Fatal("stored response must preserve the legacy snapshot and its validator")
+	}
+	read(stored, tag, http.StatusOK)
+	if read("/config.yaml", "", http.StatusOK).Header().Get("ETag") != tag {
+		t.Fatal("projected and stored views must share the disk validator")
+	}
+
+	const current = "config-version: 8\nserver: {port: 8317}\n---\n# preserve this document\nextra: 'text'\n"
+	if err := os.WriteFile(path, []byte(current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	read(stored, tag, http.StatusPreconditionFailed)
+	h.SetConfig(&config.Config{SourceHash: config.ComputeSourceHash([]byte(legacy))})
+	before := read(stored, "", http.StatusOK)
+	if before.Body.String() != current || before.Header().Get("X-CPA-Config-Layout") != "v8" ||
+		before.Header().Get("X-CPA-Config-Revision") != "0" {
+		t.Fatal("a disk write and stale reload must not advance the runtime revision")
+	}
+	h.SetConfig(&config.Config{SourceHash: config.ComputeSourceHash([]byte(current))})
+	after := read(stored, before.Header().Get("ETag"), http.StatusOK)
+	if after.Header().Get("X-CPA-Config-Revision") != "1" {
+		t.Fatal("accepted reload must advance the revision without changing the ETag")
+	}
+}
+
 func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "config.yaml")

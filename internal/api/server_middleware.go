@@ -27,6 +27,9 @@ import (
 var corsExposedResponseHeaders = []string{
 	logging.CPATraceIDHeader,
 	"X-CPA-VERSION",
+	"X-CPA-Management-API",
+	"X-CPA-Config-Layout",
+	"X-CPA-Config-Revision",
 	"X-CPA-COMMIT",
 	"X-CPA-BUILD-DATE",
 	"X-CPA-SUPPORT-PLUGIN",

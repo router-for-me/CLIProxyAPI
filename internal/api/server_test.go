@@ -697,6 +697,9 @@ func TestHealthz(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
+		if got := rr.Header().Get("X-CPA-Management-API"); got != "8" {
+			t.Fatalf("management API generation = %q, want 8", got)
+		}
 
 		if rr.Code != http.StatusOK {
 			t.Fatalf("unexpected status code: got %d want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
@@ -717,6 +720,9 @@ func TestHealthz(t *testing.T) {
 		req := httptest.NewRequest(http.MethodHead, "/healthz", nil)
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
+		if got := rr.Header().Get("X-CPA-Management-API"); got != "8" {
+			t.Fatalf("management API generation = %q, want 8", got)
+		}
 
 		if rr.Code != http.StatusOK {
 			t.Fatalf("unexpected status code: got %d want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
