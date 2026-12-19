@@ -162,6 +162,20 @@ func TestUsageQueuePluginPayloadDefaultsGenerateTrueWhenOmitted(t *testing.T) {
 	})
 }
 
+func TestUsageQueuePluginPayloadIncludesKeyNameOnlyForNamedKeys(t *testing.T) {
+	withEnabledQueue(t, func() {
+		ctx := internallogging.WithResponseStatusHolder(context.Background())
+		internallogging.SetResponseStatus(ctx, http.StatusOK)
+		plugin := &usageQueuePlugin{}
+
+		plugin.HandleUsage(ctx, coreusage.Record{Provider: "openai", Model: "gpt-5.4", APIKey: "named-key", KeyName: "laptop-claude-code"})
+		requireStringField(t, popSinglePayload(t), "key_name", "laptop-claude-code")
+
+		plugin.HandleUsage(ctx, coreusage.Record{Provider: "openai", Model: "gpt-5.4", APIKey: "plain-key"})
+		requireMissingField(t, popSinglePayload(t), "key_name")
+	})
+}
+
 func TestUsageQueuePluginPublishesStreamFlag(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(map[bool]string{true: "stream_true", false: "stream_false"}[stream], func(t *testing.T) {

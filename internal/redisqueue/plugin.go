@@ -180,6 +180,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Endpoint:              resolveEndpoint(ctx),
 		AuthType:              authType,
 		APIKey:                apiKey,
+		KeyName:               strings.TrimSpace(record.KeyName),
 		IsNativeKey:           isNativeKey,
 		AccessProvider:        accessProvider,
 		RequestID:             requestID,
@@ -234,6 +235,7 @@ type queuedUsageDetail struct {
 	Endpoint              string                      `json:"endpoint"`
 	AuthType              string                      `json:"auth_type"`
 	APIKey                string                      `json:"api_key"`
+	KeyName               string                      `json:"key_name,omitempty"`
 	IsNativeKey           bool                        `json:"is_native_key"`
 	AccessProvider        string                      `json:"access_provider,omitempty"`
 	RequestID             string                      `json:"request_id"`
