@@ -39,16 +39,22 @@ var jsonSchemaSingleSubschemaKeywords = map[string]struct{}{
 	"else":                  {},
 }
 
-// maxDanglingRefCleanupPasses bounds convergence passes when removing a
-// combinator branch shifts array indices referenced by another local pointer.
-const maxDanglingRefCleanupPasses = 16
+// maxDanglingRefCleanupPasses computes a defensive upper bound on convergence
+// passes proportional to the schema size. Every mutating pass strictly deletes
+// at least one JSON member or array element, so convergence is guaranteed within
+// this bound regardless of how many independent referenced combinators exist.
+func maxDanglingRefCleanupPasses(raw string) int {
+	// Upper bound on total JSON members/elements in raw.
+	return strings.Count(raw, ":") + strings.Count(raw, ",") + 2
+}
 
 type jsonSchemaResource struct {
-	root          ojson.Result
-	docPath       string
-	baseURI       string
-	anchors       map[string]struct{}
-	allowLegacyID bool
+	root              ojson.Result
+	docPath           string
+	baseURI           string
+	anchors           map[string]struct{}
+	allowLegacyID     bool
+	ignoreRefSiblings bool
 }
 
 type refPointerRewrite struct {
@@ -71,8 +77,12 @@ type referencedCompactionPlan struct {
 // exit. Valid schemas — including those with valid local $ref/$defs, $anchor,
 // $dynamicAnchor, $id resource scoping, JSON Pointer escapes (~0/~1/%XX),
 // recursive refs, and external URI refs — are returned byte-for-byte untouched.
+func hasRefKeywordCandidate(raw string) bool {
+	return strings.Contains(raw, `"$ref"`) || strings.Contains(raw, `\u`) || strings.Contains(raw, `\U`)
+}
+
 func StripDanglingJSONSchemaRefs(raw string) string {
-	if raw == "" || !strings.Contains(raw, `"$ref"`) {
+	if raw == "" || !hasRefKeywordCandidate(raw) {
 		return raw
 	}
 	root := ojson.Parse(raw)
@@ -94,17 +104,19 @@ func StripDanglingJSONSchemaRefsDoc(doc *ojson.Doc, basePath string) bool {
 		return false
 	}
 	current := schemaNodeAtPathDoc(doc, basePath)
-	if !current.IsObject() || !strings.Contains(current.Raw, `"$ref"`) {
+	if !current.IsObject() || !hasRefKeywordCandidate(current.Raw) {
 		return false
 	}
 
 	allowLegacyID := usesLegacyDraftIDKeyword(current)
+	ignoreRefSiblings := usesLegacyDraftRefSiblingIgnore(current)
 	modified := false
+	maxPasses := maxDanglingRefCleanupPasses(current.Raw)
 
-	for pass := 0; pass < maxDanglingRefCleanupPasses; pass++ {
-		resource := newJSONSchemaResource(current, basePath, "", allowLegacyID)
+	for pass := 0; pass < maxPasses; pass++ {
+		resource := newJSONSchemaResource(current, basePath, "", allowLegacyID, ignoreRefSiblings)
 		var refCompact *referencedCompactionPlan
-		deletes, _ := planDanglingRefDeletes(current, basePath, "", resource, true, pass+1 < maxDanglingRefCleanupPasses, &refCompact)
+		deletes, _ := planDanglingRefDeletes(current, basePath, "", resource, true, pass+1 < maxPasses, &refCompact)
 
 		if refCompact != nil {
 			applied := false
@@ -170,7 +182,7 @@ func StripDanglingJSONSchemaRefsDoc(doc *ojson.Doc, basePath string) bool {
 	}
 
 	if current.IsObject() {
-		resource := newJSONSchemaResource(current, basePath, "", allowLegacyID)
+		resource := newJSONSchemaResource(current, basePath, "", allowLegacyID, ignoreRefSiblings)
 		var emptyDefs []string
 		collectEmptyJSONSchemaDefPaths(current, basePath, "", resource, true, &emptyDefs)
 		for _, path := range emptyDefs {
@@ -197,6 +209,15 @@ func usesLegacyDraftIDKeyword(root ojson.Result) bool {
 	return strings.Contains(lower, "draft-04") || strings.Contains(lower, "draft-03")
 }
 
+func usesLegacyDraftRefSiblingIgnore(root ojson.Result) bool {
+	schemaURI, ok := lookupObjectMember(root, "$schema")
+	if !ok || schemaURI.Type != ojson.String {
+		return false
+	}
+	lower := strings.ToLower(schemaURI.Str)
+	return strings.Contains(lower, "draft-07") || strings.Contains(lower, "draft-06") || strings.Contains(lower, "draft-04") || strings.Contains(lower, "draft-03")
+}
+
 func rawSchemaIDValue(node ojson.Result, allowLegacyID bool) string {
 	if idVal, ok := lookupObjectMember(node, "$id"); ok && idVal.Type == ojson.String && idVal.Str != "" {
 		return idVal.Str
@@ -214,7 +235,12 @@ func rawSchemaIDValue(node ojson.Result, allowLegacyID bool) string {
 // parentBaseURI (e.g. "#Text" or "https://example.com/schema#Text" inside a
 // root with "$id": "https://example.com/schema") defines a same-document anchor
 // rather than starting a separate schema resource.
-func resolveResourceIdentifier(node ojson.Result, parentBaseURI string, allowLegacyID bool) (resolvedBaseURI, fragmentAnchor string, isNewResource bool) {
+func resolveResourceIdentifier(node ojson.Result, parentBaseURI string, allowLegacyID, ignoreRefSiblings bool) (resolvedBaseURI, fragmentAnchor string, isNewResource bool) {
+	if ignoreRefSiblings {
+		if _, hasRef := lookupObjectMember(node, "$ref"); hasRef {
+			return parentBaseURI, "", false
+		}
+	}
 	rawID := rawSchemaIDValue(node, allowLegacyID)
 	if rawID == "" {
 		return parentBaseURI, "", false
@@ -247,24 +273,25 @@ func resolveResourceIdentifier(node ojson.Result, parentBaseURI string, allowLeg
 	return resolved, fragmentAnchor, true
 }
 
-func newJSONSchemaResource(root ojson.Result, docPath, parentBaseURI string, allowLegacyID bool) *jsonSchemaResource {
-	baseURI, rootAnchor, _ := resolveResourceIdentifier(root, parentBaseURI, allowLegacyID)
+func newJSONSchemaResource(root ojson.Result, docPath, parentBaseURI string, allowLegacyID, ignoreRefSiblings bool) *jsonSchemaResource {
+	baseURI, rootAnchor, _ := resolveResourceIdentifier(root, parentBaseURI, allowLegacyID, ignoreRefSiblings)
 	anchors := make(map[string]struct{})
 	if rootAnchor != "" {
 		anchors[rootAnchor] = struct{}{}
 	}
-	collectJSONSchemaResourceAnchors(root, baseURI, anchors, true, allowLegacyID)
+	collectJSONSchemaResourceAnchors(root, baseURI, anchors, true, allowLegacyID, ignoreRefSiblings)
 	return &jsonSchemaResource{
-		root:          root,
-		docPath:       docPath,
-		baseURI:       baseURI,
-		anchors:       anchors,
-		allowLegacyID: allowLegacyID,
+		root:              root,
+		docPath:           docPath,
+		baseURI:           baseURI,
+		anchors:           anchors,
+		allowLegacyID:     allowLegacyID,
+		ignoreRefSiblings: ignoreRefSiblings,
 	}
 }
 
-func hasEmbeddedResourceID(node ojson.Result, parentBaseURI string, allowLegacyID bool) bool {
-	_, _, isNew := resolveResourceIdentifier(node, parentBaseURI, allowLegacyID)
+func hasEmbeddedResourceID(node ojson.Result, parentBaseURI string, allowLegacyID, ignoreRefSiblings bool) bool {
+	_, _, isNew := resolveResourceIdentifier(node, parentBaseURI, allowLegacyID, ignoreRefSiblings)
 	return isNew
 }
 
@@ -272,12 +299,12 @@ func hasEmbeddedResourceID(node ojson.Result, parentBaseURI string, allowLegacyI
 // same-document $id/#anchor (including absolute base-matching URI#anchor)
 // declarations belonging to the current schema resource, stopping at nested
 // subschemas that establish their own resource scope.
-func collectJSONSchemaResourceAnchors(node ojson.Result, baseURI string, anchors map[string]struct{}, isResourceRoot, allowLegacyID bool) {
+func collectJSONSchemaResourceAnchors(node ojson.Result, baseURI string, anchors map[string]struct{}, isResourceRoot, allowLegacyID, ignoreRefSiblings bool) {
 	if !node.IsObject() {
 		return
 	}
 	if !isResourceRoot {
-		_, fragAnchor, isNew := resolveResourceIdentifier(node, baseURI, allowLegacyID)
+		_, fragAnchor, isNew := resolveResourceIdentifier(node, baseURI, allowLegacyID, ignoreRefSiblings)
 		if isNew {
 			return
 		}
@@ -303,7 +330,7 @@ func collectJSONSchemaResourceAnchors(node ojson.Result, baseURI string, anchors
 			if val.IsObject() {
 				val.ForEach(func(_, child ojson.Result) bool {
 					if child.IsObject() {
-						collectJSONSchemaResourceAnchors(child, baseURI, anchors, false, allowLegacyID)
+						collectJSONSchemaResourceAnchors(child, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 					}
 					return true
 				})
@@ -312,29 +339,29 @@ func collectJSONSchemaResourceAnchors(node ojson.Result, baseURI string, anchors
 			if val.IsArray() {
 				val.ForEach(func(_, elem ojson.Result) bool {
 					if elem.IsObject() {
-						collectJSONSchemaResourceAnchors(elem, baseURI, anchors, false, allowLegacyID)
+						collectJSONSchemaResourceAnchors(elem, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 					}
 					return true
 				})
 			}
 		case "not":
 			if val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID)
+				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 			}
 		case "items":
 			if val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID)
+				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 			} else if val.IsArray() {
 				val.ForEach(func(_, elem ojson.Result) bool {
 					if elem.IsObject() {
-						collectJSONSchemaResourceAnchors(elem, baseURI, anchors, false, allowLegacyID)
+						collectJSONSchemaResourceAnchors(elem, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 					}
 					return true
 				})
 			}
 		default:
 			if _, isSingle := jsonSchemaSingleSubschemaKeywords[key]; isSingle && val.IsObject() {
-				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID)
+				collectJSONSchemaResourceAnchors(val, baseURI, anchors, false, allowLegacyID, ignoreRefSiblings)
 			}
 		}
 		return true
@@ -356,8 +383,8 @@ func planDanglingRefDeletes(node ojson.Result, docPath, relPointer string, resou
 	}
 	activeResource := resource
 	activePointer := relPointer
-	if !isResourceRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID) {
-		activeResource = newJSONSchemaResource(node, docPath, resource.baseURI, resource.allowLegacyID)
+	if !isResourceRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings) {
+		activeResource = newJSONSchemaResource(node, docPath, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings)
 		activePointer = ""
 	}
 
@@ -372,7 +399,7 @@ func planDanglingRefDeletes(node ojson.Result, docPath, relPointer string, resou
 		if isLiteralValueKeyword(key) {
 			return true
 		}
-		childDocPath := joinPath(docPath, ojson.Escape(key))
+		childDocPath := joinPath(docPath, escapeOJSONSetPathKey(key))
 		childPointer := appendJSONPointerSegment(activePointer, key)
 
 		switch key {
@@ -394,7 +421,7 @@ func planDanglingRefDeletes(node ojson.Result, docPath, relPointer string, resou
 				if !child.IsObject() {
 					return true // array dependencies or boolean schemas are not object subschemas
 				}
-				entryDocPath := joinPath(childDocPath, ojson.Escape(nameRes.Str))
+				entryDocPath := joinPath(childDocPath, escapeOJSONSetPathKey(nameRes.Str))
 				entryPointer := appendJSONPointerSegment(childPointer, nameRes.Str)
 				childDeletes, _ := planDanglingRefDeletes(child, entryDocPath, entryPointer, activeResource, false, hasNextPass, refCompact)
 				deletes = append(deletes, childDeletes...)
@@ -544,7 +571,7 @@ func collectCombinatorPointerRewrites(resource *jsonSchemaResource, combPointer 
 		if !node.IsObject() {
 			return
 		}
-		if !isRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID) {
+		if !isRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings) {
 			return
 		}
 		node.ForEach(func(keyRes, val ojson.Result) bool {
@@ -552,20 +579,20 @@ func collectCombinatorPointerRewrites(resource *jsonSchemaResource, combPointer 
 			if isLiteralValueKeyword(key) {
 				return true
 			}
-			childPath := joinPath(docPath, ojson.Escape(key))
+			childPath := joinPath(docPath, escapeOJSONSetPathKey(key))
 			switch key {
 			case "$ref":
 				if val.Type != ojson.String {
 					return true
 				}
-				if newRef, needsRewrite := rewriteCombinatorElementRef(val.Str, combPointer, prefix, indexMap, origLen, hasNextPass); needsRewrite {
+				if newRef, needsRewrite := rewriteCombinatorElementRef(val.Str, resource.baseURI, combPointer, prefix, indexMap, origLen, hasNextPass); needsRewrite {
 					rewrites = append(rewrites, refPointerRewrite{docPath: childPath, newRef: newRef})
 				}
 			case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies":
 				if val.IsObject() {
 					val.ForEach(func(nameRes, child ojson.Result) bool {
 						if child.IsObject() {
-							walk(child, joinPath(childPath, ojson.Escape(nameRes.Str)), false)
+							walk(child, joinPath(childPath, escapeOJSONSetPathKey(nameRes.Str)), false)
 						}
 						return true
 					})
@@ -604,34 +631,57 @@ func collectCombinatorPointerRewrites(resource *jsonSchemaResource, combPointer 
 	return rewrites
 }
 
-func rewriteCombinatorElementRef(ref, combPointer, prefix string, indexMap []int, origLen int, hasNextPass bool) (string, bool) {
-	if !strings.HasPrefix(ref, "#") || ref == "#" {
+// extractSameResourceFragment extracts the URI fragment and prefix (e.g. "#"
+// or "https://example.com/s#") when ref targets the current schema resource.
+func extractSameResourceFragment(ref, baseURI string) (refPrefix, rawFragment string, ok bool) {
+	if strings.HasPrefix(ref, "#") {
+		return "#", ref[1:], true
+	}
+	if baseURI == "" {
+		return "", "", false
+	}
+	uriPart, fragPart, hasHash := strings.Cut(ref, "#")
+	if !hasHash {
+		return "", "", false
+	}
+	resolved := uriPart
+	if baseURL, errBase := url.Parse(baseURI); errBase == nil {
+		if refURL, errRef := url.Parse(uriPart); errRef == nil {
+			merged := baseURL.ResolveReference(refURL)
+			merged.Fragment = ""
+			resolved = merged.String()
+		}
+	}
+	if resolved != baseURI {
+		return "", "", false
+	}
+	return uriPart + "#", fragPart, true
+}
+
+func parseRFC6901ArrayIndex(token string) (int, bool) {
+	if token == "0" {
+		return 0, true
+	}
+	if len(token) == 0 || token[0] < '1' || token[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(token); i++ {
+		if token[i] < '0' || token[i] > '9' {
+			return 0, false
+		}
+	}
+	idx, err := strconv.Atoi(token)
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+func rewriteCombinatorElementRef(ref, baseURI, combPointer, prefix string, indexMap []int, origLen int, hasNextPass bool) (string, bool) {
+	refPrefix, rawFragment, sameRes := extractSameResourceFragment(ref, baseURI)
+	if !sameRes || rawFragment == "" {
 		return "", false
 	}
-	rawFragment := ref[1:]
-	if strings.HasPrefix(rawFragment, prefix) {
-		rest := rawFragment[len(prefix):]
-		idxToken := rest
-		suffix := ""
-		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-			idxToken = rest[:slash]
-			suffix = rest[slash:]
-		}
-		if oldIdx, err := strconv.Atoi(idxToken); err == nil && oldIdx >= 0 && oldIdx < len(indexMap) {
-			newIdx := indexMap[oldIdx]
-			if newIdx == oldIdx {
-				return "", false
-			}
-			if newIdx < 0 {
-				if hasNextPass {
-					return "#" + combPointer + "/" + strconv.Itoa(origLen) + suffix, true
-				}
-				return "", true // delete directly when no further pass remains
-			}
-			return "#" + combPointer + "/" + strconv.Itoa(newIdx) + suffix, true
-		}
-	}
-
 	decodedFragment, err := url.PathUnescape(rawFragment)
 	if err != nil || !strings.HasPrefix(decodedFragment, prefix) {
 		return "", false
@@ -643,21 +693,30 @@ func rewriteCombinatorElementRef(ref, combPointer, prefix string, indexMap []int
 		idxToken = rest[:slash]
 		suffix = rest[slash:]
 	}
-	oldIdx, err := strconv.Atoi(idxToken)
-	if err != nil || oldIdx < 0 || oldIdx >= len(indexMap) {
+	oldIdx, okIdx := parseRFC6901ArrayIndex(idxToken)
+	if !okIdx || oldIdx >= len(indexMap) {
 		return "", false
 	}
 	newIdx := indexMap[oldIdx]
 	if newIdx == oldIdx {
 		return "", false
 	}
+	targetIdx := newIdx
 	if newIdx < 0 {
-		if hasNextPass {
-			return "#" + encodeJSONPointerFragment(combPointer+"/"+strconv.Itoa(origLen)+suffix), true
+		if !hasNextPass {
+			return "", true // delete directly when no further pass remains
 		}
-		return "", true
+		targetIdx = origLen
 	}
-	return "#" + encodeJSONPointerFragment(combPointer+"/"+strconv.Itoa(newIdx)+suffix), true
+	if strings.HasPrefix(rawFragment, prefix) {
+		rawRest := rawFragment[len(prefix):]
+		rawSuffix := ""
+		if slash := strings.IndexByte(rawRest, '/'); slash >= 0 {
+			rawSuffix = rawRest[slash:]
+		}
+		return refPrefix + combPointer + "/" + strconv.Itoa(targetIdx) + rawSuffix, true
+	}
+	return refPrefix + encodeJSONPointerFragment(combPointer+"/"+strconv.Itoa(targetIdx)+suffix), true
 }
 
 func encodeJSONPointerFragment(pointer string) string {
@@ -706,7 +765,7 @@ func resourceHasRefTargetingPointer(resource *jsonSchemaResource, targetPointer 
 		if found || !node.IsObject() {
 			return
 		}
-		if !isRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID) {
+		if !isRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings) {
 			return
 		}
 		node.ForEach(func(keyRes, val ojson.Result) bool {
@@ -719,15 +778,16 @@ func resourceHasRefTargetingPointer(resource *jsonSchemaResource, targetPointer 
 			}
 			switch key {
 			case "$ref":
-				if val.Type == ojson.String && strings.HasPrefix(val.Str, "#") {
-					rawFrag := val.Str[1:]
-					if rawFrag == targetPointer {
-						found = true
-						return false
-					}
-					if decoded, err := url.PathUnescape(rawFrag); err == nil && decoded == targetPointer {
-						found = true
-						return false
+				if val.Type == ojson.String {
+					if _, rawFrag, sameRes := extractSameResourceFragment(val.Str, resource.baseURI); sameRes {
+						if decoded, err := url.PathUnescape(rawFrag); err == nil && decoded == targetPointer {
+							found = true
+							return false
+						}
+						if rawFrag == targetPointer {
+							found = true
+							return false
+						}
 					}
 				}
 			case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies":
@@ -785,8 +845,8 @@ func collectEmptyJSONSchemaDefPaths(node ojson.Result, path, relPointer string, 
 	}
 	activeResource := resource
 	activePointer := relPointer
-	if !isResourceRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID) {
-		activeResource = newJSONSchemaResource(node, path, resource.baseURI, resource.allowLegacyID)
+	if !isResourceRoot && hasEmbeddedResourceID(node, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings) {
+		activeResource = newJSONSchemaResource(node, path, resource.baseURI, resource.allowLegacyID, resource.ignoreRefSiblings)
 		activePointer = ""
 	}
 	node.ForEach(func(keyRes, val ojson.Result) bool {
@@ -794,7 +854,7 @@ func collectEmptyJSONSchemaDefPaths(node ojson.Result, path, relPointer string, 
 		if isLiteralValueKeyword(key) {
 			return true
 		}
-		childPath := joinPath(path, ojson.Escape(key))
+		childPath := joinPath(path, escapeOJSONSetPathKey(key))
 		childPointer := appendJSONPointerSegment(activePointer, key)
 		switch key {
 		case "$defs", "definitions":
@@ -809,7 +869,7 @@ func collectEmptyJSONSchemaDefPaths(node ojson.Result, path, relPointer string, 
 			}
 			val.ForEach(func(nameRes, child ojson.Result) bool {
 				if child.IsObject() {
-					collectEmptyJSONSchemaDefPaths(child, joinPath(childPath, ojson.Escape(nameRes.Str)), appendJSONPointerSegment(childPointer, nameRes.Str), activeResource, false, paths)
+					collectEmptyJSONSchemaDefPaths(child, joinPath(childPath, escapeOJSONSetPathKey(nameRes.Str)), appendJSONPointerSegment(childPointer, nameRes.Str), activeResource, false, paths)
 				}
 				return true
 			})
@@ -819,7 +879,7 @@ func collectEmptyJSONSchemaDefPaths(node ojson.Result, path, relPointer string, 
 			}
 			val.ForEach(func(nameRes, child ojson.Result) bool {
 				if child.IsObject() {
-					collectEmptyJSONSchemaDefPaths(child, joinPath(childPath, ojson.Escape(nameRes.Str)), appendJSONPointerSegment(childPointer, nameRes.Str), activeResource, false, paths)
+					collectEmptyJSONSchemaDefPaths(child, joinPath(childPath, escapeOJSONSetPathKey(nameRes.Str)), appendJSONPointerSegment(childPointer, nameRes.Str), activeResource, false, paths)
 				}
 				return true
 			})
@@ -858,30 +918,21 @@ func collectEmptyJSONSchemaDefPaths(node ojson.Result, path, relPointer string, 
 }
 
 func isLocalRefDangling(ref string, resource *jsonSchemaResource) bool {
-	if !strings.HasPrefix(ref, "#") {
-		return false
-	}
-	if ref == "#" {
+	_, rawFragment, sameRes := extractSameResourceFragment(ref, resource.baseURI)
+	if !sameRes || rawFragment == "" {
 		return false
 	}
 
-	rawFragment := ref[1:]
 	decodedFragment, errUnescape := url.PathUnescape(rawFragment)
 
 	// Per RFC 6901 Section 6 (URI Fragment Identifier Representation), percent-decode
 	// the entire URI fragment before splitting JSON Pointer tokens.
 	if errUnescape == nil && strings.HasPrefix(decodedFragment, "/") {
-		if resolveJSONPointerOnResult(resource.root, strings.Split(decodedFragment[1:], "/"), false) {
-			return false
-		}
-		if strings.HasPrefix(rawFragment, "/") && resolveJSONPointerOnResult(resource.root, strings.Split(rawFragment[1:], "/"), true) {
-			return false
-		}
-		return true
+		return !resolveJSONPointerOnResult(resource.root, strings.Split(decodedFragment[1:], "/"))
 	}
 
 	if strings.HasPrefix(rawFragment, "/") {
-		return !resolveJSONPointerOnResult(resource.root, strings.Split(rawFragment[1:], "/"), true)
+		return !resolveJSONPointerOnResult(resource.root, strings.Split(rawFragment[1:], "/"))
 	}
 
 	// Plain-name fragment (#anchor / #$dynamicAnchor)
@@ -894,48 +945,29 @@ func isLocalRefDangling(ref string, resource *jsonSchemaResource) bool {
 	return !ok
 }
 
-func resolveJSONPointerOnResult(current ojson.Result, parts []string, allowSegmentFallback bool) bool {
+func resolveJSONPointerOnResult(current ojson.Result, parts []string) bool {
 	if len(parts) == 0 {
 		return true
 	}
-	rawPart := parts[0]
+	primary := unescapeJSONPointerToken(parts[0])
 	rest := parts[1:]
 
-	primary := unescapeJSONPointerToken(rawPart)
-	var fallback string
-	hasFallback := false
-	if allowSegmentFallback {
-		if unescaped, err := url.PathUnescape(rawPart); err == nil && unescaped != rawPart {
-			alt := unescapeJSONPointerToken(unescaped)
-			if alt != primary {
-				fallback = primary
-				primary = alt
-				hasFallback = true
-			}
-		}
-	}
-
 	if current.IsObject() {
-		if next, ok := lookupObjectMember(current, primary); ok && resolveJSONPointerOnResult(next, rest, allowSegmentFallback) {
-			return true
-		}
-		if hasFallback {
-			if next, ok := lookupObjectMember(current, fallback); ok && resolveJSONPointerOnResult(next, rest, allowSegmentFallback) {
-				return true
-			}
+		if next, ok := lookupObjectMember(current, primary); ok {
+			return resolveJSONPointerOnResult(next, rest)
 		}
 		return false
 	}
 	if current.IsArray() {
-		index, err := strconv.Atoi(primary)
-		if err != nil || index < 0 {
+		index, okIdx := parseRFC6901ArrayIndex(primary)
+		if !okIdx {
 			return false
 		}
 		arr := current.Array()
 		if index >= len(arr) {
 			return false
 		}
-		return resolveJSONPointerOnResult(arr[index], rest, allowSegmentFallback)
+		return resolveJSONPointerOnResult(arr[index], rest)
 	}
 	return false
 }
@@ -993,7 +1025,6 @@ var jsonSchemaOnlyKeywords = map[string]struct{}{
 	"oneOf":                 {},
 	"allOf":                 {},
 	"not":                   {},
-	"additionalProperties":  {},
 	"additionalItems":       {},
 	"$schema":               {},
 	"$id":                   {},

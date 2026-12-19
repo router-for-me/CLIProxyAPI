@@ -3867,4 +3867,20 @@ func TestConvertInteractionsRequestToGemini_FunctionParametersJsonSchema_Issue91
 			}
 		}
 	})
+
+	t.Run("preserves Vertex Protobuf Schema with additionalProperties and falls back to camelCase builtin tool config when snake_case is null", func(t *testing.T) {
+		input := []byte(`{"model":"gemini-4-hydrogen","input":"hi","tools":[{"functionDeclarations":[{"name":"vertex_proto","parameters":{"type":"OBJECT","additionalProperties":false,"properties":{"q":{"type":"STRING","nullable":true}}}}]},{"type":"google_search","google_search":null,"googleSearch":{"mode":"search"}}]}`)
+
+		out, err := ConvertInteractionsRequestToGemini("gemini-4-hydrogen", input, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToGemini error: %v", err)
+		}
+		decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+		if decl.Get("parametersJsonSchema").Exists() || decl.Get("parameters.type").String() != "OBJECT" || !decl.Get("parameters.properties.q.nullable").Bool() {
+			t.Fatalf("Vertex Protobuf schema with additionalProperties should stay on parameters: %s", decl.Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.1.googleSearch.mode").String(); got != "search" {
+			t.Fatalf("googleSearch fallback mode = %q, want search; out=%s", got, string(out))
+		}
+	})
 }

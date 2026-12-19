@@ -392,6 +392,15 @@ func firstNonNullPath(root ojson.Result, paths []string) ojson.Result {
 	return ojson.Result{}
 }
 
+func firstObjectPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.IsObject() {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
 func buildInteractionsFunctionToolFromGemini(node ojson.Result) []byte {
 	entryDoc := ojson.NewDocString(`{"type":"function","name":""}`)
 	_ = entryDoc.Set("name", node.Get("name").String())
@@ -1424,19 +1433,19 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		switch toolType {
 		case "url_context":
 			itemDoc := ojson.NewDocString(`{"urlContext":{}}`)
-			if uc := firstExistingPath(tool, []string{"url_context", "urlContext"}); uc.Exists() && uc.IsObject() {
+			if uc := firstObjectPath(tool, []string{"url_context", "urlContext"}); uc.Exists() {
 				_ = itemDoc.SetRaw("urlContext", uc.Raw)
 			}
 			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "code_execution":
 			itemDoc := ojson.NewDocString(`{"codeExecution":{}}`)
-			if ce := firstExistingPath(tool, []string{"code_execution", "codeExecution"}); ce.Exists() && ce.IsObject() {
+			if ce := firstObjectPath(tool, []string{"code_execution", "codeExecution"}); ce.Exists() {
 				_ = itemDoc.SetRaw("codeExecution", ce.Raw)
 			}
 			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "google_search", "web_search":
 			itemDoc := ojson.NewDocString(`{"googleSearch":{}}`)
-			if gs := firstExistingPath(tool, []string{"google_search", "googleSearch"}); gs.Exists() && gs.IsObject() {
+			if gs := firstObjectPath(tool, []string{"google_search", "googleSearch"}); gs.Exists() {
 				_ = itemDoc.SetRaw("googleSearch", gs.Raw)
 			}
 			normalizedItems = append(normalizedItems, itemDoc.Bytes())

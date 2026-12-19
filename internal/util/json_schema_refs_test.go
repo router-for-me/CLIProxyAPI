@@ -1,6 +1,8 @@
 package util
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -70,6 +72,10 @@ func TestStripDanglingJSONSchemaRefs_PreservesValidSchemasByteForByte(t *testing
 		{
 			name:  "valid Draft-07 same-document absolute $id with fragment anchor",
 			input: `{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.com/schema","type":"object","definitions":{"T":{"$id":"https://example.com/schema#Text","type":"string"}},"properties":{"x":{"$ref":"#Text"}}}`,
+		},
+		{
+			name:  "Draft-07 ignores sibling $id alongside $ref",
+			input: `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"T":{"type":"string"}},"properties":{"x":{"$id":"child","$ref":"#/definitions/T"}}}`,
 		},
 		{
 			name:  "valid full-fragment percent-encoded JSON Pointers",
@@ -306,6 +312,33 @@ func TestStripDanglingJSONSchemaRefs_CombinatorsAndEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("completes all queued referenced compactions beyond 16 combinators in one call", func(t *testing.T) {
+		var defs, props []string
+		for i := 0; i < 20; i++ {
+			defs = append(defs, fmt.Sprintf(`"C%d":{"oneOf":[{"$ref":"#/$defs/Missing%d"},{"type":"string"},{"type":"integer"}]}`, i, i))
+			props = append(props, fmt.Sprintf(`"p%d":{"$ref":"#/$defs/C%d/oneOf/1"}`, i, i))
+		}
+		props = append(props, `"trailing":{"$ref":"#/$defs/MissingTrailing"}`)
+		input := fmt.Sprintf(`{"type":"object","$defs":{%s},"properties":{%s}}`, strings.Join(defs, ","), strings.Join(props, ","))
+
+		first := StripDanglingJSONSchemaRefs(input)
+		parsed := ojson.Parse(first)
+		for i := 0; i < 20; i++ {
+			if got := parsed.Get(fmt.Sprintf("properties.p%d.$ref", i)).String(); got != fmt.Sprintf("#/$defs/C%d/oneOf/0", i) {
+				t.Fatalf("p%d.$ref = %q, want #/$defs/C%d/oneOf/0", i, got, i)
+			}
+			if n := parsed.Get(fmt.Sprintf("$defs.C%d.oneOf.#", i)).Int(); n != 2 {
+				t.Fatalf("C%d.oneOf len = %d, want 2", i, n)
+			}
+		}
+		if parsed.Get("properties.trailing.$ref").Exists() {
+			t.Fatalf("trailing dangling ref was not stripped: %s", first)
+		}
+		if second := StripDanglingJSONSchemaRefs(first); second != first {
+			t.Fatalf("not idempotent after 20 referenced compactions")
+		}
+	})
+
 	t.Run("StripDanglingJSONSchemaRefsDoc edits nested path in place on caller doc", func(t *testing.T) {
 		doc := ojson.NewDocString(`{"tools":[{"name":"a","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}}]}`)
 		if !StripDanglingJSONSchemaRefsDoc(doc, "tools.0.parameters") {
@@ -322,6 +355,32 @@ func TestStripDanglingJSONSchemaRefs_CombinatorsAndEdgeCases(t *testing.T) {
 		got := StripDanglingJSONSchemaRefs(`{"$ref":"#/$defs/Missing"}`)
 		if got != `{}` {
 			t.Fatalf("root-only dangling ref = %s, want {}", got)
+		}
+	})
+
+	t.Run("handles colon-prefixed property keys without corrupting siblings", func(t *testing.T) {
+		input := `{"type":"object","properties":{":x":{"$ref":"#/$defs/Missing"},"x":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"string"}}}`
+		got := StripDanglingJSONSchemaRefs(input)
+		parsed := ojson.Parse(got)
+		if parsed.Get("properties." + escapeOJSONSetPathKey(":x") + ".$ref").Exists() {
+			t.Fatalf("dangling ref under :x was not deleted: %s", got)
+		}
+		if ref := parsed.Get("properties.x.$ref").String(); ref != "#/$defs/A" {
+			t.Fatalf("sibling properties.x.$ref corrupted = %q, want #/$defs/A; got=%s", ref, got)
+		}
+	})
+
+	t.Run("rewrites same-document absolute URI pointer and handles unicode-escaped $ref", func(t *testing.T) {
+		absInput := `{"$id":"https://example.com/s","$defs":{"C":{"oneOf":[{"$ref":"#/$defs/Missing"},{"type":"string"},{"type":"integer"}]}},"properties":{"x":{"$ref":"https://example.com/s#/$defs/C/oneOf/1"}}}`
+		absGot := StripDanglingJSONSchemaRefs(absInput)
+		if ref := ojson.Get(absGot, "properties.x.$ref").String(); ref != "https://example.com/s#/$defs/C/oneOf/0" {
+			t.Fatalf("same-doc absolute URI ref not rewritten: %q; got=%s", ref, absGot)
+		}
+
+		uniInput := `{"type":"object","oneOf":[{"\u0024ref":"#/$defs/Missing"}],"$defs":{}}`
+		uniGot := StripDanglingJSONSchemaRefs(uniInput)
+		if ojson.Get(uniGot, "oneOf").Exists() || ojson.Get(uniGot, "$defs").Exists() {
+			t.Fatalf("unicode-escaped $ref bypassed cleanup: %s", uniGot)
 		}
 	})
 
