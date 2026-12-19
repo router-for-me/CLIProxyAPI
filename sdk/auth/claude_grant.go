@@ -33,6 +33,14 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
+	if td.RefreshTokenExpiresAt != "" {
+		claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token_expires_at", td.RefreshTokenExpiresAt)
+		if storage, ok := auth.Storage.(*claudeauth.ClaudeTokenStorage); ok && storage != nil {
+			cloned := *storage
+			cloned.RefreshTokenExpiresAt = td.RefreshTokenExpiresAt
+			auth.Storage = &cloned
+		}
+	}
 	// Profile fields are optional when token rotation succeeds but the follow-up
 	// profile lookup fails. Never erase the previously resolved credential identity.
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)

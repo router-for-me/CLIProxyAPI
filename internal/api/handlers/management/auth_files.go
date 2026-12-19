@@ -427,8 +427,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [9]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier")
+			var fieldBuf [10]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", "refresh_token_expires_at")
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -480,8 +480,13 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
 			}
-			// Expose optional Claude plan metadata on the maintained v8 surface only.
+			// Expose optional Claude grant and plan metadata on the maintained v8 surface only.
 			if isV8 && strings.EqualFold(strings.TrimSpace(typeValue), "claude") {
+				if fields[9].Type == ojson.String {
+					if expiry, ok := coreauth.ParseClaudeRefreshTokenExpiry(fields[9].String()); ok {
+						fileData["refresh_token_expires_at"] = expiry.Format(time.RFC3339)
+					}
+				}
 				if orgType := fields[7]; orgType.Exists() && orgType.Type == ojson.String {
 					if trimmed := strings.TrimSpace(orgType.String()); trimmed != "" {
 						fileData["organization_type"] = strings.Clone(trimmed)
@@ -824,6 +829,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		nowUTC := time.Now().UTC()
 		if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.Unix() > 0 {
 			entry["access_token_expires_at"] = exp.UTC().Format(time.RFC3339)
+		}
+		if expiry, ok := auth.ClaudeRefreshTokenExpiry(); ok {
+			entry["refresh_token_expires_at"] = expiry.Format(time.RFC3339)
 		}
 		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(nowUTC) {
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
