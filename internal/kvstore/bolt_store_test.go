@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -677,10 +679,9 @@ func TestBoltStore_InTransactionTimeSamplingAndTTLOverflowGuard(t *testing.T) {
 		t.Fatalf("KVSet(contended-key) error = %v", errKVSet)
 	}
 
-	// 2. Hold db.Update lock in tx1 and invoke KVSetNX.
-	// When s.update invokes store.runUpdate(txFn), all code in KVSetNX, KVSet, and s.update
-	// outside the transaction callback txFn has already completed while tx1 holds the lock at +0s,
-	// and txFn (which samples s.now()) has not started yet.
+	// 2. Hold db.Update lock in tx1 and invoke KVSet with a new value (bypassing the same-value fast path).
+	// When s.update invokes store.runUpdate(txFn), all code outside the transaction callback txFn has
+	// already completed while tx1 holds the lock at +0s, and txFn (which samples s.now()) has not started yet.
 	txLocked := make(chan struct{})
 	releaseTx := make(chan struct{})
 	holderDone := make(chan error, 1)
@@ -697,14 +698,14 @@ func TestBoltStore_InTransactionTimeSamplingAndTTLOverflowGuard(t *testing.T) {
 	<-txLocked
 	origRunUpdate := store.runUpdate
 	store.runUpdate = func(txFn func(*bbolt.Tx) error) error {
-		// At this exact point, KVSetNX has already invoked s.update -> runUpdate(txFn),
+		// At this exact point, KVSet has already invoked s.update -> runUpdate(txFn),
 		// so any pre-transaction code has ALREADY executed while tx1 holds the lock and clock is +0s.
 		// Now advance the clock by 6s and release tx1 before entering bbolt's db.Update(txFn).
 		advanceClock(6 * time.Second)
 		close(releaseTx)
 		return origRunUpdate(txFn)
 	}
-	contenderWritten, contenderErr := store.KVSetNX(ctx, "contended-key", []byte("fresh"), 10*time.Second)
+	contenderWritten, contenderErr := store.KVSet(ctx, "contended-key", []byte("fresh"), KVSetOptions{EX: 10 * time.Second})
 	store.runUpdate = origRunUpdate
 
 	if errHolder := <-holderDone; errHolder != nil {
@@ -714,7 +715,7 @@ func TestBoltStore_InTransactionTimeSamplingAndTTLOverflowGuard(t *testing.T) {
 		t.Fatal("nowFunc was sampled outside db.Update while another write transaction held the lock")
 	}
 	if contenderErr != nil || !contenderWritten {
-		t.Fatalf("contender KVSetNX = %v, %v; want true, nil (sampled post-lock time)", contenderWritten, contenderErr)
+		t.Fatalf("contender KVSet = %v, %v; want true, nil (sampled post-lock time)", contenderWritten, contenderErr)
 	}
 	if gotFresh, foundFresh, errGetFresh := store.KVGet(ctx, "contended-key"); errGetFresh != nil || !foundFresh || string(gotFresh) != "fresh" {
 		t.Fatalf("KVGet(contended-key) = %q, %v, %v; want fresh, true, nil", gotFresh, foundFresh, errGetFresh)
@@ -763,7 +764,7 @@ func TestBoltStore_InTransactionTimeSamplingAndTTLOverflowGuard(t *testing.T) {
 	}
 }
 
-func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
+func TestBoltStore_DefaultPeriodicAndExplicitSyncBehavior(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	var clockMu sync.RWMutex
 	currentNow := func() time.Time {
@@ -772,10 +773,39 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 		return now
 	}
 
-	dbPath := filepath.Join(t.TempDir(), "default-sync.db")
-	store, errOpen := OpenBoltStore(dbPath, WithNowFunc(currentNow), WithSweepInterval(0))
+	// Default OpenBoltStore uses periodic sync (5s) and 0.5 TTL refresh threshold.
+	defaultPath := filepath.Join(t.TempDir(), "default-periodic.db")
+	defaultStore, errDefault := OpenBoltStore(defaultPath, WithNowFunc(currentNow), WithSweepInterval(0))
+	if errDefault != nil {
+		t.Fatalf("OpenBoltStore(default) error = %v", errDefault)
+	}
+	t.Cleanup(func() {
+		_ = defaultStore.Close()
+	})
+	if defaultStore.SyncMode() != config.KVStoreSyncModePeriodic {
+		t.Fatalf("default SyncMode() = %q, want %q", defaultStore.SyncMode(), config.KVStoreSyncModePeriodic)
+	}
+	if defaultStore.SyncInterval() != config.DefaultKVStoreSyncInterval {
+		t.Fatalf("default SyncInterval() = %v, want %v", defaultStore.SyncInterval(), config.DefaultKVStoreSyncInterval)
+	}
+	if defaultStore.TTLRefreshThreshold() != config.DefaultKVStoreTTLRefreshThreshold {
+		t.Fatalf("default TTLRefreshThreshold() = %v, want %v", defaultStore.TTLRefreshThreshold(), config.DefaultKVStoreTTLRefreshThreshold)
+	}
+	if !defaultStore.db.NoSync || !defaultStore.db.NoFreelistSync {
+		t.Fatalf("default bbolt options = NoSync:%v NoFreelistSync:%v, want both true", defaultStore.db.NoSync, defaultStore.db.NoFreelistSync)
+	}
+
+	// Explicit sync mode + threshold 0 opts back into strict per-write fsync and unthrottled TTL refreshes.
+	dbPath := filepath.Join(t.TempDir(), "explicit-sync.db")
+	store, errOpen := OpenBoltStore(
+		dbPath,
+		WithNowFunc(currentNow),
+		WithSweepInterval(0),
+		WithSyncMode(config.KVStoreSyncModeSync),
+		WithTTLRefreshThreshold(0),
+	)
 	if errOpen != nil {
-		t.Fatalf("OpenBoltStore() error = %v", errOpen)
+		t.Fatalf("OpenBoltStore(sync) error = %v", errOpen)
 	}
 	t.Cleanup(func() {
 		_ = store.Close()
@@ -791,7 +821,7 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 		t.Fatalf("TTLRefreshThreshold() = %v, want 0", store.TTLRefreshThreshold())
 	}
 	if store.db.NoSync || store.db.NoFreelistSync {
-		t.Fatalf("default bbolt options = NoSync:%v NoFreelistSync:%v, want both false", store.db.NoSync, store.db.NoFreelistSync)
+		t.Fatalf("explicit sync bbolt options = NoSync:%v NoFreelistSync:%v, want both false", store.db.NoSync, store.db.NoFreelistSync)
 	}
 
 	ctx := context.Background()
@@ -802,12 +832,22 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 	now = now.Add(10 * time.Second)
 	clockMu.Unlock()
 
-	// With default threshold 0, KVExpire and same-value CAS always refresh TTL.
+	// With explicit threshold 0, KVExpire, same-value KVSet, and same-value CAS always refresh TTL.
 	if ok, errExp := store.KVExpire(ctx, "sig", 100*time.Second); errExp != nil || !ok {
 		t.Fatalf("KVExpire() = %v, %v; want true, nil", ok, errExp)
 	}
 	if ttl, found, errTTL := store.KVTTL(ctx, "sig"); errTTL != nil || !found || ttl != 100*time.Second {
-		t.Fatalf("KVTTL() after default KVExpire = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
+		t.Fatalf("KVTTL() after KVExpire = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
+	}
+
+	clockMu.Lock()
+	now = now.Add(10 * time.Second)
+	clockMu.Unlock()
+	if written, errSetSame := store.KVSet(ctx, "sig", []byte("owner"), KVSetOptions{EX: 100 * time.Second}); errSetSame != nil || !written {
+		t.Fatalf("KVSet(same) = %v, %v; want true, nil", written, errSetSame)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "sig"); errTTL != nil || !found || ttl != 100*time.Second {
+		t.Fatalf("KVTTL() after same-value KVSet = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
 	}
 
 	clockMu.Lock()
@@ -817,7 +857,7 @@ func TestBoltStore_DefaultSyncBehaviorUnchanged(t *testing.T) {
 		t.Fatalf("KVCompareAndSwap() = %v, %v; want true, nil", swapped, errCAS)
 	}
 	if ttl, found, errTTL := store.KVTTL(ctx, "sig"); errTTL != nil || !found || ttl != 100*time.Second {
-		t.Fatalf("KVTTL() after default CAS = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
+		t.Fatalf("KVTTL() after CAS = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
 	}
 }
 
@@ -926,8 +966,8 @@ func TestBoltStore_PeriodicSyncModeAndCloseFlush(t *testing.T) {
 		t.Fatalf("syncCalls after Close = %d, want 4", got)
 	}
 
-	// Reopen in default strict sync mode (NoFreelistSync=false) and verify all persisted data survives.
-	reopened, errReopen := OpenBoltStore(dbPath, WithSweepInterval(0))
+	// Reopen in strict sync mode (NoFreelistSync=false) and verify all persisted data survives.
+	reopened, errReopen := OpenBoltStore(dbPath, WithSweepInterval(0), WithSyncMode(config.KVStoreSyncModeSync))
 	if errReopen != nil {
 		t.Fatalf("reopen in sync mode error = %v", errReopen)
 	}
@@ -1242,5 +1282,656 @@ func TestBoltStore_TTLRefreshThresholdSkipsRedundantWrites(t *testing.T) {
 	}
 	if _, errOverflowCAS := store.KVCompareAndSwap(ctx, "k-cas", []byte("owner-a"), true, []byte("owner-a"), time.Duration(math.MaxInt64)); errOverflowCAS == nil {
 		t.Fatal("KVCompareAndSwap(MaxInt64) with threshold = nil, want overflow error")
+	}
+}
+
+func currentBoltTxID(t *testing.T, store *BoltStore) int {
+	t.Helper()
+	var txid int
+	if errView := store.db.View(func(tx *bbolt.Tx) error {
+		txid = tx.ID()
+		return nil
+	}); errView != nil {
+		t.Fatalf("db.View(tx.ID) error = %v", errView)
+	}
+	return txid
+}
+
+func TestBoltStore_CorruptDBQuarantineAndRecovery(t *testing.T) {
+	t.Run("garbage_bytes_and_backup_pruning", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "kv.db")
+		unrelatedPath := filepath.Join(dir, "kv.db.keep")
+		if errWrite := os.WriteFile(unrelatedPath, []byte("keep-me"), 0o600); errWrite != nil {
+			t.Fatalf("write unrelated file error = %v", errWrite)
+		}
+		symlinkTarget := filepath.Join(dir, "symlink-target.bin")
+		if errWrite := os.WriteFile(symlinkTarget, []byte("target"), 0o600); errWrite != nil {
+			t.Fatalf("write symlink target error = %v", errWrite)
+		}
+		corruptSymlink := filepath.Join(dir, "kv.db.corrupt.20200101T000000Z")
+		if errLink := os.Symlink(symlinkTarget, corruptSymlink); errLink != nil {
+			t.Skipf("symlink creation unavailable: %v", errLink)
+		}
+
+		// Corrupt and reopen 4 times with advancing clock; at most 2 newest regular backups survive.
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		for i := 0; i < 4; i++ {
+			ts := baseTime.Add(time.Duration(i) * time.Minute)
+			if errCorrupt := os.WriteFile(dbPath, []byte(fmt.Sprintf("not-a-valid-bolt-file-%d", i)), 0o644); errCorrupt != nil {
+				t.Fatalf("write corrupt db #%d error = %v", i, errCorrupt)
+			}
+			store, errOpen := OpenBoltStore(dbPath, WithSweepInterval(0), WithNowFunc(func() time.Time { return ts }))
+			if errOpen != nil {
+				t.Fatalf("OpenBoltStore(corrupt #%d) error = %v", i, errOpen)
+			}
+			if ok, errSet := store.KVSet(context.Background(), "recovered", []byte("yes"), KVSetOptions{}); errSet != nil || !ok {
+				_ = store.Close()
+				t.Fatalf("KVSet after recovery #%d = %v, %v", i, ok, errSet)
+			}
+			if errClose := store.Close(); errClose != nil {
+				t.Fatalf("Close after recovery #%d error = %v", i, errClose)
+			}
+		}
+
+		matches, errGlob := filepath.Glob(dbPath + ".corrupt.*")
+		if errGlob != nil {
+			t.Fatalf("Glob error = %v", errGlob)
+		}
+		var regularBackups []string
+		var symlinkSurvived bool
+		for _, m := range matches {
+			fi, errLstat := os.Lstat(m)
+			if errLstat != nil {
+				t.Fatalf("Lstat(%s) error = %v", m, errLstat)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if m == corruptSymlink {
+					symlinkSurvived = true
+				}
+				continue
+			}
+			if fi.Mode().IsRegular() {
+				regularBackups = append(regularBackups, filepath.Base(m))
+				if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+					t.Fatalf("quarantined backup %s perm = %o, want 0600", m, fi.Mode().Perm())
+				}
+			}
+		}
+		if len(regularBackups) != maxCorruptBackups {
+			t.Fatalf("regular corrupt backups = %v (count %d), want %d", regularBackups, len(regularBackups), maxCorruptBackups)
+		}
+		if !symlinkSurvived {
+			t.Fatalf("corrupt-named symlink %s was unexpectedly removed", corruptSymlink)
+		}
+		if _, errStat := os.Stat(unrelatedPath); errStat != nil {
+			t.Fatalf("unrelated file %s disappeared: %v", unrelatedPath, errStat)
+		}
+	})
+
+	t.Run("truncated_small_and_midsize", func(t *testing.T) {
+		for _, truncSize := range []int64{17, 4096} {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, fmt.Sprintf("trunc-%d.db", truncSize))
+			seed, errSeed := OpenBoltStore(dbPath, WithSweepInterval(0), WithSyncMode(config.KVStoreSyncModeSync))
+			if errSeed != nil {
+				t.Fatalf("seed OpenBoltStore error = %v", errSeed)
+			}
+			if _, errSet := seed.KVSet(context.Background(), "k", []byte("v"), KVSetOptions{}); errSet != nil {
+				_ = seed.Close()
+				t.Fatalf("seed KVSet error = %v", errSet)
+			}
+			if errClose := seed.Close(); errClose != nil {
+				t.Fatalf("seed Close error = %v", errClose)
+			}
+			if errTrunc := os.Truncate(dbPath, truncSize); errTrunc != nil {
+				t.Fatalf("os.Truncate(%d) error = %v", truncSize, errTrunc)
+			}
+			recovered, errOpen := OpenBoltStore(dbPath, WithSweepInterval(0))
+			if errOpen != nil {
+				t.Fatalf("OpenBoltStore(truncated %d) error = %v", truncSize, errOpen)
+			}
+			if _, found, errGet := recovered.KVGet(context.Background(), "k"); errGet != nil || found {
+				_ = recovered.Close()
+				t.Fatalf("expected fresh empty db after truncation %d, got found=%v err=%v", truncSize, found, errGet)
+			}
+			_ = recovered.Close()
+			backups, _ := filepath.Glob(dbPath + ".corrupt.*")
+			if len(backups) != 1 {
+				t.Fatalf("truncated(%d) backups = %v, want 1", truncSize, backups)
+			}
+		}
+	})
+
+	t.Run("bad_checksum_on_both_meta_pages", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bad-checksum.db")
+		seed, errSeed := OpenBoltStore(dbPath, WithSweepInterval(0), WithSyncMode(config.KVStoreSyncModeSync))
+		if errSeed != nil {
+			t.Fatalf("seed OpenBoltStore error = %v", errSeed)
+		}
+		if _, errSet := seed.KVSet(context.Background(), "k", []byte("v"), KVSetOptions{}); errSet != nil {
+			_ = seed.Close()
+			t.Fatalf("seed KVSet error = %v", errSet)
+		}
+		if errClose := seed.Close(); errClose != nil {
+			t.Fatalf("seed Close error = %v", errClose)
+		}
+
+		raw, errRead := os.ReadFile(dbPath)
+		if errRead != nil {
+			t.Fatalf("ReadFile error = %v", errRead)
+		}
+		// Page header is 16 bytes; meta struct layout: magic(4) version(4) pageSize(4) flags(4) root(16) freelist(8) pgid(8) txid(8) checksum(8).
+		pageSize := int(binary.LittleEndian.Uint32(raw[24:28]))
+		if pageSize <= 0 || len(raw) < pageSize*2 {
+			t.Fatalf("unexpected bbolt file layout: pageSize=%d len=%d", pageSize, len(raw))
+		}
+		// Flip checksum bits in both page 0 and page 1 while keeping magic/version valid.
+		raw[72] ^= 0xff
+		raw[pageSize+72] ^= 0xff
+		if errWrite := os.WriteFile(dbPath, raw, 0o600); errWrite != nil {
+			t.Fatalf("WriteFile(corrupted checksum) error = %v", errWrite)
+		}
+
+		// Confirm raw bbolt.Open reports ErrChecksum before OpenBoltStore recovers it.
+		if probeDB, errProbe := bbolt.Open(dbPath, 0o600, &bbolt.Options{Timeout: time.Second}); errProbe == nil {
+			_ = probeDB.Close()
+			t.Fatal("expected raw bbolt.Open on corrupted checksum file to fail")
+		} else if !errors.Is(errProbe, bbolterrors.ErrChecksum) {
+			t.Fatalf("raw bbolt.Open error = %v, want ErrChecksum", errProbe)
+		}
+
+		recovered, errOpen := OpenBoltStore(dbPath, WithSweepInterval(0))
+		if errOpen != nil {
+			t.Fatalf("OpenBoltStore(bad checksum) error = %v", errOpen)
+		}
+		defer func() { _ = recovered.Close() }()
+		if ok, errSet := recovered.KVSet(context.Background(), "fresh", []byte("ok"), KVSetOptions{}); errSet != nil || !ok {
+			t.Fatalf("KVSet after checksum recovery = %v, %v", ok, errSet)
+		}
+		backups, _ := filepath.Glob(dbPath + ".corrupt.*")
+		if len(backups) != 1 {
+			t.Fatalf("checksum recovery backups = %v, want 1", backups)
+		}
+	})
+
+	t.Run("symlink_refused", func(t *testing.T) {
+		dir := t.TempDir()
+		targetPath := filepath.Join(dir, "real-corrupt.db")
+		linkPath := filepath.Join(dir, "kv-link.db")
+		if errWrite := os.WriteFile(targetPath, []byte("corrupt-data"), 0o600); errWrite != nil {
+			t.Fatalf("write target error = %v", errWrite)
+		}
+		if errLink := os.Symlink(targetPath, linkPath); errLink != nil {
+			t.Skipf("symlink creation unavailable: %v", errLink)
+		}
+		if store, errOpen := OpenBoltStore(linkPath, WithSweepInterval(0)); errOpen == nil {
+			_ = store.Close()
+			t.Fatal("OpenBoltStore(corrupt symlink) succeeded, want error")
+		}
+		// Symlink and target must both remain untouched and no corrupt backup created.
+		if fi, errLstat := os.Lstat(linkPath); errLstat != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink %s was altered: info=%v err=%v", linkPath, fi, errLstat)
+		}
+		if backups, _ := filepath.Glob(linkPath + ".corrupt.*"); len(backups) != 0 {
+			t.Fatalf("unexpected backups created for symlink: %v", backups)
+		}
+	})
+
+	t.Run("lock_timeout_not_quarantined", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "locked.db")
+		holder, errHold := OpenBoltStore(dbPath, WithSweepInterval(0))
+		if errHold != nil {
+			t.Fatalf("holder OpenBoltStore error = %v", errHold)
+		}
+		defer func() { _ = holder.Close() }()
+
+		contender, errContend := OpenBoltStore(dbPath, WithSweepInterval(0), func(s *BoltStore) {
+			s.openTimeout = 100 * time.Millisecond
+		})
+		if errContend == nil {
+			_ = contender.Close()
+			t.Fatal("contender OpenBoltStore succeeded while locked, want ErrTimeout")
+		}
+		if !errors.Is(errContend, bbolterrors.ErrTimeout) {
+			t.Fatalf("contender error = %v, want ErrTimeout", errContend)
+		}
+		if backups, _ := filepath.Glob(dbPath + ".corrupt.*"); len(backups) != 0 {
+			t.Fatalf("lock timeout must NEVER quarantine db; found backups: %v", backups)
+		}
+	})
+
+	t.Run("permission_denied_not_quarantined", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX non-root permission test only")
+		}
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "noperm.db")
+		if errWrite := os.WriteFile(dbPath, []byte("unreadable-not-bolt"), 0o000); errWrite != nil {
+			t.Fatalf("write noperm file error = %v", errWrite)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+		store, errOpen := OpenBoltStore(dbPath, WithSweepInterval(0))
+		if errOpen == nil {
+			_ = store.Close()
+			t.Fatal("OpenBoltStore(0000 file) succeeded, want permission error")
+		}
+		if !errors.Is(errOpen, os.ErrPermission) {
+			t.Fatalf("OpenBoltStore(0000 file) error = %v, want os.ErrPermission", errOpen)
+		}
+		if backups, _ := filepath.Glob(dbPath + ".corrupt.*"); len(backups) != 0 {
+			t.Fatalf("permission error must NEVER quarantine db; found backups: %v", backups)
+		}
+	})
+}
+
+func TestBoltStore_KVSetSameValueTTLRefreshThrottling(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	var clockMu sync.RWMutex
+	currentNow := func() time.Time {
+		clockMu.RLock()
+		defer clockMu.RUnlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "kvset-throttle.db")
+	var updateCalls atomic.Int32
+	store, errOpen := OpenBoltStore(
+		dbPath,
+		WithNowFunc(currentNow),
+		WithSweepInterval(0),
+		WithSyncMode(config.KVStoreSyncModeSync),
+		WithTTLRefreshThreshold(0.5),
+	)
+	if errOpen != nil {
+		t.Fatalf("OpenBoltStore error = %v", errOpen)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	origRunUpdate := store.runUpdate
+	store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+		updateCalls.Add(1)
+		return origRunUpdate(fn)
+	}
+
+	ctx := context.Background()
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val"), KVSetOptions{EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("initial KVSet = %v, %v", ok, errSet)
+	}
+	if ok, errSet := store.KVSet(ctx, "perm-k", []byte("perm-val"), KVSetOptions{}); errSet != nil || !ok {
+		t.Fatalf("initial permanent KVSet = %v, %v", ok, errSet)
+	}
+	updateCalls.Store(0)
+	txBefore := currentBoltTxID(t, store)
+
+	// Remaining 60s >= 50s threshold, byte-identical value -> ZERO db.Update and ZERO txid delta.
+	advanceClock(40 * time.Second)
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val"), KVSetOptions{EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("same-value KVSet(60s remaining) = %v, %v; want true, nil", ok, errSet)
+	}
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val"), KVSetOptions{XX: true, EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("same-value KVSet(XX, 60s remaining) = %v, %v; want true, nil", ok, errSet)
+	}
+	if got := updateCalls.Load(); got != 0 {
+		t.Fatalf("updateCalls on throttled same-value KVSet = %d, want 0", got)
+	}
+	if gotTx := currentBoltTxID(t, store); gotTx != txBefore {
+		t.Fatalf("txid after throttled same-value KVSet = %d, want %d", gotTx, txBefore)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "sig-k"); errTTL != nil || !found || ttl != 60*time.Second {
+		t.Fatalf("KVTTL(sig-k) = %v, %v, %v; want 60s, true, nil", ttl, found, errTTL)
+	}
+
+	// Remaining 49s < 50s threshold -> writes and refreshes TTL back to 100s.
+	advanceClock(11 * time.Second)
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val"), KVSetOptions{EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("same-value KVSet(49s remaining) = %v, %v; want true, nil", ok, errSet)
+	}
+	if got := updateCalls.Load(); got != 1 {
+		t.Fatalf("updateCalls after dropping below 50%% = %d, want 1", got)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "sig-k"); errTTL != nil || !found || ttl != 100*time.Second {
+		t.Fatalf("KVTTL(sig-k) after refresh = %v, %v, %v; want 100s, true, nil", ttl, found, errTTL)
+	}
+
+	// Different value always writes even when remaining TTL is 100%.
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val-2"), KVSetOptions{EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("changed-value KVSet = %v, %v; want true, nil", ok, errSet)
+	}
+	if got, found, errGet := store.KVGet(ctx, "sig-k"); errGet != nil || !found || string(got) != "sig-val-2" {
+		t.Fatalf("KVGet(sig-k) = %q, %v, %v; want sig-val-2", got, found, errGet)
+	}
+
+	// Shortening TTL on same value must write.
+	if ok, errSet := store.KVSet(ctx, "sig-k", []byte("sig-val-2"), KVSetOptions{EX: 20 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("shorten-TTL KVSet = %v, %v; want true, nil", ok, errSet)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "sig-k"); errTTL != nil || !found || ttl != 20*time.Second {
+		t.Fatalf("KVTTL(sig-k) after shorten = %v, %v, %v; want 20s", ttl, found, errTTL)
+	}
+
+	// Adding TTL to permanent key with same value must write.
+	if ok, errSet := store.KVSet(ctx, "perm-k", []byte("perm-val"), KVSetOptions{EX: 60 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("permanent->TTL KVSet = %v, %v; want true, nil", ok, errSet)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "perm-k"); errTTL != nil || !found || ttl != 60*time.Second {
+		t.Fatalf("KVTTL(perm-k) = %v, %v, %v; want 60s", ttl, found, errTTL)
+	}
+
+	// Removing TTL (EX: 0) with same value must write.
+	if ok, errSet := store.KVSet(ctx, "perm-k", []byte("perm-val"), KVSetOptions{}); errSet != nil || !ok {
+		t.Fatalf("TTL->permanent KVSet = %v, %v; want true, nil", ok, errSet)
+	}
+	if ttl, found, errTTL := store.KVTTL(ctx, "perm-k"); errTTL != nil || !found || ttl != 0 {
+		t.Fatalf("KVTTL(perm-k) after persist = %v, %v, %v; want 0, true, nil", ttl, found, errTTL)
+	}
+
+	// TOCTOU protection: if another writer inserts identical key+value between s.view and s.update,
+	// s.update rolls back with errNoMutation and leaves txid unchanged.
+	var injectedOnce sync.Once
+	var txAfterInject int
+	store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+		injectedOnce.Do(func() {
+			if errSeed := store.db.Update(func(tx *bbolt.Tx) error {
+				exp, errExp := computeExpiresAtUnixNano(currentNow(), 100*time.Second)
+				if errExp != nil {
+					return errExp
+				}
+				return tx.Bucket(boltKVBucket).Put([]byte("toctou-k"), encodeEnvelope([]byte("same"), exp))
+			}); errSeed != nil {
+				t.Errorf("concurrent seed error = %v", errSeed)
+			}
+			txAfterInject = currentBoltTxID(t, store)
+		})
+		return origRunUpdate(fn)
+	}
+	if ok, errSet := store.KVSet(ctx, "toctou-k", []byte("same"), KVSetOptions{EX: 100 * time.Second}); errSet != nil || !ok {
+		t.Fatalf("TOCTOU KVSet = %v, %v; want true, nil", ok, errSet)
+	}
+	if gotTx := currentBoltTxID(t, store); gotTx != txAfterInject {
+		t.Fatalf("TOCTOU same-value KVSet incremented txid from %d to %d, want rollback (no commit)", txAfterInject, gotTx)
+	}
+}
+
+func TestBoltStore_NoOpOperationsZeroTxIDAcrossAllSyncModes(t *testing.T) {
+	modes := []string{
+		config.KVStoreSyncModeSync,
+		config.KVStoreSyncModeBatch,
+		config.KVStoreSyncModePeriodic,
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			now := time.Unix(1700000000, 0).UTC()
+			var clockMu sync.RWMutex
+			currentNow := func() time.Time {
+				clockMu.RLock()
+				defer clockMu.RUnlock()
+				return now
+			}
+
+			dbPath := filepath.Join(t.TempDir(), "noop-"+mode+".db")
+			var updateCalls atomic.Int32
+			var syncCalls atomic.Int32
+			store, errOpen := OpenBoltStore(
+				dbPath,
+				WithNowFunc(currentNow),
+				WithSweepInterval(0),
+				WithSyncMode(mode),
+				WithSyncInterval(time.Hour),
+				WithTTLRefreshThreshold(0),
+				func(s *BoltStore) {
+					s.runSync = func() error {
+						syncCalls.Add(1)
+						return s.db.Sync()
+					}
+				},
+			)
+			if errOpen != nil {
+				t.Fatalf("OpenBoltStore(%s) error = %v", mode, errOpen)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+
+			ctx := context.Background()
+			if ok, errSet := store.KVSet(ctx, "existing", []byte("v1"), KVSetOptions{EX: 60 * time.Second}); errSet != nil || !ok {
+				t.Fatalf("seed KVSet = %v, %v", ok, errSet)
+			}
+			if mode == config.KVStoreSyncModePeriodic {
+				if errFlush := store.syncIfDirty(); errFlush != nil {
+					t.Fatalf("syncIfDirty() error = %v", errFlush)
+				}
+			}
+
+			origRunUpdate := store.runUpdate
+			store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+				updateCalls.Add(1)
+				return origRunUpdate(fn)
+			}
+			txBefore := currentBoltTxID(t, store)
+			syncBefore := syncCalls.Load()
+
+			// 1. KVSet(NX) hit on existing unexpired key
+			if ok, err := store.KVSet(ctx, "existing", []byte("v2"), KVSetOptions{NX: true, EX: 60 * time.Second}); err != nil || ok {
+				t.Fatalf("KVSet(NX existing) = %v, %v; want false, nil", ok, err)
+			}
+			// 2. KVSet(XX) miss on missing key
+			if ok, err := store.KVSet(ctx, "missing-xx", []byte("v2"), KVSetOptions{XX: true, EX: 60 * time.Second}); err != nil || ok {
+				t.Fatalf("KVSet(XX missing) = %v, %v; want false, nil", ok, err)
+			}
+			// 3. KVCompareAndSwap mismatches (missing when expectedExists=true, existing when expectedExists=false, wrong value)
+			if ok, err := store.KVCompareAndSwap(ctx, "missing-cas", []byte("x"), true, []byte("y"), time.Minute); err != nil || ok {
+				t.Fatalf("KVCompareAndSwap(missing, expectedExists=true) = %v, %v; want false, nil", ok, err)
+			}
+			if ok, err := store.KVCompareAndSwap(ctx, "existing", nil, false, []byte("y"), time.Minute); err != nil || ok {
+				t.Fatalf("KVCompareAndSwap(existing, expectedExists=false) = %v, %v; want false, nil", ok, err)
+			}
+			if ok, err := store.KVCompareAndSwap(ctx, "existing", []byte("wrong"), true, []byte("y"), time.Minute); err != nil || ok {
+				t.Fatalf("KVCompareAndSwap(wrong value) = %v, %v; want false, nil", ok, err)
+			}
+			// 4. KVDel missing keys and blank keys
+			if n, err := store.KVDel(ctx, "missing-1", "   ", "missing-2"); err != nil || n != 0 {
+				t.Fatalf("KVDel(missing) = %d, %v; want 0, nil", n, err)
+			}
+			// 5. KVExpire missing key
+			if ok, err := store.KVExpire(ctx, "missing-exp", time.Minute); err != nil || ok {
+				t.Fatalf("KVExpire(missing) = %v, %v; want false, nil", ok, err)
+			}
+
+			if gotUpdates := updateCalls.Load(); gotUpdates != 0 {
+				t.Fatalf("[%s] updateCalls after no-ops = %d, want 0", mode, gotUpdates)
+			}
+			if gotTx := currentBoltTxID(t, store); gotTx != txBefore {
+				t.Fatalf("[%s] txid after no-ops = %d, want %d", mode, gotTx, txBefore)
+			}
+			if gotSync := syncCalls.Load(); gotSync != syncBefore {
+				t.Fatalf("[%s] syncCalls after no-ops = %d, want %d", mode, gotSync, syncBefore)
+			}
+			if store.dirty.Load() {
+				t.Fatalf("[%s] dirty = true after no-ops, want false", mode)
+			}
+
+			// 6. TOCTOU no-op inside s.update (key concurrently deleted between view and update) must also
+			// roll back with zero txid increment in sync and periodic modes.
+			if mode != config.KVStoreSyncModeBatch {
+				store.runUpdate = origRunUpdate
+				if _, errSet := store.KVSet(ctx, "race-del", []byte("tmp"), KVSetOptions{EX: 5 * time.Second}); errSet != nil {
+					t.Fatalf("seed race-del error = %v", errSet)
+				}
+				var txAfterConcurrentDel int
+				var once sync.Once
+				store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+					once.Do(func() {
+						_ = store.db.Update(func(tx *bbolt.Tx) error {
+							return tx.Bucket(boltKVBucket).Delete([]byte("race-del"))
+						})
+						txAfterConcurrentDel = currentBoltTxID(t, store)
+					})
+					return origRunUpdate(fn)
+				}
+				if n, errDel := store.KVDel(ctx, "race-del"); errDel != nil || n != 0 {
+					t.Fatalf("[%s] TOCTOU KVDel = %d, %v; want 0, nil", mode, n, errDel)
+				}
+				if gotTx := currentBoltTxID(t, store); gotTx != txAfterConcurrentDel {
+					t.Fatalf("[%s] TOCTOU KVDel incremented txid from %d to %d", mode, txAfterConcurrentDel, gotTx)
+				}
+
+				// 7. Empty sweepExpired (key refreshed before sweep delete tx) rolls back with zero txid increment.
+				store.runUpdate = origRunUpdate
+				if _, errSet := store.KVSet(ctx, "sweep-race", []byte("v"), KVSetOptions{EX: 5 * time.Second}); errSet != nil {
+					t.Fatalf("seed sweep-race error = %v", errSet)
+				}
+				clockMu.Lock()
+				now = now.Add(10 * time.Second)
+				clockMu.Unlock()
+				var txAfterRefresh int
+				store.beforeSweepDelete = func(_ [][]byte) {
+					_, _ = store.KVSet(ctx, "sweep-race", []byte("refreshed"), KVSetOptions{EX: 60 * time.Second})
+					txAfterRefresh = currentBoltTxID(t, store)
+				}
+				if errSweep := store.sweepExpired(); errSweep != nil {
+					t.Fatalf("[%s] sweepExpired() error = %v", mode, errSweep)
+				}
+				store.beforeSweepDelete = nil
+				if gotTx := currentBoltTxID(t, store); gotTx != txAfterRefresh {
+					t.Fatalf("[%s] empty sweepExpired incremented txid from %d to %d", mode, txAfterRefresh, gotTx)
+				}
+			}
+		})
+	}
+}
+
+func TestBoltStore_AntigravityWorkloadWriteAmplificationComparison(t *testing.T) {
+	// Simulates 200 multi-signature Antigravity turns over a 168h TTL:
+	// - 10 cached thought signatures initially written (KVSet) + ownership leases (KVSetNX)
+	// - 200 turns where each turn touches 5 existing signatures (KVExpire + same-value KVSet + same-value CAS lease renewal + duplicate KVSetNX)
+	//   plus 1 fresh signature write every 10 turns.
+	runWorkload := func(t *testing.T, mode string, threshold float64) (txidDelta int, fsyncs int32) {
+		t.Helper()
+		now := time.Unix(1700000000, 0).UTC()
+		var clockMu sync.RWMutex
+		currentNow := func() time.Time {
+			clockMu.RLock()
+			defer clockMu.RUnlock()
+			return now
+		}
+
+		dbPath := filepath.Join(t.TempDir(), fmt.Sprintf("workload-%s-%.2f.db", mode, threshold))
+		var periodicSyncCalls atomic.Int32
+		var syncCommits atomic.Int32
+		store, errOpen := OpenBoltStore(
+			dbPath,
+			WithNowFunc(currentNow),
+			WithSweepInterval(0),
+			WithSyncMode(mode),
+			WithSyncInterval(5*time.Second),
+			WithTTLRefreshThreshold(threshold),
+			func(s *BoltStore) {
+				s.syncTickCh = make(chan time.Time)
+				s.runSync = func() error {
+					periodicSyncCalls.Add(1)
+					return s.db.Sync()
+				}
+			},
+		)
+		if errOpen != nil {
+			t.Fatalf("OpenBoltStore(%s, %v) error = %v", mode, threshold, errOpen)
+		}
+		if mode == config.KVStoreSyncModeSync {
+			origUpdate := store.runUpdate
+			store.runUpdate = func(fn func(*bbolt.Tx) error) error {
+				txBefore := currentBoltTxID(t, store)
+				errUpd := origUpdate(fn)
+				if errUpd == nil && currentBoltTxID(t, store) > txBefore {
+					syncCommits.Add(1)
+				}
+				return errUpd
+			}
+		}
+
+		ctx := context.Background()
+		const sigTTL = 168 * time.Hour
+		const seedCount = 10
+		for i := 0; i < seedCount; i++ {
+			sigKey := fmt.Sprintf("cpa:sig:%d", i)
+			leaseKey := fmt.Sprintf("cpa:lease:%d", i)
+			if _, err := store.KVSet(ctx, sigKey, []byte("sig-payload-bytes"), KVSetOptions{EX: sigTTL}); err != nil {
+				t.Fatalf("seed KVSet error = %v", err)
+			}
+			if _, err := store.KVSetNX(ctx, leaseKey, []byte("acct-1"), sigTTL); err != nil {
+				t.Fatalf("seed KVSetNX error = %v", err)
+			}
+		}
+		if mode == config.KVStoreSyncModePeriodic {
+			if err := store.syncIfDirty(); err != nil {
+				t.Fatalf("seed syncIfDirty error = %v", err)
+			}
+		}
+		txStart := currentBoltTxID(t, store)
+		periodicStart := periodicSyncCalls.Load()
+		syncCommits.Store(0)
+
+		const turns = 200
+		for turn := 0; turn < turns; turn++ {
+			clockMu.Lock()
+			now = now.Add(2 * time.Second)
+			clockMu.Unlock()
+			for s := 0; s < 5; s++ {
+				idx := (turn + s) % seedCount
+				sigKey := fmt.Sprintf("cpa:sig:%d", idx)
+				leaseKey := fmt.Sprintf("cpa:lease:%d", idx)
+				if _, err := store.KVExpire(ctx, sigKey, sigTTL); err != nil {
+					t.Fatalf("KVExpire error = %v", err)
+				}
+				if _, err := store.KVSet(ctx, sigKey, []byte("sig-payload-bytes"), KVSetOptions{EX: sigTTL}); err != nil {
+					t.Fatalf("KVSet(same) error = %v", err)
+				}
+				if _, err := store.KVCompareAndSwap(ctx, leaseKey, []byte("acct-1"), true, []byte("acct-1"), sigTTL); err != nil {
+					t.Fatalf("KVCompareAndSwap(same) error = %v", err)
+				}
+				if _, err := store.KVSetNX(ctx, leaseKey, []byte("acct-1"), sigTTL); err != nil {
+					t.Fatalf("KVSetNX(dup) error = %v", err)
+				}
+			}
+			if turn%10 == 0 {
+				newKey := fmt.Sprintf("cpa:sig:new:%d", turn)
+				if _, err := store.KVSet(ctx, newKey, []byte("fresh-sig"), KVSetOptions{EX: sigTTL}); err != nil {
+					t.Fatalf("KVSet(new) error = %v", err)
+				}
+			}
+			// Simulate periodic 5s ticker firing every 3 turns (~6s simulated elapsed).
+			if mode == config.KVStoreSyncModePeriodic && turn%3 == 2 {
+				if err := store.syncIfDirty(); err != nil {
+					t.Fatalf("periodic syncIfDirty error = %v", err)
+				}
+			}
+		}
+
+		txDelta := currentBoltTxID(t, store) - txStart
+		if errClose := store.Close(); errClose != nil {
+			t.Fatalf("Close() error = %v", errClose)
+		}
+		if mode == config.KVStoreSyncModeSync {
+			return txDelta, syncCommits.Load()
+		}
+		return txDelta, periodicSyncCalls.Load() - periodicStart
+	}
+
+	oldTxDelta, oldFsyncs := runWorkload(t, config.KVStoreSyncModeSync, 0)
+	newTxDelta, newFsyncs := runWorkload(t, config.KVStoreSyncModePeriodic, config.DefaultKVStoreTTLRefreshThreshold)
+
+	t.Logf("200-turn multi-sig Antigravity workload: OLD(sync, threshold=0) txid_delta=%d fsyncs=%d | NEW(periodic/5s, threshold=0.5) txid_delta=%d fsyncs=%d",
+		oldTxDelta, oldFsyncs, newTxDelta, newFsyncs)
+
+	if newTxDelta >= oldTxDelta/50 {
+		t.Fatalf("expected >=50x txid reduction: old=%d new=%d", oldTxDelta, newTxDelta)
+	}
+	if newFsyncs >= oldFsyncs/50 {
+		t.Fatalf("expected >=50x fsync reduction: old=%d new=%d", oldFsyncs, newFsyncs)
 	}
 }

@@ -578,11 +578,11 @@ type DiscoveryInterfacesConfig struct {
 }
 
 const (
-	// KVStoreSyncModeSync commits every local bbolt write with its own fsync'd db.Update (default).
+	// KVStoreSyncModeSync commits every local bbolt write with its own fsync'd db.Update.
 	KVStoreSyncModeSync = "sync"
 	// KVStoreSyncModeBatch coalesces concurrent local bbolt writes via fsync'd db.Batch.
 	KVStoreSyncModeBatch = "batch"
-	// KVStoreSyncModePeriodic opens local bbolt with NoSync/NoFreelistSync and flushes dirty writes via db.Sync on an interval and on shutdown.
+	// KVStoreSyncModePeriodic opens local bbolt with NoSync/NoFreelistSync and flushes dirty writes via db.Sync on an interval and on shutdown (default).
 	KVStoreSyncModePeriodic = "periodic"
 )
 
@@ -604,9 +604,9 @@ type KVStoreConfig struct {
 	ThoughtSignatureTTL string `yaml:"thought-signature-ttl,omitempty" json:"thought-signature-ttl,omitempty"`
 
 	// SyncMode controls how local bbolt write transactions synchronize to disk:
-	// "sync" (default: per-transaction db.Update with fsync),
-	// "batch" (coalesce concurrent writes via db.Batch with fsync), or
-	// "periodic" (NoSync + NoFreelistSync with periodic dirty db.Sync and sync on shutdown).
+	// "periodic" (default: NoSync + NoFreelistSync with periodic dirty db.Sync and sync on shutdown),
+	// "sync" (per-transaction db.Update with fsync), or
+	// "batch" (coalesce concurrent writes via db.Batch with fsync).
 	SyncMode string `yaml:"sync-mode,omitempty" json:"sync-mode,omitempty"`
 
 	// SyncInterval controls how frequently dirty writes are synced to disk when
@@ -615,9 +615,9 @@ type KVStoreConfig struct {
 
 	// TTLRefreshThreshold skips redundant sliding-TTL rewrites in local bbolt
 	// while a key's remaining TTL is still at or above this fraction of the
-	// requested TTL. Range: 0 (default: disabled, refresh on every hit) or (0, 1)
-	// (e.g., 0.5 skips rewrites until remaining TTL drops below 50% of the full TTL).
-	TTLRefreshThreshold float64 `yaml:"ttl-refresh-threshold,omitempty" json:"ttl-refresh-threshold,omitempty"`
+	// requested TTL. Range: nil (default: 0.5, skip rewrites while >= 50% TTL remains),
+	// explicit 0 (disabled, refresh on every hit), or (0, 1).
+	TTLRefreshThreshold *float64 `yaml:"ttl-refresh-threshold,omitempty" json:"ttl-refresh-threshold,omitempty"`
 }
 
 func parseThoughtSignatureTTL(raw string) (time.Duration, error) {
@@ -641,7 +641,9 @@ func parseThoughtSignatureTTL(raw string) (time.Duration, error) {
 func parseKVStoreSyncMode(raw string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(raw))
 	switch normalized {
-	case "", KVStoreSyncModeSync:
+	case "":
+		return DefaultKVStoreSyncMode, nil
+	case KVStoreSyncModeSync:
 		return KVStoreSyncModeSync, nil
 	case KVStoreSyncModeBatch:
 		return KVStoreSyncModeBatch, nil
@@ -667,8 +669,11 @@ func parseKVStoreSyncInterval(raw string) (time.Duration, error) {
 	return parsed, nil
 }
 
-func validateKVStoreTTLRefreshThreshold(v float64) error {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= 1 {
+func validateKVStoreTTLRefreshThreshold(v *float64) error {
+	if v == nil {
+		return nil
+	}
+	if math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v >= 1 {
 		return fmt.Errorf("server.kv-store.ttl-refresh-threshold must be in [0, 1)")
 	}
 	return nil
@@ -702,7 +707,7 @@ func (c KVStoreConfig) EffectiveThoughtSignatureTTL() time.Duration {
 }
 
 // EffectiveSyncMode returns the normalized local KV store sync mode,
-// or DefaultKVStoreSyncMode ("sync") when empty or invalid.
+// or DefaultKVStoreSyncMode ("periodic") when empty or invalid.
 func (c KVStoreConfig) EffectiveSyncMode() string {
 	mode, errMode := parseKVStoreSyncMode(c.SyncMode)
 	if errMode != nil {
@@ -722,12 +727,16 @@ func (c KVStoreConfig) EffectiveSyncInterval() time.Duration {
 }
 
 // EffectiveTTLRefreshThreshold returns the configured sliding-TTL refresh
-// threshold in [0, 1), or 0 (disabled) when unset or invalid.
+// threshold in [0, 1), or DefaultKVStoreTTLRefreshThreshold (0.5) when unset or invalid.
+// An explicit 0 disables throttling.
 func (c KVStoreConfig) EffectiveTTLRefreshThreshold() float64 {
-	if errThreshold := validateKVStoreTTLRefreshThreshold(c.TTLRefreshThreshold); errThreshold != nil {
-		return 0
+	if c.TTLRefreshThreshold == nil {
+		return DefaultKVStoreTTLRefreshThreshold
 	}
-	return c.TTLRefreshThreshold
+	if errThreshold := validateKVStoreTTLRefreshThreshold(c.TTLRefreshThreshold); errThreshold != nil {
+		return DefaultKVStoreTTLRefreshThreshold
+	}
+	return *c.TTLRefreshThreshold
 }
 
 // EffectivePath returns the trimmed Path or DefaultKVStorePath ("kv.db") when empty.
@@ -788,10 +797,11 @@ func (cfg *Config) EffectiveKVStoreSyncInterval() time.Duration {
 }
 
 // EffectiveKVStoreTTLRefreshThreshold returns the configured sliding-TTL refresh
-// threshold in [0, 1), or 0 (disabled) when cfg is nil or unset.
+// threshold in [0, 1), or DefaultKVStoreTTLRefreshThreshold (0.5) when cfg is nil or unset.
+// An explicit 0 disables throttling.
 func (cfg *Config) EffectiveKVStoreTTLRefreshThreshold() float64 {
 	if cfg == nil {
-		return 0
+		return DefaultKVStoreTTLRefreshThreshold
 	}
 	return cfg.KVStore.EffectiveTTLRefreshThreshold()
 }
