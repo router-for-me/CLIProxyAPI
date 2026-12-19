@@ -586,6 +586,8 @@ func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byt
 	updateAggregatedResponseIfMemoryBacked(ginCtx, attempts)
 }
 
+const maxCoalescedAttemptChunkBytes = 4 << 10
+
 func appendChunkToAttempt(attempt *upstreamAttempt, data []byte, write func([]byte) bool) {
 	if attempt == nil || len(data) == 0 {
 		return
@@ -615,11 +617,22 @@ func appendChunkToAttempt(attempt *upstreamAttempt, data []byte, write func([]by
 		if attempt.prevWasSSEEvent && currentChunkIsSSEData {
 			separator = "\n"
 		}
-		if !write([]byte(separator)) {
-			return
+		if len(data) <= maxCoalescedAttemptChunkBytes {
+			combined := make([]byte, len(separator)+len(data))
+			copy(combined, separator)
+			copy(combined[len(separator):], data)
+			if !write(combined) {
+				return
+			}
+		} else {
+			if !write([]byte(separator)) {
+				return
+			}
+			if !write(data) {
+				return
+			}
 		}
-	}
-	if !write(data) {
+	} else if !write(data) {
 		return
 	}
 	attempt.bodyHasContent = true
@@ -973,7 +986,7 @@ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
 		return
 	}
 	if source, ok := apiWebsocketTimelineSource(ginCtx); ok {
-		if errAppend := source.AppendPart(data); errAppend == nil {
+		if errAppend := source.AppendEntry(data); errAppend == nil {
 			return
 		} else {
 			log.WithError(errAppend).Warn("failed to append api websocket timeline log part")
