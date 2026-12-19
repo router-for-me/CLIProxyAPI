@@ -586,15 +586,40 @@ func appendClaudeError(out [][]byte, root ojson.Result, st *interactionsToClaude
 			msg = "upstream error occurred"
 		}
 	}
-	errType := strings.TrimSpace(errNode.Get("type").String())
-	if errType == "" {
-		errType = "api_error"
-	}
+	errType := resolveInteractionsClaudeErrorType(errNode)
 	payloadDoc := ojson.NewDocString(`{"type":"error","error":{"type":"","message":""}}`)
 	_ = payloadDoc.Set("error.type", errType)
 	_ = payloadDoc.Set("error.message", msg)
 	st.Done = true
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", payloadDoc.Bytes(), 3))
+}
+
+func resolveInteractionsClaudeErrorType(errNode ojson.Result) string {
+	if errType := strings.TrimSpace(errNode.Get("type").String()); errType != "" {
+		return errType
+	}
+	switch strings.ToLower(strings.TrimSpace(errNode.Get("code").String())) {
+	case "invalid_request", "invalid_request_error", "invalid_argument", "failed_precondition", "out_of_range", "3", "9", "11", "400":
+		return "invalid_request_error"
+	case "unauthenticated", "authentication_error", "16", "401":
+		return "authentication_error"
+	case "billing_error", "402":
+		return "billing_error"
+	case "permission_denied", "permission_error", "7", "403":
+		return "permission_error"
+	case "not_found", "not_found_error", "5", "404":
+		return "not_found_error"
+	case "conflict", "conflict_error", "aborted", "already_exists", "6", "10", "409":
+		return "conflict_error"
+	case "rate_limit_exceeded", "rate_limit_error", "resource_exhausted", "too_many_requests", "8", "429":
+		return "rate_limit_error"
+	case "deadline_exceeded", "timeout", "timeout_error", "4", "504":
+		return "timeout_error"
+	case "unavailable", "overloaded", "overloaded_error", "14", "503":
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
 }
 
 func setClaudeUsageFromInteractionsDoc(doc *ojson.Doc, path string, usage ojson.Result) {
