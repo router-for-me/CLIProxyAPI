@@ -93,5 +93,5 @@ ExecStartPre=-/usr/bin/python3 %h/.local/bin/cpa-standby reconcile
 ## Clients
 
 `cpa_failover.py install` runs a local forwarder on `127.0.0.1:8317` that sends each new connection
-to the first node answering `/healthz`, then repoints Claude Code, Codex and `cli-proxy-client` at
+to the first node answering `/healthz`, then repoints Claude Code, Codex, `cli-proxy-client`, agy (`~/.gemini/.env`) and Ada's Antigravity provider at
 it. `cpa_failover.py status` shows each node's health.

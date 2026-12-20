@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Local CLIProxyAPI failover forwarder over the ranked proxy nodes (dev-box, studio-01, ally-x).
 
-Clients (Claude Code, Codex, cli-proxy-client) point at http://127.0.0.1:8317. Each new TCP
+Clients (Claude Code, Codex, cli-proxy-client, agy, Ada's Antigravity provider) point at http://127.0.0.1:8317. Each new TCP
 connection goes to the first upstream whose /healthz answers 200, in rank order, so a standby only
 carries traffic while every node above it is down. The node list can be overridden with
 ~/.config/cli-proxy-api/standby-nodes.json (same file cpa_standby.py reads). Raw TCP relay keeps streaming and WebSockets.
 
 Usage:
   cpa_failover.py run                 # run the forwarder (service entrypoint)
-  cpa_failover.py install [--verify]  # install service and repoint local clients
+  cpa_failover.py install             # install service and repoint local clients
   cpa_failover.py uninstall           # remove service and restore client base URLs
   cpa_failover.py status              # show upstream health
 """
@@ -55,6 +55,8 @@ CLIENT_FILES = [
     HOME / ".claude" / "settings.json",
     HOME / ".codex" / "config.toml",
     HOME / ".config" / "cli-proxy-client" / "config",
+    HOME / ".gemini" / ".env",  # agy / Gemini CLI GOOGLE_GEMINI_BASE_URL
+    HOME / ".t3" / "userdata" / "settings.json",  # Ada's Antigravity provider environment
 ]
 INSTALL_PATH = HOME / ".local" / "bin" / "cpa-failover"
 UNIT_PATH = HOME / ".config" / "systemd" / "user" / "cpa-failover.service"
