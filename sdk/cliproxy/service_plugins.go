@@ -130,7 +130,11 @@ func (s *Service) syncPluginRuntimeConfigForConfig(ctx context.Context, cfg *con
 		s.accessManager.SetProviders(sdkaccess.RegisteredProviders())
 	}
 	s.pluginHost.RegisterUsagePlugins()
-	sdktranslator.SetPluginHooks(s.pluginHost)
+	if cfg != nil && cfg.Plugins.Enabled && pluginhost.SupportPluginHeaderValue() == "1" {
+		sdktranslator.SetPluginHooks(s.pluginHost)
+	} else {
+		sdktranslator.SetPluginHooks(nil)
+	}
 	if s.server != nil {
 		s.server.RefreshPluginManagementRoutes()
 	}
