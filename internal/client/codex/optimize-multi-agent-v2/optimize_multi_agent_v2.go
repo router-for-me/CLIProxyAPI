@@ -222,6 +222,17 @@ func optimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, he
 		}
 	}
 	toolPaths := codexSpawnAgentToolPathsDoc(doc)
+	if len(toolPaths) == 0 {
+		// Codex can append an incremental update as an input additional_tools item
+		// that declares only send_message or followup_task. Their encrypted flag is
+		// stripped above, so that namespace still has to be renamed; otherwise the
+		// reserved collaboration schema no longer matches and upstream returns 400.
+		for _, path := range codexCollaborationMessageToolPathsDoc(doc) {
+			if strings.HasPrefix(path, "input.") {
+				toolPaths = append(toolPaths, path)
+			}
+		}
+	}
 	if len(toolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
 		return changed, false
 	}
