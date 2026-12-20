@@ -79,7 +79,7 @@ func TestDevinApplyPatchDiagnosticsControlCharacterReasons(t *testing.T) {
 		`decode apply_patch input value: invalid character 'x' in string`,
 		`decode apply_patch input value: invalid character 'secret' in string`,
 	} {
-		if got := devinPatchReasonCode(reason); got != "other" {
+		if got := applyPatchReasonCode(reason); got != "other" {
 			t.Errorf("reason %q classified as %q", reason, got)
 		}
 	}

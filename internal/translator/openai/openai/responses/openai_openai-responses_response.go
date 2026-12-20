@@ -28,6 +28,7 @@ type oaiToResponsesStateMessage struct {
 type oaiToResponsesState struct {
 	translatorcommon.ApplyPatchErrorState
 	ApplyPatchCalls map[string]*translatorcommon.ApplyPatchCallState
+	patchHandler    translatorcommon.ChatApplyPatchHandler
 	// RequestEcho holds the request fields echoed into the completed
 	// response, extracted once at stream init so the request body itself
 	// is neither retained nor re-scanned at stream end.
@@ -446,6 +447,23 @@ func buildResponsesCompletedEvent(st *oaiToResponsesState, nextSeq func() int) [
 	return emitRespEvent(eventType, completedDoc.Bytes())
 }
 
+func (st *oaiToResponsesState) isBarePatch(args string) bool {
+	return st.patchHandler != nil && strings.HasPrefix(strings.TrimLeft(args, " \t\r\n"), "*")
+}
+
+// Bare arguments have no safe incremental preview. Only an unambiguous, fully
+// terminated call may enter the same decoder as normal JSON arguments.
+func (st *oaiToResponsesState) recoverBarePatch(args string, complete bool) (string, error) {
+	if !complete {
+		return "", fmt.Errorf("incomplete bare apply_patch")
+	}
+	wrapped, ok := st.patchHandler.RecoverBare(args)
+	if !ok {
+		return "", fmt.Errorf("invalid bare apply_patch")
+	}
+	return wrapped, nil
+}
+
 // ConvertOpenAIChatCompletionsResponseToOpenAIResponses converts OpenAI Chat Completions streaming chunks
 // to OpenAI Responses SSE events (response.*).
 func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
@@ -484,6 +502,9 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 	if !st.RequestInitialized {
 		requestRoot := util.ParseGJSONBytesNoCopy(bytes.Clone(pickRequestJSON(originalRequestRawJSON, requestRawJSON)))
 		st.ToolIndex = newResponsesToolIndex(requestRoot)
+		if ctx != nil {
+			st.patchHandler, _ = ctx.Value(translatorcommon.ChatApplyPatchKey{}).(translatorcommon.ChatApplyPatchHandler)
+		}
 		st.RequestEcho = extractResponsesRequestEcho(requestRoot)
 		st.RequestInitialized = true
 	}
@@ -549,6 +570,12 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			out = append(out, emitRespEvent("response.failed", responsesToolInputFailure(st.ResponseID, nextSeq(), err)))
 		}
 	}
+	failPatch := func(key string, err error) {
+		if st.patchHandler != nil && st.ToolInputError() == nil {
+			st.patchHandler.Reject(err, st.FuncArgsBuf[key].String())
+		}
+		failToolInput(err)
+	}
 	emitToolItem := func(key string, force bool) {
 		if st.FuncItemAdded[key] {
 			return
@@ -566,7 +593,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			}
 		}
 		if st.ToolIndex.isApplyPatch(name) && st.FuncIdentityConflicts[key] {
-			failToolInput(fmt.Errorf("conflicting apply_patch call identity"))
+			failPatch(key, fmt.Errorf("conflicting apply_patch call identity"))
 			return
 		}
 		if callID == "" {
@@ -616,7 +643,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		st.FuncItemAdded[key] = true
 	}
 	emitPendingFunctionArgs := func(key string) {
-		if !st.FuncItemAdded[key] || st.ToolInputError() != nil || st.ToolIndex.isShell(st.FuncNames[key]) || st.ToolIndex.isToolSearch(st.FuncNames[key]) {
+		if st.ToolInputError() != nil || st.ToolIndex.isShell(st.FuncNames[key]) || st.ToolIndex.isToolSearch(st.FuncNames[key]) {
 			return
 		}
 		argsBuf := st.FuncArgsBuf[key]
@@ -624,12 +651,23 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			return
 		}
 		args := argsBuf.String()
+		if st.isBarePatch(args) && st.ToolIndex.isApplyPatch(st.FuncNames[key]) {
+			// A name can precede the call ID. Do not wait for more frames once
+			// the prefix cannot be completed, even if no item was emitted yet.
+			if !st.patchHandler.CanBeBarePrefix(args) {
+				failPatch(key, fmt.Errorf("invalid bare apply_patch"))
+			}
+			return
+		}
+		if !st.FuncItemAdded[key] {
+			return
+		}
 		delta := args[st.FuncArgsSent[key]:]
 		if st.FuncItemCustom[key] {
 			if patchCall := st.ApplyPatchCalls[key]; patchCall != nil {
 				patchDelta, errPushArguments := patchCall.PushArguments(delta)
 				if errPushArguments != nil {
-					failToolInput(errPushArguments)
+					failPatch(key, errPushArguments)
 				} else if patchDelta != "" {
 					out = append(out, emitRespEvent("response.custom_tool_call_input.delta", translatorcommon.ApplyPatchInputDelta(patchCall, patchDelta, nextSeq())))
 				}
@@ -790,7 +828,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		delete(st.MsgCurrentID, idx)
 	}
 
-	finalizeOpenItems := func() {
+	finalizeOpenItems := func(finishedChoice int) {
 		if st.ToolInputError() != nil {
 			return
 		}
@@ -822,6 +860,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			right := st.FuncOutputIx[keys[j]]
 			return left < right || (left == right && keys[i] < keys[j])
 		})
+		var callCounts map[string]int
 		for _, key := range keys {
 			if st.FuncItemDone[key] {
 				continue
@@ -838,7 +877,18 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			if name == "" {
 				name, _ = st.ToolIndex.singleCustomName()
 			}
-			if !st.ToolIndex.isApplyPatch(name) && st.FinishReason == "" && (!hasArgs || !ojson.Valid(b.String())) {
+			isPatch := st.ToolIndex.isApplyPatch(name)
+			barePatch := isPatch && hasArgs && st.isBarePatch(b.String())
+			if barePatch {
+				if !isDone && !strings.HasPrefix(key, fmt.Sprintf("%d:", finishedChoice)) {
+					continue
+				}
+				if st.FuncNames[key] == "" {
+					failPatch(key, fmt.Errorf("conflicting apply_patch call identity"))
+					return
+				}
+			}
+			if !isPatch && st.FinishReason == "" && (!hasArgs || !ojson.Valid(b.String())) {
 				continue
 			}
 
@@ -859,6 +909,29 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 				rawArgs = b.String()
 			}
 			args := rawArgs
+			if barePatch {
+				if !isDone && isExplicitToolFinish {
+					// Keep the item open until a real [DONE], never a synthetic EOF.
+					st.FuncArgsDone[key] = true
+					continue
+				}
+				if callCounts == nil {
+					callCounts = make(map[string]int)
+					for _, id := range st.FuncCallIDs {
+						callCounts[id]++
+					}
+				}
+				if callCounts[callID] > 1 {
+					failPatch(key, fmt.Errorf("conflicting apply_patch call identity"))
+					return
+				}
+				wrapped, errRecover := st.recoverBarePatch(args, isDone && st.FuncArgsDone[key] && ctx.Err() == nil)
+				if errRecover != nil {
+					failPatch(key, errRecover)
+					return
+				}
+				args = wrapped
+			}
 			if !hasArgs && !isIncomplete && isExplicitToolFinish {
 				args = "{}"
 			}
@@ -897,7 +970,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 				if patchCall := st.ApplyPatchCalls[key]; patchCall != nil {
 					tail, fullInput, errFinishArguments := patchCall.FinishArguments(args)
 					if errFinishArguments != nil {
-						failToolInput(errFinishArguments)
+						failPatch(key, errFinishArguments)
 						return
 					}
 					input = fullInput
@@ -950,7 +1023,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 	}
 
 	if isDone {
-		finalizeOpenItems()
+		finalizeOpenItems(-1)
 		if st.ToolInputError() != nil {
 			return out
 		}
@@ -1107,7 +1180,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						}
 						if st.ToolIndex.isApplyPatch(oldName) || st.ToolIndex.isApplyPatch(newName) {
 							if st.FuncIdentityConflicts[key] || (newName != "" && oldName != "" && newName != oldName) {
-								failToolInput(fmt.Errorf("conflicting apply_patch call identity"))
+								failPatch(key, fmt.Errorf("conflicting apply_patch call identity"))
 								return false
 							}
 						}
@@ -1120,6 +1193,10 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						}
 
 						if args := tc.Get("function.arguments"); args.Exists() && args.String() != "" {
+							if st.FuncArgsDone[key] && !st.FuncItemDone[key] {
+								failPatch(key, fmt.Errorf("apply_patch arguments received after completion"))
+								return false
+							}
 							st.FuncArgsBuf[key].WriteString(args.String())
 						}
 						emitToolItem(key, false)
@@ -1138,7 +1215,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			// can still populate response.usage.
 			if fr := choice.Get("finish_reason"); fr.Exists() && fr.String() != "" {
 				st.FinishReason = strings.Clone(fr.String())
-				finalizeOpenItems()
+				finalizeOpenItems(idx)
 				st.CompletionPending = st.canFinalizeResponse()
 			}
 
@@ -1151,11 +1228,14 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 
 // ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream builds a single Responses JSON
 // from a non-streaming OpenAI Chat Completions response.
-func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
+func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(ctx context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	requestForNamespace := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
 	toolIndex := newResponsesToolIndex(util.ParseGJSONBytesNoCopy(requestForNamespace))
 	st := &oaiToResponsesState{}
+	if ctx != nil {
+		st.patchHandler, _ = ctx.Value(translatorcommon.ChatApplyPatchKey{}).(translatorcommon.ChatApplyPatchHandler)
+	}
 	if param != nil {
 		*param = st
 	}
@@ -1257,6 +1337,44 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 		outputItems = append(outputItems, reasoningItemDoc.Bytes())
 	}
 
+	// Use the same effective identity for duplicate detection and emitted items.
+	callIDFor := func(choice, tool ojson.Result, index int64) string {
+		if callID := tool.Get("id").String(); callID != "" {
+			return callID
+		}
+		return fmt.Sprintf("call_%s_%d_%d", id, choice.Get("index").Int(), index)
+	}
+
+	// Only a bare patch needs additional whole-response checks. Do not rescan
+	// the envelope for each call, or for ordinary JSON arguments.
+	var callCounts map[string]int
+	var validEnvelope bool
+	decodePatch := func(choice ojson.Result, callID, args string) (string, error) {
+		if st.isBarePatch(args) {
+			if callCounts == nil {
+				validEnvelope = ojson.ValidBytes(rawJSON)
+				callCounts = make(map[string]int)
+				for _, c := range choiceArr {
+					for index, tool := range c.Get("message.tool_calls").Array() {
+						callCounts[callIDFor(c, tool, int64(index))]++
+					}
+				}
+			}
+			if callCounts[callID] > 1 {
+				return "", fmt.Errorf("conflicting apply_patch call identity")
+			}
+			finish := choice.Get("finish_reason").String()
+			wrapped, errRecover := st.recoverBarePatch(args, validEnvelope && ctx.Err() == nil && (finish == "tool_calls" || finish == "stop"))
+			if errRecover != nil {
+				return "", errRecover
+			}
+			args = wrapped
+		}
+		var call translatorcommon.ApplyPatchCallState
+		_, input, errFinish := call.FinishArguments(args)
+		return input, errFinish
+	}
+
 	for i, choice := range choiceArr {
 		msg := choice.Get("message")
 		if msg.Exists() {
@@ -1291,12 +1409,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 			if tcs := msg.Get("tool_calls"); tcs.Exists() && tcs.IsArray() {
 				customToolNames := toolIndex.custom
 				tcs.ForEach(func(tcIndex, tc ojson.Result) bool {
-					callID := tc.Get("id").String()
-					if callID == "" {
-						// Providers may omit tool_call ids; synthesize one so the
-						// function_call item stays usable for Codex round-trips.
-						callID = fmt.Sprintf("call_%s_%d_%d", id, choice.Get("index").Int(), tcIndex.Int())
-					}
+					callID := callIDFor(choice, tc, tcIndex.Int())
 					name := toolIndex.canonicalName(tc.Get("function.name").String())
 					args := tc.Get("function.arguments").String()
 					toolStatus := "completed"
@@ -1322,10 +1435,12 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 						_ = itemDoc.Set("status", toolStatus)
 						input := ""
 						if toolIndex.isApplyPatch(name) {
-							patchCall := &translatorcommon.ApplyPatchCallState{}
-							_, fullInput, errFinishArguments := patchCall.FinishArguments(args)
-							if errFinishArguments != nil {
-								st.SetToolInputError(errFinishArguments)
+							fullInput, errDecode := decodePatch(choice, callID, args)
+							if errDecode != nil {
+								if st.patchHandler != nil {
+									st.patchHandler.Reject(errDecode, args)
+								}
+								st.SetToolInputError(errDecode)
 								return false
 							}
 							input = fullInput
@@ -1428,7 +1543,24 @@ func (st *oaiToResponsesState) FinalizeToolInput() [][]byte {
 	if !enabled {
 		return nil
 	}
-	st.SetToolInputError(fmt.Errorf("upstream apply_patch stream ended before protocol completion"))
+	err := fmt.Errorf("upstream apply_patch stream ended before protocol completion")
+	if st.patchHandler != nil {
+		var args string
+		first := st.NextOutputIx
+		soleName, unambiguous := st.ToolIndex.singleCustomName()
+		for key, buf := range st.FuncArgsBuf {
+			name := st.FuncNames[key]
+			if name == "" && unambiguous {
+				name = soleName
+			}
+			if !st.FuncItemDone[key] && st.FuncOutputIx[key] < first && st.ToolIndex.isApplyPatch(name) {
+				first = st.FuncOutputIx[key]
+				args = buf.String()
+			}
+		}
+		st.patchHandler.Reject(err, args)
+	}
+	st.SetToolInputError(err)
 	st.Seq++
 	return [][]byte{emitRespEvent("response.failed", translatorcommon.ApplyPatchFailure(st.ResponseID, st.Seq))}
 }
