@@ -891,6 +891,13 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			if !isPatch && st.FinishReason == "" && (!hasArgs || !ojson.Valid(b.String())) {
 				continue
 			}
+			// Some OpenAI-compatible upstreams send finish_reason before the tool
+			// call's arguments are complete and keep streaming the same call.
+			// Leave such a call open until [DONE] instead of emitting done events
+			// with partial arguments followed by more argument deltas.
+			if !isDone && !isPatch && !isIncomplete && hasArgs && !ojson.Valid(b.String()) {
+				continue
+			}
 
 			emitToolItem(key, true)
 			emitPendingFunctionArgs(key)
