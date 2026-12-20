@@ -40,8 +40,8 @@ PORT = 8317
 
 NODES = [
     {"name": "dev-box", "ip": "100.111.125.36"},
-    {"name": "ally-x", "ip": "100.111.125.38"},
     {"name": "studio-01", "ip": "100.104.231.93"},
+    {"name": "ally-x", "ip": "100.111.125.38"},
 ]
 LINUX_SERVICE = "cli-proxy-api-backup.service"
 MAC_SERVICE = "com.cliproxyapi.backup"
@@ -332,7 +332,7 @@ def reconcile() -> None:
 
 def status() -> None:
     me, above, below = split_nodes()
-    for node in nodes():
+    for node in above + [me] + below:
         print(f"{node['name']:10} {node['ip']:16} {health(node)}{'  <- this node' if node is me else ''}")
     standby = re.search(rf"(?m)^{STANDBY_KEY}:\s*(\S+)", CONFIG.read_text()) if CONFIG.exists() else None
     print(f"role: {'primary' if not above else ('active' if load_state()['active'] else 'standby')}; "

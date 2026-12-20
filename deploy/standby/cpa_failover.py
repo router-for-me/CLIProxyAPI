@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local CLIProxyAPI failover forwarder over the ranked proxy nodes (dev-box, ally-x, studio-01).
+"""Local CLIProxyAPI failover forwarder over the ranked proxy nodes (dev-box, studio-01, ally-x).
 
 Clients (Claude Code, Codex, cli-proxy-client) point at http://127.0.0.1:8317. Each new TCP
 connection goes to the first upstream whose /healthz answers 200, in rank order, so a standby only
@@ -29,8 +29,8 @@ from pathlib import Path
 LISTEN = ("127.0.0.1", 8317)
 NODES = [
     {"name": "dev-box", "ip": "100.111.125.36"},
-    {"name": "ally-x", "ip": "100.111.125.38"},
     {"name": "studio-01", "ip": "100.104.231.93"},
+    {"name": "ally-x", "ip": "100.111.125.38"},
 ]
 NODES_FILE = Path.home() / ".config" / "cli-proxy-api" / "standby-nodes.json"
 
