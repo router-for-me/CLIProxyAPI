@@ -854,6 +854,11 @@ oauth:
   # When > 0, overrides the default worker count (16).
   # auth-auto-refresh-workers: 16
 
+# Hold all OAuth token refreshes (background and request-time). Set on a warm standby that mirrors
+# a primary proxy's auth files so it never rotates refresh tokens the primary still owns; clear it
+# (hot-reload) when the standby takes over.
+# auth-refresh-standby: false
+
   # Global OAuth model name aliases (per channel)
   # These aliases rename model IDs for both model listing and request routing.
   # Supported channels: vertex, aistudio, antigravity, claude, codex, kimi, xai, meta.

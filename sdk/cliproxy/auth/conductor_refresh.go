@@ -116,7 +116,7 @@ func (m *Manager) queueRefreshUnschedule(authID string) {
 }
 
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil {
+	if a == nil || m.refreshOnStandby() {
 		return false
 	}
 	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
@@ -551,6 +551,14 @@ func invalidGrantBackoffDuration(failures int) time.Duration {
 	return backoff
 }
 
+// ErrAuthRefreshStandby is returned instead of refreshing while auth-refresh-standby is set.
+var ErrAuthRefreshStandby = errors.New("auth refresh held: proxy is a standby (auth-refresh-standby)")
+
+func (m *Manager) refreshOnStandby() bool {
+	cfg := m.runtimeConfigSnapshot()
+	return cfg != nil && cfg.AuthRefreshStandby
+}
+
 func (m *Manager) refreshAuth(ctx context.Context, id string) {
 	_, _ = m.refreshAuthForRequest(ctx, id, "")
 }
@@ -594,6 +602,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, errors.New("auth id is empty")
+	}
+	if m.refreshOnStandby() {
+		return nil, ErrAuthRefreshStandby
 	}
 
 	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})

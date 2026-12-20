@@ -83,6 +83,11 @@ type Config struct {
 	// When <= 0, the default worker count is used.
 	AuthAutoRefreshWorkers int `yaml:"auth-auto-refresh-workers" json:"auth-auto-refresh-workers"`
 
+	// AuthRefreshStandby holds every OAuth token refresh (background and request-time) while true.
+	// A warm standby proxy that mirrors another proxy's auth files sets it so it never rotates
+	// refresh tokens the primary still owns. Hot-reloadable; clear it when the standby takes over.
+	AuthRefreshStandby bool `yaml:"auth-refresh-standby" json:"auth-refresh-standby"`
+
 	// RequestRetry defines the number of additional credential retry rounds after
 	// the first round has exhausted its eligible credentials.
 	RequestRetry int `yaml:"request-retry" json:"request-retry"`

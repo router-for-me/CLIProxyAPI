@@ -36,8 +36,19 @@ func (w *Watcher) scheduleConfigReload() {
 		w.configReloadMu.Lock()
 		w.configReloadTimer = nil
 		w.configReloadMu.Unlock()
+		w.rewatchConfig()
 		w.reloadConfigIfChanged()
 	})
+}
+
+// rewatchConfig re-arms the config file watch, which an atomic replace of the file drops.
+func (w *Watcher) rewatchConfig() {
+	if w.watcher == nil {
+		return
+	}
+	if errAdd := w.watcher.Add(w.configPath); errAdd != nil {
+		log.Warnf("failed to re-watch config file %s: %v", w.configPath, errAdd)
+	}
 }
 
 // ReloadConfigIfChanged runs the same config reload path used by filesystem events.
