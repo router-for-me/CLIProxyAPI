@@ -399,6 +399,9 @@ type StreamChunk struct {
 	// Incomplete reports that the upstream stream ended in an incomplete terminal state
 	// (e.g., response.incomplete) even if protocol translation mapped it to a normal chunk.
 	Incomplete bool
+	// PairedTerminalError reports that this payload chunk is immediately followed
+	// by a paired terminal StreamChunk.Err on the same stream.
+	PairedTerminalError bool
 	// Err reports any terminal error encountered while producing chunks.
 	Err error
 }

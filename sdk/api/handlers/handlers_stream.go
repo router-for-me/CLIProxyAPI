@@ -800,6 +800,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	var bootstrapPayload []byte
+	var bootstrapPairedTerminalError bool
 	bootstrapChunkIndex := 0
 	var bootstrapHistoryChunks [][]byte
 	var bootstrapStreamErr error
@@ -833,6 +834,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				continue
 			}
 			bootstrapPayload = payload
+			bootstrapPairedTerminalError = chunk.PairedTerminalError
 			return
 		}
 	}
@@ -911,6 +913,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		streamClosedBeforeRead = false
 		bootstrapStreamErr = nil
 		bootstrapPayload = nil
+		bootstrapPairedTerminalError = false
 		bootstrapChunkIndex = 0
 		bootstrapHistoryChunks = nil
 		if responseSSEValidator != nil {
@@ -963,7 +966,8 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 		}
 
-		sendData := func(chunk []byte) bool {
+		sendData := func(chunk []byte, pairedTerminalError bool) bool {
+			coreexecutor.RecordDuplexWebsocketDataChunk(ctx, pairedTerminalError)
 			if ctx == nil {
 				dataChan <- chunk
 				return true
@@ -990,7 +994,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		chunkIndex := bootstrapChunkIndex
 		historyChunks := bootstrapHistoryChunks
 		if bootstrapPayload != nil {
-			if okSendData := sendData(bootstrapPayload); !okSendData {
+			if okSendData := sendData(bootstrapPayload, bootstrapPairedTerminalError); !okSendData {
 				completionOutcome = pluginapi.RequestCompletionCanceled
 				completionStatus = 0
 				if ctx != nil {
@@ -1046,7 +1050,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if !deliverable {
 				continue
 			}
-			if okSendData := sendData(payload); !okSendData {
+			if okSendData := sendData(payload, chunk.PairedTerminalError); !okSendData {
 				completionOutcome = pluginapi.RequestCompletionCanceled
 				completionStatus = 0
 				if ctx != nil {
