@@ -1342,7 +1342,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
-				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
+				duplexPinned := codexDuplexStream.Load() &&
+					!cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx) &&
+					downstreamCommitted.Load() &&
+					lastAttemptedAuthID != ""
+				if (!nativeWebsocketPassthrough || !pinnedAuthAttempted) && !duplexPinned {
 					return false
 				}
 				isOverload := isResponsesWebsocketOverloadError(errMsg)
@@ -1351,7 +1355,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					!isOverload {
 					return false
 				}
-				if !requestRequiresCurrentUpstreamWebsocket {
+				if !requestRequiresCurrentUpstreamWebsocket && !duplexPinned {
 					if retriedPinnedFailover || downstreamCommitted.Load() {
 						return false
 					}
@@ -1372,7 +1376,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 				if (responsesWebsocketErrorStatus(errMsg) == http.StatusTooManyRequests ||
 					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
-					isOverload) &&
+					isOverload ||
+					duplexPinned) &&
 					!turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
 					return false
 				}

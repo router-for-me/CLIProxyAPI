@@ -278,6 +278,25 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// StreamChunk.Err still arrives through errs and closes the socket.
 				// Known credential quota/cooldown errors are not recoverable on the
 				// same socket and must still consult the replay guard.
+				// Wait for the duplex stream's terminal error chunk before canceling
+				// so the auth conductor synchronously records credential cooldown
+				// before the 1012 replay close triggers a client reconnect.
+				waitDuplexSuppressErr := func() {
+					if opts.duplexStream == nil || !opts.duplexStream() || errs == nil {
+						return
+					}
+					var ctxDone <-chan struct{}
+					if c != nil && c.Request != nil {
+						ctxDone = c.Request.Context().Done()
+					}
+					timer := time.NewTimer(2 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-errs:
+					case <-ctxDone:
+					case <-timer.C:
+					}
+				}
 				if eventType == wsEventTypeError {
 					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
 					preserveErrorEvent := responseStarted && opts.duplexStream != nil && opts.duplexStream() &&
@@ -293,6 +312,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
 						}
 						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							waitDuplexSuppressErr()
 							cancel(payloadErrMsg.Error)
 							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
 						}
@@ -321,6 +341,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
 						}
 						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							waitDuplexSuppressErr()
 							cancel(payloadErrMsg.Error)
 							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
 						}
