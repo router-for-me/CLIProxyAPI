@@ -1828,3 +1828,57 @@ func TestScheduleProcessEventsStopsOnContextDone(t *testing.T) {
 func hexString(data []byte) string {
 	return strings.ToLower(fmt.Sprintf("%x", data))
 }
+
+func TestConfigHotReloadSurvivesAtomicReplace(t *testing.T) {
+	tmpDir := t.TempDir()
+	authDir := filepath.Join(tmpDir, "auth")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatalf("failed to create auth dir: %v", err)
+	}
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("auth-dir: "+authDir+"\n"), 0o644); err != nil {
+		t.Fatalf("failed to create config file: %v", err)
+	}
+
+	var reloads int32
+	w, err := NewWatcher(configPath, authDir, func(*config.Config) {
+		atomic.AddInt32(&reloads, 1)
+	})
+	if err != nil {
+		t.Fatalf("failed to create watcher: %v", err)
+	}
+	w.SetConfig(&config.Config{AuthDir: authDir})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("start watcher: %v", err)
+	}
+	defer func() {
+		if errStop := w.Stop(); errStop != nil {
+			t.Errorf("stop watcher: %v", errStop)
+		}
+	}()
+
+	waitFor := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for atomic.LoadInt32(&reloads) < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("reloads = %d, want %d", atomic.LoadInt32(&reloads), want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitFor(1)
+	for i, standby := range []string{"true", "false"} {
+		tmp := filepath.Join(tmpDir, ".config.yaml.tmp")
+		body := "auth-dir: " + authDir + "\nauth-refresh-standby: " + standby + "\n"
+		if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
+			t.Fatalf("write temp config: %v", err)
+		}
+		if err := os.Rename(tmp, configPath); err != nil {
+			t.Fatalf("replace config: %v", err)
+		}
+		waitFor(int32(i + 2))
+	}
+}
