@@ -168,25 +168,26 @@ func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, heade
 		return false, true
 	}
 
-	toolPaths := codexSpawnAgentToolPathsDoc(doc)
 	messageToolPaths := codexCollaborationMessageToolPathsDoc(doc)
-	if len(toolPaths) == 0 && len(messageToolPaths) == 0 {
+	if len(messageToolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
 		return false, true
 	}
-	if hasCodexOptimizedCollaborationConflictDoc(doc) {
-		return removeCodexCollaborationMessageEncryptionDoc(doc, messageToolPaths), true
-	}
 
+	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths), true
+}
+
+func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string) bool {
+	toolPaths := filterCodexSpawnAgentToolPathsDoc(doc, messageToolPaths)
 	var models []codexSpawnAgentModel
 	var formattedMarkdown string
 	if len(toolPaths) > 0 {
 		models, formattedMarkdown = codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
 	}
 
-	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown), true
+	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown)
 }
 
-// OptimizeCodexMultiAgentV2Request rewrites an eligible spawn_agent request and
+// OptimizeCodexMultiAgentV2Request rewrites an eligible collaboration request and
 // reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2Request(ctx context.Context, headers http.Header, payload []byte, cfg *config.Config) ([]byte, bool) {
 	if len(payload) == 0 {
@@ -200,7 +201,7 @@ func OptimizeCodexMultiAgentV2Request(ctx context.Context, headers http.Header, 
 	return doc.Bytes(), optimized
 }
 
-// OptimizeCodexMultiAgentV2RequestDoc rewrites an eligible spawn_agent request in doc
+// OptimizeCodexMultiAgentV2RequestDoc rewrites an eligible collaboration request in doc
 // and reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
 	_, optimized := optimizeCodexMultiAgentV2RequestDoc(doc, ctx, headers, cfg)
@@ -212,20 +213,20 @@ func optimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, he
 		return false, false
 	}
 	changed := rewriteCodexAgentMessageContentDoc(doc)
+	messageToolPaths := codexCollaborationMessageToolPathsDoc(doc)
+	if len(messageToolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
+		return changed, false
+	}
 	if codexMultiAgentV2ToolsPrepared(ctx) {
-		if removeCodexCollaborationMessageEncryptionDoc(doc, codexCollaborationMessageToolPathsDoc(doc)) {
+		if removeCodexCollaborationMessageEncryptionDoc(doc, messageToolPaths) {
 			changed = true
 		}
 	} else {
-		if toolsChanged, _ := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled, cfg.Client.Codex.ExtraUserAgents...); toolsChanged {
+		if prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, cfg.Home.Enabled, messageToolPaths) {
 			changed = true
 		}
 	}
-	toolPaths := codexSpawnAgentToolPathsDoc(doc)
-	if len(toolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
-		return changed, false
-	}
-	optimized := optimizeCodexCollaborationNamespaceDoc(doc, toolPaths)
+	optimized := optimizeCodexCollaborationNamespaceDoc(doc, messageToolPaths)
 	if optimized {
 		changed = true
 	}
@@ -826,7 +827,7 @@ func optimizeCodexCollaborationNamespaceDoc(doc *ojson.Doc, toolPaths []string) 
 	if doc == nil || len(toolPaths) == 0 {
 		return false
 	}
-	optimized := false
+	hasTargetNamespace := false
 	for _, toolPath := range toolPaths {
 		separatorIndex := strings.LastIndex(toolPath, ".tools.")
 		if separatorIndex < 0 {
@@ -834,15 +835,53 @@ func optimizeCodexCollaborationNamespaceDoc(doc *ojson.Doc, toolPaths []string) 
 		}
 		namespacePath := toolPath[:separatorIndex]
 		namespace := doc.Get(namespacePath)
-		if strings.TrimSpace(namespace.Get("type").String()) != "namespace" || strings.TrimSpace(namespace.Get("name").String()) != codexCollaborationNamespace {
-			continue
+		if strings.TrimSpace(namespace.Get("type").String()) == "namespace" && strings.TrimSpace(namespace.Get("name").String()) == codexCollaborationNamespace {
+			hasTargetNamespace = true
+			break
 		}
+	}
+	if !hasTargetNamespace {
+		return false
+	}
+	return renameCodexCollaborationNamespacesDoc(doc)
+}
+
+func renameCodexCollaborationNamespacesDoc(doc *ojson.Doc) bool {
+	var namespacePaths []string
+	collectCodexCollaborationNamespacePaths(doc.Get("tools"), "tools", &namespacePaths)
+	input := doc.Get("input")
+	if input.IsArray() {
+		for index, item := range input.Array() {
+			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
+				continue
+			}
+			collectCodexCollaborationNamespacePaths(item.Get("tools"), fmt.Sprintf("input.%d.tools", index), &namespacePaths)
+		}
+	}
+	optimized := false
+	for _, namespacePath := range namespacePaths {
 		if errSet := doc.Set(namespacePath+".name", codexOptimizedCollaborationNamespace); errSet != nil {
 			return false
 		}
 		optimized = true
 	}
 	return optimized
+}
+
+func collectCodexCollaborationNamespacePaths(tools ojson.Result, path string, paths *[]string) {
+	if !tools.IsArray() {
+		return
+	}
+	for index, tool := range tools.Array() {
+		toolPath := fmt.Sprintf("%s.%d", path, index)
+		if strings.TrimSpace(tool.Get("type").String()) != "namespace" {
+			continue
+		}
+		if strings.TrimSpace(tool.Get("name").String()) == codexCollaborationNamespace {
+			*paths = append(*paths, toolPath)
+		}
+		collectCodexCollaborationNamespacePaths(tool.Get("tools"), toolPath+".tools", paths)
+	}
 }
 
 // RestoreCodexMultiAgentV2Response restores optimized collaboration namespace
@@ -1037,8 +1076,14 @@ func codexSpawnAgentToolPaths(payload []byte) []string {
 	return codexToolPathsByNames(payload, map[string]struct{}{"spawn_agent": {}})
 }
 
-func codexSpawnAgentToolPathsDoc(doc *ojson.Doc) []string {
-	return codexToolPathsByNamesDoc(doc, map[string]struct{}{"spawn_agent": {}})
+func filterCodexSpawnAgentToolPathsDoc(doc *ojson.Doc, toolPaths []string) []string {
+	var spawnPaths []string
+	for _, toolPath := range toolPaths {
+		if strings.TrimSpace(doc.Get(toolPath+".name").String()) == "spawn_agent" {
+			spawnPaths = append(spawnPaths, toolPath)
+		}
+	}
+	return spawnPaths
 }
 
 // codexCollaborationMessageToolPaths discovers function tools named
