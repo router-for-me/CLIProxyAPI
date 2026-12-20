@@ -84,10 +84,10 @@ func TestCodexPersistentTurn(t *testing.T) {
 	if err := clock.apply(t.Context(), doc, req, opts, turn, false); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Get("input.#").Int() != 9 || !strings.HasPrefix(doc.Get("input.1.content.0.text").String(), "<persistent_mode>") {
+	if doc.Get("input.#").Int() != 8 || !strings.HasPrefix(doc.Get("input.1.content.0.text").String(), "<persistent_mode>") {
 		t.Fatalf("expected one mode and two user turns, got %d inputs", doc.Get("input.#").Int())
 	}
-	check(doc, "6", "2026-08-12 09:04:05")
+	check(doc, "5", "2026-08-12 09:04:05")
 	doc = apply(tools, false)
 	check(doc, "2", "2026-08-12 08:04:05")
 	if doc.Get("input.4.type").String() != "function_call" || doc.Get("input.5.output").String() != "result" ||
@@ -103,6 +103,93 @@ func TestCodexPersistentTurn(t *testing.T) {
 	now = now.Add(time.Hour)
 	opts.Headers = nil
 	check(apply(tools, false), "2", "2026-08-12 21:04:05")
+}
+
+func TestCodexPersistentReplayLateBudgetAndReminders(t *testing.T) {
+	template, ok := registry.CodexClientPersistentTemplate("gpt-6.3-astra")
+	if !ok {
+		t.Fatal("missing embedded template")
+	}
+	const late = `{"role":"developer","content":"<developer_instructions>keep</developer_instructions>\n\nThe task deadline is 2026-09-03 08:00:00 UTC."}`
+	const stale = `<current_time_reminder>It is 2026-09-02 08:00:00 UTC.</current_time_reminder>`
+	const call = `{"type":"function_call","call_id":"call_1","name":"run","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"call_1","output":"ok"}`
+	now := time.Date(2026, 9, 2, 9, 0, 0, 0, time.UTC)
+	clock := codexPersistentClock{now: func() time.Time { return now }}
+	turn := &CodexPersistentTurn{template: template}
+	doc := ojson.NewDocString(`{"input":[{"role":"user","content":"review"},` + late + `,{"role":"developer","content":"` + stale + `"}]}`)
+	apply := func(deadlines int, extra ...string) {
+		t.Helper()
+		for _, raw := range extra {
+			if err := doc.SetRaw("input.-1", raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := clock.apply(t.Context(), doc, cliproxyexecutor.Request{}, cliproxyexecutor.Options{}, turn, false); err != nil {
+			t.Fatal(err)
+		}
+		items := doc.Get("input").Array()
+		want := "<current_time_reminder>It is " + now.Format(codexPersistentTimeLayout) + ".</current_time_reminder>"
+		if strings.Count(doc.String(), "The task deadline is ") != deadlines || items[2].Raw != late ||
+			strings.Count(doc.String(), "It is 2026-") != 1 || items[len(items)-1].Get("content.0.text").String() != want {
+			t.Fatalf("expected %d deadlines and one fresh reminder", deadlines)
+		}
+	}
+	apply(1)
+	now = now.Add(time.Hour)
+	apply(1)
+	apply(1, call, `{"role":"developer","content":"`+stale+`"}`, result)
+	if doc.Get("input.3").Raw != call || doc.Get("input.4").Raw != result {
+		t.Fatal("tool history changed")
+	}
+	apply(2, `{"role":"assistant","phase":"final_answer","content":"done"}`, `{"role":"user","content":"again"}`)
+	apply(2)
+}
+
+func TestCodexPersistentBudgetBeforeConfigurationUpdate(t *testing.T) {
+	template, ok := registry.CodexClientPersistentTemplate("gpt-6.3-astra")
+	if !ok {
+		t.Fatal("missing template")
+	}
+	const budget = `{"role":"developer","content":"<developer_instructions>keep</developer_instructions>\n\nThe task deadline is 2026-09-03 08:00:00 UTC."}`
+	const final = `{"role":"assistant","phase":"final_answer","content":"done"}`
+	const update = `{"type":"configuration_update","text":{"format":{"type":"text"}}}`
+	const user = `{"role":"user","content":"review"}`
+	for _, tc := range []struct {
+		name, input string
+		deadlines   int
+	}{
+		{"next turn", user + "," + final + "," + budget + "," + update + "," + user, 1},
+		{"first turn", budget + "," + update + "," + user, 1},
+		{"mid-turn steering", user + "," + budget + "," + update + "," + user, 1},
+		{"tool continuation", user + "," + budget + "," + update + `,{"type":"function_call","call_id":"call_1","name":"run","arguments":"{}"},` + user, 1},
+		{"completed turn", user + "," + budget + "," + update + "," + final + "," + user, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"input":[` + tc.input + `]}`)
+			clock := codexPersistentClock{now: func() time.Time { return time.Date(2026, 9, 2, 9, 0, 0, 0, time.UTC) }}
+			turn := &CodexPersistentTurn{template: template}
+			if err := clock.apply(t.Context(), doc, cliproxyexecutor.Request{}, cliproxyexecutor.Options{}, turn, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(doc.String(), "The task deadline is "); got != tc.deadlines || !strings.Contains(doc.String(), budget) {
+				t.Fatalf("got %d deadlines; want %d including the supplied deadline", got, tc.deadlines)
+			}
+		})
+	}
+}
+
+func TestCodexPersistentKeepsClientMessages(t *testing.T) {
+	const reminder = `<current_time_reminder>It is 2026-09-02 08:00:00 UTC.</current_time_reminder>`
+	input := ojson.Parse(`[
+		{"role":"user","content":"` + reminder + `"},
+		{"role":"developer","content":[{"type":"input_text","text":"` + reminder + `"},{"type":"input_text","text":"keep"}]},
+		{"role":"developer","content":"<current_time_reminder>custom</current_time_reminder>"}
+	]`)
+	items, history := inspectPersistentHistory(input.Array(), &CodexPersistentTurn{})
+	if len(items) != 3 || !history.hasReminder || history.user != 0 {
+		t.Fatal("client messages should not be replaced")
+	}
 }
 
 func TestCodexPersistentBoundedTurnClock(t *testing.T) {

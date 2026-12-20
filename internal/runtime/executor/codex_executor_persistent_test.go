@@ -149,6 +149,31 @@ func TestCodexSDKPersistentReplay(t *testing.T) {
 	}
 }
 
+func TestCodexSDKPersistentBudgetBeforeConfigurationUpdate(t *testing.T) {
+	const payload = `{
+        "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+        "tools":[{"type":"clock"}],
+        "input":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","phase":"final_answer","content":"done"},
+            {"role":"developer","content":"<developer_instructions>keep</developer_instructions>\n\nThe task deadline is 2026-09-03 08:00:00 UTC."},
+            {"type":"configuration_update","text":{"format":{"type":"text"}}},
+            {"role":"user","content":"next"}
+        ]
+    }`
+	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
+	req := cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: []byte(payload)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+	prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := ojson.ParseBytes(prepared.clientBody)
+	if got := strings.Count(body.Raw, "The task deadline is "); got != 1 || !strings.Contains(body.Get("input").Raw, "The task deadline is 2026-09-03 08:00:00 UTC.") {
+		t.Fatalf("got %d deadlines; want only supplied deadline; input=%s", got, body.Get("input").Raw)
+	}
+}
+
 func TestCodexSDKPersistentGuards(t *testing.T) {
 	const model = "gpt-6.3-astra"
 	exec := NewCodexWebsocketsExecutor(&config.Config{})

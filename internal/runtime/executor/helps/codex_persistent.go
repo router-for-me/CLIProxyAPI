@@ -4,13 +4,17 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-const codexPersistentTimeLayout = "2006-01-02 15:04:05 UTC"
+const (
+	codexPersistentTimeLayout = "2006-01-02 15:04:05 UTC"
+	codexReminderLayout       = "<current_time_reminder>It is " + codexPersistentTimeLayout + ".</current_time_reminder>"
+)
 
 // Apply adds the chosen mode after history replay, before payload rules.
 func (turn *CodexPersistentTurn) Apply(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool) error {
@@ -42,14 +46,13 @@ func (c *codexPersistentClock) apply(ctx context.Context, doc *ojson.Doc, req cl
 		return thinking.NewThinkingErrorWithModel(thinking.ErrThinkingNotSupported, "persistent mode requires full conversation input", req.Model)
 	}
 
-	items := input.Array()
-	history := inspectPersistentHistory(items, turn)
-	if history.hasMode && history.hasBudget && history.hasReminder {
-		return nil
-	}
+	items, history := inspectPersistentHistory(input.Array(), turn)
 
 	now := c.now().UTC()
-	instructions, budget := codexPersistentInstructions(turn, doc.Get("tools"))
+	var instructions, budget string
+	if !history.hasMode || !history.hasBudget {
+		instructions, budget = codexPersistentInstructions(turn, doc.Get("tools"))
+	}
 	if !history.hasBudget {
 		cutoff := turn.deadline
 		if cutoff.IsZero() {
@@ -67,7 +70,7 @@ func (c *codexPersistentClock) apply(ctx context.Context, doc *ojson.Doc, req cl
 		budget = "<developer_instructions>" + budget + "</developer_instructions>\n\n" + deadline
 	}
 
-	// Splice only the new messages. Keep opaque reasoning, tool items and existing text byte-for-byte.
+	// Keep opaque reasoning, tool items and retained messages byte-for-byte.
 	out := make([]string, 0, len(items)+3)
 	messages := make(map[int]string, 3)
 	add := func(text string) {
@@ -86,7 +89,7 @@ func (c *codexPersistentClock) apply(ctx context.Context, doc *ojson.Doc, req cl
 		}
 	}
 	if !history.hasReminder {
-		add("<current_time_reminder>It is " + now.Format(codexPersistentTimeLayout) + ".</current_time_reminder>")
+		add(now.Format(codexReminderLayout))
 	}
 	if err := doc.SetRaw("input", "["+strings.Join(out, ",")+"]"); err != nil {
 		return err
@@ -124,13 +127,36 @@ func isPersistentModeText(text string) bool {
 	return strings.HasPrefix(text, "<persistent_mode>") && strings.HasSuffix(text, "</persistent_mode>")
 }
 
-func inspectPersistentHistory(items []ojson.Result, turn *CodexPersistentTurn) persistentHistory {
+// Only standalone reminders in CPA's timestamp format are safe to replace.
+func isGeneratedTimeReminder(item ojson.Result) bool {
+	content := item.Get("content")
+	if content.IsArray() {
+		if content.Get("#").Int() != 1 || content.Get("0.type").String() != "input_text" {
+			return false
+		}
+		content = content.Get("0.text")
+	}
+	if content.Type != ojson.String || !strings.HasPrefix(content.String(), "<current_time_reminder>It is ") {
+		return false
+	}
+	_, err := time.Parse(codexReminderLayout, content.String())
+	return err == nil
+}
+
+func inspectPersistentHistory(items []ojson.Result, turn *CodexPersistentTurn) ([]ojson.Result, persistentHistory) {
 	template := turn.template
 	history := persistentHistory{user: -1}
 	before, after, _ := strings.Cut(template.DeadlineTemplate, "{{ deadline }}")
 	pendingBudget, newTurn := false, true
-	for i, item := range items {
+	kept := items[:0]
+	for _, item := range items {
 		role := item.Get("role").String()
+		if role == "developer" && isGeneratedTimeReminder(item) {
+			continue
+		}
+		i := len(kept)
+		kept = append(kept, item)
+		history.hasReminder = false
 		if i == history.prefix && (role == "developer" || role == "system") {
 			history.prefix++
 		}
@@ -150,18 +176,23 @@ func inspectPersistentHistory(items []ojson.Result, turn *CodexPersistentTurn) p
 				history.hasMode = true
 			}
 			if strings.HasPrefix(part, "<developer_instructions>") && strings.Contains(part, "</developer_instructions>\n\n"+before) && strings.HasSuffix(part, after) {
-				pendingBudget = true
+				// Before the first user it belongs to the next turn; otherwise it is a late budget for the open turn.
+				if newTurn {
+					pendingBudget = true
+				} else {
+					history.hasBudget = true
+				}
 			}
-			if i == len(items)-1 && strings.HasPrefix(part, "<current_time_reminder>") && strings.HasSuffix(part, "</current_time_reminder>") {
+			if strings.HasPrefix(part, "<current_time_reminder>") && strings.HasSuffix(part, "</current_time_reminder>") {
 				history.hasReminder = true
 			}
 		})
 	}
 	if history.user < 0 {
 		history.user = history.prefix
-		history.hasBudget = pendingBudget
 	}
-	return history
+	history.hasBudget = history.hasBudget || pendingBudget
+	return kept, history
 }
 
 // Adapt the Codex client's UI-specific instructions to the tools actually supplied by the caller.
