@@ -323,6 +323,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		}
 	}
 	auth.ClearFileSnapshot()
+	auth.resets, auth.resetOwnerVersion = nil, 0
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil {
@@ -661,10 +662,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			if auth.LastError == nil && existing.LastError != nil {
 				auth.LastError = cloneError(existing.LastError)
 			}
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			auth.Quota = preserveQuotaCooldown(auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -772,11 +770,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 					auth.NextRetryAfter = auth.credentialRetryAfter
 				}
 			}
-			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota.Clone()
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			auth.Quota = preserveQuotaCooldown(auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
@@ -938,6 +932,24 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
+	auth.resets, auth.resetOwnerVersion = existing.resets, existing.resetOwnerVersion
+	if !sameResetOwner(existing, auth, mode) {
+		// Identity can change independently of the token used by in-flight requests.
+		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion+1)
+		auth.resetOwnerVersion = auth.CredentialVersion
+		if !auth.Quota.ObservedAt.After(existing.Quota.ObservedAt) {
+			auth.Quota.ClearObservationSignals()
+		}
+		for _, state := range auth.ModelStates {
+			if state != nil && !state.Quota.ObservedAt.After(existing.Quota.ObservedAt) {
+				state.Quota.ClearObservationSignals()
+			}
+		}
+		// A refresh can supply the new owner's quota just before publication.
+		auth.resets = nil
+		auth.resets = m.rebuildResets(auth, now)
+		auth.resets.floor = now
+	}
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {

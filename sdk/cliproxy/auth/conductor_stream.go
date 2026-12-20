@@ -1067,6 +1067,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			return nil, errIntercept
 		}
+		execCtx = m.captureReset(execCtx, auth, execModel)
 		execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, execModel, executionModel != "")
 		if errCtx := execCtx.Err(); errCtx != nil {
 			return nil, errCtx

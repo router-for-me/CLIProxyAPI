@@ -209,9 +209,11 @@ func (e *DevinExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	}
 	updated.Quota.Signals["daily_quota_remaining_percent"] = fmt.Sprintf("%d%%", status.DailyQuotaRemainingPercent)
 	updated.Quota.Signals["weekly_quota_remaining_percent"] = fmt.Sprintf("%d%%", status.WeeklyQuotaRemainingPercent)
+	delete(updated.Quota.Signals, "daily_quota_reset_at")
 	if !status.DailyQuotaResetAt.IsZero() {
 		updated.Quota.Signals["daily_quota_reset_at"] = status.DailyQuotaResetAt.Format(time.RFC3339)
 	}
+	delete(updated.Quota.Signals, "weekly_quota_reset_at")
 	if !status.WeeklyQuotaResetAt.IsZero() {
 		updated.Quota.Signals["weekly_quota_reset_at"] = status.WeeklyQuotaResetAt.Format(time.RFC3339)
 	}

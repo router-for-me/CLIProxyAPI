@@ -235,14 +235,21 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 	} else {
 		cfg = cfg.CloneForRuntime()
 	}
-	m.mu.RLock()
-	oldCooldownStore := m.cooldownStore
-	m.mu.RUnlock()
-	previousCfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	previousCfg := m.runtimeConfigSnapshot()
 	if homeSessionAliasTTL(previousCfg) != homeSessionAliasTTL(cfg) {
 		m.homeSessionAliases.clear()
 	}
+	m.mu.Lock()
+	oldCooldownStore := m.cooldownStore
 	m.runtimeConfig.Store(cfg)
+	// Publish the new scope and its routing state together.
+	for _, a := range m.auths {
+		if a == nil || a.resets == nil || modelScopedResets(previousCfg, a.Provider) == modelScopedResets(cfg, a.Provider) {
+			continue
+		}
+		a.resets = m.rebuildResets(a, time.Now())
+	}
+	m.mu.Unlock()
 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || RefreshPolicyForConfig(previousCfg) != RefreshPolicyForConfig(cfg) {
 		m.rescheduleAntigravityRefreshLoop()
 	}
@@ -1864,6 +1871,14 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
+	// A successful response may report exhaustion without a cooldown.
+	auth.resets = &resetBook{floor: now}
+	auth.Quota.ClearObservationSignals()
+	for _, state := range auth.ModelStates {
+		if state != nil {
+			state.Quota.ClearObservationSignals()
+		}
+	}
 	// The management callback lists the models reconciled by the account reset,
 	// including siblings that only carried the propagated account quota.
 	for key := range auth.ModelStates {
@@ -2399,9 +2414,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldOwner := result.CredentialVersion > 0 && result.CredentialVersion < auth.resetOwnerVersion
+		if oldOwner || isStaleExecutionResult(result, auth) {
 			staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < auth.RegistrationEpoch
-			if !staleEpoch && rejectsToken && result.AccessToken != "" {
+			if !oldOwner && !staleEpoch && rejectsToken && result.AccessToken != "" {
 				if recordRejectedTokenOnAuth(auth, result.AccessToken) {
 					auth.Generation++
 					auth.UpdatedAt = now
@@ -2424,7 +2440,13 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
-		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		responseHeaders, receivedAt := internallogging.GetResponseHeadersWithTime(ctx)
+		result.quotaReceivedAt = receivedAt
+		if attempt, ok := ctx.Value(resetAttemptKey{}).(*resetAttempt); ok {
+			attempt.mu.Lock()
+			result.quotaSamples, attempt.samples = attempt.samples, nil
+			attempt.mu.Unlock()
+		}
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
 		if trackCooldownState {
@@ -2446,7 +2468,26 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		var verifyModel string
+		var started time.Time
+		// Once routing has observed an account, keep its independent pools in
+		// sync across strategy switches. Other accounts only keep passive data.
+		trackResets := resetEnabled(m.selector)
+		if !result.SkipQuotaObservation && !m.HomeEnabled() && (trackResets || auth.resets != nil || result.OperatorVerify) {
+			feedback := result
+			feedback.Model = modelKey
+			if !policy.FeedbackStale(auth, feedback, nil) {
+				verifyModel, started = m.observeReset(ctx, auth, result, responseHeaders, now)
+				if trackResets && result.OperatorVerify && auth.resets != nil && auth.resets.choiceSince(verifyModel, now, started).blockedUntil.After(now) {
+					result.CompletedResponse = false
+				}
+			}
+		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		if result.OperatorVerify && effect.appliedVerification && !started.IsZero() {
+			auth.resets = m.resetSnapshot(auth, now)
+			auth.verifyReset(verifyModel, started)
+		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
@@ -3285,9 +3326,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	auth.UpdatedAt = now
 
 	if !result.SkipQuotaObservation {
-		auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+		at := result.quotaReceivedAt
+		if at.IsZero() {
+			at = now
+		}
+		observation := quotaObservation{success: result.Success, events: result.quotaSamples}
+		auth.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
 		if modelState != nil {
-			modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			modelState.Quota.observeResponseHeaders(result.Provider, responseHeaders, at, observation)
 		}
 	}
 
@@ -3428,7 +3474,8 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
-		if isStaleExecutionResult(result, auth) {
+		oldOwner := result.CredentialVersion > 0 && result.CredentialVersion < auth.resetOwnerVersion
+		if oldOwner || isStaleExecutionResult(result, auth) {
 			m.mu.Unlock()
 			releaseMutation()
 			m.hook.OnResult(ctx, result)

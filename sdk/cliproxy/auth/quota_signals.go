@@ -33,9 +33,18 @@ func ProviderSupportsQuotaObservation(provider string) bool {
 // indefinitely. Responses that carry no quota signal at all (transport
 // failures, 5xx, unrelated endpoints) leave the previous snapshot untouched.
 //
-// This function only ever touches ObservedAt and Signals. Cooldown and
+// This function only updates the observation snapshot. Cooldown and
 // scheduling fields are never read or written here.
 func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers http.Header, observedAt time.Time) bool {
+	return q.observeResponseHeaders(provider, headers, observedAt, quotaObservation{})
+}
+
+type quotaObservation struct {
+	success bool
+	events  []resetSample // Native quota events from one response.
+}
+
+func (q *QuotaState) observeResponseHeaders(provider string, headers http.Header, observedAt time.Time, observation quotaObservation) bool {
 	if q == nil {
 		return false
 	}
@@ -49,8 +58,12 @@ func (q *QuotaState) ObserveResponseHeadersForProvider(provider string, headers 
 	if observedAt.IsZero() {
 		observedAt = time.Now()
 	}
+	if observedAt.Before(q.ObservedAt) {
+		return false
+	}
 	q.Signals = next
 	q.ObservedAt = observedAt
+	q.observation = observation
 	return true
 }
 
@@ -62,6 +75,7 @@ func (q *QuotaState) ClearObservationSignals() bool {
 	}
 	q.Signals = nil
 	q.ObservedAt = time.Time{}
+	q.observation = quotaObservation{}
 	return true
 }
 
@@ -241,6 +255,16 @@ func isQuotaSignalHeaderForProvider(provider, name string) bool {
 	return false
 }
 
+// preserveQuotaCooldown keeps the existing cooldown and the newest observation.
+func preserveQuotaCooldown(incoming, existing QuotaState) QuotaState {
+	latest := mergeQuotaObservation(incoming, existing)
+	existing.cooldownSignals = maps.Clone(existing.cooldownSignals)
+	existing.ObservedAt = latest.ObservedAt
+	existing.Signals = latest.Signals
+	existing.observation = latest.observation
+	return existing
+}
+
 // mergeQuotaObservation keeps the newest observation snapshot instead of
 // unioning signals captured at different times, so merging an older snapshot
 // can never resurrect a stale watermark.
@@ -249,6 +273,7 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 		return target
 	}
 	target.ObservedAt = source.ObservedAt
+	target.observation = source.observation
 	target.Signals = source.Clone().Signals
 	return target
 }
