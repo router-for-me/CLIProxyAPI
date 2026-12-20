@@ -2,16 +2,42 @@ package responses
 
 import (
 	"bytes"
+	"context"
 	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
-func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte, _ bool) ([]byte, error) {
+func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	doc, _, errConvert := convertOpenAIResponsesRequestToCodexDoc(modelName, inputRawJSON, stream)
+	if errConvert != nil || doc == nil {
+		return inputRawJSON, errConvert
+	}
+	return doc.Bytes(), nil
+}
+
+// ConvertOpenAIResponsesRequestToCodexDoc performs OpenAI Responses to Codex
+// request normalization in place on an *ojson.Doc without serializing the full
+// body when downstream stages continue mutating the document.
+func ConvertOpenAIResponsesRequestToCodexDoc(_ context.Context, req sdktranslator.RequestEnvelope) sdktranslator.RequestDocEnvelope {
+	doc, inputItems, errConvert := convertOpenAIResponsesRequestToCodexDoc(req.Model, req.Body, req.Stream)
+	return sdktranslator.RequestDocEnvelope{
+		Format:     req.Format,
+		Model:      req.Model,
+		Stream:     req.Stream,
+		Doc:        doc,
+		InputItems: inputItems,
+		ModelInfo:  req.ModelInfo,
+		Err:        errConvert,
+	}
+}
+
+func convertOpenAIResponsesRequestToCodexDoc(modelName string, inputRawJSON []byte, _ bool) (*ojson.Doc, []ojson.Result, error) {
 	rawJSON := inputRawJSON
 	var doc *ojson.Doc
 	ensureDoc := func() *ojson.Doc {
@@ -59,16 +85,30 @@ func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte,
 	// Delete the user field as it is not supported by the Codex upstream.
 	deleteCodexRequestFieldsDoc(rawJSON, ensureDoc, "user")
 
-	// Convert role "system" to "developer" in input array to comply with Codex API requirements.
-	convertSystemRoleToDeveloperDoc(inputResult, ensureDoc)
-	normalizeCodexBuiltinToolsDoc(rawJSON, ensureDoc)
-	normalizeEmptyFunctionCallArgumentsDoc(inputResult, ensureDoc)
-	translatorcommon.SanitizeOrphanResponsesToolOutputsInputDoc(inputResult, ensureDoc)
-
-	if doc != nil {
-		return doc.Bytes(), nil
+	var editedInputIndices []int
+	markInputEdited := func(idx int) {
+		editedInputIndices = append(editedInputIndices, idx)
 	}
-	return rawJSON, nil
+
+	// Convert role "system" to "developer" in input array to comply with Codex API requirements.
+	convertSystemRoleToDeveloperDocWithCallback(inputResult, ensureDoc, markInputEdited)
+	normalizeCodexBuiltinToolsDoc(rawJSON, ensureDoc)
+	normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult, ensureDoc, markInputEdited)
+	translatorcommon.SanitizeOrphanResponsesToolOutputsInputDocWithCallback(inputResult, ensureDoc, markInputEdited)
+
+	if doc == nil {
+		return nil, nil, nil
+	}
+	var inputItems []ojson.Result
+	if len(editedInputIndices) > 0 && inputResult.IsArray() {
+		inputItems = inputResult.Array()
+		for _, idx := range editedInputIndices {
+			if idx >= 0 && idx < len(inputItems) {
+				inputItems[idx] = doc.Get("input." + strconv.Itoa(idx))
+			}
+		}
+	}
+	return doc, inputItems, nil
 }
 
 // normalizeEmptyFunctionCallArgumentsDoc rewrites blank string arguments on
@@ -79,6 +119,10 @@ func ConvertOpenAIResponsesRequestToCodex(modelName string, inputRawJSON []byte,
 // so other errors keep their original shape, and custom_tool_call items use
 // the separate input field and are never affected.
 func normalizeEmptyFunctionCallArgumentsDoc(inputResult ojson.Result, ensureDoc func() *ojson.Doc) {
+	normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult, ensureDoc, nil)
+}
+
+func normalizeEmptyFunctionCallArgumentsDocWithCallback(inputResult ojson.Result, ensureDoc func() *ojson.Doc, onEdit func(index int)) {
 	if !inputResult.IsArray() {
 		return
 	}
@@ -86,7 +130,9 @@ func normalizeEmptyFunctionCallArgumentsDoc(inputResult ojson.Result, ensureDoc 
 	inputResult.ForEach(func(_, item ojson.Result) bool {
 		if item.IsObject() && item.Get("type").String() == "function_call" {
 			if args := item.Get("arguments"); args.Type == ojson.String && strings.TrimSpace(args.String()) == "" {
-				_ = ensureDoc().Set("input."+strconv.Itoa(idx)+".arguments", "{}")
+				if errSet := ensureDoc().Set("input."+strconv.Itoa(idx)+".arguments", "{}"); errSet == nil && onEdit != nil {
+					onEdit(idx)
+				}
 			}
 		}
 		idx++
@@ -322,13 +368,19 @@ func convertSystemRoleToDeveloper(rawJSON []byte) []byte {
 }
 
 func convertSystemRoleToDeveloperDoc(inputResult ojson.Result, ensureDoc func() *ojson.Doc) {
+	convertSystemRoleToDeveloperDocWithCallback(inputResult, ensureDoc, nil)
+}
+
+func convertSystemRoleToDeveloperDocWithCallback(inputResult ojson.Result, ensureDoc func() *ojson.Doc, onEdit func(index int)) {
 	if !inputResult.IsArray() {
 		return
 	}
 	idx := 0
 	inputResult.ForEach(func(_, item ojson.Result) bool {
 		if item.IsObject() && item.Get("role").String() == "system" {
-			_ = ensureDoc().Set("input."+strconv.Itoa(idx)+".role", "developer")
+			if errSet := ensureDoc().Set("input."+strconv.Itoa(idx)+".role", "developer"); errSet == nil && onEdit != nil {
+				onEdit(idx)
+			}
 		}
 		idx++
 		return true

@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -305,6 +306,618 @@ func BenchmarkCodexResponsesEndToEndPrep_8MiBImage(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
 			b.Fatalf("Execute: %v", errExec)
+		}
+	}
+}
+
+func makeCodexNormalizedLargeImagePayload(imageBytes int) []byte {
+	var b strings.Builder
+	b.Grow(imageBytes + 512)
+	b.WriteString(`{"model":"gpt-5.4","stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+	b.WriteString(strings.Repeat("Q", imageBytes))
+	b.WriteString(`"}]}]}`)
+	return []byte(b.String())
+}
+
+func makeCodexMinimalLargeImagePayload(imageBytes int) []byte {
+	var b strings.Builder
+	b.Grow(imageBytes + 512)
+	b.WriteString(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+	b.WriteString(strings.Repeat("Q", imageBytes))
+	b.WriteString(`"}]}]}`)
+	return []byte(b.String())
+}
+
+func makeCodexSystemAndUnsupportedFieldsLargeImagePayload(imageBytes int) []byte {
+	var b strings.Builder
+	b.Grow(imageBytes + 1024)
+	b.WriteString(`{"model":"gpt-5.4","user":"legacy-user","temperature":0.7,"top_p":0.9,"input":[{"type":"message","role":"system","content":[{"type":"input_text","text":"Be concise."}]},{"type":"function_call","call_id":"call_1","name":"ping","arguments":""},{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+	b.WriteString(strings.Repeat("Q", imageBytes))
+	b.WriteString(`"}]}]}`)
+	return []byte(b.String())
+}
+
+func newCodexMockSSEServer(captureBody func([]byte)) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if captureBody != nil {
+			body, _ := io.ReadAll(r.Body)
+			captureBody(body)
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":0,\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":[]}}\n\n"))
+	}))
+}
+
+func TestCodexResponsesSingleSerializationAvoidsDoubleImageCopy(t *testing.T) {
+	const imageBytes = 4 << 20
+	const maxSingleSerializationBytes = 6 << 20
+
+	drainStream := func(t *testing.T, res *cliproxyexecutor.StreamResult) {
+		t.Helper()
+		if res == nil || res.Chunks == nil {
+			return
+		}
+		for range res.Chunks {
+		}
+	}
+
+	t.Run("execute_minimal_payload", func(t *testing.T) {
+		payload := makeCodexMinimalLargeImagePayload(imageBytes)
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+
+		exec := NewCodexExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth(captureServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-min"}},
+		}
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute: %v", errExec)
+		}
+		if ojson.GetBytesNoCopy(gotBody, "stream").Type != ojson.True {
+			t.Fatalf("expected stream=true, got %s", ojson.GetBytesNoCopy(gotBody, "stream").Raw)
+		}
+		if ojson.GetBytesNoCopy(gotBody, "store").Type != ojson.False {
+			t.Fatalf("expected store=false, got %s", ojson.GetBytesNoCopy(gotBody, "store").Raw)
+		}
+		if ojson.GetBytesNoCopy(gotBody, "include.0").String() != "reasoning.encrypted_content" {
+			t.Fatalf("expected reasoning.encrypted_content include, got %s", ojson.GetBytesNoCopy(gotBody, "include").Raw)
+		}
+		if gotLen := len(ojson.GetBytesNoCopy(gotBody, "input.0.content.0.image_url").String()); gotLen != len("data:image/png;base64,")+imageBytes {
+			t.Fatalf("image_url len = %d, want %d", gotLen, len("data:image/png;base64,")+imageBytes)
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := exec.Execute(context.Background(), benchAuth, req, opts); errBench != nil {
+					b.Fatalf("Execute: %v", errBench)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("minimal 4 MiB Execute allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("execute_system_and_unsupported_fields", func(t *testing.T) {
+		payload := makeCodexSystemAndUnsupportedFieldsLargeImagePayload(imageBytes)
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+
+		exec := NewCodexExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth(captureServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-sys"}},
+		}
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute: %v", errExec)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "input.0.role").String(); got != "developer" {
+			t.Fatalf("input.0.role = %q, want developer", got)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "input.1.arguments").String(); got != "{}" {
+			t.Fatalf("input.1.arguments = %q, want {}", got)
+		}
+		for _, removed := range []string{"user", "temperature", "top_p"} {
+			if ojson.GetBytesNoCopy(gotBody, removed).Exists() {
+				t.Fatalf("expected unsupported field %q to be deleted", removed)
+			}
+		}
+		if gotLen := len(ojson.GetBytesNoCopy(gotBody, "input.2.content.0.image_url").String()); gotLen != len("data:image/png;base64,")+imageBytes {
+			t.Fatalf("image_url len = %d, want %d", gotLen, len("data:image/png;base64,")+imageBytes)
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := exec.Execute(context.Background(), benchAuth, req, opts); errBench != nil {
+					b.Fatalf("Execute: %v", errBench)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("system + unsupported fields 4 MiB Execute allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("stream_system_and_reasoning", func(t *testing.T) {
+		payload := makeCodexLargeResponsesReasoningAndImagePayload(imageBytes, false)
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+
+		exec := NewCodexExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth(captureServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-stream"}},
+		}
+		streamRes, errStream := exec.ExecuteStream(context.Background(), auth, req, opts)
+		if errStream != nil {
+			t.Fatalf("ExecuteStream: %v", errStream)
+		}
+		drainStream(t, streamRes)
+
+		items := ojson.GetBytesNoCopy(gotBody, "input").Array()
+		if len(items) != 3 {
+			t.Fatalf("len(input) = %d, want 3", len(items))
+		}
+		if items[0].Get("role").String() != "developer" {
+			t.Fatalf("input[0].role = %q, want developer", items[0].Get("role").String())
+		}
+		if items[1].Get("type").String() != "reasoning" || items[1].Get("encrypted_content").Exists() || items[1].Get("id").Exists() {
+			t.Fatalf("unexpected reasoning item at input[1]: %s", items[1].Raw)
+		}
+		if len([]rune(items[2].Get("id").String())) > 64 {
+			t.Fatalf("expected shortened id on input[2], got len=%d", len([]rune(items[2].Get("id").String())))
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				sr, errBench := exec.ExecuteStream(context.Background(), benchAuth, req, opts)
+				if errBench != nil {
+					b.Fatalf("ExecuteStream: %v", errBench)
+				}
+				if sr != nil && sr.Chunks != nil {
+					for range sr.Chunks {
+					}
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("system + reasoning 4 MiB ExecuteStream allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("websocket_prep_system_message", func(t *testing.T) {
+		payload := makeCodexLargeResponsesReasoningAndImagePayload(imageBytes, false)
+		wsExec := NewCodexWebsocketsExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth("https://api.openai.com/v1")
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-ws"}},
+		}
+		prepared, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts)
+		if errPrep != nil {
+			t.Fatalf("prepareCodexWebsocketStream: %v", errPrep)
+		}
+		items := ojson.GetBytesNoCopy(prepared.clientBody, "input").Array()
+		if len(items) != 3 || items[0].Get("role").String() != "developer" {
+			t.Fatalf("unexpected prepared websocket input: len=%d role0=%q", len(items), items[0].Get("role").String())
+		}
+
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts); errBench != nil {
+					b.Fatalf("prepareCodexWebsocketStream: %v", errBench)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("system + reasoning 4 MiB prepareCodexWebsocketStream allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("payload_rules_preserve_final_barrier_semantics", func(t *testing.T) {
+		payload := makeCodexSystemAndUnsupportedFieldsLargeImagePayload(2048)
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Default: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-5.4", Protocol: "codex"}},
+					Params: map[string]any{"service_tier": "priority"},
+				}},
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-5.4", Protocol: "codex"}},
+					Params: map[string]any{"reasoning.effort": "medium"},
+				}},
+				Filter: []config.PayloadFilterRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-5.4", Protocol: "codex"}},
+					Params: []string{"parallel_tool_calls"},
+				}},
+			},
+		}
+		exec := NewCodexExecutor(cfg)
+		auth := newCodexSignatureTestAuth(captureServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-rules"}},
+		}
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute with payload rules: %v", errExec)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "input.0.role").String(); got != "developer" {
+			t.Fatalf("input.0.role = %q, want developer", got)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "input.1.arguments").String(); got != "{}" {
+			t.Fatalf("input.1.arguments = %q, want {}", got)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "service_tier").String(); got != "priority" {
+			t.Fatalf("service_tier = %q, want priority", got)
+		}
+		if got := ojson.GetBytesNoCopy(gotBody, "reasoning.effort").String(); got != "medium" {
+			t.Fatalf("reasoning.effort = %q, want medium", got)
+		}
+		if ojson.GetBytesNoCopy(gotBody, "parallel_tool_calls").Exists() {
+			t.Fatalf("expected filtered parallel_tool_calls to remain deleted: %s", gotBody)
+		}
+	})
+
+	t.Run("default_empty_plugin_host_keeps_single_serialization", func(t *testing.T) {
+		// Reproduce normal server startup where pluginhost.New() is installed unconditionally.
+		host := pluginhost.New()
+		sdktranslator.SetPluginHooks(host)
+		t.Cleanup(func() { sdktranslator.SetPluginHooks(nil) })
+
+		payload := makeCodexSystemAndUnsupportedFieldsLargeImagePayload(imageBytes)
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+
+		exec := NewCodexExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth(benchServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-empty-host"}},
+		}
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := exec.Execute(context.Background(), auth, req, opts); errBench != nil {
+					b.Fatalf("Execute: %v", errBench)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("4 MiB Execute with empty plugin host allocated %d B/op, want <= %d", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("dual_input_audio_parts_refresh_input_items", func(t *testing.T) {
+		raw := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_audio","data":"YQ==","format":"wav"},{"type":"input_audio","data":"Yg==","format":"mp3"}]}]}`)
+		doc := ojson.NewDoc(raw)
+		initialItems := ojson.GetBytesNoCopy(raw, "input").Array()
+		updatedItems, changed := helps.NormalizeCodexInputAudioDocWithItems(doc, initialItems)
+		if !changed {
+			t.Fatal("expected dual input_audio normalization to mutate doc")
+		}
+		wantRaw := doc.Get("input.0").Raw
+		if updatedItems[0].Raw != wantRaw {
+			t.Fatalf("cached inputItems[0] stale after dual audio rewrite:\n got: %s\nwant: %s", updatedItems[0].Raw, wantRaw)
+		}
+		if !strings.HasPrefix(updatedItems[0].Get("content.0.audio_url").String(), "data:audio/wav;base64,") ||
+			!strings.HasPrefix(updatedItems[0].Get("content.1.audio_url").String(), "data:audio/mpeg;base64,") {
+			t.Fatalf("expected both audio parts normalized in cached item: %s", updatedItems[0].Raw)
+		}
+	})
+
+	t.Run("multi_agent_v2_enabled_large_image_single_serialization", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			prefix        string
+			suffix        string
+			namespacePath string
+			encryptedPath string
+		}{
+			{
+				name:          "top_level_tools_namespace",
+				prefix:        `{"model":"gpt-5.4","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","description":"Spawns an agent.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}],"input":[{"type":"message","role":"system","content":[{"type":"input_text","text":"Be concise."}]},{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`,
+				suffix:        `"}]}]}`,
+				namespacePath: "tools.0.name",
+				encryptedPath: "tools.0.tools.0.parameters.properties.message.encrypted",
+			},
+			{
+				name:          "nested_additional_tools_namespace_with_nil_initial_cache",
+				prefix:        `{"model":"gpt-5.4","stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","description":"Spawns an agent.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]},{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`,
+				suffix:        `"}]}]}`,
+				namespacePath: "input.0.tools.0.name",
+				encryptedPath: "input.0.tools.0.tools.0.parameters.properties.message.encrypted",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var b strings.Builder
+				b.Grow(imageBytes + len(tc.prefix) + len(tc.suffix))
+				b.WriteString(tc.prefix)
+				b.WriteString(strings.Repeat("Q", imageBytes))
+				b.WriteString(tc.suffix)
+				payload := []byte(b.String())
+
+				var gotBody []byte
+				captureServer := newCodexMockSSEServer(func(body []byte) { gotBody = body })
+				defer captureServer.Close()
+
+				cfg := &config.Config{}
+				cfg.Client.Codex.OptimizeMultiAgentV2 = true
+				exec := NewCodexExecutor(cfg)
+				auth := newCodexSignatureTestAuth(captureServer.URL)
+				req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+				opts := cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatOpenAIResponse,
+					OriginalRequest: payload,
+					Headers: http.Header{
+						"Session-Id": {"sess-9190-ma2-" + tc.name},
+						"User-Agent": {codexUserAgent},
+					},
+				}
+				if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+					t.Fatalf("Execute with OptimizeMultiAgentV2: %v", errExec)
+				}
+				if gotNS := ojson.GetBytesNoCopy(gotBody, tc.namespacePath).String(); gotNS != "collaboration-optimize" {
+					t.Fatalf("%s = %q, want collaboration-optimize", tc.namespacePath, gotNS)
+				}
+				if ojson.GetBytesNoCopy(gotBody, tc.encryptedPath).Exists() {
+					t.Fatalf("expected %s to be stripped", tc.encryptedPath)
+				}
+
+				benchServer := newCodexMockSSEServer(nil)
+				defer benchServer.Close()
+				benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+				res := testing.Benchmark(func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						if _, errBench := exec.Execute(context.Background(), benchAuth, req, opts); errBench != nil {
+							b.Fatalf("Execute: %v", errBench)
+						}
+					}
+				})
+				if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+					t.Fatalf("%s 4 MiB Execute with OptimizeMultiAgentV2 allocated %d B/op, want <= %d", tc.name, res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+				}
+			})
+		}
+	})
+
+	t.Run("nil_initial_cache_configuration_update_strip_single_serialization", func(t *testing.T) {
+		// No system role or empty arguments, so translator returns nil inputItems,
+		// while thinking strips unsupported configuration_update from input.
+		var b strings.Builder
+		b.Grow(imageBytes + 1024)
+		b.WriteString(`{"model":"gpt-5.4","stream":true,"store":false,"parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,`)
+		b.WriteString(strings.Repeat("Q", imageBytes))
+		b.WriteString(`"}]}]}`)
+		payload := []byte(b.String())
+
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(body []byte) { gotBody = body })
+		defer captureServer.Close()
+
+		exec := NewCodexExecutor(&config.Config{})
+		auth := newCodexSignatureTestAuth(captureServer.URL)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9190-cfgupd"}},
+		}
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			t.Fatalf("Execute: %v", errExec)
+		}
+		if ojson.GetBytesNoCopy(gotBody, "input.#").Int() != 1 {
+			t.Fatalf("expected configuration_update stripped, got input count %d", ojson.GetBytesNoCopy(gotBody, "input.#").Int())
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := exec.Execute(context.Background(), benchAuth, req, opts); errBench != nil {
+					b.Fatalf("Execute: %v", errBench)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("4 MiB Execute stripping configuration_update with nil initial cache allocated %d B/op, want <= %d", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("escaped_web_search_call_matches_uncached_path", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			raw         []byte
+			wantChanged bool
+		}{
+			{
+				name:        "literal_in_other_item_with_escaped_type",
+				raw:         []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"mention web_search_call in text"}]},{"type":"web_search_\u0063all","id":"ws_1"}]}`),
+				wantChanged: true,
+			},
+			{
+				name:        "escaped_only_preserves_legacy_prescreen",
+				raw:         []byte(`{"model":"gpt-5.4","input":[{"type":"web_search_\u0063all","id":"ws_1"}]}`),
+				wantChanged: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				docUncached := ojson.NewDoc(tc.raw)
+				changedUncached := ensureWebSearchToolForHistoryDoc(docUncached, nil)
+
+				docCached := ojson.NewDoc(tc.raw)
+				items := ojson.GetBytesNoCopy(tc.raw, "input").Array()
+				_, changedCached := ensureWebSearchToolForHistoryDocWithItems(docCached, items, nil)
+
+				if changedUncached != tc.wantChanged || changedCached != tc.wantChanged {
+					t.Fatalf("wantChanged=%v, got uncached=%v cached=%v", tc.wantChanged, changedUncached, changedCached)
+				}
+				if string(docCached.Bytes()) != string(docUncached.Bytes()) {
+					t.Fatalf("cached vs uncached web_search_call mismatch:\ncached:   %s\nuncached: %s", docCached.Bytes(), docUncached.Bytes())
+				}
+			})
+		}
+	})
+}
+
+func BenchmarkCodexResponsesEndToEndPrep_AlreadyNormalized_8MiBImage(b *testing.B) {
+	payload := makeCodexNormalizedLargeImagePayload(8 << 20)
+	server := newCodexMockSSEServer(nil)
+	defer server.Close()
+
+	exec := NewCodexExecutor(&config.Config{})
+	auth := newCodexSignatureTestAuth(server.URL)
+	req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: payload,
+		Headers:         http.Header{"Session-Id": {"sess-9190-norm"}},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			b.Fatalf("Execute: %v", errExec)
+		}
+	}
+}
+
+func BenchmarkCodexResponsesEndToEndPrep_Minimal_8MiBImage(b *testing.B) {
+	payload := makeCodexMinimalLargeImagePayload(8 << 20)
+	server := newCodexMockSSEServer(nil)
+	defer server.Close()
+
+	exec := NewCodexExecutor(&config.Config{})
+	auth := newCodexSignatureTestAuth(server.URL)
+	req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: payload,
+		Headers:         http.Header{"Session-Id": {"sess-9190-min"}},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			b.Fatalf("Execute: %v", errExec)
+		}
+	}
+}
+
+func BenchmarkCodexResponsesEndToEndPrep_SystemMessage_8MiBImage(b *testing.B) {
+	payload := makeCodexSystemAndUnsupportedFieldsLargeImagePayload(8 << 20)
+	server := newCodexMockSSEServer(nil)
+	defer server.Close()
+
+	exec := NewCodexExecutor(&config.Config{})
+	auth := newCodexSignatureTestAuth(server.URL)
+	req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: payload,
+		Headers:         http.Header{"Session-Id": {"sess-9190-sys"}},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, errExec := exec.Execute(context.Background(), auth, req, opts); errExec != nil {
+			b.Fatalf("Execute: %v", errExec)
+		}
+	}
+}
+
+func BenchmarkCodexResponsesStreamPrep_SystemMessage_8MiBImage(b *testing.B) {
+	payload := makeCodexLargeResponsesReasoningAndImagePayload(8<<20, false)
+	server := newCodexMockSSEServer(nil)
+	defer server.Close()
+
+	exec := NewCodexExecutor(&config.Config{})
+	auth := newCodexSignatureTestAuth(server.URL)
+	req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: payload,
+		Headers:         http.Header{"Session-Id": {"sess-9190-stream"}},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sr, errExec := exec.ExecuteStream(context.Background(), auth, req, opts)
+		if errExec != nil {
+			b.Fatalf("ExecuteStream: %v", errExec)
+		}
+		if sr != nil && sr.Chunks != nil {
+			for range sr.Chunks {
+			}
+		}
+	}
+}
+
+func BenchmarkCodexResponsesWebsocketPrep_SystemMessage_8MiBImage(b *testing.B) {
+	payload := makeCodexLargeResponsesReasoningAndImagePayload(8<<20, false)
+	wsExec := NewCodexWebsocketsExecutor(&config.Config{})
+	auth := newCodexSignatureTestAuth("https://api.openai.com/v1")
+	req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatOpenAIResponse,
+		OriginalRequest: payload,
+		Headers:         http.Header{"Session-Id": {"sess-9190-ws"}},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, errPrep := wsExec.prepareCodexWebsocketStream(context.Background(), auth, req, opts); errPrep != nil {
+			b.Fatalf("prepareCodexWebsocketStream: %v", errPrep)
 		}
 	}
 }

@@ -1,10 +1,13 @@
 package responses
 
 import (
+	"bytes"
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func makeSystemAndInputImageResponsesPayloadForBench(imageBytes int) []byte {
@@ -86,6 +89,60 @@ func TestConvertOpenAIResponsesRequestToCodexLargeImageAllocations(t *testing.T)
 			t.Fatalf("expected unicode-escaped content prompt_cache_breakpoint to be stripped, got: %s", out)
 		}
 	})
+}
+
+func TestConvertOpenAIResponsesRequestToCodexDocAvoidsIntermediateSerialization(t *testing.T) {
+	inputJSON := makeSystemAndInputImageResponsesPayloadForBench(8 << 20)
+	byteOut, errByte := ConvertOpenAIResponsesRequestToCodex("gpt-5.4", inputJSON, true)
+	if errByte != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToCodex: %v", errByte)
+	}
+
+	docEnv := ConvertOpenAIResponsesRequestToCodexDoc(context.Background(), sdktranslator.RequestEnvelope{
+		Format: sdktranslator.FormatOpenAIResponse,
+		Model:  "gpt-5.4",
+		Stream: true,
+		Body:   inputJSON,
+	})
+	if docEnv.Err != nil {
+		t.Fatalf("ConvertOpenAIResponsesRequestToCodexDoc: %v", docEnv.Err)
+	}
+	if docEnv.Doc == nil {
+		t.Fatal("expected non-nil Doc")
+	}
+	if len(docEnv.InputItems) != 3 {
+		t.Fatalf("len(InputItems) = %d, want 3", len(docEnv.InputItems))
+	}
+	if gotRole := docEnv.InputItems[0].Get("role").String(); gotRole != "developer" {
+		t.Fatalf("InputItems[0].role = %q, want developer", gotRole)
+	}
+	if gotArgs := docEnv.InputItems[1].Get("arguments").String(); gotArgs != "{}" {
+		t.Fatalf("InputItems[1].arguments = %q, want {}", gotArgs)
+	}
+	if gotLen := len(docEnv.InputItems[2].Get("content.0.image_url").String()); gotLen != len("data:image/png;base64,")+(8<<20) {
+		t.Fatalf("InputItems[2] image_url len = %d, want %d", gotLen, len("data:image/png;base64,")+(8<<20))
+	}
+	if !bytes.Equal(docEnv.Doc.Bytes(), byteOut) {
+		t.Fatal("ConvertOpenAIResponsesRequestToCodexDoc bytes diverged from ConvertOpenAIResponsesRequestToCodex")
+	}
+
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			env := ConvertOpenAIResponsesRequestToCodexDoc(context.Background(), sdktranslator.RequestEnvelope{
+				Format: sdktranslator.FormatOpenAIResponse,
+				Model:  "gpt-5.4",
+				Stream: true,
+				Body:   inputJSON,
+			})
+			if env.Err != nil || env.Doc == nil || len(env.InputItems) != 3 {
+				b.Fatalf("unexpected doc env: err=%v len=%d", env.Err, len(env.InputItems))
+			}
+		}
+	})
+	if res.AllocedBytesPerOp() > 512<<10 {
+		t.Fatalf("ConvertOpenAIResponsesRequestToCodexDoc allocated %d B/op for 8 MiB payload, want <= %d", res.AllocedBytesPerOp(), 512<<10)
+	}
 }
 
 func BenchmarkConvertOpenAIResponsesRequestToCodexSystemAndInputImage(b *testing.B) {

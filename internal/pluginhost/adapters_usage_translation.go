@@ -762,6 +762,24 @@ func normalizedBody(src, out []byte) []byte {
 	return out
 }
 
+func (h *Host) HasActiveRequestNormalizer() bool {
+	for _, record := range h.activeRecords() {
+		if !h.isPluginFused(record.id) && record.plugin.Capabilities.RequestNormalizer != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) HasActiveRequestTranslator() bool {
+	for _, record := range h.activeRecords() {
+		if !h.isPluginFused(record.id) && record.plugin.Capabilities.RequestTranslator != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {
 	current := body
 	for _, record := range h.activeRecords() {

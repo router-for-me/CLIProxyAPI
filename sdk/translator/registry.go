@@ -14,6 +14,7 @@ import (
 type Registry struct {
 	mu              sync.RWMutex
 	requests        map[Format]map[Format]RequestEnvelopeTransform
+	requestDocs     map[Format]map[Format]RequestDocTransform
 	responses       map[Format]map[Format]ResponseTransform
 	hooks           PluginHooks
 	useDefaultHooks bool
@@ -22,8 +23,9 @@ type Registry struct {
 // NewRegistry constructs an empty translator registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		requests:  make(map[Format]map[Format]RequestEnvelopeTransform),
-		responses: make(map[Format]map[Format]ResponseTransform),
+		requests:    make(map[Format]map[Format]RequestEnvelopeTransform),
+		requestDocs: make(map[Format]map[Format]RequestDocTransform),
+		responses:   make(map[Format]map[Format]ResponseTransform),
 	}
 }
 
@@ -59,6 +61,12 @@ func (r *Registry) Register(from, to Format, request RequestTransform, response 
 			req.Body, req.Err = request(req.Model, req.Body, req.Stream)
 			return req
 		}
+		if byTarget, ok := r.requestDocs[from]; ok {
+			delete(byTarget, to)
+			if len(byTarget) == 0 {
+				delete(r.requestDocs, from)
+			}
+		}
 	}
 
 	if _, ok := r.responses[from]; !ok {
@@ -77,6 +85,49 @@ func (r *Registry) RegisterRequestEnvelope(from, to Format, request RequestEnvel
 	}
 	if request != nil {
 		r.requests[from][to] = request
+		if byTarget, ok := r.requestDocs[from]; ok {
+			delete(byTarget, to)
+			if len(byTarget) == 0 {
+				delete(r.requestDocs, from)
+			}
+		}
+	}
+}
+
+// RegisterRequestDoc stores a doc-native request transform and updates the
+// byte-returning request table so both TranslateRequestEnvelope and
+// TranslateRequestEnvelopeDoc remain consistent.
+func (r *Registry) RegisterRequestDoc(from, to Format, requestDoc RequestDocTransform) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if requestDoc == nil {
+		return
+	}
+	if _, ok := r.requestDocs[from]; !ok {
+		r.requestDocs[from] = make(map[Format]RequestDocTransform)
+	}
+	r.requestDocs[from][to] = requestDoc
+
+	if _, ok := r.requests[from]; !ok {
+		r.requests[from] = make(map[Format]RequestEnvelopeTransform)
+	}
+	r.requests[from][to] = func(ctx context.Context, req RequestEnvelope) RequestEnvelope {
+		docEnv := requestDoc(ctx, req)
+		if docEnv.Model != "" {
+			req.Model = docEnv.Model
+		}
+		if docEnv.ModelInfo != nil {
+			req.ModelInfo = docEnv.ModelInfo
+		}
+		if docEnv.Err != nil {
+			req.Err = docEnv.Err
+		}
+		req.ConfigurationUpdatesChanged = req.ConfigurationUpdatesChanged || docEnv.ConfigurationUpdatesChanged
+		if docEnv.Doc != nil {
+			req.Body = docEnv.Doc.Bytes()
+		}
+		return req
 	}
 }
 
@@ -90,6 +141,12 @@ func (r *Registry) Unregister(from, to Format) {
 		delete(byTarget, to)
 		if len(byTarget) == 0 {
 			delete(r.requests, from)
+		}
+	}
+	if byTarget, ok := r.requestDocs[from]; ok {
+		delete(byTarget, to)
+		if len(byTarget) == 0 {
+			delete(r.requestDocs, from)
 		}
 	}
 	if byTarget, ok := r.responses[from]; ok {
@@ -185,6 +242,105 @@ func (r *Registry) TranslateRequestEnvelope(ctx context.Context, from, to Format
 	}
 	req.Format = to
 	return req
+}
+
+// TranslateRequestEnvelopeDoc translates a complete request envelope into an
+// in-place *ojson.Doc. When a doc-native transform is registered and no plugin
+// hooks are installed, intermediate full-body serialization is avoided.
+func (r *Registry) TranslateRequestEnvelopeDoc(ctx context.Context, from, to Format, req RequestEnvelope) RequestDocEnvelope {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	var fn RequestEnvelopeTransform
+	if byTarget, ok := r.requests[from]; ok {
+		fn = byTarget[to]
+	}
+	var fnDoc RequestDocTransform
+	if byTarget, ok := r.requestDocs[from]; ok {
+		fnDoc = byTarget[to]
+	}
+	hooks := r.pluginHooksLocked()
+	r.mu.RUnlock()
+
+	requestNormalizerActive := hasActiveRequestNormalizer(hooks)
+	if fnDoc != nil && !requestNormalizerActive {
+		summaryConfig := thinking.ExtractTranslatedSummaryConfig(req.Body, from.String(), to.String())
+		out := fnDoc(ctx, req)
+		if out.Model == "" {
+			out.Model = req.Model
+		}
+		if out.ModelInfo == nil {
+			out.ModelInfo = req.ModelInfo
+		}
+		if out.Err == nil {
+			out.Err = req.Err
+		}
+		out.Stream = req.Stream
+		out.ConfigurationUpdatesChanged = req.ConfigurationUpdatesChanged || out.ConfigurationUpdatesChanged
+		if summaryConfig.Mode != thinking.SummaryUnspecified {
+			if out.Doc == nil {
+				out.Doc = ojson.NewDoc(req.Body)
+			}
+			if out.Doc.Len() > 0 {
+				thinking.ApplySummaryConfigForModelDoc(out.Doc, to.String(), out.Model, summaryConfig)
+			}
+		}
+		if out.Doc == nil {
+			out.Doc = ojson.NewDoc(req.Body)
+		}
+		out.Format = to
+		return out
+	}
+
+	if fn == nil && fnDoc == nil && !requestNormalizerActive && !hasActiveRequestTranslator(hooks) {
+		doc := ojson.NewDoc(req.Body)
+		if req.Model != "" && ojson.GetBytesNoCopy(req.Body, "model").String() != req.Model {
+			if errSet := doc.Set("model", req.Model); errSet != nil {
+				log.Warnf("translator: failed to normalize model in request fallback: %v", errSet)
+			}
+		}
+		return RequestDocEnvelope{
+			Format:                      to,
+			Model:                       req.Model,
+			Stream:                      req.Stream,
+			Doc:                         doc,
+			ModelInfo:                   req.ModelInfo,
+			ConfigurationUpdatesChanged: req.ConfigurationUpdatesChanged,
+			Err:                         req.Err,
+		}
+	}
+
+	translated := r.TranslateRequestEnvelope(ctx, from, to, req)
+	return RequestDocEnvelope{
+		Format:                      translated.Format,
+		Model:                       translated.Model,
+		Stream:                      translated.Stream,
+		Doc:                         ojson.NewDoc(translated.Body),
+		ModelInfo:                   translated.ModelInfo,
+		ConfigurationUpdatesChanged: translated.ConfigurationUpdatesChanged,
+		Err:                         translated.Err,
+	}
+}
+
+func hasActiveRequestNormalizer(hooks PluginHooks) bool {
+	if hooks == nil {
+		return false
+	}
+	if opt, ok := hooks.(OptionalRequestPluginHooks); ok {
+		return opt.HasActiveRequestNormalizer()
+	}
+	return true
+}
+
+func hasActiveRequestTranslator(hooks PluginHooks) bool {
+	if hooks == nil {
+		return false
+	}
+	if opt, ok := hooks.(OptionalRequestPluginHooks); ok {
+		return opt.HasActiveRequestTranslator()
+	}
+	return true
 }
 
 // configurationUpdates captures only Responses update items before and after a plugin
@@ -411,6 +567,11 @@ func RegisterRequestEnvelope(from, to Format, request RequestEnvelopeTransform) 
 	defaultRegistry.RegisterRequestEnvelope(from, to, request)
 }
 
+// RegisterRequestDoc stores a doc-native request transform on the default registry.
+func RegisterRequestDoc(from, to Format, requestDoc RequestDocTransform) {
+	defaultRegistry.RegisterRequestDoc(from, to, requestDoc)
+}
+
 // SetPluginHooks stores plugin hooks on the default registry.
 func SetPluginHooks(hooks PluginHooks) {
 	defaultRegistry.SetPluginHooks(hooks)
@@ -429,6 +590,12 @@ func TranslateRequest(from, to Format, model string, rawJSON []byte, stream bool
 // TranslateRequestEnvelope translates a complete request envelope using the default registry.
 func TranslateRequestEnvelope(ctx context.Context, from, to Format, req RequestEnvelope) RequestEnvelope {
 	return defaultRegistry.TranslateRequestEnvelope(ctx, from, to, req)
+}
+
+// TranslateRequestEnvelopeDoc translates a complete request envelope into an
+// in-place *ojson.Doc using the default registry.
+func TranslateRequestEnvelopeDoc(ctx context.Context, from, to Format, req RequestEnvelope) RequestDocEnvelope {
+	return defaultRegistry.TranslateRequestEnvelopeDoc(ctx, from, to, req)
 }
 
 // NormalizeRequest executes registered plugin request normalizer hooks on the default registry.

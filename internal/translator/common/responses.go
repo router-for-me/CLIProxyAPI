@@ -208,6 +208,13 @@ func SanitizeOrphanResponsesToolOutputsDoc(doc *ojson.Doc) bool {
 // standalone function_call_output and custom_tool_call_output items without
 // call_id into user message items in-place on the document returned by ensureDoc.
 func SanitizeOrphanResponsesToolOutputsInputDoc(inputResult ojson.Result, ensureDoc func() *ojson.Doc) bool {
+	return SanitizeOrphanResponsesToolOutputsInputDocWithCallback(inputResult, ensureDoc, nil)
+}
+
+// SanitizeOrphanResponsesToolOutputsInputDocWithCallback behaves like
+// SanitizeOrphanResponsesToolOutputsInputDoc and invokes onEdit with each input
+// array index modified in place on the target document.
+func SanitizeOrphanResponsesToolOutputsInputDocWithCallback(inputResult ojson.Result, ensureDoc func() *ojson.Doc, onEdit func(index int)) bool {
 	if !inputResult.IsArray() || ensureDoc == nil {
 		return false
 	}
@@ -264,6 +271,9 @@ func SanitizeOrphanResponsesToolOutputsInputDoc(inputResult ojson.Result, ensure
 				itemPath := fmt.Sprintf("input.%d.call_id", i)
 				if errSet := ensureDoc().Set(itemPath, resolvedCallID); errSet == nil {
 					changed = true
+					if onEdit != nil {
+						onEdit(i)
+					}
 				}
 			}
 			continue
@@ -279,6 +289,9 @@ func SanitizeOrphanResponsesToolOutputsInputDoc(inputResult ojson.Result, ensure
 		itemPath := fmt.Sprintf("input.%d", i)
 		if setOrphanResponsesToolOutputMessageDoc(ensureDoc(), itemPath, item) {
 			changed = true
+			if onEdit != nil {
+				onEdit(i)
+			}
 		}
 	}
 	return changed

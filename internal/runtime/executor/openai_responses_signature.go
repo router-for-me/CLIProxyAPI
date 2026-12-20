@@ -162,6 +162,10 @@ func sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLDo
 }
 
 func sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDoc(ctx context.Context, provider string, doc *ojson.Doc, isCompat bool, targetModel string, baseURL string) ([]ojson.Result, bool) {
+	return sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, provider, doc, nil, isCompat, targetModel, baseURL)
+}
+
+func sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx context.Context, provider string, doc *ojson.Doc, inputItems []ojson.Result, isCompat bool, targetModel string, baseURL string) ([]ojson.Result, bool) {
 	targetProvider := signature.SignatureProviderFromModelName(targetModel)
 	metaPolicy := metaSignatureForeign
 	if targetProvider == signature.SignatureProviderMeta {
@@ -171,7 +175,7 @@ func sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLIt
 			metaPolicy = metaSignatureAllowRouted
 		}
 	}
-	return sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsItemsDoc(ctx, provider, doc, isCompat, isCompat, metaPolicy, targetProvider, isOpenRouterUpstreamURL(baseURL))
+	return sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsItemsDocWithItems(ctx, provider, doc, inputItems, isCompat, isCompat, metaPolicy, targetProvider, isOpenRouterUpstreamURL(baseURL))
 }
 
 func sanitizeOpenAIResponsesReasoningEncryptedContentKeepForeign(ctx context.Context, provider string, body []byte) []byte {
@@ -266,14 +270,20 @@ func sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsDoc(ctx context.
 }
 
 func sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsItemsDoc(ctx context.Context, provider string, doc *ojson.Doc, isCompat bool, keepForeign bool, metaPolicy metaSignaturePolicy, targetProvider signature.SignatureProvider, allowRouterSuffix bool) ([]ojson.Result, bool) {
+	return sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsItemsDocWithItems(ctx, provider, doc, nil, isCompat, keepForeign, metaPolicy, targetProvider, allowRouterSuffix)
+}
+
+func sanitizeOpenAIResponsesReasoningEncryptedContentWithOptionsItemsDocWithItems(ctx context.Context, provider string, doc *ojson.Doc, items []ojson.Result, isCompat bool, keepForeign bool, metaPolicy metaSignaturePolicy, targetProvider signature.SignatureProvider, allowRouterSuffix bool) ([]ojson.Result, bool) {
 	if doc == nil || doc.Len() == 0 {
 		return nil, false
 	}
-	inputResult := doc.Get("input")
-	if !inputResult.Exists() || !inputResult.IsArray() {
-		return nil, false
+	if items == nil {
+		inputResult := doc.Get("input")
+		if !inputResult.Exists() || !inputResult.IsArray() {
+			return nil, false
+		}
+		items = inputResult.Array()
 	}
-	items := inputResult.Array()
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
 		provider = "openai responses upstream"

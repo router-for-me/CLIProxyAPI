@@ -155,7 +155,7 @@ func ApplyThinkingDoc(doc *ojson.Doc, model, fromFormat, toFormat, providerKey s
 		return nil
 	}
 	summaryConfig := ExtractSummaryConfigDoc(doc, toFormat)
-	_, err := applyThinkingDocCore(doc, doc.Len() > 0, nil, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig)
+	_, _, err := applyThinkingDocCore(doc, doc.Len() > 0, nil, nil, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig)
 	return err
 }
 
@@ -171,7 +171,7 @@ func ApplyThinkingWithSummaryDoc(doc *ojson.Doc, model, fromFormat, toFormat, pr
 	if doc == nil {
 		return nil
 	}
-	_, err := applyThinkingDocCore(doc, doc.Len() > 0, nil, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig)
+	_, _, err := applyThinkingDocCore(doc, doc.Len() > 0, nil, nil, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig)
 	return err
 }
 
@@ -187,7 +187,7 @@ func ApplyThinkingWithSourceAndSummaryDoc(doc *ojson.Doc, sourceBody []byte, mod
 	if doc == nil {
 		return nil
 	}
-	_, err := applyThinkingDocCore(doc, doc.Len() > 0, sourceBody, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig, normalizedUpdatesChanged...)
+	_, _, err := applyThinkingDocCore(doc, doc.Len() > 0, nil, sourceBody, model, fromFormat, toFormat, providerKey, nil, false, summaryConfig, normalizedUpdatesChanged...)
 	return err
 }
 
@@ -201,11 +201,18 @@ func ApplyThinkingWithFallbackModelInfoAndSummary(body, sourceBody []byte, model
 // ApplyThinkingWithFallbackModelInfoAndSummaryDoc applies thinking onto doc in place
 // using the global registry first and falling back to fallbackModelInfo.
 func ApplyThinkingWithFallbackModelInfoAndSummaryDoc(doc *ojson.Doc, sourceBody []byte, model, fromFormat, toFormat, providerKey string, fallbackModelInfo *registry.ModelInfo, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) error {
-	if doc == nil {
-		return nil
-	}
-	_, err := applyThinkingDocCore(doc, doc.Len() > 0, sourceBody, model, fromFormat, toFormat, providerKey, fallbackModelInfo, false, summaryConfig, normalizedUpdatesChanged...)
+	_, err := ApplyThinkingWithFallbackModelInfoAndSummaryDocWithInputItems(doc, nil, sourceBody, model, fromFormat, toFormat, providerKey, fallbackModelInfo, summaryConfig, normalizedUpdatesChanged...)
 	return err
+}
+
+// ApplyThinkingWithFallbackModelInfoAndSummaryDocWithInputItems applies thinking
+// onto doc in place while reusing a caller-supplied input items slice.
+func ApplyThinkingWithFallbackModelInfoAndSummaryDocWithInputItems(doc *ojson.Doc, inputItems []ojson.Result, sourceBody []byte, model, fromFormat, toFormat, providerKey string, fallbackModelInfo *registry.ModelInfo, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) ([]ojson.Result, error) {
+	if doc == nil {
+		return inputItems, nil
+	}
+	updatedItems, _, err := applyThinkingDocCore(doc, doc.Len() > 0, inputItems, sourceBody, model, fromFormat, toFormat, providerKey, fallbackModelInfo, false, summaryConfig, normalizedUpdatesChanged...)
+	return updatedItems, err
 }
 
 // ApplyThinkingWithModelInfo applies thinking with the exact configured model
@@ -242,26 +249,33 @@ func ApplyThinkingWithModelInfoAndSummary(body, sourceBody []byte, model string,
 // ApplyThinkingWithModelInfoAndSummaryDoc applies the exact configured model
 // definition onto doc in place with a pre-resolved summary intent.
 func ApplyThinkingWithModelInfoAndSummaryDoc(doc *ojson.Doc, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, modelInfo *registry.ModelInfo, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) error {
-	if doc == nil {
-		return nil
-	}
-	_, err := applyThinkingDocCore(doc, doc.Len() > 0, sourceBody, model, fromFormat, toFormat, providerKey, modelInfo, true, summaryConfig, normalizedUpdatesChanged...)
+	_, err := ApplyThinkingWithModelInfoAndSummaryDocWithInputItems(doc, nil, sourceBody, model, fromFormat, toFormat, providerKey, modelInfo, summaryConfig, normalizedUpdatesChanged...)
 	return err
+}
+
+// ApplyThinkingWithModelInfoAndSummaryDocWithInputItems applies the exact
+// configured model definition onto doc in place while reusing inputItems.
+func ApplyThinkingWithModelInfoAndSummaryDocWithInputItems(doc *ojson.Doc, inputItems []ojson.Result, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, modelInfo *registry.ModelInfo, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) ([]ojson.Result, error) {
+	if doc == nil {
+		return inputItems, nil
+	}
+	updatedItems, _, err := applyThinkingDocCore(doc, doc.Len() > 0, inputItems, sourceBody, model, fromFormat, toFormat, providerKey, modelInfo, true, summaryConfig, normalizedUpdatesChanged...)
+	return updatedItems, err
 }
 
 func applyThinking(body, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, resolvedModelInfo *registry.ModelInfo, modelInfoResolved bool, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) ([]byte, error) {
 	docValid := len(body) > 0 && ojson.ValidBytes(body)
 	doc := ojson.NewDoc(body)
-	modified, err := applyThinkingDocCore(doc, docValid, sourceBody, model, fromFormat, toFormat, providerKey, resolvedModelInfo, modelInfoResolved, summaryConfig, normalizedUpdatesChanged...)
+	_, modified, err := applyThinkingDocCore(doc, docValid, nil, sourceBody, model, fromFormat, toFormat, providerKey, resolvedModelInfo, modelInfoResolved, summaryConfig, normalizedUpdatesChanged...)
 	if !modified {
 		return body, err
 	}
 	return doc.Bytes(), err
 }
 
-func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, resolvedModelInfo *registry.ModelInfo, modelInfoResolved bool, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) (bool, error) {
+func applyThinkingDocCore(doc *ojson.Doc, docValid bool, inputItems []ojson.Result, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, resolvedModelInfo *registry.ModelInfo, modelInfoResolved bool, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) ([]ojson.Result, bool, error) {
 	if doc == nil {
-		return false, nil
+		return inputItems, false, nil
 	}
 	modified := false
 	providerFormat := strings.ToLower(strings.TrimSpace(toFormat))
@@ -294,14 +308,16 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			if !updatesChanged && len(sourceBody) > 0 {
 				sourceConfig = extractCodexUsageConfig(sourceBody)
 			} else {
-				sourceConfig = extractCodexUsageConfigDoc(doc, docValid)
+				sourceConfig = extractCodexUsageConfigDocWithItems(doc, docValid, inputItems)
 			}
 		}
 	}
 	responseTarget := providerFormat == "codex" || providerFormat == "xai"
 	supportsUpdates := modelInfo != nil && modelInfo.SupportConfigurationUpdate
 	if responseTarget && !supportsUpdates {
-		if stripConfigurationUpdatesDoc(doc, docValid) {
+		var stripped bool
+		inputItems, stripped = stripConfigurationUpdatesDocWithItems(doc, docValid, inputItems)
+		if stripped {
 			modified = true
 		}
 	}
@@ -314,7 +330,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			"provider": providerFormat,
 			"model":    model,
 		}).Debug("thinking: unknown provider, passthrough |")
-		return modified, nil
+		return inputItems, modified, nil
 	}
 
 	// 3. Model capability check
@@ -327,20 +343,22 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		modelInfo = &levelModel
 	}
 	if nativeResponses {
-		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))
+		var normalized bool
+		var errNormalize error
+		inputItems, normalized, errNormalize = normalizeNativeResponsesEffortDocWithItems(doc, docValid, inputItems, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))
 		modified = modified || normalized
 		if errNormalize != nil {
-			return modified, errNormalize
+			return inputItems, modified, errNormalize
 		}
 	}
 	if !suffixResult.HasSuffix && len(sourceBody) > 0 && isResponsesFormat(fromFormat) && !docValid && hasThinkingConfig(extractConfigurationUpdateConfig(sourceBody)) {
 		// Do not rebuild a malformed target from a separate source update.
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if nativeResponses && !suffixResult.HasSuffix {
 		// Native Responses preserves the baseline and update timeline after validation.
 		if log.IsLevelEnabled(log.DebugLevel) && (modelInfo.Thinking != nil || modelInfo.UserDefined) {
-			if config := extractCodexUsageConfigDoc(doc, docValid); hasThinkingConfig(config) {
+			if config := extractCodexUsageConfigDocWithItems(doc, docValid, inputItems); hasThinkingConfig(config) {
 				fields := log.Fields{
 					"provider": providerKey,
 					"model":    modelInfo.ID,
@@ -356,18 +374,20 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 				entry.Debug("thinking: processed config to apply |")
 			}
 		}
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if !isPluginApplier && fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!docValid || !doc.Get("thinking").Exists() || doc.Get("thinking").Type == ojson.Null) {
 		// Native Claude effort is independent of thinking activation.
 		if applySummaryConfigForProviderDoc(doc, docValid, providerFormat, baseModel, providerKey, modelInfo, summaryConfig) {
 			modified = true
 		}
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if IsUserDefinedModel(modelInfo) || (isPluginApplier && modelInfo.Thinking == nil) {
-		userMod, errUser := applyUserDefinedModelDoc(doc, docValid, modelInfo, fromFormat, providerFormat, providerKey, suffixResult, sourceConfig, nativeResponses, summaryConfig)
-		return modified || userMod, errUser
+		var userMod bool
+		var errUser error
+		inputItems, userMod, errUser = applyUserDefinedModelDocWithItems(doc, docValid, inputItems, modelInfo, fromFormat, providerFormat, providerKey, suffixResult, sourceConfig, nativeResponses, summaryConfig)
+		return inputItems, modified || userMod, errUser
 	}
 	if modelInfo.Thinking == nil {
 		if responseTarget {
@@ -376,13 +396,13 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 					"model":    baseModel,
 					"provider": providerFormat,
 				}).Debug("thinking: model does not support thinking, stripping config |")
-				return true, nil
+				return inputItems, true, nil
 			}
 			log.WithFields(log.Fields{
 				"provider": providerFormat,
 				"model":    baseModel,
 			}).Debug("thinking: model does not support thinking, passthrough |")
-			return modified, nil
+			return inputItems, modified, nil
 		}
 		config := extractThinkingConfigDoc(doc, docValid, providerFormat)
 		hasRawThinkingField := docValid && ((providerFormat == "claude" && doc.Get("thinking").Exists()) ||
@@ -395,20 +415,20 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			if docValid && stripThinkingFieldsDoc(doc, providerFormat) {
 				modified = true
 			}
-			return modified, nil
+			return inputItems, modified, nil
 		}
 		if docValid && (providerFormat == "gemini" || providerFormat == "antigravity" || providerFormat == "interactions") && stripThinkingFieldsDoc(doc, providerFormat) {
 			log.WithFields(log.Fields{
 				"model":    baseModel,
 				"provider": providerFormat,
 			}).Debug("thinking: model does not support thinking, stripping config |")
-			return true, nil
+			return inputItems, true, nil
 		}
 		log.WithFields(log.Fields{
 			"provider": providerFormat,
 			"model":    baseModel,
 		}).Debug("thinking: model does not support thinking, passthrough |")
-		return modified, nil
+		return inputItems, modified, nil
 	}
 
 	// 4. Get config: suffix priority over body
@@ -453,7 +473,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			"model":    modelInfo.ID,
 		}).Debug("thinking: no config found, passthrough |")
 		if nativeResponses {
-			return modified, nil
+			return inputItems, modified, nil
 		}
 		if modelInfoResolved && providerFormat == "claude" && fromFormat != providerFormat && ExtractSummaryConfig(sourceBody, fromFormat).Mode == SummaryEnabled {
 			if stripInferredClaudeSummaryActivationDoc(doc, docValid, modelInfo) {
@@ -463,7 +483,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		if applySummaryConfigForProviderDoc(doc, docValid, providerFormat, baseModel, providerKey, modelInfo, summaryConfig) {
 			modified = true
 		}
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if modelInfoResolved && config.Mode == ModeLevel && modelInfo != nil && modelInfo.Thinking != nil && shouldMapConfiguredHighIntent(fromFormat, providerFormat, modelInfo) {
 		config.Level = mapConfiguredHighIntent(config.Level, modelInfo)
@@ -477,7 +497,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			"model":    modelInfo.ID,
 			"error":    err.Error(),
 		}).Warn("thinking: validation failed |")
-		return modified, err
+		return inputItems, modified, err
 	}
 
 	if validated == nil {
@@ -485,7 +505,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			"provider": providerFormat,
 			"model":    modelInfo.ID,
 		}).Warn("thinking: ValidateConfig returned nil config without error, passthrough |")
-		return modified, nil
+		return inputItems, modified, nil
 	}
 
 	log.WithFields(log.Fields{
@@ -498,15 +518,19 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 
 	// 6. Apply configuration using provider-specific applier, then restore the
 	// target summary intent that was explicit before suffix processing.
+	_, isDocApplier := applier.(ProviderDocApplier)
 	appliedMod, errApply := invokeProviderApplierOnDoc(applier, doc, &docValid, *validated, modelInfo)
 	if appliedMod {
 		modified = true
+		if !isDocApplier {
+			inputItems = nil
+		}
 	}
 	if errApply != nil {
-		return modified, errApply
+		return inputItems, modified, errApply
 	}
 	if thinkingIsFullyDisabled(*validated) || nativeResponses || (!isPluginApplier && thinkingConfigRemovedByApplierDoc(providerFormat, doc, docValid)) {
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if providerFormat == "claude" && thinkingRequestedOff(config) {
 		if doc.Get("thinking.block_binding").Exists() && util.DeleteJSONDocIfExists(doc, "thinking.block_binding") == nil {
@@ -517,7 +541,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 	if applySummaryConfigForProviderDoc(doc, docValid, providerFormat, baseModel, providerKey, modelInfo, summaryConfig) {
 		modified = true
 	}
-	return modified, nil
+	return inputItems, modified, nil
 }
 
 func invokeProviderApplierOnDoc(applier ProviderApplier, doc *ojson.Doc, docValid *bool, config ThinkingConfig, modelInfo *registry.ModelInfo) (bool, error) {
@@ -634,7 +658,7 @@ func parseSuffixToConfig(rawSuffix, provider, model string) ThinkingConfig {
 	return ThinkingConfig{}
 }
 
-func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry.ModelInfo, fromFormat, toFormat, providerKey string, suffixResult SuffixResult, sourceConfig ThinkingConfig, nativeResponses bool, summaryConfig SummaryConfig) (bool, error) {
+func applyUserDefinedModelDocWithItems(doc *ojson.Doc, docValid bool, inputItems []ojson.Result, modelInfo *registry.ModelInfo, fromFormat, toFormat, providerKey string, suffixResult SuffixResult, sourceConfig ThinkingConfig, nativeResponses bool, summaryConfig SummaryConfig) ([]ojson.Result, bool, error) {
 	modelID := ""
 	if modelInfo != nil {
 		modelID = modelInfo.ID
@@ -676,7 +700,7 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 			"model":    modelID,
 			"provider": toFormat,
 		}).Debug("thinking: user-defined model, passthrough (no config) |")
-		return applySummaryConfigForProviderDoc(doc, docValid, toFormat, modelID, providerKey, modelInfo, summaryConfig), nil
+		return inputItems, applySummaryConfigForProviderDoc(doc, docValid, toFormat, modelID, providerKey, modelInfo, summaryConfig), nil
 	}
 
 	applier, isPluginApplier := resolveProviderApplier(toFormat, providerKey)
@@ -685,7 +709,7 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 			"model":    modelID,
 			"provider": toFormat,
 		}).Debug("thinking: user-defined model, passthrough (unknown provider) |")
-		return false, nil
+		return inputItems, false, nil
 	}
 
 	if !isPluginApplier {
@@ -703,17 +727,21 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 		"budget":   config.Budget,
 		"level":    config.Level,
 	}).Debug("thinking: processed config to apply |")
+	_, isDocApplier := applier.(ProviderDocApplier)
 	modified, err := invokeProviderApplierOnDoc(applier, doc, &docValid, config, modelInfo)
+	if modified && !isDocApplier {
+		inputItems = nil
+	}
 	if err != nil {
-		return modified, err
+		return inputItems, modified, err
 	}
 	if thinkingIsFullyDisabled(config) || nativeResponses || (!isPluginApplier && thinkingConfigRemovedByApplierDoc(toFormat, doc, docValid)) {
-		return modified, nil
+		return inputItems, modified, nil
 	}
 	if applySummaryConfigForProviderDoc(doc, docValid, toFormat, modelID, providerKey, modelInfo, summaryConfig) {
 		modified = true
 	}
-	return modified, nil
+	return inputItems, modified, nil
 }
 
 func normalizeUserDefinedConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFormat, toFormat string) ThinkingConfig {
@@ -1249,10 +1277,14 @@ func codexUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
 }
 
 func extractCodexUsageConfigDoc(doc *ojson.Doc, docValid bool) ThinkingConfig {
+	return extractCodexUsageConfigDocWithItems(doc, docValid, nil)
+}
+
+func extractCodexUsageConfigDocWithItems(doc *ojson.Doc, docValid bool, inputItems []ojson.Result) ThinkingConfig {
 	if doc == nil || !docValid {
 		return ThinkingConfig{}
 	}
-	if config := extractConfigurationUpdateConfigDoc(doc, docValid); hasThinkingConfig(config) {
+	if config := extractConfigurationUpdateConfigDocWithItems(doc, docValid, inputItems); hasThinkingConfig(config) {
 		return config
 	}
 	return extractCodexConfigFromGetter(doc.Get)

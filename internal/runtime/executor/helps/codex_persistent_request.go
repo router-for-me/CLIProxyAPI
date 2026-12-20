@@ -26,11 +26,20 @@ type CodexPersistentTurn struct {
 // configuration updates can be collapsed. Developer messages are added later,
 // after history replay and before the final payload rules.
 func ApplyCodexRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, error) {
+	turn, _, err := ApplyCodexRequestThinkingDocWithItems(doc, nil, req, opts, to, codexBackend, updatesChanged)
+	return turn, err
+}
+
+// ApplyCodexRequestThinkingDocWithItems behaves like ApplyCodexRequestThinkingDoc
+// while reusing a caller-supplied input items slice to avoid re-materializing
+// doc's input array.
+func ApplyCodexRequestThinkingDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, []ojson.Result, error) {
 	var turn *CodexPersistentTurn
 	if codexBackend && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
-		sdk, err := translateSDKPersistentDoc(doc)
-		if err != nil {
-			return nil, err
+		sdk, updatedItems, errSDK := translateSDKPersistentDocWithItems(doc, inputItems)
+		inputItems = updatedItems
+		if errSDK != nil {
+			return nil, inputItems, errSDK
 		}
 		updatesChanged = updatesChanged || sdk.seen
 		if sdk.active && !thinking.ParseSuffix(req.Model).HasSuffix {
@@ -40,22 +49,24 @@ func ApplyCodexRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, 
 				info = registry.LookupModelInfo(slug, "codex")
 			}
 			if info == nil || info.Thinking == nil || !thinking.HasLevel(info.Thinking.Modes, "persistent") {
-				return nil, thinking.NewThinkingErrorWithModel(thinking.ErrThinkingNotSupported, "persistent mode requires a Codex model with persistent support", slug)
+				return nil, inputItems, thinking.NewThinkingErrorWithModel(thinking.ErrThinkingNotSupported, "persistent mode requires a Codex model with persistent support", slug)
 			}
 			if strings.TrimSpace(info.MetadataModelID) != "" {
 				slug = thinking.ParseSuffix(info.MetadataModelID).ModelName
 			}
 			template, ok := registry.CodexClientPersistentTemplate(slug)
 			if !ok {
-				return nil, thinking.NewThinkingErrorWithModel(thinking.ErrThinkingNotSupported, "persistent mode requires a complete Codex client template for this model", slug)
+				return nil, inputItems, thinking.NewThinkingErrorWithModel(thinking.ErrThinkingNotSupported, "persistent mode requires a complete Codex client template for this model", slug)
 			}
 			turn = &CodexPersistentTurn{template: template, deadline: sdk.deadline}
 		}
 	}
-	if err := ApplyRequestThinkingDoc(doc, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged); err != nil {
-		return nil, err
+	var errThink error
+	inputItems, errThink = ApplyRequestThinkingDocWithInputItems(doc, inputItems, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
+	if errThink != nil {
+		return nil, inputItems, errThink
 	}
-	return turn, nil
+	return turn, inputItems, nil
 }
 
 type sdkPersistentSettings struct {
@@ -65,40 +76,78 @@ type sdkPersistentSettings struct {
 
 const sdkPersistentPath = "reasoning.experimental.persistent"
 
-func hasSDKPersistentSettings(doc *ojson.Doc) bool {
+func hasSDKPersistentSettingsWithItems(doc *ojson.Doc, items []ojson.Result) (hasSetting, hasDeadline bool) {
 	if doc.Get(sdkPersistentPath).Exists() {
-		return true
+		hasSetting = true
+	}
+	if items != nil {
+		for _, item := range items {
+			if !hasDeadline && strings.Contains(item.Raw, "reasoning_deadline") {
+				hasDeadline = true
+			}
+			if !hasSetting && (strings.Contains(item.Raw, "configuration_update") || strings.Contains(item.Raw, `\u`)) {
+				if item.Get("type").String() == "configuration_update" && item.Get(sdkPersistentPath).Exists() {
+					hasSetting = true
+				}
+			}
+			if hasSetting && hasDeadline {
+				break
+			}
+		}
+		return hasSetting, hasDeadline
 	}
 	input := doc.Get("input")
-	// Escaped type names require the decoded comparison below.
-	if !input.IsArray() || (!strings.Contains(input.Raw, "configuration_update") && !strings.Contains(input.Raw, `\u`)) {
-		return false
+	if strings.Contains(input.Raw, "reasoning_deadline") {
+		hasDeadline = true
 	}
-	found := false
+	// Escaped type names require the decoded comparison below.
+	if hasSetting || !input.IsArray() || (!strings.Contains(input.Raw, "configuration_update") && !strings.Contains(input.Raw, `\u`)) {
+		return hasSetting, hasDeadline
+	}
 	input.ForEach(func(_, item ojson.Result) bool {
-		found = item.Get("type").String() == "configuration_update" && item.Get(sdkPersistentPath).Exists()
-		return !found
+		if item.Get("type").String() == "configuration_update" && item.Get(sdkPersistentPath).Exists() {
+			hasSetting = true
+			return false
+		}
+		return true
 	})
-	return found
+	return hasSetting, hasDeadline
 }
 
 // Only consume SDK-owned fields. A function named "clock" is a client tool.
 func translateSDKPersistentDoc(doc *ojson.Doc) (sdkPersistentSettings, error) {
+	settings, _, err := translateSDKPersistentDocWithItems(doc, nil)
+	return settings, err
+}
+
+func translateSDKPersistentDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) (sdkPersistentSettings, []ojson.Result, error) {
 	var settings sdkPersistentSettings
 	// Replayed SDK history can outlive the SDK setting after a mode switch.
-	if !hasSDKPersistentSettings(doc) && !strings.Contains(doc.Get("input").Raw, "reasoning_deadline") {
-		return settings, nil
+	hasSetting, hasDeadline := hasSDKPersistentSettingsWithItems(doc, inputItems)
+	if !hasSetting && !hasDeadline {
+		return settings, inputItems, nil
 	}
-	if err := settings.applySetting(doc, ""); err != nil {
-		return settings, err
+	if errApply := settings.applySetting(doc, ""); errApply != nil {
+		return settings, inputItems, errApply
+	}
+	items := inputItems
+	if items == nil {
+		items = doc.Get("input").Array()
 	}
 	var remove []int
 	var deadline ojson.Result
-	for i, item := range doc.Get("input").Array() {
+	for i, item := range items {
 		switch item.Get("type").String() {
 		case "configuration_update":
-			if err := settings.applySetting(doc, "input."+strconv.Itoa(i)+"."); err != nil {
-				return settings, err
+			seenBefore := settings.seen
+			if errApply := settings.applySetting(doc, "input."+strconv.Itoa(i)+"."); errApply != nil {
+				return settings, inputItems, errApply
+			}
+			if settings.seen || seenBefore {
+				if inputItems == nil {
+					inputItems = items
+				}
+				inputItems[i] = doc.Get("input." + strconv.Itoa(i))
 			}
 		case "clock_call", "clock_call_output":
 			remove = append(remove, i)
@@ -112,41 +161,48 @@ func translateSDKPersistentDoc(doc *ojson.Doc) (sdkPersistentSettings, error) {
 		}
 	}
 	if settings.active && deadline.Exists() {
-		cutoff, err := time.Parse(time.RFC3339, deadline.Get("deadline").String())
-		if _, offset := cutoff.Zone(); err != nil || offset != 0 {
-			return settings, thinking.NewThinkingError(thinking.ErrBudgetOutOfRange, "reasoning_deadline.deadline must be a UTC RFC 3339 timestamp")
+		cutoff, errParse := time.Parse(time.RFC3339, deadline.Get("deadline").String())
+		if _, offset := cutoff.Zone(); errParse != nil || offset != 0 {
+			return settings, inputItems, thinking.NewThinkingError(thinking.ErrBudgetOutOfRange, "reasoning_deadline.deadline must be a UTC RFC 3339 timestamp")
 		}
 		settings.deadline = cutoff
 	}
+	if len(remove) > 0 && inputItems == nil {
+		inputItems = items
+	}
 	for i := len(remove) - 1; i >= 0; i-- {
-		if err := doc.Delete("input." + strconv.Itoa(remove[i])); err != nil {
-			return settings, err
+		idx := remove[i]
+		if errDel := doc.Delete("input." + strconv.Itoa(idx)); errDel != nil {
+			return settings, nil, errDel
+		}
+		if inputItems != nil && idx >= 0 && idx < len(inputItems) {
+			inputItems = append(inputItems[:idx], inputItems[idx+1:]...)
 		}
 	}
 
 	if !settings.seen && len(remove) == 0 {
-		return settings, nil
+		return settings, inputItems, nil
 	}
-	foundClock, err := stripHostedClock(doc, "tools")
-	if err != nil {
-		return settings, err
+	foundClock, errClock := stripHostedClock(doc, "tools")
+	if errClock != nil {
+		return settings, inputItems, errClock
 	}
 	if settings.active && !foundClock {
-		return settings, thinking.NewThinkingError(thinking.ErrThinkingNotSupported, "persistent reasoning requires a clock tool")
+		return settings, inputItems, thinking.NewThinkingError(thinking.ErrThinkingNotSupported, "persistent reasoning requires a clock tool")
 	}
 	choice := doc.Get("tool_choice")
 	removeChoice := choice.Get("type").String() == "clock" || (choice.String() == "required" && doc.Get("tools.#").Int() == 0)
 	if choice.Get("type").String() == "allowed_tools" {
 		changed, errChoice := stripHostedClock(doc, "tool_choice.tools")
 		if errChoice != nil {
-			return settings, errChoice
+			return settings, inputItems, errChoice
 		}
 		removeChoice = changed && doc.Get("tool_choice.tools.#").Int() == 0
 	}
 	if removeChoice {
-		return settings, doc.Delete("tool_choice")
+		return settings, inputItems, doc.Delete("tool_choice")
 	}
-	return settings, nil
+	return settings, inputItems, nil
 }
 
 func stripHostedClock(doc *ojson.Doc, path string) (bool, error) {
