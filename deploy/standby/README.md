@@ -8,8 +8,8 @@ Nodes are ranked in `cpa_standby.py` (`NODES`), or in `~/.config/cli-proxy-api/s
 
 ```json
 [{"name": "dev-box", "ip": "100.111.125.36"},
- {"name": "ally-x", "ip": "100.111.125.38"},
- {"name": "studio-01", "ip": "100.104.231.93"}]
+ {"name": "studio-01", "ip": "100.104.231.93"},
+ {"name": "ally-x", "ip": "100.111.125.38"}]
 ```
 
 ## How tokens stay fresh
