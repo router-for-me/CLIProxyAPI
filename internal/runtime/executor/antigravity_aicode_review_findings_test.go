@@ -596,15 +596,16 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 				var seenHeader string
 				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						form, _ := io.ReadAll(req.Body)
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-hdr-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+							Body:       io.NopCloser(strings.NewReader(aicodeTokenGrantEcho(form, "aicode-hdr-tok"))),
 						}, nil
 					}
 					seenHeader = req.Header.Get("X-Goog-User-Project")
 					body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`
-					if strings.Contains(req.URL.Path, "/v1alpha:") {
+					if strings.Contains(req.URL.Path, "/v1alpha:") || strings.HasPrefix(req.URL.Path, "/v1beta/") {
 						body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
 					}
 					return &http.Response{

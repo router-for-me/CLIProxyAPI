@@ -1015,12 +1015,8 @@ func ResolveAntigravityUserAgent(auth *Auth, platform string) string {
 
 // ResolveAntigravityAICodeMode resolves the live environment override and provider setting.
 func ResolveAntigravityAICodeMode(configured string) string {
-	// Preserve the boolean spellings accepted by older Home quota collectors.
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("USE_AICODE"))) {
-	case "1", "t", "true", "yes", "on":
-		return config.AntigravityAICodeEndpointModeV1Alpha
-	case "0", "f", "false", "no", "off":
-		return config.AntigravityAICodeEndpointModeV1Internal
+	if mode := antigravityAICodeEnvMode(); mode != "" {
+		return mode
 	}
 	if mode, ok := config.NormalizeAntigravityAICodeEndpointMode(configured); ok && mode != "" {
 		return mode
@@ -1028,12 +1024,34 @@ func ResolveAntigravityAICodeMode(configured string) string {
 	return config.AntigravityAICodeEndpointModeV1Internal
 }
 
-func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
+// antigravityAICodeEnvMode returns the mode forced by USE_AICODE, or "" when unset or unparseable.
+func antigravityAICodeEnvMode() string {
+	// Preserve the boolean spellings accepted by older Home quota collectors.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("USE_AICODE"))) {
+	case "1", "t", "true", "yes", "on":
+		return config.AntigravityAICodeEndpointModeV1Alpha
+	case "0", "f", "false", "no", "off":
+		return config.AntigravityAICodeEndpointModeV1Internal
+	}
+	return ""
+}
+
+// ResolveAntigravityAICodeModeForAuth resolves the AICode endpoint mode for one
+// credential: enterprise subscriptions use v1alpha whatever the provider
+// setting is, and USE_AICODE still overrides both.
+func ResolveAntigravityAICodeModeForAuth(auth *Auth, configured string) string {
+	if antigravityAICodeEnvMode() == "" && AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return config.AntigravityAICodeEndpointModeV1Alpha
+	}
+	return ResolveAntigravityAICodeMode(configured)
+}
+
+func resolveAntigravityAICodeModeForSnapshot(auth *Auth, cfg *config.Config) string {
 	var mode string
 	if cfg != nil {
 		mode = cfg.Antigravity.AICodeEndpointMode
 	}
-	return ResolveAntigravityAICodeMode(mode)
+	return ResolveAntigravityAICodeModeForAuth(auth, mode)
 }
 
 // NormalizeAntigravityQuotaProjectID validates a single candidate without falling back to other fields.
@@ -1146,6 +1164,9 @@ func ResolveAntigravityCustomAICodeBaseURL(auth *Auth) (string, bool) {
 			return validated, true
 		}
 	}
+	if AntigravityUsesEnterpriseAICodeRoute(auth) {
+		return antigravity.BusinessAICodeAPIEndpoint, true
+	}
 	return "", false
 }
 
@@ -1177,11 +1198,12 @@ func ResolveAntigravityAICodeEndpoint(auth *Auth, fallback string) (string, bool
 }
 
 // AntigravityProbeRoute binds persisted hints to the exact proxy, client,
-// endpoint and quota project used to probe the account.
+// endpoint and AICode resource (quota project, plus the licence location on
+// Business AICode) used to probe the account.
 func AntigravityProbeRoute(auth *Auth, proxy, ua, mode, fallback string) (route, endpoint string) {
 	if mode != "" && mode != config.AntigravityAICodeEndpointModeV1Internal {
 		base, explicit := ResolveAntigravityAICodeEndpoint(auth, fallback)
-		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, ResolveAntigravityAICodeQuotaProject(auth))
+		proxy = fmt.Sprintf("%s|aicode=%s|%s|%t|%s", proxy, mode, base, explicit, AntigravityAICodeRouteResource(auth))
 		endpoint = base
 	}
 	return AntigravityCatalogRouteFingerprint(proxy, ua), endpoint
@@ -1196,14 +1218,14 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 			proxy = strings.TrimSpace(cfg.ProxyURL)
 		}
 	}
-	return AntigravityProbeRoute(auth, proxy, ResolveAntigravityUserAgent(auth, platform), resolveAntigravityAICodeModeForSnapshot(cfg), "")
+	return AntigravityProbeRoute(auth, proxy, ResolveAntigravityUserAgent(auth, platform), resolveAntigravityAICodeModeForSnapshot(auth, cfg), "")
 }
 
 // AntigravitySnapshotRouteFingerprint computes the canonical route fingerprint for
 // an Antigravity catalog snapshot from the effective AICode endpoint mode, explicit
 // AICode base URL override (if any), and normalized quota project.
 func AntigravitySnapshotRouteFingerprint(auth *Auth, cfg *config.Config) string {
-	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(cfg))
+	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(auth, cfg))
 }
 
 // AntigravitySnapshotRouteFingerprintForMode computes the canonical route fingerprint
@@ -1218,8 +1240,8 @@ func AntigravitySnapshotRouteFingerprintForMode(auth *Auth, aicodeMode string) s
 		return fmt.Sprintf("%x", sum)
 	}
 	explicitBase, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeQuotaProjectForSnapshot(auth)
-	sum := sha256.Sum256([]byte(fmt.Sprintf("mode=%q|base=%q|explicit=%t|quota=%q", mode, explicitBase, explicit, quotaProject)))
+	routeResource := AntigravityAICodeRouteResource(auth)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("mode=%q|base=%q|explicit=%t|quota=%q", mode, explicitBase, explicit, routeResource)))
 	return fmt.Sprintf("%x", sum)
 }
 
@@ -2704,6 +2726,9 @@ func matchedPersistedAntigravityCatalog(auth *Auth, cfg *config.Config) (ojson.R
 var antigravityCatalogNow = time.Now
 
 func authMetadataHasAntigravityScope(auth *Auth) bool {
+	if tokenScope := AntigravityAICodeTokenScope(auth); tokenScope == antigravity.BusinessAICodeScope {
+		return !AntigravityAICodeGrantDeniedForScope(auth, tokenScope)
+	}
 	if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
 		granted, _ := value.(bool)
 		return granted

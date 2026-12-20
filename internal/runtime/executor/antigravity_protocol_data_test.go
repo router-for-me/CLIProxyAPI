@@ -40,7 +40,7 @@ func TestAntigravityProjectFilterProtectsUpstreamFieldsOnly(t *testing.T) {
 			t.Fatalf("project_id accepted %q: %q", project, got)
 		}
 		auth.Attributes["header:X-Goog-User-Project"] = project
-		req, errBuild := exec.buildAntigravityUpstreamHTTPRequest(t.Context(), auth, base, antigravityAICodeGeneratePath, false, "", "token", []byte(`{}`), antigravityRequestOptions{}, "quota-project", nil)
+		req, errBuild := exec.buildAntigravityUpstreamHTTPRequest(t.Context(), auth, base, "/v1alpha:"+antigravityAICodeGenerateMethod, false, "", "token", []byte(`{}`), antigravityRequestOptions{}, "quota-project", nil)
 		if errBuild != nil {
 			t.Fatal(errBuild)
 		}

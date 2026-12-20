@@ -301,11 +301,13 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 			wantOmitted bool
 		}{
 			{
+				// An administrator endpoint pins the consumer host, where enterprise omits the header.
 				name:       "attr_authMode_business_licensed_omits_on_aicode",
 				aicodeMode: config.AntigravityAICodeEndpointModeV1Alpha,
 				attrs: map[string]string{
 					"aicode_user_tier": "g1-pro-tier",
 					"authMode":         "business_licensed_enterprise",
+					"base_url":         "https://aicode.googleapis.com",
 				},
 				wantOmitted: true,
 			},
@@ -314,11 +316,31 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				aicodeMode: config.AntigravityAICodeEndpointModeV1Alpha,
 				attrs: map[string]string{
 					"aicode_user_tier": "g1-pro-tier",
+					"base_url":         "https://aicode.googleapis.com",
 				},
 				meta: map[string]any{
 					"authMode": "business_licensed_enterprise",
 				},
 				wantOmitted: true,
+			},
+			{
+				// Without an endpoint, enterprise uses Business AICode even in v1internal mode.
+				name:       "attr_authMode_business_licensed_keeps_on_default_business_route",
+				aicodeMode: config.AntigravityAICodeEndpointModeV1Internal,
+				attrs: map[string]string{
+					"authMode": "business_licensed_enterprise",
+				},
+				wantHeader:  "proj-authmode-attr_authMode_business_licensed_keeps_on_default_business_route",
+				wantOmitted: false,
+			},
+			{
+				name:       "meta_authMode_business_licensed_keeps_on_default_business_route",
+				aicodeMode: config.AntigravityAICodeEndpointModeV1Internal,
+				meta: map[string]any{
+					"authMode": "business_licensed_enterprise",
+				},
+				wantHeader:  "proj-authmode-meta_authMode_business_licensed_keeps_on_default_business_route",
+				wantOmitted: false,
 			},
 			{
 				name:       "meta_authMode_personal_consumer_omits_on_v1internal",
@@ -369,10 +391,11 @@ func TestCrossRepoAlignmentExecutorContracts(t *testing.T) {
 				var sawHeader bool
 				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 					if req.URL.String() == "https://oauth2.googleapis.com/token" {
+						form, _ := io.ReadAll(req.Body)
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Header:     http.Header{"Content-Type": []string{"application/json"}},
-							Body:       io.NopCloser(strings.NewReader(`{"access_token":"aicode-authmode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+							Body:       io.NopCloser(strings.NewReader(aicodeTokenGrantEcho(form, "aicode-authmode-tok"))),
 						}, nil
 					}
 					_, sawHeader = req.Header["X-Goog-User-Project"]

@@ -26,6 +26,14 @@ type LoginOptions struct {
 	Prompt func(prompt string) (string, error)
 
 	ProxyURL string
+
+	// AntigravityAuthMode selects the account type of an Antigravity login.
+	// Empty keeps the consumer flow and the mode already stored on the credential.
+	AntigravityAuthMode string
+
+	// AntigravityProjectID is the Google Cloud project that holds the licence
+	// of an enterprise Antigravity login.
+	AntigravityProjectID string
 }
 
 // DoCodexLogin triggers the Codex OAuth flow through the shared authentication manager.

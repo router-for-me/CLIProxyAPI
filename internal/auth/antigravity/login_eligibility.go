@@ -25,8 +25,13 @@ func ValidLoginProjectID(id string) bool {
 
 // HasAICodeScope reports whether the login response explicitly grants auth/aicode.
 func HasAICodeScope(scope string) bool {
+	return ScopeGrants(scope, AICodeScope)
+}
+
+// ScopeGrants reports whether a space-separated OAuth scope string contains want.
+func ScopeGrants(scope, want string) bool {
 	for _, field := range strings.Fields(scope) {
-		if field == AICodeScope {
+		if field == want {
 			return true
 		}
 	}
