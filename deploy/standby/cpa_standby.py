@@ -4,14 +4,24 @@
 Nodes are ranked in NODES (first = primary). Every standby keeps its proxy running so clients can
 fail over at once, but with `auth-refresh-standby: true`, so it serves with mirrored tokens and never
 rotates a refresh token that a higher node still owns. Every PULL_EVERY seconds it mirrors config and
-OAuth files from the highest healthy node above it (the "session packet"). When no node above it has
-answered for TAKEOVER_AFTER checks it clears the flag and owns refreshes; when a higher node is back
-it pushes every credential it refreshed (later expiry) to that node and returns to standby.
+OAuth files from the highest healthy node above it (the "session packet").
+
+It takes over refreshes only with positive evidence, for TAKEOVER_AFTER checks in a row, that no node
+above it can be refreshing (see `node_clear`): a node is clear when its proxy has refused connections
+for REFUSED_GRACE (its host is up but the proxy is not running, past any boot), or it does not answer on the Tailscale IP and either (a) this node is on the home LAN and the node's LAN
+address does not answer ping, or (b) the coordination server says the node is offline while a home
+witness is online. A node that is merely isolated (alive without internet) is never clear, because it
+would refresh superseded tokens when its link returns. It never takes over on a low, discharging battery.
+
+The moment any node above comes back it holds refreshes again, then pushes every credential it
+refreshed (later expiry) to the node once it answers. It also holds when its battery is critical, and
+it always starts held, so a restart never resumes refreshing on stale evidence. A starting node's
+`reconcile` asks every node below it to hold before adopting their newer credentials.
 
 Commands:
   cpa_standby.py install     # standby node: install controller + proxy services (systemd or launchd)
   cpa_standby.py run         # controller loop (standby nodes)
-  cpa_standby.py reconcile   # one-shot: adopt newer credentials from healthy peers (ExecStartPre on every node)
+  cpa_standby.py reconcile   # one-shot: hold the nodes below, adopt newer credentials (ExecStartPre on every node)
   cpa_standby.py status      # node health and local role
 """
 from __future__ import annotations
@@ -22,6 +32,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -36,22 +47,33 @@ CONFIG = CONF_DIR / "config.yaml"
 KEY_FILE = CONF_DIR / "sync.key"
 STATE_FILE = CONF_DIR / "standby-state.json"
 NODES_FILE = CONF_DIR / "standby-nodes.json"
+SITE_FILE = CONF_DIR / "standby-site.json"
 AUTH_DIR = HOME / ".cli-proxy-api"
 RETIRED_DIR = HOME / ".cli-proxy-api-retired"
 PORT = 8317
 
+# "lan" is the node's home LAN address: proof of death on the second path (ping), not a serving address.
 NODES = [
-    {"name": "dev-box", "ip": "100.111.125.36"},
+    {"name": "dev-box", "ip": "100.111.125.36", "lan": "192.168.1.108"},
     {"name": "studio-01", "ip": "100.104.231.93"},
-    {"name": "ally-x", "ip": "100.111.125.38"},
+    {"name": "ally-x", "ip": "100.111.125.38", "lan": "192.168.1.113"},
 ]
+# The home router (by MAC, so another network's 192.168.1.1 does not count) and always-on home nodes.
+SITE = {
+    "gateway": "192.168.1.1",
+    "gateway_mac": "d4:00:68:f6:5d:e8",
+    "witnesses": ["100.111.125.200", "100.111.125.210", "100.111.125.37"],
+}
 LINUX_SERVICE = "cli-proxy-api-backup.service"
 MAC_SERVICE = "com.cliproxyapi.backup"
 
 INTERVAL = 10
 PULL_EVERY = 60
 TAKEOVER_AFTER = 3
-RELEASE_AFTER = 3
+FENCE_SETTLE = 5
+REFUSED_GRACE = 300  # a booting primary refuses connections while its start hooks run
+BATTERY_LOW = 20
+BATTERY_CRITICAL = 10
 STANDBY_KEY = "auth-refresh-standby"
 
 
@@ -66,6 +88,13 @@ def nodes() -> list[dict]:
         return NODES
 
 
+def site() -> dict:
+    try:
+        return json.loads(SITE_FILE.read_text())
+    except (OSError, ValueError):
+        return SITE
+
+
 def tailscale_cli() -> str:
     # launchd jobs get a minimal PATH, and the macOS app ships its CLI inside the bundle.
     for candidate in (shutil.which("tailscale"), "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
@@ -75,36 +104,118 @@ def tailscale_cli() -> str:
     return "tailscale"
 
 
+def is_local(ip: str) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))
+        return True
+    except OSError:
+        return False
+
+
 def self_ips() -> set[str]:
+    # A tailscaled restarted without internet has no address, so the LAN address identifies us too.
+    mine = {n["lan"] for n in nodes() if n.get("lan") and is_local(n["lan"])}
     try:
         out = subprocess.run([tailscale_cli(), "ip", "-4"], capture_output=True, text=True, timeout=10)
-        return set(out.stdout.split())
+        return mine | set(out.stdout.split())
     except (OSError, subprocess.SubprocessError):
-        return set()
+        return mine
 
 
 def split_nodes() -> tuple[dict, list[dict], list[dict]]:
     ranked, mine = nodes(), self_ips()
     for i, node in enumerate(ranked):
-        if node["ip"] in mine:
+        if node["ip"] in mine or node.get("lan") in mine:
             return node, ranked[:i], ranked[i + 1 :]
     sys.exit(f"this host ({', '.join(sorted(mine)) or 'no tailscale ip'}) is not in the node list")
 
 
 def base(node: dict) -> str:
-    return f"http://{node['ip']}:{PORT}"
+    return f"http://{node.get('via') or node['ip']}:{PORT}"
 
 
 def health(node: dict) -> str:
+    """Health on the Tailscale IP, else "up" through the node's LAN door when that answers.
+    Later management calls use whichever address answered."""
+    status = probe(node["ip"])
+    node["via"] = node["ip"]
+    if status != "up" and node.get("lan") and probe(node["lan"]) == "up":
+        node["via"] = node["lan"]
+        return "up"
+    return status
+
+
+def probe(addr: str) -> str:
+    """up: /healthz 200; error: a listener answers but not 200 (may still refresh);
+    refused: the host is up and nothing listens (the proxy is not running); unreachable: no answer."""
     try:
-        with urllib.request.urlopen(base(node) + "/healthz", timeout=4) as r:
-            return "up" if r.status == 200 else "service-down"
+        with urllib.request.urlopen(f"http://{addr}:{PORT}/healthz", timeout=4) as r:
+            return "up" if r.status == 200 else "error"
     except urllib.error.HTTPError:
-        return "service-down"
+        return "error"
     except urllib.error.URLError as e:
-        return "service-down" if isinstance(e.reason, ConnectionRefusedError) else "unreachable"
+        return "refused" if isinstance(e.reason, ConnectionRefusedError) else "unreachable"
+    except ConnectionRefusedError:
+        return "refused"
     except OSError:
         return "unreachable"
+
+
+def ping(ip: str) -> bool:
+    flag = ["-t", "1"] if platform.system() == "Darwin" else ["-W", "1"]
+    try:
+        return subprocess.run(["ping", "-c", "1", *flag, ip], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def normalize_mac(mac: str) -> str:
+    try:
+        return ":".join(f"{int(part, 16):02x}" for part in mac.split(":"))
+    except ValueError:
+        return ""
+
+
+def neighbor_mac(ip: str) -> str:
+    cmd = ["arp", "-n", ip] if platform.system() == "Darwin" else ["ip", "neigh", "show", ip]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = re.search(r"(?:lladdr| at) ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", out)
+    return normalize_mac(found.group(1)) if found else ""
+
+
+def at_home(cfg: dict) -> bool:
+    """True when this node is on the home LAN: the home router answers and has the expected MAC."""
+    gateway = cfg.get("gateway")
+    if not gateway or not ping(gateway):
+        return False
+    want = normalize_mac(cfg.get("gateway_mac", ""))
+    return not want or neighbor_mac(gateway) == want
+
+
+def battery() -> tuple[int, bool] | None:
+    """(percent, discharging) of this machine's battery, or None when it has none."""
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        found = re.search(r"(\d+)%;\s*([a-zA-Z ]+);", out)
+        if not found:
+            return None
+        return int(found.group(1)), found.group(2).strip() == "discharging"
+    for supply in Path("/sys/class/power_supply").glob("*"):
+        try:
+            if (supply / "type").read_text().strip() != "Battery":
+                continue
+            percent = int((supply / "capacity").read_text().strip())
+            return percent, (supply / "status").read_text().strip() == "Discharging"
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def mgmt(node: dict, path: str, method: str = "GET", body: bytes | None = None) -> bytes:
@@ -267,30 +378,83 @@ def service(action: str) -> None:
     subprocess.run(["systemctl", "--user", action, LINUX_SERVICE])
 
 
+LIVENESS = {"unreachable": 0, "refused": 1, "error": 2, "up": 2}
+
+
+def node_clear(node: dict, status: str, ev: dict) -> tuple[bool, str]:
+    """Whether a higher node provably cannot be refreshing tokens, with the reason.
+
+    ev: self_online (bool), online ({ip: bool}, coordination server view), home (bool),
+    lan_alive ({lan ip: bool}), witness_online (bool), refused_for ({name: seconds}).
+    """
+    name = node["name"]
+    if status == "refused":
+        if ev["refused_for"].get(name, 0) >= REFUSED_GRACE:
+            return True, f"{name} has refused connections for {REFUSED_GRACE}s (proxy not running)"
+        return False, f"{name} refuses connections (proxy starting or restarting?)"
+    if status != "unreachable":
+        return False, f"{name} answers ({status})"
+    online = ev["online"].get(node["ip"]) if ev["self_online"] else None
+    if online:
+        return False, f"{name} unreachable but online on the tailnet (path issue?)"
+    lan = node.get("lan")
+    if ev["home"] and lan:
+        if ev["lan_alive"].get(lan):
+            return False, f"{name} answers ping on the home LAN (alive, maybe isolated)"
+        return True, f"{name} silent on Tailscale and the home LAN"
+    if online is False and ev["witness_online"]:
+        return True, f"{name} offline on the tailnet while a home witness is online"
+    return False, f"no proof {name} is down (it may be alive without internet)"
+
+
+def takeover_verdict(above: list[dict], states: list[str], ev: dict, has_config: bool,
+                     batt: tuple[int, bool] | None) -> tuple[bool, str]:
+    if not has_config:
+        return False, "no synced config yet"
+    if batt and batt[1] and batt[0] <= BATTERY_LOW:
+        return False, f"battery {batt[0]}% and discharging"
+    reasons = []
+    for node, status in zip(above, states):
+        clear, reason = node_clear(node, status, ev)
+        if not clear:
+            return False, reason
+        reasons.append(reason)
+    return True, "; ".join(reasons)
+
+
+def hold_reason(above: list[dict], seen: list[str], states: list[str],
+                batt: tuple[int, bool] | None) -> str:
+    """Why an active node must hold refreshes again now, or "" to stay active."""
+    for node, before, now in zip(above, seen, states):
+        if LIVENESS.get(now, 0) > LIVENESS.get(before, 0):
+            return f"{node['name']} is back ({before} -> {now})"
+    if batt and batt[1] and batt[0] <= BATTERY_CRITICAL:
+        return f"battery critical ({batt[0]}%)"
+    return ""
+
+
+def evidence(above: list[dict], states: list[str], refused_for: dict[str, float]) -> dict:
+    """Second-path evidence, gathered only when every node above fails its health check."""
+    self_online, online = tailnet_online()
+    cfg = site()
+    home = at_home(cfg)
+    lan_alive = {n["lan"]: ping(n["lan"]) for n, s in zip(above, states) if home and s == "unreachable" and n.get("lan")}
+    witness_online = any(online.get(ip) for ip in cfg.get("witnesses", []))
+    return {"self_online": self_online, "online": online, "home": home, "lan_alive": lan_alive,
+            "witness_online": witness_online, "refused_for": refused_for}
+
+
 def load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
     except (OSError, ValueError):
-        return {"active": False, "since": 0}
+        state = {}
+    return {"active": bool(state.get("active")), "pending_push": bool(state.get("pending_push")),
+            "seen": state.get("seen") or []}
 
 
 def save_state(state: dict) -> None:
     write_atomic(STATE_FILE, json.dumps(state).encode())
-
-
-def may_take_over(above: list[dict], states: list[str]) -> bool:
-    self_online, online = tailnet_online()
-    if not self_online:
-        log("this node is offline on the tailnet; not taking over")
-        return False
-    for node, status in zip(above, states):
-        if status == "unreachable" and online.get(node["ip"], False):
-            log(f"{node['name']} unreachable but online on the tailnet (path issue?); not taking over")
-            return False
-    if not CONFIG.exists():
-        log("no synced config yet; cannot take over")
-        return False
-    return True
 
 
 def run() -> None:
@@ -298,45 +462,96 @@ def run() -> None:
     if not above:
         sys.exit(f"{me['name']} is the primary; the controller runs on standby nodes only")
     state = load_state()
-    set_standby(me, not state["active"])
+    if state["active"]:
+        # Never resume refreshing on evidence from before the restart; re-earn the takeover.
+        state = {"active": False, "pending_push": True, "seen": []}
+        save_state(state)
+    set_standby(me, True)
     service("start")
-    down = up = 0
+    clear_runs = 0
     last_pull = 0.0
-    log(f"{me['name']} controller started (active={state['active']}, above={[n['name'] for n in above]})")
+    last_reason = ""
+    refused_since: dict[str, float] = {}
+    log(f"{me['name']} controller started held (pending push={state['pending_push']}, "
+        f"above={[n['name'] for n in above]})")
     while True:
         try:
             states = [health(n) for n in above]
+            batt = battery()
+            now = time.time()
+            for n, st in zip(above, states):
+                if st == "refused":
+                    refused_since.setdefault(n["name"], now)
+                else:
+                    refused_since.pop(n["name"], None)
+            if state["active"]:
+                reason = hold_reason(above, state["seen"], states, batt)
+                if reason:
+                    set_standby(me, True)
+                    state = {"active": False, "pending_push": True, "seen": []}
+                    save_state(state)
+                    clear_runs = 0
+                    log(f"{reason}: holding refreshes again")
             source = next((n for n, s in zip(above, states) if s == "up"), None)
             if source:
-                down, up = 0, up + 1
-                if state["active"]:
-                    if up == 1 or up >= RELEASE_AFTER:
-                        push_back(source)
-                    if up >= RELEASE_AFTER:
-                        state = {"active": False, "since": 0}
-                        save_state(state)
-                        set_standby(me, True)
-                        last_pull = 0
-                        log(f"{source['name']} healthy again: back to standby")
-                if not state["active"] and time.time() - last_pull >= PULL_EVERY:
+                clear_runs = 0
+                if state["pending_push"]:
+                    push_back(source)
+                    state["pending_push"] = False
+                    save_state(state)
+                    last_pull = 0
+                    log(f"{source['name']} healthy again: back to standby")
+                elif not state["active"] and time.time() - last_pull >= PULL_EVERY:
                     pull(source, me)
                     last_pull = time.time()
-            else:
-                up, down = 0, down + 1
-                if not state["active"] and down >= TAKEOVER_AFTER and may_take_over(above, states):
+            elif not state["active"]:
+                ok, reason = takeover_verdict(above, states, evidence(above, states, {k: now - v for k, v in refused_since.items()}),
+                                              CONFIG.exists(), batt)
+                clear_runs = clear_runs + 1 if ok else 0
+                if reason != last_reason:
+                    log(("takeover evidence: " if ok else "not taking over: ") + reason)
+                    last_reason = reason
+                if clear_runs >= TAKEOVER_AFTER:
                     set_standby(me, False)
-                    state = {"active": True, "since": time.time()}
+                    state = {"active": True, "pending_push": state["pending_push"], "seen": states}
                     save_state(state)
                     service("start")
                     seen = ", ".join(n["name"] + "=" + s for n, s in zip(above, states))
-                    log(f"no node above answers ({seen}): took over refreshes")
+                    log(f"no node above can be refreshing ({seen}; {reason}): took over refreshes")
         except (OSError, ValueError, urllib.error.URLError) as e:
             log(f"cycle error: {e}")
         time.sleep(INTERVAL)
 
 
+def fence(peers: list[dict]) -> int:
+    """Ask every answering node below to hold refreshes, so none rotates a token after we adopt it."""
+    fenced = 0
+    for peer in peers:
+        if health(peer) != "up":
+            continue
+        try:
+            if json.loads(mgmt(peer, "/config/" + STANDBY_KEY)) is True:
+                continue
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                log(f"hold request to {peer['name']} failed: {e}")
+                continue
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            log(f"hold request to {peer['name']} failed: {e}")
+            continue
+        try:
+            mgmt(peer, "/config/" + STANDBY_KEY, "PUT", b"true")
+            fenced += 1
+            log(f"asked {peer['name']} to hold refreshes")
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            log(f"hold request to {peer['name']} failed: {e}")
+    return fenced
+
+
 def reconcile() -> None:
     me, above, below = split_nodes()
+    if fence(below):
+        time.sleep(FENCE_SETTLE)  # let the peer reload and finish any refresh already in flight
     adopted = adopt_newer(above + below)
     log(f"{me['name']} reconcile: adopted {adopted} newer credential(s)")
 
@@ -346,8 +561,10 @@ def status() -> None:
     for node in above + [me] + below:
         print(f"{node['name']:10} {node['ip']:16} {health(node)}{'  <- this node' if node is me else ''}")
     standby = re.search(rf"(?m)^{STANDBY_KEY}:\s*(\S+)", CONFIG.read_text()) if CONFIG.exists() else None
-    print(f"role: {'primary' if not above else ('active' if load_state()['active'] else 'standby')}; "
-          f"{STANDBY_KEY}={standby.group(1) if standby else 'unset'}")
+    state = load_state()
+    print(f"role: {'primary' if not above else ('active' if state['active'] else 'standby')}; "
+          f"{STANDBY_KEY}={standby.group(1) if standby else 'unset'}"
+          f"{'; push-back pending' if above and state['pending_push'] else ''}")
 
 
 BIN_DIR = HOME / ".local" / "bin"

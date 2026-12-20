@@ -307,6 +307,22 @@ proxy-url: old
 	}
 }
 
+// A management save on a standby node must keep its refresh hold active.
+func TestV8KeepsAuthRefreshStandby(t *testing.T) {
+	raw := []byte("config-version: 8\nserver:\n  port: 8317\nauth-refresh-standby: true\n")
+	migrated, _, err := NormalizeConfigLayout(raw, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = ValidateV8Config(migrated); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	cfg, err := ParseConfigBytes(migrated)
+	if err != nil || !cfg.AuthRefreshStandby {
+		t.Fatalf("auth-refresh-standby lost after save normalization: error=%v\n%s", err, migrated)
+	}
+}
+
 func TestV8MigrationCommentsUnknownNestedFields(t *testing.T) {
 	raw := []byte(`server: {port: 8317}
 routing: {strategy: fill-first, session-affinity: true}

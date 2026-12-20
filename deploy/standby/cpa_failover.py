@@ -3,7 +3,12 @@
 
 Clients (Claude Code, Codex, cli-proxy-client, agy, Ada's Antigravity provider) point at http://127.0.0.1:8317. Each new TCP
 connection goes to the first upstream whose /healthz answers 200, in rank order, so a standby only
-carries traffic while every node above it is down. The node list can be overridden with
+carries traffic while every node above it is down. Each node is tried on its Tailscale IP, then on its
+home LAN address ("lan"), because a tailscaled restarted without internet has no peers at all.
+
+On a proxy node the forwarder also opens a LAN door: it listens on that node's own "lan" address (only
+while the address is on this machine) and relays to the node's own proxy, so the proxy itself keeps
+binding only its Tailscale IP and the door adds nothing beyond the home LAN. The node list can be overridden with
 ~/.config/cli-proxy-api/standby-nodes.json (same file cpa_standby.py reads). Raw TCP relay keeps streaming and WebSockets.
 
 Usage:
@@ -26,11 +31,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-LISTEN = ("127.0.0.1", 8317)
+PORT = 8317
+LISTEN = ("127.0.0.1", PORT)
 NODES = [
-    {"name": "dev-box", "ip": "100.111.125.36"},
+    {"name": "dev-box", "ip": "100.111.125.36", "lan": "192.168.1.108"},
     {"name": "studio-01", "ip": "100.104.231.93"},
-    {"name": "ally-x", "ip": "100.111.125.38"},
+    {"name": "ally-x", "ip": "100.111.125.38", "lan": "192.168.1.113"},
 ]
 NODES_FILE = Path.home() / ".config" / "cli-proxy-api" / "standby-nodes.json"
 
@@ -42,12 +48,22 @@ def load_nodes() -> list[dict]:
         return NODES
 
 
-UPSTREAMS = [(n["ip"], 8317, n["name"]) for n in load_nodes()]
+def upstreams(nodes: list[dict]) -> list[tuple[str, int, str]]:
+    out = []
+    for n in nodes:
+        out.append((n["ip"], PORT, n["name"]))
+        if n.get("lan"):
+            out.append((n["lan"], PORT, n["name"] + " lan"))
+    return out
+
+
+UPSTREAMS = upstreams(load_nodes())
 REMOTE_URLS = ["http://100.111.125.36:8317", "http://dev-box.prawn-penny.ts.net:8317"]
 LOCAL_URL = "http://127.0.0.1:8317"
 CHECK_INTERVAL = 3.0
 CHECK_TIMEOUT = 2.0
 CONNECT_TIMEOUT = 3.0
+DOOR_RETRY = 30.0
 BACKUP_SUFFIX = ".pre-failover-"
 
 HOME = Path.home()
@@ -90,9 +106,44 @@ async def health_loop() -> None:
         await asyncio.sleep(CHECK_INTERVAL)
 
 
-def candidates() -> list[tuple[str, int, str]]:
-    up = [u for u in UPSTREAMS if healthy.get(u[2])]
-    return up + [u for u in UPSTREAMS if u not in up]
+async def connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
+
+
+async def connect_any(upstreams: list[tuple[str, int, str]]):
+    """Connect to every upstream at once and keep the highest-ranked one that answers."""
+    attempts = [asyncio.ensure_future(connect(h, p)) for h, p, _ in upstreams]
+    await asyncio.gather(*attempts, return_exceptions=True)
+    chosen = None
+    for (_, _, name), task in zip(upstreams, attempts):
+        if task.exception() is not None:
+            healthy[name] = False
+        elif chosen is None:
+            chosen = task.result()
+        else:
+            task.result()[1].close()
+    return chosen
+
+
+async def open_upstream():
+    """Healthy upstreams in rank order first; when none is known healthy, try them all at once so a
+    total outage fails within CONNECT_TIMEOUT instead of one timeout per node."""
+    for host, port, name in [u for u in UPSTREAMS if healthy.get(u[2])]:
+        try:
+            return await connect(host, port)
+        except (OSError, asyncio.TimeoutError):
+            healthy[name] = False
+    return await connect_any(UPSTREAMS)
+
+
+def unavailable_response() -> bytes:
+    nodes = ", ".join(n for _, _, n in UPSTREAMS)
+    body = json.dumps({"type": "error", "error": {
+        "type": "api_error",
+        "message": f"cpa-failover: no CLIProxyAPI node is reachable ({nodes}); run `cpa-failover status`",
+    }}).encode()
+    return (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            b"Connection: close\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
 async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -111,16 +162,22 @@ async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
 
 
 async def handle(client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter) -> None:
-    upstream = None
-    for host, port, name in candidates():
-        try:
-            upstream = await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
-            break
-        except (OSError, asyncio.TimeoutError):
-            healthy[name] = False
+    upstream = await open_upstream()
     if upstream is None:
-        client_w.close()
+        try:
+            client_w.write(unavailable_response())
+            await client_w.drain()
+            # Consume what the client already sent so closing does not reset the reply away.
+            await asyncio.wait_for(client_r.read(1 << 20), 0.2)
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            client_w.close()
         return
+    await bridge(client_r, client_w, upstream)
+
+
+async def bridge(client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter, upstream) -> None:
     up_r, up_w = upstream
     try:
         await asyncio.gather(pipe(client_r, up_w), pipe(up_r, client_w))
@@ -132,11 +189,37 @@ async def handle(client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter)
                 pass
 
 
+def door_handler(target: str):
+    async def relay(client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter) -> None:
+        try:
+            upstream = await connect(target, PORT)
+        except (OSError, asyncio.TimeoutError):
+            client_w.close()
+            return
+        await bridge(client_r, client_w, upstream)
+    return relay
+
+
+async def door_loop(doors: dict) -> None:
+    """Keep a LAN door open for every node whose "lan" address is on this machine."""
+    while True:
+        for n in load_nodes():
+            lan = n.get("lan")
+            if not lan or lan in doors:
+                continue
+            try:
+                doors[lan] = await asyncio.start_server(door_handler(n["ip"]), lan, PORT, reuse_address=True)
+                log(f"LAN door open on {lan}:{PORT} -> {n['name']} {n['ip']}:{PORT}")
+            except OSError:
+                pass  # not this machine's address, or not up yet
+        await asyncio.sleep(DOOR_RETRY)
+
+
 async def serve() -> None:
     server = await asyncio.start_server(handle, *LISTEN, reuse_address=True)
     log(f"listening on {LISTEN[0]}:{LISTEN[1]} -> " + ", ".join(n for _, _, n in UPSTREAMS))
     async with server:
-        await asyncio.gather(server.serve_forever(), health_loop())
+        await asyncio.gather(server.serve_forever(), health_loop(), door_loop({}))
 
 
 def backup(path: Path) -> None:
@@ -217,8 +300,8 @@ def wait_local(timeout: float = 15.0) -> bool:
 
 def status() -> None:
     for host, port, name in UPSTREAMS:
-        print(f"{name:8} {host}:{port} {'healthy' if probe(host, port) else 'down'}")
-    print(f"local    {LISTEN[0]}:{LISTEN[1]} {'healthy' if probe(*LISTEN) else 'down'}")
+        print(f"{name:13} {host}:{port} {'healthy' if probe(host, port) else 'down'}")
+    print(f"{'local':13} {LISTEN[0]}:{LISTEN[1]} {'healthy' if probe(*LISTEN) else 'down'}")
 
 
 def main() -> None:
