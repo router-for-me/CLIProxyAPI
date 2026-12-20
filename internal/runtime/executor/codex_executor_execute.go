@@ -216,7 +216,8 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	normalizeCodexOutputBudgetDoc(doc)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	persistent, err := helps.ApplyCodexRequestThinkingDoc(doc, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	if err != nil {
 		return resp, err
 	}
 
@@ -256,13 +257,20 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	if errReplay != nil {
 		return resp, errReplay
 	}
+	replayScope.persistent = persistent
 	inputItems, _ := sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDoc(ctx, "codex executor", doc, isCompat, targetModel, baseURL)
 
 	sessionInstructions, errSession := helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, isCompactionSummary)
 	if errSession != nil {
 		return resp, errSession
 	}
-	if sessionInstructions.Managed() {
+	if !isCompactionSummary {
+		if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
+			return resp, err
+		}
+	}
+	// Developer messages can shift the indices used for input ID normalization.
+	if sessionInstructions.Managed() || persistent != nil {
 		inputItems = nil
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
@@ -581,7 +589,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		}
 		helps.NormalizeCodexInputAudioDoc(doc)
 	}
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	if _, err = helps.ApplyCodexRequestThinkingDoc(doc, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged); err != nil {
 		return resp, err
 	}
 
