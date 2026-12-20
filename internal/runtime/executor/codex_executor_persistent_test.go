@@ -1,6 +1,9 @@
 package executor
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -84,26 +87,70 @@ func TestCodexSDKPersistentRouting(t *testing.T) {
 	}
 }
 
+func TestCodexSDKPersistentLocalCompaction(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		summary := ojson.ParseBytes(body)
+		if !summary.IsObject() || summary.Get("tools").Exists() || summary.Get("reasoning.experimental.persistent").Exists() ||
+			strings.Contains(summary.Raw, "persistent_mode") || strings.Contains(summary.Raw, "clock_call") {
+			t.Error("expected a tool-free summary request without Persistent settings or instructions")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_summary","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}]}}`+"\n\n")
+	}))
+	defer server.Close()
+
+	const model = "gpt-6.3-astra"
+	info := registry.LookupStaticModelInfo(model)
+	info.IsCompat = true
+	req := cliproxyexecutor.Request{
+		Model: model,
+		Payload: []byte(`{"input":[
+			{"role":"user","content":"summarize"},
+			{"type":"clock_call","call_id":"c_1"},
+			{"type":"clock_call_output","call_id":"c_1","output":"2026-12-20T13:00:00Z"},
+			{"type":"compaction_trigger"}
+		],` + persistentSDKSettings + `}`),
+		Metadata: map[string]any{"cliproxy.resolved_codex_oauth_model_info": info},
+	}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+	resp, err := NewCodexExecutor(&config.Config{}).Execute(t.Context(), codexOAuthTestAuth(server.URL), req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ojson.GetBytes(resp.Payload, "output.0.type").String(); got != "compaction" {
+		t.Fatalf("output type = %q, want compaction", got)
+	}
+}
+
 func TestCodexSDKPersistentConfigurationUpdate(t *testing.T) {
 	const model = "gpt-6.3-astra"
-	const raw = `{"tools":[{"type":"clock"}],"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},{"role":"user","content":"review"}]}`
 	exec := NewCodexWebsocketsExecutor(&config.Config{})
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
-	for _, updates := range []bool{false, true} {
-		info := registry.LookupStaticModelInfo(model)
-		info.SupportConfigurationUpdate = updates
-		req := cliproxyexecutor.Request{Model: model, Payload: []byte(raw), Metadata: map[string]any{"cliproxy.resolved_codex_oauth_model_info": info}}
-		prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body := ojson.ParseBytes(prepared.clientBody)
-		effort := body.Get("reasoning.effort")
-		if updates {
-			effort = body.Get(`input.#(type=="configuration_update").reasoning.effort`)
-		}
-		if effort.String() != "disabled" || strings.Contains(body.Raw, "experimental") || strings.Count(body.Raw, "The task deadline is ") != 1 {
-			t.Fatalf("updates=%t: effort=%q, SDK fields=%t, deadlines=%d", updates, effort.String(), strings.Contains(body.Raw, "experimental"), strings.Count(body.Raw, "The task deadline is "))
+	for _, kind := range []string{`configuration_update`, `\u0063onfiguration_update`} {
+		raw := `{"tools":[{"type":"clock"}],"input":[{"type":"` + kind + `","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},{"role":"user","content":"review"}]}`
+		for _, updates := range []bool{false, true} {
+			info := registry.LookupStaticModelInfo(model)
+			info.SupportConfigurationUpdate = updates
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(raw), Metadata: map[string]any{"cliproxy.resolved_codex_oauth_model_info": info}}
+			prepared, err := exec.prepareCodexWebsocketStream(t.Context(), codexOAuthTestAuth("https://proxy.example.com"), req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := ojson.ParseBytes(prepared.clientBody)
+			effort := body.Get("reasoning.effort")
+			if updates {
+				effort = body.Get(`input.#(type=="configuration_update").reasoning.effort`)
+			}
+			if effort.String() != "disabled" || strings.Contains(body.Raw, "experimental") || body.Get(`tools.#(type=="clock")`).Exists() ||
+				!strings.HasPrefix(body.Get("input.0.content.0.text").String(), "<persistent_mode>") || strings.Count(body.Raw, "The task deadline is ") != 1 ||
+				!strings.HasPrefix(body.Get("input.@reverse.0.content.0.text").String(), "<current_time_reminder>") {
+				t.Errorf("type=%s updates=%t: unexpected Persistent translation (effort=%q, deadlines=%d)", kind, updates, effort.String(), strings.Count(body.Raw, "The task deadline is "))
+			}
 		}
 	}
 }

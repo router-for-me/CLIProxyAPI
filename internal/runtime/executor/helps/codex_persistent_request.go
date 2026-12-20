@@ -70,7 +70,8 @@ func hasSDKPersistentSettings(doc *ojson.Doc) bool {
 		return true
 	}
 	input := doc.Get("input")
-	if !input.IsArray() || !strings.Contains(input.Raw, "configuration_update") {
+	// Escaped type names require the decoded comparison below.
+	if !input.IsArray() || (!strings.Contains(input.Raw, "configuration_update") && !strings.Contains(input.Raw, `\u`)) {
 		return false
 	}
 	found := false
@@ -182,15 +183,20 @@ func (s *sdkPersistentSettings) applySetting(doc *ojson.Doc, prefix string) erro
 		return thinking.NewThinkingError(thinking.ErrLevelNotSupported, "omit reasoning.effort or set it to null when enabling persistent reasoning")
 	}
 	s.seen, s.active = true, true
-	if err := doc.Delete(prefix + sdkPersistentPath); err != nil {
+	if err := removeSDKPersistentSetting(doc, prefix); err != nil {
 		return err
-	}
-	if len(doc.Get(prefix+"reasoning.experimental").Map()) == 0 {
-		if err := doc.Delete(prefix + "reasoning.experimental"); err != nil {
-			return err
-		}
 	}
 	// Keep the update at its original position, including any sibling text
 	// settings. A later explicit effort supersedes this activation.
 	return doc.Set(prefix+"reasoning.effort", "disabled")
+}
+
+func removeSDKPersistentSetting(doc *ojson.Doc, prefix string) error {
+	if err := doc.Delete(prefix + sdkPersistentPath); err != nil {
+		return err
+	}
+	if len(doc.Get(prefix+"reasoning.experimental").Map()) == 0 {
+		return doc.Delete(prefix + "reasoning.experimental")
+	}
+	return nil
 }
