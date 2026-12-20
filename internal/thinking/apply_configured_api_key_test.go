@@ -211,6 +211,10 @@ func TestApplyThinkingWithModelInfoUsesOpenRouterVisibility(t *testing.T) {
 func TestCodexPersistentWireEffort(t *testing.T) {
 	const baseline = `{"reasoning":{"effort":"disabled","context":"all_turns"}}`
 	const update = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`
+	// Persistent history replayed after the thread switched to a model without Persistent mode.
+	const replayed = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"type":"message","role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`
+	const replayedUnknown = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"bogus"}},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`
+	const lastUpdate = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`
 	for _, tc := range []struct {
 		name, model, source, body string
 		updates, wantErr          bool
@@ -225,6 +229,9 @@ func TestCodexPersistentWireEffort(t *testing.T) {
 		{"persistent is not a suffix", "gpt-6.3-astra(persistent)", "openai-response", baseline, false, true, ""},
 		{"unsupported model", "gpt-6.2-astra", "openai-response", baseline, false, true, ""},
 		{"unsupported update", "gpt-6.2-astra", "openai-response", update, true, true, ""},
+		{"replayed persistent", "gpt-6.2-astra", "codex", replayed, true, false, "high"},
+		{"replayed unknown", "gpt-6.2-astra", "codex", replayedUnknown, true, true, ""},
+		{"unsupported last update", "gpt-6.2-astra", "codex", lastUpdate, true, true, ""},
 		{"not a chat level", "gpt-6.3-astra", "openai", baseline, false, true, ""},
 		{"not a wire level", "gpt-6.3-astra", "openai-response", `{"reasoning":{"effort":"persistent"}}`, false, true, ""},
 	} {
