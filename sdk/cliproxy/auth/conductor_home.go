@@ -1253,7 +1253,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	defaultLCP := lcpID != "" && expectedAffinityProvider == ""
 	var routeKey, expectedRouteGrant string
 	var expectedRouteVersion uint64
-	var verifiedRoute bool
+	var verifiedRoute, revalidateRoute bool
 	if defaultLCP {
 		routeKey = homeLCPRouteKey(opts.Metadata, lcpID)
 		if routeKey == "" {
@@ -1264,7 +1264,8 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		if sessionRes.lcpBoundSessionID != "" {
 			boundKey = homeLCPRouteKey(opts.Metadata, sessionRes.lcpBoundSessionID)
 		}
-		if route, found := m.homeSessionAliases.peekEntry(time.Now(), boundKey); found {
+		cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+		if route, found := m.homeSessionAliases.matchLCPRoute(boundKey, sessionRes.matchedLCPAuthID, homeSessionAliasTTL(cfg), time.Now()); found {
 			if isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) && route.authID != sessionRes.matchedLCPAuthID {
 				pending.End()
 				return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route does not match its bound credential", HTTPStatus: http.StatusServiceUnavailable}
@@ -1272,8 +1273,20 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			expectedAffinityProvider, sessionRes.matchedLCPAuthID = route.provider, route.authID
 			expectedRouteGrant, expectedRouteVersion, verifiedRoute = route.lcpRouteGrant, route.lcpRouteVersion, true
 		} else if isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) {
-			pending.End()
-			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route could not be verified", HTTPStatus: http.StatusServiceUnavailable}
+			// Prefix matches renew the matcher even on rejected requests. Its
+			// route can expire independently. Require Home to admit the exact
+			// credential again; never turn this recovery into an unpinned retry.
+			_, supportsPin := client.(homeDispatchSessionHierarchyDispatcher)
+			_, excluded := excludedAuthIDs[sessionRes.matchedLCPAuthID]
+			if !supportsPin || excluded || sessionRes.crossAccount || isAntigravityKeepalive {
+				pending.End()
+				return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route could not be verified", HTTPStatus: http.StatusServiceUnavailable}
+			}
+			revalidateRoute = true
+			if pinnedAuthID == "" {
+				pinnedAuthID = sessionRes.matchedLCPAuthID
+			}
+			log.WithField("request_id", logging.GetRequestID(ctx)).Info("Home LCP route missing; requesting pinned revalidation")
 		}
 	}
 	var affinitySelector *SessionAffinitySelector
@@ -1648,6 +1661,11 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		return nil, errIdentity
 	}
 	logicalProvider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	// An Antigravity grant cannot be reconstructed from a credential ID.
+	if revalidateRoute && (isAntigravityAuth(&auth) || canonicalLCPProvider(logicalProvider) == "antigravity") {
+		endScope()
+		return nil, &Error{Code: "session_auth_unavailable", Message: "Home session grant could not be verified", HTTPStatus: http.StatusServiceUnavailable}
+	}
 	if lcpID != "" && expectedAffinityProvider != "" && canonicalLCPProvider(logicalProvider) != expectedAffinityProvider {
 		endScope()
 		return nil, &Error{Code: "session_auth_unavailable", Message: "Home returned a provider outside the session affinity namespace", HTTPStatus: http.StatusServiceUnavailable}
@@ -1766,6 +1784,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		if !claimed {
 			selection.End("home_lcp_route_conflict")
 			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route changed during dispatch", HTTPStatus: http.StatusServiceUnavailable}
+		}
+		if revalidateRoute {
+			log.WithField("request_id", logging.GetRequestID(ctx)).WithField("provider", logicalProvider).Info("Home LCP route revalidated with bound credential")
 		}
 		claimedRouteVersion = version
 		claimedRouteGrant = grant
