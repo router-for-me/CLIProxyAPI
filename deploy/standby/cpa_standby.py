@@ -9,6 +9,7 @@ answered for TAKEOVER_AFTER checks it clears the flag and owns refreshes; when a
 it pushes every credential it refreshed (later expiry) to that node and returns to standby.
 
 Commands:
+  cpa_standby.py install     # standby node: install controller + proxy services (systemd or launchd)
   cpa_standby.py run         # controller loop (standby nodes)
   cpa_standby.py reconcile   # one-shot: adopt newer credentials from healthy peers (ExecStartPre on every node)
   cpa_standby.py status      # node health and local role
@@ -20,6 +21,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -64,9 +66,18 @@ def nodes() -> list[dict]:
         return NODES
 
 
+def tailscale_cli() -> str:
+    # launchd jobs get a minimal PATH, and the macOS app ships its CLI inside the bundle.
+    for candidate in (shutil.which("tailscale"), "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
+                      "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "tailscale"
+
+
 def self_ips() -> set[str]:
     try:
-        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=10)
+        out = subprocess.run([tailscale_cli(), "ip", "-4"], capture_output=True, text=True, timeout=10)
         return set(out.stdout.split())
     except (OSError, subprocess.SubprocessError):
         return set()
@@ -108,7 +119,7 @@ def mgmt(node: dict, path: str, method: str = "GET", body: bytes | None = None) 
 def tailnet_online() -> tuple[bool, dict[str, bool]]:
     """Return (self_online, {ip: online}) as seen by the Tailscale coordination server."""
     try:
-        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10)
+        out = subprocess.run([tailscale_cli(), "status", "--json"], capture_output=True, text=True, timeout=10)
         data = json.loads(out.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False, {}
@@ -339,8 +350,84 @@ def status() -> None:
           f"{STANDBY_KEY}={standby.group(1) if standby else 'unset'}")
 
 
+BIN_DIR = HOME / ".local" / "bin"
+PROXY_BIN = BIN_DIR / "cli-proxy-api"
+SELF_BIN = BIN_DIR / "cpa-standby"
+CONTROLLER_LINUX = "cpa-standby.service"
+CONTROLLER_MAC = "com.cliproxyapi.standby"
+
+
+def launch_agent(label: str, args: list[str], workdir: Path) -> Path:
+    path = HOME / "Library" / "LaunchAgents" / f"{label}.plist"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = HOME / "Library" / "Logs" / f"{label}.log"
+    argv = "".join(f"<string>{a}</string>" for a in args)
+    path.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array>{argv}</array>
+  <key>WorkingDirectory</key><string>{workdir}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>{log_path}</string>
+  <key>StandardErrorPath</key><string>{log_path}</string>
+</dict></plist>
+""")
+    return path
+
+
+def install() -> None:
+    me, above, _ = split_nodes()
+    if not above:
+        sys.exit(f"{me['name']} is the primary; install the standby only on standby nodes")
+    if not PROXY_BIN.exists():
+        sys.exit(f"missing {PROXY_BIN}; install the cli-proxy-api binary first")
+    if not KEY_FILE.exists():
+        sys.exit(f"missing {KEY_FILE}; copy the primary's plaintext management key there (mode 0600)")
+    KEY_FILE.chmod(0o600)
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    SELF_BIN.write_bytes(Path(__file__).resolve().read_bytes())
+    SELF_BIN.chmod(0o755)
+    python = sys.executable or "/usr/bin/python3"
+    proxy_args = [str(PROXY_BIN), "--config", str(CONFIG), "--no-browser"]
+    controller_args = [python, str(SELF_BIN), "run"]
+    # The proxy only ever starts from a config the controller rendered with auth-refresh-standby: true.
+    # Until the first pull it has no config and its service just retries.
+    if platform.system() == "Darwin":
+        uid = os.getuid()
+        for label, args in ((CONTROLLER_MAC, controller_args), (MAC_SERVICE, proxy_args)):
+            path = launch_agent(label, args, CONF_DIR)
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], stderr=subprocess.DEVNULL)
+            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(path)], check=True)
+    else:
+        units = HOME / ".config" / "systemd" / "user"
+        units.mkdir(parents=True, exist_ok=True)
+        for name, desc, args in ((CONTROLLER_LINUX, "CLIProxyAPI standby controller", controller_args),
+                                 (LINUX_SERVICE, "CLIProxyAPI warm standby", proxy_args)):
+            (units / name).write_text(f"""[Unit]
+Description={desc}
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={' '.join(args)}
+WorkingDirectory={CONF_DIR}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+""")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", CONTROLLER_LINUX, LINUX_SERVICE], check=True)
+        subprocess.run(["loginctl", "enable-linger", os.environ.get("USER", "")])
+    log(f"{me['name']} standby installed; `cpa-standby status` should show role standby within ~60 s")
+
+
 def main() -> None:
-    commands = {"run": run, "reconcile": reconcile, "status": status}
+    commands = {"install": install, "run": run, "reconcile": reconcile, "status": status}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     commands[sys.argv[1]]()
