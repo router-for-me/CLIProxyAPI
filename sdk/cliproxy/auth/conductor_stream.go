@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
@@ -390,6 +391,15 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			}
 		}
 		return auth
+	}
+	// Only trim this handoff copy. The caller still owns the full request for
+	// bootstrap retries, and affinity, Home and SDK consumers may need it at EOF.
+	if provider == "codex" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && !ephemeralResult &&
+		len(opts.OriginalRequest) > 0 && isBuiltInSelector(m.Selector()) && m.ResultPolicy() == nil {
+		if snapshot := m.hook.snapshotWithoutOriginal(); snapshot != nil {
+			ctx = context.WithValue(ctx, streamResultSnapshotKey{}, snapshot)
+			opts.OriginalRequest = nil
+		}
 	}
 	// Codex client detection is already snapshotted onto ctx above so the stream
 	// goroutine never reads reused request headers or gin.Context.

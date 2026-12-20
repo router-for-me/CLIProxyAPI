@@ -10,12 +10,17 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+type registeredResponse struct {
+	ResponseTransform
+	modelOnly bool
+}
+
 // Registry manages translation functions across schemas.
 type Registry struct {
 	mu              sync.RWMutex
 	requests        map[Format]map[Format]RequestEnvelopeTransform
 	requestDocs     map[Format]map[Format]RequestDocTransform
-	responses       map[Format]map[Format]ResponseTransform
+	responses       map[Format]map[Format]registeredResponse
 	hooks           PluginHooks
 	useDefaultHooks bool
 }
@@ -25,7 +30,7 @@ func NewRegistry() *Registry {
 	return &Registry{
 		requests:    make(map[Format]map[Format]RequestEnvelopeTransform),
 		requestDocs: make(map[Format]map[Format]RequestDocTransform),
-		responses:   make(map[Format]map[Format]ResponseTransform),
+		responses:   make(map[Format]map[Format]registeredResponse),
 	}
 }
 
@@ -50,6 +55,16 @@ func (r *Registry) pluginHooksLocked() PluginHooks {
 
 // Register stores request/response transforms between two formats.
 func (r *Registry) Register(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response})
+}
+
+// RegisterModelOnlyStream is like Register, but permits the stream transform
+// to receive nil request bodies when given the resolved request model.
+func (r *Registry) RegisterModelOnlyStream(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response, modelOnly: true})
+}
+
+func (r *Registry) register(from, to Format, request RequestTransform, response registeredResponse) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -70,7 +85,7 @@ func (r *Registry) Register(from, to Format, request RequestTransform, response 
 	}
 
 	if _, ok := r.responses[from]; !ok {
-		r.responses[from] = make(map[Format]ResponseTransform)
+		r.responses[from] = make(map[Format]registeredResponse)
 	}
 	r.responses[from][to] = response
 }
@@ -427,7 +442,7 @@ func (r *Registry) HasResponseTransformer(from, to Format) bool {
 	defer r.mu.RUnlock()
 
 	if byTarget, ok := r.responses[from]; ok {
-		if fn, isOk := byTarget[to]; isOk && hasAnyResponseTransform(fn) {
+		if fn, isOk := byTarget[to]; isOk && hasAnyResponseTransform(fn.ResponseTransform) {
 			return true
 		}
 	}
@@ -473,6 +488,18 @@ func (r *Registry) HasTokenCountTransformer(from, to Format) bool {
 	return false
 }
 
+// ModelOnlyStream snapshots a translator that needs no request buffers. Never
+// pass reduced input to a custom transform or a hook registered mid-stream.
+func (r *Registry) ModelOnlyStream(from, to Format) ResponseStreamTransform {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	transform := r.responses[to][from]
+	if !transform.modelOnly || r.pluginHooksLocked() != nil {
+		return nil
+	}
+	return transform.Stream
+}
+
 // TranslateStream applies the registered streaming response translator.
 func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	r.mu.RLock()
@@ -516,7 +543,7 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 // TranslateNonStream applies the registered non-stream response translator.
 func (r *Registry) TranslateNonStream(ctx context.Context, from, to Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	r.mu.RLock()
-	var fn ResponseTransform
+	var fn registeredResponse
 	if byTarget, ok := r.responses[to]; ok {
 		fn = byTarget[from]
 	}
