@@ -212,6 +212,10 @@ Native macOS menu bar app to use your Claude Code & ChatGPT subscriptions with A
 
 A cross-platform desktop and web app to translate and validate SRT subtitles using your existing LLM subscriptions (Gemini, ChatGPT, Claude, etc.) via CLIProxyAPI - no API keys needed.
 
+### [sub2api](https://github.com/PlaygrndLabs/sub2api)
+
+CLIProxyAPI and its official dashboard on Cloudflare, always the latest release. Deploy your own in one click.
+
 ### [CCS (Claude Code Switch)](https://github.com/kaitranntt/ccs)
 
 CLI wrapper for instant switching between multiple Claude accounts and alternative models (Gemini, Codex, Antigravity) via CLIProxyAPI OAuth - no API keys needed
@@ -318,10 +322,6 @@ Cross-platform Electron tray dashboard for CLIProxyAPI. Shows the real OAuth quo
 ### [panel4cliproxyapi](https://github.com/yaanlaan/panel4cliproxyapi)
 
 A modern, responsive web dashboard and management console for CLIProxyAPI built with React and Tailwind CSS. Features multi-provider OAuth login with LAN redirect assistance, visual zero-YAML configuration, real-time traffic analytics charts, client API key management, core version checking & hot-reloading, and a live SSE streaming playground.
-
-### [sub2api](https://github.com/PlaygrndLabs/sub2api)
-
-A Cloudflare-based LLM gateway and proxy server: CLIProxyAPI deployed to Cloudflare Workers + Containers in one click. Logins and config persist in R2, the dashboard sits behind a password, and API calls are refused until a client API key exists.
 
 ### [Hermes CLIProxyAPI Provider](https://github.com/duu261/hermes-cliproxyapi-provider)
 

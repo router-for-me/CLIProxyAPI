@@ -205,6 +205,10 @@ macOSネイティブのメニューバーアプリで、Claude CodeとChatGPTの
 
 CLIProxyAPI経由で既存のLLMサブスクリプション（Gemini、ChatGPT、Claude, etc.）を使用してSRT字幕を翻訳および検証する、クロスプラットフォームのデスクトップおよびWebアプリ - APIキー不要。
 
+### [sub2api](https://github.com/PlaygrndLabs/sub2api)
+
+Cloudflare 上で動く CLIProxyAPI と公式ダッシュボード。常に最新リリース。ワンクリックで自分用にデプロイできます。
+
 ### [CCS (Claude Code Switch)](https://github.com/kaitranntt/ccs)
 
 CLIProxyAPI OAuthを使用して複数のClaudeアカウントや代替モデル（Gemini、Codex、Antigravity）を即座に切り替えるCLIラッパー - APIキー不要
@@ -308,10 +312,6 @@ CLIProxyAPI 向けのクロスプラットフォームな Electron トレイダ�
 ### [panel4cliproxyapi](https://github.com/yaanlaan/panel4cliproxyapi)
 
 React と Tailwind CSS で構築された、CLIProxyAPI 向けのモダンでレスポンシブな Web ダッシュボードおよび管理コンソール。LAN リダイレクト支援付きの複数プロバイダー対応 OAuth ログイン、YAML 不要の直感的なビジュアル設定、リアルタイムのトラフィック分析チャート、クライアント API キー管理、コアのバージョン確認とホットリロード、およびライブ SSE ストリーミングのプレイグラウンドを備えています。
-
-### [sub2api](https://github.com/PlaygrndLabs/sub2api)
-
-Cloudflare ベースの LLM ゲートウェイ兼プロキシサーバー。CLIProxyAPI を Cloudflare Workers + Containers にワンクリックでデプロイします。ログインと設定は R2 に永続化され、ダッシュボードはパスワードで保護され、クライアント API キーを作成するまで API リクエストはすべて拒否されます。
 
 ### [Hermes CLIProxyAPI Provider](https://github.com/duu261/hermes-cliproxyapi-provider)
 
