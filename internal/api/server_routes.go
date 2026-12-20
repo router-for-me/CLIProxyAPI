@@ -96,12 +96,16 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
+		v1.POST("/skydive", s.codexLiveHandler.HandleSkydive)
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {
 		s.engine.Handle(method, "/v1/tunnel", s.handleWebsocketTunnel)
 	}
+
+	// Skydive's own signaling path, for clients that only swap the host.
+	s.engine.POST("/realtime/sd", AuthMiddleware(s.accessManager), s.codexLiveHandler.HandleSkydive)
 
 	realtimeAuth := realtimeAuthMiddleware(s.accessManager, s.codexLiveHandler)
 	standardAuth := realtimeStandardAuthMiddleware(s.accessManager)

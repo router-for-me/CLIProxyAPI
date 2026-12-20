@@ -826,6 +826,29 @@ func TestCodexLiveRoutesRequireAuthAndAreRegistered(t *testing.T) {
 	}
 }
 
+func TestCodexSkydiveRoutesRequireAuthAndAreRegistered(t *testing.T) {
+	server := newTestServer(t)
+
+	const offer = `{"session":{"type":"skydive"},"transport":{"type":"webrtc","dcid":0,"sdp":"v=0"}}`
+	for _, path := range []string{"/v1/skydive", "/realtime/sd"} {
+		unauthorized := httptest.NewRequest(http.MethodPost, path, strings.NewReader(offer))
+		unauthorizedRecorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(unauthorizedRecorder, unauthorized)
+		if unauthorizedRecorder.Code != http.StatusUnauthorized {
+			t.Fatalf("%s unauthorized status = %d, want %d", path, unauthorizedRecorder.Code, http.StatusUnauthorized)
+		}
+
+		authorized := httptest.NewRequest(http.MethodPost, path, strings.NewReader(offer))
+		authorized.Header.Set("Authorization", "Bearer test-key")
+		authorized.Header.Set("Content-Type", "application/json")
+		authorizedRecorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(authorizedRecorder, authorized)
+		if authorizedRecorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s authorized status = %d, want %d; body=%s", path, authorizedRecorder.Code, http.StatusServiceUnavailable, authorizedRecorder.Body.String())
+		}
+	}
+}
+
 func TestRealtimeStandardRoutesAndClientSecretAuth(t *testing.T) {
 	server := newTestServer(t)
 
