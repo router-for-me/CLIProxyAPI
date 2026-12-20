@@ -22,6 +22,7 @@ import (
 )
 
 type codexReasoningReplayScope struct {
+	persistent         *helps.CodexPersistentTurn
 	modelName          string
 	sessionKey         string
 	requestFingerprint string
@@ -867,6 +868,7 @@ func shortenCodexReplayCallIDIfNeeded(id string) string {
 }
 
 func cacheCodexReasoningReplayFromCompleted(scope codexReasoningReplayScope, completedData []byte) {
+	scope.persistent.RememberToolCall(completedData)
 	if !scope.valid() {
 		return
 	}

@@ -81,17 +81,20 @@ const codexMinOutputTokens = 16
 // that should preserve the full official OpenAI ResponseIncludable set in
 // addition to Codex's opt-in output.encrypted_content.
 func shouldPreserveFullCodexOpenAIInclude(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
-	if !codexUseSIWCForRequest(ctx, auth, headers) && !codexAuthUsesAPIKey(auth) {
-		return false
-	}
-	return !helps.IsChatGPTCodexBackendBaseURL(baseURL)
+	return !codexTargetsChatGPTBackend(ctx, auth, baseURL, headers)
+}
+
+// Codex OAuth uses the Codex dialect even with a custom proxy. API keys
+// and SIWC normally use the public Responses API.
+func codexTargetsChatGPTBackend(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
+	return (!codexUseSIWCForRequest(ctx, auth, headers) && !codexAuthUsesAPIKey(auth)) || helps.IsChatGPTCodexBackendBaseURL(baseURL)
 }
 
 // shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
 // upstream is the ChatGPT Codex backend, which expects input_audio content
 // parts to use a sibling audio_url data URL instead of a nested input_audio object.
 func shouldNormalizeCodexInputAudioToDataURL(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
-	return !shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, headers)
+	return codexTargetsChatGPTBackend(ctx, auth, baseURL, headers)
 }
 
 // normalizeCodexOutputBudgetDoc raises small positive integer output budgets to the
