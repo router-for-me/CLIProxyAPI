@@ -26,59 +26,19 @@ Nodes are ranked in `cpa_standby.py` (`NODES`), or in `~/.config/cli-proxy-api/s
   then returns to standby. The primary also runs `cpa_standby.py reconcile` before it starts, so a
   restart adopts tokens a standby refreshed while it was down.
 
-## Standby node (Linux)
+## Standby node (Linux or macOS)
 
-```bash
-go build -o ~/.local/bin/cli-proxy-api ./cmd/server
-install -m 0755 deploy/standby/cpa_standby.py ~/.local/bin/cpa-standby
-```
+1. Put the binary at `~/.local/bin/cli-proxy-api` (`go build -o ~/.local/bin/cli-proxy-api ./cmd/server`;
+   for Apple silicon `GOOS=darwin GOARCH=arm64`).
+2. Copy the primary's plaintext management key to `~/.config/cli-proxy-api/sync.key` (mode 0600).
+3. Optionally write `~/.config/cli-proxy-api/standby-nodes.json`.
+4. `python3 deploy/standby/cpa_standby.py install`
 
-`~/.config/systemd/user/cli-proxy-api-backup.service`:
-
-```ini
-[Unit]
-Description=CLIProxyAPI warm standby
-StartLimitIntervalSec=0
-
-[Service]
-ExecStart=%h/.local/bin/cli-proxy-api --config %h/.config/cli-proxy-api/config.yaml --no-browser
-WorkingDirectory=%h/.config/cli-proxy-api
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-```
-
-`~/.config/systemd/user/cpa-standby.service`:
-
-```ini
-[Unit]
-Description=CLIProxyAPI standby controller
-StartLimitIntervalSec=0
-
-[Service]
-ExecStart=/usr/bin/python3 %h/.local/bin/cpa-standby run
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now cpa-standby.service cli-proxy-api-backup.service
-loginctl enable-linger "$USER"
-cpa-standby status
-```
-
-## Standby node (macOS)
-
-Use LaunchAgents with `RunAtLoad` and `KeepAlive`: `com.cliproxyapi.backup` runs
-`cli-proxy-api --config ~/.config/cli-proxy-api/config.yaml --no-browser`, and
-`com.cliproxyapi.standby` runs `python3 ~/.local/bin/cpa-standby run`. Build with
-`GOOS=darwin GOARCH=arm64 go build -o cli-proxy-api ./cmd/server`.
+`install` copies itself to `~/.local/bin/cpa-standby` and installs two always-restarting services: the
+controller (`cpa-standby.service` / LaunchAgent `com.cliproxyapi.standby`) and the proxy
+(`cli-proxy-api-backup.service` / `com.cliproxyapi.backup`). The proxy only ever starts from a config
+the controller rendered with `auth-refresh-standby: true`; until the first pull it has no config and
+simply retries. On Linux it also enables linger. Check with `cpa-standby status` (role `standby`).
 
 ## Primary node
 
