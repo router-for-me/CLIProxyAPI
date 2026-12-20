@@ -762,22 +762,69 @@ func normalizedBody(src, out []byte) []byte {
 	return out
 }
 
-func (h *Host) HasActiveRequestNormalizer() bool {
-	for _, record := range h.activeRecords() {
-		if !h.isPluginFused(record.id) && record.plugin.Capabilities.RequestNormalizer != nil {
+func (h *Host) hasActiveCapability(match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil {
+		return false
+	}
+	return h.hasActiveCapabilityWithPrecheckSnapshot(h.Snapshot(), match)
+}
+
+func (h *Host) hasActiveCapabilityWithPrecheckSnapshot(precheckSnap *Snapshot, match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil || precheckSnap == nil || len(precheckSnap.records) == 0 {
+		return false
+	}
+	hasCandidate := false
+	for _, record := range precheckSnap.records {
+		if match(record.plugin.Capabilities) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	currentSnap := h.Snapshot()
+	if currentSnap == nil || len(currentSnap.records) == 0 {
+		return false
+	}
+	for _, record := range currentSnap.records {
+		if match(record.plugin.Capabilities) && h.recordCurrentLocked(record) && !h.isPluginFusedLocked(record.id) {
 			return true
 		}
 	}
 	return false
 }
 
+func (h *Host) HasActiveRequestNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestNormalizer != nil
+	})
+}
+
 func (h *Host) HasActiveRequestTranslator() bool {
-	for _, record := range h.activeRecords() {
-		if !h.isPluginFused(record.id) && record.plugin.Capabilities.RequestTranslator != nil {
-			return true
-		}
-	}
-	return false
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseBeforeNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseBeforeTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseTranslator() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseAfterNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseAfterTranslator != nil
+	})
 }
 
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {
