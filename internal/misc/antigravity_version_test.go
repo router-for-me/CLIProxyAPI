@@ -151,3 +151,32 @@ func TestFetchAntigravityLatestVersionReturnsHubManifestError(t *testing.T) {
 		t.Fatal("fetchAntigravityLatestVersion() error = nil, want error")
 	}
 }
+
+func TestRefreshAntigravityVersionNotifiesOnChangeOnly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "version: 9.9.9\n")
+	}))
+	defer server.Close()
+	defer overrideAntigravityVersionURLsForTest(t, server.URL)()
+	defer overrideAntigravityVersionCacheForTest(t, antigravityFallbackVersion, time.Now().Add(time.Hour))()
+
+	notified := make(chan struct{}, 4)
+	OnAntigravityVersionChange(func() { notified <- struct{}{} })
+
+	refreshAntigravityVersion(context.Background())
+	select {
+	case <-notified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected a version change notification")
+	}
+	if got := AntigravityLatestVersion(); got != "9.9.9" {
+		t.Fatalf("AntigravityLatestVersion() = %q, want 9.9.9", got)
+	}
+
+	refreshAntigravityVersion(context.Background())
+	select {
+	case <-notified:
+		t.Fatal("unchanged version must not notify")
+	case <-time.After(200 * time.Millisecond):
+	}
+}

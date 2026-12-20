@@ -41,7 +41,32 @@ var (
 	antigravityVersionMu     sync.RWMutex
 	antigravityVersionExpiry time.Time
 	antigravityUpdaterOnce   sync.Once
+
+	antigravityVersionListenersMu sync.Mutex
+	antigravityVersionListeners   []func()
 )
+
+// OnAntigravityVersionChange registers fn to run (in its own goroutine) whenever the cached
+// Antigravity client version changes, e.g. when the startup fetch replaces the fallback.
+// Cloud Code gates model entitlements by client version, so catalogs fetched under the
+// previous version must be refreshed.
+func OnAntigravityVersionChange(fn func()) {
+	if fn == nil {
+		return
+	}
+	antigravityVersionListenersMu.Lock()
+	antigravityVersionListeners = append(antigravityVersionListeners, fn)
+	antigravityVersionListenersMu.Unlock()
+}
+
+func notifyAntigravityVersionChange() {
+	antigravityVersionListenersMu.Lock()
+	listeners := append([]func(){}, antigravityVersionListeners...)
+	antigravityVersionListenersMu.Unlock()
+	for _, fn := range listeners {
+		go fn()
+	}
+}
 
 // StartAntigravityVersionUpdater starts a background goroutine that periodically refreshes the cached antigravity version.
 // This is intentionally decoupled from request execution to avoid blocking executors on version lookups.
@@ -74,6 +99,12 @@ func runAntigravityVersionUpdater(ctx context.Context) {
 }
 
 func refreshAntigravityVersion(ctx context.Context) {
+	before := AntigravityLatestVersion()
+	defer func() {
+		if AntigravityLatestVersion() != before {
+			notifyAntigravityVersionChange()
+		}
+	}()
 	version, errFetch := fetchAntigravityLatestVersion(ctx)
 
 	antigravityVersionMu.Lock()
