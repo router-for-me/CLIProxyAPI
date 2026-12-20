@@ -2040,6 +2040,22 @@ func ParseOpenAIUsage(data []byte) usage.Detail {
 	return detail
 }
 
+// ParseOpenAITranscriptionUsage prefers metered seconds over the verbose recording duration.
+func ParseOpenAITranscriptionUsage(data []byte) usage.Detail {
+	detail := ParseOpenAIUsage(data)
+	root := util.ParseGJSONBytesNoCopy(data)
+	duration := root.Get("duration")
+	if metering := root.Get("usage"); metering.Get("type").String() == "duration" {
+		if seconds := metering.Get("seconds"); seconds.Type == ojson.Number && seconds.Float() > 0 {
+			duration = seconds
+		}
+	}
+	if duration.Type == ojson.Number && duration.Float() > 0 {
+		detail.MediaCounts = &usage.MediaCounts{AudioSeconds: usage.Float64Ptr(duration.Float())}
+	}
+	return detail
+}
+
 func applyOpenAIChatToolCallsUsage(detail *usage.Detail, root ojson.Result) {
 	if detail == nil || !root.Exists() || !root.IsObject() {
 		return

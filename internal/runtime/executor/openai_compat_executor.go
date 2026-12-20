@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -101,13 +102,28 @@ func (e *OpenAICompatExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 	return httpClient.Do(httpReq)
 }
 
+var errNoTranscriptionEndpoint = errors.New("upstream does not support native transcription")
+
+func (*OpenAICompatExecutor) SupportsAudioTranscriptions() bool { return true }
+
 func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	if opts.SourceFormat == transcription.Format {
+		resp, err = e.executeMedia(ctx, auth, req, opts, "/audio/transcriptions")
+		if err != errNoTranscriptionEndpoint {
+			return resp, err
+		}
+		// Retry on the same credential before the manager can mark the model unavailable.
+		req, opts, err = transcription.ChatRequest(req, opts)
+		if err != nil {
+			return resp, cliproxyauth.NewRequestScopedError(err.Error(), http.StatusBadRequest)
+		}
+	}
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
-		return e.executeImages(ctx, auth, req, opts, endpointPath)
+		return e.executeMedia(ctx, auth, req, opts, endpointPath)
 	}
 	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
@@ -265,11 +281,16 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	return resp, nil
 }
 
-func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpointPath string) (resp cliproxyexecutor.Response, err error) {
+func (e *OpenAICompatExecutor) executeMedia(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpointPath string) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
-	defer reporter.TrackFailure(ctx, &err)
+	defer func() {
+		// A missing endpoint is a capability probe. Chat reports the actual attempt.
+		if err != errNoTranscriptionEndpoint {
+			reporter.TrackFailure(ctx, &err)
+		}
+	}()
 
 	baseURL, apiKey := e.resolveCredentials(auth)
 	if baseURL == "" {
@@ -277,17 +298,25 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 		return resp, err
 	}
 
-	payload, contentType, errPrepare := prepareOpenAICompatImagesPayload(req.Payload, baseModel, opts.Headers.Get("Content-Type"), false)
-	if errPrepare != nil {
-		err = errPrepare
+	var payload []byte
+	var contentType string
+	if opts.SourceFormat == transcription.Format {
+		doc := ojson.NewDoc(req.Payload)
+		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+		helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, "openai", "", opts.OriginalRequest, req, opts, auth).FinalizeDoc(doc)
+		payload, contentType, err = helps.EncodeMultipartPayload(doc.Bytes())
+	} else {
+		payload, contentType, err = prepareOpenAICompatImagesPayload(req.Payload, baseModel, opts.Headers.Get("Content-Type"), false)
+		if err != nil {
+			return resp, err
+		}
+		if contentType == "" {
+			contentType = "application/json"
+		}
+		payload, contentType, err = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", payload, contentType, req, opts)
+	}
+	if err != nil {
 		return resp, err
-	}
-	if contentType == "" {
-		contentType = "application/json"
-	}
-	payload, contentType, errPrepare = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), baseModel, "openai", payload, contentType, req, opts)
-	if errPrepare != nil {
-		return resp, errPrepare
 	}
 	reporter.SetTranslatedReasoningEffort(payload, "openai")
 
@@ -346,6 +375,12 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 		return resp, err
 	}
 
+	if opts.SourceFormat == transcription.Format {
+		switch httpResp.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return resp, errNoTranscriptionEndpoint
+		}
+	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
 		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, body)
@@ -353,7 +388,11 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	}
 
 	reporter.ObserveResponseModel(body)
-	reporter.Publish(ctx, helps.ParseOpenAIImageUsage(payload, body, contentType))
+	if opts.SourceFormat == transcription.Format {
+		reporter.Publish(ctx, helps.ParseOpenAITranscriptionUsage(body))
+	} else {
+		reporter.Publish(ctx, helps.ParseOpenAIImageUsage(payload, body, contentType))
+	}
 	reporter.EnsurePublished(ctx)
 	resp = cliproxyexecutor.Response{Payload: body, Headers: httpResp.Header.Clone()}
 	return resp, nil

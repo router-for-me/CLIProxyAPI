@@ -56,6 +56,7 @@ var protocolRoutes = map[string]protocolRoute{
 	"images":           {version: "/v1", suffix: "/images/generations", legacyField: legacyKeyOpenAI},
 	"videos":           {version: "/v1", suffix: "/videos", legacyField: legacyKeyOpenAI},
 	"audio":            {version: "/v1", suffix: "/audio/speech", legacyField: legacyKeyOpenAI},
+	"transcriptions":   {version: "/v1", suffix: "/audio/transcriptions", legacyField: legacyKeyOpenAI},
 	"search":           {version: "/v1", suffix: "/alpha/search", legacyField: legacyKeyOpenAI},
 	"messages":         {version: "/v1", suffix: "/messages", legacyField: legacyKeyAnthropic},
 	"count-tokens":     {version: "/v1", suffix: "/messages/count_tokens", legacyField: legacyKeyAnthropic},

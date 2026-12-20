@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -186,7 +187,7 @@ func providerHasOpenAIImageModelInfo(provider, normalizedModel, originalRequeste
 
 func supportsNativeInteractionsEntryProtocol(entryProtocol string) bool {
 	switch entryProtocol {
-	case Interactions, OpenAI, OpenaiResponse, Claude, Gemini:
+	case Interactions, OpenAI, OpenaiResponse, Claude, Gemini, transcription.Format:
 		return true
 	default:
 		return false

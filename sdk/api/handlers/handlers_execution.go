@@ -11,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/transcription"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -271,6 +272,17 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	if interceptErr != nil {
 		lifecycle.completeError(execCtx, interceptErr)
 		return nil, nil, interceptErr
+	}
+	// Direct plugin routes bypass the auth manager's per-executor adaptation.
+	if opts.SourceFormat == transcription.Format {
+		var errChat error
+		req, opts, errChat = transcription.ChatRequest(req, opts)
+		if errChat != nil {
+			errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errChat}
+			lifecycle.completeError(execCtx, errMsg)
+			return nil, nil, errMsg
+		}
+		entryProtocol, responseProtocol = opts.SourceFormat.String(), opts.ResponseFormat.String()
 	}
 	req, opts, interceptErr = h.applyRequestInterceptorsAfterPluginExecutorRoute(execCtx, host, executorPluginID, entryProtocol, originalRequestedModel, lifecycle.requestID(), req, opts, execOptions.SkipInterceptorPluginID)
 	if interceptErr != nil {
