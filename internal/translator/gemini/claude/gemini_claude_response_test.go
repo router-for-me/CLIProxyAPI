@@ -2096,3 +2096,125 @@ func TestConvertGeminiResponseToClaude_PreservesUpstreamFunctionCallID(t *testin
 		}
 	})
 }
+
+func TestConvertGeminiResponseToClaudeStream_CpaUsageMetadataFallback(t *testing.T) {
+	ctx := context.Background()
+	requestJSON := []byte(`{"model":"gemini-2.5-pro","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+
+	collectMessageDeltas := func(raw string) []string {
+		var deltas []string
+		for _, line := range strings.Split(raw, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmed, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			if ojson.Get(data, "type").String() == "message_delta" {
+				deltas = append(deltas, data)
+			}
+		}
+		return deltas
+	}
+
+	t.Run("terminal_finish_without_usage_uses_prior_cpaUsageMetadata_on_DONE", func(t *testing.T) {
+		chunk1 := []byte(`{"candidates":[{"content":{"parts":[{"text":"OK"}],"role":"model"},"index":0}],"cpaUsageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":64,"candidatesTokenCount":2,"thoughtsTokenCount":56,"totalTokenCount":158},"modelVersion":"gemini-2.5-pro","responseId":"resp_example"}`)
+		chunk2 := []byte(`{"candidates":[{"index":0}]}`)
+		chunk3 := []byte(`{"candidates":[{"finishReason":"STOP","index":0}]}`)
+
+		var param any
+		out1 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, chunk1, &param), nil))
+		out2 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, chunk2, &param), nil))
+		out3 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, chunk3, &param), nil))
+		if len(collectMessageDeltas(out3)) != 0 {
+			t.Fatalf("finish chunk without real usageMetadata must defer message_delta until trailing usage or [DONE]: %s", out3)
+		}
+		outDone := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil))
+
+		deltas := collectMessageDeltas(out1 + out2 + out3 + outDone)
+		if len(deltas) != 1 {
+			t.Fatalf("message_delta count = %d, want 1; deltas=%v", len(deltas), deltas)
+		}
+		delta := deltas[0]
+		if got := ojson.Get(delta, "usage.input_tokens").Int(); got != 36 {
+			t.Fatalf("message_delta input_tokens = %d, want 36; payload=%s", got, delta)
+		}
+		if got := ojson.Get(delta, "usage.output_tokens").Int(); got != 58 {
+			t.Fatalf("message_delta output_tokens = %d, want 58; payload=%s", got, delta)
+		}
+		if got := ojson.Get(delta, "usage.cache_read_input_tokens").Int(); got != 64 {
+			t.Fatalf("message_delta cache_read_input_tokens = %d, want 64; payload=%s", got, delta)
+		}
+	})
+
+	t.Run("vertex_split_terminal_authoritative_usageMetadata_wins", func(t *testing.T) {
+		chunk1 := []byte(`{"candidates":[{"content":{"parts":[{"text":"hel"}],"role":"model"},"index":0}],"cpaUsageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12},"modelVersion":"gemini-2.5-flash","responseId":"resp-split"}`)
+		chunk2 := []byte(`{"candidates":[{"content":{"parts":[{"text":"lo"}],"role":"model"},"finishReason":"STOP","index":0}],"modelVersion":"gemini-2.5-flash","responseId":"resp-split"}`)
+		chunk3 := []byte(`{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-2.5-flash","responseId":"resp-split"}`)
+
+		var param any
+		out1 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-flash", requestJSON, requestJSON, chunk1, &param), nil))
+		out2 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-flash", requestJSON, requestJSON, chunk2, &param), nil))
+		if len(collectMessageDeltas(out2)) != 0 {
+			t.Fatalf("finish chunk without authoritative usageMetadata must not emit message_delta early: %s", out2)
+		}
+		out3 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-flash", requestJSON, requestJSON, chunk3, &param), nil))
+		outDone := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-flash", requestJSON, requestJSON, []byte("[DONE]"), &param), nil))
+
+		deltas := collectMessageDeltas(out1 + out2 + out3 + outDone)
+		if len(deltas) != 1 {
+			t.Fatalf("message_delta count = %d, want 1; deltas=%v", len(deltas), deltas)
+		}
+		delta := deltas[0]
+		if got := ojson.Get(delta, "usage.input_tokens").Int(); got != 7 {
+			t.Fatalf("message_delta input_tokens = %d, want 7; payload=%s", got, delta)
+		}
+		if got := ojson.Get(delta, "usage.output_tokens").Int(); got != 5 {
+			t.Fatalf("message_delta output_tokens = %d, want 5; payload=%s", got, delta)
+		}
+		if got := ojson.Get(delta, "usage.cache_read_input_tokens").Int(); got != 3 {
+			t.Fatalf("message_delta cache_read_input_tokens = %d, want 3; payload=%s", got, delta)
+		}
+	})
+
+	t.Run("null_usage_and_snake_case_fallback_and_no_overwrite_after_real_usage", func(t *testing.T) {
+		chunk1 := []byte(`{"candidates":[{"content":{"parts":[{"text":"OK"}],"role":"model"},"index":0}],"cpa_usage_metadata":{"promptTokenCount":36,"candidatesTokenCount":2,"thoughtsTokenCount":56,"totalTokenCount":94},"modelVersion":"gemini-2.5-pro","responseId":"resp-null"}`)
+		chunk2 := []byte(`{"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":null}`)
+
+		var param any
+		out1 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, chunk1, &param), nil))
+		out2 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, chunk2, &param), nil))
+		if len(collectMessageDeltas(out2)) != 0 {
+			t.Fatalf("null usageMetadata must not trigger premature message_delta: %s", out2)
+		}
+		outDone := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, []byte("[DONE]"), &param), nil))
+
+		deltas := collectMessageDeltas(out1 + out2 + outDone)
+		if len(deltas) != 1 {
+			t.Fatalf("message_delta count = %d, want 1; deltas=%v", len(deltas), deltas)
+		}
+		if got := ojson.Get(deltas[0], "usage.input_tokens").Int(); got != 36 {
+			t.Fatalf("message_delta input_tokens = %d, want 36; payload=%s", got, deltas[0])
+		}
+		if got := ojson.Get(deltas[0], "usage.output_tokens").Int(); got != 58 {
+			t.Fatalf("message_delta output_tokens = %d, want 58; payload=%s", got, deltas[0])
+		}
+
+		// Authoritative usageMetadata must not be overwritten by a subsequent cpaUsageMetadata chunk.
+		var param2 any
+		authChunk1 := []byte(`{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":9,"totalTokenCount":59}}`)
+		authChunk2 := []byte(`{"candidates":[{"finishReason":"STOP"}],"cpaUsageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+		o1 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, authChunk1, &param2), nil))
+		o2 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, authChunk2, &param2), nil))
+		o3 := string(bytes.Join(ConvertGeminiResponseToClaude(ctx, "gemini-2.5-pro", requestJSON, requestJSON, []byte("[DONE]"), &param2), nil))
+		authDeltas := collectMessageDeltas(o1 + o2 + o3)
+		if len(authDeltas) != 1 {
+			t.Fatalf("authoritative message_delta count = %d, want 1", len(authDeltas))
+		}
+		if got := ojson.Get(authDeltas[0], "usage.input_tokens").Int(); got != 50 {
+			t.Fatalf("authoritative input_tokens = %d, want 50; payload=%s", got, authDeltas[0])
+		}
+		if got := ojson.Get(authDeltas[0], "usage.output_tokens").Int(); got != 9 {
+			t.Fatalf("authoritative output_tokens = %d, want 9; payload=%s", got, authDeltas[0])
+		}
+	})
+}

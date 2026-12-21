@@ -674,6 +674,7 @@ func resolveClaudeKeyCloakConfig(cfg *config.Config, auth *cliproxyauth.Auth) *c
 				}
 			}
 			entrypoint, prefix, cacheTTL := claudeauth.ReadMetadataHomeCloakExtensions(&auth.Metadata)
+			callerSystemAsReminder := claudeauth.ReadMetadataHomeCloakCallerSystemAsReminder(&auth.Metadata)
 			return &config.CloakConfig{
 				Mode:                     strings.TrimSpace(mode),
 				StrictMode:               strictMode,
@@ -684,6 +685,7 @@ func resolveClaudeKeyCloakConfig(cfg *config.Config, auth *cliproxyauth.Auth) *c
 				Entrypoint:               entrypoint,
 				SystemPromptPrefix:       prefix,
 				CacheTTL:                 cacheTTL,
+				CallerSystemAsReminder:   callerSystemAsReminder,
 			}
 		}
 	}

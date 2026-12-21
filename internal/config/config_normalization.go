@@ -84,6 +84,14 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
 }
 
+// SanitizeClientCodex trims and deduplicates configured client.codex string lists.
+func (cfg *Config) SanitizeClientCodex() {
+	if cfg == nil {
+		return
+	}
+	cfg.Client.Codex.ExtraUserAgents = NormalizeCodexExtraUserAgents(cfg.Client.Codex.ExtraUserAgents)
+}
+
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
 // configured Claude fingerprint baseline values, normalizes the native
 // entrypoint and beta override lists, and resets an unknown client-request-id
@@ -363,9 +371,13 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 	for i := range cfg.OpenAICompatibility {
 		e := cfg.OpenAICompatibility[i]
 		e.Name = strings.TrimSpace(e.Name)
+		e.AccountID = strings.TrimSpace(e.AccountID)
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.Headers = NormalizeHeaders(e.Headers)
+		for j := range e.APIKeyEntries {
+			e.APIKeyEntries[j].AccountID = strings.TrimSpace(e.APIKeyEntries[j].AccountID)
+		}
 		if e.BaseURL == "" {
 			// Skip providers with no base-url; treated as removed
 			continue
@@ -381,7 +393,7 @@ func (cfg *Config) SanitizeCodexKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey)
+	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey, "codex")
 }
 
 // SanitizeXAIKeys removes xAI API key entries missing a BaseURL.
@@ -390,10 +402,7 @@ func (cfg *Config) SanitizeXAIKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
-	for i := range cfg.XAIKey {
-		cfg.XAIKey[i].AlphaSearch = false
-	}
+	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey, "xai")
 }
 
 // SanitizeMetaKeys normalizes Meta API key entries, defaulting BaseURL to https://api.meta.ai/v1 if empty.
@@ -401,49 +410,54 @@ func (cfg *Config) SanitizeMetaKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.MetaKey = sanitizeMetaKeyEntries(cfg.MetaKey)
+	cfg.MetaKey = sanitizeCodexKeyEntries(cfg.MetaKey, "meta")
 }
 
-func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
-	if len(entries) == 0 {
-		return entries
+// DefaultCredentialBaseURL returns the implicit config endpoint. Providers
+// which defer endpoint selection to their executor have no config default.
+func DefaultCredentialBaseURL(provider string) string {
+	if strings.EqualFold(strings.TrimSpace(provider), "meta") {
+		return "https://api.meta.ai/v1"
 	}
-	out := make([]MetaKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
+	return ""
+}
+
+// NormalizeProviderFields applies provider defaults independently of file-only
+// filtering. Stored option trees may omit their credential and endpoint fields.
+func (e *CodexKey) NormalizeProviderFields(provider string) {
+	e.AccountID = strings.TrimSpace(e.AccountID)
+	e.Prefix = normalizeModelPrefix(e.Prefix)
+	e.BaseURL = strings.TrimSpace(e.BaseURL)
+	e.Headers = NormalizeHeaders(e.Headers)
+	e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
+	if provider == "meta" {
 		e.APIKey = strings.TrimSpace(e.APIKey)
-		// meta-api-key requires a valid API key. DCA tokens require OAuth storage (auths/*.json).
-		if e.APIKey == "" || strings.HasPrefix(e.APIKey, "dca:") {
-			continue
-		}
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		if e.BaseURL == "" {
-			e.BaseURL = "https://api.meta.ai/v1"
+			e.BaseURL = DefaultCredentialBaseURL(provider)
 		}
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		e.AlphaSearch = false
-		out = append(out, e)
 	}
-	return out
+	if provider == "xai" || provider == "meta" {
+		e.AlphaSearch = false
+		e.HTTPToWebsockets = false
+	}
 }
 
-func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
+func sanitizeCodexKeyEntries(entries []CodexKey, provider string) []CodexKey {
 	if len(entries) == 0 {
 		return entries
 	}
 	out := make([]CodexKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		if e.BaseURL == "" {
+	for _, entry := range entries {
+		entry.NormalizeProviderFields(provider)
+		if provider == "meta" {
+			// DCA tokens require OAuth storage.
+			if entry.APIKey == "" || strings.HasPrefix(entry.APIKey, "dca:") {
+				continue
+			}
+		} else if entry.BaseURL == "" {
 			continue
 		}
-		out = append(out, e)
+		out = append(out, entry)
 	}
 	return out
 }
@@ -565,6 +579,25 @@ func (cfg AntigravityConfig) Validate() error {
 	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
 }
 
+// Validate checks Meta provider settings before they are applied.
+func (cfg MetaConfig) Validate() error {
+	const prefix = "upstream.meta."
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return nil
+}
+
+// SanitizeMeta normalizes Meta provider settings.
+func (cfg *Config) SanitizeMeta() {
+	if cfg == nil {
+		return
+	}
+	cfg.Meta.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Meta.ConnectionPool.IdleConnTimeout)
+}
+
 // SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
@@ -579,6 +612,16 @@ func (cfg *Config) SanitizeAntigravity() {
 	} else {
 		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
 	}
+}
+
+// SanitizeGoogleUltra trims Google AI Ultra OAuth configuration fields.
+func (cfg *Config) SanitizeGoogleUltra() {
+	if cfg == nil {
+		return
+	}
+	cfg.GoogleUltra.ClientID = strings.TrimSpace(cfg.GoogleUltra.ClientID)
+	cfg.GoogleUltra.ClientSecret = strings.TrimSpace(cfg.GoogleUltra.ClientSecret)
+	cfg.GoogleUltra.ClientVersion = strings.TrimSpace(cfg.GoogleUltra.ClientVersion)
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.
@@ -623,19 +666,24 @@ func (cfg *Config) SanitizeClaudeKeys() {
 		return
 	}
 	for i := range cfg.ClaudeKey {
-		entry := &cfg.ClaudeKey[i]
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-		entry.Cloak = NormalizeCloakConfig(entry.Cloak)
-		// Only a recognized value is rewritten. An unrecognized one is preserved as
-		// written so sanitizing a config file never destroys operator input; the
-		// request path falls back to the default profile and reports it once.
-		if normalized, ok := NormalizeClaudeFingerprintProfile(entry.FingerprintProfile); ok {
-			entry.FingerprintProfile = normalized
-		} else {
-			entry.FingerprintProfile = strings.TrimSpace(entry.FingerprintProfile)
-		}
+		cfg.ClaudeKey[i].NormalizeProviderFields()
+	}
+}
+
+// NormalizeProviderFields also applies to persisted Claude execution options.
+func (entry *ClaudeKey) NormalizeProviderFields() {
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
+	entry.Prefix = normalizeModelPrefix(entry.Prefix)
+	entry.Headers = NormalizeHeaders(entry.Headers)
+	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+	entry.Cloak = NormalizeCloakConfig(entry.Cloak)
+	// Only a recognized value is rewritten. An unrecognized one is preserved as
+	// written so sanitizing a config file never destroys operator input; the
+	// request path falls back to the default profile and reports it once.
+	if normalized, ok := NormalizeClaudeFingerprintProfile(entry.FingerprintProfile); ok {
+		entry.FingerprintProfile = normalized
+	} else {
+		entry.FingerprintProfile = strings.TrimSpace(entry.FingerprintProfile)
 	}
 }
 
@@ -649,6 +697,7 @@ func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
 		if entry.APIKey == "" && entry.BaseURL == "" {
 			continue
 		}
+		entry.AccountID = strings.TrimSpace(entry.AccountID)
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.Headers = NormalizeHeaders(entry.Headers)

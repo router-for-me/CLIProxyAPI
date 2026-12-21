@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -79,6 +80,9 @@ func resolveCodexKeyConfigForAuth(cfg *config.Config, auth *cliproxyauth.Auth) *
 	if cfg == nil || auth == nil || len(cfg.CodexKey) == 0 || auth.Attributes == nil {
 		return nil
 	}
+	if !cliproxyauth.IsConfigAPIKeyAuth(auth) && auth.AuthSourceKind() != "" {
+		return nil
+	}
 	attrKey := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeAPIKey])
 	attrBase := strings.TrimSpace(auth.Attributes["base_url"])
 	if attrKey == "" && attrBase == "" {
@@ -117,6 +121,18 @@ func resolveCodexKeyConfigForAuth(cfg *config.Config, auth *cliproxyauth.Auth) *
 		return matches[0]
 	}
 	return nil
+}
+
+// CodexModelSkipsAutoImageGeneration reports whether automatic hosted
+// image_generation tool injection must be skipped for model. Meta Muse models
+// (e.g. muse-ember-1.1-free, muse-spark-1.2, meta/muse-*) do not support
+// OpenAI Codex's hosted image_generation tool.
+func CodexModelSkipsAutoImageGeneration(model string) bool {
+	modelName := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if modelName == "" {
+		return false
+	}
+	return signature.SignatureProviderFromModelName(modelName) == signature.SignatureProviderMeta
 }
 
 // CodexModelUsesResponsesLite identifies models whose native Codex route uses Responses Lite.
@@ -175,6 +191,12 @@ func CodexResponsesLiteRequestForAuthDoc(doc *ojson.Doc, modelName string, auth 
 // reasoning effort is present on Responses-Lite models (#7270), whereas
 // standard Responses requests without reasoning effort succeed (#7384).
 func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) bool {
+	return CodexRequestHasReasoningForHostedImageDocWithItems(doc, nil, model)
+}
+
+// CodexRequestHasReasoningForHostedImageDocWithItems behaves like
+// CodexRequestHasReasoningForHostedImageDoc while reusing inputItems.
+func CodexRequestHasReasoningForHostedImageDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, model string) bool {
 	if thinking.HasThinkingSuffix(model) {
 		return true
 	}
@@ -193,14 +215,18 @@ func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) boo
 			return true
 		}
 	}
-	if input := doc.Get("input"); input.IsArray() {
-		for _, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
-				continue
-			}
-			if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
-				return true
-			}
+	items := inputItems
+	if items == nil {
+		if input := doc.Get("input"); input.IsArray() {
+			items = input.Array()
+		}
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
+			continue
+		}
+		if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
+			return true
 		}
 	}
 	return false

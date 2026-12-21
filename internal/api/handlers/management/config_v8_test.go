@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -1387,4 +1388,206 @@ codex:
 	if warningsNullRT := migrationWarnings(); len(warningsNullRT) != 1 || !strings.Contains(warningsNullRT[0], `"retired-option"`) {
 		t.Fatalf("expected one migration warning for round-tripped \"retired-option\", got %d: %v", len(warningsNullRT), warningsNullRT)
 	}
+}
+
+func TestConfigV8GetRawYAML(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("legacy layout with comments unknown sections and trailing document", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		raw := []byte("# Operator header comment\r\nport: 8317 # inline port comment\r\nrequest-retry: 3\r\nformer-feature:\r\n    mode: 'old'\r\n--- # trailing doc\r\nextra: 'untouched'\r\n")
+		if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		cfg, errLoad := config.LoadConfig(path)
+		if errLoad != nil {
+			t.Fatal(errLoad)
+		}
+		diskBytes, errRead := os.ReadFile(path)
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		wantETag := configV8ETag(config.ComputeSourceHash(diskBytes))
+
+		h := &Handler{cfg: cfg, configFilePath: path}
+		router := gin.New()
+		router.GET("/v8/management/config", h.ConfigV8)
+		router.GET("/v8/management/config.yaml", h.ConfigV8)
+		router.PUT("/v8/management/config.yaml", h.ConfigV8)
+
+		for _, query := range []string{"?raw=true", "?raw=TRUE", "?raw=1"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml"+query, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET config.yaml%s status = %d, want 200 body=%s", query, rec.Code, rec.Body.String())
+			}
+			if !bytes.Equal(rec.Body.Bytes(), diskBytes) {
+				t.Fatalf("GET config.yaml%s body mismatch:\ngot:  %q\nwant: %q", query, rec.Body.Bytes(), diskBytes)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/yaml; charset=utf-8" {
+				t.Fatalf("GET config.yaml%s Content-Type = %q, want application/yaml; charset=utf-8", query, got)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("GET config.yaml%s Cache-Control = %q, want no-store", query, got)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("GET config.yaml%s X-Content-Type-Options = %q, want nosniff", query, got)
+			}
+			if got := rec.Header().Get("ETag"); got != wantETag {
+				t.Fatalf("GET config.yaml%s ETag = %q, want %q", query, got, wantETag)
+			}
+		}
+
+		// Projected GET and raw=false keep returning the projected v8 view.
+		for _, query := range []string{"", "?raw=false", "?raw=0"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml"+query, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET config.yaml%s status = %d, want 200 body=%s", query, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "config-version: 8") {
+				t.Fatalf("GET config.yaml%s did not return v8 projection: %s", query, rec.Body.String())
+			}
+			if bytes.Equal(rec.Body.Bytes(), diskBytes) {
+				t.Fatalf("GET config.yaml%s unexpectedly matched unprojected legacy bytes", query)
+			}
+			if got := rec.Header().Get("ETag"); got != wantETag {
+				t.Fatalf("GET config.yaml%s ETag = %q, want %q", query, got, wantETag)
+			}
+		}
+
+		// JSON /config ignores raw=true and keeps returning JSON.
+		jsonRec := httptest.NewRecorder()
+		router.ServeHTTP(jsonRec, httptest.NewRequest(http.MethodGet, "/v8/management/config?raw=true", nil))
+		if jsonRec.Code != http.StatusOK || !strings.HasPrefix(jsonRec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("GET /config?raw=true = %d ct=%q body=%s", jsonRec.Code, jsonRec.Header().Get("Content-Type"), jsonRec.Body.String())
+		}
+
+		// Raw read must not modify the stored file on disk.
+		afterRead, errAfterRead := os.ReadFile(path)
+		if errAfterRead != nil || !bytes.Equal(afterRead, diskBytes) {
+			t.Fatalf("raw GET modified stored file: err=%v", errAfterRead)
+		}
+
+		// ETag from raw=true chains directly into conditional PUT If-Match.
+		staleReq := httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml", strings.NewReader("config-version: 8\nserver: {port: 8318}\n"))
+		staleReq.Header.Set("If-Match", `"stale"`)
+		staleRec := httptest.NewRecorder()
+		router.ServeHTTP(staleRec, staleReq)
+		if staleRec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("stale conditional PUT status = %d, want 412", staleRec.Code)
+		}
+
+		putReq := httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml", strings.NewReader("config-version: 8\nserver: {port: 8318}\n"))
+		putReq.Header.Set("If-Match", wantETag)
+		putRec := httptest.NewRecorder()
+		router.ServeHTTP(putRec, putReq)
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("conditional PUT with raw ETag status = %d, want 200 body=%s", putRec.Code, putRec.Body.String())
+		}
+
+		// raw=true must not bypass v8 validation on PUT.
+		invalidPutReq := httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml?raw=true", strings.NewReader("unknown-setting: true\n"))
+		invalidPutRec := httptest.NewRecorder()
+		router.ServeHTTP(invalidPutRec, invalidPutReq)
+		if invalidPutRec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT config.yaml?raw=true with invalid key status = %d, want 400 body=%s", invalidPutRec.Code, invalidPutRec.Body.String())
+		}
+	})
+
+	t.Run("already v8 preserves custom indentation quoting and key order", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		raw := []byte("server:\n    port: 8317\n    host: '127.0.0.1' # custom single quotes\nconfig-version: 8\n")
+		if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		h := &Handler{cfg: &config.Config{}, configFilePath: path}
+		router := gin.New()
+		router.GET("/v8/management/config.yaml", h.ConfigV8)
+
+		rawRec := httptest.NewRecorder()
+		router.ServeHTTP(rawRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil))
+		if rawRec.Code != http.StatusOK || !bytes.Equal(rawRec.Body.Bytes(), raw) {
+			t.Fatalf("raw GET mismatch: status=%d got=%q want=%q", rawRec.Code, rawRec.Body.Bytes(), raw)
+		}
+
+		projRec := httptest.NewRecorder()
+		router.ServeHTTP(projRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml", nil))
+		if projRec.Code != http.StatusOK || bytes.Equal(projRec.Body.Bytes(), raw) {
+			t.Fatalf("expected projected GET to re-encode 4-space YAML: status=%d body=%q", projRec.Code, projRec.Body.Bytes())
+		}
+	})
+
+	t.Run("utf-16 encoded file preserves raw bytes and charset", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		ascii := "port: 8317\n"
+		utf16LE := make([]byte, 2+len(ascii)*2)
+		utf16LE[0], utf16LE[1] = 0xff, 0xfe
+		for i := 0; i < len(ascii); i++ {
+			utf16LE[2+i*2] = ascii[i]
+		}
+		if errWrite := os.WriteFile(path, utf16LE, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		h := &Handler{cfg: &config.Config{}, configFilePath: path}
+		router := gin.New()
+		router.GET("/v8/management/config.yaml", h.ConfigV8)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), utf16LE) {
+			t.Fatalf("utf-16 raw GET mismatch: status=%d got=%x want=%x", rec.Code, rec.Body.Bytes(), utf16LE)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/yaml; charset=utf-16" {
+			t.Fatalf("utf-16 Content-Type = %q, want application/yaml; charset=utf-16", got)
+		}
+		if got := rec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(utf16LE)) {
+			t.Fatalf("utf-16 ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(utf16LE)))
+		}
+	})
+
+	t.Run("invalid yaml on disk still returns exact raw bytes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		raw := []byte("server: [unclosed\n")
+		if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		h := &Handler{cfg: &config.Config{}, configFilePath: path}
+		router := gin.New()
+		router.GET("/v8/management/config.yaml", h.ConfigV8)
+
+		rawRec := httptest.NewRecorder()
+		router.ServeHTTP(rawRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil))
+		if rawRec.Code != http.StatusOK || !bytes.Equal(rawRec.Body.Bytes(), raw) {
+			t.Fatalf("raw GET on invalid YAML: status=%d got=%q want=%q", rawRec.Code, rawRec.Body.Bytes(), raw)
+		}
+		if got := rawRec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(raw)) {
+			t.Fatalf("raw GET ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(raw)))
+		}
+
+		projRec := httptest.NewRecorder()
+		router.ServeHTTP(projRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml", nil))
+		if projRec.Code != http.StatusInternalServerError {
+			t.Fatalf("projected GET on invalid YAML status = %d, want 500", projRec.Code)
+		}
+	})
+
+	t.Run("empty file returns empty raw bytes with valid headers", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if errWrite := os.WriteFile(path, nil, 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		h := &Handler{cfg: &config.Config{}, configFilePath: path}
+		router := gin.New()
+		router.GET("/v8/management/config.yaml", h.ConfigV8)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml?raw=true", nil))
+		if rec.Code != http.StatusOK || len(rec.Body.Bytes()) != 0 {
+			t.Fatalf("empty raw GET: status=%d len=%d body=%q", rec.Code, len(rec.Body.Bytes()), rec.Body.Bytes())
+		}
+		if got := rec.Header().Get("ETag"); got != configV8ETag(config.ComputeSourceHash(nil)) {
+			t.Fatalf("empty raw GET ETag = %q, want %q", got, configV8ETag(config.ComputeSourceHash(nil)))
+		}
+	})
 }
