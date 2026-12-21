@@ -66,9 +66,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	hasPayloadRules := helps.HasConfiguredPayloadRules(e.cfg)
+	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
+	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
 	var translateOriginalPayload []byte
-	if hasPayloadRules {
+	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
 	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
@@ -76,17 +77,17 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if err != nil {
 		return nil, err
 	}
-	if hasPayloadRules {
+	if translateOriginal {
 		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	}
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		}
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
 	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
-		if hasPayloadRules {
+		if translateOriginal {
 			originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		}
 		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
@@ -99,11 +100,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, err
 	}
 
-	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
+	var originalDoc *ojson.Doc
+	if useDocForOriginalTools {
+		originalDoc = doc
+	}
+	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, true)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
 	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)

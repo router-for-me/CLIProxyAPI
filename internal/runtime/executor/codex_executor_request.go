@@ -73,6 +73,23 @@ func translateCodexRequestPairWithUpdateIntentContext(ctx context.Context, from,
 	return originalTranslated, body, changed, err
 }
 
+// prepareCodexOriginalPayloadMode determines whether a Codex request path must
+// translate/snapshot originalPayload or can inspect the translated doc directly
+// for original tools metadata before auto-injecting image_generation.
+func prepareCodexOriginalPayloadMode(cfg *config.Config, executor, model, protocol string, originalPayload, payload []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, autoInjectsImageGen bool) (translateOriginal bool, useDocForOriginalTools bool) {
+	needsFullOriginal, needsToolsSnapshot := helps.NeedsOriginalPayloadSnapshot(cfg, executor, model, protocol, req, opts, auth)
+	if needsFullOriginal {
+		return true, false
+	}
+	if !needsToolsSnapshot || !autoInjectsImageGen || len(originalPayload) == 0 {
+		return false, false
+	}
+	if bytes.Equal(originalPayload, payload) {
+		return false, true
+	}
+	return true, false
+}
+
 func translateCodexRequestPairDocWithUpdateIntentContext(ctx context.Context, from, to sdktranslator.Format, model string, originalPayload, payload []byte, stream bool, preserveEmptyThinkingBlocks ...bool) ([]byte, *ojson.Doc, []ojson.Result, bool, error) {
 	isCompat := len(preserveEmptyThinkingBlocks) > 0 && preserveEmptyThinkingBlocks[0]
 	if ctx == nil {
