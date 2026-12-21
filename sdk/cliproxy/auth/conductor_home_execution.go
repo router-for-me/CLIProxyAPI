@@ -201,7 +201,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		if len(keepalivePayload) == 0 {
 			keepalivePayload = req.Payload
 		}
-		isAntigravityKeepalive := !countTokens && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		isAntigravityKeepalive := !countTokens && mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
 		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
 		setCountTokensOperationMetadata(&opts, countTokens)
 		pickOpts := withHomeRetryRound(opts, retryRound)
