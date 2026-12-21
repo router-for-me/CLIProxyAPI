@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -248,6 +249,79 @@ func (c *DeferredAPICapture) RecordRequestRenderer(body []byte, build func(index
 	return item.asCallback(), bytesUsed, ok
 }
 
+// RecordRequestRendererFromWriterTo captures at most MaxDeferredAPIRequestBodyBytes
+// directly from bodyWriter without materializing the full upstream body.
+func (c *DeferredAPICapture) RecordRequestRendererFromWriterTo(bodyLen int, bodyWriter io.WriterTo, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemFromSource(false, func(remaining int) ([]byte, bool, bool) {
+		return captureBoundedWriterTo(bodyLen, bodyWriter, remaining)
+	}, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
+var errCaptureLimitReached = errors.New("deferred capture body limit reached")
+
+type boundedCaptureWriter struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (w *boundedCaptureWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	rem := w.limit - len(w.buf)
+	if rem <= 0 {
+		w.truncated = true
+		return 0, errCaptureLimitReached
+	}
+	if len(p) > rem {
+		w.buf = append(w.buf, p[:rem]...)
+		w.truncated = true
+		return rem, errCaptureLimitReached
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func captureBoundedWriterTo(bodyLen int, bodyWriter io.WriterTo, limit int) (capturedBody []byte, bodyEmpty bool, bodyTruncated bool) {
+	if bodyWriter == nil || bodyLen == 0 {
+		return nil, true, false
+	}
+	if limit <= 0 {
+		if bodyLen > 0 {
+			return nil, false, true
+		}
+		w := boundedCaptureWriter{limit: 0}
+		_, _ = bodyWriter.WriteTo(&w)
+		if w.truncated {
+			return nil, false, true
+		}
+		return nil, true, false
+	}
+	capHint := 0
+	if bodyLen > 0 {
+		capHint = bodyLen
+		if capHint > limit {
+			capHint = limit
+		}
+	}
+	w := boundedCaptureWriter{
+		buf:   make([]byte, 0, capHint),
+		limit: limit,
+	}
+	_, _ = bodyWriter.WriteTo(&w)
+	if len(w.buf) == 0 && !w.truncated {
+		return nil, true, false
+	}
+	return w.buf, false, w.truncated
+}
+
 // RecordOrReplacePendingRequest replaces the trailing request builder when its paired
 // response attempt has recorded no response details yet (for example when a websocket
 // request is immediately rejected during its HTTP upgrade handshake), or appends a new
@@ -275,7 +349,17 @@ func (c *DeferredAPICapture) RecordOrReplacePendingRequestRenderer(body []byte, 
 }
 
 func (c *DeferredAPICapture) recordRequestItemWithReplace(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem) (deferredAPIRequestItem, int, bool, bool) {
-	if c == nil || build == nil {
+	return c.recordRequestItemFromSource(replacePending, func(remaining int) ([]byte, bool, bool) {
+		captureLength := len(body)
+		if captureLength > remaining {
+			captureLength = remaining
+		}
+		return bytes.Clone(body[:captureLength]), len(body) == 0, captureLength < len(body)
+	}, build)
+}
+
+func (c *DeferredAPICapture) recordRequestItemFromSource(replacePending bool, captureFn func(remaining int) (capturedBody []byte, bodyEmpty, bodyTruncated bool), build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem) (deferredAPIRequestItem, int, bool, bool) {
+	if c == nil || build == nil || captureFn == nil {
 		return deferredAPIRequestItem{}, 0, false, false
 	}
 	c.mu.Lock()
@@ -295,13 +379,8 @@ func (c *DeferredAPICapture) recordRequestItemWithReplace(body []byte, replacePe
 			if remaining < 0 {
 				remaining = 0
 			}
-			captureLength := len(body)
-			if captureLength > remaining {
-				captureLength = remaining
-			}
-			capturedBody := bytes.Clone(body[:captureLength])
-			bodyEmpty := len(body) == 0
-			bodyTruncated := captureLength < len(body)
+			capturedBody, bodyEmpty, bodyTruncated := captureFn(remaining)
+			captureLength := len(capturedBody)
 			c.requestBytes += captureLength
 			lastAttempt.requestBodyBytes = captureLength
 			item := build(lastAttempt.index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
@@ -319,13 +398,8 @@ func (c *DeferredAPICapture) recordRequestItemWithReplace(body []byte, replacePe
 	if remaining < 0 {
 		remaining = 0
 	}
-	captureLength := len(body)
-	if captureLength > remaining {
-		captureLength = remaining
-	}
-	capturedBody := bytes.Clone(body[:captureLength])
-	bodyEmpty := len(body) == 0
-	bodyTruncated := captureLength < len(body)
+	capturedBody, bodyEmpty, bodyTruncated := captureFn(remaining)
+	captureLength := len(capturedBody)
 	c.requestBytes += captureLength
 	item := build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 	c.requests = append(c.requests, item)

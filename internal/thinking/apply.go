@@ -1266,6 +1266,32 @@ func ExtractCodexUsageEffort(body []byte) (effort string, updated bool) {
 	return reasoningEffortFromConfig(config), updated
 }
 
+// ExtractCodexTranslatedReasoningEffortDoc extracts the usage-reported reasoning effort
+// from a finalized Codex/Responses doc without materializing a contiguous byte slice.
+// When inputItems is nil and scanUpdateEffort is non-nil, scanUpdateEffort supplies
+// the last non-empty configuration_update effort found in doc's input array.
+func ExtractCodexTranslatedReasoningEffortDoc(doc *ojson.Doc, inputItems []ojson.Result, provider string, scanUpdateEffort func(*ojson.Doc) string) string {
+	if doc == nil || doc.Len() == 0 {
+		return ""
+	}
+	var cfg ThinkingConfig
+	if inputItems != nil {
+		cfg = extractConfigurationUpdateConfigFromItems(inputItems)
+	} else if scanUpdateEffort != nil {
+		cfg = thinkingConfigFromUpdateEffort(scanUpdateEffort(doc))
+	}
+	if !hasThinkingConfig(cfg) {
+		cfg = extractCodexConfigFromGetter(doc.Get)
+	}
+	if !hasThinkingConfig(cfg) {
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "openai", "openai-response":
+			cfg = extractOpenAIConfigFromGetter(doc.Get)
+		}
+	}
+	return strings.Clone(reasoningEffortFromConfig(cfg))
+}
+
 func codexUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
 	if len(body) == 0 || !ojson.ValidBytes(body) {
 		return ThinkingConfig{}, false
