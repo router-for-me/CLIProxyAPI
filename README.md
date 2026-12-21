@@ -334,7 +334,7 @@ Native macOS schematic and PCB design app with AI-assisted component creation, r
 
 ### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
 
-A lightweight Linux console for teams running one or more CLIProxyAPI instances on the same host. Start with read-only access, delegate individual pools to admins, and track per-key usage with optional native integrations. Model requests stay on your existing gateway.
+A lightweight, all-in-one Linux console built on CLIProxyAPI's native APIs. Run a personal pool, share one with friends, or manage separate pools for small teams and research groups. Start from scratch or connect existing instances on the same host. Assign admins per pool, add Codex accounts via OAuth and issue API keys. Deck integrates with Key Billing and Usage Keeper for per-key limits, usage reports and account quotas. Managed mode supports scheduled maintenance and can automatically pause and resume Codex accounts based on quota. Model requests stay on your existing gateway.
 
 > [!NOTE]  
 > If you developed a project based on CLIProxyAPI, please open a PR to add it to this list.

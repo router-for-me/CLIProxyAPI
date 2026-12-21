@@ -325,7 +325,7 @@ Claude Code 状态栏，按当前 CPA 实例展示 Codex / Grok / Antigravity / 
 
 ### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
 
-面向小团队的轻量级 Linux 管理台，可接入同一台主机上的一个或多个 CLIProxyAPI 实例。支持从只读模式开始，按号池分配管理员，并通过可选的原生组件查看每个 API Key 的用量。模型请求继续走原有网关。
+基于 CLIProxyAPI 原生接口的轻量级一站式管理台，适合个人使用、朋友合用以及小团队和课题组协作。可在 Linux 上全新部署或接入同机已有实例，支持多号池管理、按池授权、Codex OAuth 账号接入、API Key 发放与限额、用量统计。集成 Key Billing 和 Usage Keeper，托管模式下可按额度自动启停 Codex 账号并执行定时维护。模型请求始终沿用原有网关。
 
 > [!NOTE]  
 > 如果你开发了基于 CLIProxyAPI 的项目，请提交一个 PR（拉取请求）将其添加到此列表中。
