@@ -2730,7 +2730,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		switch {
 		case isClaudeFable51Model(currentModel):
 			wantFallback = "claude-opus-5"
-		case isClaudeOpus55Model(currentModel):
+		case isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel):
 			wantFallback = "claude-opus-4-8"
 		}
 		if doc.Get("fallbacks.0.model").String() != wantFallback {
@@ -2796,7 +2796,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		return changed
 	}
 
-	if isClaudeOpus55Model(currentModel) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
+	if (isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel)) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
 		_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		changed = true
 	}
@@ -3806,7 +3806,7 @@ func applyCloakingInternalDoc(
 	// enabled via upstream.claude.server-side-fallback.
 	if settings.serverSideFallback && !isProbeOrHelper && !doc.Get("fallbacks").Exists() {
 		model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
-		if isClaudeOpus55Model(model) {
+		if isClaudeOpus55Model(model) || isClaudeOpus56Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		} else if isClaudeFable51Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-5"}]`))
