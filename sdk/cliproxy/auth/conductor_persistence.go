@@ -332,6 +332,23 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if after.cooldownRecordedSeq != before.cooldownRecordedSeq && (!preserveConcurrent || target.cooldownRecordedSeq == before.cooldownRecordedSeq) {
 		target.cooldownRecordedSeq = after.cooldownRecordedSeq
 	}
+	if after.availabilityRecoveredSeq > target.availabilityRecoveredSeq {
+		target.availabilityRecoveredSeq = after.availabilityRecoveredSeq
+	}
+	if after.quotaResetSeq > target.quotaResetSeq {
+		target.quotaResetSeq = after.quotaResetSeq
+	}
+	if after.cooldownExpiredSeq > target.cooldownExpiredSeq {
+		target.cooldownExpiredSeq = after.cooldownExpiredSeq
+	}
+	for model, afterState := range after.ModelStates {
+		if afterState == nil {
+			continue
+		}
+		if targetState := target.ModelStates[model]; targetState != nil {
+			preserveModelStateRecoveryWatermarks(targetState, afterState)
+		}
+	}
 	if !maps.Equal(after.Quota.cooldownSignals, before.Quota.cooldownSignals) && (!preserveConcurrent || maps.Equal(target.Quota.cooldownSignals, before.Quota.cooldownSignals)) {
 		target.Quota.cooldownSignals = maps.Clone(after.Quota.cooldownSignals)
 	}

@@ -210,6 +210,34 @@ func TestParseConfigBytesClaudeServerSideFallback(t *testing.T) {
 	}
 }
 
+func TestParseConfigBytesClaudeUpstreamRequestCompression(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{name: "defaults to false", yaml: "port: 8317\n", want: false},
+		{name: "legacy layout", yaml: "claude:\n  upstream-request-compression: true\n", want: true},
+		{name: "v8 layout", yaml: "config-version: 8\nupstream:\n  claude:\n    upstream-request-compression: true\n", want: true},
+		{name: "v8 explicit false", yaml: "config-version: 8\nupstream:\n  claude:\n    upstream-request-compression: false\n", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(tt.yaml))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			if got := cfg.Claude.UpstreamRequestCompression; got != tt.want {
+				t.Fatalf("cfg.Claude.UpstreamRequestCompression = %t, want %t", got, tt.want)
+			}
+			if got := cfg.ForAPIKey().Claude.UpstreamRequestCompression; got != tt.want {
+				t.Fatalf("cfg.ForAPIKey().Claude.UpstreamRequestCompression = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseAndSaveClaudeOAuthIncludeCreateAPIKey(t *testing.T) {
 	tests := []struct {
 		name        string

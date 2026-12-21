@@ -1,8 +1,10 @@
 # Example Standard Dynamic Library Plugin
 
+The default build exports both native ABI 1 and 2. New hosts select binary metadata and raw segments. Use `MODE=v2` only after upgrading all hosts. Build from `examples/plugin`; see the [build guide](../README.md).
+
 This is the full mixed-capability skeleton. For single-capability examples, see `../README.md`.
 
-This directory is the reference skeleton for the current standard dynamic library plugin ABI. The ABI is language-neutral: the host loads a native dynamic library, calls `cliproxy_plugin_init`, and then exchanges JSON envelopes through a stable C function table.
+This directory is the reference skeleton for the current standard dynamic library plugin ABI. For ABI 1, the host loads a native dynamic library, calls `cliproxy_plugin_init`, and then exchanges JSON envelopes through a stable C function table.
 
 This directory contains complete Go, C, and Rust implementations of the same mixed-capability sample. The Go sample uses `-buildmode=c-shared`; the C sample uses CMake; the Rust sample uses a `cdylib` crate.
 
@@ -31,7 +33,7 @@ void free_buffer(void* ptr, size_t len);
 
 The C ABI never passes Go interfaces, Go slices, Go maps, Go channels, `context.Context`, or Go errors.
 
-## JSON Envelope
+## ABI 1 JSON Envelope
 
 Successful responses use:
 
@@ -54,7 +56,7 @@ Errors use:
 }
 ```
 
-Raw byte fields are encoded as base64 by JSON.
+ABI 1 encodes byte fields as Base64. ABI 2 uses a SegmentRef and a raw view, never a JSON envelope. The v2 symbol is `cliproxy_plugin_init_v2`; see `sdk/pluginabi/v2/cliproxy_v2.h` and the `binary` source files.
 
 ## Capabilities
 
@@ -81,7 +83,7 @@ The host keeps the existing precedence rules: native logic wins, plugins fill ga
 - `c/`: full mixed-capability C implementation with no external dependencies.
 - `rust/`: full mixed-capability Rust implementation with no external dependencies.
 
-All three implementations parse incoming JSON requests for the methods where request content matters. Auth methods persist the raw request payload as `StorageJSON`; request and response transforms echo the inbound `Body`; Thinking decodes `Body` and appends `plugin_example_thinking`; executor methods use request fields such as `Model`, `Format`, and `Payload`; Usage keeps an in-process count.
+All three legacy implementations parse incoming JSON requests for the methods where request content matters. Auth methods persist the raw request payload as `StorageJSON`; request and response transforms echo the inbound `Body`; Thinking decodes `Body` and appends `plugin_example_thinking`; executor methods use request fields such as `Model`, `Format`, and `Payload`; Usage keeps an in-process count.
 
 ## Build
 
@@ -163,7 +165,7 @@ plugins:
       mode: "safe"
 ```
 
-`plugins.configs.<pluginID>` is passed to `plugin.register` or `plugin.reconfigure` as normalized YAML bytes inside the JSON request.
+`plugins.configs.<pluginID>` is passed to `plugin.register` or `plugin.reconfigure` as normalized YAML bytes in a raw segment (ABI 2) or inside the JSON request (ABI 1).
 
 ## Host HTTP Bridge
 

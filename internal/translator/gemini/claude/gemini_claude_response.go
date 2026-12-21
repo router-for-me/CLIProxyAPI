@@ -33,6 +33,7 @@ type Params struct {
 	HasVisibleOutput             bool
 	HasFinalEvents               bool
 	HasMalformedError            bool
+	HasUsageMetadata             bool
 	FinishReason                 string
 	InputTokens                  int64
 	OutputTokens                 int64
@@ -732,34 +733,41 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		flushPendingToolInput()
 	}
 
-	usageResult := ojson.GetBytesNoCopy(rawJSON, "usageMetadata")
-	if usageResult.Exists() {
-		cachedTokens := usageResult.Get("cachedContentTokenCount").Int()
-		promptTokens := usageResult.Get("promptTokenCount").Int() - cachedTokens
+	usageResult, isTerminalUsage := extractGeminiChunkUsage(rawJSON)
+	if usageResult.Exists() && (isTerminalUsage || !p.HasUsageMetadata) {
+		if isTerminalUsage {
+			p.HasUsageMetadata = true
+		}
+		rawPromptTokens := firstGeminiUsageInt(usageResult, "promptTokenCount", "prompt_token_count")
+		cachedTokens := firstGeminiUsageInt(usageResult, "cachedContentTokenCount", "cached_content_token_count")
+		promptTokens := rawPromptTokens - cachedTokens
 		if promptTokens < 0 {
 			promptTokens = 0
 		}
-		outputTokens := usageResult.Get("candidatesTokenCount").Int() + usageResult.Get("thoughtsTokenCount").Int()
-		if outputTokens == 0 && usageResult.Get("totalTokenCount").Int() > 0 {
-			outputTokens = usageResult.Get("totalTokenCount").Int() - usageResult.Get("promptTokenCount").Int()
+		candidatesTokens := firstGeminiUsageInt(usageResult, "candidatesTokenCount", "candidates_token_count")
+		thoughtsTokens := firstGeminiUsageInt(usageResult, "thoughtsTokenCount", "thoughts_token_count")
+		totalTokens := firstGeminiUsageInt(usageResult, "totalTokenCount", "total_token_count")
+		outputTokens := candidatesTokens + thoughtsTokens
+		if outputTokens == 0 && totalTokens > 0 {
+			outputTokens = totalTokens - rawPromptTokens
 			if outputTokens < 0 {
 				outputTokens = 0
 			}
 		}
-		(*param).(*Params).InputTokens = promptTokens
-		(*param).(*Params).OutputTokens = outputTokens
-		(*param).(*Params).CachedTokens = cachedTokens
+		p.InputTokens = promptTokens
+		p.OutputTokens = outputTokens
+		p.CachedTokens = cachedTokens
 	}
 
-	if isGeminiMalformedFunctionCall((*param).(*Params).FinishReason, (*param).(*Params).HasVisibleOutput) && !(*param).(*Params).HasFinalEvents {
+	if isGeminiMalformedFunctionCall(p.FinishReason, p.HasVisibleOutput) && !p.HasFinalEvents {
 		closeCurrentBlock()
 		appendEvent("error", geminiMalformedFunctionCallErrorPayload)
-		(*param).(*Params).HasFinalEvents = true
-		(*param).(*Params).HasMalformedError = true
+		p.HasFinalEvents = true
+		p.HasMalformedError = true
 		return [][]byte{output}
 	}
 
-	if usageResult.Exists() && hasFinishReason && !(*param).(*Params).HasFinalEvents && p.ActiveToolCall == nil && !p.HasIncompleteToolCall {
+	if isTerminalUsage && hasFinishReason && !p.HasFinalEvents && p.ActiveToolCall == nil && !p.HasIncompleteToolCall {
 		if !(*param).(*Params).HasContent && (*param).(*Params).HasFirstResponse {
 			appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, (*param).(*Params).ResponseIndex))
 			(*param).(*Params).ResponseType = 1
@@ -783,6 +791,29 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 	}
 
 	return [][]byte{output}
+}
+
+func extractGeminiChunkUsage(rawJSON []byte) (ojson.Result, bool) {
+	for _, key := range []string{"usageMetadata", "usage_metadata"} {
+		if usageResult := ojson.GetBytesNoCopy(rawJSON, key); usageResult.IsObject() {
+			return usageResult, true
+		}
+	}
+	for _, key := range []string{"cpaUsageMetadata", "cpa_usage_metadata"} {
+		if cpaUsageResult := ojson.GetBytesNoCopy(rawJSON, key); cpaUsageResult.IsObject() {
+			return cpaUsageResult, false
+		}
+	}
+	return ojson.Result{}, false
+}
+
+func firstGeminiUsageInt(usageResult ojson.Result, keys ...string) int64 {
+	for _, key := range keys {
+		if v := usageResult.Get(key); v.Exists() {
+			return v.Int()
+		}
+	}
+	return 0
 }
 
 // ConvertGeminiResponseToClaudeNonStream converts a non-streaming Gemini response to a non-streaming Claude response.

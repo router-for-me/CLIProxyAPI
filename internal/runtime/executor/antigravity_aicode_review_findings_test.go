@@ -773,7 +773,7 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 						"cpa_signature_cache_grant_binding": "",
 					},
 				}
-				auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
+				auth.Metadata["cpa_signature_cache_grant_binding"] = auth.AntigravitySignatureGrant("").Binding
 
 				tok1, err1 := exec.ensureAICodeAccessToken(context.Background(), auth)
 				cacheKey := helps.AntigravityAICodeCacheKey(auth, "grant-r2-f1")
@@ -853,7 +853,7 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 							"cpa_signature_cache_grant_binding": "",
 						},
 					}
-					auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
+					auth.Metadata["cpa_signature_cache_grant_binding"] = auth.AntigravitySignatureGrant("").Binding
 					cacheKey = helps.AntigravityAICodeCacheKey(auth, "grant-r2-f2-home")
 					antigravityHomeAICodeForceRefreshFetcher = func(ctx context.Context, authIndex, grantScope, obsHash, rejHash string) (string, int, error) {
 						close(exchangeEntered)
@@ -1406,7 +1406,7 @@ func TestAntigravityTask4ReviewFindings(t *testing.T) {
 							"cpa_signature_cache_grant_binding": "",
 						},
 					}
-					auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
+					auth.Metadata["cpa_signature_cache_grant_binding"] = auth.AntigravitySignatureGrant("").Binding
 					cacheKey = helps.AntigravityAICodeCacheKey(auth, "grant-r3-f4-home")
 					antigravityHomeAICodeForceRefreshFetcher = func(ctx context.Context, authIndex, grantScope, obsHash, rejHash string) (string, int, error) {
 						close(exchangeEntered)

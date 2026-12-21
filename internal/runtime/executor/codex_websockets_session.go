@@ -53,6 +53,7 @@ func (c *websocketConnectionCloser) Close() error {
 type codexWebsocketSession struct {
 	sessionInstructions helps.CodexInstructionChain
 	sessionID           string
+	ephemeral           bool
 
 	reqMu sync.Mutex
 
@@ -84,8 +85,9 @@ type codexWebsocketSession struct {
 	terminalConn *websocket.Conn
 	terminalErr  error
 
-	responseStateConn   *websocket.Conn
-	terminalResponseIDs map[string]struct{}
+	responseStateConn *websocket.Conn
+	// Presence marks a terminal response; the value is its optional effort update.
+	terminalResponseIDs map[string]string
 	// activeResponseID is the newest response known to run, or to have run,
 	// on responseStateConn. The read loop sets it on response.created and on
 	// the terminal event of that same response, before the payload is
@@ -248,7 +250,7 @@ func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
 	s.terminalErr = nil
 	if s.responseStateConn != conn {
 		s.responseStateConn = conn
-		s.terminalResponseIDs = make(map[string]struct{})
+		s.terminalResponseIDs = make(map[string]string)
 	}
 	s.activeMu.Unlock()
 }
@@ -403,6 +405,33 @@ func sendTerminalWebsocketRead(ch chan<- codexWebsocketRead, done <-chan struct{
 	return invalidated
 }
 
+func (s *codexWebsocketSession) parentEffort(id string) string {
+	if s == nil || id == "" {
+		return ""
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.terminalResponseIDs[id]
+}
+
+func (s *codexWebsocketSession) inheritEffort(reporter *helps.UsageReporter, body []byte) string {
+	parent := strings.TrimSpace(ojson.GetBytesNoCopy(body, "previous_response_id").String())
+	return reporter.InheritCodexEffort(s.parentEffort(parent))
+}
+
+func (s *codexWebsocketSession) rememberEffort(payload []byte, update string) {
+	if s == nil || update == "" {
+		return
+	}
+	id := ojson.GetBytesNoCopy(payload, "response.id").String()
+	s.activeMu.Lock()
+	// Only the read loop can mark a response terminal. Do not retain the event buffer.
+	if _, terminal := s.terminalResponseIDs[id]; terminal {
+		s.terminalResponseIDs[strings.Clone(id)] = update
+	}
+	s.activeMu.Unlock()
+}
+
 func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 	if s == nil || conn == nil {
 		return
@@ -448,7 +477,10 @@ func (s *codexWebsocketSession) bindExecutionLifecycle(opts cliproxyexecutor.Opt
 	if closer == nil {
 		return fmt.Errorf("codex websockets executor: websocket connection closer is nil")
 	}
-	if s == nil {
+	// Ephemeral sessions are closed before Execute/ExecuteStream hands control back
+	// to the conductor, so bind only the physical connection closer and let the
+	// conductor retain ownership of opts.ExecutionLifecycle.
+	if s == nil || s.ephemeral {
 		return cliproxyexecutor.BindExecutionResource(opts, closer)
 	}
 	lifecycle := opts.ExecutionLifecycle
@@ -689,6 +721,7 @@ func (s *codexWebsocketSession) getLastEventType(conn *websocket.Conn) string {
 func newEphemeralCodexWebsocketSession() *codexWebsocketSession {
 	return &codexWebsocketSession{
 		sessionID:            "",
+		ephemeral:            true,
 		upstreamDisconnectCh: make(chan error, 1),
 	}
 }
@@ -1039,7 +1072,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 						if terminalID != "" && effectiveEventType != "error" {
 							// Match the pre-existing terminal-ID recording,
 							// which never covered error events.
-							sess.terminalResponseIDs[terminalID] = struct{}{}
+							sess.terminalResponseIDs[terminalID] = ""
 						}
 						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
 							sess.activeResponseTerminal = true
