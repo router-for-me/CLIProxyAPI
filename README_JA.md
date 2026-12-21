@@ -322,6 +322,10 @@ AI 支援による部品作成、リファレンスデザインの採用、お�
 
 CLIProxyAPI の `/v1/models` エンドポイントからモデルを自動検出し、`opencode.json` に静的な `models` や `variants` を手書きせずに実行時注入する [OpenCode](https://opencode.ai) 向けプラグイン（`opencode-models-discovery`）。内蔵の `modelInfoFormat: "cliproxyapi"` により、`models.dev` の基本メタデータと CLIProxyAPI の `/v1/models?client_version=...` カタログを組み合わせ、コンテキスト／出力上限および `supported_reasoning_levels` 推論レベルを自動で反映します。
 
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+同じ Linux ホスト上で 1 つ以上の CLIProxyAPI インスタンスを運用するチーム向けの軽量な管理画面です。読み取り専用で接続を始め、プールごとに管理者を割り当てられます。オプションの連携機能で API キーごとの使用量を確認できます。モデルへのリクエストは引き続き既存のゲートウェイを経由します。
+
 > [!NOTE]
 > CLIProxyAPIをベースにプロジェクトを開発した場合は、PRを送ってこのリストに追加してください。
 

@@ -323,6 +323,10 @@ Claude Code 状态栏，按当前 CPA 实例展示 Codex / Grok / Antigravity / 
 
 面向 [OpenCode](https://opencode.ai) 的模型自动发现插件（`opencode-models-discovery`），从 CLIProxyAPI 的 `/v1/models` 接口动态发现并注入模型，无需在 `opencode.json` 中手动维护静态 `models` 与 `variants` 配置。内置 `modelInfoFormat: "cliproxyapi"`，结合 `models.dev` 基础能力元数据与 CLIProxyAPI 的 `/v1/models?client_version=...` 目录，自动叠加模型上下文/输出上限及 `supported_reasoning_levels` 推理强度档位。
 
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+面向小团队的轻量级 Linux 管理台，可接入同一台主机上的一个或多个 CLIProxyAPI 实例。支持从只读模式开始，按号池分配管理员，并通过可选的原生组件查看每个 API Key 的用量。模型请求继续走原有网关。
+
 > [!NOTE]  
 > 如果你开发了基于 CLIProxyAPI 的项目，请提交一个 PR（拉取请求）将其添加到此列表中。
 
