@@ -48,6 +48,8 @@ type Record struct {
 	ParentSessionID string
 	AuthID          string
 	AuthIndex       string
+	// AccountID stores the optional operator-configured logical account identifier for configured API keys.
+	AccountID string
 	// AccessTokenSHA256 identifies the OAuth token version without exposing the token.
 	AccessTokenSHA256 string
 	AuthType          string

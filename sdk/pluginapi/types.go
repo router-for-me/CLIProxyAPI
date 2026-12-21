@@ -1305,7 +1305,7 @@ type HostAuthFileEntry struct {
 	Unavailable bool `json:"unavailable,omitempty"`
 	// RuntimeOnly reports whether the credential has no backing auth file.
 	RuntimeOnly bool `json:"runtime_only,omitempty"`
-	// Source reports whether the credential came from file or memory.
+	// Source reports whether the credential came from file, config, or memory.
 	Source string `json:"source,omitempty"`
 	// Path is the backing auth file path when available.
 	Path string `json:"path,omitempty"`
@@ -1329,6 +1329,8 @@ type HostAuthFileEntry struct {
 	AccountType string `json:"account_type,omitempty"`
 	// Account is the credential account identifier when available.
 	Account string `json:"account,omitempty"`
+	// AccountID is the optional operator-configured logical account identifier for configured API keys.
+	AccountID string `json:"account_id,omitempty"`
 	// Priority is the credential routing priority when available.
 	Priority int `json:"priority,omitempty"`
 	// Note is the credential note when available.
@@ -2013,6 +2015,7 @@ type WebSocketResponseEvent struct {
 	AuthID         string
 	AuthLabel      string
 	AuthType       string
+	AccountID      string
 	EventType      string
 	Payload        []byte
 	Metadata       map[string]any
@@ -2243,6 +2246,8 @@ type UsageRecord struct {
 	AuthID string
 	// AuthIndex identifies the credential index when applicable.
 	AuthIndex string
+	// AccountID identifies the optional operator-configured logical account for configured API keys.
+	AccountID string
 	// AuthType identifies the credential type.
 	AuthType string
 	// Source identifies the request source or integration.

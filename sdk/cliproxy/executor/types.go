@@ -219,6 +219,7 @@ type WebSocketResponseEvent struct {
 	AuthID         string
 	AuthLabel      string
 	AuthType       string
+	AccountID      string
 	EventType      string
 	Payload        []byte
 	Metadata       map[string]any

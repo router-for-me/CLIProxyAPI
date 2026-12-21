@@ -1390,6 +1390,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 
 func schedulerAttributeSensitive(key string) bool {
 	key = strings.ToLower(strings.TrimSpace(key))
+	if key == AttributeConfiguredAccountID {
+		return true
+	}
 	normalized := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(key)
 	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key)
 	for _, fragment := range []string{

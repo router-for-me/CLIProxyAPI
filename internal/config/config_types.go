@@ -1094,6 +1094,9 @@ type ClaudeKey struct {
 	// APIKey is the authentication key for accessing Claude API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1218,6 +1221,9 @@ func (m ClaudeModel) GetThinking() *registry.ThinkingSupport { return m.Thinking
 type CodexKey struct {
 	// APIKey is the authentication key for accessing Codex API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
+
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1350,6 +1356,9 @@ type GeminiKey struct {
 	// APIKey is the authentication key for accessing Gemini API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1448,6 +1457,9 @@ type OpenAICompatibility struct {
 	// Name is the identifier for this OpenAI compatibility configuration.
 	Name string `yaml:"name" json:"name"`
 
+	// AccountID is an optional default logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple providers or credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -1498,6 +1510,9 @@ func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
 type OpenAICompatibilityAPIKey struct {
 	// APIKey is the authentication key for accessing the external API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
+
+	// AccountID optionally overrides the provider-level logical account identifier for this key.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Weight controls proportional selection under weighted-round-robin.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.

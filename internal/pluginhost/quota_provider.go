@@ -517,7 +517,7 @@ func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, prov
 				req.Metadata = auth.Metadata
 			}
 			if req.Attributes == nil {
-				req.Attributes = auth.Attributes
+				req.Attributes = authAttributes(auth)
 			}
 		}
 	}
@@ -561,7 +561,7 @@ func (h *Host) callQuotaReset(ctx context.Context, record capabilityRecord, prov
 				req.Metadata = auth.Metadata
 			}
 			if req.Attributes == nil {
-				req.Attributes = auth.Attributes
+				req.Attributes = authAttributes(auth)
 			}
 		}
 	}

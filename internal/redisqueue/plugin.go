@@ -174,6 +174,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Provider:              provider,
 		BaseURL:               record.BaseURL,
 		AuthID:                record.AuthID,
+		AccountID:             strings.TrimSpace(record.AccountID),
 		ExecutorType:          executorType,
 		Model:                 modelName,
 		Alias:                 aliasName,
@@ -228,6 +229,7 @@ type queuedUsageDetail struct {
 	Provider              string                      `json:"provider"`
 	BaseURL               string                      `json:"base_url,omitempty"`
 	AuthID                string                      `json:"auth_id,omitempty"`
+	AccountID             string                      `json:"account_id,omitempty"`
 	ExecutorType          string                      `json:"executor_type"`
 	Model                 string                      `json:"model"`
 	Alias                 string                      `json:"alias"`

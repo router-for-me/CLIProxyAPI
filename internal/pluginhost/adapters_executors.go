@@ -1935,7 +1935,12 @@ func authAttributes(auth *coreauth.Auth) map[string]string {
 	if auth == nil {
 		return nil
 	}
-	return cloneStringMap(auth.Attributes)
+	attrs := cloneStringMap(auth.Attributes)
+	delete(attrs, coreauth.AttributeConfiguredAccountID)
+	if len(attrs) == 0 {
+		return nil
+	}
+	return attrs
 }
 
 func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]any {

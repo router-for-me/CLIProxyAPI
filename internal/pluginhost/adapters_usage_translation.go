@@ -742,6 +742,7 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		ParentSessionID:      parentSessionID,
 		AuthID:               record.AuthID,
 		AuthIndex:            record.AuthIndex,
+		AccountID:            strings.TrimSpace(record.AccountID),
 		AuthType:             record.AuthType,
 		Source:               record.Source,
 		ReasoningEffort:      record.ReasoningEffort,
