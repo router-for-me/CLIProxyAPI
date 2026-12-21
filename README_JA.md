@@ -120,7 +120,7 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 </tr>
 <tr>
 <td width="180"><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
-<td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けに複数社のモデルを提供する API プラットフォームです。ひとつのキーで各モデルのネイティブプロトコルに接続でき、既存のツールや対応する SDK を使い続けられます。多くのモデルの料金は提供元の公開参考価格を大幅に下回ります。利用した分だけの支払いで、月額料金やプラットフォーム手数料はかかりません。</td>
+<td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けのマルチモデル API プラットフォームです。ひとつのキーで Claude、GPT、Gemini、DeepSeek などの主要モデルへネイティブ API から接続でき、XiuAI が自社で運用する無検閲オープンソースモデルも利用できます。多くの主力モデルを提供元の公開参考価格より安く、プラットフォーム手数料なしの従量課金で提供します。無料の XIU デスクトップアプリで Claude Code と Codex をワンクリック設定でき、チームでのプロジェクト別予算・利用量管理や、企業の自社ネットワーク内への接続基盤の構築にも対応しています。</td>
 </tr>
 </tbody>
 </table>
