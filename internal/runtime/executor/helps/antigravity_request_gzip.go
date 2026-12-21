@@ -15,6 +15,17 @@ type AntigravityGzipTransport struct {
 	MinBytes int
 }
 
+// UnwrapRoundTripper exposes the wrapped transport for cloning.
+func (rt AntigravityGzipTransport) UnwrapRoundTripper() http.RoundTripper {
+	return rt.Base
+}
+
+// CloneWithRoundTripper returns a copy using next as its base transport.
+func (rt AntigravityGzipTransport) CloneWithRoundTripper(next http.RoundTripper) http.RoundTripper {
+	rt.Base = next
+	return rt
+}
+
 func (rt AntigravityGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	base := rt.Base
 	if base == nil {

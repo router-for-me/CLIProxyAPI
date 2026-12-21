@@ -217,8 +217,11 @@ func RetireProxyPoolPublisher(publisher uint64) {
 	}
 }
 
-// ResetProxyTransports closes idle connections in cached explicit proxy transports.
-func ResetProxyTransports() { proxyTransportCache.Purge() }
+// ResetProxyTransports closes idle connections in cached proxy transports.
+func ResetProxyTransports() {
+	proxyTransportCache.Purge()
+	insecureDefaultTransportCache.Purge()
+}
 
 func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth) *http.Transport {
 	tr, pooled := pooledTransport(proxyPoolKindStandard, proxyURL, cfg, auth, func() (*http.Transport, error) {
@@ -656,6 +659,15 @@ func NewDevinHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxya
 
 type devinNoGzipRoundTripper struct {
 	base http.RoundTripper
+}
+
+func (rt devinNoGzipRoundTripper) UnwrapRoundTripper() http.RoundTripper {
+	return rt.base
+}
+
+func (rt devinNoGzipRoundTripper) CloneWithRoundTripper(next http.RoundTripper) http.RoundTripper {
+	rt.base = next
+	return rt
 }
 
 func (rt devinNoGzipRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {

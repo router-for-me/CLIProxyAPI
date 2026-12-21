@@ -3,16 +3,21 @@ package helps
 import (
 	"crypto/tls"
 	"net/http"
-	"reflect"
-	"unsafe"
 
 	log "github.com/sirupsen/logrus"
 )
 
-var (
-	httpTransportPtrType = reflect.TypeOf((*http.Transport)(nil))
-	roundTripperType     = reflect.TypeOf((*http.RoundTripper)(nil)).Elem()
-)
+const maxRoundTripperUnwrapDepth = 16
+
+// RoundTripperCloner is implemented by custom RoundTrippers that can safely
+// clone themselves around a configured inner RoundTripper. It lets insecure TLS
+// configuration reach wrapped transports without copying arbitrary wrapper state.
+type RoundTripperCloner interface {
+	UnwrapRoundTripper() http.RoundTripper
+	CloneWithRoundTripper(http.RoundTripper) http.RoundTripper
+}
+
+var insecureDefaultTransportCache = NewTransportCache[*http.Transport](1)
 
 // insecureTLSConfig returns a cloned TLS config with certificate verification disabled.
 func insecureTLSConfig(base *tls.Config) *tls.Config {
@@ -37,116 +42,78 @@ func ApplyInsecureTLS(transport *http.Transport) {
 
 // WithInsecureTLS returns a RoundTripper that skips TLS certificate verification
 // without mutating shared transports. Standard *http.Transport values are cloned;
-// common wrappers around an *http.Transport are cloned recursively. If a custom
-// RoundTripper cannot be configured, the setting is surfaced in the log instead
-// of being silently ignored.
+// explicit RoundTripperCloner wrappers are cloned recursively; the default
+// transport is reused per TLS policy. If a custom RoundTripper cannot be
+// configured, the setting is surfaced in the log instead of being silently ignored.
 func WithInsecureTLS(rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			return defaultInsecureTransport(base)
+		}
 		rt = http.DefaultTransport
 	}
 	if transport, ok := rt.(*http.Transport); ok {
 		if transport == nil {
 			return rt
 		}
+		if base, defaultOK := http.DefaultTransport.(*http.Transport); defaultOK && base == transport {
+			return defaultInsecureTransport(transport)
+		}
 		cloned := transport.Clone()
 		ApplyInsecureTLS(cloned)
 		return cloned
 	}
-	if cloned, ok := cloneRoundTripperWithInsecureTLS(reflect.ValueOf(rt), 0); ok {
-		if wrapped, okCast := cloned.Interface().(http.RoundTripper); okCast {
-			return wrapped
-		}
+	if configured, ok := configureRoundTripperWithInsecureTLS(rt, 0); ok {
+		return configured
 	}
-	log.Warnf("insecure TLS: custom RoundTripper %T cannot be configured; preserving it unchanged", rt)
+	log.Warnf("insecure TLS: custom RoundTripper %T cannot be configured; preserving it unchanged (implement helps.RoundTripperCloner to support it)", rt)
 	return rt
 }
 
-func cloneRoundTripperWithInsecureTLS(v reflect.Value, depth int) (reflect.Value, bool) {
-	if !v.IsValid() || depth > 16 {
-		return v, false
+func defaultInsecureTransport(base *http.Transport) *http.Transport {
+	if base == nil {
+		return nil
 	}
-	switch v.Kind() {
-	case reflect.Interface:
-		if v.IsNil() {
-			return v, false
-		}
-		updated, changed := cloneRoundTripperWithInsecureTLS(v.Elem(), depth+1)
-		if !changed || !updated.Type().AssignableTo(v.Type()) {
-			return v, false
-		}
-		out := reflect.New(v.Type()).Elem()
-		out.Set(updated)
-		return out, true
-	case reflect.Pointer:
-		if v.IsNil() {
-			return v, false
-		}
-		if v.Type() == httpTransportPtrType {
-			transport := v.Interface().(*http.Transport)
-			cloned := transport.Clone()
-			ApplyInsecureTLS(cloned)
-			return reflect.ValueOf(cloned), true
-		}
-		if v.Elem().Kind() != reflect.Struct {
-			return v, false
-		}
-		elem, changed := cloneRoundTripperStruct(v.Elem(), depth+1)
-		if !changed {
-			return v, false
-		}
-		out := reflect.New(v.Type().Elem())
-		out.Elem().Set(elem)
-		return out, true
-	case reflect.Struct:
-		return cloneRoundTripperStruct(v, depth)
-	default:
-		return v, false
+	transport, errGet := insecureDefaultTransportCache.Get(base, func() (*http.Transport, error) {
+		cloned := base.Clone()
+		ApplyInsecureTLS(cloned)
+		return cloned, nil
+	})
+	if errGet != nil || transport == nil {
+		cloned := base.Clone()
+		ApplyInsecureTLS(cloned)
+		return cloned
 	}
+	return transport
 }
 
-func cloneRoundTripperStruct(v reflect.Value, depth int) (reflect.Value, bool) {
-	if !v.CanAddr() {
-		addressable := reflect.New(v.Type()).Elem()
-		addressable.Set(v)
-		v = addressable
+func configureRoundTripperWithInsecureTLS(rt http.RoundTripper, depth int) (http.RoundTripper, bool) {
+	if rt == nil || depth > maxRoundTripperUnwrapDepth {
+		return rt, false
 	}
-	out := reflect.New(v.Type()).Elem()
-	out.Set(v)
-	changed := false
-	for i := range v.NumField() {
-		fieldInfo := v.Type().Field(i)
-		if !fieldMayHoldRoundTripper(fieldInfo.Type) {
-			continue
+	if transport, ok := rt.(*http.Transport); ok {
+		if transport == nil {
+			return rt, false
 		}
-		field := readableValue(v.Field(i))
-		updated, fieldChanged := cloneRoundTripperWithInsecureTLS(field, depth+1)
-		if !fieldChanged {
-			continue
-		}
-		setReflectValue(out.Field(i), updated)
-		changed = true
+		cloned := transport.Clone()
+		ApplyInsecureTLS(cloned)
+		return cloned, true
 	}
-	return out, changed
-}
-
-func fieldMayHoldRoundTripper(t reflect.Type) bool {
-	if t.Implements(roundTripperType) {
-		return true
+	cloner, ok := rt.(RoundTripperCloner)
+	if !ok {
+		return rt, false
 	}
-	return t.Kind() != reflect.Pointer && t.Kind() != reflect.Interface &&
-		reflect.PointerTo(t).Implements(roundTripperType)
-}
-
-func readableValue(v reflect.Value) reflect.Value {
-	if v.CanInterface() {
-		return v
+	inner := cloner.UnwrapRoundTripper()
+	if inner == nil {
+		return rt, false
 	}
-	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
-}
-
-func setReflectValue(dst, src reflect.Value) {
-	if !dst.CanSet() {
-		dst = reflect.NewAt(dst.Type(), unsafe.Pointer(dst.UnsafeAddr())).Elem()
+	configuredInner, okInner := configureRoundTripperWithInsecureTLS(inner, depth+1)
+	if !okInner {
+		return rt, false
 	}
-	dst.Set(src)
+	cloned := cloner.CloneWithRoundTripper(configuredInner)
+	if cloned == nil {
+		return rt, false
+	}
+	return cloned, true
 }

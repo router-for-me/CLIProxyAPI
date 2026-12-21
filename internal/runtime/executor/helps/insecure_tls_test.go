@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -103,6 +105,37 @@ func TestNewProxyAwareHTTPClientInsecureTLSPreservesTrustedCA(t *testing.T) {
 	}
 }
 
+func TestNewProxyAwareHTTPClientReusesInsecureDefaultTransport(t *testing.T) {
+	ResetProxyTransports()
+	t.Cleanup(ResetProxyTransports)
+
+	first := NewProxyAwareHTTPClient(context.Background(), &config.Config{}, insecureTestAuth("default-insecure-1", true), 0)
+	second := NewProxyAwareHTTPClient(context.Background(), &config.Config{}, insecureTestAuth("default-insecure-2", true), 0)
+	if first.Transport == nil || second.Transport == nil {
+		t.Fatal("insecure default transport is nil")
+	}
+	if first.Transport != second.Transport {
+		t.Fatal("insecure providers without proxy or pool did not reuse the fallback transport")
+	}
+	if first.Transport == http.DefaultTransport {
+		t.Fatal("insecure providers mutated and reused strict http.DefaultTransport")
+	}
+	transport, ok := first.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", first.Transport)
+	}
+	if transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("shared insecure fallback does not skip verification")
+	}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("shared default transport was mutated")
+	}
+	strict := NewProxyAwareHTTPClient(context.Background(), &config.Config{}, insecureTestAuth("default-strict", false), 0)
+	if strict.Transport != nil {
+		t.Fatalf("strict default transport = %T, want nil to use http.DefaultTransport", strict.Transport)
+	}
+}
+
 func TestNewProxyAwareHTTPClientInsecureTLSIsolation(t *testing.T) {
 	t.Parallel()
 
@@ -138,12 +171,37 @@ func (w insecureValueWrapper) RoundTrip(req *http.Request) (*http.Response, erro
 	return w.next.RoundTrip(req)
 }
 
+func (w insecureValueWrapper) UnwrapRoundTripper() http.RoundTripper {
+	return w.next
+}
+
+func (w insecureValueWrapper) CloneWithRoundTripper(next http.RoundTripper) http.RoundTripper {
+	w.next = next
+	return w
+}
+
 type insecurePointerWrapper struct {
 	next http.RoundTripper
 }
 
 func (w *insecurePointerWrapper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return w.next.RoundTrip(req)
+}
+
+func (w *insecurePointerWrapper) UnwrapRoundTripper() http.RoundTripper {
+	if w == nil {
+		return nil
+	}
+	return w.next
+}
+
+func (w *insecurePointerWrapper) CloneWithRoundTripper(next http.RoundTripper) http.RoundTripper {
+	if w == nil {
+		return nil
+	}
+	cloned := *w
+	cloned.next = next
+	return &cloned
 }
 
 func TestWithInsecureTLSConfiguresWrappedRoundTrippers(t *testing.T) {
@@ -173,6 +231,30 @@ func TestWithInsecureTLSConfiguresWrappedRoundTrippers(t *testing.T) {
 				t.Fatal("wrapped round tripper mutated shared base transport")
 			}
 		})
+	}
+}
+
+type mutexRoundTripperWrapper struct {
+	mu   sync.Mutex
+	next http.RoundTripper
+}
+
+func (w *mutexRoundTripperWrapper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if w == nil {
+		return nil, errors.New("nil mutex round tripper wrapper")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.next.RoundTrip(req)
+}
+
+func TestWithInsecureTLSDoesNotCopyUnknownWrapperState(t *testing.T) {
+	wrapper := &mutexRoundTripperWrapper{next: http.DefaultTransport}
+	wrapper.mu.Lock()
+	got := WithInsecureTLS(wrapper)
+	wrapper.mu.Unlock()
+	if got != wrapper {
+		t.Fatalf("WithInsecureTLS cloned an unknown wrapper: got %T %p, want original %p", got, got, wrapper)
 	}
 }
 

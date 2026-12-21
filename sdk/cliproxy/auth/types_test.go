@@ -183,6 +183,41 @@ func TestEnsureIndexUsesCredentialIdentity(t *testing.T) {
 	}
 }
 
+func TestEnsureIndexSeparatesOpenAICompatTLSVerificationPolicy(t *testing.T) {
+	t.Parallel()
+
+	strict := &Auth{
+		Provider: "openai-compatibility",
+		Attributes: map[string]string{
+			"api_key":     "shared-key",
+			"base_url":    "https://compat.example/v1",
+			"compat_name": "compat",
+		},
+	}
+	insecure := &Auth{
+		Provider: "openai-compatibility",
+		Attributes: map[string]string{
+			"api_key":            "shared-key",
+			"base_url":           "https://compat.example/v1",
+			"compat_name":        "compat",
+			AttributeInsecureTLS: "true",
+		},
+	}
+
+	strictIndex := strict.EnsureIndex()
+	insecureIndex := insecure.EnsureIndex()
+	if strictIndex == "" || insecureIndex == "" {
+		t.Fatal("auth indexes must not be empty")
+	}
+	wantStrict := stableAuthIndex("openai-compatibility:https://compat.example/v1+shared-key")
+	if strictIndex != wantStrict {
+		t.Fatalf("strict auth index = %q, want unchanged seed %q", strictIndex, wantStrict)
+	}
+	if strictIndex == insecureIndex {
+		t.Fatalf("strict and insecure credentials share auth index %q", strictIndex)
+	}
+}
+
 func TestEnsureIndexUsesOAuthTypeAndAbsolutePath(t *testing.T) {
 	t.Parallel()
 

@@ -36,6 +36,24 @@ type antigravityConnectionTraceTransport struct {
 	operation string
 }
 
+// UnwrapRoundTripper exposes the wrapped transport for cloning.
+func (t *antigravityConnectionTraceTransport) UnwrapRoundTripper() http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	return t.base
+}
+
+// CloneWithRoundTripper returns a copy using next as its base transport.
+func (t *antigravityConnectionTraceTransport) CloneWithRoundTripper(next http.RoundTripper) http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	cloned := *t
+	cloned.base = next
+	return &cloned
+}
+
 func (t *antigravityConnectionTraceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(WithAntigravityConnectionTrace(req, &t.auth, t.operation))
 }
