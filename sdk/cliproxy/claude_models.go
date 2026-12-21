@@ -16,6 +16,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -23,13 +25,19 @@ import (
 const (
 	claudeModelsDefaultBaseURL       = "https://api.anthropic.com"
 	claudeModelsMaxResponseBytes     = 8 << 20
-	claudeModelDiscoveryInterval     = time.Hour
+	claudeModelDiscoveryInterval     = registry.ModelsRefreshInterval
 	claudeModelDiscoveryRetryDelay   = 10 * time.Minute
 	claudeModelDiscoveryScanInterval = time.Minute
+	// claudeModelOnDemandInterval is the least time between reads of one login
+	// that requests for unknown models can cause.
+	claudeModelOnDemandInterval = 5 * time.Minute
+	// claudeModelOnDemandWait bounds how long such a request waits for its answer.
+	// It never cancels the read itself.
+	claudeModelOnDemandWait = 10 * time.Second
 )
 
 // errClaudeModelsDenied marks a credential that may not list models, such as a
-// token without the required scope. It is not worth the faster failure retry.
+// token without the required scope. Reading again soon would not help.
 var errClaudeModelsDenied = errors.New("claude models: listing denied")
 
 // claudeModelDiscovery holds the models Anthropic lists for each Claude OAuth
@@ -41,11 +49,18 @@ type claudeModelDiscovery struct {
 }
 
 type claudeModelDiscoveryEntry struct {
-	identity    claudeModelIdentity
-	models      []*ModelInfo
-	nextAttempt time.Time
-	cancel      context.CancelFunc // Set before each read starts and never cleared.
-	reading     bool
+	identity     claudeModelIdentity
+	models       []*ModelInfo
+	nextRead     time.Time
+	nextOnDemand time.Time
+	read         *claudeModelRead // Non-nil until a running read is registered.
+}
+
+type claudeModelRead struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	started time.Time
+	done    chan struct{}
 }
 
 // claudeModelIdentity binds a model list to an account, not to an auth ID, because
@@ -60,18 +75,26 @@ func claudeModelIdentityFor(auth *coreauth.Auth) claudeModelIdentity {
 		value, _ := auth.Metadata[key].(string)
 		return strings.TrimSpace(value)
 	}
-	identity := claudeModelIdentity{
+	return claudeModelIdentity{
 		registration: auth.RegistrationEpoch,
 		email:        read("email"),
 		account:      read("account_uuid"),
 		org:          read("organization_uuid"),
 		base:         claudeModelsBaseURL(auth),
+		token:        read("access_token"),
 	}
-	// Refreshed tokens rotate, so they only identify logins that have nothing better.
-	if read("refresh_token") == "" || (identity.email == "" && identity.account == "") {
-		identity.token = read("access_token")
+}
+
+// sameAccount accepts a refreshed token of a known account, and account details
+// that a first request adds to an unchanged token.
+func (i claudeModelIdentity) sameAccount(next claudeModelIdentity) bool {
+	if i.registration != next.registration || i.base != next.base {
+		return false
 	}
-	return identity
+	if i.token == next.token {
+		return true
+	}
+	return (i.email != "" || i.account != "") && i.email == next.email && i.account == next.account && i.org == next.org
 }
 
 func claudeModelsBaseURL(auth *coreauth.Auth) string {
@@ -105,9 +128,11 @@ func (s *Service) discoveredClaudeModels(cfg *config.Config, auth *coreauth.Auth
 	s.claudeModels.mu.Lock()
 	defer s.claudeModels.mu.Unlock()
 	entry := s.claudeModels.entries[auth.ID]
-	if entry == nil || entry.identity != claudeModelIdentityFor(auth) {
+	identity := claudeModelIdentityFor(auth)
+	if entry == nil || !entry.identity.sameAccount(identity) {
 		return nil
 	}
+	entry.identity = identity
 	return claudeModelsMissingFromCatalog(entry.models)
 }
 
@@ -143,13 +168,76 @@ func (s *Service) runClaudeModelDiscovery(ctx context.Context) {
 	}
 }
 
-// discoverClaudeModels starts a read for every login that is due. Reads have no
-// deadline, so each runs on its own goroutine and can only delay its own login.
-func (s *Service) discoverClaudeModels(ctx context.Context, now time.Time) {
+// discoverClaudeModels keeps every login's list current, starting with the first
+// scan after startup or login.
+func (s *Service) discoverClaudeModels(ctx context.Context, now time.Time) []*claudeModelRead {
 	if s == nil || s.coreManager == nil {
+		return nil
+	}
+	reads, eligible := s.startClaudeModelReads(now, false)
+	// A login can become ineligible without re-registering, for example when
+	// models.catalog changes, so withdraw its discovered models here.
+	for _, id := range s.claudeModels.retain(eligible) {
+		if auth, found := s.coreManager.GetByID(id); found && !auth.Disabled {
+			s.refreshModelRegistrationForAuthWithContext(ctx, auth, nil)
+		}
+	}
+	return reads
+}
+
+// discoverUnknownClaudeModel runs before a request for an unknown model is refused.
+// It reads the account lists again, so a model released since the last read becomes
+// routable for the request that asks for it. The caller must resolve the model again.
+func (s *Service) discoverUnknownClaudeModel(ctx context.Context, model string) {
+	if s == nil || s.coreManager == nil || ctx == nil || !strings.Contains(strings.ToLower(model), "claude-") {
 		return
 	}
-	cfg := s.currentConfig()
+	reads, _ := s.startClaudeModelReads(time.Now(), true)
+	waitCtx, cancel := context.WithTimeout(ctx, claudeModelOnDemandWait)
+	defer cancel()
+	awaitClaudeModel(waitCtx, model, reads)
+}
+
+// awaitClaudeModel returns once a read makes the model routable, all reads end, or
+// ctx ends. One slow login therefore cannot delay a model that another login lists.
+func awaitClaudeModel(ctx context.Context, model string, reads []*claudeModelRead) {
+	finished := make(chan struct{}, len(reads))
+	for _, read := range reads {
+		go func() {
+			select {
+			case <-read.done:
+				finished <- struct{}{}
+			case <-ctx.Done():
+			}
+		}()
+	}
+	for range reads {
+		if claudeModelRoutable(model) {
+			return
+		}
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func claudeModelRoutable(model string) bool {
+	return len(util.GetProviderName(model)) > 0 || len(util.GetProviderName(strings.TrimSpace(thinking.ParseSuffix(model).ModelName))) > 0
+}
+
+// startClaudeModelReads starts a read for every login that is due and returns the
+// running reads worth waiting for, plus the eligible logins. Reads have no deadline,
+// so each runs on its own goroutine and belongs to the service, not to a request.
+func (s *Service) startClaudeModelReads(now time.Time, onDemand bool) ([]*claudeModelRead, map[string]struct{}) {
+	s.cfgMu.RLock()
+	cfg, lifetime := s.cfg, s.antigravityContext
+	s.cfgMu.RUnlock()
+	if lifetime == nil {
+		lifetime = context.Background()
+	}
+	var reads []*claudeModelRead
 	eligible := make(map[string]struct{})
 	for _, id := range s.coreManager.IDsByProvider("claude") {
 		auth, found := s.coreManager.GetByID(id)
@@ -160,26 +248,25 @@ func (s *Service) discoverClaudeModels(ctx context.Context, now time.Time) {
 		if !auth.HasValidAccessToken(now) {
 			continue
 		}
-		if readCtx, entry := s.claudeModels.begin(ctx, auth, now); entry != nil {
-			go s.refreshDiscoveredClaudeModels(readCtx, auth, entry, now)
+		entry, read, started := s.claudeModels.begin(lifetime, auth, now, onDemand)
+		if started {
+			go s.refreshDiscoveredClaudeModels(auth, entry, read)
+		}
+		// A read that already outlasted the wait is stalled. Do not queue behind it.
+		if read != nil && now.Sub(read.started) < claudeModelOnDemandWait {
+			reads = append(reads, read)
 		}
 	}
-	// A login can become ineligible without re-registering, for example when
-	// models.catalog changes, so withdraw its discovered models here.
-	for _, id := range s.claudeModels.retain(eligible) {
-		if auth, found := s.coreManager.GetByID(id); found && !auth.Disabled {
-			s.refreshModelRegistrationForAuthWithContext(ctx, auth, nil)
-		}
-	}
+	return reads, eligible
 }
 
-func (s *Service) refreshDiscoveredClaudeModels(ctx context.Context, auth *coreauth.Auth, entry *claudeModelDiscoveryEntry, now time.Time) {
-	// Release this read's context. Replacing the entry can cancel it earlier.
-	defer entry.cancel()
-	models, errFetch := s.fetchClaudeModels(ctx, auth)
-	added, changed := s.claudeModels.finish(auth.ID, entry, models, errFetch, now)
+func (s *Service) refreshDiscoveredClaudeModels(auth *coreauth.Auth, entry *claudeModelDiscoveryEntry, read *claudeModelRead) {
+	// Waiting requests resume only after the models below are registered.
+	defer s.claudeModels.release(entry, read)
+	models, errFetch := s.fetchClaudeModels(read.ctx, auth)
+	added, changed := s.claudeModels.store(auth.ID, entry, models, errFetch, read.started)
 	if errFetch != nil {
-		if ctx.Err() == nil {
+		if read.ctx.Err() == nil {
 			log.WithField("auth_id", auth.ID).Debugf("Claude model discovery failed; keeping known models: %v", errFetch)
 		}
 		return
@@ -191,19 +278,20 @@ func (s *Service) refreshDiscoveredClaudeModels(ctx context.Context, auth *corea
 		log.Infof("discovered Claude models missing from the model catalog: %s", strings.Join(added, ", "))
 	}
 	if latest, found := s.latestAuthForModelRegistration(auth.ID); found && !latest.Disabled {
-		s.refreshModelRegistrationForAuthWithContext(ctx, latest, nil)
+		s.refreshModelRegistrationForAuthWithContext(read.ctx, latest, nil)
 	}
 }
 
-// begin returns a nil entry when the login is not due or is already being read.
-func (d *claudeModelDiscovery) begin(ctx context.Context, auth *coreauth.Auth, now time.Time) (context.Context, *claudeModelDiscoveryEntry) {
+// begin returns the login's running read, starting one if it is due. Requests for
+// unknown models may read earlier than the schedule, within their own limit.
+func (d *claudeModelDiscovery) begin(lifetime context.Context, auth *coreauth.Auth, now time.Time, onDemand bool) (*claudeModelDiscoveryEntry, *claudeModelRead, bool) {
 	identity := claudeModelIdentityFor(auth)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	entry := d.entries[auth.ID]
-	if entry == nil || entry.identity != identity {
-		if entry != nil && entry.reading {
-			entry.cancel()
+	if entry == nil || !entry.identity.sameAccount(identity) {
+		if entry != nil && entry.read != nil {
+			entry.read.cancel()
 		}
 		entry = &claudeModelDiscoveryEntry{identity: identity}
 		if d.entries == nil {
@@ -211,31 +299,46 @@ func (d *claudeModelDiscovery) begin(ctx context.Context, auth *coreauth.Auth, n
 		}
 		d.entries[auth.ID] = entry
 	}
-	if entry.reading || now.Before(entry.nextAttempt) {
-		return nil, nil
+	entry.identity = identity
+	due := entry.nextRead
+	if onDemand {
+		due = entry.nextOnDemand
 	}
-	readCtx, cancel := context.WithCancel(ctx)
-	entry.cancel, entry.reading = cancel, true
-	return readCtx, entry
+	if entry.read != nil || now.Before(due) {
+		return entry, entry.read, false
+	}
+	read := &claudeModelRead{started: now, done: make(chan struct{})}
+	read.ctx, read.cancel = context.WithCancel(lifetime)
+	entry.read = read
+	return entry, read, true
 }
 
-// finish stores a successful read and reports the IDs it adds to the catalog and
+func (d *claudeModelDiscovery) release(entry *claudeModelDiscoveryEntry, read *claudeModelRead) {
+	d.mu.Lock()
+	entry.read = nil
+	d.mu.Unlock()
+	read.cancel()
+	close(read.done)
+}
+
+// store keeps a successful read and reports the IDs it adds to the catalog and
 // whether they changed. Failures keep the last list; replaced entries are ignored.
-func (d *claudeModelDiscovery) finish(id string, entry *claudeModelDiscoveryEntry, models []*ModelInfo, errFetch error, now time.Time) ([]string, bool) {
+func (d *claudeModelDiscovery) store(id string, entry *claudeModelDiscoveryEntry, models []*ModelInfo, errFetch error, started time.Time) ([]string, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	entry.reading = false
 	if d.entries[id] != entry {
 		return nil, false
 	}
-	if errFetch != nil {
-		entry.nextAttempt = now.Add(claudeModelDiscoveryRetryDelay)
-		if errors.Is(errFetch, errClaudeModelsDenied) {
-			entry.nextAttempt = now.Add(claudeModelDiscoveryInterval)
-		}
+	entry.nextRead = started.Add(claudeModelDiscoveryInterval)
+	entry.nextOnDemand = started.Add(claudeModelOnDemandInterval)
+	if errors.Is(errFetch, errClaudeModelsDenied) {
+		entry.nextOnDemand = entry.nextRead
 		return nil, false
 	}
-	entry.nextAttempt = now.Add(claudeModelDiscoveryInterval)
+	if errFetch != nil {
+		entry.nextRead = started.Add(claudeModelDiscoveryRetryDelay)
+		return nil, false
+	}
 	previous, current := claudeModelsMissingFromCatalog(entry.models), claudeModelsMissingFromCatalog(models)
 	entry.models = models
 	added := make([]string, 0, len(current))
@@ -255,8 +358,8 @@ func (d *claudeModelDiscovery) retain(eligible map[string]struct{}) []string {
 		if _, keep := eligible[id]; keep {
 			continue
 		}
-		if entry.reading {
-			entry.cancel()
+		if entry.read != nil {
+			entry.read.cancel()
 		}
 		if len(entry.models) > 0 {
 			dropped = append(dropped, id)
@@ -446,6 +549,10 @@ func (c *claudeModelCapabilities) thinkingSupport(maxTokens int) *registry.Think
 		if support.Max == 0 {
 			support.Max = registry.DefaultClaudeMaxOutputTokens
 		}
+	}
+	if !types.Adaptive.Supported {
+		// Levels make translated requests use adaptive thinking, which this model rejects.
+		return support
 	}
 	for _, level := range []struct {
 		name      string

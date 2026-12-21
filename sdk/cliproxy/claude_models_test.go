@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,9 +16,11 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -78,8 +81,11 @@ func newClaudeModelsTestService(t *testing.T, cfg *config.Config) (*Service, *cl
 	upstream.reply(http.StatusOK, claudeModelsBody(unseenClaudeModelJSON))
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.SetRoundTripperProvider(upstream)
+	manager.SetConfig(cfg)
 	manager.RegisterExecutor(executor.NewClaudeExecutor(cfg))
-	return &Service{cfg: cfg, coreManager: manager}, upstream
+	s := &Service{cfg: cfg, coreManager: manager}
+	manager.SetUnknownModelResolver(s.discoverUnknownClaudeModel)
+	return s, upstream
 }
 
 func addClaudeModelsTestAuth(t *testing.T, s *Service, id string, mutate func(*coreauth.Auth)) *coreauth.Auth {
@@ -103,19 +109,12 @@ func addClaudeModelsTestAuth(t *testing.T, s *Service, id string, mutate func(*c
 	return registered
 }
 
-// scanClaudeModels runs one discovery pass and waits for its reads to be applied.
+// scanClaudeModels runs one discovery pass and waits until its reads are registered.
 func scanClaudeModels(t *testing.T, s *Service, now time.Time) {
 	t.Helper()
-	for _, id := range s.coreManager.IDsByProvider("claude") {
-		auth, ok := s.coreManager.GetByID(id)
-		if !ok || !claudeModelDiscoveryEligible(s.currentConfig(), auth) {
-			continue
-		}
-		if ctx, entry := s.claudeModels.begin(t.Context(), auth, now); entry != nil {
-			s.refreshDiscoveredClaudeModels(ctx, auth, entry, now)
-		}
+	for _, read := range s.discoverClaudeModels(t.Context(), now) {
+		<-read.done
 	}
-	s.discoverClaudeModels(t.Context(), now)
 }
 
 func claudeTestModel(id, model string) *ModelInfo {
@@ -384,10 +383,10 @@ func TestClaudeDiscoveryIsBoundToTheAccount(t *testing.T) {
 	now := time.Now()
 	scanClaudeModels(t, s, now)
 
-	update := func(key, value string) *coreauth.Auth {
+	update := func(changes map[string]any) *coreauth.Auth {
 		t.Helper()
 		_, _, err := s.coreManager.Modify(coreauth.WithSkipPersist(t.Context()), auth.ID, auth.RegistrationEpoch, func(current *coreauth.Auth) error {
-			current.Metadata[key] = value
+			maps.Copy(current.Metadata, changes)
 			return nil
 		})
 		if err != nil {
@@ -398,27 +397,31 @@ func TestClaudeDiscoveryIsBoundToTheAccount(t *testing.T) {
 		return latest
 	}
 
-	refreshed := update("access_token", "sk-ant-oat-rotated")
+	update(map[string]any{"account_uuid": "filled-in-by-the-first-request"})
+	if claudeTestModel(auth.ID, unseenClaudeModel) == nil {
+		t.Fatal("completing the account details dropped the discovered model")
+	}
+	refreshed := update(map[string]any{"access_token": "sk-ant-oat-rotated"})
 	if claudeTestModel(auth.ID, unseenClaudeModel) == nil {
 		t.Fatal("token refresh dropped the discovered model")
 	}
-	staleCtx, staleEntry := s.claudeModels.begin(t.Context(), refreshed, now.Add(2*claudeModelDiscoveryInterval))
-	if staleEntry == nil {
+	staleEntry, staleRead, started := s.claudeModels.begin(t.Context(), refreshed, now.Add(2*claudeModelDiscoveryInterval), false)
+	if !started {
 		t.Fatal("read is not due")
 	}
 
-	replacement := update("email", "other@example.com")
+	replacement := update(map[string]any{"access_token": "sk-ant-oat-other", "email": "other@example.com", "account_uuid": "other"})
 	if claudeTestModel(auth.ID, unseenClaudeModel) != nil {
 		t.Fatal("another account inherited the discovered model")
 	}
-	if _, entry := s.claudeModels.begin(t.Context(), replacement, now); entry == nil {
+	if _, _, startedNew := s.claudeModels.begin(t.Context(), replacement, now, false); !startedNew {
 		t.Fatal("replacement login must be read at once")
 	}
-	if staleCtx.Err() == nil {
+	if staleRead.ctx.Err() == nil {
 		t.Fatal("replacement did not cancel the old read")
 	}
 	stale := []*ModelInfo{{ID: unseenClaudeModel}}
-	if _, changed := s.claudeModels.finish(auth.ID, staleEntry, stale, nil, now); changed {
+	if _, changed := s.claudeModels.store(auth.ID, staleEntry, stale, nil, now); changed {
 		t.Fatal("late read for the old account was accepted")
 	}
 	s.registerModelsForAuth(t.Context(), replacement)
@@ -427,46 +430,161 @@ func TestClaudeDiscoveryIsBoundToTheAccount(t *testing.T) {
 	}
 }
 
-func TestClaudeDiscoveryStalledReadDelaysOnlyItsLogin(t *testing.T) {
+// newReleaseAfterStartup returns a service whose startup read predates a release:
+// the login now lists the unseen model, but the scheduled read is hours away.
+func newReleaseAfterStartup(t *testing.T, id string) (*Service, *claudeModelsUpstream, *handlers.BaseAPIHandler) {
+	t.Helper()
 	s, upstream := newClaudeModelsTestService(t, &config.Config{})
-	stalled := make(chan struct{})
+	upstream.reply(http.StatusOK, claudeModelsBody())
+	addClaudeModelsTestAuth(t, s, id, func(auth *coreauth.Auth) {
+		// Complete account details keep the executor from looking up a profile.
+		auth.Metadata["account_uuid"] = "00000000-0000-4000-8000-000000000099"
+		if _, _, err := claudeauth.EnsureDeviceIDPool(auth.Metadata); err != nil {
+			t.Fatal(err)
+		}
+	})
+	scanClaudeModels(t, s, time.Now().Add(-claudeModelDiscoveryInterval/2))
+	upstream.set(func(req *http.Request) (int, string, error) {
+		if req.URL.Path == "/v1/models" {
+			return http.StatusOK, claudeModelsBody(unseenClaudeModelJSON), nil
+		}
+		return http.StatusOK, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-99","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`, nil
+	})
+	return s, upstream, handlers.NewBaseAPIHandlers(&s.cfg.SDKConfig, s.coreManager)
+}
+
+func (u *claudeModelsUpstream) countPath(path string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	count := 0
+	for _, req := range u.requests {
+		if req.URL.Path == path {
+			count++
+		}
+	}
+	return count
+}
+
+func TestClaudeUnknownModelIsServedByTheRequestThatNamesIt(t *testing.T) {
+	_, upstream, handler := newReleaseAfterStartup(t, "claude-on-demand")
+	var requests sync.WaitGroup
+	for range 10 {
+		requests.Go(func() {
+			body := []byte(`{"model":"claude-opus-99","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+			response, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), "claude", unseenClaudeModel, body, "")
+			if errMsg != nil {
+				t.Errorf("request for a newly released model failed: %d %v", errMsg.StatusCode, errMsg.Error)
+			} else if !strings.Contains(string(response), "hello") {
+				t.Errorf("unexpected response: %s", response)
+			}
+		})
+	}
+	requests.Wait()
+	if got := upstream.countPath("/v1/models"); got != 2 {
+		t.Errorf("model list reads = %d, want the startup read and one shared read", got)
+	}
+	if got := upstream.countPath("/v1/messages"); got != 10 {
+		t.Errorf("messages requests = %d, want 10", got)
+	}
+}
+
+func TestClaudeUnknownModelReadsAreLimited(t *testing.T) {
+	_, upstream, handler := newReleaseAfterStartup(t, "claude-limited")
+	request := func(model string) {
+		t.Helper()
+		_, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), "claude", model, []byte(`{"model":"`+model+`","max_tokens":16,"messages":[]}`), "")
+		if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || !strings.Contains(errMsg.Error.Error(), "unknown provider for model "+model) {
+			t.Fatalf("%s must still be refused, got %+v", model, errMsg)
+		}
+	}
+	request("gpt-unknown-99")
+	if got := upstream.countPath("/v1/models"); got != 1 {
+		t.Fatalf("another provider's model read the Claude list: %d reads", got)
+	}
+	for range 5 {
+		request("claude-typo-99")
+	}
+	if got := upstream.countPath("/v1/models"); got != 2 {
+		t.Fatalf("model list reads = %d, want one for all unknown names", got)
+	}
+	if got := upstream.countPath("/v1/messages"); got != 0 {
+		t.Fatalf("unknown models reached Anthropic %d times", got)
+	}
+}
+
+func TestClaudeOnDemandReadLimitAndDeniedLogins(t *testing.T) {
+	for name, test := range map[string]struct {
+		status int
+		wait   time.Duration
+	}{
+		"listed":       {http.StatusOK, claudeModelOnDemandInterval},
+		"failed":       {http.StatusBadGateway, claudeModelOnDemandInterval},
+		"denied scope": {http.StatusForbidden, claudeModelDiscoveryInterval},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, upstream := newClaudeModelsTestService(t, &config.Config{})
+			upstream.reply(test.status, claudeModelsBody())
+			addClaudeModelsTestAuth(t, s, "claude-demand-limit", nil)
+			now := time.Now()
+			scanClaudeModels(t, s, now)
+			for _, step := range []struct {
+				after time.Duration
+				want  int
+			}{{test.wait - time.Second, 1}, {test.wait, 2}} {
+				reads, _ := s.startClaudeModelReads(now.Add(step.after), true)
+				for _, read := range reads {
+					<-read.done
+				}
+				if upstream.count() != step.want {
+					t.Fatalf("reads after %v = %d, want %d", step.after, upstream.count(), step.want)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeStalledReadDelaysOnlyItsLogin(t *testing.T) {
+	s, upstream := newClaudeModelsTestService(t, &config.Config{})
 	upstream.set(func(req *http.Request) (int, string, error) {
 		if req.Header.Get("Authorization") == "Bearer sk-ant-oat-claude-stalled" {
-			close(stalled)
 			<-req.Context().Done()
 			return 0, "", req.Context().Err()
 		}
 		return http.StatusOK, claudeModelsBody(unseenClaudeModelJSON), nil
 	})
-	published := make(chan struct{})
+	lifetime, shutdown := context.WithCancel(t.Context())
+	s.antigravityContext = lifetime
 	addClaudeModelsTestAuth(t, s, "claude-stalled", nil)
 	addClaudeModelsTestAuth(t, s, "claude-healthy", nil)
-	ctx, cancel := context.WithCancel(t.Context())
+
 	now := time.Now()
-	s.discoverClaudeModels(ctx, now)
-	<-stalled
-	s.discoverClaudeModels(ctx, now.Add(2*claudeModelDiscoveryInterval)) // A second close would panic.
-	go func() {
-		defer close(published)
-		for claudeTestModel("claude-healthy", unseenClaudeModel) == nil && ctx.Err() == nil {
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	select {
-	case <-published:
-	case <-time.After(10 * time.Second):
-		t.Error("a stalled read blocked another login")
+	reads, _ := s.startClaudeModelReads(now, true)
+	if len(reads) != 2 {
+		t.Fatalf("running reads = %d, want 2", len(reads))
 	}
-	cancel()
-	<-published
-	for reading := true; reading; time.Sleep(time.Millisecond) {
-		reading = false
-		s.claudeModels.mu.Lock()
-		for _, entry := range s.claudeModels.entries {
-			reading = reading || entry.reading
-		}
-		s.claudeModels.mu.Unlock()
+	// The healthy login lists the model, so the request resumes without the stalled one.
+	awaitClaudeModel(t.Context(), unseenClaudeModel, reads)
+	if claudeTestModel("claude-healthy", unseenClaudeModel) == nil {
+		t.Fatal("stalled read blocked another login")
 	}
+
+	// A client that gives up must not cancel a read that others share.
+	stalled := s.claudeModels.entries["claude-stalled"].read
+	gone, leave := context.WithCancel(t.Context())
+	leave()
+	awaitClaudeModel(gone, "claude-typo-99", []*claudeModelRead{stalled})
+	if stalled.ctx.Err() != nil {
+		t.Fatal("a departing client cancelled the shared read")
+	}
+	// Later requests start no second read and do not queue behind the stalled one.
+	if later, _ := s.startClaudeModelReads(now.Add(claudeModelOnDemandWait), true); len(later) != 0 {
+		t.Fatalf("requests wait for %d stalled reads", len(later))
+	}
+	if upstream.count() != 2 {
+		t.Fatalf("requests = %d, want 2", upstream.count())
+	}
+	shutdown()
+	<-stalled.done
 }
 
 func TestClaudeModelThinkingSupport(t *testing.T) {
@@ -475,6 +593,7 @@ func TestClaudeModelThinkingSupport(t *testing.T) {
 	budgetOnly.Thinking.Supported = true
 	budgetOnly.Thinking.Types.Enabled = supported
 	budgetOnly.Thinking.Types.Disabled = supported
+	budgetOnly.Effort.High = supported // Effort without adaptive thinking adds no levels.
 	betweenTools.Thinking.Supported = true
 	betweenTools.Thinking.Types.Adaptive = supported
 	betweenTools.Thinking.Types.BetweenTools = supported
