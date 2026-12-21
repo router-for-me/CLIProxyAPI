@@ -103,7 +103,12 @@ func normalizeResponseSubsequentRequest(rawJSON []byte, lastRequest []byte, last
 	// contains historical model output items, treating it as an incremental append
 	// duplicates stale turn-state and can leave late orphaned function_call items.
 	if shouldReplaceWebsocketTranscript(rawJSON, nextInput) {
-		normalized := normalizeResponseTranscriptReplacement(rawJSON, lastRequest)
+		doc := ojson.NewDoc(rawJSON)
+		normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
+		if !allowCompactionReplayBypass && inputContainsFullTranscript(nextInput) {
+			_ = doc.SetRawBytes("input", []byte(inputWithoutCompactionItems(nextInput)))
+		}
+		normalized := doc.Bytes()
 		return normalized, bytes.Clone(normalized), nil
 	}
 
@@ -196,6 +201,9 @@ func shouldReplaceWebsocketTranscript(rawJSON []byte, nextInput ojson.Result) bo
 	}
 	if !nextInput.Exists() || !nextInput.IsArray() {
 		return false
+	}
+	if inputContainsFullTranscript(nextInput) {
+		return true
 	}
 	if requestType == wsRequestTypeCreate && !previousResponseID.Exists() && inputHasCodexLocalCompactionSummary(nextInput) {
 		return true
