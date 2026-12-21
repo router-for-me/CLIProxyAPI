@@ -326,8 +326,10 @@ func TestClaudeExecutor_ClassifierSanitizesCacheControlScope(t *testing.T) {
 			if scope := system.Get("1.cache_control.scope"); scope.Exists() {
 				t.Fatalf("system.1 cache scope = %s, want the invalid scope dropped; system=%s", scope.Raw, system.Raw)
 			}
-			if got := system.Get("2.cache_control").Raw; got != `{"type":"ephemeral","ttl":"1h","scope":"global"}` {
-				t.Fatalf("system.2 cache_control = %s, want the valid ttl and scope without the unknown field; system=%s", got, system.Raw)
+			// normalizeCacheControlScopeDoc drops scope "global" here, because
+			// the classifier breakpoint before it is not global.
+			if got := system.Get("2.cache_control").Raw; got != `{"type":"ephemeral","ttl":"1h"}` {
+				t.Fatalf("system.2 cache_control = %s, want the valid ttl without the unknown field or the global scope; system=%s", got, system.Raw)
 			}
 		})
 	}
