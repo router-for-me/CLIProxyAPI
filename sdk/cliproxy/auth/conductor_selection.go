@@ -455,6 +455,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 					continue
 				}
 				clonedState := state.Clone()
+				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
@@ -751,7 +752,7 @@ func (m *Manager) migrateAuthAliasModelStatesLocked(auth *Auth, supportedModels 
 		if working == nil {
 			working = &Auth{Provider: auth.Provider, ModelStates: cloneModelStates(auth.ModelStates)}
 		}
-		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now)) {
+		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now) || modelStateHasRecoveryWatermarks(state)) {
 			mergeOrSetModelState(working, targetKey, state)
 		}
 		delete(working.ModelStates, stateKey)

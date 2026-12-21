@@ -247,7 +247,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState.Clone()
+				cloned := updState.Clone()
+				preserveModelStateRecoveryWatermarks(cloned, currentState)
+				merged.ModelStates[model] = cloned
 			}
 		}
 		if baseModels != nil {
