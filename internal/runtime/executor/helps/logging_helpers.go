@@ -144,39 +144,101 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	}
 }
 
-func buildDeferredAPIRequestCallback(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
+type deferredAPIRequestLog struct {
+	index         int
+	capturedAt    time.Time
+	reqInfo       UpstreamRequestLog
+	bodyEmpty     bool
+	bodyTruncated bool
+}
+
+func newDeferredAPIRequestLog(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) *deferredAPIRequestLog {
 	reqInfo := capturedInfo
 	reqInfo.Body = capturedBody
-	return func() []byte {
-		var headerBuf bytes.Buffer
-		writeAPIRequestLogHeader(&headerBuf, index, reqInfo, capturedAt)
-		bodyLen := len("<empty>")
-		var truncMarker string
-		if !bodyEmpty {
-			bodyLen = len(reqInfo.Body)
-			if bodyTruncated {
-				truncMarker = fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(reqInfo.Body))
-			}
-		}
-		out := make([]byte, 0, headerBuf.Len()+bodyLen+len(truncMarker)+2)
-		out = append(out, headerBuf.Bytes()...)
-		if bodyEmpty {
-			out = append(out, "<empty>"...)
-		} else {
-			out = append(out, reqInfo.Body...)
-			if truncMarker != "" {
-				out = append(out, truncMarker...)
-			}
-		}
-		out = append(out, '\n', '\n')
-		return out
+	return &deferredAPIRequestLog{
+		index:         index,
+		capturedAt:    capturedAt,
+		reqInfo:       reqInfo,
+		bodyEmpty:     bodyEmpty,
+		bodyTruncated: bodyTruncated,
 	}
+}
+
+func (d *deferredAPIRequestLog) WriteTo(w io.Writer) (int64, error) {
+	if d == nil || w == nil {
+		return 0, nil
+	}
+	var headerBuf bytes.Buffer
+	writeAPIRequestLogHeader(&headerBuf, d.index, d.reqInfo, d.capturedAt)
+	var total int64
+	nHeader, errHeader := w.Write(headerBuf.Bytes())
+	total += int64(nHeader)
+	if errHeader != nil {
+		return total, errHeader
+	}
+	if d.bodyEmpty {
+		nEmpty, errEmpty := io.WriteString(w, "<empty>")
+		total += int64(nEmpty)
+		if errEmpty != nil {
+			return total, errEmpty
+		}
+	} else {
+		if len(d.reqInfo.Body) > 0 {
+			nBody, errBody := w.Write(d.reqInfo.Body)
+			total += int64(nBody)
+			if errBody != nil {
+				return total, errBody
+			}
+		}
+		if d.bodyTruncated {
+			nTrunc, errTrunc := io.WriteString(w, fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(d.reqInfo.Body)))
+			total += int64(nTrunc)
+			if errTrunc != nil {
+				return total, errTrunc
+			}
+		}
+	}
+	nEnd, errEnd := io.WriteString(w, "\n\n")
+	total += int64(nEnd)
+	return total, errEnd
+}
+
+func (d *deferredAPIRequestLog) Render() []byte {
+	if d == nil {
+		return nil
+	}
+	var headerBuf bytes.Buffer
+	writeAPIRequestLogHeader(&headerBuf, d.index, d.reqInfo, d.capturedAt)
+	bodyLen := len("<empty>")
+	var truncMarker string
+	if !d.bodyEmpty {
+		bodyLen = len(d.reqInfo.Body)
+		if d.bodyTruncated {
+			truncMarker = fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(d.reqInfo.Body))
+		}
+	}
+	out := make([]byte, 0, headerBuf.Len()+bodyLen+len(truncMarker)+2)
+	out = append(out, headerBuf.Bytes()...)
+	if d.bodyEmpty {
+		out = append(out, "<empty>"...)
+	} else {
+		out = append(out, d.reqInfo.Body...)
+		if truncMarker != "" {
+			out = append(out, truncMarker...)
+		}
+	}
+	out = append(out, '\n', '\n')
+	return out
+}
+
+func buildDeferredAPIRequestCallback(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
+	return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated).Render
 }
 
 func deferAPIRequestToCapture(capture *logging.DeferredAPICapture, info UpstreamRequestLog) (logging.DeferredAPIRequest, int, bool) {
 	capturedInfo := info
-	return capture.RecordRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-		return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	return capture.RecordRequestRenderer(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+		return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 	})
 }
 
@@ -186,8 +248,8 @@ func deferOrReplacePendingAPIRequest(ctx context.Context, cfg *config.Config, in
 	}
 	capturedInfo := info
 	if capture := logging.DeferredAPICaptureFromContext(ctx); capture != nil {
-		capture.RecordOrReplacePendingRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-			return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+		capture.RecordOrReplacePendingRequestRenderer(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+			return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 		})
 		return
 	}
@@ -196,8 +258,8 @@ func deferOrReplacePendingAPIRequest(ctx context.Context, cfg *config.Config, in
 		return
 	}
 	capture := deferredResponseCaptureFrom(ginCtx)
-	fn, bytesUsed, replaced, ok := capture.RecordOrReplacePendingRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-		return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	fn, bytesUsed, replaced, ok := capture.RecordOrReplacePendingRequestRenderer(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+		return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 	})
 	if !ok {
 		return

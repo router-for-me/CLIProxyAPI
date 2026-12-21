@@ -2,6 +2,8 @@ package logging
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +111,141 @@ func TestDeferredAPICaptureRenderAPIRequestsSingleAttemptZeroCopy(t *testing.T) 
 			t.Fatalf("missing omitted marker in %q", out)
 		}
 	})
+}
+
+type testStreamingDeferredRenderer struct {
+	header string
+	body   []byte
+}
+
+func (r *testStreamingDeferredRenderer) WriteTo(w io.Writer) (int64, error) {
+	var total int64
+	n1, err1 := io.WriteString(w, r.header)
+	total += int64(n1)
+	if err1 != nil {
+		return total, err1
+	}
+	n2, err2 := w.Write(r.body)
+	total += int64(n2)
+	if err2 != nil {
+		return total, err2
+	}
+	n3, err3 := io.WriteString(w, "\n\n")
+	total += int64(n3)
+	return total, err3
+}
+
+func (r *testStreamingDeferredRenderer) Render() []byte {
+	var buf bytes.Buffer
+	_, _ = r.WriteTo(&buf)
+	return buf.Bytes()
+}
+
+func TestDeferredAPICaptureWriteAPIRequestsToAvoidsLargeAllocationsAndMatchesRender(t *testing.T) {
+	capture := NewDeferredAPICapture()
+	defer capture.Close()
+
+	largeBody := bytes.Repeat([]byte("R"), 8<<20)
+	capture.RecordRequestRenderer(largeBody, func(index int, _ time.Time, body []byte, _, _ bool) DeferredAPIRequestRenderer {
+		return &testStreamingDeferredRenderer{
+			header: fmt.Sprintf("=== API REQUEST %d ===\nBody:\n", index),
+			body:   body,
+		}
+	})
+	capture.RecordRequestRenderer([]byte("second"), func(index int, _ time.Time, body []byte, _, _ bool) DeferredAPIRequestRenderer {
+		return &testStreamingDeferredRenderer{
+			header: fmt.Sprintf("=== API REQUEST %d ===\nBody:\n", index),
+			body:   body,
+		}
+	})
+	// Exercise replace-pending path on the second attempt.
+	_, _, replaced, ok := capture.RecordOrReplacePendingRequestRenderer([]byte("second-replaced"), func(index int, _ time.Time, body []byte, _, _ bool) DeferredAPIRequestRenderer {
+		return &testStreamingDeferredRenderer{
+			header: fmt.Sprintf("=== API REQUEST %d ===\nBody:\n", index),
+			body:   body,
+		}
+	})
+	if !ok || !replaced {
+		t.Fatalf("RecordOrReplacePendingRequestRenderer ok=%v replaced=%v, want true/true", ok, replaced)
+	}
+
+	var streamed bytes.Buffer
+	if _, errWrite := capture.WriteAPIRequestsTo(&streamed); errWrite != nil {
+		t.Fatalf("WriteAPIRequestsTo: %v", errWrite)
+	}
+	rendered := capture.RenderAPIRequests()
+	if !bytes.Equal(streamed.Bytes(), rendered) {
+		t.Fatalf("WriteAPIRequestsTo output differs from RenderAPIRequests (stream=%d render=%d)", streamed.Len(), len(rendered))
+	}
+	if !bytes.Contains(streamed.Bytes(), []byte("second-replaced")) || bytes.Contains(streamed.Bytes(), []byte("Body:\nsecond\n\n")) {
+		t.Fatal("pending renderer replacement did not take effect")
+	}
+
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, errW := capture.WriteAPIRequestsTo(io.Discard); errW != nil {
+				b.Fatalf("WriteAPIRequestsTo: %v", errW)
+			}
+		}
+	})
+	if res.AllocedBytesPerOp() > 64<<10 {
+		t.Fatalf("WriteAPIRequestsTo allocated %d B/op for 8 MiB multi-attempt capture, want <= %d", res.AllocedBytesPerOp(), 64<<10)
+	}
+}
+
+func TestWritePreformattedAPISectionWithWriterMatchesWriteAPISection(t *testing.T) {
+	ts := time.Date(2026, 12, 21, 5, 37, 14, 0, time.UTC)
+	cases := []struct {
+		name      string
+		payload   []byte
+		timestamp time.Time
+		chunkSize int
+	}{
+		{name: "prefixed single chunk", payload: []byte("=== API REQUEST 1 ===\nBody:\nhello\n\n"), chunkSize: 1024},
+		{name: "prefixed byte by byte", payload: []byte("=== API REQUEST 1 ===\nBody:\nhello\n"), chunkSize: 1},
+		{name: "unprefixed single chunk", payload: []byte("plain body"), timestamp: ts, chunkSize: 1024},
+		{name: "unprefixed byte by byte", payload: []byte("=== API OTHER\nbody"), timestamp: ts, chunkSize: 1},
+		{name: "short payload under prefix len", payload: []byte("=== API"), timestamp: ts, chunkSize: 2},
+		{name: "empty payload", payload: nil, chunkSize: 1},
+		{name: "only newline payload", payload: []byte("\n"), chunkSize: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var want bytes.Buffer
+			if errWant := writeAPISection(&want, "=== API REQUEST ===\n", "=== API REQUEST", tc.payload, tc.timestamp); errWant != nil {
+				t.Fatalf("writeAPISection: %v", errWant)
+			}
+			var got bytes.Buffer
+			writer := writerToFunc(func(w io.Writer) (int64, error) {
+				var total int64
+				for off := 0; off < len(tc.payload); off += tc.chunkSize {
+					end := off + tc.chunkSize
+					if end > len(tc.payload) {
+						end = len(tc.payload)
+					}
+					n, errW := w.Write(tc.payload[off:end])
+					total += int64(n)
+					if errW != nil {
+						return total, errW
+					}
+				}
+				return total, nil
+			})
+			if errGot := writePreformattedAPISectionWithWriter(&got, "=== API REQUEST ===\n", "=== API REQUEST", nil, writer, nil, tc.timestamp); errGot != nil {
+				t.Fatalf("writePreformattedAPISectionWithWriter: %v", errGot)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("got %q, want %q", got.String(), want.String())
+			}
+		})
+	}
+}
+
+type writerToFunc func(io.Writer) (int64, error)
+
+func (f writerToFunc) WriteTo(w io.Writer) (int64, error) {
+	return f(w)
 }
 
 func BenchmarkFileBodySourceBytes_8MiB(b *testing.B) {
