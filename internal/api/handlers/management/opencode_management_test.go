@@ -412,6 +412,43 @@ func TestAPICallOpenCodeRevalidatesPreparedCredential(t *testing.T) {
 	}
 }
 
+func TestPatchAuthFileFieldsOpenCodeServerValidationOnlyOnV8(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	if _, err := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "opencode.json",
+		FileName: "opencode.json",
+		Provider: opencodeauth.ProviderID,
+		Metadata: map[string]any{"type": opencodeauth.ProviderID},
+	}); err != nil {
+		t.Fatalf("register auth: %v", err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	patch := func(v8 bool, body string) int {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", strings.NewReader(body))
+		if v8 {
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		h.PatchAuthFileFields(ctx)
+		return rec.Code
+	}
+	if code := patch(false, `{"name":"opencode.json","server":"ftp://opencode.ai"}`); code != http.StatusOK {
+		t.Fatalf("v0 patch status = %d, want 200", code)
+	}
+	if code := patch(false, `{"name":"opencode.json","server.host":"legacy.example"}`); code != http.StatusOK {
+		t.Fatalf("v0 nested patch status = %d, want 200", code)
+	}
+	if code := patch(true, `{"name":"opencode.json","server":"ftp://opencode.ai"}`); code != http.StatusBadRequest {
+		t.Fatalf("v8 malformed server status = %d, want 400", code)
+	}
+	if code := patch(true, `{"name":"opencode.json","server.host":"evil.example"}`); code != http.StatusBadRequest {
+		t.Fatalf("v8 nested server status = %d, want 400", code)
+	}
+}
+
 func TestAuthFileEntryExposesOpenCodeMetadataOnlyOnV8(t *testing.T) {
 	auth := &coreauth.Auth{
 		ID:       "opencode-org-b.json",
@@ -696,6 +733,7 @@ func TestOpenCodeCredentialRejectsMalformedServerViaPatchAndUpload(t *testing.T)
 	ctx, _ := gin.CreateTestContext(rec)
 	ctx.Request = httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", strings.NewReader(`{"name":"`+auth.ID+`","server":"ftp://opencode.ai"}`))
 	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set(ConfigV8ContextKey, true)
 	h.PatchAuthFileFields(ctx)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("patch malformed server status = %d body=%s, want 400", rec.Code, rec.Body.String())

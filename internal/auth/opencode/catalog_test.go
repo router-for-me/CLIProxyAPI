@@ -216,30 +216,38 @@ func TestMergeObjectResultsThreeLevelRelativeLookupsPreserveSiblings(t *testing.
 	}
 }
 
-type catalogRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f catalogRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-func TestFetchCatalogTimesOutBlockedTransport(t *testing.T) {
-	previous := catalogFetchTimeout
-	catalogFetchTimeout = 25 * time.Millisecond
-	t.Cleanup(func() { catalogFetchTimeout = previous })
-	client := &http.Client{Transport: catalogRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if _, ok := req.Context().Deadline(); !ok {
-			t.Error("catalog request has no deadline")
+func TestParseCatalogInheritsProviderProtocolWithoutPackageOverride(t *testing.T) {
+	raw := []byte(`{
+		"providers": {
+			"opencode": {
+				"package": "@ai-sdk/openai-compatible",
+				"wire_api": "responses",
+				"settings": {"baseURL": "https://zen.example/v1"},
+				"models": {
+					"inherited": {},
+					"overridden": {"package": "@ai-sdk/openai-compatible"}
+				}
+			}
 		}
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})}
-	started := time.Now()
-	_, err := FetchCatalog(context.Background(), client, "https://opencode.ai/console", "org-1", "token", time.Now())
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("FetchCatalog() error = %v, want context deadline exceeded", err)
+	}`)
+	catalog, err := ParseCatalog(raw, time.Now())
+	if err != nil {
+		t.Fatalf("ParseCatalog() error = %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("FetchCatalog() took %v, want timeout near 25ms", elapsed)
+	for _, tc := range []struct {
+		id   string
+		want translator.Format
+	}{
+		{"opencode/inherited", translator.FormatOpenAIResponse},
+		{"opencode/overridden", translator.FormatOpenAI},
+	} {
+		route, ok := catalog.Route(tc.id)
+		if !ok {
+			t.Fatalf("missing route %s", tc.id)
+		}
+		if route.Format != tc.want {
+			t.Fatalf("%s format = %v, want %v", tc.id, route.Format, tc.want)
+		}
 	}
 }
 

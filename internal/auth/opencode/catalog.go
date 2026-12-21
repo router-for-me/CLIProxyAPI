@@ -27,8 +27,6 @@ const (
 	CatalogMaxAge = 5 * time.Minute
 )
 
-var catalogFetchTimeout = 30 * time.Second
-
 // Model describes one configured model under an OpenCode provider.
 type Model struct {
 	ID              string
@@ -273,9 +271,7 @@ func FetchCatalog(ctx context.Context, client *http.Client, server, orgID, token
 	if client == nil {
 		client = &http.Client{}
 	}
-	fetchCtx, cancel := context.WithTimeout(contextOrBackground(ctx), catalogFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, ServerEndpoint(normalized, "/api/v2/config"), nil)
+	req, err := http.NewRequestWithContext(contextOrBackground(ctx), http.MethodGet, ServerEndpoint(normalized, "/api/v2/config"), nil)
 	if err != nil {
 		return nil, fmt.Errorf("opencode: create catalog request: %w", err)
 	}
@@ -287,7 +283,7 @@ func FetchCatalog(ctx context.Context, client *http.Client, server, orgID, token
 	if strings.TrimSpace(orgID) != "" {
 		req.Header.Set("x-org-id", strings.TrimSpace(orgID))
 	}
-	body, status, headers, errDo := doJSONRequest(fetchCtx, client, req, nil)
+	body, status, headers, errDo := doJSONRequest(ctx, client, req, nil)
 	if errDo != nil {
 		if status == http.StatusTooManyRequests && IsFreeLimitGoActiveError(status, body) {
 			retryAfter, ok := ParseRetryAfter(headers, time.Now())
@@ -498,10 +494,7 @@ func parseModel(provider Provider, id string, raw, override ojson.Result, hasOve
 	if modelName == "" {
 		modelName = nativeID
 	}
-	modelPackage := provider.Package
-	if rawPackage := firstString(raw, "package"); rawPackage != "" {
-		modelPackage = rawPackage
-	}
+	modelPackage := firstString(raw, "package")
 	modelFormat := resolveFormat(raw, modelPackage, provider.Format.String())
 	if hasOverride {
 		if overrideFormat := resolveFormat(override, "", ""); overrideFormat != "" && formatFromString(firstString(override, "wire_api", "wireApi", "wire", "protocol", "format", "api", "api_protocol", "apiProtocol", "type", "options.api", "options.protocol", "options.format")) != "" {
