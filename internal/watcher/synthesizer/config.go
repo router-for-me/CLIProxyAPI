@@ -380,6 +380,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			if poolID := config.FormatConnectionPoolDedupID(effectivePool); poolID != "" {
 				idParts = append(idParts, poolID)
 			}
+			if compat.Insecure {
+				idParts = append(idParts, "insecure")
+			}
 			id, token := idGen.Next(idKind, idParts...)
 			attrs := map[string]string{
 				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
@@ -387,6 +390,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				"compat_name":  compat.Name,
 				"provider_key": internalProviderKey,
 				"config_index": strconv.Itoa(i),
+			}
+			if compat.Insecure {
+				attrs[coreauth.AttributeInsecureTLS] = "true"
 			}
 			metadata := map[string]any{}
 			if disableCooling != nil {
@@ -437,6 +443,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			if poolID := config.FormatConnectionPoolDedupID(effectivePool); poolID != "" {
 				idParts = append(idParts, poolID)
 			}
+			if compat.Insecure {
+				idParts = append(idParts, "insecure")
+			}
 			id, token := idGen.Next(idKind, idParts...)
 			attrs := map[string]string{
 				"source":       fmt.Sprintf("config:%s[%s]", providerName, token),
@@ -444,6 +453,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				"compat_name":  compat.Name,
 				"provider_key": internalProviderKey,
 				"config_index": strconv.Itoa(i),
+			}
+			if compat.Insecure {
+				attrs[coreauth.AttributeInsecureTLS] = "true"
 			}
 			metadata := map[string]any{}
 			if disableCooling != nil {

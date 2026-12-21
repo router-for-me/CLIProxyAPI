@@ -42,6 +42,7 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 
 	// Priority: request override, then auth.ProxyURL, then cfg.ProxyURL.
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
+	insecure := auth.InsecureTLS()
 
 	// Priority 1 & 2: Explicit proxy URL takes precedence over context RoundTripper.
 	if proxyURL != "" {
@@ -56,7 +57,11 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	// Priority 3: Use RoundTripper from context (typically from RoundTripperFor)
 	if ctx != nil {
 		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
-			httpClient.Transport = rt
+			if insecure {
+				httpClient.Transport = WithInsecureTLS(rt)
+			} else {
+				httpClient.Transport = rt
+			}
 			return httpClient
 		}
 	}
@@ -66,6 +71,10 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	// environment-proxy behavior while isolating the credential's pool.
 	if transport := pooledProxyTransport("", cfg, auth); transport != nil {
 		httpClient.Transport = transport
+		return httpClient
+	}
+	if insecure {
+		httpClient.Transport = WithInsecureTLS(nil)
 	}
 
 	return httpClient
@@ -83,6 +92,7 @@ type proxyPoolKey struct {
 	idle        time.Duration
 	max         int
 	invalidIdle string
+	insecure    bool
 }
 
 // proxyPoolKind separates transports that cannot share a pool. The standard
@@ -221,7 +231,11 @@ func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyaut
 	// deliberately no global switch: pooling one api key must never change the
 	// transport lifecycle of another provider or OAuth identity. Without the
 	// block every request keeps the historical behavior of a fresh transport.
-	return buildProxyTransport(proxyURL)
+	tr = buildProxyTransport(proxyURL)
+	if tr != nil && auth.InsecureTLS() {
+		ApplyInsecureTLS(tr)
+	}
+	return tr
 }
 
 // pooledTransport resolves one credential's pool for a transport kind. pooled is
@@ -231,6 +245,14 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 	settings, enabled := resolveProxyPoolSettings(auth)
 	if !enabled {
 		return nil, false
+	}
+	insecure := auth.InsecureTLS()
+	unpooled := func() *http.Transport {
+		tr := unpooledTransport(build)
+		if tr != nil && insecure {
+			ApplyInsecureTLS(tr)
+		}
+		return tr
 	}
 	setting, errParse := proxyutil.Parse(proxyURL)
 	if errParse != nil {
@@ -251,7 +273,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 	if raw := strings.TrimSpace(settings.IdleConnTimeout); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil {
 			if d <= 0 {
-				return unpooledTransport(build), true
+				return unpooled(), true
 			}
 			idle = d
 		} else {
@@ -261,7 +283,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 	max := proxyPoolDefaultMaxIdleConnsPerHost
 	if settings.MaxIdleConnsPerHost != nil {
 		if *settings.MaxIdleConnsPerHost <= 0 {
-			return unpooledTransport(build), true
+			return unpooled(), true
 		}
 		max = *settings.MaxIdleConnsPerHost
 	}
@@ -278,6 +300,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 		idle:        idle,
 		max:         max,
 		invalidIdle: invalidIdle,
+		insecure:    insecure,
 	}
 	// Only a snapshot that carries a retired generation is fenced. Generation 0 means
 	// the config was never published through the SDK generation fence (direct api
@@ -290,7 +313,7 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 		proxyPoolFence.RLock()
 		defer proxyPoolFence.RUnlock()
 		if cfg.ProxyPoolGeneration != proxyPoolFence.current[cfg.ProxyPoolPublisher] {
-			return unpooledTransport(build), true
+			return unpooled(), true
 		}
 	}
 	tr, err := proxyTransportCache.Get(key, func() (*http.Transport, error) {
@@ -300,6 +323,9 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 		}
 		if tr == nil {
 			return nil, fmt.Errorf("build returned no transport")
+		}
+		if insecure {
+			ApplyInsecureTLS(tr)
 		}
 		if invalidIdle != "" {
 			log.Warnf("proxy connection pool: invalid idle-conn-timeout %q, using %s", invalidIdle, proxyPoolDefaultIdleConnTimeout)

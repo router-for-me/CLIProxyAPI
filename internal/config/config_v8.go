@@ -430,6 +430,9 @@ func IsAllowedV8GroupField(provider, field string) bool {
 	if sharedKeyFields[field] {
 		return true
 	}
+	if provider == "openai-compatibility" && field == "insecure" {
+		return true
+	}
 	if provider == "vertex" && field == "stream-function-call-arguments" {
 		return true
 	}
