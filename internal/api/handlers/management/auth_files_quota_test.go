@@ -111,10 +111,9 @@ func TestListAuthFilesServesQuotaSnapshotOnV8Only(t *testing.T) {
 	if snapshot["provider"] != "codex" {
 		t.Fatalf("v8 listing must carry quota_snapshot: %+v", v8[0])
 	}
-	for _, removed := range []string{"quota", "model_quotas"} {
-		if _, ok := v8[0][removed]; ok {
-			t.Fatalf("v8 listing still carries %q: %+v", removed, v8[0])
-		}
+	// The upstream raw observation stays next to the snapshot.
+	if _, ok := v8[0]["quota"].(map[string]any); !ok {
+		t.Fatalf("v8 listing must keep the upstream quota observation: %+v", v8[0])
 	}
 
 	v0 := listAuthFilesEntries(t, h, "/v0/management/auth-files", false)

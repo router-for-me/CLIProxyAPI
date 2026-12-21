@@ -260,9 +260,7 @@ func TestPrepareConfigFileForUploadRefusesPlaintextKeptByReferences(t *testing.T
 	anchoredLegacy := "defaults: &legacy\n  secret-key: " + uploadTestPlaintextSecret + "\nremote-management: *legacy\nmanagement:\n  secret-key: "
 	for name, content := range map[string]string{
 		"mapping anchor": "defaults: &management\n  secret-key: " + uploadTestPlaintextSecret + "\nmanagement: *management\n",
-		"scalar anchor":  "password: &password " + uploadTestPlaintextSecret + "\nmanagement:\n  secret-key: *password\n",
 		"merge key":      "defaults: &management\n  secret-key: " + uploadTestPlaintextSecret + "\nmanagement:\n  <<: *management\n  allow-remote: true\n",
-		"shared anchor":  "management: &management\n  secret-key: " + uploadTestPlaintextSecret + "\nother: *management\n",
 		// The overridden legacy secret is dropped from remote-management, but its anchor
 		// still holds the plaintext.
 		"anchored legacy beside plaintext v8": anchoredLegacy + "current-plaintext-secret\n",
@@ -279,6 +277,31 @@ func TestPrepareConfigFileForUploadRefusesPlaintextKeptByReferences(t *testing.T
 
 			if saved := readUploadTestConfig(t, path); saved != content {
 				t.Fatalf("refused config rewritten to %q, want it untouched", saved)
+			}
+		})
+	}
+}
+
+func TestConfigUploadAllowsMatchingTextOutsideManagementAliases(t *testing.T) {
+	for name, content := range map[string]string{
+		"scalar anchor": "password: &password " + uploadTestPlaintextSecret + "\nmanagement:\n  secret-key: *password\n",
+		"shared anchor": "management: &management\n  secret-key: " + uploadTestPlaintextSecret + "\nother: *management\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeUploadTestConfig(t, content)
+			if _, err := LoadConfig(path); err != nil {
+				t.Fatal(err)
+			}
+			saved := readUploadTestConfig(t, path)
+			assertUploadTestHashed(t, saved, "management")
+			if !strings.Contains(saved, uploadTestPlaintextSecret) {
+				t.Fatal("changed unrelated anchor value")
+			}
+			if err := PrepareConfigFileForUpload(path); err != nil {
+				t.Fatal(err)
+			}
+			if readUploadTestConfig(t, path) != saved {
+				t.Fatal("repeated preparation changed the file")
 			}
 		})
 	}

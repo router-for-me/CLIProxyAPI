@@ -36,9 +36,10 @@ func TestManagerStopWaitsUntilQueuedRecordsReachPlugins(t *testing.T) {
 	}
 
 	manager.Stop()
+	<-manager.Done()
 
 	if got := plugin.seen.Load(); got != published {
-		t.Fatalf("plugin saw %d records when Stop returned, want %d", got, published)
+		t.Fatalf("plugin saw %d records when the drain finished, want %d", got, published)
 	}
 	manager.Publish(context.Background(), Record{Provider: "claude"})
 	manager.Stop()

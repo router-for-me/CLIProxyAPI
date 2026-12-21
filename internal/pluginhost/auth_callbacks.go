@@ -60,11 +60,19 @@ func (h *Host) callHostAuthList(ctx context.Context, request []byte) ([]byte, er
 			return nil, fmt.Errorf("decode host auth list request: %w", errUnmarshal)
 		}
 	}
+	out, err := h.handleHostAuthList(ctx, rpcEmptyResponse{})
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthList(ctx context.Context, req rpcEmptyResponse) (any, error) {
 	entries, errList := h.listAuthFiles()
 	if errList != nil {
 		return nil, errList
 	}
-	return marshalRPCResult(rpcHostAuthListResponse{Files: entries})
+	return rpcHostAuthListResponse{Files: entries}, nil
 }
 
 func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, error) {
@@ -73,6 +81,14 @@ func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, err
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth get request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthGet(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthGet(ctx context.Context, req rpcHostAuthGetRequest) (any, error) {
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		return nil, fmt.Errorf("auth_index is required")
@@ -86,12 +102,12 @@ func (h *Host) callHostAuthGet(ctx context.Context, request []byte) ([]byte, err
 		name = strings.TrimSpace(auth.ID)
 	}
 	path := strings.TrimSpace(authAttribute(auth, "path"))
-	return marshalRPCResult(rpcHostAuthGetResponse{
+	return rpcHostAuthGetResponse{
 		AuthIndex: authIndex,
 		Name:      name,
 		Path:      path,
 		JSON:      json.RawMessage(rawJSON),
-	})
+	}, nil
 }
 
 func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]byte, error) {
@@ -100,6 +116,14 @@ func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]by
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth get runtime request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthGetRuntime(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthGetRuntime(ctx context.Context, req rpcHostAuthGetRequest) (any, error) {
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		return nil, fmt.Errorf("auth_index is required")
@@ -112,7 +136,7 @@ func (h *Host) callHostAuthGetRuntime(ctx context.Context, request []byte) ([]by
 	if entry == nil {
 		return nil, fmt.Errorf("auth runtime info not found for auth_index %s", authIndex)
 	}
-	return marshalRPCResult(pluginapi.HostAuthGetRuntimeResponse{Auth: *entry})
+	return pluginapi.HostAuthGetRuntimeResponse{Auth: *entry}, nil
 }
 
 func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, error) {
@@ -120,6 +144,14 @@ func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, er
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host auth save request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostAuthSave(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthSave(ctx context.Context, req pluginapi.HostAuthSaveRequest) (any, error) {
 	name, rawJSON, errValidate := validateHostAuthSaveRequest(req)
 	if errValidate != nil {
 		return nil, errValidate
@@ -128,10 +160,10 @@ func (h *Host) callHostAuthSave(ctx context.Context, request []byte) ([]byte, er
 	if errSave != nil {
 		return nil, errSave
 	}
-	return marshalRPCResult(pluginapi.HostAuthSaveResponse{
+	return pluginapi.HostAuthSaveResponse{
 		Name: name,
 		Path: path,
-	})
+	}, nil
 }
 
 func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, error) {
@@ -142,6 +174,14 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 			return nil, fmt.Errorf("decode host auth models request: %w", errUnmarshal)
 		}
 	}
+	out, err := h.handleHostAuthModels(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostAuthModels(ctx context.Context, req pluginapi.HostAuthModelsRequest) (any, error) {
 	reg := registry.GetGlobalRegistry()
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex != "" {
@@ -149,15 +189,15 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 		if errGet != nil {
 			return nil, errGet
 		}
-		return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+		return pluginapi.HostAuthModelsResponse{
 			Credentials: []pluginapi.HostAuthModels{buildHostAuthModels(auth, reg)},
-		})
+		}, nil
 	}
 	manager := h.currentAuthManager()
 	if manager == nil {
-		return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+		return pluginapi.HostAuthModelsResponse{
 			Credentials: []pluginapi.HostAuthModels{},
-		})
+		}, nil
 	}
 	auths := manager.List()
 	credentials := make([]pluginapi.HostAuthModels, 0, len(auths))
@@ -178,9 +218,9 @@ func (h *Host) callHostAuthModels(ctx context.Context, request []byte) ([]byte, 
 		}
 		return credentials[i].AuthIndex < credentials[j].AuthIndex
 	})
-	return marshalRPCResult(pluginapi.HostAuthModelsResponse{
+	return pluginapi.HostAuthModelsResponse{
 		Credentials: credentials,
-	})
+	}, nil
 }
 
 func buildHostAuthModels(auth *coreauth.Auth, reg *registry.ModelRegistry) pluginapi.HostAuthModels {
@@ -435,72 +475,7 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 			}
 			out = append(out, auth)
 		}
-		for index, auth := range out {
-			coreauth.NormalizeCredentialMetadata(auth.Metadata)
-			if len(out) == 1 {
-				if auth.Metadata == nil {
-					auth.Metadata = make(map[string]any, len(metadata))
-				}
-				for key, value := range metadata {
-					if _, exists := auth.Metadata[key]; !exists {
-						auth.Metadata[key] = value
-					}
-				}
-				if pts, ok := auth.Storage.(*pluginTokenStorage); ok && pts != nil && len(bytes.TrimSpace(pts.rawJSON)) == 0 {
-					pts.rawJSON = bytes.Clone(data)
-				}
-			}
-			if len(out) > 1 {
-				coreauth.MarkPluginVirtualAuth(auth, path, index)
-			}
-			if strings.TrimSpace(auth.FileName) == "" {
-				auth.FileName = fileName
-			}
-			if len(out) == 1 && (strings.TrimSpace(auth.ID) == "" || auth.ID == defaultAuthID) {
-				if existing := h.findExistingAuthForSave(auth.ID, path, true); existing != nil && strings.TrimSpace(existing.ID) != "" {
-					auth.ID = strings.TrimSpace(existing.ID)
-				}
-			}
-			if strings.TrimSpace(auth.ID) == "" {
-				auth.ID = defaultAuthID
-			}
-			auth.CreatedAt = now
-			auth.UpdatedAt = now
-			if auth.Attributes == nil {
-				auth.Attributes = make(map[string]string)
-			}
-			auth.Attributes[coreauth.AttributePath] = path
-			auth.Attributes[coreauth.AttributeSource] = path
-			auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
-			if okDisabled && disabled {
-				auth.Disabled = true
-				auth.Status = coreauth.StatusDisabled
-				if auth.Metadata == nil {
-					auth.Metadata = make(map[string]any)
-				}
-				auth.Metadata["disabled"] = true
-			}
-			if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
-				auth.ProxyURL = strings.TrimSpace(p)
-			}
-			if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-				auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
-			}
-			if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
-				return nil, fmt.Errorf("invalid auth weight: %w", errWeight)
-			}
-			coreauth.ApplyAuthPriorityMetadata(auth, metadata)
-			if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
-				if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
-					setter.SetMetadata(auth.Metadata)
-				}
-			}
-			coreauth.ApplyCustomHeadersFromMetadata(auth)
-			if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
-				preserveExistingAuthState(auth, existing)
-			}
-		}
-		return out, nil
+		return h.finalizePluginParsedAuths(out, metadata, path, fileName, defaultAuthID, data, disabled, okDisabled, now)
 	}
 
 	if provider == "" {
@@ -545,7 +520,99 @@ func (h *Host) buildAuthsFromFileData(ctx context.Context, path string, data []b
 	}
 	coreauth.ApplyAuthPriorityMetadata(auth, metadata)
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
+	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+	}
 	return []*coreauth.Auth{auth}, nil
+}
+
+func (h *Host) clockNow() time.Time {
+	return time.Now().UTC()
+}
+
+func (h *Host) finalizePluginParsedAuths(out []*coreauth.Auth, metadata map[string]any, path, fileName, defaultAuthID string, data []byte, disabled, okDisabled bool, now time.Time) ([]*coreauth.Auth, error) {
+	for index, auth := range out {
+		coreauth.NormalizeCredentialMetadata(auth.Metadata)
+		if len(out) == 1 {
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any, len(metadata))
+			}
+			for key, value := range metadata {
+				if key == coreauth.AttributeAuthKind {
+					if existingKind, _ := auth.Metadata[coreauth.AttributeAuthKind].(string); strings.TrimSpace(existingKind) != "" {
+						continue
+					}
+					if rawKind, ok := value.(string); ok && strings.TrimSpace(rawKind) != "" {
+						auth.Metadata[coreauth.AttributeAuthKind] = strings.TrimSpace(rawKind)
+					}
+					continue
+				}
+				if _, exists := auth.Metadata[key]; !exists {
+					auth.Metadata[key] = value
+				}
+			}
+			if pts, ok := auth.Storage.(*pluginTokenStorage); ok && pts != nil && len(bytes.TrimSpace(pts.rawJSON)) == 0 {
+				pts.rawJSON = bytes.Clone(data)
+			}
+		}
+		if len(out) > 1 {
+			coreauth.MarkPluginVirtualAuth(auth, path, index)
+		}
+		if strings.TrimSpace(auth.FileName) == "" {
+			auth.FileName = fileName
+		}
+		if len(out) == 1 && (strings.TrimSpace(auth.ID) == "" || auth.ID == defaultAuthID) {
+			if existing := h.findExistingAuthForSave(auth.ID, path, true); existing != nil && strings.TrimSpace(existing.ID) != "" {
+				auth.ID = strings.TrimSpace(existing.ID)
+			}
+		}
+		if strings.TrimSpace(auth.ID) == "" {
+			auth.ID = defaultAuthID
+		}
+		auth.CreatedAt = now
+		auth.UpdatedAt = now
+		if auth.Attributes == nil {
+			auth.Attributes = make(map[string]string)
+		}
+		auth.Attributes[coreauth.AttributePath] = path
+		auth.Attributes[coreauth.AttributeSource] = path
+		auth.Attributes[coreauth.AttributeSourceBackend] = coreauth.AuthSourceFile
+		coreauth.InheritFileAuthKind(auth, metadata)
+		if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+			auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+		}
+		if okDisabled && disabled {
+			auth.Disabled = true
+			auth.Status = coreauth.StatusDisabled
+			if auth.Metadata == nil {
+				auth.Metadata = make(map[string]any)
+			}
+			auth.Metadata["disabled"] = true
+		}
+		if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
+			auth.ProxyURL = strings.TrimSpace(p)
+		}
+		if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
+			auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
+		}
+		if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
+			return nil, fmt.Errorf("invalid auth weight: %w", errWeight)
+		}
+		coreauth.ApplyAuthPriorityMetadata(auth, metadata)
+		if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
+			if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+				setter.SetMetadata(auth.Metadata)
+			}
+		}
+		if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
+			coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
+		}
+		coreauth.ApplyCustomHeadersFromMetadata(auth)
+		if existing := h.findExistingAuthForSave(auth.ID, path, len(out) == 1); existing != nil {
+			preserveExistingAuthState(auth, existing)
+		}
+	}
+	return out, nil
 }
 
 func preserveExistingAuthState(dst, existing *coreauth.Auth) {
@@ -698,16 +765,21 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 	}
 	auth.EnsureIndex()
 	runtimeOnly := isRuntimeOnlyAuth(auth)
+	configBacked := auth.AuthSourceKind() == coreauth.AuthSourceConfig
 	if runtimeOnly && (auth.Disabled || auth.Status == coreauth.StatusDisabled) {
 		return nil
 	}
 	path := strings.TrimSpace(authAttribute(auth, "path"))
-	if path == "" && !runtimeOnly {
+	if path == "" && !runtimeOnly && !configBacked {
 		return nil
 	}
 	name := strings.TrimSpace(auth.FileName)
 	if name == "" {
 		name = auth.ID
+	}
+	source := coreauth.AuthSourceMemory
+	if !runtimeOnly && configBacked && path == "" {
+		source = coreauth.AuthSourceConfig
 	}
 	entry := &pluginapi.HostAuthFileEntry{
 		ID:             auth.ID,
@@ -720,8 +792,8 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 		StatusMessage:  auth.StatusMessage,
 		Disabled:       auth.Disabled,
 		Unavailable:    auth.Unavailable,
-		RuntimeOnly:    runtimeOnly,
-		Source:         "memory",
+		RuntimeOnly:    runtimeOnly || (configBacked && path == ""),
+		Source:         source,
 		Success:        auth.Success,
 		Failed:         auth.Failed,
 		RecentRequests: hostRecentRequests(auth),
@@ -734,7 +806,12 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 	}
 	if accountType, account := auth.AccountInfo(); accountType != "" || account != "" {
 		entry.AccountType = accountType
-		entry.Account = account
+		if accountType != "api_key" {
+			entry.Account = account
+		}
+	}
+	if accountID := auth.ConfiguredAccountID(); accountID != "" {
+		entry.AccountID = accountID
 	}
 	if !auth.CreatedAt.IsZero() {
 		entry.CreatedAt = auth.CreatedAt

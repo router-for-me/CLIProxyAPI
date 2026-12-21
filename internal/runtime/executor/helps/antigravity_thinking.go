@@ -5,9 +5,11 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -22,30 +24,60 @@ type AntigravityRequestModel struct {
 
 // SelectAntigravityRequestModel reads caller intent before translation or static
 // thinking validation can insert defaults or clamp an explicit level.
-func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, model, baseModel, from string, source []byte, countTokens bool) AntigravityRequestModel {
+func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, model, baseModel, from string, source []byte, _ bool) AntigravityRequestModel {
 	if from == "" {
 		from = "antigravity"
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
-	selection := cliproxyauth.AntigravityModelSelection{ID: baseModel}
-	if level != "" || !countTokens {
-		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
-	}
+	selection := cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
 	return AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}
 }
 
 // TranslationModelInfo uses the selected snapshot's explicit search capability
-// when changing models. A missing capability is not a hint to consult the registry.
+// when changing models or when the credential snapshot carries an explicit
+// web search override. A missing capability on a changed model is not a hint to
+// consult the registry.
 func (model AntigravityRequestModel) TranslationModelInfo(req cliproxyexecutor.Request, baseModel string, from sdktranslator.Format) *registry.ModelInfo {
 	if model.ID == baseModel {
-		if from == sdktranslator.FormatClaude {
-			// Keep the legacy Claude capability lookup when no variant was selected.
+		if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil {
+			homeVeto := info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch
+			if model.WebSearchExplicit {
+				ws := model.WebSearch && !homeVeto
+				if from != sdktranslator.FormatClaude {
+					cloned := *info
+					if cloned.NativeCapabilities != nil {
+						caps := *cloned.NativeCapabilities
+						caps.WebSearch = &ws
+						cloned.NativeCapabilities = &caps
+					} else {
+						cloned.NativeCapabilities = &registry.NativeCapabilities{WebSearch: &ws}
+					}
+					cloned.SupportsWebSearch = ws
+					return &cloned
+				}
+				return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+			}
+			if homeVeto {
+				if from == sdktranslator.FormatClaude {
+					ws := false
+					return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: false, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+				}
+				return info
+			}
+			if from != sdktranslator.FormatClaude {
+				return info
+			}
+			// Keep the legacy Claude capability lookup when neither snapshot nor request vetoes web search.
 			return nil
 		}
-		info, _ := cliproxyauth.ResolvedModelInfo(req)
-		return info
+		if model.WebSearchExplicit {
+			ws := model.WebSearch
+			return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
+		}
+		return nil
 	}
-	return &registry.ModelInfo{ID: model.ID, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &model.WebSearch}}
+	ws := model.WebSearch
+	return &registry.ModelInfo{ID: model.ID, SupportsWebSearch: ws, NativeCapabilities: &registry.NativeCapabilities{WebSearch: &ws}}
 }
 
 const minClaudeThinkingBudget int64 = 1024
@@ -193,19 +225,74 @@ func escapeAntigravityOJSONKey(key string) string {
 // provider applier while leaving unmatched requests on the original path.
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
-	if model.MaxOutputTokens == 0 {
+	level := strings.TrimSpace(string(model.Level))
+	effectiveLevel := ""
+	switch {
+	case model.MaxOutputTokens > 0 && level != "":
+		effectiveLevel = level
+	case model.BareGeminiResolved && level != "":
+		if _, variant, ok := antigravitycatalog.BareGeminiFamilyID(model.ID); ok && variant != "" {
+			if variant != "tiered" {
+				// Validate against this credential's resolved variant level rather than
+				// the shared global registry entry (covers ungrouped/persisted catalogs,
+				// multi-account level skew, and fallback to a different variant).
+				effectiveLevel = variant
+			} else if modelLevel := antigravitycatalog.NormalizeThinkingLevelString(model.ModelThinkingLevel); modelLevel != "" {
+				effectiveLevel = modelLevel
+			} else if staticInfo := antigravityStaticModelInfoByID(model.ID); staticInfo != nil && staticInfo.Thinking != nil && len(staticInfo.Thinking.Levels) > 0 {
+				// Validate tiered variants against their static declared thinking levels
+				// (e.g. gemini-3.8-flash-tiered supports low/medium/high) so unsupported
+				// levels are rejected rather than bypassing capability validation.
+				if from == "" {
+					from = "antigravity"
+				}
+				originalSource := opts.OriginalRequest
+				if len(originalSource) == 0 {
+					originalSource = req.Payload
+				}
+				targetModel := model.ID
+				if parsed := thinking.ParseSuffix(req.Model); parsed.HasSuffix && parsed.RawSuffix != "" {
+					targetModel = model.ID + "(" + parsed.RawSuffix + ")"
+				}
+				summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
+				errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, targetModel, from, "antigravity", "antigravity", staticInfo, summary)
+				if errApply == nil {
+					_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+				}
+				return errApply
+			} else if normLevel := antigravitycatalog.NormalizeThinkingLevelString(level); normLevel != "" {
+				effectiveLevel = normLevel
+			}
+		}
+	}
+	if effectiveLevel == "" {
 		return ApplyRequestThinkingDoc(doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {
 		from = "antigravity"
 	}
-	level := string(model.Level)
-	modelInfo := &registry.ModelInfo{ID: model.ID, Thinking: &registry.ThinkingSupport{Levels: []string{level}}}
+	modelInfo := &registry.ModelInfo{ID: model.ID, Thinking: &registry.ThinkingSupport{Levels: []string{effectiveLevel}}}
 	originalSource := opts.OriginalRequest
 	if len(originalSource) == 0 {
 		originalSource = req.Payload
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
-	_ = doc.Delete("request.generationConfig.thinking_config")
-	return thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+level+")", from, "antigravity", "antigravity", modelInfo, summary)
+	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+effectiveLevel+")", from, "antigravity", "antigravity", modelInfo, summary)
+	if errApply == nil {
+		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+	}
+	return errApply
+}
+
+func antigravityStaticModelInfoByID(modelID string) *registry.ModelInfo {
+	norm := strings.ToLower(strings.TrimSpace(modelID))
+	if norm == "" {
+		return nil
+	}
+	for _, info := range registry.GetAntigravityModels() {
+		if info != nil && strings.EqualFold(strings.TrimSpace(info.ID), norm) {
+			return info
+		}
+	}
+	return nil
 }

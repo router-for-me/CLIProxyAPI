@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -348,34 +349,48 @@ func TestCodexExecutorUseSIWCInvalidSuffixPromotesConfigurationUpdate(t *testing
 }
 
 func TestCodexExecutorWithoutSIWCKeepsConfigurationUpdates(t *testing.T) {
-	var gotBody []byte
+	captured := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		gotBody = body
+		captured <- body
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(`data: {"type":"response.completed","response":{"id":"resp_oauth_update","object":"response","status":"completed","model":"gpt-6-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n"))
+		event := ojson.NewDocString(`{"type":"response.completed","response":{"id":"resp_oauth_update","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)
+		if errSet := event.Set("response.model", ojson.GetBytes(body, "model").String()); errSet != nil {
+			t.Error(errSet)
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+event.String()+"\n\n")
 	}))
 	defer server.Close()
 
 	executor := NewCodexExecutor(&config.Config{})
-	_, err := executor.Execute(context.Background(), codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{
-		Model:   "gpt-6-astra",
-		Payload: []byte(codexSIWCUpdatePayload),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
-	if err != nil {
-		t.Fatalf("Execute error: %v", err)
-	}
-
-	updates := 0
-	for _, item := range ojson.GetBytes(gotBody, "input").Array() {
-		if item.Get("type").String() == "configuration_update" {
-			updates++
-		}
-	}
-	if updates != 2 {
-		t.Fatalf("non-SIWC upstream configuration_update count = %d, want 2; body=%s", updates, gotBody)
-	}
-	if effort := ojson.GetBytes(gotBody, "reasoning.effort").String(); effort != "medium" {
-		t.Fatalf("non-SIWC upstream reasoning.effort = %q, want pinned %q; body=%s", effort, "medium", gotBody)
+	for _, tc := range []struct {
+		model, payload, baseline string
+		updates                  []string
+	}{
+		{"gpt-6-astra", codexSIWCUpdatePayload, "medium", []string{"low", "high"}},
+		{"gpt-6.3-astra", `{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`, "xhigh", []string{"max"}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			_, err := executor.Execute(t.Context(), codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{
+				Model: tc.model, Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
+			if err != nil {
+				t.Fatalf("Execute error: %v", err)
+			}
+			gotBody := <-captured
+			var updates []string
+			for _, item := range ojson.GetBytes(gotBody, "input").Array() {
+				if item.Get("type").String() == "configuration_update" {
+					updates = append(updates, item.Get("reasoning.effort").String())
+				}
+			}
+			if !slices.Equal(updates, tc.updates) {
+				t.Fatalf("upstream updates = %v, want %v", updates, tc.updates)
+			}
+			if effort := ojson.GetBytes(gotBody, "reasoning.effort").String(); effort != tc.baseline {
+				t.Fatalf("upstream baseline = %q, want %q", effort, tc.baseline)
+			}
+		})
 	}
 }

@@ -19,11 +19,39 @@ import (
 	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
+func TestCopilotStandaloneConcreteContinuationFastPath(t *testing.T) {
+	payload := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("x", 256<<10) + `"}]}`)
+	for _, tc := range []struct {
+		name  string
+		cfg   *config.Config
+		model string
+	}{
+		{"default", nil, "gpt-5.3-codex"},
+		{"thinking_suffix", &config.Config{}, "copilot/gpt-5.3-codex(high)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewCopilotExecutor(tc.cfg)
+			req := x.Request{Model: tc.model, Payload: payload}
+			opts := x.Options{SourceFormat: tr.FormatOpenAI}
+			var owner string
+			var err error
+			ctx := t.Context()
+			allocs := testing.AllocsPerRun(5, func() { owner, err = e.ContinuationAuth(ctx, req, opts) })
+			if owner != "" || err != nil || allocs != 0 {
+				t.Fatalf("ordinary model continuation owner = %q, allocations = %v; want empty owner and zero allocations", owner, allocs)
+			}
+		})
+	}
+}
+
 func TestCopilotPlannedRouteCannotOutliveCatalog(t *testing.T) {
 	e := NewCopilotExecutor(nil)
 	a := copilotTestAuth(t, "account", "claude-opus-5", copilot.Chat)
 	req := x.Request{Model: "claude-opus-5", Payload: []byte(`{"messages":[]}`)}
-	opts := e.PlanRequestRoute(a, req, x.Options{SourceFormat: tr.FormatOpenAI})
+	opts, errPlan := e.PlanRequestRoute(t.Context(), a, req, x.Options{SourceFormat: tr.FormatOpenAI}, false)
+	if errPlan != nil {
+		t.Fatal(errPlan)
+	}
 	plan := opts.Metadata[copilotRouteKey].(copilotAttemptRoute)
 	plan.expiresAt = time.Unix(1, 0)
 	opts.Metadata[copilotRouteKey] = plan
@@ -88,12 +116,21 @@ func TestCopilotResponsesHistoryForChat(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				var streamedReasoning strings.Builder
 				for chunk := range res.Chunks {
 					if chunk.Err != nil || bytes.Contains(chunk.Payload, []byte("TEST-PRIVATE")) {
 						t.Fatal("invalid Chat SSE")
 					}
+					data := bytes.TrimSpace(bytes.TrimPrefix(chunk.Payload, []byte("data:")))
+					if ojson.GetBytesNoCopy(data, "choices.0.delta.content").Exists() {
+						t.Fatalf("commentary leaked into Chat SSE content: %s", string(data))
+					}
+					streamedReasoning.WriteString(ojson.GetBytesNoCopy(data, "choices.0.delta.reasoning_content").String())
 				}
-				_ = doc.SetRaw("messages.-1", `{"role":"assistant","content":"Checking.","tool_calls":[{"type":"function","id":"call_a","function":{"name":"sample","arguments":"{}"}}]}`)
+				if streamedReasoning.String() != "Checking." {
+					t.Fatalf("streamed reasoning_content = %q, want %q", streamedReasoning.String(), "Checking.")
+				}
+				_ = doc.SetRaw("messages.-1", `{"role":"assistant","content":null,"reasoning_content":"Checking.","tool_calls":[{"type":"function","id":"call_a","function":{"name":"sample","arguments":"{}"}}]}`)
 			} else {
 				res, err := e.Execute(ctx, a, req, opts)
 				if err != nil {

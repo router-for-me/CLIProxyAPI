@@ -691,12 +691,12 @@ func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 			}
 		})
 
-		t.Run("all-refused-preserves-main-429/"+mode, func(t *testing.T) {
+		t.Run("plugin-refusal-preserves-main-capacity-error/"+mode, func(t *testing.T) {
 			model := "claude-antigravity-cred-term-all-refused-" + mode
 			executor := &afterAuthTestExecutor{
 				id: "antigravity",
 				failByAuth: map[string]error{
-					"ag-a": &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota_exhausted"},
+					"ag-a": &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"},
 				},
 				markAttempt: map[string]bool{"ag-a": true},
 			}
@@ -742,10 +742,10 @@ func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 			}
 			var terminated *cliproxyexecutor.RequestTerminatedError
 			if errors.As(errInvoke, &terminated) {
-				t.Fatalf("expected main-round 429 to be preserved when credits candidates are refused, got %v", errInvoke)
+				t.Fatalf("expected main-round capacity error to be preserved when credits candidates are refused, got %v", errInvoke)
 			}
-			if statusCodeFromError(errInvoke) != http.StatusTooManyRequests {
-				t.Fatalf("status = %d (%v), want 429", statusCodeFromError(errInvoke), errInvoke)
+			if statusCodeFromError(errInvoke) != http.StatusServiceUnavailable || errInvoke.Error() != "MODEL_CAPACITY_EXHAUSTED" {
+				t.Fatalf("status = %d (%v), want original 503", statusCodeFromError(errInvoke), errInvoke)
 			}
 		})
 	}

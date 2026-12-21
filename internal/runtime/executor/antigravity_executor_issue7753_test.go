@@ -202,7 +202,7 @@ func TestAntigravityIssue7753_ClaudeNonStreamMidStream429CreditsExhausted(t *tes
 	auth := newIssue7753AntigravityAuth("issue7753-nonstream-429-credits", server.URL)
 	t.Cleanup(func() {
 		closeAntigravityAuthIdleTransports(auth)
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 	})
 
 	ctx := cliproxyauth.WithAntigravityCredits(context.Background())
@@ -223,7 +223,7 @@ func TestAntigravityIssue7753_ClaudeNonStreamMidStream429CreditsExhausted(t *tes
 	if sErr.StatusCode() != http.StatusTooManyRequests {
 		t.Fatalf("StatusCode() = %d, want %d (err = %v)", sErr.StatusCode(), http.StatusTooManyRequests, errExec)
 	}
-	rawState, loaded := antigravityCreditsFailureByAuth.Load(auth.ID)
+	rawState, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth))
 	if !loaded {
 		t.Fatal("expected auth to be marked permanently disabled in antigravityCreditsFailureByAuth")
 	}
@@ -231,7 +231,7 @@ func TestAntigravityIssue7753_ClaudeNonStreamMidStream429CreditsExhausted(t *tes
 	if !okState || !state.PermanentlyDisabled || !state.ExplicitBalanceExhausted {
 		t.Fatalf("credits failure state = %+v, want PermanentlyDisabled=true ExplicitBalanceExhausted=true", state)
 	}
-	hint, okHint := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+	hint, okHint := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 	if !okHint || !hint.Known || hint.Available {
 		t.Fatalf("credits hint = %+v (ok=%v), want Known=true Available=false", hint, okHint)
 	}
@@ -436,7 +436,7 @@ func TestAntigravityIssue7753_ExecuteStreamMidStream429CreditsExhaustedBookkeepi
 	auth := newIssue7753AntigravityAuth("issue7753-stream-429-credits", server.URL)
 	t.Cleanup(func() {
 		closeAntigravityAuthIdleTransports(auth)
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 	})
 
 	ctx := cliproxyauth.WithAntigravityCredits(context.Background())
@@ -464,7 +464,7 @@ func TestAntigravityIssue7753_ExecuteStreamMidStream429CreditsExhaustedBookkeepi
 	if !ok || sErr.StatusCode() != http.StatusTooManyRequests {
 		t.Fatalf("chunkErr = %v (%T), want 429 statusErr", chunkErr, chunkErr)
 	}
-	rawState, loaded := antigravityCreditsFailureByAuth.Load(auth.ID)
+	rawState, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth))
 	if !loaded {
 		t.Fatal("expected auth to be marked permanently disabled in antigravityCreditsFailureByAuth")
 	}
@@ -472,7 +472,7 @@ func TestAntigravityIssue7753_ExecuteStreamMidStream429CreditsExhaustedBookkeepi
 	if !okState || !state.PermanentlyDisabled || !state.ExplicitBalanceExhausted {
 		t.Fatalf("credits failure state = %+v, want PermanentlyDisabled=true ExplicitBalanceExhausted=true", state)
 	}
-	hint, okHint := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+	hint, okHint := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 	if !okHint || !hint.Known || hint.Available {
 		t.Fatalf("credits hint = %+v (ok=%v), want Known=true Available=false", hint, okHint)
 	}
@@ -547,7 +547,7 @@ func TestAntigravityIssue7753_ExecuteClaudeFormatMidStream429NotDegradedTo502(t 
 	auth := newIssue7753AntigravityAuth("issue7753-exec-claude-429", server.URL)
 	t.Cleanup(func() {
 		closeAntigravityAuthIdleTransports(auth)
-		cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+		cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 	})
 
 	ctx := cliproxyauth.WithAntigravityCredits(context.Background())
@@ -565,7 +565,7 @@ func TestAntigravityIssue7753_ExecuteClaudeFormatMidStream429NotDegradedTo502(t 
 	if !ok || sErr.StatusCode() != http.StatusTooManyRequests {
 		t.Fatalf("err = %v (%T), want 429 statusErr (not 502 zero-output)", errExec, errExec)
 	}
-	if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+	if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 		t.Fatal("expected auth credits failure state to be recorded")
 	}
 }
@@ -691,7 +691,7 @@ func TestAntigravityIssue7753_MidStreamErrorPreservesPriorCreditsFailureState(t 
 			auth := newIssue7753AntigravityAuth("issue7753-preserve-credits-"+name, server.URL)
 			t.Cleanup(func() {
 				closeAntigravityAuthIdleTransports(auth)
-				cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+				cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 			})
 
 			markAntigravityCreditsPermanentlyDisabled(auth)
@@ -714,7 +714,7 @@ func TestAntigravityIssue7753_MidStreamErrorPreservesPriorCreditsFailureState(t 
 			} else {
 				_, _ = exec.executeClaudeNonStream(ctx, auth, req, opts)
 			}
-			if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+			if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 				t.Fatal("HTTP 200 mid-stream error prematurely cleared prior credits failure state")
 			}
 		})
@@ -808,7 +808,7 @@ func TestAntigravityIssue7753_MetadataFollowedByMidStream429PreservesCreditsFail
 			auth := newIssue7753AntigravityAuth("issue7753-meta-then-429-"+name, server.URL)
 			t.Cleanup(func() {
 				closeAntigravityAuthIdleTransports(auth)
-				cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+				cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 			})
 
 			markAntigravityCreditsPermanentlyDisabled(auth)
@@ -842,7 +842,7 @@ func TestAntigravityIssue7753_MetadataFollowedByMidStream429PreservesCreditsFail
 			if !ok || sErr.StatusCode() != http.StatusTooManyRequests {
 				t.Fatalf("err = %v (%T), want 429 statusErr", gotErr, gotErr)
 			}
-			rawState, loaded := antigravityCreditsFailureByAuth.Load(auth.ID)
+			rawState, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth))
 			if !loaded {
 				t.Fatal("metadata + mid-stream 429 prematurely cleared antigravityCreditsFailureByAuth")
 			}
@@ -850,7 +850,7 @@ func TestAntigravityIssue7753_MetadataFollowedByMidStream429PreservesCreditsFail
 			if !okState || !state.PermanentlyDisabled || !state.ExplicitBalanceExhausted {
 				t.Fatalf("credits failure state = %+v, want PermanentlyDisabled=true ExplicitBalanceExhausted=true", state)
 			}
-			hint, okHint := cliproxyauth.GetAntigravityCreditsHint(auth.ID)
+			hint, okHint := cliproxyauth.GetAntigravityCreditsHintForAuth(auth)
 			if !okHint || !hint.Known || hint.Available {
 				t.Fatalf("credits hint = %+v (ok=%v), want Known=true Available=false preserved", hint, okHint)
 			}
@@ -893,7 +893,7 @@ func TestAntigravityIssue7753_ConfirmedSuccessClearsPriorCreditsFailureState(t *
 			auth := newIssue7753AntigravityAuth("issue7753-success-clears-credits-"+name, server.URL)
 			t.Cleanup(func() {
 				closeAntigravityAuthIdleTransports(auth)
-				cliproxyauth.SetAntigravityCreditsHint(auth.ID, cliproxyauth.AntigravityCreditsHint{})
+				cliproxyauth.SetAntigravityCreditsHintForAuth(auth, cliproxyauth.AntigravityCreditsHint{})
 			})
 
 			markAntigravityCreditsPermanentlyDisabled(auth)
@@ -922,7 +922,7 @@ func TestAntigravityIssue7753_ConfirmedSuccessClearsPriorCreditsFailureState(t *
 					t.Fatalf("executeClaudeNonStream() error = %v", errExec)
 				}
 			}
-			if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); loaded {
+			if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); loaded {
 				t.Fatal("confirmed successful credits request should clear prior credits failure state")
 			}
 		})

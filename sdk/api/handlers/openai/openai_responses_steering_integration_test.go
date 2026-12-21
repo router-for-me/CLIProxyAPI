@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // Exercise the actual downstream handler, auth manager and Codex executor.
@@ -494,5 +495,202 @@ func TestResponsesWebsocketExistingWSCompactionRejectsStaleParent_Issue7406(t *t
 	}
 	if !bytes.Contains(wsTurn3, []byte("Summary after turn 1.")) {
 		t.Fatalf("expected expanded summary in Turn 3b WS root: %s", wsTurn3)
+	}
+}
+
+type wsNestedCompactionPluginHost struct {
+	compactFn func(context.Context, pluginapi.CompactionRequest, string) (pluginapi.CompactionResponse, bool)
+}
+
+func (h *wsNestedCompactionPluginHost) InterceptRequestBeforeAuth(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body}
+}
+func (h *wsNestedCompactionPluginHost) InterceptRequestAfterAuth(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
+	return pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body}
+}
+func (h *wsNestedCompactionPluginHost) InterceptResponse(_ context.Context, req pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+	return pluginapi.ResponseInterceptResponse{Headers: req.ResponseHeaders, Body: req.Body}
+}
+func (h *wsNestedCompactionPluginHost) InterceptStreamChunk(_ context.Context, req pluginapi.StreamChunkInterceptRequest) pluginapi.StreamChunkInterceptResponse {
+	return pluginapi.StreamChunkInterceptResponse{Headers: req.ResponseHeaders, Body: req.Body}
+}
+func (h *wsNestedCompactionPluginHost) HasCompactionProviders() bool { return true }
+func (h *wsNestedCompactionPluginHost) HasCompactionProvidersExcept(skipPluginID string) bool {
+	return skipPluginID != "ws-nested-compaction-plugin"
+}
+func (h *wsNestedCompactionPluginHost) Compact(ctx context.Context, req pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool) {
+	return h.CompactExcept(ctx, req, "")
+}
+func (h *wsNestedCompactionPluginHost) CompactExcept(ctx context.Context, req pluginapi.CompactionRequest, skipPluginID string) (pluginapi.CompactionResponse, bool) {
+	if skipPluginID == "ws-nested-compaction-plugin" || h.compactFn == nil {
+		return pluginapi.CompactionResponse{}, false
+	}
+	return h.compactFn(ctx, req, skipPluginID)
+}
+func (h *wsNestedCompactionPluginHost) SealCompaction(_ context.Context, _ pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool) {
+	return pluginapi.CompactionSealResponse{}, false
+}
+func (h *wsNestedCompactionPluginHost) SealCompactionExcept(_ context.Context, _ pluginapi.CompactionSealRequest, _ string) (pluginapi.CompactionSealResponse, bool) {
+	return pluginapi.CompactionSealResponse{}, false
+}
+func (h *wsNestedCompactionPluginHost) ExpandCompaction(_ context.Context, _ pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool) {
+	return pluginapi.CompactionExpandResponse{}, false
+}
+func (h *wsNestedCompactionPluginHost) ExpandCompactionExcept(_ context.Context, _ pluginapi.CompactionExpandRequest, _ string) (pluginapi.CompactionExpandResponse, bool) {
+	return pluginapi.CompactionExpandResponse{}, false
+}
+
+func TestResponsesWebsocketCompactionPluginNestedSameAuthKeepsSocketOpen(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const marker = "PLUGIN-NESTED-WS-SUMMARY-F1"
+	for _, steering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("steering=%t", steering), func(t *testing.T) {
+			wsReceived := make(chan []byte, 8)
+			var nestedCalls atomic.Int32
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if websocket.IsWebSocketUpgrade(r) {
+					conn, errUp := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+					if errUp != nil {
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+					for idx := 1; ; idx++ {
+						_, frame, errRead := conn.ReadMessage()
+						if errRead != nil {
+							return
+						}
+						wsReceived <- frame
+						respID := fmt.Sprintf("resp_ws_turn_%d", idx)
+						text := fmt.Sprintf("ws-reply-%d", idx)
+						if bytes.Contains(frame, []byte("NESTED_SUMMARY_PROMPT")) {
+							nestedCalls.Add(1)
+							text = "Nested summary retaining " + marker + "."
+						}
+						_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"output":[]}}`, respID)))
+						_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}`, respID, text)))
+					}
+				}
+				body, _ := io.ReadAll(r.Body)
+				if bytes.Contains(body, []byte("NESTED_SUMMARY_PROMPT")) {
+					nestedCalls.Add(1)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_nested\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Nested summary retaining "+marker+".\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}}\n\n")
+			}))
+			defer upstream.Close()
+
+			modelID := fmt.Sprintf("compat-plugin-ws-f1-%t", steering)
+			cfg := &config.Config{
+				CodexKey: []config.CodexKey{{
+					APIKey:  "test-compat-key",
+					BaseURL: upstream.URL,
+					Models:  []config.CodexModel{{Name: modelID, IsCompat: true}},
+				}},
+			}
+			cfg.Codex.ResponseSteering = steering
+			cfg.CodexResponseSteering = steering
+
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
+			authID := fmt.Sprintf("compat-plugin-ws-auth-f1-%t", steering)
+			if _, errReg := manager.Register(context.Background(), &coreauth.Auth{
+				ID:         authID,
+				Provider:   "codex",
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"api_key": "test-compat-key", "base_url": upstream.URL, "websockets": "true"},
+			}); errReg != nil {
+				t.Fatal(errReg)
+			}
+			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: modelID, IsCompat: true}})
+			defer registry.GetGlobalRegistry().UnregisterClient(authID)
+
+			baseHandler := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+			baseHandler.SetPluginHost(&wsNestedCompactionPluginHost{
+				compactFn: func(callCtx context.Context, req pluginapi.CompactionRequest, _ string) (pluginapi.CompactionResponse, bool) {
+					// Synchronously invoke host.model.execute targeting the EXACT SAME model & auth.
+					// Must neither deadlock on outer WS session lock nor clear outer LocalWebsocketTurnExecuted.
+					res, errNested := baseHandler.ExecuteModel(callCtx, handlers.ModelExecutionRequest{
+						EntryProtocol:           "openai-response",
+						Model:                   req.Model,
+						Body:                    []byte(fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"NESTED_SUMMARY_PROMPT"}]}]}`, req.Model)),
+						SkipInterceptorPluginID: "ws-nested-compaction-plugin",
+					})
+					if errNested != nil {
+						t.Errorf("nested ExecuteModel() error = %+v", errNested)
+						return pluginapi.CompactionResponse{}, false
+					}
+					summary := ojson.GetBytesNoCopy(res.Body, "output.0.content.0.text").String()
+					return pluginapi.CompactionResponse{
+						Handled: true,
+						Summary: summary,
+					}, true
+				},
+			})
+
+			h := NewOpenAIResponsesAPIHandler(baseHandler)
+			router := gin.New()
+			router.GET("/v1/responses", h.ResponsesWebsocket)
+			downstream := httptest.NewServer(router)
+			defer downstream.Close()
+
+			conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(downstream.URL, "http")+"/v1/responses", nil)
+			if errDial != nil {
+				t.Fatal(errDial)
+			}
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+			readUntil := func(wantType string) ojson.Result {
+				t.Helper()
+				for {
+					_, b, errRead := conn.ReadMessage()
+					if errRead != nil {
+						t.Fatalf("downstream read waiting for %s: %v", wantType, errRead)
+					}
+					parsed := ojson.ParseBytes(b)
+					gotType := parsed.Get("type").String()
+					if gotType == wantType {
+						return parsed
+					}
+					if gotType == "error" && wantType != "error" {
+						t.Fatalf("unexpected error while waiting for %s: %s", wantType, b)
+					}
+				}
+			}
+
+			// Turn 1: Local compaction handled by plugin invoking nested ExecuteModel on the same auth.
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"PRE_COMPACT_RAW"}]},{"type":"compaction_trigger"}]}`, modelID))); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			turn1Done := readUntil("response.completed")
+			synthID := turn1Done.Get("response.id").String()
+			if !strings.HasPrefix(synthID, "resp_ag_compact_") {
+				t.Fatalf("turn 1 response.id = %q, want resp_ag_compact_*", synthID)
+			}
+			if nestedCalls.Load() != 1 {
+				t.Fatalf("nestedCalls = %d, want 1", nestedCalls.Load())
+			}
+
+			// Turn 2: Downstream WebSocket MUST STILL BE OPEN and accept the next turn referencing synthID!
+			if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"follow-up after plugin compact"}]}]}`, synthID))); errWrite != nil {
+				t.Fatalf("turn 2 write failed (socket prematurely closed?): %v", errWrite)
+			}
+			turn2Done := readUntil("response.completed")
+			if turn2Done.Get("response.id").String() == "" {
+				t.Fatalf("turn 2 response.id empty: %s", turn2Done.Raw)
+			}
+			var wsTurn2 []byte
+			select {
+			case wsTurn2 = <-wsReceived:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for turn 2 upstream WebSocket frame")
+			}
+			if !bytes.Contains(wsTurn2, []byte(marker)) {
+				t.Fatalf("turn 2 upstream WS frame missing expanded plugin summary marker %q: %s", marker, wsTurn2)
+			}
+		})
 	}
 }

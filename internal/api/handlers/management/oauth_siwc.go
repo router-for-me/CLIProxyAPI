@@ -27,28 +27,30 @@ const siwcBindTTL = 5 * time.Minute
 
 type siwcOAuthService interface {
 	GenerateSIWCAuthURL(state, nonce, deviceID, redirectURI string, pkce *codex.PKCECodes) (string, error)
+	GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redirectURI string, pkce *codex.PKCECodes) (string, error)
 	ExchangeSIWCCodeForTokens(ctx context.Context, code, clientID, redirectURI, deviceID string, pkce *codex.PKCECodes) (*codex.CodexSIWCTokenData, error)
 }
 
 // siwcBindSession is server-owned: callbacks cannot select a different target,
-// redirect URI, PKCE verifier, or token endpoint. It never contains an auth snapshot.
+// redirect URI, PKCE verifier, saved client ID, or token endpoint. It never contains an auth snapshot.
 type siwcBindSession struct {
-	mu           sync.Mutex
-	owner        *Handler
-	manager      *coreauth.Manager
-	service      siwcOAuthService
-	targetID     string
-	epoch        uint64
-	accountID    string
-	path         string
-	authDir      string
-	deviceID     string
-	redirect     string
-	pkce         *codex.PKCECodes
-	ctx          context.Context
-	cancel       context.CancelFunc
-	exchanging   bool
-	exchangeDone chan struct{}
+	mu            sync.Mutex
+	owner         *Handler
+	manager       *coreauth.Manager
+	service       siwcOAuthService
+	targetID      string
+	epoch         uint64
+	accountID     string
+	path          string
+	authDir       string
+	deviceID      string
+	savedClientID string
+	redirect      string
+	pkce          *codex.PKCECodes
+	ctx           context.Context
+	cancel        context.CancelFunc
+	exchanging    bool
+	exchangeDone  chan struct{}
 }
 
 func siwcBindEligible(auth *coreauth.Auth) bool {
@@ -160,6 +162,26 @@ func resolveSIWCBindProxyURL(target *coreauth.Auth, diskMetadata map[string]any)
 		return trimmed, nil
 	}
 	return "", nil
+}
+
+func resolveSIWCSavedClientID(diskMetadata map[string]any) (string, error) {
+	section, okSection := diskMetadata["siwc"].(map[string]any)
+	if !okSection {
+		return "", nil
+	}
+	rawClientID, hasClientID := section["client_id"]
+	if !hasClientID {
+		return "", nil
+	}
+	clientID, okString := rawClientID.(string)
+	if !okString {
+		return "", errors.New("invalid saved SIWC client_id")
+	}
+	clientID = strings.TrimSpace(clientID)
+	if clientID == codex.SIWCDynamicClientID {
+		return "", errors.New("invalid saved SIWC client_id")
+	}
+	return clientID, nil
 }
 
 // GetSIWCStatus returns the read-only local SIWC status ("off", "valid", or "invalid")
@@ -274,6 +296,11 @@ func (h *Handler) StartSIWCBind(c *gin.Context) {
 			deviceID = strings.ToLower(strings.TrimSpace(existing))
 		}
 	}
+	savedClientID, errSavedClient := resolveSIWCSavedClientID(metadata)
+	if errSavedClient != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "SIWC binding target has invalid saved client_id"})
+		return
+	}
 	pkce, errPKCE := codex.GeneratePKCECodes()
 	state, errState := codex.GenerateRandomBase64URL()
 	nonce, errNonce := codex.GenerateRandomBase64URL()
@@ -290,14 +317,20 @@ func (h *Handler) StartSIWCBind(c *gin.Context) {
 	if factory != nil {
 		service = factory(cfg, accountProxyURL)
 	}
-	authURL, errURL := service.GenerateSIWCAuthURL(state, nonce, deviceID, codex.SIWCRedirectURI, pkce)
+	var authURL string
+	var errURL error
+	if savedClientID != "" {
+		authURL, errURL = service.GenerateSIWCReauthURL(savedClientID, state, nonce, deviceID, codex.SIWCRedirectURI, pkce)
+	} else {
+		authURL, errURL = service.GenerateSIWCAuthURL(state, nonce, deviceID, codex.SIWCRedirectURI, pkce)
+	}
 	if errURL != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate SIWC authorization URL"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(PopulateAuthContext(context.Background(), c), siwcBindTTL)
 	flow := &siwcBindSession{owner: h, manager: manager, service: service, targetID: target.ID, epoch: target.RegistrationEpoch,
-		accountID: accountID, path: path, authDir: cfg.AuthDir, deviceID: deviceID, redirect: codex.SIWCRedirectURI, pkce: pkce, ctx: ctx, cancel: cancel}
+		accountID: accountID, path: path, authDir: cfg.AuthDir, deviceID: deviceID, savedClientID: savedClientID, redirect: codex.SIWCRedirectURI, pkce: pkce, ctx: ctx, cancel: cancel}
 	if !oauthSessions.registerSIWC(state, flow) {
 		cancel()
 		c.JSON(http.StatusConflict, gin.H{"error": "a SIWC binding is already pending for this credential"})
@@ -419,9 +452,26 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 			}
 		}
 	}
-	if oauthError == "" && (code == "" || clientID == "") {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "SIWC callback requires code and client_id"})
-		return
+	issuedClientID := clientID
+	if oauthError == "" {
+		if flow.savedClientID != "" {
+			if code == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "SIWC callback requires code"})
+				return
+			}
+			if issuedClientID != "" && issuedClientID != flow.savedClientID {
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "SIWC callback client_id does not match saved registration"})
+				return
+			}
+			issuedClientID = flow.savedClientID
+		} else if code == "" || issuedClientID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "SIWC callback requires code and client_id"})
+			return
+		}
+		if issuedClientID == "" || issuedClientID == codex.SIWCDynamicClientID {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "SIWC callback requires an issued client_id"})
+			return
+		}
 	}
 	flow.mu.Lock()
 	defer flow.mu.Unlock()
@@ -436,7 +486,7 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 	}
 	flow.exchanging = true
 	flow.exchangeDone = make(chan struct{})
-	go flow.exchange(state, code, clientID)
+	go flow.exchange(state, code, issuedClientID)
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 

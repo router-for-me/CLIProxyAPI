@@ -115,7 +115,7 @@ func (m *Manager) quotaPollTargets() []quotaPollTarget {
 }
 
 func (m *Manager) quotaPollTargetLocked(auth *Auth) (quotaPollTarget, bool) {
-	if !ProviderSupportsQuotaObservation(auth.Provider) {
+	if !ProviderHasQuotaSnapshot(auth.Provider) {
 		return quotaPollTarget{}, false
 	}
 	exec, ok := m.executorLocked(executorKeyFromAuth(auth))

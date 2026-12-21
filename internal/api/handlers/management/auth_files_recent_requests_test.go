@@ -76,11 +76,8 @@ func TestListAuthFiles_IncludesRecentRequestsBuckets(t *testing.T) {
 		t.Fatalf("expected failed number, got %#v", fileEntry["failed"])
 	}
 
-	if _, present := fileEntry["quota"]; present {
-		t.Fatalf("legacy quota key still served: %#v", fileEntry["quota"])
-	}
-	if _, present := fileEntry["model_quotas"]; present {
-		t.Fatalf("legacy model_quotas key still served: %#v", fileEntry["model_quotas"])
+	if _, present := fileEntry["quota"].(map[string]any); !present {
+		t.Fatalf("upstream quota observation missing: %#v", fileEntry["quota"])
 	}
 	snapshot, ok := fileEntry["quota_snapshot"].(map[string]any)
 	if !ok {

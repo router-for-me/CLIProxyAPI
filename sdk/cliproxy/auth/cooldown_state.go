@@ -32,6 +32,13 @@ type CooldownStateRecord struct {
 	Snapshot  *QuotaSnapshot `json:"snapshot,omitempty"`
 	LastError *Error         `json:"last_error,omitempty"`
 	UpdatedAt time.Time      `json:"updated_at"`
+	// UpdatedAt dates the record for legacy stores. A wrapped record can have
+	// an account event without any execution of this model.
+	ModelExecutedAt time.Time                `json:"model_executed_at,omitzero"`
+	AccountEventAt  time.Time                `json:"account_event_at,omitzero"`
+	LastObservedAt  time.Time                `json:"last_observed_at,omitzero"`
+	QuotaResetAt    time.Time                `json:"quota_reset_at,omitzero"`
+	NonQuota        *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// IndependentState preserves a model's own cooldown beneath an
 	// auth-level credential-quota layer so a restart cannot lose the
 	// distinction and quota restoration keeps reinstate-exactly semantics.
@@ -39,11 +46,6 @@ type CooldownStateRecord struct {
 	// CredentialQuotaPropagated preserves wrap provenance for models that
 	// carry no independent layer (e.g. the reporting model itself).
 	CredentialQuotaPropagated bool `json:"credential_quota_propagated,omitempty"`
-	// legacySignals holds the pre-snapshot quota.signals of a record written by
-	// an older release. Restore converts them once; the decoder goes away after
-	// one release.
-	legacySignals    map[string]string
-	legacyObservedAt time.Time
 	// CooldownSignals persists bounded rejected quota headers captured when
 	// this cooldown was recorded without touching passive Quota.Signals watermarks.
 	CooldownSignals map[string]string `json:"cooldown_signals,omitempty"`
@@ -69,9 +71,17 @@ type CooldownStateRecord struct {
 	// cooldown that is not an auth/grant failure (e.g. 403 VALIDATION_REQUIRED), so a
 	// subsequent OAuth token refresh only clears auth/grant retry windows.
 	NonAuthCredentialRetryAfter time.Time `json:"non_auth_credential_retry_after,omitempty"`
+	// AuthCredentialRebindUntil persists the deadline of any refresh-clearable
+	// auth/grant credential cooldown (e.g. 401/invalid_grant) that triggers
+	// session-affinity rebinding even when overlapped by a longer transient 5xx.
+	AuthCredentialRebindUntil time.Time `json:"auth_credential_rebind_until,omitempty"`
 	// NonAuthCredentialLastError persists the underlying non-auth credential error
 	// paired with NonAuthCredentialRetryAfter so it survives a subsequent 401 and restart.
 	NonAuthCredentialLastError *Error `json:"non_auth_credential_last_error,omitempty"`
+	// NonAuthCredentialRebindUntil persists the deadline of any non-refresh-clearable
+	// credential cooldown that triggers session-affinity rebinding (e.g. 403/402/404)
+	// independently from NonAuthCredentialRetryAfter when overlapped by a longer transient 5xx.
+	NonAuthCredentialRebindUntil time.Time `json:"non_auth_credential_rebind_until,omitempty"`
 	// NonAuthCredentialRetryEvaluated marks records produced by provenance-aware versions so
 	// a zero NonAuthCredentialRetryAfter means "explicitly no non-auth layer" rather than legacy unknown.
 	NonAuthCredentialRetryEvaluated bool `json:"non_auth_credential_retry_evaluated,omitempty"`
@@ -95,10 +105,22 @@ type CooldownStateRecord struct {
 	// IndependentNonCapacityCooldownUntil persists NonCapacityCooldownUntil for
 	// IndependentState beneath a credential_quota wrap.
 	IndependentNonCapacityCooldownUntil time.Time `json:"independent_non_capacity_cooldown_until,omitempty"`
+	// NonAuthNonQuotaCooldownUntil persists the deadline of any active model
+	// non-quota cooldown layer that is not refresh-clearable (e.g. 404/403/503)
+	// so stripping a stale 401 after refresh preserves it.
+	NonAuthNonQuotaCooldownUntil time.Time `json:"non_auth_non_quota_cooldown_until,omitempty"`
+	// IndependentNonAuthNonQuotaCooldownUntil persists NonAuthNonQuotaCooldownUntil
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonAuthNonQuotaCooldownUntil time.Time `json:"independent_non_auth_non_quota_cooldown_until,omitempty"`
+	// NonAuthNonCapacityCooldownUntil persists the non-capacity counterpart of
+	// NonAuthNonQuotaCooldownUntil.
+	NonAuthNonCapacityCooldownUntil time.Time `json:"non_auth_non_capacity_cooldown_until,omitempty"`
+	// IndependentNonAuthNonCapacityCooldownUntil persists NonAuthNonCapacityCooldownUntil
+	// for IndependentState beneath a credential_quota wrap.
+	IndependentNonAuthNonCapacityCooldownUntil time.Time `json:"independent_non_auth_non_capacity_cooldown_until,omitempty"`
 }
 
-// UnmarshalJSON also reads the legacy quota.signals form, which QuotaState no
-// longer declares. A snapshot that does not decode is dropped with a warning,
+// UnmarshalJSON decodes the record. A snapshot that does not decode is dropped with a warning,
 // so one bad record cannot block the restore of every credential.
 func (r *CooldownStateRecord) UnmarshalJSON(data []byte) error {
 	type plain CooldownStateRecord
@@ -108,16 +130,6 @@ func (r *CooldownStateRecord) UnmarshalJSON(data []byte) error {
 	}
 	if err := json.Unmarshal(data, &record); err != nil {
 		return err
-	}
-	var legacy struct {
-		Quota struct {
-			ObservedAt time.Time         `json:"observed_at"`
-			Signals    map[string]string `json:"signals"`
-		} `json:"quota"`
-	}
-	if err := json.Unmarshal(data, &legacy); err == nil {
-		record.legacySignals = legacy.Quota.Signals
-		record.legacyObservedAt = legacy.Quota.ObservedAt
 	}
 	record.plain.Snapshot = nil
 	if len(record.Snapshot) > 0 && string(record.Snapshot) != "null" {
@@ -133,21 +145,22 @@ func (r *CooldownStateRecord) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// legacyQuotaObservation converts a legacy record into one observation. Claude,
+// legacyQuotaObservation converts the raw quota signals of a record (one that
+// carries no saved snapshot) into one observation. Claude,
 // Codex, and xAI signals are canonical header names; a model-scoped record
 // passes its model so Claude's 7d_oi becomes a scoped window. Devin keys go
 // through devinLegacySignals. Legacy data is Source headers, so the first poll
 // overrides it.
 func legacyQuotaObservation(kind ProviderKind, record CooldownStateRecord) (QuotaObservation, bool) {
-	if len(record.legacySignals) == 0 || record.legacyObservedAt.IsZero() {
+	if len(record.Quota.Signals) == 0 || record.Quota.ObservedAt.IsZero() {
 		return QuotaObservation{}, false
 	}
-	headers := make(http.Header, len(record.legacySignals))
-	for key, value := range record.legacySignals {
+	headers := make(http.Header, len(record.Quota.Signals))
+	for key, value := range record.Quota.Signals {
 		headers.Set(key, value)
 	}
 	model := strings.TrimSpace(record.Model)
-	observedAt := record.legacyObservedAt
+	observedAt := record.Quota.ObservedAt
 	switch kind {
 	case ProviderClaude:
 		return claudeHeadersObservation(headers, model, observedAt)
@@ -165,7 +178,7 @@ func legacyQuotaObservation(kind ProviderKind, record CooldownStateRecord) (Quot
 		}
 		return obs, true
 	case ProviderDevin:
-		obs, ok := devinLegacySignals(record.legacySignals, observedAt)
+		obs, ok := devinLegacySignals(record.Quota.Signals, observedAt)
 		if !ok {
 			return QuotaObservation{}, false
 		}

@@ -75,7 +75,7 @@ func legacyAntigravityReasoningReplayItemsFromRequest(payload []byte) [][]byte {
 	return items
 }
 
-func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas map[string]any) [][]byte {
+func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) [][]byte {
 	filtered := make([][]byte, 0, len(items))
 	for _, item := range items {
 		itemResult := ojson.ParseBytes(item)
@@ -126,7 +126,7 @@ func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []
 	return filtered
 }
 
-func legacyApplyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func legacyApplyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	updated := payload
 	changed := false
 	for _, item := range items {
@@ -586,7 +586,7 @@ func TestApplyAntigravityReasoningReplayItemsSegmentsLateStructuralFallback(t *t
 	if errSet != nil {
 		t.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"lookup": {clientName: "lookup", schema: map[string]any{"type": "object"}}}
 
 	if _, _, handled := applyAntigravityReplayItemsBatch(
 		newAntigravityReplayRequestIndex(payload), payload, items, toolSchemas,
@@ -976,7 +976,7 @@ func BenchmarkApplyAntigravityReasoningReplayItemsLargeSegmentedFallback(b *test
 	if errSet != nil {
 		b.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"lookup": {clientName: "lookup", schema: map[string]any{"type": "object"}}}
 	if _, changed := applyAntigravityReasoningReplayItems(payload, items, toolSchemas); !changed {
 		b.Fatal("benchmark payload applies nothing")
 	}
@@ -1009,7 +1009,7 @@ func TestApplyAntigravityReasoningReplayItems_PreservesContextHashRejectionLoggi
 	item2 := []byte(fmt.Sprintf(`{"type":"function_call_part","call_id":%q,"name":%q,"args":%s,"thoughtSignature":"sig-2"}`, nativeID2, name2, args2))
 	item3 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-3","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{"search": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"search": {clientName: "search", schema: map[string]any{"type": "object"}}}
 	updated, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2, item3}, toolSchemas)
 	if !changed {
 		t.Fatal("expected item2 to apply and change payload")
@@ -1054,9 +1054,9 @@ func TestApplyAntigravityReasoningReplayItems_MultiPartContextHashRejectionLoggi
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(`{"type":"function_call_part","call_id":"call-2","name":"read","args":{"path":"a.txt"},"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{
-		"exec": map[string]any{"type": "object"},
-		"read": map[string]any{"type": "object"},
+	toolSchemas := antigravityReplayToolSchemas{
+		"exec": {clientName: "exec", schema: map[string]any{"type": "object"}},
+		"read": {clientName: "read", schema: map[string]any{"type": "object"}},
 	}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, toolSchemas)
 	if changed {
@@ -1104,7 +1104,7 @@ func TestApplyAntigravityReasoningReplayItems_SameToolMultiPartContextHashReject
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(`{"type":"function_call_part","call_id":"call-2","name":"exec","args":{"cmd":"pwd"},"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{"exec": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"exec": {clientName: "exec", schema: map[string]any{"type": "object"}}}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, toolSchemas)
 	if changed {
 		t.Fatal("expected payload not to change")
@@ -1147,8 +1147,8 @@ func TestApplyAntigravityReasoningReplayItems_SameToolDifferentOpaqueIDTypesRema
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(fmt.Sprintf(`{"type":"function_call_part","call_id":%q,"name":%q,"args":%s,"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`, nativeID, name, args))
 
-	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, map[string]any{
-		"exec": map[string]any{"type": "object"},
+	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, antigravityReplayToolSchemas{
+		"exec": {clientName: "exec", schema: map[string]any{"type": "object"}},
 	})
 
 	entries := make([]string, 0, 2)
@@ -1182,7 +1182,7 @@ func TestApplyAntigravityReasoningReplayItems_SingleContextHashRejectionLogs(t *
 
 	item := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 
-	toolSchemas := map[string]any{"exec": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"exec": {clientName: "exec", schema: map[string]any{"type": "object"}}}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, toolSchemas)
 	if changed {
 		t.Fatal("expected payload to remain unchanged on rejection")
@@ -1220,9 +1220,9 @@ func TestApplyAntigravityReasoningReplayItems_ContextHashRejectionSkipsBatchRetr
 
 	applied := []byte(`{"type":"function_call_part","call_id":"call-ok","name":"exec","args":{"cmd":"pwd"},"thoughtSignature":"sig-ok"}`)
 	rejected := []byte(`{"type":"function_call_part","call_id":"call-1","name":"tool_call","args":{"id":"web_search"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
-	toolSchemas := map[string]any{
-		"exec":      map[string]any{"type": "object"},
-		"tool_call": map[string]any{"type": "object"},
+	toolSchemas := antigravityReplayToolSchemas{
+		"exec":      {clientName: "exec", schema: map[string]any{"type": "object"}},
+		"tool_call": {clientName: "tool_call", schema: map[string]any{"type": "object"}},
 	}
 	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{applied, rejected}, toolSchemas)
 
@@ -1240,4 +1240,283 @@ func TestApplyAntigravityReasoningReplayItems_ContextHashRejectionSkipsBatchRetr
 	if detailCount != 1 {
 		t.Fatalf("expected exactly 1 rejection log, got %d", detailCount)
 	}
+}
+
+func TestAntigravityReplayRequestIndexPendingModelContentIndex(t *testing.T) {
+	tests := []struct {
+		name              string
+		payload           string
+		wantContentIndex  int
+		wantBasePartIndex int
+	}{
+		{
+			name: "trailing model part with null functionResponse appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","functionResponse":null}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model part with null snake_case function_response appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","function_response":null}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model part with non-object functionResponse appends to last model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"text":"partial","functionResponse":"invalid"}]}
+			]}}`,
+			wantContentIndex:  1,
+			wantBasePartIndex: 1,
+		},
+		{
+			name: "trailing model turn with camelCase functionResponse starts new model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"functionResponse":{"id":"call-1","name":"lookup","response":{"result":"ok"}}}]}
+			]}}`,
+			wantContentIndex:  2,
+			wantBasePartIndex: 0,
+		},
+		{
+			name: "trailing model turn with snake_case function_response starts new model turn",
+			payload: `{"request":{"contents":[
+				{"role":"user","parts":[{"text":"hi"}]},
+				{"role":"model","parts":[{"function_response":{"id":"call-1","name":"lookup","response":{"result":"ok"}}}]}
+			]}}`,
+			wantContentIndex:  2,
+			wantBasePartIndex: 0,
+		},
+	}
+
+	scope := antigravityReasoningReplayScope{modelName: "gemini-test", sessionKey: "session:pending-index"}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.payload)
+			index := newAntigravityReplayRequestIndex(raw)
+			gotContentIndex, gotBasePartIndex := index.pendingModelContentIndex()
+			if gotContentIndex != tc.wantContentIndex || gotBasePartIndex != tc.wantBasePartIndex {
+				t.Fatalf("pendingModelContentIndex() = (%d, %d), want (%d, %d)", gotContentIndex, gotBasePartIndex, tc.wantContentIndex, tc.wantBasePartIndex)
+			}
+
+			acc := newAntigravityReasoningReplayAccumulator(scope, raw)
+			if acc == nil {
+				t.Fatal("accumulator is nil")
+			}
+			if acc.contentIndex != tc.wantContentIndex || acc.nextPartIndex != tc.wantBasePartIndex {
+				t.Fatalf("accumulator (contentIndex, nextPartIndex) = (%d, %d), want (%d, %d)", acc.contentIndex, acc.nextPartIndex, tc.wantContentIndex, tc.wantBasePartIndex)
+			}
+			if wantHash := index.contextFingerprint(tc.wantContentIndex); acc.responseContextHash != wantHash {
+				t.Fatalf("accumulator responseContextHash = %q, want %q", acc.responseContextHash, wantHash)
+			}
+		})
+	}
+}
+
+func TestAntigravityHasThoughtSignatureAt_RecognizesSnakeCase(t *testing.T) {
+	kind, hash := antigravityReplayPartFingerprint(ojson.Parse(`{"text":"answer"}`))
+	item := []byte(fmt.Sprintf(
+		`{"type":"thought_signature","contentIndex":1,"partIndex":0,"targetKind":%q,"targetHash":%q,"targetOccurrence":0,"thoughtSignature":"sig-replay"}`,
+		kind,
+		hash,
+	))
+
+	t.Run("native_snake_case_skips_filter_batch_and_sequential", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"answer","thought_signature":"sig-existing"}]}]}}`)
+		index := newAntigravityReplayRequestIndex(payload)
+		itemResult := ojson.ParseBytes(item)
+
+		if !index.hasThoughtSignatureAt(itemResult) {
+			t.Fatal("expected hasThoughtSignatureAt to recognize snake_case thought_signature")
+		}
+		if filtered := filterAntigravityReasoningReplayItemsForRequestWithIndex(index, [][]byte{item}, nil); len(filtered) != 0 {
+			t.Fatalf("expected item to be filtered out, got %d items", len(filtered))
+		}
+
+		gotBatch, changedBatch := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, nil)
+		if changedBatch {
+			t.Fatalf("expected batch replay to leave snake_case thought_signature untouched, got %s", gotBatch)
+		}
+		if ojson.GetBytes(gotBatch, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("unexpected duplicate camelCase thoughtSignature injected by batch replay: %s", gotBatch)
+		}
+
+		gotSeq, changedSeq := insertAntigravityReasoningReplayItemsWithSchemas(index, payload, [][]byte{item}, nil)
+		if changedSeq {
+			t.Fatalf("expected sequential replay to leave snake_case thought_signature untouched, got %s", gotSeq)
+		}
+		if ojson.GetBytes(gotSeq, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("unexpected duplicate camelCase thoughtSignature injected by sequential replay: %s", gotSeq)
+		}
+	})
+
+	t.Run("bypass_sentinel_in_snake_case_is_not_native", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"answer","thought_signature":"skip_thought_signature_validator"}]}]}}`)
+		index := newAntigravityReplayRequestIndex(payload)
+		if index.hasThoughtSignatureAt(ojson.ParseBytes(item)) {
+			t.Fatal("expected skip_thought_signature_validator in thought_signature not to count as native signature")
+		}
+
+		gotBatch, changedBatch := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, nil)
+		if !changedBatch {
+			t.Fatal("expected batch replay to replace snake_case bypass sentinel")
+		}
+		pBatch := ojson.GetBytes(gotBatch, "request.contents.1.parts.0")
+		if pBatch.Get("thoughtSignature").String() != "sig-replay" || pBatch.Get("thought_signature").Exists() {
+			t.Fatalf("expected canonical thoughtSignature without stale thought_signature in batch replay, got %s", pBatch.Raw)
+		}
+
+		gotSeq, changedSeq := insertAntigravityReasoningReplayItemsWithSchemas(index, payload, [][]byte{item}, nil)
+		if !changedSeq {
+			t.Fatal("expected sequential replay to replace snake_case bypass sentinel")
+		}
+		pSeq := ojson.GetBytes(gotSeq, "request.contents.1.parts.0")
+		if pSeq.Get("thoughtSignature").String() != "sig-replay" || pSeq.Get("thought_signature").Exists() {
+			t.Fatalf("expected canonical thoughtSignature without stale thought_signature in sequential replay, got %s", pSeq.Raw)
+		}
+	})
+}
+
+func TestAntigravityReplayPartFingerprint_NullAndSnakeCaseToolKeys(t *testing.T) {
+	wantTextKind, wantTextHash := antigravityReplayPartFingerprint(ojson.Parse(`{"text":"hello"}`))
+	if wantTextKind != "text" || wantTextHash == "" {
+		t.Fatalf("expected baseline text fingerprint, got (%q, %q)", wantTextKind, wantTextHash)
+	}
+	wantThoughtKind, wantThoughtHash := antigravityReplayPartFingerprint(ojson.Parse(`{"thought":true,"text":"plan"}`))
+	if wantThoughtKind != "thought" || wantThoughtHash == "" {
+		t.Fatalf("expected baseline thought fingerprint, got (%q, %q)", wantThoughtKind, wantThoughtHash)
+	}
+
+	nullCases := []struct {
+		name     string
+		raw      string
+		wantKind string
+		wantHash string
+	}{
+		{name: "text_with_null_functionCall", raw: `{"text":"hello","functionCall":null}`, wantKind: wantTextKind, wantHash: wantTextHash},
+		{name: "text_with_null_function_call", raw: `{"text":"hello","function_call":null}`, wantKind: wantTextKind, wantHash: wantTextHash},
+		{name: "text_with_null_functionResponse", raw: `{"text":"hello","functionResponse":null}`, wantKind: wantTextKind, wantHash: wantTextHash},
+		{name: "text_with_null_function_response", raw: `{"text":"hello","function_response":null}`, wantKind: wantTextKind, wantHash: wantTextHash},
+		{name: "thought_with_null_tool_keys", raw: `{"thought":true,"text":"plan","functionCall":null,"functionResponse":null}`, wantKind: wantThoughtKind, wantHash: wantThoughtHash},
+	}
+	for _, tc := range nullCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKind, gotHash := antigravityReplayPartFingerprint(ojson.Parse(tc.raw))
+			if gotKind != tc.wantKind || gotHash != tc.wantHash {
+				t.Fatalf("antigravityReplayPartFingerprint(%s) = (%q, %q), want (%q, %q)", tc.raw, gotKind, gotHash, tc.wantKind, tc.wantHash)
+			}
+		})
+	}
+
+	toolCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "camel_functionCall_object", raw: `{"functionCall":{"name":"read","args":{}},"text":"ignored"}`},
+		{name: "snake_function_call_object", raw: `{"function_call":{"name":"read","args":{}},"text":"ignored"}`},
+		{name: "camel_functionResponse_object", raw: `{"functionResponse":{"name":"read","response":{}},"text":"ignored"}`},
+		{name: "snake_function_response_object", raw: `{"function_response":{"name":"read","response":{}},"text":"ignored"}`},
+	}
+	for _, tc := range toolCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKind, gotHash := antigravityReplayPartFingerprint(ojson.Parse(tc.raw))
+			if gotKind != "" || gotHash != "" {
+				t.Fatalf("expected empty fingerprint for tool part %s, got (%q, %q)", tc.raw, gotKind, gotHash)
+			}
+		})
+	}
+
+	t.Run("replay_injects_signature_onto_text_part_with_null_functionCall", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"hello","functionCall":null}]}]}}`)
+		item := []byte(fmt.Sprintf(
+			`{"type":"thought_signature","contentIndex":1,"partIndex":0,"targetKind":%q,"targetHash":%q,"targetOccurrence":0,"thoughtSignature":"sig-replay"}`,
+			wantTextKind,
+			wantTextHash,
+		))
+		got, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, nil)
+		if !changed {
+			t.Fatal("expected replay to inject thoughtSignature onto text part with null functionCall")
+		}
+		if gotSig := ojson.GetBytes(got, "request.contents.1.parts.0.thoughtSignature").String(); gotSig != "sig-replay" {
+			t.Fatalf("replayed thoughtSignature = %q, want %q (payload=%s)", gotSig, "sig-replay", got)
+		}
+	})
+
+	t.Run("capture_from_request_and_response_with_null_functionCall_replays_signature", func(t *testing.T) {
+		signedReq := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"hello","functionCall":null,"thoughtSignature":"sig-from-req"}]}]}}`)
+		reqItems := antigravityReasoningReplayItemsFromRequest(signedReq)
+		if len(reqItems) != 1 || ojson.GetBytes(reqItems[0], "type").String() != "thought_signature" {
+			t.Fatalf("expected 1 thought_signature item from request capture, got %d (%q)", len(reqItems), reqItems)
+		}
+
+		unsignedReq := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"hello","functionCall":null}]}]}}`)
+		gotFromReq, changedFromReq := applyAntigravityReasoningReplayItems(unsignedReq, reqItems, nil)
+		if !changedFromReq || ojson.GetBytes(gotFromReq, "request.contents.1.parts.0.thoughtSignature").String() != "sig-from-req" {
+			t.Fatalf("expected request-captured signature to replay onto null functionCall text part, changed=%v payload=%s", changedFromReq, gotFromReq)
+		}
+
+		turn1Req := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]}]}}`)
+		scope := antigravityReasoningReplayScope{modelName: "gemini-3.6-flash-high", sessionKey: "session:null-fc-observe"}
+		acc := newAntigravityReasoningReplayAccumulator(scope, turn1Req)
+		acc.ObserveSSELine([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello","functionCall":null,"thoughtSignature":"sig-from-sse"}]},"finishReason":"STOP"}]}}`))
+		respItems := acc.items
+		if len(respItems) != 1 || ojson.GetBytes(respItems[0], "type").String() != "thought_signature" {
+			t.Fatalf("expected 1 thought_signature item from response capture, got %d (%q)", len(respItems), respItems)
+		}
+		gotFromResp, changedFromResp := applyAntigravityReasoningReplayItems(unsignedReq, respItems, nil)
+		if !changedFromResp || ojson.GetBytes(gotFromResp, "request.contents.1.parts.0.thoughtSignature").String() != "sig-from-sse" {
+			t.Fatalf("expected response-captured signature to replay onto null functionCall text part, changed=%v payload=%s", changedFromResp, gotFromResp)
+		}
+	})
+
+	t.Run("continuation_counts_existing_null_functionCall_text_part_occurrence", func(t *testing.T) {
+		contReq := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"hello","functionCall":null}]}]}}`)
+		scope := antigravityReasoningReplayScope{modelName: "gemini-3.6-flash-high", sessionKey: "session:null-fc-cont"}
+		acc := newAntigravityReasoningReplayAccumulator(scope, contReq)
+		acc.ObserveSSELine([]byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello","thoughtSignature":"sig-second"}]},"finishReason":"STOP"}]}}`))
+		if len(acc.items) != 1 {
+			t.Fatalf("expected 1 captured continuation item, got %d (%q)", len(acc.items), acc.items)
+		}
+		if occ := ojson.GetBytes(acc.items[0], "targetOccurrence").Int(); occ != 1 {
+			t.Fatalf("continuation targetOccurrence = %d, want 1 (item=%s)", occ, acc.items[0])
+		}
+
+		replayReq := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"hello","functionCall":null},{"text":"hello"}]}]}}`)
+		got, changed := applyAntigravityReasoningReplayItems(replayReq, acc.items, nil)
+		if !changed {
+			t.Fatalf("expected continuation signature to replay onto second part, payload=%s", got)
+		}
+		if ojson.GetBytes(got, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("unexpected signature attached to first part instead of continuation part: %s", got)
+		}
+		if gotSig := ojson.GetBytes(got, "request.contents.1.parts.1.thoughtSignature").String(); gotSig != "sig-second" {
+			t.Fatalf("second part thoughtSignature = %q, want %q (payload=%s)", gotSig, "sig-second", got)
+		}
+	})
+
+	t.Run("snake_case_tool_object_signature_does_not_leak_to_preceding_text_part", func(t *testing.T) {
+		payloadFC := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"intro"},{"function_call":{"name":"read","args":{"path":"a.go"}},"text":"ignored","thoughtSignature":"sig-fc"}]}]}}`)
+		itemsFC := antigravityReasoningReplayItemsFromRequest(payloadFC)
+		for _, item := range itemsFC {
+			if ojson.GetBytes(item, "type").String() == "thought_signature" {
+				t.Fatalf("snake_case function_call signature leaked as thought_signature item onto preceding text: %s", item)
+			}
+		}
+		if len(itemsFC) != 1 || ojson.GetBytes(itemsFC[0], "type").String() != "function_call_part" || ojson.GetBytes(itemsFC[0], "thoughtSignature").String() != "sig-fc" {
+			t.Fatalf("expected 1 function_call_part item with sig-fc, got %d (%q)", len(itemsFC), itemsFC)
+		}
+
+		payloadFR := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"prompt"}]},{"role":"model","parts":[{"text":"intro"},{"function_response":{"name":"read","response":{"ok":true}},"text":"ignored","thoughtSignature":"sig-fr"}]}]}}`)
+		itemsFR := antigravityReasoningReplayItemsFromRequest(payloadFR)
+		if len(itemsFR) != 0 {
+			t.Fatalf("snake_case function_response signature leaked onto preceding text: %q", itemsFR)
+		}
+	})
 }

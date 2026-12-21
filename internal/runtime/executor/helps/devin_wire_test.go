@@ -1069,3 +1069,73 @@ func TestBuildDevinGetChatMessageRequest_ObfuscatesEmbeddedExecDescriptions(t *t
 		}
 	}
 }
+
+func TestSanitizeDevinSystemPrompt_PreservesGenericSecurityPolicyForNonClaudeCode(t *testing.T) {
+	t.Run("non-Claude-Code prompt preserved verbatim", func(t *testing.T) {
+		rawPrompt := strings.Join([]string{
+			"You are DeepSeek Harness.",
+			"Assist with defensive security tasks only; authorized security testing is allowed.",
+			"Refuse destructive techniques, DoS attacks, and unauthorized intrusion.",
+			"Always read a file before editing it.",
+			"Finish by running the test suite.",
+		}, "\n")
+
+		got := SanitizeDevinSystemPrompt(rawPrompt, nil)
+		if got != rawPrompt {
+			t.Fatalf("SanitizeDevinSystemPrompt() = %q, want %q", got, rawPrompt)
+		}
+	})
+
+	t.Run("CLI description line dropped without stripping generic security policy", func(t *testing.T) {
+		rawPrompt := strings.Join([]string{
+			"You are DeepSeek Harness.",
+			"Assist with defensive security tasks only; authorized security testing is allowed.",
+			"Always read a file before editing it.",
+			"Claude Code is available as a CLI tool.",
+			"Finish by running the test suite.",
+		}, "\n")
+		want := strings.Join([]string{
+			"You are DeepSeek Harness.",
+			"Assist with defensive security tasks only; authorized security testing is allowed.",
+			"Always read a file before editing it.",
+			"Finish by running the test suite.",
+		}, "\n")
+
+		got := SanitizeDevinSystemPrompt(rawPrompt, nil)
+		if got != want {
+			t.Fatalf("SanitizeDevinSystemPrompt() = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestSanitizeDevinSystemPrompt_StripsSecurityPolicyForClaudeCodePrompts(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+	}{
+		{
+			name:   "identity line",
+			header: "You are Claude Code, Anthropic's official CLI for Claude.",
+		},
+		{
+			name:   "attribution header",
+			header: "x-anthropic-billing-header: cc_version=2.1.260;",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawPrompt := strings.Join([]string{
+				tc.header,
+				"Assist with authorized security testing only.",
+				"Refuse destructive techniques, DoS attacks.",
+				"Always read a file before editing it.",
+			}, "\n")
+			got := SanitizeDevinSystemPrompt(rawPrompt, nil)
+			want := "Always read a file before editing it."
+			if got != want {
+				t.Fatalf("SanitizeDevinSystemPrompt() = %q, want %q", got, want)
+			}
+		})
+	}
+}

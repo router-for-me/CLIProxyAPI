@@ -185,7 +185,7 @@ func TestProviderWithoutPassiveQuotaHeadersProducesNoObservation(t *testing.T) {
 		"X-Codex-Primary-Used-Percent":               []string{"50"},
 	}
 	for _, provider := range []string{"kimi", "grok", "antigravity", "gemini", "vertex", "aistudio"} {
-		if ProviderSupportsQuotaObservation(provider) {
+		if ProviderHasQuotaSnapshot(provider) {
 			t.Fatalf("provider %s unexpectedly supports quota observation", provider)
 		}
 		var snapshot QuotaSnapshot
@@ -198,19 +198,19 @@ func TestProviderWithoutPassiveQuotaHeadersProducesNoObservation(t *testing.T) {
 	}
 }
 
-func TestProviderSupportsQuotaObservation(t *testing.T) {
+func TestProviderHasQuotaSnapshot(t *testing.T) {
 	for _, provider := range []string{
 		"", "kimi", "grok", "antigravity", "gemini", "gemini-interactions",
 		"vertex", "aistudio", "openai", "openai-compatibility", "third-party-plugin",
 		" Grok ", " Gemini ",
 	} {
-		if ProviderSupportsQuotaObservation(provider) {
-			t.Fatalf("provider %q unexpectedly supports quota observation", provider)
+		if ProviderHasQuotaSnapshot(provider) {
+			t.Fatalf("provider %q unexpectedly has a quota snapshot", provider)
 		}
 	}
 	for _, provider := range []string{"codex", "claude", "devin", "xai", "CODEX", " Claude ", " Devin ", "XAI"} {
-		if !ProviderSupportsQuotaObservation(provider) {
-			t.Fatalf("provider %q unexpectedly excluded from quota observation", provider)
+		if !ProviderHasQuotaSnapshot(provider) {
+			t.Fatalf("provider %q unexpectedly has no quota snapshot", provider)
 		}
 	}
 }

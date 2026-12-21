@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -100,8 +101,9 @@ func TestClaudeExecutor_WorkloadUserAgentKeepsNativePassthrough(t *testing.T) {
 				}
 				return
 			}
-			if seenUserAgent != "claude-cli/2.1.321 (external, cli)" {
-				t.Errorf("upstream User-Agent = %q, want the cloaked %q", seenUserAgent, "claude-cli/2.1.321 (external, cli)")
+			cloaked := "claude-cli/" + helps.DefaultClaudeVersion(nil) + " (external, cli)"
+			if seenUserAgent != cloaked {
+				t.Errorf("upstream User-Agent = %q, want the cloaked %q", seenUserAgent, cloaked)
 			}
 			if !strings.HasPrefix(toolName, "mcp__") || !strings.HasSuffix(toolName, "_Agent") {
 				t.Errorf("upstream tool name = %q, want a cloaked mcp__..._Agent alias", toolName)

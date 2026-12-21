@@ -532,8 +532,15 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 
 			// Verify Manager deactivates the TOS-violating credential and persists appeal metadata.
 			const model = "gemini-3.1-pro"
+			var generateCalls atomic.Int32
+			wrappedRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "generateContent") {
+					generateCalls.Add(1)
+				}
+				return tc.transport.RoundTrip(req)
+			})
 			manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
-			manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: tc.transport})
+			manager.SetRoundTripperProvider(issue7751StaticRTProvider{rt: wrappedRT})
 			manager.RegisterExecutor(exec)
 
 			ctx := cliproxyauth.WithSkipPersist(context.Background())
@@ -578,8 +585,14 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 				Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`),
 			}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity}
-			if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
-				t.Fatalf("Execute() error = %v, want rotation to healthy credential after deactivating TOS credential", errExec)
+			// Discovery TOS_VIOLATION must stop the current request immediately without
+			// fanning out to sibling credentials while still disabling the TOS auth and
+			// persisting its appeal metadata.
+			if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec == nil {
+				t.Fatal("Execute() error = nil, want immediate TOS_VIOLATION terminal stop")
+			}
+			if got := generateCalls.Load(); got != 0 {
+				t.Fatalf("generateContent calls during TOS_VIOLATION discovery request = %d, want 0", got)
 			}
 
 			tosSnap, ok := manager.GetByID(tosID)
@@ -597,6 +610,14 @@ func TestAntigravityPrepareRequestAuth_DiscoveryTOSViolationDisablesCredentialAn
 			}
 			if gotText, _ := tosSnap.Metadata["tos_appeal_url_text"].(string); gotText != "Submit Appeal" {
 				t.Fatalf("tosSnap.Metadata[tos_appeal_url_text] = %q, want Submit Appeal persisted", gotText)
+			}
+
+			// Subsequent requests route cleanly to the remaining healthy credential.
+			if _, errNext := manager.Execute(ctx, []string{"antigravity"}, req, opts); errNext != nil {
+				t.Fatalf("subsequent Execute() error = %v, want success via healthy sibling credential", errNext)
+			}
+			if got := generateCalls.Load(); got != 1 {
+				t.Fatalf("generateContent calls after subsequent request = %d, want 1", got)
 			}
 		})
 	}
@@ -800,6 +821,7 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 	cases := []struct {
 		name            string
 		wantErrSubstr   string
+		wantCredScoped  bool
 		firstRoundReply func(req *http.Request) (*http.Response, error)
 	}{
 		{
@@ -833,8 +855,9 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 			},
 		},
 		{
-			name:          "completed onboardUser LRO error preserves reason and retries in next request-retry round",
-			wantErrSubstr: "UNAVAILABLE",
+			name:           "completed onboardUser LRO error preserves reason and retries in next request-retry round",
+			wantErrSubstr:  "UNAVAILABLE",
+			wantCredScoped: true,
 			firstRoundReply: func(req *http.Request) (*http.Response, error) {
 				switch {
 				case strings.HasSuffix(req.URL.Path, ":loadCodeAssist"):
@@ -880,11 +903,21 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if !errors.As(errDirect, &sErr) {
 					t.Fatalf("expected statusErr, got %T (%v)", errDirect, errDirect)
 				}
-				if sErr.IsCredentialScoped() {
-					t.Fatalf("IsCredentialScoped() = true, want false")
+				if sErr.IsCredentialScoped() != tc.wantCredScoped {
+					t.Fatalf("IsCredentialScoped() = %v, want %v", sErr.IsCredentialScoped(), tc.wantCredScoped)
 				}
-				if sErr.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
-					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
+				wantCode := cliproxyauth.ErrorCodeTransientTransport
+				if tc.wantCredScoped {
+					wantCode = ""
+				}
+				if sErr.ErrorCode() != wantCode {
+					t.Fatalf("ErrorCode() = %q, want %q", sErr.ErrorCode(), wantCode)
+				}
+				if tc.wantCredScoped {
+					if sErr.StatusCode() != http.StatusServiceUnavailable {
+						t.Fatalf("StatusCode() = %d, want 503", sErr.StatusCode())
+					}
+					return
 				}
 
 				// End-to-end Manager test with request-retry = 1 and a single credential:
@@ -954,8 +987,10 @@ func TestAntigravityPrepareRequestAuth_TransientDiscoveryFailuresTriggerRequestR
 				if _, errExec := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExec != nil {
 					t.Fatalf("Execute() error = %v, want second request-retry round to succeed", errExec)
 				}
-				if got := loadCalls.Load(); got != 2 {
-					t.Fatalf("loadCodeAssist calls = %d, want 2 (initial round + retry round)", got)
+				// Round 1 issues 1 loadCodeAssist (before onboardUser fails); round 2 issues
+				// Hub 2.36.0 2-pass loadCodeAssist because pass 1 omits paidTier.
+				if got := loadCalls.Load(); got != 3 {
+					t.Fatalf("loadCodeAssist calls = %d, want 3 (initial round + retry round 2-pass)", got)
 				}
 				if got := generateCalls.Load(); got != 1 {
 					t.Fatalf("generateContent calls = %d, want 1", got)

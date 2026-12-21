@@ -459,3 +459,41 @@ func TestSessionAffinityMessageHashTurn2AliasesRebindAndResultLifecycle(t *testi
 		t.Fatalf("neverSelector turn 2 Pick() with disabled bound auth = (%v, %v), want (nil, error refusing failover)", picked, errPick)
 	}
 }
+
+func TestReadonlyBindingLookupUsesAliasesAndRejectsPending(t *testing.T) {
+	const provider, model = "antigravity", "model"
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Minute})
+	t.Cleanup(selector.Stop)
+	selector.cache.Set("antigravity::session:cascade::model", "bound-auth")
+	opts := cliproxyexecutor.Options{
+		Headers:         http.Header{"X-Http-Session-Id": {"session-header"}},
+		OriginalRequest: []byte(`{"labels":{"cascade_id":"cascade","parent_cascade_id":"parent"}}`),
+		Metadata:        make(map[string]any),
+	}
+	for _, lookup := range []func([]string, string, cliproxyexecutor.Options) (string, bool){selector.boundAuthForRequest, selector.peekBoundAuthForRequest} {
+		if id, found := lookup([]string{provider}, model, opts); !found || id != "bound-auth" {
+			t.Fatalf("lookup = (%q, %v), want the existing cascade alias binding", id, found)
+		}
+	}
+	selector.cache.Set("antigravity::agy:session-header::model", "home-pending")
+	if id, found := selector.boundAuthForRequest([]string{provider}, model, opts); found || id != "" {
+		t.Fatalf("lookup returned an unresolved binding: (%q, %v)", id, found)
+	}
+	if len(opts.Metadata) != 0 {
+		t.Fatalf("read-only lookup mutated metadata: %v", opts.Metadata)
+	}
+}
+
+func TestReadonlyBindingLookupHonorsSubagentAffinity(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Minute, SubagentAffinity: &enabled})
+		t.Cleanup(selector.Stop)
+		selector.cache.Set("antigravity::session:parent::model", "parent-auth")
+		opts := cliproxyexecutor.Options{
+			OriginalRequest: []byte(`{"labels":{"cascade_id":"child","parent_cascade_id":"parent"}}`),
+		}
+		if id, found := selector.peekBoundAuthForRequest([]string{"antigravity"}, "model", opts); found != enabled || (found && id != "parent-auth") {
+			t.Fatalf("subagent affinity=%v: lookup = (%q, %v)", enabled, id, found)
+		}
+	}
+}

@@ -59,10 +59,10 @@ func agentFields(sampleKeys string, children ...agentFieldGroup) map[string]agen
 // Only the first argument of each row specifies wire order. Child modes also
 // recognize alternate spellings and extensions, but never give them a rank.
 var antigravityAgentFields = [...]map[string]agentFieldOrder{
-	agentEnvelope: agentFields("project requestId request model userAgent requestType",
+	agentEnvelope: agentFields("project requestId request model userAgent requestType userPromptId enabledCreditTypes",
 		agentFieldGroup{"request", agentRequest},
 	),
-	agentRequest: agentFields("contents systemInstruction tools labels generationConfig sessionId",
+	agentRequest: agentFields("contents systemInstruction tools labels generationConfig sessionId toolConfig safetySettings continuationToken",
 		agentFieldGroup{"contents systemInstruction system_instruction", agentContent},
 		agentFieldGroup{"tools", agentTool},
 		agentFieldGroup{"labels", agentLabels},
@@ -82,12 +82,12 @@ var antigravityAgentFields = [...]map[string]agentFieldOrder{
 	agentDeclaration: agentFields("name description parameters",
 		agentFieldGroup{"parameters parametersJsonSchema parameters_json_schema response responseJsonSchema response_json_schema", agentSchema},
 	),
-	agentLabels: agentFields("cascade_id last_step_index model_enum request_id root_cascade_id trajectory_id used_claude used_claude_conservative used_non_gemini_model"),
+	agentLabels: agentFields("cascade_id last_execution_id last_step_index model_enum parent_cascade_id prompt_cache_keep_alive request_id root_cascade_id siloed subagent_type trajectory_id trajectory_source used_claude used_claude_conservative used_non_gemini_model"),
 	agentGeneration: agentFields("maxOutputTokens thinkingConfig",
 		agentFieldGroup{"thinkingConfig thinking_config", agentThinking},
 		agentFieldGroup{"responseSchema response_schema responseJsonSchema response_json_schema", agentSchema},
 	),
-	agentThinking: agentFields("includeThoughts thinkingLevel"),
+	agentThinking: agentFields("includeThoughts thinkingLevel thinkingBudget"),
 	agentSchema: agentFields("type description properties required items enum minLength minimum minItems",
 		agentFieldGroup{"items additionalProperties additionalItems propertyNames contains prefixItems anyOf oneOf allOf not if then else unevaluatedItems unevaluatedProperties", agentSchema},
 		agentFieldGroup{"properties", agentSchemaProperties},

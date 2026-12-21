@@ -3,13 +3,20 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -20,18 +27,57 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	defaultSchedulerReloadWaitTimeout         = 10 * time.Second
+	defaultSessionBindingOutcomeTimeout       = 5 * time.Second
+	maxConcurrentSessionBindingOutcomes       = 16
+	defaultSessionBindingRestoreLookupTimeout = 500 * time.Millisecond
+	defaultSessionBindingRestoreNotifyTimeout = 5 * time.Second
+	maxPendingSessionBindingRestoreEvents     = 256
+)
+
+// globalRuntimeGeneration provides strictly monotonic positive generation numbers
+// within the process across all Host instances. Seeding from a 40-bit random base
+// lowers collision risk across restarts while staying well below IEEE-754
+// Number.MAX_SAFE_INTEGER (2^53 - 1) for browser/JS control planes.
+var globalRuntimeGeneration atomic.Uint64
+
+func init() {
+	var buf [8]byte
+	if _, errRand := rand.Read(buf[:]); errRand == nil {
+		seed := binary.BigEndian.Uint64(buf[:]) & ((uint64(1) << 40) - 1)
+		globalRuntimeGeneration.Store(seed)
+		return
+	}
+	globalRuntimeGeneration.Store(uint64(time.Now().UnixMilli()) & ((uint64(1) << 40) - 1))
+}
+
+func nextPluginRuntimeGeneration() uint64 {
+	return globalRuntimeGeneration.Add(1)
+}
+
+type schedulerReloadState struct {
+	reloading  bool
+	generation uint64
+	done       chan struct{}
+}
+
 type loadedPlugin struct {
-	id               string
-	path             string
-	version          string
-	name             string
-	configYAML       []byte
-	plugin           pluginapi.Plugin
-	registered       bool
-	needsRecovery    bool
-	homeSuspended    bool // Protected by Host.mu.
-	client           pluginClient
-	callbackInstance *hostCallbackInstance
+	id                string
+	path              string
+	version           string
+	name              string
+	priority          int
+	runtimeGeneration uint64
+	configGeneration  uint64
+	artifactSHA256    string
+	configYAML        []byte
+	plugin            pluginapi.Plugin
+	registered        bool
+	needsRecovery     bool
+	homeSuspended     bool // Protected by Host.mu.
+	client            pluginClient
+	callbackInstance  *hostCallbackInstance
 }
 
 type modelExecutor interface {
@@ -63,84 +109,115 @@ type pluginLoadResult struct {
 }
 
 type Host struct {
-	applyMu                    chan struct{}
-	mu                         sync.Mutex
-	loader                     pluginLoader
-	loaded                     map[string]*loadedPlugin
-	retired                    map[string][]*loadedPlugin
-	loading                    map[string]*pluginLoadRequest
-	fused                      map[string]string
-	pluginFileVersions         map[string]string
-	activePluginVersions       map[string]string
-	activePluginPaths          map[string]string
-	cleanupFilesPending        bool
-	runtimeConfig              *config.Config
-	authManager                *coreauth.Manager
-	modelExecutor              modelExecutor
-	modelClientIDs             map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
-	executorModelClientIDs     map[string]struct{}
-	modelProviders             map[string]string
-	modelProviderSets          map[string][]string
-	authCredentialProviders    map[string]map[string]string
-	modelRegistrations         map[string]pluginModelRegistration
-	pluginModelRegistrations   map[string][]pluginModelRegistration
-	providerModels             map[string][]*registryModelInfo
-	staticAppendProviderModels map[string][]*registryModelInfo
-	executorProviders          map[string]struct{}
-	accessProviderKeys         map[string]struct{}
-	commandLineFlags           map[string]commandLineFlagRecord
-	commandLineHits            map[string]struct{}
-	managementRoutes           map[string]managementRouteRecord
-	resourceRoutes             map[string]resourceRouteRecord
-	streams                    *streamBridge
-	httpStreams                *hostHTTPStreamBridge
-	httpOperations             *hostHTTPOperationBridge
-	modelStreams               *modelStreamBridge
-	callbackContexts           *callbackContextRegistry
-	usageStates                map[string]*pluginUsageState
-	maxPendingUsageRecords     int
-	snapshot                   atomic.Value
+	applyMu                            chan struct{}
+	mu                                 sync.Mutex
+	loader                             pluginLoader
+	loaded                             map[string]*loadedPlugin
+	retired                            map[string][]*loadedPlugin
+	loading                            map[string]*pluginLoadRequest
+	fused                              map[string]string
+	pluginFileVersions                 map[string]string
+	activePluginVersions               map[string]string
+	activePluginPaths                  map[string]string
+	cleanupFilesPending                bool
+	runtimeConfig                      *config.Config
+	authManager                        *coreauth.Manager
+	modelExecutor                      modelExecutor
+	modelClientIDs                     map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
+	executorModelClientIDs             map[string]struct{}
+	modelProviders                     map[string]string
+	modelProviderSets                  map[string][]string
+	authCredentialProviders            map[string]map[string]string
+	modelRegistrations                 map[string]pluginModelRegistration
+	pluginModelRegistrations           map[string][]pluginModelRegistration
+	providerModels                     map[string][]*registryModelInfo
+	staticAppendProviderModels         map[string][]*registryModelInfo
+	executorProviders                  map[string]struct{}
+	accessProviderKeys                 map[string]struct{}
+	commandLineFlags                   map[string]commandLineFlagRecord
+	commandLineHits                    map[string]struct{}
+	managementRoutes                   map[string]managementRouteRecord
+	reservedManagementRoutes           map[string]struct{}
+	resourceRoutes                     map[string]resourceRouteRecord
+	managementRebuildSeq               uint64
+	streams                            *streamBridge
+	httpStreams                        *hostHTTPStreamBridge
+	httpOperations                     *hostHTTPOperationBridge
+	modelStreams                       *modelStreamBridge
+	callbackContexts                   *callbackContextRegistry
+	usageStates                        map[string]*pluginUsageState
+	schedulerReloads                   map[string]*schedulerReloadState
+	schedulerReloadWaitTimeout         time.Duration
+	sessionBindingOutcomeSem           chan struct{}
+	sessionBindingOutcomeTimeout       time.Duration
+	sessionBindingOutcomeCtx           context.Context
+	sessionBindingOutcomeCancel        context.CancelFunc
+	sessionBindingRestoreLookupTimeout time.Duration
+	sessionBindingRestoreNotifyTimeout time.Duration
+	sessionBindingRestoreCtx           context.Context
+	sessionBindingRestoreCancel        context.CancelFunc
+	sessionBindingRestoreDraining      bool
+	sessionBindingRestoreStates        map[string]*pluginSessionBindingRestoreState
+	sessionBindingRestoreSeq           atomic.Uint64
+	maxPendingUsageRecords             int
+	snapshot                           atomic.Value
 	// loadCleanupDoneHook, set by tests, runs after a late load cleanup dropped its load token.
 	loadCleanupDoneHook func()
 	// usageDrainWaitHook, set by tests, runs when beginUsageReplacement waits for admitted usage calls to drain.
 	usageDrainWaitHook func(pluginID string)
 	// usageBackpressureWaitHook, set by tests, runs when dispatchPluginUsageRecord blocks on a full pending queue.
 	usageBackpressureWaitHook func(pluginID string)
+	// schedulerReloadWaitHook, set by tests, runs when PickAuth waits for an in-progress plugin reload.
+	schedulerReloadWaitHook func(pluginID string)
 }
 
 func New() *Host {
+	outcomeCtx, outcomeCancel := context.WithCancel(context.Background())
+	restoreCtx, restoreCancel := context.WithCancel(context.Background())
 	h := &Host{
-		applyMu:                    make(chan struct{}, 1),
-		loader:                     defaultPluginLoader(),
-		loaded:                     make(map[string]*loadedPlugin),
-		retired:                    make(map[string][]*loadedPlugin),
-		loading:                    make(map[string]*pluginLoadRequest),
-		fused:                      make(map[string]string),
-		pluginFileVersions:         make(map[string]string),
-		activePluginVersions:       make(map[string]string),
-		activePluginPaths:          make(map[string]string),
-		cleanupFilesPending:        true,
-		modelClientIDs:             make(map[string]struct{}),
-		executorModelClientIDs:     make(map[string]struct{}),
-		modelProviders:             make(map[string]string),
-		modelProviderSets:          make(map[string][]string),
-		authCredentialProviders:    make(map[string]map[string]string),
-		modelRegistrations:         make(map[string]pluginModelRegistration),
-		pluginModelRegistrations:   make(map[string][]pluginModelRegistration),
-		providerModels:             make(map[string][]*registryModelInfo),
-		staticAppendProviderModels: make(map[string][]*registryModelInfo),
-		executorProviders:          make(map[string]struct{}),
-		accessProviderKeys:         make(map[string]struct{}),
-		commandLineFlags:           make(map[string]commandLineFlagRecord),
-		commandLineHits:            make(map[string]struct{}),
-		managementRoutes:           make(map[string]managementRouteRecord),
-		resourceRoutes:             make(map[string]resourceRouteRecord),
-		streams:                    newStreamBridge(),
-		httpStreams:                newHostHTTPStreamBridge(),
-		httpOperations:             newHostHTTPOperationBridge(),
-		modelStreams:               newModelStreamBridge(),
-		callbackContexts:           newCallbackContextRegistry(),
-		usageStates:                make(map[string]*pluginUsageState),
+		applyMu:                            make(chan struct{}, 1),
+		loader:                             defaultPluginLoader(),
+		loaded:                             make(map[string]*loadedPlugin),
+		retired:                            make(map[string][]*loadedPlugin),
+		loading:                            make(map[string]*pluginLoadRequest),
+		fused:                              make(map[string]string),
+		pluginFileVersions:                 make(map[string]string),
+		activePluginVersions:               make(map[string]string),
+		activePluginPaths:                  make(map[string]string),
+		cleanupFilesPending:                true,
+		modelClientIDs:                     make(map[string]struct{}),
+		executorModelClientIDs:             make(map[string]struct{}),
+		modelProviders:                     make(map[string]string),
+		modelProviderSets:                  make(map[string][]string),
+		authCredentialProviders:            make(map[string]map[string]string),
+		modelRegistrations:                 make(map[string]pluginModelRegistration),
+		pluginModelRegistrations:           make(map[string][]pluginModelRegistration),
+		providerModels:                     make(map[string][]*registryModelInfo),
+		staticAppendProviderModels:         make(map[string][]*registryModelInfo),
+		executorProviders:                  make(map[string]struct{}),
+		accessProviderKeys:                 make(map[string]struct{}),
+		commandLineFlags:                   make(map[string]commandLineFlagRecord),
+		commandLineHits:                    make(map[string]struct{}),
+		managementRoutes:                   make(map[string]managementRouteRecord),
+		reservedManagementRoutes:           make(map[string]struct{}),
+		resourceRoutes:                     make(map[string]resourceRouteRecord),
+		streams:                            newStreamBridge(),
+		httpStreams:                        newHostHTTPStreamBridge(),
+		httpOperations:                     newHostHTTPOperationBridge(),
+		modelStreams:                       newModelStreamBridge(),
+		callbackContexts:                   newCallbackContextRegistry(),
+		usageStates:                        make(map[string]*pluginUsageState),
+		schedulerReloads:                   make(map[string]*schedulerReloadState),
+		schedulerReloadWaitTimeout:         defaultSchedulerReloadWaitTimeout,
+		sessionBindingOutcomeSem:           make(chan struct{}, maxConcurrentSessionBindingOutcomes),
+		sessionBindingOutcomeTimeout:       defaultSessionBindingOutcomeTimeout,
+		sessionBindingOutcomeCtx:           outcomeCtx,
+		sessionBindingOutcomeCancel:        outcomeCancel,
+		sessionBindingRestoreLookupTimeout: defaultSessionBindingRestoreLookupTimeout,
+		sessionBindingRestoreNotifyTimeout: defaultSessionBindingRestoreNotifyTimeout,
+		sessionBindingRestoreCtx:           restoreCtx,
+		sessionBindingRestoreCancel:        restoreCancel,
+		sessionBindingRestoreStates:        make(map[string]*pluginSessionBindingRestoreState),
 	}
 	h.snapshot.Store(emptySnapshot())
 	return h
@@ -245,6 +322,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if !rc.Enabled {
 		h.detachUnselectedPlugins(ctx, nil)
 		h.mu.Lock()
+		h.managementRebuildSeq++
 		h.managementRoutes = make(map[string]managementRouteRecord)
 		h.resourceRoutes = make(map[string]resourceRouteRecord)
 		h.rebuildActivePluginMapsLocked(nil)
@@ -258,13 +336,6 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	files, errSelect := selectPluginFiles(rc.Dir, desiredVersions)
 	if errSelect != nil {
 		log.Warnf("pluginhost: failed to select plugin files: %v", errSelect)
-		h.mu.Lock()
-		h.managementRoutes = make(map[string]managementRouteRecord)
-		h.resourceRoutes = make(map[string]resourceRouteRecord)
-		h.rebuildActivePluginMapsLocked(nil)
-		h.snapshot.Store(emptySnapshot())
-		h.mu.Unlock()
-		h.refreshThinkingProviders(nil)
 		return
 	}
 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
@@ -274,7 +345,11 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	loadedFiles := make([]pluginFile, 0, len(files))
 	hotReloadLogs := make([]log.Fields, 0)
 	readyUsagePluginIDs := make([]string, 0)
+	reloadingSchedulerPluginIDs := make([]string, 0)
 	defer func() {
+		for _, id := range reloadingSchedulerPluginIDs {
+			h.finishSchedulerReload(id)
+		}
 		for _, id := range readyUsagePluginIDs {
 			h.finishUsageReplacement(id)
 		}
@@ -322,6 +397,8 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 					}
 					return
 				}
+				h.beginSchedulerReload(file.ID)
+				reloadingSchedulerPluginIDs = append(reloadingSchedulerPluginIDs, file.ID)
 				_, proceedQuiesce := h.callQuiesceWithOutcome(ctx, replaced)
 				if errContext := ctx.Err(); errContext != nil {
 					h.clearLoadingRequest(file.ID, request)
@@ -338,6 +415,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 						readyUsagePluginIDs = append(readyUsagePluginIDs, file.ID)
 						h.finishUsageReplacement(file.ID)
 					}
+					h.finishSchedulerReload(file.ID)
 					continue
 				}
 			}
@@ -366,6 +444,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 						readyUsagePluginIDs = append(readyUsagePluginIDs, file.ID)
 						h.finishUsageReplacement(file.ID)
 					}
+					h.finishSchedulerReload(file.ID)
 				}
 				if loadResult.err != nil {
 					log.Warnf("pluginhost: failed to load plugin %s from %s: %v", file.ID, file.Path, loadResult.err)
@@ -412,23 +491,53 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			log.WithFields(pluginLogFields(file.ID, "", file.Version, file.Path)).Info("pluginhost: plugin loaded")
 		}
 
+		recordPriority := item.Priority
+		reconfiguredNow := false
 		if !registeredNow {
 			if loadedNow {
 				continue
 			}
 			var okCall bool
-			plugin, okCall = h.callRegister(ctx, lp, item)
+			var lifecycleAccepted bool
+			plugin, okCall, lifecycleAccepted = h.callRegisterWithOutcome(ctx, lp, item)
 			if !okCall {
-				continue
+				var recoveredPlugin pluginapi.Plugin
+				var recoveredPriority int
+				var keepPrev bool
+				if !lifecycleAccepted {
+					recoveredPlugin, recoveredPriority, keepPrev = h.previousRegisteredPlugin(lp)
+					if keepPrev {
+						log.Warnf("pluginhost: plugin %s reconfigure rejected; keeping previous registration", lp.id)
+					}
+				} else {
+					recoveredPlugin, recoveredPriority, keepPrev = h.recoverFailedReconfigure(lp)
+					if keepPrev {
+						log.Warnf("pluginhost: plugin %s reconfigure failed after acceptance; restored previous configuration", lp.id)
+					}
+				}
+				if !keepPrev {
+					continue
+				}
+				plugin = recoveredPlugin
+				recordPriority = recoveredPriority
+			} else {
+				reconfiguredNow = true
 			}
 		}
 		plugin.Metadata = clonePluginMetadata(plugin.Metadata)
+		var configGen uint64
 		h.mu.Lock()
 		if lp != nil {
 			lp.name = strings.TrimSpace(plugin.Metadata.Name)
 			if strings.TrimSpace(lp.version) == "" {
 				lp.version = strings.TrimSpace(plugin.Metadata.Version)
 			}
+			if loadedNow || reconfiguredNow {
+				lp.configGeneration++
+			} else if lp.configGeneration == 0 {
+				lp.configGeneration = 1
+			}
+			configGen = lp.configGeneration
 		}
 		h.mu.Unlock()
 		if loadedNow {
@@ -438,15 +547,19 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 			hotReloadLogs = append(hotReloadLogs, hotReloadFields)
 		}
 		record := capabilityRecord{
-			id:       file.ID,
-			path:     file.Path,
-			version:  file.Version,
-			priority: item.Priority,
-			meta:     plugin.Metadata,
-			plugin:   plugin,
-			loaded:   lp,
+			id:               file.ID,
+			path:             file.Path,
+			version:          file.Version,
+			priority:         recordPriority,
+			configGeneration: configGen,
+			meta:             plugin.Metadata,
+			plugin:           plugin,
+			loaded:           lp,
 		}
 		h.updateActivePluginRecord(record)
+		if replaced != nil {
+			h.finishSchedulerReload(file.ID)
+		}
 		readyUsagePluginIDs = append(readyUsagePluginIDs, file.ID)
 		records = append(records, record)
 		loadedFiles = append(loadedFiles, file)
@@ -458,6 +571,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if len(loadedFiles) > 0 {
 		h.cleanupFilesPending = false
 	}
+	h.managementRebuildSeq++
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
@@ -531,12 +645,20 @@ func (h *Host) startPluginLoad(ctx context.Context, file pluginFile, item runtim
 			return
 		}
 		guardedClient := newGuardedPluginClient(client)
+		// Production Unix/Windows shadow loaders supply the exact SHA-256 of the loaded
+		// shadow binary; non-shadow loaders (such as in-memory test doubles) fall back to hashing the path.
+		artifactDigest := pluginArtifactSHA256(guardedClient)
+		if artifactDigest == "" {
+			artifactDigest = hashPluginArtifactFile(file.Path)
+		}
 		loaded := &loadedPlugin{
-			id:               file.ID,
-			path:             file.Path,
-			version:          file.Version,
-			client:           guardedClient,
-			callbackInstance: pluginCallbackInstance(guardedClient),
+			id:                file.ID,
+			path:              file.Path,
+			version:           file.Version,
+			runtimeGeneration: nextPluginRuntimeGeneration(),
+			artifactSHA256:    artifactDigest,
+			client:            guardedClient,
+			callbackInstance:  pluginCallbackInstance(guardedClient),
 		}
 		plugin, okCall := h.callRegister(ctx, loaded, item)
 		request.result <- pluginLoadResult{loaded: loaded, plugin: plugin, initialized: okCall}
@@ -767,6 +889,7 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
 	h.snapshot.Store(&Snapshot{enabled: enabled, records: records})
 	h.mu.Unlock()
 
+	h.finishSchedulerReload(id)
 	h.clearUsageReplacement(id)
 	h.closeHostHTTPCallbackInstances(id, instances)
 	if len(targets) == 0 {
@@ -861,7 +984,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	targets := make([]pluginUnloadTarget, 0)
 	var loading map[string]*pluginLoadRequest
 	loadingInstances := make(map[string][]*hostCallbackInstance)
-	h.mu.Lock()
+	// Drain queued explicit session-binding releases and retain h.mu atomically
+	// into teardown so no release can slip in between drain completion and unload.
+	h.drainSessionBindingRestoreReleasesAndLock(ctx)
 	loading = make(map[string]*pluginLoadRequest, len(h.loading))
 	for id, request := range h.loading {
 		loading[id] = request
@@ -909,14 +1034,28 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.executorProviders = make(map[string]struct{})
 	h.commandLineFlags = make(map[string]commandLineFlagRecord)
 	h.commandLineHits = make(map[string]struct{})
+	h.managementRebuildSeq++
 	h.managementRoutes = make(map[string]managementRouteRecord)
 	h.resourceRoutes = make(map[string]resourceRouteRecord)
 	h.pluginFileVersions = make(map[string]string)
 	h.activePluginVersions = make(map[string]string)
 	h.activePluginPaths = make(map[string]string)
+	prevOutcomeCancel := h.sessionBindingOutcomeCancel
+	h.sessionBindingOutcomeCtx, h.sessionBindingOutcomeCancel = context.WithCancel(context.Background())
+	prevRestoreCancel := h.sessionBindingRestoreCancel
+	h.sessionBindingRestoreCtx, h.sessionBindingRestoreCancel = context.WithCancel(context.Background())
+	h.sessionBindingRestoreDraining = false
+	h.sessionBindingRestoreStates = make(map[string]*pluginSessionBindingRestoreState)
 	h.snapshot.Store(emptySnapshot())
 	h.mu.Unlock()
 
+	if prevOutcomeCancel != nil {
+		prevOutcomeCancel()
+	}
+	if prevRestoreCancel != nil {
+		prevRestoreCancel()
+	}
+	h.finishAllSchedulerReloads()
 	h.clearAllUsageReplacements()
 	for id, instances := range loadingInstances {
 		h.closeHostHTTPCallbackInstances(id, instances)
@@ -932,6 +1071,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	}
 	if h.modelStreams != nil {
 		h.modelStreams.closeAll()
+	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closeAll()
 	}
 	h.refreshThinkingProviders(nil)
 	h.RegisterFrontendAuthProviders()
@@ -950,6 +1092,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	}
 	if h.modelStreams != nil {
 		h.modelStreams.closeAll()
+	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closeAll()
 	}
 }
 
@@ -1007,13 +1152,24 @@ func (h *Host) recordCurrent(record capabilityRecord) bool {
 	return h.pluginIdentityCurrent(record.id, record.path, record.version)
 }
 
+func (h *Host) recordCurrentLocked(record capabilityRecord) bool {
+	return h.pluginIdentityCurrentLocked(record.id, record.path, record.version)
+}
+
 func (h *Host) pluginIdentityCurrent(id string, path string, version string) bool {
 	if h == nil {
 		return false
 	}
-	version = strings.TrimSpace(version)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.pluginIdentityCurrentLocked(id, path, version)
+}
+
+func (h *Host) pluginIdentityCurrentLocked(id string, path string, version string) bool {
+	if h == nil {
+		return false
+	}
+	version = strings.TrimSpace(version)
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
@@ -1046,6 +1202,7 @@ func (h *Host) snapshotWithoutPluginLocked(id string) ([]capabilityRecord, bool)
 }
 
 func (h *Host) removePluginRuntimeStateLocked(id string) {
+	h.managementRebuildSeq++
 	for key, record := range h.managementRoutes {
 		if record.pluginID == id {
 			delete(h.managementRoutes, key)
@@ -1239,6 +1396,7 @@ func (h *Host) rollbackReplacement(lp *loadedPlugin, item runtimeItemConfig) (ca
 	configYAML := bytes.Clone(lp.configYAML)
 	previousPlugin := lp.plugin
 	needsRecovery := lp.needsRecovery
+	configGen := lp.configGeneration
 	h.mu.Unlock()
 	if len(configYAML) > 0 {
 		item.ConfigYAML = configYAML
@@ -1260,13 +1418,14 @@ func (h *Host) rollbackReplacement(lp *loadedPlugin, item runtimeItemConfig) (ca
 		return capabilityRecord{}, pluginFile{}, false
 	}
 	record := capabilityRecord{
-		id:       lp.id,
-		path:     lp.path,
-		version:  lp.version,
-		priority: item.Priority,
-		meta:     plugin.Metadata,
-		plugin:   plugin,
-		loaded:   lp,
+		id:               lp.id,
+		path:             lp.path,
+		version:          lp.version,
+		configGeneration: configGen,
+		priority:         item.Priority,
+		meta:             plugin.Metadata,
+		plugin:           plugin,
+		loaded:           lp,
 	}
 	h.updateActivePluginRecord(record)
 	return record, pluginFile{
@@ -1291,6 +1450,7 @@ func (h *Host) removeActivePluginRecord(id string) {
 	}
 	delete(h.activePluginPaths, id)
 	delete(h.activePluginVersions, id)
+	h.managementRebuildSeq++
 	records, enabled := h.snapshotWithoutPluginLocked(id)
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
@@ -1353,6 +1513,7 @@ func (h *Host) updateActivePluginRecord(record capabilityRecord) {
 		updated = append(updated, record)
 	}
 	sortRecords(updated)
+	h.managementRebuildSeq++
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
 		records:                 updated,
@@ -1361,8 +1522,13 @@ func (h *Host) updateActivePluginRecord(record capabilityRecord) {
 }
 
 func (h *Host) callRegister(ctx context.Context, lp *loadedPlugin, item runtimeItemConfig) (pluginapi.Plugin, bool) {
+	plugin, okCall, _ := h.callRegisterWithOutcome(ctx, lp, item)
+	return plugin, okCall
+}
+
+func (h *Host) callRegisterWithOutcome(ctx context.Context, lp *loadedPlugin, item runtimeItemConfig) (pluginapi.Plugin, bool, bool) {
 	if lp == nil {
-		return pluginapi.Plugin{}, false
+		return pluginapi.Plugin{}, false, false
 	}
 
 	method := pluginabi.MethodPluginRegister
@@ -1383,26 +1549,29 @@ func (h *Host) callRegister(ctx context.Context, lp *loadedPlugin, item runtimeI
 	} else {
 		close(callDone)
 	}
+	var errRegister error
+	var lifecycleAccepted bool
 	plugin, okCall := h.safePluginCall(callCtx, lp.id, method, func() pluginapi.Plugin {
 		defer finishCall()
-		plugin, errRegister := registerRPCPlugin(callCtx, h, lp.id, lp.client, method, item.ConfigYAML)
+		var pluginOut pluginapi.Plugin
+		pluginOut, lifecycleAccepted, errRegister = registerRPCPluginWithOutcome(callCtx, h, lp.id, lp.client, method, item.ConfigYAML)
 		if errRegister != nil {
 			log.Warnf("pluginhost: plugin %s %s failed: %v", lp.id, method, errRegister)
 			return pluginapi.Plugin{}
 		}
-		return plugin
+		return pluginOut
 	})
 	finishCall()
 	<-callDone
-	if !okCall {
-		return pluginapi.Plugin{}, false
+	if !okCall || errRegister != nil {
+		return pluginapi.Plugin{}, false, lifecycleAccepted
 	}
 	h.mu.Lock()
 	lp.registered = true
 	h.mu.Unlock()
 	if !validPlugin(plugin) {
 		log.Warnf("pluginhost: plugin %s returned invalid metadata or no capabilities", lp.id)
-		return pluginapi.Plugin{}, false
+		return pluginapi.Plugin{}, false, true
 	}
 	plugin.Metadata = clonePluginMetadata(plugin.Metadata)
 	h.mu.Lock()
@@ -1410,11 +1579,128 @@ func (h *Host) callRegister(ctx context.Context, lp *loadedPlugin, item runtimeI
 	if strings.TrimSpace(lp.version) == "" {
 		lp.version = strings.TrimSpace(plugin.Metadata.Version)
 	}
+	lp.priority = item.Priority
 	lp.configYAML = bytes.Clone(item.ConfigYAML)
 	lp.plugin = plugin
 	lp.needsRecovery = false
 	h.mu.Unlock()
-	return plugin, true
+	return plugin, true, true
+}
+
+func (h *Host) previousRegisteredPlugin(lp *loadedPlugin) (pluginapi.Plugin, int, bool) {
+	if h == nil || lp == nil {
+		return pluginapi.Plugin{}, 0, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, fused := h.fused[lp.id]; fused {
+		return pluginapi.Plugin{}, 0, false
+	}
+	if !lp.registered || lp.needsRecovery || !validPlugin(lp.plugin) {
+		return pluginapi.Plugin{}, 0, false
+	}
+	return lp.plugin, lp.priority, true
+}
+
+func (h *Host) recoverFailedReconfigure(lp *loadedPlugin) (pluginapi.Plugin, int, bool) {
+	if h == nil || lp == nil {
+		return pluginapi.Plugin{}, 0, false
+	}
+	h.mu.Lock()
+	_, fused := h.fused[lp.id]
+	registered := lp.registered
+	needsRecovery := lp.needsRecovery
+	prevConfig := bytes.Clone(lp.configYAML)
+	prevPriority := lp.priority
+	prevValid := validPlugin(lp.plugin)
+	h.mu.Unlock()
+	if fused || !registered || needsRecovery || !prevValid || len(prevConfig) == 0 {
+		return pluginapi.Plugin{}, 0, false
+	}
+
+	rollbackItem := runtimeItemConfig{
+		ID:         lp.id,
+		Enabled:    true,
+		Priority:   prevPriority,
+		ConfigYAML: prevConfig,
+	}
+	plugin, okRollback := h.callRegister(context.Background(), lp, rollbackItem)
+	if !okRollback || h.isPluginFused(lp.id) {
+		h.mu.Lock()
+		lp.needsRecovery = true
+		h.mu.Unlock()
+		log.Warnf("pluginhost: plugin %s rollback reconfigure failed after post-accept error; dropping active capabilities", lp.id)
+		return pluginapi.Plugin{}, 0, false
+	}
+	return plugin, prevPriority, true
+}
+
+func (h *Host) beginSchedulerReload(pluginID string) {
+	if h == nil {
+		return
+	}
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.schedulerReloads == nil {
+		h.schedulerReloads = make(map[string]*schedulerReloadState)
+	}
+	state := h.schedulerReloads[pluginID]
+	if state == nil {
+		state = &schedulerReloadState{}
+		h.schedulerReloads[pluginID] = state
+	}
+	if !state.reloading {
+		state.reloading = true
+		state.generation++
+		state.done = make(chan struct{})
+	}
+}
+
+func (h *Host) finishSchedulerReload(pluginID string) {
+	if h == nil {
+		return
+	}
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state := h.schedulerReloads[pluginID]
+	if state == nil || !state.reloading {
+		return
+	}
+	state.reloading = false
+	state.generation++
+	done := state.done
+	state.done = nil
+	if done != nil {
+		close(done)
+	}
+}
+
+func (h *Host) finishAllSchedulerReloads() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, state := range h.schedulerReloads {
+		if state == nil || !state.reloading {
+			continue
+		}
+		state.reloading = false
+		state.generation++
+		done := state.done
+		state.done = nil
+		if done != nil {
+			close(done)
+		}
+	}
 }
 
 func (h *Host) safePluginAction(ctx context.Context, id, method string, fn func() error) (err error, ok bool) {
@@ -1475,6 +1761,8 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.FrontendAuthProvider != nil ||
 		caps.Scheduler != nil ||
 		caps.SchedulerContinuity != nil ||
+		caps.SessionBindingAdvisor != nil ||
+		caps.SessionBindingRestorer != nil ||
 		caps.ModelRouter != nil ||
 		caps.Executor != nil ||
 		caps.RequestTranslator != nil ||
@@ -1489,6 +1777,7 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.ResponseInterceptor != nil ||
 		caps.StreamChunkInterceptor != nil ||
 		caps.WebSocketResponseObserver != nil ||
+		caps.CompactionProvider != nil ||
 		caps.ThinkingApplier != nil ||
 		caps.UsagePlugin != nil ||
 		caps.CommandLinePlugin != nil ||
@@ -1498,4 +1787,29 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 
 func typeName(v any) string {
 	return fmt.Sprintf("%T", v)
+}
+
+func hashPluginArtifactFile(path string) string {
+	cleaned := cleanPluginPath(path)
+	if cleaned == "" {
+		return ""
+	}
+	file, errOpen := os.Open(cleaned)
+	if errOpen != nil {
+		return ""
+	}
+	defer func() {
+		if errClose := file.Close(); errClose != nil {
+			log.WithError(errClose).Debug("pluginhost: failed to close plugin artifact file after hashing")
+		}
+	}()
+	info, errStat := file.Stat()
+	if errStat != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	hasher := sha256.New()
+	if _, errCopy := io.Copy(hasher, file); errCopy != nil {
+		return ""
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
 }

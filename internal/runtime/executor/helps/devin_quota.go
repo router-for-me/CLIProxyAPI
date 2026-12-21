@@ -45,13 +45,14 @@ func DevinUsageQuotaExhaustionPeriod(message string) DevinQuotaPeriod {
 	return DevinQuotaPeriodNone
 }
 
-// DevinQuotaRetryAfter converts an observed quota reset time (the ResetAt of
-// the credential's Devin quota snapshot window) into a retry delay.
-// It returns nil unless resetAt is set and strictly in the future
+// DevinQuotaRetryAfter converts an observed quota reset timestamp (stored
+// in auth Quota.Signals by the executor's Refresh path) into a retry delay.
+// It returns nil unless the signal parses and is strictly in the future
 // within a plausible daily/weekly horizon, in which case the caller should
 // leave the cooldown duration to the conductor's credential backoff.
-func DevinQuotaRetryAfter(resetAt time.Time, now time.Time) *time.Duration {
-	if resetAt.IsZero() {
+func DevinQuotaRetryAfter(resetAtSignal string, now time.Time) *time.Duration {
+	resetAt, errParse := time.Parse(time.RFC3339, strings.TrimSpace(resetAtSignal))
+	if errParse != nil {
 		return nil
 	}
 	delay := resetAt.Sub(now)

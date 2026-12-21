@@ -72,6 +72,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	cfg.DisableCooling = false
 	cfg.SaveCooldownStatus = false
 	cfg.TransientErrorCooldownSeconds = 0
+	cfg.CooldownStatusCode = 0
 	cfg.DisableImageGeneration = DisableImageGenerationOff
 	cfg.WebsocketAuth = true
 	cfg.Pprof.Enable = false
@@ -105,6 +106,18 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	}
 	if errValidate := cfg.Codex.LiveMediaRelay.Validate(); errValidate != nil {
 		return nil, errValidate
+	}
+	if errAntigravity := cfg.Antigravity.Validate(); errAntigravity != nil {
+		return nil, errAntigravity
+	}
+	if errMeta := cfg.Meta.Validate(); errMeta != nil {
+		return nil, errMeta
+	}
+	cfg.KVStore.ThoughtSignatureTTL = strings.TrimSpace(cfg.KVStore.ThoughtSignatureTTL)
+	cfg.KVStore.SyncMode = strings.ToLower(strings.TrimSpace(cfg.KVStore.SyncMode))
+	cfg.KVStore.SyncInterval = strings.TrimSpace(cfg.KVStore.SyncInterval)
+	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
+		return nil, errKVStore
 	}
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
@@ -166,10 +179,13 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeXAIKeys()
 	cfg.SanitizeMetaKeys()
 	cfg.SanitizeCodexHeaderDefaults()
+	cfg.SanitizeClientCodex()
 	cfg.SanitizeClaudeHeaderDefaults()
 	cfg.SanitizeClaudeKeys()
 	cfg.SanitizeAntigravity()
+	cfg.SanitizeMeta()
 	cfg.SanitizeDevin()
+	cfg.SanitizeGoogleUltra()
 	cfg.SanitizeOpenAICompatibility()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 	cfg.SanitizeOAuthModelAlias()

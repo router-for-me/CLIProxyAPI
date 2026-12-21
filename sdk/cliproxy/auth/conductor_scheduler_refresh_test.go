@@ -356,6 +356,46 @@ func TestManager_DevinPublishedRoutesRequireExactSelectionWhenNeeded(t *testing.
 	}
 }
 
+func TestManager_AuthSupportsExactSuffixedOpenAICompatModel(t *testing.T) {
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	reg := registry.GetGlobalRegistry()
+	auth := &Auth{
+		ID:       t.Name() + "/compat",
+		Provider: "openai-compatible-suffixed",
+		Status:   StatusActive,
+	}
+	manager.executors[auth.Provider] = schedulerTestExecutor{provider: auth.Provider}
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("register auth: %v", errReg)
+	}
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{
+		{ID: "auto(medium)"},
+	})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	for _, tc := range []struct {
+		model string
+		want  bool
+	}{
+		{model: "auto(medium)", want: true},
+		{model: "auto", want: false},
+		{model: "auto(high)", want: false},
+	} {
+		if got := manager.authSupportsRouteModel(reg, auth, tc.model); got != tc.want {
+			t.Fatalf("authSupportsRouteModel(%q) = %t, want %t", tc.model, got, tc.want)
+		}
+	}
+
+	selected, _, errLegacy := manager.pickNextLegacy(context.Background(), auth.Provider, "auto(medium)", cliproxyexecutor.Options{}, nil)
+	if errLegacy != nil || selected == nil || selected.ID != auth.ID {
+		t.Fatalf("pickNextLegacy(auto(medium)) = (%v, %v), want %q", selected, errLegacy, auth.ID)
+	}
+	selectedMixed, _, _, errMixed := manager.pickNextMixedLegacy(context.Background(), []string{auth.Provider}, "auto(medium)", cliproxyexecutor.Options{}, nil)
+	if errMixed != nil || selectedMixed == nil || selectedMixed.ID != auth.ID {
+		t.Fatalf("pickNextMixedLegacy(auto(medium)) = (%v, %v), want %q", selectedMixed, errMixed, auth.ID)
+	}
+}
+
 func TestManager_DevinNativeRoutePreservesMixedSchedulerOrder(t *testing.T) {
 	const model = "devin/swe-2"
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)
@@ -675,7 +715,7 @@ func TestScheduler_ReadyAuthDemotedWhenTokenExpires(t *testing.T) {
 
 	registerSchedulerModels(t, "codex", "gpt-5-short-test", "short-lived-auth")
 
-	futureExpiry := time.Now().Add(10 * time.Minute).Format(time.RFC3339)
+	futureExpiry := time.Now().Add(10 * time.Minute)
 	auth := &Auth{
 		ID:       "short-lived-auth",
 		Provider: "codex",
@@ -683,7 +723,7 @@ func TestScheduler_ReadyAuthDemotedWhenTokenExpires(t *testing.T) {
 		Metadata: map[string]any{
 			"email":        "short@example.com",
 			"access_token": "short-lived-access-token",
-			"expired":      futureExpiry,
+			"expired":      futureExpiry.Format(time.RFC3339),
 		},
 	}
 	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
@@ -699,25 +739,11 @@ func TestScheduler_ReadyAuthDemotedWhenTokenExpires(t *testing.T) {
 		t.Fatalf("pickSingle() got = %v, want %q", got, auth.ID)
 	}
 
-	// Explicitly mutate the internal auth metadata timestamp to the past without re-upserting
-	pastExpiry := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
-	manager.mu.Lock()
-	if current := manager.auths[auth.ID]; current != nil {
-		current.Metadata["expired"] = pastExpiry
-	}
+	// Advance the shard's expiry check without changing the published snapshot.
 	manager.scheduler.mu.Lock()
-	if p := manager.scheduler.providers["codex"]; p != nil {
-		if meta := p.auths[auth.ID]; meta != nil && meta.auth != nil {
-			meta.auth.Metadata["expired"] = pastExpiry
-		}
-		for _, shard := range p.modelShards {
-			if entry := shard.entries[auth.ID]; entry != nil && entry.auth != nil {
-				entry.auth.Metadata["expired"] = pastExpiry
-			}
-		}
-	}
+	shard := manager.scheduler.providers["codex"].modelShards["gpt-5-short-test"]
+	shard.promoteExpiredLocked(futureExpiry)
 	manager.scheduler.mu.Unlock()
-	manager.mu.Unlock()
 
 	// Second pick: scheduler dynamic check must demote the expired token and reject pick
 	gotAfter, errPickAfter := manager.scheduler.pickSingle(ctx, "codex", "gpt-5-short-test", cliproxyexecutor.Options{}, nil)

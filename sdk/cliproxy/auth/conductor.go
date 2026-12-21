@@ -81,6 +81,10 @@ type AuthExecutionSessionCloser interface {
 type Result struct {
 	// AuthID references the auth that produced this result.
 	AuthID string
+	// AccountID stores the configured logical account identifier captured when the attempt started.
+	AccountID string
+	// accountIDCaptured distinguishes an explicitly captured empty account-id from an unset Result literal.
+	accountIDCaptured bool
 	// Provider is copied for convenience when emitting hooks.
 	Provider string
 	// Model is the upstream model identifier used for the request.
@@ -92,6 +96,11 @@ type Result struct {
 	// CompletedResponse reports that the upstream execution produced a completed
 	// generation response (as opposed to an incomplete stream or non-generation call).
 	CompletedResponse bool
+	// OperatorVerify marks the result of an operator-triggered, account-pinned
+	// VerifyInference probe. A completed response from such a probe is direct
+	// evidence that the credential can serve again, so it may release an active
+	// credential_quota cooldown that ordinary client traffic must leave in place.
+	OperatorVerify bool
 	// RetryAfter carries a provider supplied retry hint (e.g. 429 retryDelay).
 	RetryAfter *time.Duration
 	// CredentialScope indicates that the failure affects the whole credential across models (e.g. Anthropic 5h/7d unified limits).
@@ -104,6 +113,14 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// stateOnly applies credential state transitions (such as disabling an auth
+	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
+	// success reconciliation) without counting a second upstream execution or
+	// emitting a duplicate OnResult hook.
+	stateOnly bool
+	// startedAt records when the upstream attempt started so Windows Modern
+	// Standby readiness only counts remote requests initiated after standby entry.
+	startedAt time.Time
 	// AccessToken captures the active access token under which the request was executed.
 	AccessToken string
 	// RefreshToken captures the refresh credential associated with the request,
@@ -114,6 +131,10 @@ type Result struct {
 	CredentialVersion uint64
 	// RegistrationEpoch captures the registration epoch under which the request was executed.
 	RegistrationEpoch uint64
+	// StartedAt identifies the dispatch that produced timestamped feedback.
+	StartedAt time.Time
+	// ObservedAt is the original feedback time if supplied by a remote executor.
+	ObservedAt time.Time
 	// ExecutionSeq is the manager-local monotonic sequence assigned when the
 	// execution was dispatched upstream. It orders in-flight executions so a
 	// success dispatched before a cooldown was recorded cannot clear that
@@ -142,6 +163,32 @@ type PluginSchedulerAcrossPriorities interface {
 type PluginSchedulerContinuity interface {
 	HasSchedulerContinuity() bool
 	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
+}
+
+// PluginSessionBindingAdvisor is an optional interface implemented by plugin hosts
+// that advise native session affinity when creating or replacing a binding without
+// taking over full scheduling.
+type PluginSessionBindingAdvisor interface {
+	HasSessionBindingAdvisor() bool
+	AdviseSessionBinding(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
+}
+
+// PluginSessionBindingOutcomeAdvisor is an optional extension of PluginSessionBindingAdvisor
+// implemented by plugin hosts that can receive a best-effort terminal outcome notification
+// for the originating advisor instance that returned a validated recommendation.
+type PluginSessionBindingOutcomeAdvisor interface {
+	PluginSessionBindingAdvisor
+	AdviseSessionBindingWithOutcome(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error)
+}
+
+// PluginSessionBindingRestorer is an optional interface implemented by plugin hosts
+// that restore eligible explicit native session bindings after a proxy restart and
+// synchronize committed bindings and explicit releases with persisted plugin hints.
+type PluginSessionBindingRestorer interface {
+	HasSessionBindingRestorer() bool
+	LookupSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, func(observedAt, expiresAt time.Time, crossAccount bool, stillValid func() bool), error)
+	ObserveSessionBindingCommitted(pluginapi.SessionBindingRestoreEvent, func() bool)
+	ReleaseSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreReleaseEvent)
 }
 
 type pluginSchedulerState interface {
@@ -202,6 +249,7 @@ type resultPolicyHolder struct {
 
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
+	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
@@ -226,18 +274,27 @@ type Manager struct {
 	syncSchedulerMu   sync.Mutex
 	// executionSeq stamps upstream dispatches with a monotonic sequence used
 	// to reject cooldown clears from executions dispatched before the cooldown.
-	executionSeq       atomic.Uint64
-	structuralEpoch    atomic.Uint64
-	syncedVersion      atomic.Uint64
-	auths              map[string]*Auth
-	authEpochs         map[string]uint64
-	authChangeWatchers map[string]map[chan struct{}]struct{}
-	scheduler          *authScheduler
+	executionSeq                atomic.Uint64
+	structuralEpoch             atomic.Uint64
+	syncedVersion               atomic.Uint64
+	antigravitySuppressionOwner atomic.Uint64
+	auths                       map[string]*Auth
+	authEpochs                  map[string]uint64
+	authChangeWatchers          map[string]map[chan struct{}]struct{}
+	scheduler                   *authScheduler
+	// startedAt anchors the process-level restart restore boundary across selector rebuilds.
+	startedAt time.Time
+	// selectorGeneration increments whenever SetSelector replaces m.selector so stale
+	// restore confirmations and commit observations from a superseded selector are dropped.
+	selectorGeneration atomic.Uint64
 	// pluginScheduler runs outside m.mu before falling back to native selection.
 	pluginScheduler     PluginScheduler
 	homePluginExecutors HomePluginExecutorResolver
 	// continuityClock overrides time.Now and timer waiting in unit tests.
 	continuityClock continuityClock
+	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
+	// registry updates or credential replacement right before projection commit.
+	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
 	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
 	homeRuntimeAuths map[string]map[string]*Auth
 	// homeRuntimeAuthOwners prevents a stale selection from clearing a replacement auth.
@@ -277,6 +334,11 @@ type Manager struct {
 	refreshLoop   *authAutoRefreshLoop
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
+	// deferredRefreshLog deduplicates visible refresh deferral logs per credential under m.mu.
+	deferredRefreshLog map[string]deferredRefreshLogEntry
+	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.
+	autoRefreshInFlight int
+	autoRefreshIdleCh   chan struct{}
 
 	// refreshLocks serializes credential refresh and request-auth preparation
 	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
@@ -305,9 +367,18 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	if hook == nil {
 		hook = NoopHook{}
 	}
+	startedAt := time.Now()
+	if affinitySel, ok := selector.(*SessionAffinitySelector); ok && affinitySel != nil {
+		if affinitySel.startedAtOverridden && !affinitySel.startedAt.IsZero() {
+			startedAt = affinitySel.startedAt
+		} else {
+			affinitySel.inheritHostStartedAt(startedAt)
+		}
+	}
 	manager := &Manager{
 		inFlightTracker:       newInFlightTracker(),
 		store:                 store,
+		startedAt:             startedAt,
 		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),
 		executorRevisions:     make(map[string]uint64),
@@ -322,6 +393,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		providerOffsets:       make(map[string]int),
 		modelPoolOffsets:      make(map[string]map[string]int),
 	}
+	manager.antigravitySuppressionOwner.Store(NextAntigravitySuppressionOwnerID())
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})
 	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
@@ -331,6 +403,22 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager.scheduler = newAuthScheduler(selector)
 	return manager
+}
+
+// AntigravitySuppressionOwnerID returns the stable non-zero owner identifier
+// used to scope Antigravity AICode metadata suppression entries for this manager.
+func (m *Manager) AntigravitySuppressionOwnerID() uint64 {
+	if m == nil {
+		return 0
+	}
+	if id := m.antigravitySuppressionOwner.Load(); id != 0 {
+		return id
+	}
+	candidate := NextAntigravitySuppressionOwnerID()
+	if m.antigravitySuppressionOwner.CompareAndSwap(0, candidate) {
+		return candidate
+	}
+	return m.antigravitySuppressionOwner.Load()
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.

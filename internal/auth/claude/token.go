@@ -4,13 +4,13 @@
 package claude
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
-	log "github.com/sirupsen/logrus"
 )
 
 // ClaudeTokenStorage stores OAuth2 token information for Anthropic Claude API authentication.
@@ -43,6 +43,12 @@ type ClaudeTokenStorage struct {
 
 	// PlanType is the subscription plan (team, max, pro or free) derived from the OAuth profile.
 	PlanType string `json:"plan_type,omitempty"`
+
+	// OrganizationType identifies the Anthropic organization plan type returned by OAuth.
+	OrganizationType string `json:"organization_type,omitempty"`
+
+	// RateLimitTier identifies the Anthropic rate-limit tier returned by OAuth.
+	RateLimitTier string `json:"rate_limit_tier,omitempty"`
 
 	// DeviceIDs contains the single device identity assigned to this credential.
 	DeviceIDs []string `json:"claude_device_ids,omitempty"`
@@ -88,20 +94,14 @@ func (ts *ClaudeTokenStorage) SaveTokenToFile(authFilePath string) error {
 		return fmt.Errorf("failed to merge metadata: %w", errMerge)
 	}
 
-	// Create the token file
-	f, err := os.Create(authFilePath)
-	if err != nil {
-		return fmt.Errorf("failed to create token file: %w", err)
+	// Encode the token data as JSON before atomically replacing the target file
+	var buf bytes.Buffer
+	if errEncode := json.NewEncoder(&buf).Encode(data); errEncode != nil {
+		return fmt.Errorf("failed to encode token data: %w", errEncode)
 	}
-	defer func() {
-		if errClose := f.Close(); errClose != nil {
-			log.Errorf("claude token storage: close token file error: %v", errClose)
-		}
-	}()
 
-	// Encode and write the token data as JSON
-	if err = json.NewEncoder(f).Encode(data); err != nil {
-		return fmt.Errorf("failed to write token to file: %w", err)
+	if errWrite := misc.WriteFileAtomic(authFilePath, buf.Bytes(), 0o600); errWrite != nil {
+		return fmt.Errorf("failed to write token to file: %w", errWrite)
 	}
 	return nil
 }

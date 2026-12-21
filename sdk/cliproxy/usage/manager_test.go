@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 	"weak"
@@ -254,5 +255,197 @@ func TestManagerReleasesConsumedQueueItemReferencesWhenIdle(t *testing.T) {
 	}
 	if headerWeak.Value() != nil {
 		t.Fatalf("consumed record ResponseHeaders backing value is still retained while manager is idle")
+	}
+}
+
+type measurementCapturePlugin struct {
+	mutate    bool
+	delivered chan Record
+}
+
+func (p *measurementCapturePlugin) HandleUsage(_ context.Context, record Record) {
+	if p.mutate && record.Detail.Measurements != nil && len(*record.Detail.Measurements) > 0 {
+		items := *record.Detail.Measurements
+		items[0].Name = "mutated.name"
+		if items[0].Value != nil {
+			*items[0].Value = 999
+		}
+	}
+	p.delivered <- record
+}
+
+func TestManagerDeepClonesMeasurementsAcrossConsumersAndCaller(t *testing.T) {
+	mgr := NewManager(10)
+	t.Cleanup(mgr.Stop)
+
+	first := &measurementCapturePlugin{mutate: true, delivered: make(chan Record, 1)}
+	second := &measurementCapturePlugin{delivered: make(chan Record, 1)}
+	mgr.Register(first)
+	mgr.Register(second)
+
+	val := 0.01
+	src := []Measurement{{Name: "workbuddy.credits", Value: &val, Unit: "credits"}}
+	mgr.Publish(context.Background(), Record{
+		Provider: "workbuddy",
+		Model:    "wb-model",
+		Detail: Detail{
+			Measurements: &src,
+		},
+	})
+	// Mutate caller's slice and pointer immediately after Publish.
+	src[0].Name = "caller.mutated"
+	val = 777
+
+	select {
+	case <-first.delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first consumer")
+	}
+
+	var gotSecond Record
+	select {
+	case gotSecond = <-second.delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second consumer")
+	}
+
+	measurements := gotSecond.Detail.MeasurementSlice()
+	if len(measurements) != 1 {
+		t.Fatalf("second consumer measurements = %+v, want 1", measurements)
+	}
+	if measurements[0].Name != "workbuddy.credits" || measurements[0].Value == nil || *measurements[0].Value != 0.01 || measurements[0].Unit != "credits" {
+		t.Fatalf("second consumer saw mutated measurement: %+v, want workbuddy.credits=0.01 credits", measurements[0])
+	}
+}
+
+type barrierManagerPlugin struct {
+	blockID     string
+	entered     chan struct{}
+	enterOnce   sync.Once
+	release     chan struct{}
+	releaseOnce sync.Once
+	mu          sync.Mutex
+	delivered   []string
+}
+
+func (p *barrierManagerPlugin) releaseBarrier() {
+	p.releaseOnce.Do(func() { close(p.release) })
+}
+
+func (p *barrierManagerPlugin) HandleUsage(_ context.Context, record Record) {
+	if p.blockID != "" && record.RequestID == p.blockID {
+		p.enterOnce.Do(func() { close(p.entered) })
+		<-p.release
+	}
+	p.mu.Lock()
+	p.delivered = append(p.delivered, record.RequestID)
+	p.mu.Unlock()
+}
+
+func (p *barrierManagerPlugin) ids() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.delivered...)
+}
+
+func TestManagerDoneClosesImmediatelyWhenNeverStarted(t *testing.T) {
+	mgr := NewManager(8)
+	done := mgr.Done()
+
+	select {
+	case <-done:
+		t.Fatal("Done closed before Stop was called")
+	default:
+	}
+
+	mgr.Stop()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Done did not close after Stop on unstarted manager")
+	}
+
+	// Start and Publish after Stop must remain no-ops.
+	mgr.Start(context.Background())
+	mgr.Publish(context.Background(), Record{RequestID: "after-stop"})
+}
+
+func TestManagerDoneWaitsForInFlightAndQueuedRecords(t *testing.T) {
+	mgr := NewManager(8)
+	plugin := &barrierManagerPlugin{
+		blockID: "rec-1",
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(plugin.releaseBarrier)
+	mgr.Register(plugin)
+
+	mgr.Publish(context.Background(), Record{RequestID: "rec-1"})
+	select {
+	case <-plugin.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for rec-1 to enter plugin")
+	}
+
+	mgr.Publish(context.Background(), Record{RequestID: "rec-2"})
+	mgr.Publish(context.Background(), Record{RequestID: "rec-3"})
+
+	// Concurrent Stop calls must be idempotent and safe.
+	var stopWG sync.WaitGroup
+	for range 4 {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			mgr.Stop()
+		}()
+	}
+	stopWG.Wait()
+
+	// Records published after Stop must be dropped.
+	mgr.Publish(context.Background(), Record{RequestID: "rec-after-stop"})
+
+	// Done must remain open while rec-1 is blocked and rec-2/rec-3 are queued.
+	select {
+	case <-mgr.Done():
+		t.Fatal("Done closed before in-flight and queued records finished draining")
+	default:
+	}
+
+	plugin.releaseBarrier()
+
+	select {
+	case <-mgr.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done did not close after queued records finished draining")
+	}
+
+	got := plugin.ids()
+	want := []string{"rec-1", "rec-2", "rec-3"}
+	if len(got) != len(want) {
+		t.Fatalf("delivered = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("delivered[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestManagerDoneOnNilAndZeroValueManager(t *testing.T) {
+	var nilMgr *Manager
+	select {
+	case <-nilMgr.Done():
+	default:
+		t.Fatal("nil Manager Done() was not closed")
+	}
+	nilMgr.Stop()
+
+	var zeroMgr Manager
+	zeroMgr.Stop()
+	select {
+	case <-zeroMgr.Done():
+	default:
+		t.Fatal("zero-value Manager Done() did not close after Stop")
 	}
 }

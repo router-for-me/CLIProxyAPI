@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,16 +12,20 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
+const schedulerPickCancelTimeout = 5 * time.Second
+
 type rpcPluginAdapter struct {
-	id       string
-	host     *Host
-	client   pluginClient
-	instance *hostCallbackInstance
+	id                  string
+	host                *Host
+	client              pluginClient
+	instance            *hostCallbackInstance
+	schedulerPickCancel bool
 }
 
 type rpcAuthProvider struct {
@@ -121,19 +126,24 @@ func (p rpcRequestBodyPatcher) PatchRequestBody(ctx context.Context, body []byte
 }
 
 func registerRPCPlugin(ctx context.Context, host *Host, id string, client pluginClient, method string, configYAML []byte) (pluginapi.Plugin, error) {
+	plugin, _, errRegister := registerRPCPluginWithOutcome(ctx, host, id, client, method, configYAML)
+	return plugin, errRegister
+}
+
+func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, client pluginClient, method string, configYAML []byte) (pluginapi.Plugin, bool, error) {
 	if client == nil {
-		return pluginapi.Plugin{}, fmt.Errorf("plugin client is nil")
+		return pluginapi.Plugin{}, false, fmt.Errorf("plugin client is nil")
 	}
-	resp, errCall := callPlugin[rpcRegistration](ctx, client, method, rpcLifecycleRequest{
+	resp, accepted, errCall := callPluginLifecycleRegistration(ctx, client, method, rpcLifecycleRequest{
 		ConfigYAML:         bytes.Clone(configYAML),
 		SchemaVersion:      pluginabi.SchemaVersion,
 		MultiAuthProviders: pluginabi.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders,
 	})
 	if errCall != nil {
-		return pluginapi.Plugin{}, errCall
+		return pluginapi.Plugin{}, accepted, errCall
 	}
 	if resp.SchemaVersion > pluginabi.SchemaVersion {
-		return pluginapi.Plugin{}, fmt.Errorf("plugin schema version %d is not supported", resp.SchemaVersion)
+		return pluginapi.Plugin{}, true, fmt.Errorf("plugin schema version %d is not supported", resp.SchemaVersion)
 	}
 	adapter := &rpcPluginAdapter{id: id, host: host, client: client, instance: pluginCallbackInstance(client)}
 	schemaVersion := resp.SchemaVersion
@@ -159,12 +169,12 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 		plugin.Capabilities.ModelProvider = adapter
 	}
 	if resp.Capabilities.AuthProvider {
-		if err := ctx.Err(); err != nil {
-			return pluginapi.Plugin{}, err
+		if errContext := ctx.Err(); errContext != nil {
+			return pluginapi.Plugin{}, true, errContext
 		}
 		identifier, identifiers, credentialProviders, entries := callPluginAuthIdentifiers(ctx, adapter.client)
-		if err := ctx.Err(); err != nil {
-			return pluginapi.Plugin{}, err
+		if errContext := ctx.Err(); errContext != nil {
+			return pluginapi.Plugin{}, true, errContext
 		}
 		plugin.Capabilities.AuthProvider = rpcAuthProvider{
 			rpcPluginAdapter:    adapter,
@@ -183,9 +193,26 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 	if resp.Capabilities.Scheduler {
 		plugin.Capabilities.Scheduler = adapter
 		plugin.Capabilities.SchedulerAcrossPriorities = resp.Capabilities.SchedulerAcrossPriorities
+		if schemaVersion >= pluginabi.SchemaVersionSchedulerPickCancel && resp.Capabilities.SchedulerPickCancel {
+			adapter.schedulerPickCancel = true
+			plugin.Capabilities.SchedulerPickCancel = true
+		}
 	}
 	if resp.Capabilities.SchedulerContinuity {
 		plugin.Capabilities.SchedulerContinuity = adapter
+	}
+	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
+		plugin.Capabilities.SessionBindingAdvisor = adapter
+		if resp.Capabilities.SchedulerPickCancel {
+			adapter.schedulerPickCancel = true
+			plugin.Capabilities.SchedulerPickCancel = true
+		}
+		if schemaVersion >= pluginabi.SchemaVersionSessionBindingOutcomeObserver && resp.Capabilities.SessionBindingOutcomeObserver {
+			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
+		}
+	}
+	if schemaVersion >= pluginabi.SchemaVersionSessionBindingRestore && resp.Capabilities.SessionBindingRestorer {
+		plugin.Capabilities.SessionBindingRestorer = adapter
 	}
 	if resp.Capabilities.ModelRouter {
 		plugin.Capabilities.ModelRouter = adapter
@@ -196,7 +223,7 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 			// Home dispatch advertises plugin readiness without calling into plugin code.
 			respIdentifier, errIdentifier := callPlugin[rpcIdentifierResponse](ctx, client, pluginabi.MethodExecutorIdentifier, rpcEmptyResponse{})
 			if errIdentifier != nil {
-				return pluginapi.Plugin{}, fmt.Errorf("register plugin %s executor identifier: %w", id, errIdentifier)
+				return pluginapi.Plugin{}, true, fmt.Errorf("register plugin %s executor identifier: %w", id, errIdentifier)
 			}
 			identifier := strings.TrimSpace(respIdentifier.Identifier)
 			executor.registeredIdentifier = &identifier
@@ -244,12 +271,17 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 	}
 	if resp.Capabilities.ResponseInterceptor {
 		plugin.Capabilities.ResponseInterceptor = adapter
+		plugin.Capabilities.ResponseInterceptorOmitRequestBodies = resp.Capabilities.ResponseInterceptorOmitRequestBodies
 	}
 	if resp.Capabilities.StreamChunkInterceptor {
 		plugin.Capabilities.StreamChunkInterceptor = adapter
+		plugin.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit = resp.Capabilities.StreamChunkOmitRequestBodiesOnHeaderInit
 	}
 	if resp.Capabilities.WebSocketResponseObserver {
 		plugin.Capabilities.WebSocketResponseObserver = adapter
+	}
+	if resp.Capabilities.CompactionProvider {
+		plugin.Capabilities.CompactionProvider = adapter
 	}
 	if resp.Capabilities.ThinkingApplier {
 		plugin.Capabilities.ThinkingApplier = rpcThinkingApplier{rpcPluginAdapter: adapter}
@@ -264,23 +296,54 @@ func registerRPCPlugin(ctx context.Context, host *Host, id string, client plugin
 		plugin.Capabilities.ManagementAPI = adapter
 	}
 	if resp.Capabilities.QuotaProvider {
-		if err := ctx.Err(); err != nil {
-			return pluginapi.Plugin{}, err
+		if errContext := ctx.Err(); errContext != nil {
+			return pluginapi.Plugin{}, true, errContext
 		}
 		identifier := callPluginIdentifier(ctx, adapter.client, pluginabi.MethodQuotaIdentifier)
-		if err := ctx.Err(); err != nil {
-			return pluginapi.Plugin{}, err
+		if errContext := ctx.Err(); errContext != nil {
+			return pluginapi.Plugin{}, true, errContext
 		}
 		plugin.Capabilities.QuotaProvider = rpcQuotaProvider{
 			rpcPluginAdapter: adapter,
 			identifier:       identifier,
 		}
 	}
-	return plugin, nil
+	return plugin, true, nil
+}
+
+func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, method string, request rpcLifecycleRequest) (rpcRegistration, bool, error) {
+	var zero rpcRegistration
+	if b, ok := asBinary(client); ok {
+		return callBinary[rpcRegistration](ctx, b, method, request)
+	}
+	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
+	if errMarshal != nil {
+		return zero, false, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
+	}
+	rawResp, errCall := client.Call(ctx, method, rawRequest)
+	if errCall != nil {
+		return zero, false, errCall
+	}
+	var envelope pluginabi.Envelope
+	if errUnmarshal := json.Unmarshal(rawResp, &envelope); errUnmarshal != nil {
+		return zero, true, fmt.Errorf("decode plugin envelope %s: %w", method, errUnmarshal)
+	}
+	out, errDecode := decodeEnvelopeResult[rpcRegistration](envelope)
+	if errDecode != nil {
+		if !envelope.OK {
+			return zero, false, errDecode
+		}
+		return zero, true, fmt.Errorf("decode plugin result %s: %w", method, errDecode)
+	}
+	return out, true, nil
 }
 
 func callPlugin[T any](ctx context.Context, client pluginClient, method string, request any) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, request)
+		return v, err
+	}
 	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
 	if errMarshal != nil {
 		return zero, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
@@ -290,6 +353,10 @@ func callPlugin[T any](ctx context.Context, client pluginClient, method string, 
 
 func callPluginRaw[T any](ctx context.Context, client pluginClient, method string, rawRequest []byte) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, rpcPatchInput{Body: rawRequest})
+		return v, err
+	}
 	rawResp, errCall := client.Call(ctx, method, rawRequest)
 	if errCall != nil {
 		return zero, errCall
@@ -323,6 +390,12 @@ func sanitizePluginRequest(request any) any {
 		req.HTTPClient = nil
 		return req
 	case pluginapi.SchedulerPickRequest:
+		req.Options.Metadata = sanitizePluginMetadata(req.Options.Metadata)
+		for index := range req.Candidates {
+			req.Candidates[index].Metadata = sanitizePluginMetadata(req.Candidates[index].Metadata)
+		}
+		return req
+	case rpcSchedulerPickRequest:
 		req.Options.Metadata = sanitizePluginMetadata(req.Options.Metadata)
 		for index := range req.Candidates {
 			req.Candidates[index].Metadata = sanitizePluginMetadata(req.Candidates[index].Metadata)
@@ -369,6 +442,24 @@ func sanitizePluginRequest(request any) any {
 		req.Metadata = sanitizePluginMetadata(req.Metadata)
 		return req
 	case rpcWebSocketResponseEvent:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case pluginapi.CompactionRequest:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case rpcCompactionRequest:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case pluginapi.CompactionSealRequest:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case rpcCompactionSealRequest:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case pluginapi.CompactionExpandRequest:
+		req.Metadata = sanitizePluginMetadata(req.Metadata)
+		return req
+	case rpcCompactionExpandRequest:
 		req.Metadata = sanitizePluginMetadata(req.Metadata)
 		return req
 	case pluginapi.ExecutorHTTPRequest:
@@ -526,8 +617,87 @@ func (a *rpcPluginAdapter) ModelsForAuth(ctx context.Context, req pluginapi.Auth
 	})
 }
 
+func schedulerPickSelectionID(req *pluginapi.SchedulerPickRequest, ensure bool) string {
+	if req == nil {
+		return ""
+	}
+	if raw, ok := req.Options.Metadata[pluginapi.SelectionIDMetadataKey]; ok {
+		if id, okStr := raw.(string); okStr {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if !ensure {
+		return ""
+	}
+	selectionID := uuid.NewString()
+	meta := make(map[string]any, len(req.Options.Metadata)+1)
+	for k, v := range req.Options.Metadata {
+		meta[k] = v
+	}
+	meta[pluginapi.SelectionIDMetadataKey] = selectionID
+	req.Options.Metadata = meta
+	return selectionID
+}
+
+func (a *rpcPluginAdapter) notifySchedulerPickCancel(pluginMeta pluginapi.Metadata, selectionID string, cause error) {
+	if a == nil || a.client == nil || strings.TrimSpace(selectionID) == "" {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if a.host != nil {
+				a.host.fusePlugin(a.id, pluginabi.MethodSchedulerPickCancel, recovered)
+			}
+		}
+	}()
+	cancelReq := pluginapi.SchedulerPickCancelRequest{
+		Plugin:      pluginMeta,
+		SelectionID: selectionID,
+		Reason:      contextDoneReason(cause),
+	}
+	cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), schedulerPickCancelTimeout)
+	defer cancelTimeout()
+	if _, errCancel := callPlugin[rpcEmptyResponse](cancelCtx, a.client, pluginabi.MethodSchedulerPickCancel, cancelReq); errCancel != nil && !errors.Is(errCancel, errPluginClientClosed) {
+		log.WithField("plugin_id", a.id).WithError(errCancel).Debug("pluginhost: scheduler pick cancel notification failed")
+	}
+}
+
 func (a *rpcPluginAdapter) Pick(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, error) {
-	return callPlugin[pluginapi.SchedulerPickResponse](ctx, a.client, pluginabi.MethodSchedulerPick, req)
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return pluginapi.SchedulerPickResponse{}, errCtx
+		}
+	}
+	selectionID := schedulerPickSelectionID(&req, a != nil && a.schedulerPickCancel)
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	var stopCancel func() bool
+	if a != nil && a.schedulerPickCancel && ctx != nil && selectionID != "" {
+		cancelPluginMeta := clonePluginMetadata(req.Plugin)
+		stopCancel = context.AfterFunc(ctx, func() {
+			a.notifySchedulerPickCancel(cancelPluginMeta, selectionID, ctx.Err())
+		})
+	}
+	cleanup := func() {
+		if stopCancel != nil {
+			stopCancel()
+		}
+		closeCallback()
+	}
+	callCtx, finishCall := withPluginCallFinish(ctx, cleanup)
+	defer finishCall()
+
+	resp, errCall := callPlugin[pluginapi.SchedulerPickResponse](callCtx, a.client, pluginabi.MethodSchedulerPick, rpcSchedulerPickRequest{
+		SchedulerPickRequest: req,
+		HostCallbackID:       callbackID,
+	})
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return pluginapi.SchedulerPickResponse{}, errCtx
+		}
+	}
+	return resp, errCall
 }
 
 func (a *rpcPluginAdapter) Continuity(ctx context.Context, req pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, error) {
@@ -767,6 +937,37 @@ func (a *rpcPluginAdapter) InterceptStreamChunk(ctx context.Context, req plugina
 	})
 }
 
+func (a *rpcPluginAdapter) ObserveSessionBindingOutcome(ctx context.Context, event pluginapi.SessionBindingOutcomeEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingOutcome, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) LookupSessionBindingRestore(ctx context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, error) {
+	if a == nil || a.client == nil {
+		return pluginapi.SessionBindingRestoreLookupResponse{}, nil
+	}
+	return callPlugin[pluginapi.SessionBindingRestoreLookupResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreLookup, req)
+}
+
+func (a *rpcPluginAdapter) ObserveSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreEvent, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) ReleaseSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreReleaseEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreRelease, event)
+	return errCall
+}
+
 func (a *rpcPluginAdapter) ObserveWebSocketResponseEvent(ctx context.Context, event pluginapi.WebSocketResponseEvent) error {
 	callbackID, closeCallback := a.openHostCallbackContext(ctx)
 	defer closeCallback()
@@ -775,6 +976,33 @@ func (a *rpcPluginAdapter) ObserveWebSocketResponseEvent(ctx context.Context, ev
 		HostCallbackID:         callbackID,
 	})
 	return errCall
+}
+
+func (a *rpcPluginAdapter) Compact(ctx context.Context, req pluginapi.CompactionRequest) (pluginapi.CompactionResponse, error) {
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	defer closeCallback()
+	return callPlugin[pluginapi.CompactionResponse](ctx, a.client, pluginabi.MethodCompactionCompact, rpcCompactionRequest{
+		CompactionRequest: req,
+		HostCallbackID:    callbackID,
+	})
+}
+
+func (a *rpcPluginAdapter) SealCompaction(ctx context.Context, req pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, error) {
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	defer closeCallback()
+	return callPlugin[pluginapi.CompactionSealResponse](ctx, a.client, pluginabi.MethodCompactionSeal, rpcCompactionSealRequest{
+		CompactionSealRequest: req,
+		HostCallbackID:        callbackID,
+	})
+}
+
+func (a *rpcPluginAdapter) ExpandCompaction(ctx context.Context, req pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, error) {
+	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	defer closeCallback()
+	return callPlugin[pluginapi.CompactionExpandResponse](ctx, a.client, pluginabi.MethodCompactionExpand, rpcCompactionExpandRequest{
+		CompactionExpandRequest: req,
+		HostCallbackID:          callbackID,
+	})
 }
 
 func (a rpcThinkingApplier) ApplyThinking(ctx context.Context, req pluginapi.ThinkingApplyRequest) (pluginapi.PayloadResponse, error) {

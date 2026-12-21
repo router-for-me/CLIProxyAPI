@@ -38,7 +38,7 @@ func (e *issue7852CreditsExecutor) Execute(ctx context.Context, auth *Auth, req 
 	e.executeCalls = append(e.executeCalls, obs)
 	e.mu.Unlock()
 	if !obs.creditsRequested {
-		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}
+		return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
 	}
 	return cliproxyexecutor.Response{Payload: []byte("credits-ok:" + auth.ID + ":" + req.Model)}, nil
 }
@@ -54,7 +54,7 @@ func (e *issue7852CreditsExecutor) ExecuteStream(ctx context.Context, auth *Auth
 	e.mu.Unlock()
 	ch := make(chan cliproxyexecutor.StreamChunk, 1)
 	if !obs.creditsRequested {
-		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"}}
+		ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}}
 		close(ch)
 		return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
 	}

@@ -395,12 +395,11 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 	}
 
 	// Emit message_delta and message_stop only when generation is finished:
-	// - Upstream sent a trailing usage-only chunk (choices array is empty or absent) after content/tools started, or
+	// - Upstream sent a trailing usage-only chunk (choices array is empty or absent) after finish_reason was received, or
 	// - Upstream sent [DONE] (handled in convertOpenAIDoneToAnthropic).
 	// Content chunks with finish_reason and preliminary usage must not emit message_delta early,
 	// because authoritative token counts (such as cached_tokens) can arrive in the trailing usage-only chunk.
-	isTrailingUsageChunk := hasUsage && !root.Get("choices.0").Exists() &&
-		(param.FinishReason != "" || param.SawToolCall || param.TextContentBlockStarted || param.ThinkingContentBlockStarted || param.ContentAccumulator.Len() > 0 || len(param.InterleavedContentChunks) > 0)
+	isTrailingUsageChunk := hasUsage && !root.Get("choices.0").Exists() && param.FinishReason != ""
 
 	if !param.MessageDeltaSent && isTrailingUsageChunk {
 		finalizeOpenAIAnthropicContentBlocks(param, &results)

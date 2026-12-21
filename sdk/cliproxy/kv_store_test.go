@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
@@ -163,5 +165,83 @@ func TestServiceApplyKVStoreConfig_HomeModeNeverOpensBBolt(t *testing.T) {
 	home.ClearCurrent()
 	if client, active, errClient := kvstore.CurrentKVClient(); client != nil || active || errClient != nil {
 		t.Fatalf("expected local store shut down when home.Current() was active, got %v, %v, %v", client, active, errClient)
+	}
+}
+
+func TestServiceApplyKVStoreConfig_UpdatesThoughtSignatureTTLAcrossModes(t *testing.T) {
+	prevTTL := cache.ThoughtSignatureTTL()
+	t.Cleanup(func() {
+		cache.SetThoughtSignatureTTL(prevTTL)
+		home.ClearCurrent()
+		_ = kvstore.ShutdownLocal()
+	})
+
+	svc := &Service{}
+	// In-memory mode (Disabled: true) still applies the global thought-signature TTL.
+	svc.applyKVStoreConfig(&config.Config{
+		KVStore: config.KVStoreConfig{Disabled: true, ThoughtSignatureTTL: "36h"},
+	})
+	if got := cache.ThoughtSignatureTTL(); got != 36*time.Hour {
+		t.Fatalf("ThoughtSignatureTTL() in disabled mode = %v, want 36h", got)
+	}
+
+	// Home mode also applies the global thought-signature TTL.
+	svc.applyKVStoreConfig(&config.Config{
+		Home:    config.HomeConfig{Enabled: true},
+		KVStore: config.KVStoreConfig{ThoughtSignatureTTL: "72h"},
+	})
+	if got := cache.ThoughtSignatureTTL(); got != 72*time.Hour {
+		t.Fatalf("ThoughtSignatureTTL() in Home mode = %v, want 72h", got)
+	}
+
+	// Nil config resets to default TTL.
+	svc.applyKVStoreConfig(nil)
+	if got := cache.ThoughtSignatureTTL(); got != config.DefaultThoughtSignatureTTL {
+		t.Fatalf("ThoughtSignatureTTL() after nil = %v, want %v", got, config.DefaultThoughtSignatureTTL)
+	}
+}
+
+func TestServiceApplyKVStoreConfig_AppliesSyncAndTTLRefreshOptions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kv-options.db")
+	t.Cleanup(func() {
+		home.ClearCurrent()
+		_ = kvstore.ShutdownLocal()
+	})
+	svc := &Service{}
+
+	// Default config keeps strict sync mode and disabled TTL refresh threshold.
+	if errApply := svc.applyKVStoreConfig(&config.Config{
+		KVStore: config.KVStoreConfig{Path: dbPath},
+	}); errApply != nil {
+		t.Fatalf("applyKVStoreConfig(default) error = %v", errApply)
+	}
+	clientDefault, active, errDefault := kvstore.CurrentKVClient()
+	if errDefault != nil || !active || clientDefault == nil {
+		t.Fatalf("CurrentKVClient(default) = %v, %v, %v", clientDefault, active, errDefault)
+	}
+	boltDefault := clientDefault.(*kvstore.BoltStore)
+	if boltDefault.SyncMode() != config.KVStoreSyncModeSync || boltDefault.TTLRefreshThreshold() != 0 {
+		t.Fatalf("default BoltStore = mode:%q threshold:%v", boltDefault.SyncMode(), boltDefault.TTLRefreshThreshold())
+	}
+
+	// Hot-reloading periodic sync mode + sync interval + TTL refresh threshold reconfigures BoltStore.
+	svc.applyConfigUpdate(&config.Config{
+		KVStore: config.KVStoreConfig{
+			Path:                dbPath,
+			SyncMode:            config.KVStoreSyncModePeriodic,
+			SyncInterval:        "10s",
+			TTLRefreshThreshold: 0.5,
+		},
+	})
+	clientPeriodic, active, errPeriodic := kvstore.CurrentKVClient()
+	if errPeriodic != nil || !active || clientPeriodic == nil || clientPeriodic == clientDefault {
+		t.Fatalf("CurrentKVClient(periodic) = %v, %v, %v; want new instance", clientPeriodic, active, errPeriodic)
+	}
+	boltPeriodic := clientPeriodic.(*kvstore.BoltStore)
+	if boltPeriodic.SyncMode() != config.KVStoreSyncModePeriodic ||
+		boltPeriodic.SyncInterval() != 10*time.Second ||
+		boltPeriodic.TTLRefreshThreshold() != 0.5 {
+		t.Fatalf("periodic BoltStore = mode:%q interval:%v threshold:%v",
+			boltPeriodic.SyncMode(), boltPeriodic.SyncInterval(), boltPeriodic.TTLRefreshThreshold())
 	}
 }

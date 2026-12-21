@@ -36,25 +36,27 @@ func TestDevinQuotaRetryAfter(t *testing.T) {
 	now := time.Date(2026, 10, 16, 15, 37, 9, 0, time.UTC)
 
 	cases := []struct {
-		name    string
-		resetAt time.Time
-		want    *time.Duration
+		name   string
+		signal string
+		want   *time.Duration
 	}{
-		{name: "valid future weekly reset", resetAt: now.Add(72 * time.Hour), want: durationPtr(72 * time.Hour)},
-		{name: "valid future daily reset", resetAt: now.Add(3 * time.Hour), want: durationPtr(3 * time.Hour)},
-		{name: "past reset", resetAt: now.Add(-time.Minute), want: nil},
-		{name: "reset exactly now", resetAt: now, want: nil},
-		{name: "far future reset rejected", resetAt: now.Add(30 * 24 * time.Hour), want: nil},
-		{name: "unknown reset", resetAt: time.Time{}, want: nil},
+		{name: "valid future weekly reset", signal: now.Add(72 * time.Hour).Format(time.RFC3339), want: durationPtr(72 * time.Hour)},
+		{name: "valid future daily reset", signal: now.Add(3 * time.Hour).Format(time.RFC3339), want: durationPtr(3 * time.Hour)},
+		{name: "past reset", signal: now.Add(-time.Minute).Format(time.RFC3339), want: nil},
+		{name: "reset exactly now", signal: now.Format(time.RFC3339), want: nil},
+		{name: "far future reset rejected", signal: now.Add(30 * 24 * time.Hour).Format(time.RFC3339), want: nil},
+		{name: "unparseable", signal: "not-a-time", want: nil},
+		{name: "empty", signal: "", want: nil},
+		{name: "whitespace trimmed", signal: "  " + now.Add(time.Hour).Format(time.RFC3339) + "  ", want: durationPtr(time.Hour)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := DevinQuotaRetryAfter(tc.resetAt, now)
+			got := DevinQuotaRetryAfter(tc.signal, now)
 			if tc.want == nil && got != nil {
-				t.Fatalf("DevinQuotaRetryAfter(%v) = %v, want nil", tc.resetAt, *got)
+				t.Fatalf("DevinQuotaRetryAfter(%q) = %v, want nil", tc.signal, *got)
 			}
 			if tc.want != nil && (got == nil || *got != *tc.want) {
-				t.Fatalf("DevinQuotaRetryAfter(%v) = %v, want %v", tc.resetAt, got, *tc.want)
+				t.Fatalf("DevinQuotaRetryAfter(%q) = %v, want %v", tc.signal, got, *tc.want)
 			}
 		})
 	}

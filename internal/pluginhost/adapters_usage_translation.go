@@ -3,10 +3,13 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+
 	"fmt"
 	"runtime/debug"
 	"strings"
 	"sync"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -18,7 +21,11 @@ import (
 )
 
 func (h *Host) RegisterUsagePlugins() {
-	if h == nil {
+	h.RegisterUsagePluginsTo(coreusage.DefaultManager())
+}
+
+func (h *Host) RegisterUsagePluginsTo(manager *coreusage.Manager) {
+	if h == nil || manager == nil {
 		return
 	}
 
@@ -27,7 +34,7 @@ func (h *Host) RegisterUsagePlugins() {
 		if plugin == nil || h.isPluginFused(record.id) {
 			continue
 		}
-		coreusage.RegisterNamedPlugin("plugin:"+record.id, &usageAdapter{
+		manager.RegisterNamed("plugin:"+record.id, &usageAdapter{
 			host:     h,
 			pluginID: record.id,
 			plugin:   plugin,
@@ -95,14 +102,31 @@ func (h *Host) currentUsagePlugin(pluginID string) pluginapi.UsagePlugin {
 }
 
 func (h *Host) fusePlugin(id, method string, recovered any) {
+	h.fusePluginForGeneration(id, 0, method, recovered)
+}
+
+func (h *Host) fusePluginForGeneration(id string, generation uint64, method string, recovered any) {
 	if h == nil {
 		return
 	}
+	fusedCurrent := false
 	h.mu.Lock()
-	h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+	if generation == 0 {
+		h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+		fusedCurrent = true
+	} else if lp := h.loaded[id]; lp != nil && lp.runtimeGeneration == generation {
+		h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
+		fusedCurrent = true
+	}
+	if fusedCurrent {
+		thinking.UnregisterPluginProviders(id)
+	}
 	h.mu.Unlock()
-	thinking.UnregisterPluginProviders(id)
-	log.WithField("plugin_id", id).WithField("method", method).Errorf("pluginhost: plugin panic recovered: %v\n%s", recovered, debug.Stack())
+	log.WithField("plugin_id", id).
+		WithField("runtime_generation", generation).
+		WithField("fused_current", fusedCurrent).
+		WithField("method", method).
+		Errorf("pluginhost: plugin panic recovered: %v\n%s", recovered, debug.Stack())
 }
 
 func (h *Host) isPluginFused(id string) bool {
@@ -110,8 +134,16 @@ func (h *Host) isPluginFused(id string) bool {
 		return false
 	}
 	h.mu.Lock()
-	_, fused := h.fused[id]
+	fused := h.isPluginFusedLocked(id)
 	h.mu.Unlock()
+	return fused
+}
+
+func (h *Host) isPluginFusedLocked(id string) bool {
+	if h == nil {
+		return false
+	}
+	_, fused := h.fused[id]
 	return fused
 }
 
@@ -152,6 +184,10 @@ type pluginUsageState struct {
 	quiesceWaiters   int
 	waitingProducers int
 	pending          []pendingPluginUsageRecord
+}
+
+func (s *pluginUsageState) isIdleLocked() bool {
+	return s.closed || (s.inFlight == 0 && !s.quiescing && !s.replaying && !s.asyncDraining && len(s.pending) == 0 && s.waitingProducers == 0 && s.quiesceWaiters == 0)
 }
 
 func (h *Host) usageStateForPlugin(pluginID string) *pluginUsageState {
@@ -427,6 +463,97 @@ func (h *Host) clearUsageReplacement(pluginID string) {
 	state.mu.Unlock()
 }
 
+// HasPendingUsage reports whether any plugin currently has in-flight, queued,
+// or asynchronously replaying usage records.
+func (h *Host) HasPendingUsage() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	states := make([]*pluginUsageState, 0, len(h.usageStates))
+	for _, state := range h.usageStates {
+		if state != nil {
+			states = append(states, state)
+		}
+	}
+	h.mu.Unlock()
+	for _, state := range states {
+		state.mu.Lock()
+		idle := state.isIdleLocked()
+		state.mu.Unlock()
+		if !idle {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainUsageContext waits until all plugin-side in-flight, queued, and
+// asynchronously replaying usage records finish draining, or until ctx is done.
+// It returns true when all plugin usage states became idle before ctx expired.
+func (h *Host) DrainUsageContext(ctx context.Context) bool {
+	if h == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		h.mu.Lock()
+		states := make([]*pluginUsageState, 0, len(h.usageStates))
+		for _, state := range h.usageStates {
+			if state != nil {
+				states = append(states, state)
+			}
+		}
+		h.mu.Unlock()
+
+		var pendingState *pluginUsageState
+		for _, state := range states {
+			state.mu.Lock()
+			idle := state.isIdleLocked()
+			state.mu.Unlock()
+			if !idle {
+				pendingState = state
+				break
+			}
+		}
+		if pendingState == nil {
+			return true
+		}
+		if !waitPluginUsageStateIdle(ctx, pendingState) {
+			return false
+		}
+	}
+}
+
+func waitPluginUsageStateIdle(ctx context.Context, state *pluginUsageState) bool {
+	if state == nil {
+		return true
+	}
+	state.mu.Lock()
+	if state.isIdleLocked() {
+		state.mu.Unlock()
+		return true
+	}
+	if contextDone(ctx) {
+		state.mu.Unlock()
+		return false
+	}
+	stopWake := context.AfterFunc(ctx, func() {
+		state.mu.Lock()
+		state.cond.Broadcast()
+		state.mu.Unlock()
+	})
+	defer stopWake()
+	for !state.isIdleLocked() && !contextDone(ctx) {
+		state.cond.Wait()
+	}
+	idle := state.isIdleLocked()
+	state.mu.Unlock()
+	return idle
+}
+
 func (h *Host) clearAllUsageReplacements() {
 	if h == nil {
 		return
@@ -615,6 +742,7 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		ParentSessionID:      parentSessionID,
 		AuthID:               record.AuthID,
 		AuthIndex:            record.AuthIndex,
+		AccountID:            strings.TrimSpace(record.AccountID),
 		AuthType:             record.AuthType,
 		Source:               record.Source,
 		ReasoningEffort:      record.ReasoningEffort,
@@ -653,9 +781,50 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 			TextOutputTokens:      coreusage.CloneInt64Ptr(record.Detail.TextOutputTokens),
 			ImageOutputTokens:     coreusage.CloneInt64Ptr(record.Detail.ImageOutputTokens),
 			AudioOutputTokens:     coreusage.CloneInt64Ptr(record.Detail.AudioOutputTokens),
+			Measurements:          pluginapi.UsageMeasurementsPtr(pluginUsageMeasurementsFromCore(record.Detail.MeasurementSlice())),
 		},
 		ResponseHeaders: cloneHeader(record.ResponseHeaders),
 	})
+}
+
+func pluginUsageMeasurementsFromCore(items []coreusage.Measurement) []pluginapi.UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]pluginapi.UsageMeasurement, len(items))
+	for i, item := range items {
+		var valPtr *float64
+		if item.Value != nil {
+			v := *item.Value
+			valPtr = &v
+		}
+		out[i] = pluginapi.UsageMeasurement{
+			Name:  item.Name,
+			Value: valPtr,
+			Unit:  item.Unit,
+		}
+	}
+	return out
+}
+
+func clonePluginUsageMeasurements(items []pluginapi.UsageMeasurement) []pluginapi.UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]pluginapi.UsageMeasurement, len(items))
+	for i, item := range items {
+		var valPtr *float64
+		if item.Value != nil {
+			v := *item.Value
+			valPtr = &v
+		}
+		out[i] = pluginapi.UsageMeasurement{
+			Name:  item.Name,
+			Value: valPtr,
+			Unit:  item.Unit,
+		}
+	}
+	return out
 }
 
 func (a *thinkingAdapter) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) (out []byte, err error) {
@@ -677,16 +846,89 @@ func (a *thinkingAdapter) Apply(body []byte, config thinking.ThinkingConfig, mod
 			Budget: config.Budget,
 			Level:  string(config.Level),
 		},
-		Body: bytes.Clone(body),
+		Body: adapterBody(body, a.applier),
 	})
 	if errApply != nil || len(resp.Body) == 0 {
 		return bytes.Clone(body), nil
 	}
-	return bytes.Clone(resp.Body), nil
+	return adapterBody(resp.Body, a.applier), nil
+}
+
+// A public result must not alias caller storage on fallback or passthrough.
+func normalizedBody(src, out []byte) []byte {
+	if len(src) == 0 && len(out) == 0 || len(src) > 0 && len(out) > 0 && &src[0] == &out[0] {
+		return bytes.Clone(out)
+	}
+	return out
+}
+
+func (h *Host) hasActiveCapability(match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil {
+		return false
+	}
+	return h.hasActiveCapabilityWithPrecheckSnapshot(h.Snapshot(), match)
+}
+
+func (h *Host) hasActiveCapabilityWithPrecheckSnapshot(precheckSnap *Snapshot, match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil || precheckSnap == nil || len(precheckSnap.records) == 0 {
+		return false
+	}
+	hasCandidate := false
+	for _, record := range precheckSnap.records {
+		if match(record.plugin.Capabilities) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	currentSnap := h.Snapshot()
+	if currentSnap == nil || len(currentSnap.records) == 0 {
+		return false
+	}
+	for _, record := range currentSnap.records {
+		if match(record.plugin.Capabilities) && h.recordCurrentLocked(record) && !h.isPluginFusedLocked(record.id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) HasActiveRequestNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestNormalizer != nil
+	})
+}
+
+func (h *Host) HasActiveRequestTranslator() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseBeforeNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseBeforeTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseTranslator() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseAfterNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseAfterTranslator != nil
+	})
 }
 
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {
-	current := bytes.Clone(body)
+	current := body
 	for _, record := range h.activeRecords() {
 		if h.isPluginFused(record.id) || record.plugin.Capabilities.RequestNormalizer == nil {
 			continue
@@ -695,7 +937,7 @@ func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Form
 			current = normalized
 		}
 	}
-	return current
+	return normalizedBody(body, current)
 }
 
 func (h *Host) TranslateRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) ([]byte, bool) {
@@ -711,7 +953,7 @@ func (h *Host) TranslateRequest(ctx context.Context, from, to sdktranslator.Form
 }
 
 func (h *Host) NormalizeResponseBefore(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) []byte {
-	current := bytes.Clone(body)
+	current := body
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseBeforeTranslator
 		if h.isPluginFused(record.id) || normalizer == nil {
@@ -721,7 +963,7 @@ func (h *Host) NormalizeResponseBefore(ctx context.Context, from, to sdktranslat
 			current = normalized
 		}
 	}
-	return current
+	return normalizedBody(body, current)
 }
 
 func (h *Host) TranslateResponse(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) ([]byte, bool) {
@@ -738,7 +980,7 @@ func (h *Host) TranslateResponse(ctx context.Context, from, to sdktranslator.For
 }
 
 func (h *Host) NormalizeResponseAfter(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) []byte {
-	current := bytes.Clone(body)
+	current := body
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseAfterTranslator
 		if h.isPluginFused(record.id) || normalizer == nil {
@@ -748,7 +990,7 @@ func (h *Host) NormalizeResponseAfter(ctx context.Context, from, to sdktranslato
 			current = normalized
 		}
 	}
-	return current
+	return normalizedBody(body, current)
 }
 
 func (h *Host) callRequestNormalizer(ctx context.Context, record capabilityRecord, from, to sdktranslator.Format, model string, body []byte, stream bool) (out []byte, ok bool) {
@@ -767,12 +1009,12 @@ func (h *Host) callRequestNormalizer(ctx context.Context, record capabilityRecor
 		ToFormat:   to.String(),
 		Model:      model,
 		Stream:     stream,
-		Body:       bytes.Clone(body),
+		Body:       adapterBody(body, record.plugin.Capabilities.RequestNormalizer),
 	})
 	if errNormalizeRequest != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return bytes.Clone(resp.Body), true
+	return adapterBody(resp.Body, record.plugin.Capabilities.RequestNormalizer), true
 }
 
 func (h *Host) callRequestTranslator(ctx context.Context, record capabilityRecord, from, to sdktranslator.Format, model string, body []byte, stream bool) (out []byte, ok bool) {
@@ -791,12 +1033,12 @@ func (h *Host) callRequestTranslator(ctx context.Context, record capabilityRecor
 		ToFormat:   to.String(),
 		Model:      model,
 		Stream:     stream,
-		Body:       bytes.Clone(body),
+		Body:       adapterBody(body, record.plugin.Capabilities.RequestTranslator),
 	})
 	if errTranslateRequest != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return bytes.Clone(resp.Body), true
+	return adapterBody(resp.Body, record.plugin.Capabilities.RequestTranslator), true
 }
 
 func (h *Host) callResponseNormalizer(ctx context.Context, record capabilityRecord, method string, normalizer pluginapi.ResponseNormalizer, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) (out []byte, ok bool) {
@@ -810,19 +1052,26 @@ func (h *Host) callResponseNormalizer(ctx context.Context, record capabilityReco
 			ok = false
 		}
 	}()
+	if stream && binaryAdapter(normalizer) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		originalRequestRawJSON, requestRawJSON = pluginwire.RequestPair(ctx, originalRequestRawJSON, requestRawJSON)
+		ctx = context.WithValue(ctx, ownedSegmentKey{}, [][]byte{originalRequestRawJSON, requestRawJSON})
+	}
 	resp, errNormalizeResponse := normalizer.NormalizeResponse(ctx, pluginapi.ResponseTransformRequest{
 		FromFormat:        from.String(),
 		ToFormat:          to.String(),
 		Model:             model,
 		Stream:            stream,
-		OriginalRequest:   bytes.Clone(originalRequestRawJSON),
-		TranslatedRequest: bytes.Clone(requestRawJSON),
-		Body:              bytes.Clone(body),
+		OriginalRequest:   adapterBody(originalRequestRawJSON, normalizer),
+		TranslatedRequest: adapterBody(requestRawJSON, normalizer),
+		Body:              adapterBody(body, normalizer),
 	})
 	if errNormalizeResponse != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return bytes.Clone(resp.Body), true
+	return adapterBody(resp.Body, normalizer), true
 }
 
 func (h *Host) callResponseTranslator(ctx context.Context, record capabilityRecord, translator pluginapi.ResponseTranslator, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) (out []byte, ok bool) {
@@ -836,17 +1085,24 @@ func (h *Host) callResponseTranslator(ctx context.Context, record capabilityReco
 			ok = false
 		}
 	}()
+	if stream && binaryAdapter(translator) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		originalRequestRawJSON, requestRawJSON = pluginwire.RequestPair(ctx, originalRequestRawJSON, requestRawJSON)
+		ctx = context.WithValue(ctx, ownedSegmentKey{}, [][]byte{originalRequestRawJSON, requestRawJSON})
+	}
 	resp, errTranslateResponse := translator.TranslateResponse(ctx, pluginapi.ResponseTransformRequest{
 		FromFormat:        from.String(),
 		ToFormat:          to.String(),
 		Model:             model,
 		Stream:            stream,
-		OriginalRequest:   bytes.Clone(originalRequestRawJSON),
-		TranslatedRequest: bytes.Clone(requestRawJSON),
-		Body:              bytes.Clone(body),
+		OriginalRequest:   adapterBody(originalRequestRawJSON, translator),
+		TranslatedRequest: adapterBody(requestRawJSON, translator),
+		Body:              adapterBody(body, translator),
 	})
 	if errTranslateResponse != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return bytes.Clone(resp.Body), true
+	return adapterBody(resp.Body, translator), true
 }

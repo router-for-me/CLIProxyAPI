@@ -93,9 +93,9 @@ func providerKindOf(provider string) (ProviderKind, bool) {
 	return kind, ok
 }
 
-// ProviderSupportsQuotaObservation reports whether the provider has a row in
+// ProviderHasQuotaSnapshot reports whether the provider has a row in
 // the quota registry, so its credentials carry a QuotaSnapshot.
-func ProviderSupportsQuotaObservation(provider string) bool {
+func ProviderHasQuotaSnapshot(provider string) bool {
 	_, ok := providerKindOf(provider)
 	return ok
 }

@@ -106,6 +106,76 @@ func TestReadRequestBodyMalformedGzip(t *testing.T) {
 	}
 }
 
+func TestReadRawRequestBodyContentLengthHint(t *testing.T) {
+	payload := bytes.Repeat([]byte("A"), 1500*1024)
+
+	t.Run("exact content length single buffer", func(t *testing.T) {
+		c, _ := newBodyRequest(t, payload, "")
+		got, err := ReadRawRequestBody(c)
+		if err != nil {
+			t.Fatalf("ReadRawRequestBody: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("got %d bytes, want %d bytes", len(got), len(payload))
+		}
+
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				got, errRead := readAllWithContentLengthHint(bytes.NewReader(payload), int64(len(payload)), 0)
+				if errRead != nil || len(got) != len(payload) {
+					b.Fatalf("read failed: len=%d err=%v", len(got), errRead)
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > int64(len(payload))+64*1024 {
+			t.Fatalf("readAllWithContentLengthHint allocated %d B/op for %d byte payload", res.AllocedBytesPerOp(), len(payload))
+		}
+	})
+
+	t.Run("chunked unknown content length", func(t *testing.T) {
+		c, _ := newBodyRequest(t, payload[:1024], "")
+		c.Request.ContentLength = -1
+		got, err := ReadRawRequestBody(c)
+		if err != nil {
+			t.Fatalf("ReadRawRequestBody: %v", err)
+		}
+		if !bytes.Equal(got, payload[:1024]) {
+			t.Fatalf("got %d bytes, want 1024", len(got))
+		}
+	})
+
+	t.Run("spoofed huge content length is capped safely", func(t *testing.T) {
+		small := []byte("hello")
+		got, err := readAllWithContentLengthHint(bytes.NewReader(small), 1<<40, 1024)
+		if err != nil {
+			t.Fatalf("readAllWithContentLengthHint: %v", err)
+		}
+		if !bytes.Equal(got, small) {
+			t.Fatalf("got %q, want %q", got, small)
+		}
+	})
+
+	t.Run("body larger than content length hint still reads completely", func(t *testing.T) {
+		full := bytes.Repeat([]byte("x"), 4096)
+		got, err := readAllWithContentLengthHint(bytes.NewReader(full), 128, 0)
+		if err != nil {
+			t.Fatalf("readAllWithContentLengthHint: %v", err)
+		}
+		if !bytes.Equal(got, full) {
+			t.Fatalf("got %d bytes, want %d", len(got), len(full))
+		}
+	})
+
+	t.Run("nil body matches GetRawData error", func(t *testing.T) {
+		c, _ := newBodyRequest(t, nil, "")
+		c.Request.Body = nil
+		if _, err := ReadRawRequestBody(c); err == nil {
+			t.Fatal("expected error for nil request body")
+		}
+	})
+}
+
 func asMaxBytesErr(err error, target **http.MaxBytesError) bool {
 	for err != nil {
 		if mbe, ok := err.(*http.MaxBytesError); ok {

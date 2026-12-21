@@ -51,6 +51,49 @@ func TestParseConfigBytes_AntigravityConnectionPool(t *testing.T) {
 	}
 }
 
+func TestParseConfigBytesMetaConnectionPoolFlatAndV8(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "flat",
+			yaml: "meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: 90s\n    max-idle-conns-per-host: 4\n",
+		},
+		{
+			name: "v8",
+			yaml: "upstream:\n  meta:\n    connection-pool:\n      enabled: true\n      idle-conn-timeout: 90s\n      max-idle-conns-per-host: 4\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(tc.yaml))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			if cfg.Meta.ConnectionPool.Enabled == nil || !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatalf("Enabled = %v, want true", cfg.Meta.ConnectionPool.Enabled)
+			}
+			if cfg.Meta.ConnectionPool.IdleConnTimeout != "90s" {
+				t.Fatalf("IdleConnTimeout = %q, want 90s", cfg.Meta.ConnectionPool.IdleConnTimeout)
+			}
+			if cfg.Meta.ConnectionPool.MaxIdleConnsPerHost == nil || *cfg.Meta.ConnectionPool.MaxIdleConnsPerHost != 4 {
+				t.Fatalf("MaxIdleConnsPerHost = %v, want 4", cfg.Meta.ConnectionPool.MaxIdleConnsPerHost)
+			}
+			cloned := cfg.CloneForRuntime()
+			*cloned.Meta.ConnectionPool.Enabled = false
+			if !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatal("CloneForRuntime() aliased Meta.ConnectionPool.Enabled pointer")
+			}
+		})
+	}
+
+	for _, bad := range []string{"0s", "-5s", "not-a-duration"} {
+		if _, errParse := ParseConfigBytes([]byte("meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: " + bad + "\n")); errParse == nil {
+			t.Fatalf("expected error for invalid meta.connection-pool.idle-conn-timeout %q", bad)
+		}
+	}
+}
+
 func TestCloneForRuntimeDeepCopiesConfig(t *testing.T) {
 	cfg := sampleCloneRuntimeConfig()
 
@@ -467,5 +510,46 @@ api-keys:
 	}
 	if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Cloak == nil || len(cfg.ClaudeKey[0].Cloak.SensitivePatternsReplace) != 1 || cfg.ClaudeKey[0].Cloak.SensitivePatternsReplace[0].Replacement != "Claude" {
 		t.Fatalf("ClaudeKey[0].Cloak.SensitivePatternsReplace = %#v", cfg.ClaudeKey)
+	}
+}
+
+func TestV8Validate_DevinModelLevelCooling(t *testing.T) {
+	v8YAML := []byte(`config-version: 8
+oauth:
+  providers:
+    devin:
+      model-level-cooling: true
+`)
+	if err := ValidateV8Config(v8YAML); err != nil {
+		t.Fatalf("ValidateV8Config() error = %v", err)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if !cfg.Devin.ModelLevelCooling {
+		t.Fatal("cfg.Devin.ModelLevelCooling = false, want true")
+	}
+	if cloned := cfg.CloneForRuntime(); cloned == nil || !cloned.Devin.ModelLevelCooling {
+		t.Fatalf("CloneForRuntime().Devin.ModelLevelCooling = false, want true")
+	}
+
+	legacyYAML := []byte(`devin:
+  model-level-cooling: true
+`)
+	legacyCfg, errLegacy := ParseConfigBytes(legacyYAML)
+	if errLegacy != nil {
+		t.Fatalf("ParseConfigBytes(legacy) error = %v", errLegacy)
+	}
+	if !legacyCfg.Devin.ModelLevelCooling {
+		t.Fatal("legacyCfg.Devin.ModelLevelCooling = false, want true")
+	}
+
+	defaultCfg, errDefault := ParseConfigBytes([]byte("config-version: 8\n"))
+	if errDefault != nil {
+		t.Fatalf("ParseConfigBytes(default) error = %v", errDefault)
+	}
+	if defaultCfg.Devin.ModelLevelCooling {
+		t.Fatal("defaultCfg.Devin.ModelLevelCooling = true, want false")
 	}
 }

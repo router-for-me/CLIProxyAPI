@@ -352,7 +352,7 @@ func TestQuotaSnapshotLegacyRestore(t *testing.T) {
 			if record.Model != model {
 				continue
 			}
-			value, err := strconv.ParseFloat(record.legacySignals[http.CanonicalHeaderKey("Anthropic-Ratelimit-Unified-"+header+"-Utilization")], 64)
+			value, err := strconv.ParseFloat(record.Quota.Signals[http.CanonicalHeaderKey("Anthropic-Ratelimit-Unified-"+header+"-Utilization")], 64)
 			if err != nil {
 				t.Fatalf("legacy %s %s utilization: %v", model, header, err)
 			}

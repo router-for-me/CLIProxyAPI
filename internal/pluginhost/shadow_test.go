@@ -846,3 +846,36 @@ func TestAcquireShadowPluginLoadDoesNotReuseResidentImage(t *testing.T) {
 		}
 	}
 }
+
+func TestAcquireShadowPluginLoadWithDigestReturnsFullSHA256(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "digest-fixture.so")
+	content := []byte("full-sha256-shadow-fixture-payload")
+	if errWrite := os.WriteFile(source, content, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	wantSum := sha256.Sum256(content)
+	wantDigest := hex.EncodeToString(wantSum[:])
+
+	file := pluginFile{ID: "shadow-digest-test", Path: source}
+	firstPath, firstDigest, releaseFirst, errFirst := acquireShadowPluginLoadWithDigest(file)
+	if errFirst != nil {
+		t.Fatalf("acquireShadowPluginLoadWithDigest() first error = %v", errFirst)
+	}
+	releaseFirst()
+	if firstDigest != wantDigest || len(firstDigest) != 64 {
+		t.Fatalf("first digest = %q (len=%d), want full 64-char sha256 %q", firstDigest, len(firstDigest), wantDigest)
+	}
+	if _, errStat := os.Stat(firstPath); errStat != nil {
+		t.Fatalf("shadow path %s missing: %v", firstPath, errStat)
+	}
+
+	// Second call hits the shadow path check / reload path and still returns the full 64-char digest.
+	_, secondDigest, releaseSecond, errSecond := acquireShadowPluginLoadWithDigest(file)
+	if errSecond != nil {
+		t.Fatalf("acquireShadowPluginLoadWithDigest() second error = %v", errSecond)
+	}
+	releaseSecond()
+	if secondDigest != wantDigest {
+		t.Fatalf("second digest = %q, want %q", secondDigest, wantDigest)
+	}
+}

@@ -175,6 +175,23 @@ func (h *handlerDirectExecutorInterceptorHost) PluginExecutorRequestToFormat(plu
 	return sdktranslator.FormatCodex
 }
 
+func TestVideoForcedCodexProviderRejectsPluginRouter(t *testing.T) {
+	for _, kind := range []pluginapi.ModelRouteTargetKind{pluginapi.ModelRouteTargetExecutor, pluginapi.ModelRouteTargetSelf} {
+		host := &handlerDirectExecutorRouteHost{}
+		host.hasRouters = true
+		host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{Handled: true, TargetKind: kind, Target: "other-executor"}, true
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		protocol := sdktranslator.FormatOpenAIResponse.String()
+		_, failure := handler.ExecuteProtocolWithAuthManager(t.Context(), ProtocolExecutionRequest{EntryProtocol: protocol, ExitProtocol: protocol, ForcedProvider: "codex", Model: "gpt-6.3-astra", Body: []byte(`{"model":"gpt-6.3-astra"}`)})
+		if failure == nil || failure.StatusCode != http.StatusBadRequest || host.lastPluginID != "" {
+			t.Fatalf("route %s: failure=%v plugin=%q", kind, failure, host.lastPluginID)
+		}
+	}
+}
+
 func TestHandlerModelRouterRoutesBeforeRequestDetails(t *testing.T) {
 	originalModel := "handler-router-original-model"
 	targetPluginID := "websearch-plugin"
@@ -384,7 +401,7 @@ func TestApplyModelRouterSkipsHostsWithoutRouters(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -417,7 +434,7 @@ func TestApplyModelRouterSkipsHostWithoutDetector(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
 	handler.SetModelRouterHost(host)
 
-	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	got := handler.applyModelRouter(context.Background(), "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 	if got.ExecutorPluginID != "" || got.Provider != "" {
 		t.Fatalf("applyModelRouter() = %#v, want no routing decision", got)
 	}
@@ -439,7 +456,7 @@ func TestApplyModelRouterRestoresQueryFromContext(t *testing.T) {
 	// execOptions.Query is intentionally empty; the inbound query must be recovered
 	// from the embedded gin context, mirroring plain HTTP requests.
 	ctx := contextWithQuery(url.Values{"session": []string{"abc"}})
-	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, modelExecutionOptions{})
+	handler.applyModelRouter(ctx, "openai", "model", []byte(`{"model":"model"}`), false, "", modelExecutionOptions{})
 
 	if gotQuery.Get("session") != "abc" {
 		t.Fatalf("route query = %#v, want session=abc recovered from gin context", gotQuery)

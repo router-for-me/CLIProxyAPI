@@ -7,6 +7,25 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
+func TestVertexStreamFunctionCallArgumentsAppend(t *testing.T) {
+	asm := NewVertexPartialArgsAssembler()
+	var got string
+	for _, frame := range []string{
+		`{"partialArgs":[{"jsonPath":"$.items[]","stringValue":"a","willContinue":true}],"willContinue":true}`,
+		`{"partialArgs":[{"jsonPath":"$.items[]","stringValue":"b"},{"jsonPath":"$.items[]","boolValue":false}],"willContinue":true}`,
+		`{"partialArgs":[{"jsonPath":"$.items[]"}]}`,
+	} {
+		delta, _ := asm.PushFunctionCall(ojson.Parse(frame))
+		if asm.Err() != nil {
+			t.Fatal(asm.Err())
+		}
+		got += delta
+	}
+	if got != `{"items":["ab",false]}` || got != asm.FullArguments() {
+		t.Fatalf("unexpected arguments: %s", got)
+	}
+}
+
 func TestVertexPartialArgsAssembler_ComplexTypesAndPaths(t *testing.T) {
 	chunks := []string{
 		`{"name":"complex_tool","partialArgs":[{"jsonPath":"$.query","stringValue":"line1\n\"quoted\"\\slash\t","willContinue":true}],"willContinue":true}`,

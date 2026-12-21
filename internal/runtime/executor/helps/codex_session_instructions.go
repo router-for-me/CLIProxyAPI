@@ -114,12 +114,28 @@ func (s *codexSessionInstructionStore) load(ctx context.Context, key, candidate 
 }
 
 func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	scope := codexSessionScope(req, opts)
+	if scope == "" {
+		return ""
+	}
+	return "cpa:codex:session-instructions:v1:" + scope
+}
+
+func codexCallerHash(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	caller, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	if caller == "" {
 		caller, _ = req.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	}
 	caller = strings.TrimSpace(caller)
 	if caller == "" || len(caller) > 256 {
+		return ""
+	}
+	return kvstore.HashKeyPart(caller)
+}
+
+func codexSessionScope(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	caller := codexCallerHash(req, opts)
+	if caller == "" {
 		return ""
 	}
 	var sessionID string
@@ -138,7 +154,7 @@ func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	if sessionID == "" {
 		return ""
 	}
-	return "cpa:codex:session-instructions:v1:" + kvstore.HashKeyPart(caller) + ":" + kvstore.HashKeyPart(sessionID)
+	return caller + ":" + kvstore.HashKeyPart(sessionID)
 }
 
 func CodexSessionInstructionErrorStatus(err error) int {

@@ -2079,6 +2079,7 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 				Exceeded:      true,
 				Reason:        "credential_quota",
 				NextRecoverAt: now.Add(2 * time.Minute),
+				ObservedAt:    now.Add(-time.Minute),
 			},
 			forceCooldownUntil:  now.Add(10 * time.Minute),
 			credQuotaForceUntil: now.Add(2 * time.Minute),
@@ -2093,17 +2094,20 @@ func TestIssue7431_SameLayerForceCooldownAndPersistenceAndEpochRaces(t *testing.
 				},
 			},
 		}
-		existing.QuotaSnapshot.Observe(DevinStatusObservation(SourceRefresh, "", 0, 0, now.Add(time.Hour), now.Add(24*time.Hour), time.Time{}, time.Time{}, now.Add(-time.Minute)))
 		refreshed := existing.Clone()
-		refreshed.QuotaSnapshot.Observe(DevinStatusObservation(SourceRefresh, "", 80, 90, now.Add(time.Hour), now.Add(24*time.Hour), time.Time{}, time.Time{}, now.Add(time.Second)))
+		refreshed.Quota.ObservedAt = now.Add(time.Second)
+		refreshed.Quota.Signals = map[string]string{
+			"daily_quota_remaining_percent":  "80",
+			"weekly_quota_remaining_percent": "90",
+		}
 
 		evalNow := now.Add(2 * time.Second)
-		if !applyDevinQuotaRestoration(refreshed, existing, evalNow) {
-			t.Fatal("expected applyDevinQuotaRestoration to return true")
+		if !ApplyDevinQuotaRestoration(refreshed, existing, evalNow) {
+			t.Fatal("expected ApplyDevinQuotaRestoration to return true")
 		}
 		if IsAuthAvailableForModel(refreshed, "devin-m1", now.Add(5*time.Minute)) ||
 			IsAuthAvailableForModel(refreshed, "", now.Add(5*time.Minute)) {
-			t.Fatalf("applyDevinQuotaRestoration wiped unrelated 10m independent auth force cooldown: %+v", refreshed)
+			t.Fatalf("ApplyDevinQuotaRestoration wiped unrelated 10m independent auth force cooldown: %+v", refreshed)
 		}
 	})
 

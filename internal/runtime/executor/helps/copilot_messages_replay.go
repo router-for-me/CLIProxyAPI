@@ -3,7 +3,6 @@ package helps
 import (
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
@@ -14,14 +13,10 @@ import (
 // represent signed/redacted blocks or their position among those calls.
 // Keep the original blocks server-side; an unsigned sibling is a candidate
 // too and must invalidate an otherwise indistinguishable signed response.
-type copilotMessagesEntry struct {
-	content   string
-	ambiguous atomic.Bool
-}
-
 type CopilotMessagesCapture struct {
-	links  *CopilotTurnLinks
-	prefix uuid.UUID
+	DraftTools bool
+	links      *CopilotTurnLinks
+	prefix     uuid.UUID
 }
 
 type messagesProjection struct {
@@ -106,18 +101,18 @@ func (c *CopilotMessagesCapture) Observe(content ojson.Result) {
 	if !ok {
 		return
 	}
+	if c.DraftTools {
+		p.text = ""
+	}
 	key := p.key(c.prefix)
 	if key == uuid.Nil {
 		return
 	}
-	entry := &copilotMessagesEntry{}
-	if p.signed {
-		entry.content = strings.Clone(content.Raw)
+	var entry copilotReplayEntry
+	if p.signed || c.DraftTools {
+		entry.Output = strings.Clone(content.Raw)
 	}
-	old := c.links.messages.GetOrAdd(key, func() *copilotMessagesEntry { return entry })
-	if old.content != entry.content {
-		old.ambiguous.Store(true)
-	}
+	c.links.rememberReplay(messagesReplay, entry, key)
 }
 
 // Verify the source call batch as well as the translated one. A translator
@@ -172,13 +167,13 @@ func (p *messagesProjection) matchesChat(msg, results ojson.Result, sourceTail [
 // Bind replay to BOTH transcripts: the client's complete prefix and the
 // selected account's translated prefix, including system and earlier restored
 // blocks. If translation merged assistant messages, there is no safe mapping.
-func (c *CopilotTurnLinks) PrepareMessagesReplay(doc *ojson.Doc, source ojson.Result, authID string, opts cliproxyexecutor.Options) (*CopilotMessagesCapture, bool) {
+func (c *CopilotTurnLinks) PrepareMessagesReplay(doc *ojson.Doc, source ojson.Result, authID string, opts cliproxyexecutor.Options, draft bool) (*CopilotMessagesCapture, bool) {
 	seed := copilotReplaySeed(authID, opts, doc.Get("model").String())
 	if seed == uuid.Nil {
 		return nil, false
 	}
 	mode := doc.Get("thinking.type").String()
-	if mode != "enabled" && mode != "adaptive" {
+	if !draft && mode != "enabled" && mode != "adaptive" {
 		return nil, false
 	}
 	type anchor struct {
@@ -202,28 +197,31 @@ func (c *CopilotTurnLinks) PrepareMessagesReplay(doc *ojson.Doc, source ojson.Re
 			n++
 		}
 	}
-	if n != len(anchors) {
+	if source.Exists() && n != len(anchors) {
 		return nil, false
 	}
 	prefix := uuid.NewSHA1(seed, []byte(doc.Get("system").Raw))
 	restored := false
 	for i, msg := range wire {
 		if msg.Get("role").String() == "assistant" {
-			a := anchors[0]
-			anchors = anchors[1:]
+			var a anchor
+			base := prefix
+			if source.Exists() {
+				a, anchors = anchors[0], anchors[1:]
+				base = uuid.NewSHA1(prefix, a.prefix[:])
+			}
 			p, ok := projectMessagesBlocks(msg.Get("content"), false)
-			if ok && i+1 < len(wire) && p.matchesChat(a.msg, wire[i+1], a.tail) {
-				key := p.key(uuid.NewSHA1(prefix, a.prefix[:]))
-				if entry, found := c.messages.Get(key); found && !entry.ambiguous.Load() && entry.content != "" {
+			if ok && i+1 < len(wire) && (!source.Exists() || p.matchesChat(a.msg, wire[i+1], a.tail)) {
+				if content := c.lookupReplay(messagesReplay, p.key(base)).Output; content != "" {
 					// Chat clients may omit visible reasoning. If echoed, it must match.
 					echo := a.msg.Get("reasoning_content")
 					match := !echo.Exists() || echo.Type == ojson.Null
 					if !match {
-						cached, _ := projectMessagesBlocks(ojson.Parse(entry.content), true)
+						cached, _ := projectMessagesBlocks(ojson.Parse(content), true)
 						match = echo.Type == ojson.String && echo.String() == cached.reasoning
 					}
 					path := "messages." + strconv.Itoa(i)
-					if match && doc.SetRaw(path+".content", entry.content) == nil {
+					if match && doc.SetRaw(path+".content", content) == nil {
 						msg = doc.Get(path)
 						restored = true
 					}
@@ -232,5 +230,8 @@ func (c *CopilotTurnLinks) PrepareMessagesReplay(doc *ojson.Doc, source ojson.Re
 		}
 		prefix = uuid.NewSHA1(prefix, []byte(msg.Raw))
 	}
-	return &CopilotMessagesCapture{links: c, prefix: uuid.NewSHA1(prefix, sourcePrefix[:])}, restored
+	if source.Exists() {
+		prefix = uuid.NewSHA1(prefix, sourcePrefix[:])
+	}
+	return &CopilotMessagesCapture{links: c, prefix: prefix}, restored
 }

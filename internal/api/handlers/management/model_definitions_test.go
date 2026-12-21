@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,6 +277,93 @@ func TestRefreshModelDefinitions_UpdatesCatalogAndReportsChangedProviders(t *tes
 	}
 }
 
+func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
+	modelsDir := filepath.Join("..", "..", "..", "registry", "models")
+	baseModels, errReadModels := os.ReadFile(filepath.Join(modelsDir, "models.json"))
+	if errReadModels != nil {
+		t.Fatal(errReadModels)
+	}
+	baseCodex, errReadCodex := os.ReadFile(filepath.Join(modelsDir, "codex_client_models.json"))
+	if errReadCodex != nil {
+		t.Fatal(errReadCodex)
+	}
+	baseDevin, errReadDevin := os.ReadFile(filepath.Join(modelsDir, "devin_models.json"))
+	if errReadDevin != nil {
+		t.Fatal(errReadDevin)
+	}
+
+	generalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseModels)
+	}))
+	t.Cleanup(generalSrv.Close)
+
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseCodex)
+	}))
+	t.Cleanup(codexSrv.Close)
+
+	devinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(baseDevin)
+	}))
+	t.Cleanup(devinSrv.Close)
+
+	var proxiedHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits.Add(1)
+		outbound, errReq := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
+		if errReq != nil {
+			http.Error(w, errReq.Error(), http.StatusBadGateway)
+			return
+		}
+		outbound.Header = r.Header.Clone()
+		direct := &http.Client{Transport: &http.Transport{Proxy: nil}}
+		resp, errDo := direct.Do(outbound)
+		if errDo != nil {
+			http.Error(w, errDo.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				t.Errorf("proxy upstream response body close error: %v", errClose)
+			}
+		}()
+		for key, values := range resp.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	cfg := &config.Config{
+		AuthDir: t.TempDir(),
+		SDKConfig: config.SDKConfig{
+			ProxyURL: proxySrv.URL,
+		},
+		Models: config.ModelCatalogs{
+			Catalog:      generalSrv.URL,
+			CodexCatalog: codexSrv.URL,
+			DevinCatalog: devinSrv.URL,
+		},
+	}
+	h := NewHandlerWithoutConfigFilePath(cfg, nil)
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/model-definitions/refresh", nil)
+	h.RefreshModelDefinitions(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if proxiedHits.Load() != 3 {
+		t.Fatalf("proxiedHits = %d, want 3 (all three catalogs routed via configured proxy-url)", proxiedHits.Load())
+	}
+}
+
 type oauthCatalogPlugin struct {
 	provider string
 	models   []pluginapi.ModelInfo
@@ -428,5 +516,291 @@ func TestGetStaticModelDefinitions_V8NamespacesCopilotAndDevin(t *testing.T) {
 	claudeV0 := invokeV8("claude", false)
 	if claudeV8[0].ID != claudeV0[0].ID || strings.HasPrefix(claudeV8[0].ID, "claude/") {
 		t.Fatalf("claude models should remain unprefixed: v8=%q v0=%q", claudeV8[0].ID, claudeV0[0].ID)
+	}
+}
+
+func TestGetStaticModelDefinitions_V8MergesDiscoveredCandidatesLeavingV0Unchanged(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const clientID = "issue-8839-mgmt-ag"
+	reg.UnregisterClient(clientID)
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	if _, ok := reg.ReplaceClientModelsWithCandidates(clientID, "antigravity", reg.ClientRegistrationEpoch(clientID), nil, []*registry.ModelInfo{
+		{ID: "gemini-4-hydrogen-xhigh", DisplayName: "Should Not Clobber Static"},
+		{ID: "gemini-4-hydrogen-low", DisplayName: "Gemini 4 Hydrogen (Low)", Type: "antigravity", OwnedBy: "antigravity"},
+		{ID: "gemini-4-hydrogen-sonar", DisplayName: "Gemini 4 Hydrogen Sonar", Type: "antigravity", OwnedBy: "antigravity"},
+	}); !ok {
+		t.Fatal("ReplaceClientModelsWithCandidates failed")
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	invoke := func(v8 bool) []registry.ModelInfo {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		if v8 {
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		ctx.Params = gin.Params{{Key: "channel", Value: "Antigravity"}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/Antigravity", nil)
+		h.GetStaticModelDefinitions(ctx)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("v8=%t status=%d body=%s", v8, rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Models []registry.ModelInfo `json:"models"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
+			t.Fatalf("unmarshal: %v", errUnmarshal)
+		}
+		return body.Models
+	}
+
+	v8Models := invoke(true)
+	v0Models := invoke(false)
+	staticModels := registry.GetStaticModelDefinitionsByChannel("antigravity")
+	if len(v0Models) != len(staticModels) {
+		t.Fatalf("v0 len=%d, want static len=%d", len(v0Models), len(staticModels))
+	}
+	if len(v8Models) != len(staticModels)+2 {
+		t.Fatalf("v8 len=%d, want %d", len(v8Models), len(staticModels)+2)
+	}
+	// Static ordering and metadata must be preserved; extra candidates appended in sorted order.
+	for i := range staticModels {
+		if v8Models[i].ID != staticModels[i].ID || v8Models[i].DisplayName != staticModels[i].DisplayName {
+			t.Fatalf("v8Models[%d] = (%q, %q), want static (%q, %q)", i, v8Models[i].ID, v8Models[i].DisplayName, staticModels[i].ID, staticModels[i].DisplayName)
+		}
+	}
+	if v8Models[len(staticModels)].ID != "gemini-4-hydrogen-low" || v8Models[len(staticModels)+1].ID != "gemini-4-hydrogen-sonar" {
+		t.Fatalf("appended candidates = [%q, %q], want [gemini-4-hydrogen-low, gemini-4-hydrogen-sonar]",
+			v8Models[len(staticModels)].ID, v8Models[len(staticModels)+1].ID)
+	}
+}
+
+func TestGetStaticModelDefinitions_V8ReturnsAntigravityCandidatesWhenStaticCatalogEmpty(t *testing.T) {
+	modelsDir := filepath.Join("..", "..", "..", "registry", "models")
+	baseModels, errRead := os.ReadFile(filepath.Join(modelsDir, "models.json"))
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	baseCodex, errCodex := os.ReadFile(filepath.Join(modelsDir, "codex_client_models.json"))
+	if errCodex != nil {
+		t.Fatal(errCodex)
+	}
+	baseDevin, errDevin := os.ReadFile(filepath.Join(modelsDir, "devin_models.json"))
+	if errDevin != nil {
+		t.Fatal(errDevin)
+	}
+
+	var rawCatalog map[string]json.RawMessage
+	if errUnmarshal := json.Unmarshal(baseModels, &rawCatalog); errUnmarshal != nil {
+		t.Fatal(errUnmarshal)
+	}
+	rawCatalog["antigravity"] = json.RawMessage("[]")
+	emptyAntigravityCatalog, errMarshal := json.Marshal(rawCatalog)
+	if errMarshal != nil {
+		t.Fatal(errMarshal)
+	}
+
+	var generalPayload atomic.Value
+	generalPayload.Store(emptyAntigravityCatalog)
+	generalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(generalPayload.Load().([]byte))
+	}))
+	t.Cleanup(generalSrv.Close)
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(baseCodex)
+	}))
+	t.Cleanup(codexSrv.Close)
+	devinSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(baseDevin)
+	}))
+	t.Cleanup(devinSrv.Close)
+
+	sources := config.ModelCatalogs{
+		Catalog:      generalSrv.URL,
+		CodexCatalog: codexSrv.URL,
+		DevinCatalog: devinSrv.URL,
+	}
+	t.Cleanup(func() {
+		generalPayload.Store(baseModels)
+		if _, errRestore := registry.RefreshModelCatalogsWithPolicy(context.Background(), sources, false); errRestore != nil {
+			t.Errorf("restore model catalogs failed: %v", errRestore)
+		}
+	})
+	if _, errRefresh := registry.RefreshModelCatalogsWithPolicy(context.Background(), sources, false); errRefresh != nil {
+		t.Fatalf("refresh empty antigravity catalog: %v", errRefresh)
+	}
+	if got := registry.GetStaticModelDefinitionsByChannel("antigravity"); len(got) != 0 {
+		t.Fatalf("expected empty static antigravity catalog, got %d models", len(got))
+	}
+
+	reg := registry.GetGlobalRegistry()
+	const clientID = "issue-8839-empty-static-ag"
+	reg.UnregisterClient(clientID)
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	// Simulate wildcard exclusion (*) where routable models are empty and no plugins exist.
+	if _, ok := reg.ReplaceClientModelsWithCandidates(clientID, "antigravity", reg.ClientRegistrationEpoch(clientID), nil, []*registry.ModelInfo{
+		{ID: "gemini-4-hydrogen-low", DisplayName: "Gemini 4 Hydrogen (Low)", Type: "antigravity", OwnedBy: "antigravity"},
+		{ID: "gemini-4-hydrogen-sonar", DisplayName: "Gemini 4 Hydrogen Sonar", Type: "antigravity", OwnedBy: "antigravity"},
+	}); !ok {
+		t.Fatal("ReplaceClientModelsWithCandidates failed")
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Set(ConfigV8ContextKey, true)
+	ctx.Params = gin.Params{{Key: "channel", Value: "antigravity"}}
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/antigravity", nil)
+	h.GetStaticModelDefinitions(ctx)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Models []registry.ModelInfo `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
+		t.Fatalf("unmarshal: %v", errUnmarshal)
+	}
+	if len(body.Models) != 2 || body.Models[0].ID != "gemini-4-hydrogen-low" || body.Models[1].ID != "gemini-4-hydrogen-sonar" {
+		t.Fatalf("models = %+v, want [gemini-4-hydrogen-low gemini-4-hydrogen-sonar]", body.Models)
+	}
+
+	// Even when routable models carry an alias/prefix, v8 must return native candidates rather than falling back to post-alias registry models.
+	if _, ok := reg.ReplaceClientModelsWithCandidates(clientID, "antigravity", reg.ClientRegistrationEpoch(clientID),
+		[]*registry.ModelInfo{{ID: "corp/custom-alias", Type: "antigravity", OwnedBy: "antigravity"}},
+		[]*registry.ModelInfo{{ID: "gemini-4-hydrogen-low", Type: "antigravity", OwnedBy: "antigravity"}},
+	); !ok {
+		t.Fatal("ReplaceClientModelsWithCandidates(aliased) failed")
+	}
+	recAliased := httptest.NewRecorder()
+	ctxAliased, _ := gin.CreateTestContext(recAliased)
+	ctxAliased.Set(ConfigV8ContextKey, true)
+	ctxAliased.Params = gin.Params{{Key: "channel", Value: "antigravity"}}
+	ctxAliased.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/antigravity", nil)
+	h.GetStaticModelDefinitions(ctxAliased)
+	if recAliased.Code != http.StatusOK {
+		t.Fatalf("aliased status=%d, want 200; body=%s", recAliased.Code, recAliased.Body.String())
+	}
+	var aliasedBody struct {
+		Models []registry.ModelInfo `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(recAliased.Body.Bytes(), &aliasedBody); errUnmarshal != nil {
+		t.Fatalf("unmarshal aliased: %v", errUnmarshal)
+	}
+	if len(aliasedBody.Models) != 1 || aliasedBody.Models[0].ID != "gemini-4-hydrogen-low" {
+		t.Fatalf("aliased empty-static models = %+v, want [gemini-4-hydrogen-low]", aliasedBody.Models)
+	}
+}
+
+func TestGetStaticModelDefinitions_V8MergesPluginCandidatesAndPreservesStaticMetadata(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+
+	// Case 1: Plugin declares partial StaticModels AND active credential discovers extra candidates.
+	const (
+		mergedProvider = "workbuddy-merged-8939"
+		mergedClientID = "issue-8939-mgmt-merged"
+	)
+	reg.UnregisterClient(mergedClientID)
+	t.Cleanup(func() { reg.UnregisterClient(mergedClientID) })
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest(mergedProvider+"-plugin", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{
+			ModelProvider: staticPluginModelProvider{
+				provider: mergedProvider,
+				models: []pluginapi.ModelInfo{
+					{ID: "wb-static", DisplayName: "WB Static Metadata"},
+				},
+			},
+		},
+	})
+	host.RegisterModels(t.Context(), reg)
+	host.RegisterExecutors(coreauth.NewManager(nil, nil, nil), reg)
+
+	if !reg.RegisterClientIfEpochCurrentWithCandidates(mergedClientID, mergedProvider, reg.ClientRegistrationEpoch(mergedClientID),
+		nil,
+		[]*registry.ModelInfo{
+			{ID: "wb-static", DisplayName: "Should Not Clobber Plugin Static"},
+			{ID: "wb-dynamic-excluded", DisplayName: "WB Dynamic Excluded"},
+		},
+		func() bool { return true },
+	) {
+		t.Fatal("RegisterClientIfEpochCurrentWithCandidates(merged) failed")
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	h.SetPluginHost(host)
+
+	invoke := func(channel string, v8 bool) (*httptest.ResponseRecorder, []registry.ModelInfo) {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		if v8 {
+			ctx.Set(ConfigV8ContextKey, true)
+		}
+		ctx.Params = gin.Params{{Key: "channel", Value: channel}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/routing/model-definitions/"+channel, nil)
+		h.GetStaticModelDefinitions(ctx)
+		if rec.Code != http.StatusOK {
+			return rec, nil
+		}
+		var body struct {
+			Models []registry.ModelInfo `json:"models"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &body); errUnmarshal != nil {
+			t.Fatalf("unmarshal %s v8=%t: %v", channel, v8, errUnmarshal)
+		}
+		return rec, body.Models
+	}
+
+	recV8, v8Models := invoke(mergedProvider, true)
+	if recV8.Code != http.StatusOK {
+		t.Fatalf("v8 merged status=%d body=%s", recV8.Code, recV8.Body.String())
+	}
+	if len(v8Models) != 2 || v8Models[0].ID != "wb-static" || v8Models[0].DisplayName != "WB Static Metadata" || v8Models[1].ID != "wb-dynamic-excluded" {
+		t.Fatalf("v8 merged models = %+v, want [wb-static(WB Static Metadata) wb-dynamic-excluded]", v8Models)
+	}
+	recV0, v0Models := invoke(mergedProvider, false)
+	if recV0.Code != http.StatusOK {
+		t.Fatalf("v0 merged status=%d body=%s", recV0.Code, recV0.Body.String())
+	}
+	if len(v0Models) != 1 || v0Models[0].ID != "wb-static" {
+		t.Fatalf("v0 merged models = %+v, want only [wb-static]", v0Models)
+	}
+
+	// Case 2: Dynamic-only plugin (no StaticModels) with aliased/prefixed routable model and native candidates.
+	const (
+		dynProvider = "workbuddy-dyn-8939"
+		dynClientID = "issue-8939-mgmt-dyn"
+	)
+	reg.UnregisterClient(dynClientID)
+	t.Cleanup(func() { reg.UnregisterClient(dynClientID) })
+	if !reg.RegisterClientIfEpochCurrentWithCandidates(dynClientID, dynProvider, reg.ClientRegistrationEpoch(dynClientID),
+		[]*registry.ModelInfo{{ID: "corp/wb-alias"}},
+		[]*registry.ModelInfo{{ID: "wb-excluded"}, {ID: "wb-native"}},
+		func() bool { return true },
+	) {
+		t.Fatal("RegisterClientIfEpochCurrentWithCandidates(dyn) failed")
+	}
+
+	recDynV8, dynV8Models := invoke(dynProvider, true)
+	if recDynV8.Code != http.StatusOK {
+		t.Fatalf("v8 dyn status=%d body=%s", recDynV8.Code, recDynV8.Body.String())
+	}
+	if len(dynV8Models) != 2 || dynV8Models[0].ID != "wb-excluded" || dynV8Models[1].ID != "wb-native" {
+		t.Fatalf("v8 dyn models = %+v, want [wb-excluded wb-native]", dynV8Models)
+	}
+	recDynV0, dynV0Models := invoke(dynProvider, false)
+	if recDynV0.Code != http.StatusOK {
+		t.Fatalf("v0 dyn status=%d body=%s", recDynV0.Code, recDynV0.Body.String())
+	}
+	if len(dynV0Models) != 1 || dynV0Models[0].ID != "corp/wb-alias" {
+		t.Fatalf("v0 dyn models = %+v, want legacy fallback [corp/wb-alias]", dynV0Models)
 	}
 }

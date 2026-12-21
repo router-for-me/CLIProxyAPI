@@ -302,7 +302,8 @@ func TestClaudeExecutor_CountTokensKeepsClassifierSystemPrompt(t *testing.T) {
 }
 
 // A classifier system marker keeps only the fields Anthropic accepts: an
-// ephemeral type, a "5m" or "1h" ttl, and scope "global". An invalid scope or
+// ephemeral type, a "5m" or "1h" ttl, and scope "global" where no narrower
+// breakpoint comes before it. An invalid scope or
 // an unknown field forwarded as is made the upstream reject the request with a
 // 400, while the ordinary cloaking path sends a bare valid marker.
 func TestClaudeExecutor_ClassifierSanitizesCacheControlScope(t *testing.T) {
@@ -326,8 +327,11 @@ func TestClaudeExecutor_ClassifierSanitizesCacheControlScope(t *testing.T) {
 			if scope := system.Get("1.cache_control.scope"); scope.Exists() {
 				t.Fatalf("system.1 cache scope = %s, want the invalid scope dropped; system=%s", scope.Raw, system.Raw)
 			}
-			if got := system.Get("2.cache_control").Raw; got != `{"type":"ephemeral","ttl":"1h","scope":"global"}` {
-				t.Fatalf("system.2 cache_control = %s, want the valid ttl and scope without the unknown field; system=%s", got, system.Raw)
+			// Scope "global" is valid only when every earlier breakpoint is
+			// global, and the classifier breakpoint before it is not, so the
+			// scope goes too (normalizeCacheControlScopeDoc).
+			if got := system.Get("2.cache_control").Raw; got != `{"type":"ephemeral","ttl":"1h"}` {
+				t.Fatalf("system.2 cache_control = %s, want the valid ttl without the unknown field or the global scope; system=%s", got, system.Raw)
 			}
 		})
 	}

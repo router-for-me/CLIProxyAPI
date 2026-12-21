@@ -44,6 +44,44 @@ func TestConvertOpenAIResponsesRequestToClaude_SanitizesToolCallIDsForClaude(t *
 	if toolResultID != toolUseID {
 		t.Fatalf("tool_result tool_use_id = %q, want same sanitized id %q", toolResultID, toolUseID)
 	}
+
+	t.Run("disambiguates colliding sanitized tool call IDs while preserving pairing", func(t *testing.T) {
+		collisionJSON := `{
+			"model": "claude-sonnet-4-5",
+			"input": [
+				{"type": "function_call", "call_id": "call:a", "name": "Read", "arguments": "{"path":"1.go"}"},
+				{"type": "function_call", "call_id": "call_a", "name": "Read", "arguments": "{"path":"2.go"}"},
+				{"type": "function_call", "call_id": "call/a", "name": "Read", "arguments": "{"path":"3.go"}"},
+				{"type": "function_call_output", "call_id": "call/a", "output": "res3"},
+				{"type": "function_call_output", "call_id": "call:a", "output": "res1"},
+				{"type": "function_call_output", "call_id": "call_a", "output": "res2"}
+			]
+		}`
+		out, err := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-4-5", []byte(collisionJSON), false)
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequestToClaude error: %v", err)
+		}
+		parsed := util.ParseGJSONBytesNoCopy(out)
+		uses := parsed.Get("messages.0.content").Array()
+		results := parsed.Get("messages.1.content").Array()
+		if len(uses) != 3 || len(results) != 3 {
+			t.Fatalf("uses=%d results=%d, want 3/3; out=%s", len(uses), len(results), out)
+		}
+		idColon, idValid, idSlash := uses[0].Get("id").String(), uses[1].Get("id").String(), uses[2].Get("id").String()
+		if idValid != "call_a" {
+			t.Fatalf("valid call_a was overwritten: %q", idValid)
+		}
+		if idColon == idValid || idSlash == idValid || idColon == idSlash {
+			t.Fatalf("tool_use IDs collided: colon=%q valid=%q slash=%q", idColon, idValid, idSlash)
+		}
+		gotByID := map[string]string{}
+		for _, r := range results {
+			gotByID[r.Get("tool_use_id").String()] = r.Get("content").String()
+		}
+		if gotByID[idColon] != "res1" || gotByID[idValid] != "res2" || gotByID[idSlash] != "res3" {
+			t.Fatalf("tool_result pairing mismatch: uses=(%q,%q,%q) results=%v", idColon, idValid, idSlash, gotByID)
+		}
+	})
 }
 
 func TestConvertOpenAIResponsesRequestToClaude_FableMaxTokens(t *testing.T) {
@@ -4118,4 +4156,33 @@ func TestConvertOpenAIResponsesRequestToClaude_ToolChoiceAllowedTools(t *testing
 			t.Fatalf("tool_search_output tool_result content = %s, want single tool_reference for tool_a", tr.Get("content").Raw)
 		}
 	})
+}
+
+func TestConvertOpenAIResponsesRequestToClaude_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "claude-sonnet-5-5",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "regex", "definition": "^[a-z]+$"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errTranslate := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", req, false)
+	if errTranslate != nil {
+		t.Fatalf("unexpected error: %v", errTranslate)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (regex):", "^[a-z]+$"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("claude codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("input_schema.properties.input.type").String() != "string" {
+		t.Fatalf("claude codemode input_schema = %s", codemode.Get("input_schema").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("claude plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
 }

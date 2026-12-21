@@ -39,6 +39,9 @@ func WithoutStreamDelivery(ctx context.Context) context.Context {
 
 // StreamDeliveryTracked reports whether a consumer will acknowledge delivery.
 func StreamDeliveryTracked(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
 	_, ok := ctx.Value(streamDeliveryKey{}).(*streamDelivery)
 	return ok
 }
@@ -46,6 +49,9 @@ func StreamDeliveryTracked(ctx context.Context) bool {
 // WaitStreamDelivery waits for the consumer, not the upstream reader, to finish.
 // Producers must close their output channel before waiting to avoid deadlocks.
 func WaitStreamDelivery(ctx context.Context) (error, bool) {
+	if ctx == nil {
+		return nil, false
+	}
 	delivery, ok := ctx.Value(streamDeliveryKey{}).(*streamDelivery)
 	if !ok {
 		return nil, false
@@ -57,6 +63,9 @@ func WaitStreamDelivery(ctx context.Context) (error, bool) {
 // SupportStreamDelivery opts an active producer into early terminal cancellation.
 // The producer must reconcile cancellation with WaitStreamDelivery.
 func SupportStreamDelivery(ctx context.Context) func() {
+	if ctx == nil {
+		return func() {}
+	}
 	delivery, ok := ctx.Value(streamDeliveryKey{}).(*streamDelivery)
 	if !ok {
 		return func() {}
@@ -68,6 +77,9 @@ func SupportStreamDelivery(ctx context.Context) func() {
 
 // StreamDeliverySupported reports whether an active producer understands delivery.
 func StreamDeliverySupported(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
 	delivery, ok := ctx.Value(streamDeliveryKey{}).(*streamDelivery)
 	return ok && delivery.supported.Load() > 0
 }

@@ -155,7 +155,7 @@ func (d *DevinApplyPatchDiagnostics) Render(param any, reason string) string {
 		}
 	}
 	if reason != "" {
-		fmt.Fprintf(&b, " reason=%q", devinPatchReasonCode(reason))
+		fmt.Fprintf(&b, " reason=%q", applyPatchReasonCode(reason))
 	}
 	if d == nil || len(d.calls) == 0 {
 		return logging.SafeDiagnosticForLog(b.String())
@@ -191,23 +191,28 @@ func (d *DevinApplyPatchDiagnostics) Render(param any, reason string) string {
 
 // shape classifies only the argument prefix: a JSON object, a bare patch, or other text.
 func (c *devinApplyPatchCallStats) shape() string {
+	return applyPatchShape(string(c.head), c.bytes)
+}
+
+func applyPatchShape(prefix string, size int) string {
 	switch {
-	case c.bytes == 0:
+	case size == 0:
 		return "empty"
-	case string(c.head) == devinPatchMarker:
+	case strings.HasPrefix(prefix, devinPatchMarker):
 		return "raw_patch"
-	case len(c.head) > 0 && c.head[0] == '{':
+	case strings.HasPrefix(prefix, "{"):
 		return "json_object"
 	default:
 		return "other"
 	}
 }
 
-func devinPatchReasonCode(reason string) string {
+func applyPatchReasonCode(reason string) string {
 	switch reason {
 	case "legacy_invalid_json_str", "devin_trailer_error", "devin_stream_ended_before_eos",
 		"devin_stream_read_error", "devin_response_failed",
 		"legacy freeform arguments are invalid for apply_patch",
+		"invalid bare apply_patch", "incomplete bare apply_patch",
 		"apply_patch arguments received after completion",
 		"apply_patch arguments must be a JSON object",
 		"apply_patch arguments must contain the input field",
@@ -272,9 +277,10 @@ func devinParseErrorCode(message string) string {
 // CanBeDevinBareApplyPatchPrefix reports whether raw can still become a valid
 // bare apply_patch payload as further streaming chunks arrive.
 func CanBeDevinBareApplyPatchPrefix(raw string) bool {
-	if !utf8.ValidString(raw) {
-		return false
-	}
+	return utf8.ValidString(raw) && canBeBareApplyPatchPrefix(raw)
+}
+
+func canBeBareApplyPatchPrefix(raw string) bool {
 	trimmed := strings.TrimLeft(raw, " \t\r\n")
 	if trimmed == "" {
 		return true
@@ -295,6 +301,10 @@ func CanBeDevinBareApplyPatchPrefix(raw string) bool {
 // RecoverDevinBareApplyPatch validates that raw is a complete, well-framed
 // bare Codex apply_patch payload and wraps it into {"input": "..."}.
 func RecoverDevinBareApplyPatch(raw string) (string, bool) {
+	return recoverBareApplyPatch(raw)
+}
+
+func recoverBareApplyPatch(raw string) (string, bool) {
 	if !utf8.ValidString(raw) {
 		return "", false
 	}

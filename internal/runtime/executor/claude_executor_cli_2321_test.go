@@ -5,14 +5,14 @@ import (
 	"testing"
 )
 
-// claudeCode2321MainBetas is the Anthropic-Beta value native Claude Code 2.1.321
+// claudeCode2321MainBetas is the Anthropic-Beta value native Claude Code 2.1.351
 // sent for an interactive cli main-thread turn on Fable 5.2, Fable 5.1, Opus 5.5
 // and Sonnet 5.5 (captured against api.anthropic.com on 2026-11-09 with OAuth,
 // in an auto-mode session, hence afk-mode).
 const claudeCode2321MainBetas = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14," +
 	"context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01," +
 	"mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01," +
-	"thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21," +
+	"tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21," +
 	"effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01," +
 	"thinking-display-updates-2026-08-18,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11," +
 	"cache-diagnosis-2026-04-07,message-threads-2026-08-12"
@@ -78,10 +78,10 @@ func TestClaudeCodeCLIBetas_MatchesClaudeCode2321Captures(t *testing.T) {
 	}
 }
 
-// The 2.1.321 capture of the prompt "say ok" carried cc_version=2.1.321.20d.
+// The 2.1.351 capture uses the 59cf53e54c78 fingerprint salt.
 func TestComputeFingerprintMatchesClaudeCode2321Capture(t *testing.T) {
-	if got := computeFingerprint("say ok", "2.1.321"); got != "20d" {
-		t.Fatalf("computeFingerprint() = %q, want 20d", got)
+	if got := computeFingerprint("say ok", "2.1.351"); got != "128" {
+		t.Fatalf("computeFingerprint() = %q, want 128", got)
 	}
 }
 

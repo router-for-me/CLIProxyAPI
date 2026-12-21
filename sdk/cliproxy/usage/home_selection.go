@@ -11,6 +11,8 @@ type HomeSelection struct {
 	Additional       bool   `json:"additional,omitempty"`
 	Model            string `json:"model"`
 	CredentialPolicy string `json:"credential_policy,omitempty"`
+	// ResultModel is the canonical route for feedback when billing uses a physical phase model.
+	ResultModel string `json:"result_model,omitempty"`
 }
 
 type homeSelectionContextKey struct{}

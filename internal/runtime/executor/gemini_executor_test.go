@@ -2064,3 +2064,106 @@ func TestGeminiExecutorNativeInteractionsFromGeminiIssue7544(t *testing.T) {
 		t.Fatalf("tools.0.search_types = %s, want [web_search, image_search]; body=%s", ojson.GetBytesNoCopy(upstreamBody, "tools.0.search_types").Raw, string(upstreamBody))
 	}
 }
+
+func TestGeminiExecutorCountTokensAcceptsSingleFunctionResponseFragment(t *testing.T) {
+	var upstreamPath string
+	var upstreamBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		upstreamBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"totalTokens":42}`))
+	}))
+	defer srv.Close()
+
+	exec := NewGeminiExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       "gemini-count-tokens-fragment",
+		Provider: "gemini",
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": srv.URL,
+		},
+	}
+	payload := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"read_file__call_1","response":{"result":"ok"}}},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}]}`)
+	resp, err := exec.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-4-neon",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatGemini,
+		ResponseFormat: sdktranslator.FormatGemini,
+	})
+	if err != nil {
+		t.Fatalf("CountTokens() error = %v", err)
+	}
+	if !strings.HasSuffix(upstreamPath, "/models/gemini-4-neon:countTokens") {
+		t.Fatalf("upstream path = %q, want suffix /models/gemini-4-neon:countTokens", upstreamPath)
+	}
+	if got := ojson.GetBytesNoCopy(upstreamBody, "contents.0.parts.0.functionResponse.id").String(); got != "read_file__call_1" {
+		t.Fatalf("upstream functionResponse.id = %q, want read_file__call_1; body=%s", got, upstreamBody)
+	}
+	if got := ojson.GetBytesNoCopy(resp.Payload, "totalTokens").Int(); got != 42 {
+		t.Fatalf("totalTokens = %d, want 42; payload=%s", got, resp.Payload)
+	}
+}
+
+func TestGeminiExecutorNativeInteractionsToolSchemasAndPayloadOrder_Issue9166(t *testing.T) {
+	var upstreamBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		upstreamBody = body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"inter_1","status":"completed","model":"gemini-3.8-flash","outputs":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{
+				{
+					Models: []config.PayloadModelRule{{Name: "gemini-3.8-flash", Protocol: "interactions"}},
+					Params: map[string]any{
+						"tools.0.parameters.description": "payload-override-wins",
+						"tools.0.parameters.$ref":        "#/$defs/PayloadForced",
+					},
+				},
+			},
+		},
+	}
+	exec := NewGeminiInteractionsExecutor(cfg)
+	auth := &cliproxyauth.Auth{
+		ID:       "gemini-interactions-schema-auth",
+		Provider: "gemini-interactions",
+		Attributes: map[string]string{
+			"api_key":  "test-key",
+			"base_url": srv.URL,
+		},
+	}
+	validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+	payload := []byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"mcp__codex_app__automation_update","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}},{"type":"function","name":"valid_ref","parameters":` + validSchema + `}]}`)
+
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-3.8-flash",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatInteractions,
+		ResponseFormat: sdktranslator.FormatInteractions,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	brokenParams := ojson.GetBytesNoCopy(upstreamBody, "tools.0.parameters")
+	if brokenParams.Get("oneOf").Exists() || brokenParams.Get("$defs").Exists() {
+		t.Fatalf("dangling $ref not sanitized before send: %s", brokenParams.Raw)
+	}
+	if got := brokenParams.Get("description").String(); got != "payload-override-wins" {
+		t.Fatalf("payload override did not remain final semantic barrier: description=%q, params=%s", got, brokenParams.Raw)
+	}
+	if got := brokenParams.Get("$ref").String(); got != "#/$defs/PayloadForced" {
+		t.Fatalf("payload override $ref was stripped after payload config: $ref=%q, params=%s", got, brokenParams.Raw)
+	}
+	if got := ojson.GetBytesNoCopy(upstreamBody, "tools.1.parameters").Raw; got != validSchema {
+		t.Fatalf("valid $ref/$defs schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
+	}
+}

@@ -2,6 +2,7 @@ package copilot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,14 +51,26 @@ type HTTPError struct {
 func (e HTTPError) Error() string   { return fmt.Sprintf("copilot: upstream HTTP %d", e.Code) }
 func (e HTTPError) StatusCode() int { return e.Code }
 
-const CLIEditor = "copilot/1.0.114"
+// IsCredentialStatus identifies failures that reflect account availability.
+func IsCredentialStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
+const cliVersion = "1.0.117"
+const CLIEditor = "copilot-cli/" + cliVersion
+
+var errInvalidJSON = errors.New("copilot: invalid upstream JSON")
 
 var CLIUserAgent = func() string {
 	platform := runtime.GOOS
 	if platform == "windows" {
 		platform = "win32"
 	}
-	return CLIEditor + " (" + platform + " v24.22.1) term/unknown"
+	return "copilot/" + cliVersion + " (" + platform + " v24.22.3) term/unknown"
 }()
 
 // TrustedAPI restricts where inference credentials can be sent.
@@ -102,40 +115,54 @@ func RequestJSON(ctx context.Context, client *http.Client, endpoint, bearer stri
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", CLIUserAgent)
-	req.Header.Set("Accept", "application/json")
+	setJSONHeaders(req.Header, bearer)
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-	if strings.HasSuffix(endpoint, "/models") {
+	if strings.HasSuffix(endpoint, "/models") || strings.HasSuffix(endpoint, "/meta") {
+		req.Header.Set("Editor-Version", CLIEditor)
 		req.Header.Set("Copilot-Integration-Id", "copilot-sdk")
 		req.Header.Set("X-GitHub-Api-Version", "2026-09-21")
 	}
+	return doJSON(client, req, out)
+}
+
+func setJSONHeaders(header http.Header, bearer string) {
+	header.Set("User-Agent", CLIUserAgent)
+	header.Set("Accept", "application/json")
+	if bearer != "" {
+		header.Set("Authorization", "Bearer "+bearer)
+	}
+}
+
+func doJSON(client *http.Client, req *http.Request, out any) error {
+	_, err := doJSONWithHeaders(client, req, out)
+	return err
+}
+
+func doJSONWithHeaders(client *http.Client, req *http.Request, out any) (http.Header, error) {
 	safeClient := *client
 	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := safeClient.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return HTTPError{resp.StatusCode}
+		return nil, HTTPError{resp.StatusCode}
 	}
 	const maxBytes = 8 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(data) > maxBytes {
-		return fmt.Errorf("copilot: upstream JSON exceeds size limit")
+		return nil, errInvalidJSON
 	}
 	if errDecode := json.Unmarshal(data, out); errDecode != nil {
-		return fmt.Errorf("copilot: invalid upstream JSON")
+		return nil, errInvalidJSON
 	}
-	return nil
+	return resp.Header, nil
 }
 
 func StartDeviceFlow(ctx context.Context, client *http.Client) (DeviceCode, error) {

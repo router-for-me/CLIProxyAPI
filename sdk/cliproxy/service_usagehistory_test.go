@@ -31,19 +31,16 @@ func TestShutdownWritesLateUsageToHistory(t *testing.T) {
 	queue := usage.NewManager(16)
 	queue.Register(usagehistory.Default())
 	queue.Start(context.Background())
-	saved := stopUsageQueue
-	stopUsageQueue = func() {
-		queue.Publish(context.Background(), usage.Record{
-			Provider: "claude", AuthID: "claude-a.json", Model: "late-record", RequestedAt: time.Now(),
-			Detail: usage.Detail{InputTokens: 1, OutputTokens: 2},
-		})
-		queue.Stop()
-	}
-	t.Cleanup(func() { stopUsageQueue = saved })
+	// The record is still queued when Shutdown starts; Shutdown must drain it
+	// into the usage history sink before the sink writes its last state.
+	queue.Publish(context.Background(), usage.Record{
+		Provider: "claude", AuthID: "claude-a.json", Model: "late-record", RequestedAt: time.Now(),
+		Detail: usage.Detail{InputTokens: 1, OutputTokens: 2},
+	})
 
 	// Run cancels its context before its deferred Shutdown runs.
 	cancelRun()
-	if err := (&Service{cfg: cfg}).Shutdown(context.Background()); err != nil {
+	if err := (&Service{cfg: cfg, usageManager: queue}).Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 

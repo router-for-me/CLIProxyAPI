@@ -1,9 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
@@ -45,6 +47,30 @@ func (cfg *Config) NormalizeClaudeConfig() {
 		days := DefaultClaudeSessionDatePinDays
 		cfg.Claude.SessionDatePinDays = &days
 	}
+	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile, &cfg.Claude.Cloak.CacheTTL)
+}
+
+func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile, cacheTTL *string) {
+	if entrypoint != nil {
+		if normalized, ok := NormalizeClaudeCloakEntrypoint(*entrypoint); ok {
+			*entrypoint = normalized
+		} else {
+			*entrypoint = strings.TrimSpace(*entrypoint)
+		}
+	}
+	if systemPromptPrefix != nil && strings.TrimSpace(*systemPromptPrefix) == "" {
+		*systemPromptPrefix = ""
+	}
+	if systemPromptPrefixFile != nil {
+		*systemPromptPrefixFile = strings.TrimSpace(*systemPromptPrefixFile)
+	}
+	if cacheTTL != nil {
+		if normalized, ok := NormalizeClaudeCloakCacheTTL(*cacheTTL); ok {
+			*cacheTTL = normalized
+		} else {
+			*cacheTTL = strings.TrimSpace(*cacheTTL)
+		}
+	}
 }
 
 // SanitizeCodexHeaderDefaults trims surrounding whitespace from the
@@ -56,6 +82,14 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.CodexHeaderDefaults.UserAgent = strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent)
 	cfg.CodexHeaderDefaults.BetaFeatures = strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
+}
+
+// SanitizeClientCodex trims and deduplicates configured client.codex string lists.
+func (cfg *Config) SanitizeClientCodex() {
+	if cfg == nil {
+		return
+	}
+	cfg.Client.Codex.ExtraUserAgents = NormalizeCodexExtraUserAgents(cfg.Client.Codex.ExtraUserAgents)
 }
 
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
@@ -337,9 +371,13 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 	for i := range cfg.OpenAICompatibility {
 		e := cfg.OpenAICompatibility[i]
 		e.Name = strings.TrimSpace(e.Name)
+		e.AccountID = strings.TrimSpace(e.AccountID)
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.Headers = NormalizeHeaders(e.Headers)
+		for j := range e.APIKeyEntries {
+			e.APIKeyEntries[j].AccountID = strings.TrimSpace(e.APIKeyEntries[j].AccountID)
+		}
 		if e.BaseURL == "" {
 			// Skip providers with no base-url; treated as removed
 			continue
@@ -355,7 +393,7 @@ func (cfg *Config) SanitizeCodexKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey)
+	cfg.CodexKey = sanitizeCodexKeyEntries(cfg.CodexKey, "codex")
 }
 
 // SanitizeXAIKeys removes xAI API key entries missing a BaseURL.
@@ -364,10 +402,7 @@ func (cfg *Config) SanitizeXAIKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
-	for i := range cfg.XAIKey {
-		cfg.XAIKey[i].AlphaSearch = false
-	}
+	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey, "xai")
 }
 
 // SanitizeMetaKeys normalizes Meta API key entries, defaulting BaseURL to https://api.meta.ai/v1 if empty.
@@ -375,49 +410,54 @@ func (cfg *Config) SanitizeMetaKeys() {
 	if cfg == nil {
 		return
 	}
-	cfg.MetaKey = sanitizeMetaKeyEntries(cfg.MetaKey)
+	cfg.MetaKey = sanitizeCodexKeyEntries(cfg.MetaKey, "meta")
 }
 
-func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
-	if len(entries) == 0 {
-		return entries
+// DefaultCredentialBaseURL returns the implicit config endpoint. Providers
+// which defer endpoint selection to their executor have no config default.
+func DefaultCredentialBaseURL(provider string) string {
+	if strings.EqualFold(strings.TrimSpace(provider), "meta") {
+		return "https://api.meta.ai/v1"
 	}
-	out := make([]MetaKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
+	return ""
+}
+
+// NormalizeProviderFields applies provider defaults independently of file-only
+// filtering. Stored option trees may omit their credential and endpoint fields.
+func (e *CodexKey) NormalizeProviderFields(provider string) {
+	e.AccountID = strings.TrimSpace(e.AccountID)
+	e.Prefix = normalizeModelPrefix(e.Prefix)
+	e.BaseURL = strings.TrimSpace(e.BaseURL)
+	e.Headers = NormalizeHeaders(e.Headers)
+	e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
+	if provider == "meta" {
 		e.APIKey = strings.TrimSpace(e.APIKey)
-		// meta-api-key requires a valid API key. DCA tokens require OAuth storage (auths/*.json).
-		if e.APIKey == "" || strings.HasPrefix(e.APIKey, "dca:") {
-			continue
-		}
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		if e.BaseURL == "" {
-			e.BaseURL = "https://api.meta.ai/v1"
+			e.BaseURL = DefaultCredentialBaseURL(provider)
 		}
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		e.AlphaSearch = false
-		out = append(out, e)
 	}
-	return out
+	if provider == "xai" || provider == "meta" {
+		e.AlphaSearch = false
+		e.HTTPToWebsockets = false
+	}
 }
 
-func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
+func sanitizeCodexKeyEntries(entries []CodexKey, provider string) []CodexKey {
 	if len(entries) == 0 {
 		return entries
 	}
 	out := make([]CodexKey, 0, len(entries))
-	for i := range entries {
-		e := entries[i]
-		e.Prefix = normalizeModelPrefix(e.Prefix)
-		e.BaseURL = strings.TrimSpace(e.BaseURL)
-		e.Headers = NormalizeHeaders(e.Headers)
-		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
-		if e.BaseURL == "" {
+	for _, entry := range entries {
+		entry.NormalizeProviderFields(provider)
+		if provider == "meta" {
+			// DCA tokens require OAuth storage.
+			if entry.APIKey == "" || strings.HasPrefix(entry.APIKey, "dca:") {
+				continue
+			}
+		} else if entry.BaseURL == "" {
 			continue
 		}
-		out = append(out, e)
+		out = append(out, entry)
 	}
 	return out
 }
@@ -480,13 +520,108 @@ func NormalizeSensitivePatternsReplace(in []SensitivePatternRule) []SensitivePat
 	return out
 }
 
-// SanitizeAntigravity normalizes Antigravity sensitive-word settings.
+// NormalizeAntigravityAICodeEndpointMode validates and normalizes
+// antigravity.aicode-endpoint-mode. Supported values are "", "v1internal",
+// "auto", and "v1alpha".
+func NormalizeAntigravityAICodeEndpointMode(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", AntigravityAICodeEndpointModeV1Internal, AntigravityAICodeEndpointModeAuto, AntigravityAICodeEndpointModeV1Alpha:
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+// ValidateAntigravityAICodeEndpointMode validates antigravity.aicode-endpoint-mode
+// consistently across startup config loading and management writes.
+func ValidateAntigravityAICodeEndpointMode(raw string) error {
+	if _, ok := NormalizeAntigravityAICodeEndpointMode(raw); !ok {
+		return fmt.Errorf("invalid oauth.providers.antigravity.aicode-endpoint-mode %q (allowed: v1internal, auto, v1alpha)", raw)
+	}
+	return nil
+}
+
+// Validate checks Antigravity provider settings before they are applied.
+func (cfg AntigravityConfig) Validate() error {
+	const prefix = "oauth.providers.antigravity."
+	switch cfg.RefreshMode {
+	case "", "proactive", "lazy":
+	default:
+		return fmt.Errorf("invalid %srefresh-mode %q", prefix, cfg.RefreshMode)
+	}
+	if cfg.RefreshLead != "" {
+		if d, errParse := time.ParseDuration(cfg.RefreshLead); errParse != nil || d <= 0 {
+			return fmt.Errorf("invalid %srefresh-lead %q", prefix, cfg.RefreshLead)
+		}
+	}
+	if cfg.GzipRequestMinBytes != nil && *cfg.GzipRequestMinBytes < -1 {
+		return fmt.Errorf("invalid %sgzip-request-min-bytes: minimum is -1", prefix)
+	}
+	switch cfg.UserAgentPlatform {
+	case "", "host", "aix/ppc64", "android/386", "android/amd64", "android/arm", "android/arm64", "darwin/amd64", "darwin/arm64", "dragonfly/amd64", "freebsd/386", "freebsd/amd64", "freebsd/arm", "freebsd/arm64", "illumos/amd64", "ios/amd64", "ios/arm64", "js/wasm", "linux/386", "linux/amd64", "linux/arm", "linux/arm64", "linux/loong64", "linux/mips", "linux/mips64", "linux/mips64le", "linux/mipsle", "linux/ppc64", "linux/ppc64le", "linux/riscv64", "linux/s390x", "netbsd/386", "netbsd/amd64", "netbsd/arm", "netbsd/arm64", "openbsd/386", "openbsd/amd64", "openbsd/arm", "openbsd/arm64", "openbsd/ppc64", "openbsd/riscv64", "plan9/386", "plan9/amd64", "plan9/arm", "solaris/amd64", "wasip1/wasm", "windows/386", "windows/amd64", "windows/arm64":
+	default:
+		return fmt.Errorf("invalid %suser-agent-platform %q: expected host or a Go OS/architecture pair", prefix, cfg.UserAgentPlatform)
+	}
+
+	switch raw := strings.TrimSpace(cfg.TOSPauseWindow); strings.ToLower(raw) {
+	case "", "0", "off", "false", "none", "disabled":
+	default:
+		if window, errParse := time.ParseDuration(raw); errParse != nil || window <= 0 {
+			return fmt.Errorf("invalid %stos-pause-window %q: expected a positive Go duration or an explicit disable value", prefix, raw)
+		}
+	}
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
+}
+
+// Validate checks Meta provider settings before they are applied.
+func (cfg MetaConfig) Validate() error {
+	const prefix = "upstream.meta."
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return nil
+}
+
+// SanitizeMeta normalizes Meta provider settings.
+func (cfg *Config) SanitizeMeta() {
+	if cfg == nil {
+		return
+	}
+	cfg.Meta.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Meta.ConnectionPool.IdleConnTimeout)
+}
+
+// SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
 		return
 	}
+	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
+	if normalized, ok := NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
+		cfg.Antigravity.AICodeEndpointMode = normalized
+	} else {
+		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
+	}
+}
+
+// SanitizeGoogleUltra trims Google AI Ultra OAuth configuration fields.
+func (cfg *Config) SanitizeGoogleUltra() {
+	if cfg == nil {
+		return
+	}
+	cfg.GoogleUltra.ClientID = strings.TrimSpace(cfg.GoogleUltra.ClientID)
+	cfg.GoogleUltra.ClientSecret = strings.TrimSpace(cfg.GoogleUltra.ClientSecret)
+	cfg.GoogleUltra.ClientVersion = strings.TrimSpace(cfg.GoogleUltra.ClientVersion)
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.
@@ -521,6 +656,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	}
 	cloak.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cloak.SensitiveWordsReplace)
 	cloak.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cloak.SensitivePatternsReplace)
+	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile, &cloak.CacheTTL)
 	return cloak
 }
 
@@ -530,19 +666,24 @@ func (cfg *Config) SanitizeClaudeKeys() {
 		return
 	}
 	for i := range cfg.ClaudeKey {
-		entry := &cfg.ClaudeKey[i]
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
-		entry.Cloak = NormalizeCloakConfig(entry.Cloak)
-		// Only a recognized value is rewritten. An unrecognized one is preserved as
-		// written so sanitizing a config file never destroys operator input; the
-		// request path falls back to the default profile and reports it once.
-		if normalized, ok := NormalizeClaudeFingerprintProfile(entry.FingerprintProfile); ok {
-			entry.FingerprintProfile = normalized
-		} else {
-			entry.FingerprintProfile = strings.TrimSpace(entry.FingerprintProfile)
-		}
+		cfg.ClaudeKey[i].NormalizeProviderFields()
+	}
+}
+
+// NormalizeProviderFields also applies to persisted Claude execution options.
+func (entry *ClaudeKey) NormalizeProviderFields() {
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
+	entry.Prefix = normalizeModelPrefix(entry.Prefix)
+	entry.Headers = NormalizeHeaders(entry.Headers)
+	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+	entry.Cloak = NormalizeCloakConfig(entry.Cloak)
+	// Only a recognized value is rewritten. An unrecognized one is preserved as
+	// written so sanitizing a config file never destroys operator input; the
+	// request path falls back to the default profile and reports it once.
+	if normalized, ok := NormalizeClaudeFingerprintProfile(entry.FingerprintProfile); ok {
+		entry.FingerprintProfile = normalized
+	} else {
+		entry.FingerprintProfile = strings.TrimSpace(entry.FingerprintProfile)
 	}
 }
 
@@ -556,6 +697,7 @@ func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
 		if entry.APIKey == "" && entry.BaseURL == "" {
 			continue
 		}
+		entry.AccountID = strings.TrimSpace(entry.AccountID)
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.Headers = NormalizeHeaders(entry.Headers)

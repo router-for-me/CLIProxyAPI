@@ -32,11 +32,10 @@ func tryRefreshCodexClientModels(ctx context.Context, label string) {
 		log.Warnf("%s: fetched catalog rejected, keeping current data: %v", label, err)
 		return
 	}
-	if !changed {
-		log.Infof("%s completed from %s, no changes detected", label, sourceURL)
-		return
+	if changed {
+		notifyModelRefresh([]string{"codex"})
 	}
-	log.Infof("%s completed from %s, catalog updated", label, sourceURL)
+	log.Infof("%s completed from %s, Codex effort updates changed: %t", label, sourceURL, changed)
 }
 
 func fetchCodexClientModelsFromRemote(ctx context.Context) ([]byte, string) {

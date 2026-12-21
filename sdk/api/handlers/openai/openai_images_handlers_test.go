@@ -51,7 +51,7 @@ func assertUnsupportedImagesModelResponse(t *testing.T, resp *httptest.ResponseR
 	}
 
 	message := ojson.GetBytesNoCopy(resp.Body.Bytes(), "error.message").String()
-	expectedMessage := "Model " + model + " is not supported on " + imagesGenerationsPath + " or " + imagesEditsPath + ". Use " + gptImage15Model + ", " + defaultImagesToolModel + ", " + gptImage25FlareModel + ", " + gptImage25SunburstModel + ", " + gptImage25Model + ", " + gptImage26FlareModel + ", " + gptImage26SunburstModel + ", " + gptImage26Model + ", " + defaultXAIImagesModel + ", " + xaiImagesQualityModel + ", " + xaiImages20Model + ", or a configured openai-compatibility image model."
+	expectedMessage := "Model " + model + " is not supported on " + imagesGenerationsPath + " or " + imagesEditsPath + ". Use " + gptImage15Model + ", " + defaultImagesToolModel + ", " + gptImage25FlareModel + ", " + gptImage25SunburstModel + ", " + gptImage25Model + ", " + gptImage26FlareModel + ", " + gptImage26SunburstModel + ", " + gptImage26Model + ", " + defaultXAIImagesModel + ", " + xaiImagesQualityModel + ", " + xaiImages20Model + ", a Gemini image model, or a configured openai-compatibility image model."
 	if message != expectedMessage {
 		t.Fatalf("error message = %q, want %q", message, expectedMessage)
 	}
@@ -686,6 +686,8 @@ type xaiImagesCaptureCall struct {
 	reqModel       string
 	requestedModel string
 	payloadModel   string
+	aspectRatio    string
+	resolution     string
 }
 
 type xaiImagesCaptureExecutor struct {
@@ -712,6 +714,8 @@ func (e *xaiImagesCaptureExecutor) Execute(_ context.Context, auth *coreauth.Aut
 		reqModel:       req.Model,
 		requestedModel: requestedModel,
 		payloadModel:   strings.TrimSpace(ojson.GetBytesNoCopy(req.Payload, "model").String()),
+		aspectRatio:    ojson.GetBytesNoCopy(req.Payload, "aspect_ratio").String(),
+		resolution:     ojson.GetBytesNoCopy(req.Payload, "resolution").String(),
 	})
 	e.mu.Unlock()
 	return coreexecutor.Response{
@@ -777,6 +781,41 @@ func newXAIImagesRoutingTestHandler(t *testing.T, forceModelPrefix bool, authID 
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{ForceModelPrefix: forceModelPrefix}, manager)
 	return NewOpenAIAPIHandler(base), executor
+}
+
+func TestXAIImagesGenerationsMaps1080pSize(t *testing.T) {
+	handler, executor := newXAIImagesRoutingTestHandler(t, false, "xai-1080p-image-auth", "", []string{xaiImages20Model})
+
+	for _, tc := range []struct {
+		name       string
+		fields     string
+		aspect     string
+		resolution string
+	}{
+		{"landscape", `"size":"1920x1080"`, "16:9", "2k"},
+		{"portrait", `"size":"1080x1920"`, "9:16", "2k"},
+		{"explicit resolution", `"size":"1920x1080","resolution":"1k"`, "16:9", "1k"},
+		{"native fields", `"aspect_ratio":"16:9","resolution":"2k"`, "16:9", "2k"},
+		{"1K square", `"size":"1024x1024"`, "1:1", "1k"},
+		{"2K square", `"size":"2048x2048"`, "1:1", "2k"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(executor.Calls())
+			body := strings.NewReader(`{"model":"grok-imagine-image-2.0","prompt":"an image",` + tc.fields + `}`)
+			resp := performImagesEndpointRequest(t, imagesGenerationsPath, "application/json", body, handler.ImagesGenerations)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d: %s", resp.Code, http.StatusOK, resp.Body.String())
+			}
+			calls := executor.Calls()
+			if len(calls) != before+1 {
+				t.Fatalf("executor calls = %d, want %d", len(calls), before+1)
+			}
+			got := calls[before]
+			if got.aspectRatio != tc.aspect || got.resolution != tc.resolution {
+				t.Fatalf("upstream parameters = %s/%s, want %s/%s", got.aspectRatio, got.resolution, tc.aspect, tc.resolution)
+			}
+		})
+	}
 }
 
 func TestXAIImagesRoutesWithPrefixedModelWhenForceModelPrefixEnabled(t *testing.T) {

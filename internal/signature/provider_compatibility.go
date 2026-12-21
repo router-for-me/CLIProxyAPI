@@ -68,27 +68,56 @@ func SignatureProviderFromModelName(modelName string) SignatureProvider {
 	if lower == "" {
 		return SignatureProviderUnknown
 	}
-	// A namespaced ID's canonical model is its last path segment, so a
-	// vendor/router prefix such as "openai-compatible/" must not outrank the
-	// actual model family ("openai-compatible/muse-spark-1.3" is Meta, not
-	// GPT). Only when the last segment names no family does the full string
-	// get the legacy substring treatment.
-	candidate := lower
-	if idx := strings.LastIndexAny(lower, "/:"); idx >= 0 && idx < len(lower)-1 {
-		candidate = lower[idx+1:]
+	// A namespaced ID's canonical model lives in the trailing '/' segment, so a
+	// vendor/router prefix such as "openai-compatible/" or "gemini-router/"
+	// must not outrank the actual model family ("openai-compatible/muse-spark-1.3"
+	// is Meta, "gemini-router/opus-4-6:thinking" is Claude). Within the trailing
+	// segment, scan ':'-separated components right-to-left so both
+	// "provider:opus-4-6" and "opus-4-6:thinking" resolve to the model component
+	// before falling back to the outer namespace.
+	tail := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 && idx < len(lower)-1 {
+		tail = lower[idx+1:]
 	}
-	if provider := signatureProviderFromModelNameValue(candidate); provider != SignatureProviderUnknown {
+	if provider := signatureProviderFromColonSegments(tail); provider != SignatureProviderUnknown {
 		return provider
 	}
-	if candidate != lower {
+	if tail != lower {
 		return signatureProviderFromModelNameValue(lower)
 	}
 	return SignatureProviderUnknown
 }
 
+func signatureProviderFromColonSegments(segment string) SignatureProvider {
+	for end := len(segment); end > 0; {
+		sep := strings.LastIndexByte(segment[:end], ':')
+		part := segment[sep+1 : end]
+		if part != "" {
+			if provider := signatureProviderFromModelNameValue(part); provider != SignatureProviderUnknown {
+				return provider
+			}
+		}
+		if sep < 0 {
+			break
+		}
+		end = sep
+	}
+	return SignatureProviderUnknown
+}
+
+func isAnthropicSignatureModelNameValue(lower string) bool {
+	return strings.Contains(lower, "claude") ||
+		strings.HasPrefix(lower, "anthropic/") ||
+		strings.Contains(lower, "/anthropic/") ||
+		strings.HasPrefix(lower, "fable-") ||
+		strings.HasPrefix(lower, "opus-") ||
+		strings.HasPrefix(lower, "sonnet-") ||
+		strings.HasPrefix(lower, "haiku-")
+}
+
 func signatureProviderFromModelNameValue(lower string) SignatureProvider {
 	switch {
-	case strings.Contains(lower, "claude"):
+	case isAnthropicSignatureModelNameValue(lower):
 		return SignatureProviderClaude
 	case strings.Contains(lower, "gemini"):
 		return SignatureProviderGemini

@@ -38,7 +38,28 @@ const (
 	// Version 10 lets a plugin expose multiple OAuth/auth provider identifiers and
 	// per-entry display metadata via auth.identifier (identifiers/entries) or
 	// Capabilities.AuthProviders / MultiAuthProvider / AuthProviderEntries.
-	SchemaVersion uint32 = 10
+	// Version 11 lets scheduler plugins opt into push cancellation via
+	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
+	// host_callback_id to scheduler.pick requests, and exposes host.context.done
+	// and host.context.wait host callbacks for observing request cancellation.
+	// Version 12 adds plugin compaction takeover via capabilities.compaction_provider
+	// and compaction.compact / compaction.seal / compaction.expand, and includes
+	// Alt on model.route requests.
+	// Version 13 lets response interceptors opt out of receiving OriginalRequest and
+	// RequestBody via response_interceptor_omit_request_bodies and lets stream chunk
+	// interceptors opt out on StreamChunkHeaderInitIndex via
+	// stream_chunk_omit_request_bodies_on_header_init; RequestID, Kind, headers, and
+	// metadata remain populated. Plugins that declare the flags on schema_version < 13
+	// (or do not declare them) still receive the request bodies.
+	// Version 14 adds opt-in native session-affinity binding advice via
+	// capabilities.session_binding_advisor, reusing the scheduler.pick RPC transport
+	// with minimal cross-priority candidate context while keeping host.affinity.lookup
+	// enabled when no full scheduler is active.
+	// Version 15 adds opt-in terminal binding outcome reporting for session_binding_advisor
+	// plugins via capabilities.session_binding_outcome_observer and session_binding.outcome.
+	// Version 16 adds opt-in post-restart explicit session binding restore via
+	// capabilities.session_binding_restorer and the session_binding.restore.* methods.
+	SchemaVersion uint32 = 16
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -66,6 +87,31 @@ const (
 	// SchemaVersionMultiAuthProviders is the first schema version where a plugin
 	// may register multiple auth provider identifiers.
 	SchemaVersionMultiAuthProviders uint32 = 10
+	// SchemaVersionSchedulerPickCancel is the first schema version where a scheduler
+	// plugin may opt into scheduler.pick.cancel push notifications.
+	SchemaVersionSchedulerPickCancel uint32 = 11
+	// SchemaVersionCompaction is the first schema version that supports plugin
+	// compaction summary takeover, sealing, and replay expansion.
+	SchemaVersionCompaction uint32 = 12
+	// SchemaVersionResponseInterceptorOmitRequestBodies is the first schema version where
+	// response interceptors may opt out of receiving OriginalRequest and RequestBody.
+	SchemaVersionResponseInterceptorOmitRequestBodies uint32 = 13
+	// SchemaVersionStreamChunkHeaderInitOmitRequestBodies is the first schema version where
+	// stream chunk interceptors may opt out of receiving OriginalRequest and RequestBody
+	// on StreamChunkHeaderInitIndex calls.
+	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
+	// SchemaVersionSessionBindingAdvisor is the first schema version where a plugin
+	// may opt into advising native session affinity new/replacement bindings via
+	// capabilities.session_binding_advisor while reusing the scheduler.pick RPC transport.
+	SchemaVersionSessionBindingAdvisor uint32 = 14
+	// SchemaVersionSessionBindingOutcomeObserver is the first schema version where a
+	// session_binding_advisor plugin may opt into session_binding.outcome notifications
+	// via capabilities.session_binding_outcome_observer.
+	SchemaVersionSessionBindingOutcomeObserver uint32 = 15
+	// SchemaVersionSessionBindingRestore is the first schema version where a plugin
+	// may opt into post-restart native explicit session binding restore via
+	// capabilities.session_binding_restorer and session_binding.restore.* methods.
+	SchemaVersionSessionBindingRestore uint32 = 16
 )
 
 const (
@@ -89,8 +135,18 @@ const (
 
 	// MethodSchedulerPick asks a scheduler plugin to select an auth candidate.
 	MethodSchedulerPick = "scheduler.pick"
+	// MethodSchedulerPickCancel notifies a scheduler plugin that an in-flight scheduler.pick request was canceled.
+	MethodSchedulerPickCancel = "scheduler.pick.cancel"
 	// MethodSchedulerContinuity asks a scheduler plugin whether a request should proceed, wait, or disable continuity.
 	MethodSchedulerContinuity = "scheduler.continuity"
+	// MethodSessionBindingOutcome delivers the terminal native session-binding outcome for an advisor recommendation.
+	MethodSessionBindingOutcome = "session_binding.outcome"
+	// MethodSessionBindingRestoreLookup asks an opted-in plugin for a pre-restart explicit binding suggestion.
+	MethodSessionBindingRestoreLookup = "session_binding.restore.lookup"
+	// MethodSessionBindingRestoreEvent delivers committed explicit binding or host-confirmed restore notifications.
+	MethodSessionBindingRestoreEvent = "session_binding.restore.event"
+	// MethodSessionBindingRestoreRelease notifies an opted-in plugin that persisted hints must be invalidated.
+	MethodSessionBindingRestoreRelease = "session_binding.restore.release"
 	// MethodModelRoute asks a router plugin to select a plugin executor for a matching request.
 	MethodModelRoute = "model.route"
 
@@ -115,6 +171,13 @@ const (
 	MethodResponseInterceptStreamChunk = "response.intercept_stream_chunk"
 
 	MethodWebSocketResponseEvent = "websocket.response_event"
+
+	// MethodCompactionCompact asks a compaction plugin to take over local compaction summary generation.
+	MethodCompactionCompact = "compaction.compact"
+	// MethodCompactionSeal asks a compaction plugin to seal summary text into an opaque capsule.
+	MethodCompactionSeal = "compaction.seal"
+	// MethodCompactionExpand asks a compaction plugin to recognize and expand a custom compaction item on replay.
+	MethodCompactionExpand = "compaction.expand"
 
 	MethodThinkingIdentifier = "thinking.identifier"
 	MethodThinkingApply      = "thinking.apply"
@@ -142,6 +205,7 @@ const (
 	MethodHostModelExecuteStream = "host.model.execute_stream"
 	MethodHostModelStreamRead    = "host.model.stream_read"
 	MethodHostModelStreamClose   = "host.model.stream_close"
+	MethodHostModelCatalog       = "host.model.catalog"
 	MethodHostStreamEmit         = "host.stream.emit"
 	MethodHostStreamClose        = "host.stream.close"
 	MethodHostLog                = "host.log"
@@ -151,6 +215,8 @@ const (
 	MethodHostAuthSave           = "host.auth.save"
 	MethodHostAuthModels         = "host.auth.models"
 	MethodHostAffinityLookup     = "host.affinity.lookup"
+	MethodHostContextDone        = "host.context.done"
+	MethodHostContextWait        = "host.context.wait"
 
 	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
 )

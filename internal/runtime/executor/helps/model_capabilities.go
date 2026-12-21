@@ -32,6 +32,12 @@ func ApplyRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts 
 	return ApplyRequestThinkingWithModelInfoDoc(doc, req, opts, fromFormat, toFormat, providerKey, nil, PreserveConfigurationUpdates...)
 }
 
+// ApplyRequestThinkingDocWithInputItems applies request thinking onto doc in place
+// while reusing a caller-supplied input items slice.
+func ApplyRequestThinkingDocWithInputItems(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, fromFormat, toFormat, providerKey string, PreserveConfigurationUpdates ...bool) ([]ojson.Result, error) {
+	return ApplyRequestThinkingWithModelInfoDocWithInputItems(doc, inputItems, req, opts, fromFormat, toFormat, providerKey, nil, PreserveConfigurationUpdates...)
+}
+
 // ApplyRequestThinkingWithModelInfo applies request thinking and falls back to
 // fallbackModelInfo when neither request metadata nor the global registry
 // resolves a model definition.
@@ -68,8 +74,15 @@ func ApplyRequestThinkingWithModelInfo(body []byte, req cliproxyexecutor.Request
 // and falls back to fallbackModelInfo when neither request metadata nor the global
 // registry resolves a model definition.
 func ApplyRequestThinkingWithModelInfoDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, fromFormat, toFormat, provider string, fallbackModelInfo *registry.ModelInfo, normalizedUpdatesChanged ...bool) error {
+	_, err := ApplyRequestThinkingWithModelInfoDocWithInputItems(doc, nil, req, opts, fromFormat, toFormat, provider, fallbackModelInfo, normalizedUpdatesChanged...)
+	return err
+}
+
+// ApplyRequestThinkingWithModelInfoDocWithInputItems applies request thinking onto
+// doc in place while reusing inputItems to avoid re-materializing doc's input array.
+func ApplyRequestThinkingWithModelInfoDocWithInputItems(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, fromFormat, toFormat, provider string, fallbackModelInfo *registry.ModelInfo, normalizedUpdatesChanged ...bool) ([]ojson.Result, error) {
 	if doc == nil {
-		return nil
+		return inputItems, nil
 	}
 	originalSource := opts.OriginalRequest
 	if len(originalSource) == 0 {
@@ -82,17 +95,17 @@ func ApplyRequestThinkingWithModelInfoDoc(doc *ojson.Doc, req cliproxyexecutor.R
 	summaryConfig := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, fromFormat, toFormat)
 	var err error
 	if modelInfo, ok := cliproxyauth.ResolvedModelInfo(req); ok {
-		err = thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, source, req.Model, fromFormat, toFormat, provider, modelInfo, summaryConfig, normalizedUpdatesChanged...)
+		inputItems, err = thinking.ApplyThinkingWithModelInfoAndSummaryDocWithInputItems(doc, inputItems, source, req.Model, fromFormat, toFormat, provider, modelInfo, summaryConfig, normalizedUpdatesChanged...)
 	} else {
-		err = thinking.ApplyThinkingWithFallbackModelInfoAndSummaryDoc(doc, source, req.Model, fromFormat, toFormat, provider, fallbackModelInfo, summaryConfig, normalizedUpdatesChanged...)
+		inputItems, err = thinking.ApplyThinkingWithFallbackModelInfoAndSummaryDocWithInputItems(doc, inputItems, source, req.Model, fromFormat, toFormat, provider, fallbackModelInfo, summaryConfig, normalizedUpdatesChanged...)
 	}
 	if err != nil {
-		return err
+		return inputItems, err
 	}
 	if shouldReconcileClaudeOpenAICompatToolCallReasoning(req, fromFormat, toFormat) {
 		reconcileClaudeOpenAICompatToolCallReasoningDoc(doc)
 	}
-	return nil
+	return inputItems, nil
 }
 
 func shouldReconcileClaudeOpenAICompatToolCallReasoning(req cliproxyexecutor.Request, fromFormat, toFormat string) bool {

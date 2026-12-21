@@ -9,17 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -215,7 +214,19 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	if path == "" {
 		return fmt.Errorf("source auth path is empty")
 	}
-	data, errRead := os.ReadFile(path)
+	targetPath := path
+	info, errLstat := os.Lstat(path)
+	if errLstat != nil {
+		return errLstat
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolvedPath, errResolve := filepath.EvalSymlinks(path)
+		if errResolve != nil {
+			return errResolve
+		}
+		targetPath = resolvedPath
+	}
+	data, errRead := os.ReadFile(targetPath)
 	if errRead != nil {
 		return errRead
 	}
@@ -234,29 +245,17 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 	if errMarshal != nil {
 		return fmt.Errorf("marshal auth file: %w", errMarshal)
 	}
-	if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+	if errWrite := misc.WriteFileAtomic(targetPath, raw, 0o600); errWrite != nil {
 		return errWrite
 	}
 	return nil
 }
 
 func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
-	if auth == nil {
-		return
+	if auth != nil {
+		sdkAuth.SetCredentialDisabled(auth, disabled)
+		auth.UpdatedAt = time.Now()
 	}
-	auth.Disabled = disabled
-	if disabled {
-		auth.Status = coreauth.StatusDisabled
-		auth.StatusMessage = "disabled via management API"
-	} else {
-		auth.Status = coreauth.StatusActive
-		auth.StatusMessage = ""
-	}
-	auth.UpdatedAt = time.Now()
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["disabled"] = disabled
 }
 
 // PatchAuthFileFields updates arbitrary metadata fields of an auth file.
@@ -290,21 +289,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 	delete(req, "name")
-	var errNormalize error
-	req, errNormalize = normalizeAuthFilePatchFields(req)
-	if errNormalize != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errNormalize.Error()})
+	patch, errPatch := sdkAuth.ParseCredentialFieldPatch(req)
+	if errPatch != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
 		return
-	}
-	requestRetryPatch, errRequestRetry := decodeAuthFileRequestRetryPatch(req)
-	if errRequestRetry != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errRequestRetry.Error()})
-		return
-	}
-	for key := range req {
-		if strings.TrimSpace(key) == "request_retry" {
-			delete(req, key)
-		}
 	}
 
 	ctx := c.Request.Context()
@@ -334,14 +322,11 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
-		return applyAuthFileFieldsPatch(current, req, requestRetryPatch)
+		patch.Apply(current)
+		current.UpdatedAt = time.Now()
+		return nil
 	})
 	if errModify != nil {
-		var patchErr *authFileFieldPatchError
-		if errors.As(errModify, &patchErr) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": patchErr.message})
-			return
-		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}
@@ -357,506 +342,6 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
-}
-
-type authFileFieldPatchError struct {
-	message string
-}
-
-func (e *authFileFieldPatchError) Error() string {
-	return e.message
-}
-
-func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.RawMessage, requestRetryPatch authFileRequestRetryPatch) error {
-	coreauth.NormalizeCredentialMetadata(targetAuth.Metadata)
-
-	changed := false
-	touchedRoots := make(map[string]struct{}, len(req))
-	for key, rawValue := range req {
-		fieldPath := strings.TrimSpace(key)
-		if fieldPath == "" {
-			return &authFileFieldPatchError{message: "field name is required"}
-		}
-		value, errDecode := decodeAuthFileFieldValue(rawValue)
-		if errDecode != nil {
-			return &authFileFieldPatchError{message: fmt.Sprintf("invalid field %s", fieldPath)}
-		}
-		if rootAuthFileField(fieldPath) == "excluded_models" {
-			if fieldPath != "excluded_models" {
-				return &authFileFieldPatchError{message: "excluded_models does not support nested fields"}
-			}
-			if value != nil {
-				models, okModels := value.([]any)
-				validModels := okModels
-				for _, model := range models {
-					if _, okString := model.(string); !okString {
-						validModels = false
-						break
-					}
-				}
-				if !validModels {
-					return &authFileFieldPatchError{message: "excluded_models must be a string array or null"}
-				}
-			}
-		}
-		if targetAuth.Metadata == nil {
-			targetAuth.Metadata = make(map[string]any)
-		}
-
-		if fieldPath == coreauth.AttributeWeight {
-			if value == nil {
-				delete(targetAuth.Metadata, coreauth.AttributeWeight)
-			} else {
-				if _, okNumber := value.(json.Number); !okNumber {
-					return &authFileFieldPatchError{message: "weight must be an integer"}
-				}
-				weight, errWeight := credentialweight.ParseValue(value)
-				if errWeight != nil {
-					return &authFileFieldPatchError{message: errWeight.Error()}
-				}
-				targetAuth.Metadata[coreauth.AttributeWeight] = weight
-			}
-		} else if rootAuthFileField(fieldPath) == coreauth.AttributeWeight {
-			return &authFileFieldPatchError{message: "weight does not support nested fields"}
-		} else if fieldPath == "headers" {
-			applyAuthFileHeadersPatch(targetAuth, value)
-		} else if errSet := setAuthFileMetadataValue(targetAuth.Metadata, fieldPath, value); errSet != nil {
-			return &authFileFieldPatchError{message: errSet.Error()}
-		}
-		if root := rootAuthFileField(fieldPath); root != "" {
-			touchedRoots[root] = struct{}{}
-		}
-		changed = true
-	}
-	if requestRetryPatch.Set {
-		if targetAuth.Metadata == nil {
-			targetAuth.Metadata = make(map[string]any)
-		}
-		if requestRetryPatch.Value == nil {
-			delete(targetAuth.Metadata, "request_retry")
-		} else {
-			targetAuth.Metadata["request_retry"] = *requestRetryPatch.Value
-		}
-		changed = true
-	}
-	if changed {
-		syncAuthFileMetadataFields(targetAuth, touchedRoots)
-		if _, touched := touchedRoots["excluded_models"]; touched {
-			excluded, errExcluded := synthesizer.ExtractExcludedModelsFromMetadata(targetAuth.Metadata)
-			if errExcluded != nil {
-				return &authFileFieldPatchError{message: errExcluded.Error()}
-			}
-			// ApplyAuthExcludedModelsMeta never clears attributes, so drop stale values first.
-			delete(targetAuth.Attributes, "excluded_models")
-			delete(targetAuth.Attributes, "excluded_models_hash")
-			// Store only the credential's own rules; global rules are resolved at model registration.
-			// An empty authKind keeps the existing auth_kind attribute unchanged.
-			synthesizer.ApplyAuthExcludedModelsMeta(targetAuth, excluded, "")
-		}
-	}
-
-	if !changed {
-		return &authFileFieldPatchError{message: "no fields to update"}
-	}
-
-	targetAuth.UpdatedAt = time.Now()
-	return nil
-}
-
-func decodeAuthFileFieldValue(raw json.RawMessage) (any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return nil, err
-	}
-	return value, nil
-}
-
-type authFileRequestRetryPatch struct {
-	Set   bool
-	Value *int
-}
-
-func normalizeAuthFilePatchFields(fields map[string]json.RawMessage) (map[string]json.RawMessage, error) {
-	normalized := make(map[string]json.RawMessage, len(fields))
-	originalNames := make(map[string]string, len(fields))
-	canonicalNames := make(map[string]bool, len(fields))
-	for key, value := range fields {
-		parts := strings.Split(strings.TrimSpace(key), ".")
-		for index := range parts {
-			parts[index] = strings.TrimSpace(parts[index])
-		}
-		originalRoot := parts[0]
-		parts[0] = coreauth.CanonicalCredentialMetadataKey(originalRoot)
-		canonicalPath := strings.Join(parts, ".")
-		if original, exists := originalNames[canonicalPath]; exists {
-			currentCanonical := originalRoot == parts[0]
-			if canonicalNames[canonicalPath] != currentCanonical {
-				if currentCanonical {
-					normalized[canonicalPath] = value
-					originalNames[canonicalPath] = key
-					canonicalNames[canonicalPath] = true
-				}
-				continue
-			}
-			return nil, fmt.Errorf("auth file fields %q and %q refer to the same field", original, key)
-		}
-		normalized[canonicalPath] = value
-		originalNames[canonicalPath] = key
-		canonicalNames[canonicalPath] = originalRoot == parts[0]
-	}
-	return normalized, nil
-}
-
-func decodeAuthFileRequestRetryPatch(fields map[string]json.RawMessage) (authFileRequestRetryPatch, error) {
-	var raw json.RawMessage
-	found := false
-	for key, value := range fields {
-		fieldPath := strings.TrimSpace(key)
-		fieldRoot := rootAuthFileField(fieldPath)
-		if fieldRoot == "request_retry" && fieldPath != fieldRoot {
-			return authFileRequestRetryPatch{}, fmt.Errorf("request_retry does not support nested fields")
-		}
-		if fieldPath == "request_retry" {
-			found = true
-			raw = value
-		}
-	}
-	if !found {
-		return authFileRequestRetryPatch{}, nil
-	}
-	value, errDecode := decodeAuthFileFieldValue(raw)
-	if errDecode != nil {
-		return authFileRequestRetryPatch{}, fmt.Errorf("request_retry must be an integer or null")
-	}
-	if value == nil {
-		return authFileRequestRetryPatch{Set: true}, nil
-	}
-	number, okNumber := value.(json.Number)
-	if !okNumber {
-		return authFileRequestRetryPatch{}, fmt.Errorf("request_retry must be an integer or null")
-	}
-	parsed, errInt := number.Int64()
-	if errInt != nil {
-		return authFileRequestRetryPatch{}, fmt.Errorf("request_retry must be an integer or null")
-	}
-	normalized := int(parsed)
-	if int64(normalized) != parsed {
-		return authFileRequestRetryPatch{}, fmt.Errorf("request_retry must be an integer or null")
-	}
-	if normalized < 0 {
-		return authFileRequestRetryPatch{Set: true}, nil
-	}
-	return authFileRequestRetryPatch{Set: true, Value: &normalized}, nil
-}
-
-func rootAuthFileField(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return ""
-	}
-	if idx := strings.Index(path, "."); idx >= 0 {
-		return strings.TrimSpace(path[:idx])
-	}
-	return path
-}
-
-func setAuthFileMetadataValue(metadata map[string]any, path string, value any) error {
-	if metadata == nil {
-		return fmt.Errorf("metadata is nil")
-	}
-	parts := strings.Split(path, ".")
-	current := metadata
-	for i, rawPart := range parts {
-		part := strings.TrimSpace(rawPart)
-		if part == "" {
-			return fmt.Errorf("invalid field path: %s", path)
-		}
-		if i == len(parts)-1 {
-			current[part] = value
-			return nil
-		}
-		next, ok := current[part].(map[string]any)
-		if !ok {
-			next = make(map[string]any)
-			current[part] = next
-		}
-		current = next
-	}
-	return nil
-}
-
-func applyAuthFileHeadersPatch(auth *coreauth.Auth, value any) {
-	if auth == nil {
-		return
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	headersPatch, ok := authFileHeadersStringMap(value)
-	if !ok {
-		auth.Metadata["headers"] = value
-		return
-	}
-
-	existingHeaders := coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata)
-	nextHeaders := make(map[string]string, len(existingHeaders))
-	for key, val := range existingHeaders {
-		nextHeaders[key] = val
-	}
-	for key, value := range headersPatch {
-		name := strings.TrimSpace(key)
-		if name == "" {
-			continue
-		}
-		val := strings.TrimSpace(value)
-		if val == "" {
-			delete(nextHeaders, name)
-			continue
-		}
-		nextHeaders[name] = val
-	}
-
-	if len(nextHeaders) == 0 {
-		delete(auth.Metadata, "headers")
-		return
-	}
-	metaHeaders := make(map[string]any, len(nextHeaders))
-	for key, value := range nextHeaders {
-		metaHeaders[key] = value
-	}
-	auth.Metadata["headers"] = metaHeaders
-}
-
-func authFileHeadersStringMap(value any) (map[string]string, bool) {
-	switch typed := value.(type) {
-	case map[string]string:
-		return typed, true
-	case map[string]any:
-		out := make(map[string]string, len(typed))
-		for key, rawValue := range typed {
-			value, ok := rawValue.(string)
-			if !ok {
-				return nil, false
-			}
-			out[key] = value
-		}
-		return out, true
-	default:
-		return nil, false
-	}
-}
-
-func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]struct{}) {
-	if auth == nil || len(touchedRoots) == 0 {
-		return
-	}
-	if _, ok := touchedRoots["prefix"]; ok {
-		if prefix, okString := auth.Metadata["prefix"].(string); okString {
-			auth.Prefix = strings.TrimSpace(prefix)
-		}
-	}
-	if _, ok := touchedRoots["proxy_url"]; ok {
-		if proxyURL, okString := auth.Metadata["proxy_url"].(string); okString {
-			auth.ProxyURL = strings.TrimSpace(proxyURL)
-		}
-	}
-	if _, ok := touchedRoots["headers"]; ok {
-		syncAuthFileHeaderAttributes(auth)
-	}
-	if _, ok := touchedRoots["priority"]; ok {
-		syncAuthFilePriorityAttribute(auth)
-	}
-	if _, ok := touchedRoots[coreauth.AttributeWeight]; ok {
-		syncAuthFileWeightAttribute(auth)
-	}
-	if _, ok := touchedRoots["note"]; ok {
-		syncAuthFileNoteAttribute(auth)
-	}
-	if _, ok := touchedRoots["websockets"]; ok {
-		syncAuthFileWebsocketsAttribute(auth)
-	}
-	if _, ok := touchedRoots["disabled"]; ok {
-		syncAuthFileDisabledState(auth)
-	}
-	if _, ok := touchedRoots["plan_type"]; ok {
-		syncAuthFilePlanTypeAttribute(auth)
-	} else if _, ok := touchedRoots["id_token"]; ok {
-		syncAuthFilePlanTypeAttribute(auth)
-	}
-}
-
-func syncAuthFilePlanTypeAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	newPlanType := ""
-	if auth.Metadata != nil {
-		if ptRaw, ok := auth.Metadata["plan_type"].(string); ok && strings.TrimSpace(ptRaw) != "" {
-			newPlanType = strings.TrimSpace(ptRaw)
-		} else if idTokenRaw, ok := auth.Metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				newPlanType = claims.GetPlanType()
-			} else {
-				newPlanType = codex.DefaultPlanType
-			}
-		}
-	}
-	if newPlanType != "" {
-		auth.Attributes["plan_type"] = newPlanType
-	} else {
-		delete(auth.Attributes, "plan_type")
-	}
-}
-
-func syncAuthFileHeaderAttributes(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	for key := range auth.Attributes {
-		if strings.HasPrefix(key, "header:") {
-			delete(auth.Attributes, key)
-		}
-	}
-	for name, value := range coreauth.ExtractCustomHeadersFromMetadata(auth.Metadata) {
-		auth.Attributes["header:"+name] = value
-	}
-}
-
-func syncAuthFilePriorityAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	priority, ok := authFileIntValue(auth.Metadata["priority"])
-	if !ok {
-		delete(auth.Attributes, "priority")
-		delete(auth.Attributes, coreauth.AttributeFilePriority)
-		return
-	}
-	if auth.Attributes[coreauth.AttributeSourceBackend] == coreauth.AuthSourceFile {
-		auth.Attributes[coreauth.AttributeFilePriority] = "true"
-	}
-	if priority == 0 {
-		delete(auth.Attributes, "priority")
-		return
-	}
-	auth.Attributes["priority"] = strconv.Itoa(priority)
-}
-
-func syncAuthFileWeightAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	weight, errWeight := credentialweight.ParseValue(auth.Metadata[coreauth.AttributeWeight])
-	if errWeight != nil {
-		delete(auth.Attributes, coreauth.AttributeWeight)
-		return
-	}
-	auth.Attributes[coreauth.AttributeWeight] = strconv.FormatInt(weight, 10)
-}
-
-func authFileIntValue(value any) (int, bool) {
-	switch typed := value.(type) {
-	case int:
-		return typed, true
-	case int64:
-		return int(typed), true
-	case float64:
-		return int(typed), true
-	case json.Number:
-		if i, err := typed.Int64(); err == nil {
-			return int(i), true
-		}
-	case string:
-		if i, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil {
-			return i, true
-		}
-	}
-	return 0, false
-}
-
-func syncAuthFileNoteAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	note, ok := auth.Metadata["note"].(string)
-	if !ok {
-		delete(auth.Attributes, "note")
-		return
-	}
-	note = strings.TrimSpace(note)
-	if note == "" {
-		delete(auth.Attributes, "note")
-		return
-	}
-	auth.Attributes["note"] = note
-}
-
-func syncAuthFileWebsocketsAttribute(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	websockets, ok := authFileBoolValue(auth.Metadata["websockets"])
-	if !ok {
-		delete(auth.Attributes, "websockets")
-		return
-	}
-	auth.Attributes["websockets"] = strconv.FormatBool(websockets)
-}
-
-func authFileBoolValue(value any) (bool, bool) {
-	switch typed := value.(type) {
-	case bool:
-		return typed, true
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(typed))
-		if errParse == nil {
-			return parsed, true
-		}
-	}
-	return false, false
-}
-
-func syncAuthFileDisabledState(auth *coreauth.Auth) {
-	if auth == nil {
-		return
-	}
-	disabled, ok := authFileBoolValue(auth.Metadata["disabled"])
-	if !ok {
-		return
-	}
-	auth.Disabled = disabled
-	if disabled {
-		auth.Status = coreauth.StatusDisabled
-		if strings.TrimSpace(auth.StatusMessage) == "" {
-			auth.StatusMessage = "disabled via management API"
-		}
-		return
-	}
-	auth.Status = coreauth.StatusActive
-	auth.StatusMessage = ""
 }
 
 func (h *Handler) removeAuth(ctx context.Context, id string) {
@@ -965,18 +450,26 @@ func (h *Handler) mergeExistingAuthFileMetadata(record *coreauth.Auth) {
 			fullPath = strings.TrimSpace(record.Attributes[coreauth.AttributePath])
 		}
 		if fullPath == "" {
-			targetFile := record.FileName
+			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
 			if targetFile == "" {
-				targetFile = record.ID
+				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
 			}
 			if targetFile != "" {
 				fullPath = filepath.Join(cfg.AuthDir, targetFile)
 			}
 		}
 		if fullPath != "" {
+			var canonicalMap map[string]any
 			if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-				_ = json.Unmarshal(raw, &existingMap)
+				_ = json.Unmarshal(raw, &canonicalMap)
 			}
+			var legacyMap map[string]any
+			if legacyPath := coreauth.LegacyExtensionlessAuthPath(record, fullPath, cfg.AuthDir, ""); legacyPath != "" {
+				if legacyRaw, errLegacyRead := os.ReadFile(legacyPath); errLegacyRead == nil && len(legacyRaw) > 0 {
+					_ = json.Unmarshal(legacyRaw, &legacyMap)
+				}
+			}
+			existingMap = coreauth.OverlayAuthMetadataMaps(canonicalMap, legacyMap)
 		}
 	}
 
@@ -1015,68 +508,153 @@ func isTargetedOAuthSave(ctx context.Context) bool {
 	return targeted
 }
 
+type antigravityLoginIdentityFetcherKey struct{}
+
+type antigravityLoginIdentityFetcher func(context.Context, string) (string, string, error)
+
+func withAntigravityLoginIdentityFetcher(ctx context.Context, fetcher antigravityLoginIdentityFetcher) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fetcher == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, antigravityLoginIdentityFetcherKey{}, fetcher)
+}
+
+func antigravityLoginIdentityFetcherFromContext(ctx context.Context) antigravityLoginIdentityFetcher {
+	if ctx == nil {
+		return nil
+	}
+	fetcher, _ := ctx.Value(antigravityLoginIdentityFetcherKey{}).(antigravityLoginIdentityFetcher)
+	return fetcher
+}
+
+func (h *Handler) antigravityLoginIdentityFetcher(ctx context.Context, proxyURL string) antigravityLoginIdentityFetcher {
+	if fetcher := antigravityLoginIdentityFetcherFromContext(ctx); fetcher != nil {
+		return fetcher
+	}
+	cfg := h.oauthConfigWithProxy(strings.TrimSpace(proxyURL))
+	if svc, ok := newAntigravityOAuthService(cfg).(antigravityLoginOAuthService); ok {
+		return svc.FetchLoginIdentity
+	}
+	return antigravity.NewAntigravityAuth(cfg, nil).FetchLoginIdentity
+}
+
 func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (string, error) {
 	if record == nil {
 		return "", fmt.Errorf("token record is nil")
 	}
-	h.mergeExistingAuthFileMetadata(record)
+	binding, _ := record.Metadata[antigravity.LoginAccountBindingKey].(string)
+	isTargeted := isTargetedOAuthSave(ctx)
+
+	var savedPath string
+	var errSave error
+	var legacyClaudeCredential *coreauth.Auth
+	var legacyXAICredential *coreauth.Auth
+	var adoptXAICredential bool
+
 	store := h.tokenStoreWithBaseDir()
 	if store == nil {
 		return "", fmt.Errorf("token store unavailable")
 	}
-	var legacyClaudeCredential *coreauth.Auth
-	var legacyXAICredential *coreauth.Auth
-	if !isTargetedOAuthSave(ctx) {
-		var errLegacy error
-		legacyClaudeCredential, errLegacy = claudeauth.FindMatchingLegacyCredential(ctx, store, record)
-		if errLegacy != nil {
-			return "", errLegacy
+	if binding != "" && !isTargeted {
+		cfg := h.configSnapshot()
+		fetchIdentity := h.antigravityLoginIdentityFetcher(ctx, record.ProxyURL)
+		beforeSave := func(saveCtx context.Context, prepared *coreauth.Auth) error {
+			if h.authManager != nil {
+				if existing, ok := h.authManager.GetByID(prepared.ID); ok && existing != nil {
+					if errOwner := sdkAuth.VerifyAntigravityExistingRuntimeOwner(saveCtx, prepared, existing); errOwner != nil {
+						return errOwner
+					}
+				}
+			}
+			if h.postAuthHook != nil {
+				if errHook := h.postAuthHook(saveCtx, prepared); errHook != nil {
+					return fmt.Errorf("post-auth hook failed: %w", errHook)
+				}
+			}
+			return nil
 		}
-		if legacyClaudeCredential != nil {
-			coreauth.MergeExistingAuthMetadata(record, legacyClaudeCredential.Metadata)
+		savedPath, errSave = sdkAuth.SaveAntigravityLogin(ctx, store, cfg, record, "", fetchIdentity, beforeSave)
+		if errSave != nil {
+			return savedPath, errSave
 		}
-		var errLegacyXAI error
-		legacyXAICredential, errLegacyXAI = xaiauth.FindMatchingLegacyCredential(ctx, store, record)
-		if errLegacyXAI != nil {
-			return "", errLegacyXAI
+	} else {
+		if binding != "" {
+			path := strings.TrimSpace(record.Attributes[coreauth.AttributePath])
+			if cfg := h.configSnapshot(); path == "" && cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+				path = filepath.Join(cfg.AuthDir, record.FileName)
+			}
+			if path != "" {
+				if errOwner := antigravity.CheckLoginCredentialFile(path, record.Metadata, isTargeted); errOwner != nil {
+					return "", errOwner
+				}
+			}
+			if h.authManager != nil {
+				if existing, ok := h.authManager.GetByID(record.ID); ok && existing != nil {
+					if errOwner := antigravity.CheckLoginCredentialOwner(record.Metadata, existing.Metadata, isTargeted); errOwner != nil {
+						return "", errOwner
+					}
+				}
+			}
 		}
-	}
-	adoptXAICredential := legacyXAICredential != nil &&
-		strings.EqualFold(strings.TrimSpace(record.Provider), "xai") &&
-		metadataStringValue(record.Metadata, "email") == "" &&
-		metadataStringValue(record.Metadata, "sub") != "" &&
-		metadataStringValue(legacyXAICredential.Metadata, "email") != ""
-	if adoptXAICredential {
-		// The upstream stopped returning the email; keep the account on its
-		// richer email-named credential (richest-known name wins) so the next
-		// login that returns the email finds the same file again. Renaming is
-		// limited to stores that resolve the save path from the record name;
-		// every built-in backend (file, git, Postgres, object) exposes the
-		// SetBaseDir capability, so unknown stores keep the ordinary
-		// migration instead of risking a rename they cannot honor.
-		if _, isFileNameStore := store.(interface{ SetBaseDir(string) }); !isFileNameStore {
-			adoptXAICredential = false
-		} else if disabled, hasDisabled := record.Metadata["disabled"].(bool); hasDisabled && disabled {
-			// The destination file deliberately disables this credential; renaming
-			// would leave it disabled while the richer file gets deleted, losing
-			// the operator's opt-out and the saved credential on re-login.
-			adoptXAICredential = false
+		h.mergeExistingAuthFileMetadata(record)
+		if binding != "" && metadataStringValue(record.Metadata, "paid_tier") == "" {
+			delete(record.Metadata, "paid_tier")
 		}
-	}
-	if legacyXAICredential != nil {
-		coreauth.MergeExistingAuthMetadata(record, legacyXAICredential.Metadata)
-	}
-	if adoptXAICredential {
-		adoptLegacyXAIFileName(record, legacyXAICredential)
-	}
-	if h.postAuthHook != nil {
-		if err := h.postAuthHook(ctx, record); err != nil {
-			return "", fmt.Errorf("post-auth hook failed: %w", err)
+		if !isTargeted {
+			var errLegacy error
+			legacyClaudeCredential, errLegacy = claudeauth.FindMatchingLegacyCredential(ctx, store, record)
+			if errLegacy != nil {
+				return "", errLegacy
+			}
+			if legacyClaudeCredential != nil {
+				coreauth.MergeExistingAuthMetadata(record, legacyClaudeCredential.Metadata)
+			}
+			var errLegacyXAI error
+			legacyXAICredential, errLegacyXAI = xaiauth.FindMatchingLegacyCredential(ctx, store, record)
+			if errLegacyXAI != nil {
+				return "", errLegacyXAI
+			}
 		}
-	}
-	savedPath, errSave := store.Save(coreauth.WithAuthCreationIntent(ctx), record)
-	if errSave != nil {
-		return savedPath, errSave
+		adoptXAICredential = legacyXAICredential != nil &&
+			strings.EqualFold(strings.TrimSpace(record.Provider), "xai") &&
+			metadataStringValue(record.Metadata, "email") == "" &&
+			metadataStringValue(record.Metadata, "sub") != "" &&
+			metadataStringValue(legacyXAICredential.Metadata, "email") != ""
+		if adoptXAICredential {
+			// The upstream stopped returning the email; keep the account on its
+			// richer email-named credential (richest-known name wins) so the next
+			// login that returns the email finds the same file again. Renaming is
+			// limited to stores that resolve the save path from the record name;
+			// every built-in backend (file, git, Postgres, object) exposes the
+			// SetBaseDir capability, so unknown stores keep the ordinary
+			// migration instead of risking a rename they cannot honor.
+			if _, isFileNameStore := store.(interface{ SetBaseDir(string) }); !isFileNameStore {
+				adoptXAICredential = false
+			} else if disabled, hasDisabled := record.Metadata["disabled"].(bool); hasDisabled && disabled {
+				// The destination file deliberately disables this credential; renaming
+				// would leave it disabled while the richer file gets deleted, losing
+				// the operator's opt-out and the saved credential on re-login.
+				adoptXAICredential = false
+			}
+		}
+		if legacyXAICredential != nil {
+			coreauth.MergeExistingAuthMetadata(record, legacyXAICredential.Metadata)
+		}
+		if adoptXAICredential {
+			adoptLegacyXAIFileName(record, legacyXAICredential)
+		}
+		if h.postAuthHook != nil {
+			if errHook := h.postAuthHook(ctx, record); errHook != nil {
+				return "", fmt.Errorf("post-auth hook failed: %w", errHook)
+			}
+		}
+		savedPath, errSave = store.Save(coreauth.WithAuthCreationIntent(ctx), record)
+		if errSave != nil {
+			return savedPath, errSave
+		}
 	}
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {

@@ -1858,6 +1858,248 @@ func TestSessionAffinitySelectorLCPRebindOnNeverIsolatedAcrossGeminiAndVertex(t 
 	}
 }
 
+func TestSessionAffinitySelector_LCPCompactionRetryPreservesSessionID(t *testing.T) {
+	t.Parallel()
+
+	makeGeminiPayload := func(sys string, texts ...string) []byte {
+		var b strings.Builder
+		b.WriteString(`{"systemInstruction":{"parts":[{"text":"`)
+		b.WriteString(sys)
+		b.WriteString(`"}]},"contents":[`)
+		for i, txt := range texts {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			role := "user"
+			if i%2 == 1 {
+				role = "model"
+			}
+			b.WriteString(`{"role":"`)
+			b.WriteString(role)
+			b.WriteString(`","parts":[{"text":"`)
+			b.WriteString(txt)
+			b.WriteString(`"}]}`)
+		}
+		b.WriteString("]}")
+		return []byte(b.String())
+	}
+
+	newOpts := func(caller string, payload []byte) cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			OriginalRequest: payload,
+			Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey: caller,
+			},
+		}
+	}
+
+	const (
+		provider = "gemini"
+		model    = "agy/gemini-4-neon"
+		sys      = "stable-system-prompt"
+	)
+
+	parentPayload := makeGeminiPayload(sys, "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8")
+	comp1Payload := makeGeminiPayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1")
+	comp2Payload := makeGeminiPayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3")
+	comp3Payload := makeGeminiPayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3", "c4", "c5")
+	comp4Payload := makeGeminiPayload(sys, "summary-p1-p3", "p4", "p5", "p6", "p7", "p8", "c1", "c2", "c3", "c4", "c5", "c6", "c7")
+
+	t.Run("single_auth_multi_429_retry", func(t *testing.T) {
+		t.Parallel()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			TTL:      time.Hour,
+		})
+		defer selector.Stop()
+
+		ctx := context.Background()
+		auth1 := &Auth{ID: "gemini-single-1", Provider: provider, Status: StatusActive}
+		auths := []*Auth{auth1}
+		const caller = "caller-compaction-single-retry"
+
+		// Establish parent and compacted session lineage.
+		pOpts := newOpts(caller, parentPayload)
+		picked, err := selector.Pick(ctx, provider, model, pOpts, auths)
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("parent Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		parentSessionID, _ := pOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: pOpts})
+
+		c1Opts := newOpts(caller, comp1Payload)
+		picked, err = selector.Pick(ctx, provider, model, c1Opts, auths)
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("comp1 Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		compSessionID, _ := c1Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		if compSessionID == "" || compSessionID == parentSessionID {
+			t.Fatalf("comp1 sessionID = %q (parent=%q), want distinct non-empty compaction ID", compSessionID, parentSessionID)
+		}
+		if gotParent, _ := c1Opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+			t.Fatalf("comp1 parent = %q, want %q", gotParent, parentSessionID)
+		}
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c1Opts})
+
+		c2Opts := newOpts(caller, comp2Payload)
+		if _, err = selector.Pick(ctx, provider, model, c2Opts, auths); err != nil {
+			t.Fatalf("comp2 Pick error = %v", err)
+		}
+		if got, _ := c2Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp2 sessionID = %q, want %q", got, compSessionID)
+		}
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c2Opts})
+
+		// Turn comp3 fails with 429 twice (like production Request A/B), then succeeds on attempt 3.
+		for attempt := 1; attempt <= 2; attempt++ {
+			attemptOpts := newOpts(caller, comp3Payload)
+			picked, err = selector.Pick(ctx, provider, model, attemptOpts, auths)
+			if err != nil || picked == nil || picked.ID != auth1.ID {
+				t.Fatalf("comp3 attempt %d Pick = (%v, %v), want %q", attempt, picked, err, auth1.ID)
+			}
+			if got, _ := attemptOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+				t.Fatalf("comp3 attempt %d sessionID drifted: got %q, want %q", attempt, got, compSessionID)
+			}
+			if gotCanon, _ := attemptOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string); gotCanon != compSessionID {
+				t.Fatalf("comp3 attempt %d canonical sessionID = %q, want %q", attempt, gotCanon, compSessionID)
+			}
+			if gotParent, _ := attemptOpts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+				t.Fatalf("comp3 attempt %d parent = %q, want %q", attempt, gotParent, parentSessionID)
+			}
+			if isComp, _ := attemptOpts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool); !isComp {
+				t.Fatalf("comp3 attempt %d lost IsCompaction metadata", attempt)
+			}
+			if xa, _ := attemptOpts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+				t.Fatalf("comp3 attempt %d unexpectedly marked cross-account on single auth", attempt)
+			}
+			selector.OnResult(Result{
+				AuthID:   auth1.ID,
+				Provider: provider,
+				Model:    model,
+				Success:  false,
+				Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate_limit_exceeded"},
+				Options:  attemptOpts,
+			})
+			if _, okLatest := selector.matcher.PeekLatestSessionBinding(compSessionID); okLatest {
+				t.Fatalf("comp3 attempt %d OnResult(429) did not unbind route for keepalive", attempt)
+			}
+			if boundID, okBound := selector.boundAuthForRequest([]string{provider}, model, newOpts(caller, comp3Payload)); okBound || boundID != "" {
+				t.Fatalf("boundAuthForRequest after 429 = (%q, %v), want unbound", boundID, okBound)
+			}
+		}
+
+		attempt3Opts := newOpts(caller, comp3Payload)
+		picked, err = selector.Pick(ctx, provider, model, attempt3Opts, auths)
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("comp3 attempt 3 Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		if got, _ := attempt3Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp3 attempt 3 sessionID drifted: got %q, want %q", got, compSessionID)
+		}
+		if xa, _ := attempt3Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+			t.Fatal("comp3 attempt 3 unexpectedly marked cross-account on single auth")
+		}
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: attempt3Opts})
+
+		// Subsequent turn comp4 must retain the original compaction session ID.
+		c4Opts := newOpts(caller, comp4Payload)
+		picked, err = selector.Pick(ctx, provider, model, c4Opts, auths)
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("comp4 Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		if got, _ := c4Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp4 sessionID = %q, want %q", got, compSessionID)
+		}
+		if gotParent, _ := c4Opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+			t.Fatalf("comp4 parent = %q, want %q", gotParent, parentSessionID)
+		}
+		if xa, _ := c4Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); xa {
+			t.Fatal("comp4 unexpectedly marked cross-account on single auth")
+		}
+	})
+
+	t.Run("multi_auth_failover_preserves_session_and_marks_cross_account", func(t *testing.T) {
+		t.Parallel()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			TTL:      time.Hour,
+		})
+		defer selector.Stop()
+
+		ctx := context.Background()
+		auth1 := &Auth{ID: "gemini-multi-1", Provider: provider, Status: StatusActive}
+		auth2 := &Auth{ID: "gemini-multi-2", Provider: provider, Status: StatusActive}
+		const caller = "caller-compaction-multi-failover"
+
+		pOpts := newOpts(caller, parentPayload)
+		picked, err := selector.Pick(ctx, provider, model, pOpts, []*Auth{auth1, auth2})
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("parent Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		parentSessionID, _ := pOpts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: pOpts})
+
+		c1Opts := newOpts(caller, comp1Payload)
+		if _, err = selector.Pick(ctx, provider, model, c1Opts, []*Auth{auth1, auth2}); err != nil {
+			t.Fatalf("comp1 Pick error = %v", err)
+		}
+		compSessionID, _ := c1Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string)
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c1Opts})
+
+		c2Opts := newOpts(caller, comp2Payload)
+		if _, err = selector.Pick(ctx, provider, model, c2Opts, []*Auth{auth1, auth2}); err != nil {
+			t.Fatalf("comp2 Pick error = %v", err)
+		}
+		selector.OnResult(Result{AuthID: auth1.ID, Provider: provider, Model: model, Success: true, Options: c2Opts})
+
+		// Attempt 1 on comp3 hits auth1 and fails 429.
+		c3Attempt1 := newOpts(caller, comp3Payload)
+		picked, err = selector.Pick(ctx, provider, model, c3Attempt1, []*Auth{auth1, auth2})
+		if err != nil || picked == nil || picked.ID != auth1.ID {
+			t.Fatalf("comp3 attempt 1 Pick = (%v, %v), want %q", picked, err, auth1.ID)
+		}
+		selector.OnResult(Result{
+			AuthID:   auth1.ID,
+			Provider: provider,
+			Model:    model,
+			Success:  false,
+			Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate_limit_exceeded"},
+			Options:  c3Attempt1,
+		})
+
+		// Attempt 2 fails over to auth2 (auth1 excluded by retry loop): sessionID preserved and CrossAccount=true.
+		c3Attempt2 := newOpts(caller, comp3Payload)
+		picked, err = selector.Pick(ctx, provider, model, c3Attempt2, []*Auth{auth2})
+		if err != nil || picked == nil || picked.ID != auth2.ID {
+			t.Fatalf("comp3 attempt 2 Pick = (%v, %v), want %q", picked, err, auth2.ID)
+		}
+		if got, _ := c3Attempt2.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp3 attempt 2 sessionID drifted on failover: got %q, want %q", got, compSessionID)
+		}
+		if gotParent, _ := c3Attempt2.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string); gotParent != parentSessionID {
+			t.Fatalf("comp3 attempt 2 parent = %q, want %q", gotParent, parentSessionID)
+		}
+		if xa, _ := c3Attempt2.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !xa {
+			t.Fatal("comp3 attempt 2 expected CrossAccountFailoverMetadataKey=true on failover to auth2")
+		}
+		selector.OnResult(Result{AuthID: auth2.ID, Provider: provider, Model: model, Success: true, Options: c3Attempt2})
+
+		// Subsequent turn comp4 sticks to auth2, keeps compSessionID, and retains cross-account marker.
+		c4Opts := newOpts(caller, comp4Payload)
+		picked, err = selector.Pick(ctx, provider, model, c4Opts, []*Auth{auth1, auth2})
+		if err != nil || picked == nil || picked.ID != auth2.ID {
+			t.Fatalf("comp4 Pick = (%v, %v), want %q", picked, err, auth2.ID)
+		}
+		if got, _ := c4Opts.Metadata[cliproxyexecutor.LCPAffinitySessionIDMetadataKey].(string); got != compSessionID {
+			t.Fatalf("comp4 sessionID = %q, want %q", got, compSessionID)
+		}
+		if xa, _ := c4Opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); !xa {
+			t.Fatal("comp4 expected CrossAccountFailoverMetadataKey=true to persist")
+		}
+	})
+}
+
 func BenchmarkSessionAffinitySelectorPickLCP(b *testing.B) {
 	log.SetLevel(log.WarnLevel)
 	defer log.SetLevel(log.InfoLevel)

@@ -602,3 +602,46 @@ func TestApplyOAuthModelAlias_CaseOnlyAlias(t *testing.T) {
 		}
 	})
 }
+
+func TestSetOAuthModelAliasesAttribute_ClearsStaleAttributeOnEmpty(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		cleared []internalconfig.OAuthModelAlias
+	}{
+		{name: "nil slice", cleared: nil},
+		{name: "empty slice", cleared: []internalconfig.OAuthModelAlias{}},
+		{name: "sanitized empty", cleared: []internalconfig.OAuthModelAlias{{Name: "same", Alias: "same"}, {Name: "", Alias: "ignored"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			auth := &Auth{
+				ID:         "auth-clear",
+				Provider:   "codex",
+				Attributes: map[string]string{"auth_kind": "oauth"},
+			}
+			SetOAuthModelAliasesAttribute(auth, []internalconfig.OAuthModelAlias{
+				{Name: "upstream", Alias: "public", Fork: true},
+			})
+			if _, exists := auth.Attributes[oauthModelAliasesAttributeKey]; !exists {
+				t.Fatal("expected model_aliases attribute to be set before clearing")
+			}
+
+			SetOAuthModelAliasesAttribute(auth, tc.cleared)
+			if got, exists := auth.Attributes[oauthModelAliasesAttributeKey]; exists {
+				t.Fatalf("expected model_aliases attribute to be deleted, got %q", got)
+			}
+			if got := OAuthModelAliasesFromAttributes(auth.Attributes); len(got) != 0 {
+				t.Fatalf("OAuthModelAliasesFromAttributes() = %+v, want empty", got)
+			}
+		})
+	}
+
+	// Clearing on an auth with nil Attributes must remain a safe no-op.
+	emptyAuth := &Auth{ID: "nil-attrs", Provider: "codex"}
+	SetOAuthModelAliasesAttribute(emptyAuth, nil)
+	if emptyAuth.Attributes != nil {
+		t.Fatalf("expected nil Attributes to remain nil, got %#v", emptyAuth.Attributes)
+	}
+}
