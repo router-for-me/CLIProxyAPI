@@ -512,7 +512,9 @@ func parseCodexLiveModels(body []byte) ([]liveModel, error) {
 
 // liveModelAdditionsFor builds definitions for the discovered models that the
 // catalog list for this credential does not carry. Codex models not offered on
-// the credential's plan are left out.
+// the credential's plan are left out. A Codex model another plan's catalog
+// lists is registered with that catalog definition unchanged, because the
+// registry keeps one definition per model ID and provider for every login.
 func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []liveModel) []*ModelInfo {
 	if len(discovered) == 0 {
 		return nil
@@ -532,6 +534,16 @@ func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []li
 			known[model.ID] = struct{}{}
 		}
 	}
+	otherPlans := make(map[string]*ModelInfo)
+	if provider == "codex" {
+		for _, section := range [][]*ModelInfo{registry.GetCodexProModels(), registry.GetCodexPlusModels(), registry.GetCodexTeamModels(), registry.GetCodexFreeModels()} {
+			for _, model := range section {
+				if _, seen := otherPlans[model.ID]; model != nil && !seen {
+					otherPlans[model.ID] = model
+				}
+			}
+		}
+	}
 	var additions []*ModelInfo
 	for _, model := range discovered {
 		if _, listed := known[model.id]; listed {
@@ -541,6 +553,10 @@ func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []li
 			continue
 		}
 		known[model.id] = struct{}{}
+		if listed := otherPlans[model.id]; listed != nil {
+			additions = append(additions, registry.CloneModelInfo(listed))
+			continue
+		}
 		additions = append(additions, liveModelInfo(provider, model, catalog))
 	}
 	sort.Slice(additions, func(i, j int) bool { return additions[i].ID < additions[j].ID })
