@@ -400,6 +400,37 @@ func TestSchedulerPick_PromotesExpiredCooldownBeforePick(t *testing.T) {
 	}
 }
 
+func TestSchedulerTracksReadyTokenExpiryAcrossCredentialUpdates(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	shard := &modelScheduler{entries: make(map[string]*scheduledAuth)}
+	upsert := func(expiry time.Time) {
+		auth := &Auth{
+			ID:       "oauth",
+			Provider: "gemini",
+			Metadata: map[string]any{
+				"access_token": "opaque",
+				"expires_at":   expiry.Format(time.RFC3339),
+			},
+		}
+		shard.upsertEntryLocked(buildScheduledAuthMetaWithModelSet(auth, nil, 0), now)
+	}
+	upsert(now.Add(time.Hour))
+	upsert(now.Add(3 * time.Hour))
+	shard.promoteExpiredLocked(now.Add(time.Hour))
+	if entry := shard.entries["oauth"]; entry.state != scheduledStateReady {
+		t.Fatalf("refreshed token state = %v, want ready", entry.state)
+	}
+	if want := now.Add(3 * time.Hour); !shard.nextTokenExpiry.Equal(want) {
+		t.Fatalf("next token expiry = %v, want %v", shard.nextTokenExpiry, want)
+	}
+
+	upsert(now.Add(2 * time.Hour))
+	shard.promoteExpiredLocked(now.Add(2 * time.Hour))
+	if entry := shard.entries["oauth"]; entry.state != scheduledStateBlocked {
+		t.Fatalf("expired token state = %v, want blocked", entry.state)
+	}
+}
+
 func TestSchedulerPick_CodexWebsocketPrefersWebsocketEnabledSubset(t *testing.T) {
 	t.Parallel()
 
@@ -747,13 +778,13 @@ func TestScheduledSuccessorIndex_WrapsAndSkipsFilteredCandidates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := scheduledSuccessorIndex(entries, tt.lastID); got != tt.want {
+			if got := PickReadyIndex(len(entries), tt.lastID, func(i int) string { return entries[i].auth.ID }, nil); got != tt.want {
 				t.Fatalf("scheduledSuccessorIndex(%q) = %d, want %d", tt.lastID, got, tt.want)
 			}
 		})
 	}
-	if got := scheduledSuccessorIndex(nil, "aaa"); got != 0 {
-		t.Fatalf("scheduledSuccessorIndex(nil, aaa) = %d, want 0", got)
+	if got := PickReadyIndex(0, "aaa", nil, nil); got != -1 {
+		t.Fatalf("empty ready view = %d, want -1", got)
 	}
 }
 

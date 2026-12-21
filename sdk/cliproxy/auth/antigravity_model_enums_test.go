@@ -2231,3 +2231,113 @@ func TestAntigravityAICodeMendelCutoverFlagConstantsAndSelection(t *testing.T) {
 		t.Fatal("expected sign-out-missing-aicode-scope flag preserved in AICodeExperimentFlags")
 	}
 }
+
+func TestSelectAntigravityModelStaticGroupWebSearchFallback(t *testing.T) {
+	models := map[string]string{
+		"gemini-4-neon-low":    "MODEL_PLACEHOLDER_M534",
+		"gemini-4-neon-high":   "MODEL_PLACEHOLDER_M532",
+		"gemini-4-neon-xhigh":  "MODEL_PLACEHOLDER_M535",
+		"claude-opus-5-5-low":  "MODEL_CLAUDE_LOW",
+		"claude-opus-5-5-high": "MODEL_CLAUDE_HIGH",
+	}
+	groups := map[string]map[string]int{
+		"gemini-4-neon":   {"low": 262144, "high": 262144, "xhigh": 262144},
+		"claude-opus-5-5": {"low": 64000, "high": 64000},
+	}
+
+	for _, useKV := range []bool{false, true} {
+		mode := "memory"
+		if useKV {
+			mode = "local-kv"
+		}
+		t.Run(mode, func(t *testing.T) {
+			if useKV {
+				path := filepath.Join(t.TempDir(), "state.db")
+				if errCfg := kvstore.ConfigureLocal(true, path); errCfg != nil {
+					t.Fatal(errCfg)
+				}
+				t.Cleanup(func() {
+					_ = kvstore.ShutdownLocal()
+				})
+			} else {
+				_ = kvstore.ShutdownLocal()
+			}
+			manager := NewManager(nil, nil, nil)
+			auth := &Auth{
+				ID:       "ag-static-group-ws-" + mode,
+				Provider: "antigravity",
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"refresh_token": "rt-" + mode,
+					"project_id":    "proj-" + mode,
+				},
+			}
+			registered, errRegister := manager.Register(t.Context(), auth)
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			if !manager.StoreAntigravityModelCatalog(t.Context(), registered, models, groups, nil) {
+				t.Fatal("StoreAntigravityModelCatalog(nil webSearch) = false")
+			}
+
+			gotHigh := SelectAntigravityModel(t.Context(), registered, "gemini-4-neon-xhigh", "high", nil)
+			if gotHigh.ID != "gemini-4-neon-high" || !gotHigh.WebSearch {
+				t.Fatalf("SelectAntigravityModel(gemini-4-neon-xhigh, high) = %+v, want ID=gemini-4-neon-high WebSearch=true", gotHigh)
+			}
+			gotLow := SelectAntigravityModel(t.Context(), registered, "gemini-4-neon-xhigh", "low", nil)
+			if gotLow.ID != "gemini-4-neon-low" || !gotLow.WebSearch {
+				t.Fatalf("SelectAntigravityModel(gemini-4-neon-xhigh, low) = %+v, want ID=gemini-4-neon-low WebSearch=true", gotLow)
+			}
+			gotClaude := SelectAntigravityModel(t.Context(), registered, "claude-opus-5-5-high", "low", nil)
+			if gotClaude.ID != "claude-opus-5-5-low" || gotClaude.WebSearch {
+				t.Fatalf("SelectAntigravityModel(claude-opus-5-5-high, low) = %+v, want ID=claude-opus-5-5-low WebSearch=false", gotClaude)
+			}
+
+			if !manager.StoreAntigravityModelCatalog(t.Context(), registered, models, groups, map[string]bool{"gemini-4-neon-high": false}) {
+				t.Fatal("StoreAntigravityModelCatalog(explicit false) = false")
+			}
+			gotVeto := SelectAntigravityModel(t.Context(), registered, "gemini-4-neon-xhigh", "high", nil)
+			if gotVeto.ID != "gemini-4-neon-high" || gotVeto.WebSearch || !gotVeto.WebSearchExplicit {
+				t.Fatalf("SelectAntigravityModel(explicit false) = %+v, want WebSearch=false WebSearchExplicit=true", gotVeto)
+			}
+			gotDirectSame := SelectAntigravityModel(t.Context(), registered, "gemini-4-neon-high", "high", nil)
+			if gotDirectSame.ID != "gemini-4-neon-high" || gotDirectSame.WebSearch || !gotDirectSame.WebSearchExplicit {
+				t.Fatalf("SelectAntigravityModel(direct same-level explicit false) = %+v, want WebSearch=false WebSearchExplicit=true", gotDirectSame)
+			}
+			gotDirectNoEffort := SelectAntigravityModel(t.Context(), registered, "gemini-4-neon-high", "", nil)
+			if gotDirectNoEffort.ID != "gemini-4-neon-high" || gotDirectNoEffort.WebSearch || !gotDirectNoEffort.WebSearchExplicit {
+				t.Fatalf("SelectAntigravityModel(direct no-effort explicit false) = %+v, want WebSearch=false WebSearchExplicit=true", gotDirectNoEffort)
+			}
+
+			// Deprecated reroute without thinking level resolves web search for the final target ID.
+			depModels := map[string]string{
+				"gemini-4-hydrogen-high":    "MODEL_PLACEHOLDER_M650",
+				"gemini-4-neon-ultra-turbo": "MODEL_PLACEHOLDER_M539",
+				"claude-opus-5-5-low":       "MODEL_CLAUDE_LOW",
+			}
+			depGroups := map[string]map[string]int{
+				"gemini-4-neon": {"ultra-turbo": 262144},
+			}
+			depReroutes := map[string]string{
+				"gemini-3.8-flash":    "gemini-4-hydrogen-high",
+				"legacy-neon-custom":  "gemini-4-neon-ultra-turbo",
+				"legacy-claude-alias": "claude-opus-5-5-low",
+			}
+			if !manager.StoreAntigravityModelCatalogWithDeprecations(t.Context(), registered, depModels, depGroups, nil, depReroutes, nil) {
+				t.Fatal("StoreAntigravityModelCatalogWithDeprecations() = false")
+			}
+			gotReroute := SelectAntigravityModel(t.Context(), registered, "gemini-3.8-flash", "", nil)
+			if gotReroute.ID != "gemini-4-hydrogen-high" || !gotReroute.WebSearch {
+				t.Fatalf("SelectAntigravityModel(deprecated reroute to hydrogen-high) = %+v, want ID=gemini-4-hydrogen-high WebSearch=true", gotReroute)
+			}
+			gotCustomReroute := SelectAntigravityModel(t.Context(), registered, "legacy-neon-custom", "", nil)
+			if gotCustomReroute.ID != "gemini-4-neon-ultra-turbo" || !gotCustomReroute.WebSearch {
+				t.Fatalf("SelectAntigravityModel(deprecated reroute to grouped custom suffix) = %+v, want ID=gemini-4-neon-ultra-turbo WebSearch=true", gotCustomReroute)
+			}
+			gotClaudeReroute := SelectAntigravityModel(t.Context(), registered, "legacy-claude-alias", "", nil)
+			if gotClaudeReroute.ID != "claude-opus-5-5-low" || gotClaudeReroute.WebSearch {
+				t.Fatalf("SelectAntigravityModel(deprecated reroute to claude-opus-5-5-low) = %+v, want ID=claude-opus-5-5-low WebSearch=false", gotClaudeReroute)
+			}
+		})
+	}
+}

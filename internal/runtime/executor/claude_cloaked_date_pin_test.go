@@ -533,3 +533,196 @@ func TestClaudeCloakedDateReminderPersistsAcrossRestartWithLocalBBoltKV(t *testi
 		t.Fatalf("caller-seeded messages[0] lost user text 'Say OK.': %s", callerMsg0After)
 	}
 }
+
+func TestClaudeCloakedDateReminderOpenCodeChildSessionsDoNotInheritParentPin(t *testing.T) {
+	homekv.ClearCurrent()
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatalf("kvstore.ShutdownLocal() setup error = %v", errShutdown)
+	}
+	helps.ResetClaudeDiagnosticsForTest()
+
+	dbPath := filepath.Join(t.TempDir(), "kv.db")
+	t.Cleanup(func() {
+		homekv.ClearCurrent()
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Errorf("kvstore.ShutdownLocal() cleanup error = %v", errShutdown)
+		}
+		helps.ResetClaudeDiagnosticsForTest()
+	})
+
+	if errCfg := kvstore.ConfigureLocal(true, dbPath); errCfg != nil {
+		t.Fatalf("kvstore.ConfigureLocal(true, %q) error = %v", dbPath, errCfg)
+	}
+
+	var mockTime time.Time
+	claudeCodeCurrentTimeFunc = func(cfg *config.Config, auth *cliproxyauth.Auth) time.Time {
+		return mockTime
+	}
+	t.Cleanup(func() {
+		claudeCodeCurrentTimeFunc = nil
+	})
+
+	var capturedBodies [][]byte
+	call := 0
+	transport := datePinRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body := make([]byte, 0)
+		if req.Body != nil {
+			buf, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			body = buf
+		}
+		capturedBodies = append(capturedBodies, body)
+		call++
+		header := make(http.Header)
+		header.Set("request-id", fmt.Sprintf("req_upstream_%d", call))
+		if req.Header.Get("Accept") == "text/event-stream" || ojson.GetBytes(body, "stream").Bool() {
+			sse := fmt.Sprintf("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_%d\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n", call) +
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n" +
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+			header.Set("Content-Type", "text/event-stream")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader(sse)),
+				Request:    req,
+			}, nil
+		}
+		response := fmt.Sprintf(`{"id":"msg_%d","type":"message","model":"claude-opus-5","role":"assistant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":10,"output_tokens":2}}`, call)
+		header.Set("Content-Type", "application/json")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(response)),
+			Request:    req,
+		}, nil
+	})
+
+	cfg := &config.Config{}
+	auth := &cliproxyauth.Auth{
+		ID:         "test-date-pin-opencode-oauth",
+		Attributes: map[string]string{"api_key": "sk-ant-oat-test-oauth-key-opencode", "cloak_mode": "always", "timezone": "UTC"},
+		Metadata: map[string]any{
+			"account_uuid": "11111111-2222-4333-8444-555555555555",
+			claudeauth.ClaudeDeviceIDsMetadataKey: []string{
+				"00000000000000000000000000000000000000000000000000000000000000d1",
+			},
+		},
+	}
+
+	payload := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"Say OK."}],"max_tokens":100}`)
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+	req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: payload}
+
+	// 1. Day 1: parent session pins its date in persistent bbolt KV (without x-opencode-session-id,
+	//    also exercising pre-upgrade compatibility when the parent later sends a matching header).
+	exec1 := NewClaudeExecutor(cfg)
+	mockTime = time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	parentOpts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers: http.Header{
+			"X-Session-Id": {"opencode-parent-1"},
+		},
+	}
+	if _, errExec := exec1.Execute(ctx, auth, req, parentOpts); errExec != nil {
+		t.Fatalf("parent request failed: %v", errExec)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[0]); got != "2026-08-01" {
+		t.Fatalf("parent date = %q, want 2026-08-01", got)
+	}
+
+	// 2. Advance clock by 36 days, close bbolt, clear in-memory state, and reopen.
+	if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+		t.Fatalf("kvstore.ShutdownLocal() error = %v", errShutdown)
+	}
+	helps.ResetClaudeDiagnosticsForTest()
+	if errReopen := kvstore.ConfigureLocal(true, dbPath); errReopen != nil {
+		t.Fatalf("kvstore.ConfigureLocal(true, %q) reopen error = %v", dbPath, errReopen)
+	}
+	exec2 := NewClaudeExecutor(cfg)
+	mockTime = time.Date(2026, 9, 6, 10, 0, 0, 0, time.UTC)
+
+	// 3. First requests for two OpenCode child sessions carrying the parent ID in X-Session-Id
+	//    and distinct IDs in x-opencode-session-id, plus an independent control root session.
+	child1Opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers: http.Header{
+			"X-Session-Id":          {"opencode-parent-1"},
+			"x-opencode-session-id": {"opencode-child-1"},
+		},
+	}
+	child2Opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers: http.Header{
+			"X-Session-Id":          {"opencode-parent-1"},
+			"x-opencode-session-id": {"opencode-child-2"},
+		},
+	}
+	controlOpts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers: http.Header{
+			"X-Session-Id": {"opencode-root-control"},
+		},
+	}
+
+	if _, errExec := exec2.Execute(ctx, auth, req, child1Opts); errExec != nil {
+		t.Fatalf("child 1 request failed: %v", errExec)
+	}
+	streamReq := cliproxyexecutor.Request{
+		Model:   "claude-opus-5",
+		Payload: []byte(`{"model":"claude-opus-5","stream":true,"messages":[{"role":"user","content":"Say OK."}],"max_tokens":100}`),
+	}
+	streamRes, errStream := exec2.ExecuteStream(ctx, auth, streamReq, child2Opts)
+	if errStream != nil {
+		t.Fatalf("child 2 stream request failed: %v", errStream)
+	}
+	for chunk := range streamRes.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("child 2 stream chunk error: %v", chunk.Err)
+		}
+	}
+	if _, errExec := exec2.Execute(ctx, auth, req, controlOpts); errExec != nil {
+		t.Fatalf("control root request failed: %v", errExec)
+	}
+
+	if got := extractClaudeCloakDate(t, capturedBodies[1]); got != "2026-09-06" {
+		t.Fatalf("child 1 date = %q, want current date 2026-09-06 (must not inherit parent's 2026-08-01 pin)", got)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[2]); got != "2026-09-06" {
+		t.Fatalf("child 2 stream date = %q, want current date 2026-09-06 (must not inherit parent's 2026-08-01 pin)", got)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[3]); got != "2026-09-06" {
+		t.Fatalf("control root date = %q, want current date 2026-09-06", got)
+	}
+
+	// 4. Across midnight (day 38), child 1 keeps its own 2026-09-06 pin and the parent keeps 2026-08-01.
+	mockTime = time.Date(2026, 9, 7, 1, 0, 0, 0, time.UTC)
+	if _, errExec := exec2.Execute(ctx, auth, req, child1Opts); errExec != nil {
+		t.Fatalf("child 1 next-day request failed: %v", errExec)
+	}
+	parentMatchingOpts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers: http.Header{
+			"X-Session-Id":          {"opencode-parent-1"},
+			"x-opencode-session-id": {"opencode-parent-1"},
+		},
+	}
+	if _, errExec := exec2.Execute(ctx, auth, req, parentMatchingOpts); errExec != nil {
+		t.Fatalf("parent resumed request failed: %v", errExec)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[4]); got != "2026-09-06" {
+		t.Fatalf("child 1 next-day date = %q, want pinned 2026-09-06", got)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[5]); got != "2026-08-01" {
+		t.Fatalf("parent resumed date = %q, want preserved parent pin 2026-08-01", got)
+	}
+
+	// Routing affinity for child 1 must remain anchored to the parent's X-Session-Id.
+	if gotAffinity := cliproxyauth.ExtractSessionID(child1Opts.Headers, payload, nil); gotAffinity != "header:opencode-parent-1" {
+		t.Fatalf("ExtractSessionID(child1) = %q, want header:opencode-parent-1", gotAffinity)
+	}
+}

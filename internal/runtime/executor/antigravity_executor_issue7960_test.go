@@ -127,7 +127,7 @@ func TestAntigravitySignatureCacheScopeUsesCredentialIdentity(t *testing.T) {
 	if antigravitySignatureCacheScope(replaced) == priorScope {
 		t.Fatal("replacement credential inherited a stale persisted signature scope")
 	}
-	oldBinding := antigravitySignatureGrantBinding(replaced)
+	oldBinding := replaced.AntigravitySignatureGrant("").Binding
 	delete(replaced.Metadata, antigravitySignatureGrantScopeMetadataKey)
 	replaced.Metadata[antigravitySignatureGrantBindingMetadataKey] = oldBinding
 	if antigravitySignatureCacheScope(replaced) == priorScope {
@@ -136,15 +136,15 @@ func TestAntigravitySignatureCacheScopeUsesCredentialIdentity(t *testing.T) {
 	refreshed := sameID("refresh-old")
 	refreshed.Metadata["email"] = "person@example.com"
 	beforeRefresh := antigravitySignatureCacheScope(refreshed)
-	refreshed.Metadata[antigravitySignatureGrantScopeMetadataKey] = antigravitySignatureGrantIdentity(refreshed)
-	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(refreshed)
+	refreshed.Metadata[antigravitySignatureGrantScopeMetadataKey] = refreshed.AntigravitySignatureGrant("").Identity
+	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = refreshed.AntigravitySignatureGrant("").Binding
 	refreshed.Metadata["access_token"] = "access-new"
-	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(refreshed)
+	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = refreshed.AntigravitySignatureGrant("").Binding
 	if afterAccessRefresh := antigravitySignatureCacheScope(refreshed); afterAccessRefresh != beforeRefresh {
 		t.Fatalf("access refresh changed scope: before=%q after=%q", beforeRefresh, afterAccessRefresh)
 	}
 	refreshed.Metadata["refresh_token"] = "refresh-new"
-	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(refreshed)
+	refreshed.Metadata[antigravitySignatureGrantBindingMetadataKey] = refreshed.AntigravitySignatureGrant("").Binding
 	if afterRefreshGrant := antigravitySignatureCacheScope(refreshed); afterRefreshGrant != beforeRefresh {
 		t.Fatalf("adopted grant rotation changed scope: before=%q after=%q", beforeRefresh, afterRefreshGrant)
 	}

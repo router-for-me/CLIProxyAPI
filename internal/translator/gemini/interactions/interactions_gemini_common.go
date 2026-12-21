@@ -72,6 +72,7 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 	copyGeminiSystemInstructionToInteractionsDoc(outDoc, root)
 	copyGeminiGenerationConfigToInteractionsDoc(outDoc, root)
 	copyGeminiToolsToInteractionsDoc(outDoc, root)
+	copyGeminiToolConfigToInteractionsDoc(outDoc, root)
 	inputItems := translatorcommon.NewRawArrayItems(root.Get("contents.#").Int())
 	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
 		role := content.Get("role").String()
@@ -382,6 +383,37 @@ func firstExistingPath(root ojson.Result, paths []string) ojson.Result {
 	return ojson.Result{}
 }
 
+func firstNonNullPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.Type != ojson.Null {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func firstObjectPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.IsObject() {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func buildInteractionsFunctionToolFromGemini(node ojson.Result) []byte {
+	entryDoc := ojson.NewDocString(`{"type":"function","name":""}`)
+	_ = entryDoc.Set("name", node.Get("name").String())
+	if desc := node.Get("description"); desc.Exists() {
+		_ = entryDoc.Set("description", desc.String())
+	}
+	if params := firstNonNullPath(node, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"}); params.Exists() {
+		_ = entryDoc.SetRaw("parameters", params.Raw)
+		normalizeGeminiFunctionParametersJSONSchemaDoc(entryDoc, "parameters")
+	}
+	return entryDoc.Bytes()
+}
+
 func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -391,31 +423,24 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	var normalizedItems [][]byte
+	appendBuiltin := func(toolType string, cfg ojson.Result) {
+		if raw, errMarshal := json.Marshal(geminiBuiltinToolToInteractionsEntry(toolType, cfg)); errMarshal == nil {
+			normalizedItems = append(normalizedItems, raw)
+		}
+	}
 	tools.ForEach(func(_, tool ojson.Result) bool {
 		if uc := firstExistingPath(tool, []string{"urlContext", "url_context"}); uc.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("url_context", uc))
+			appendBuiltin("url_context", uc)
 		}
 		if ce := firstExistingPath(tool, []string{"codeExecution", "code_execution"}); ce.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("code_execution", ce))
+			appendBuiltin("code_execution", ce)
 		}
 		if gs := firstExistingPath(tool, []string{"googleSearch", "google_search"}); gs.Exists() {
-			normalized = append(normalized, geminiBuiltinToolToInteractionsEntry("google_search", gs))
+			appendBuiltin("google_search", gs)
 		}
 		if name := tool.Get("name"); name.Exists() {
-			entry := map[string]any{
-				"type": "function",
-				"name": name.String(),
-			}
-			if desc := tool.Get("description"); desc.Exists() {
-				entry["description"] = desc.String()
-			}
-			if params := tool.Get("parameters"); params.Exists() {
-				entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-			} else if params := tool.Get("parametersJsonSchema"); params.Exists() {
-				entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-			}
-			normalized = append(normalized, entry)
+			normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(tool))
 			return true
 		}
 		decls := tool.Get("functionDeclarations")
@@ -423,35 +448,18 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 			decls = tool.Get("function_declarations")
 		}
 		decls.ForEach(func(_, decl ojson.Result) bool {
-			if name := decl.Get("name"); name.Exists() {
-				entry := map[string]any{
-					"type": "function",
-					"name": name.String(),
-				}
-				if desc := decl.Get("description"); desc.Exists() {
-					entry["description"] = desc.String()
-				}
-				if params := decl.Get("parameters"); params.Exists() {
-					entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-				} else if params := decl.Get("parametersJsonSchema"); params.Exists() {
-					entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-				}
-				normalized = append(normalized, entry)
+			if decl.Get("name").Exists() {
+				normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(decl))
 			}
 			return true
 		})
 		return true
 	})
-	if len(normalized) == 0 {
+	if len(normalizedItems) == 0 {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = outDoc.SetRaw("tools", tools.Raw)
-		return
-	}
-	_ = outDoc.SetRawBytes("tools", raw)
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", normalizedItems)
 }
 
 func geminiBuiltinToolToInteractionsEntry(toolType string, cfg ojson.Result) map[string]any {
@@ -802,6 +810,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 	if toolChoice := genCfg.Get("toolChoice"); toolChoice.Exists() {
 		_ = outDoc.Delete("generationConfig.toolChoice")
 	}
+	if toolChoice := genCfg.Get("tool_choice"); toolChoice.Exists() {
+		_ = outDoc.Delete("generationConfig.tool_choice")
+	}
 	if thinkingLevel := genCfg.Get("thinkingLevel"); thinkingLevel.Exists() {
 		_ = outDoc.SetRaw("generationConfig.thinkingConfig.thinkingLevel", thinkingLevel.Raw)
 		_ = outDoc.Delete("generationConfig.thinkingLevel")
@@ -819,6 +830,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 			_ = outDoc.Set("generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 		}
 		_ = outDoc.Delete("generationConfig.thinkingSummaries")
+	}
+	if genNode := outDoc.Get("generationConfig"); genNode.Exists() && genNode.IsObject() && len(genNode.Map()) == 0 {
+		_ = outDoc.Delete("generationConfig")
 	}
 }
 
@@ -861,47 +875,379 @@ func copyInteractionsResponseModalitiesDoc(outDoc *ojson.Doc, root ojson.Result)
 	}
 }
 
+// normalizeGeminiFunctionCallingMode maps a Gemini FunctionCallingConfig.mode
+// (string enum or ProtoJSON integer enum 0..4) to its canonical lowercase
+// Interactions tool_choice mode ("auto", "any", "none", "validated").
+// Unspecified values return ("", true) to distinguish from unknown values ("", false).
+func normalizeGeminiFunctionCallingMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	switch mode.Type {
+	case ojson.String:
+		switch strings.ToUpper(strings.TrimSpace(mode.String())) {
+		case "", "MODE_UNSPECIFIED", "0":
+			return "", true
+		case "AUTO", "1":
+			return "auto", true
+		case "ANY", "2":
+			return "any", true
+		case "NONE", "3":
+			return "none", true
+		case "VALIDATED", "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	case ojson.Number:
+		switch strings.TrimSpace(mode.Raw) {
+		case "0":
+			return "", true
+		case "1":
+			return "auto", true
+		case "2":
+			return "any", true
+		case "3":
+			return "none", true
+		case "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+func normalizeInteractionsToolChoiceMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	if mode.Type != ojson.String {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode.String())) {
+	case "":
+		return "", true
+	case "none":
+		return "NONE", true
+	case "auto":
+		return "AUTO", true
+	case "required", "any":
+		return "ANY", true
+	case "validated":
+		return "VALIDATED", true
+	default:
+		return "", false
+	}
+}
+
+func extractToolNameList(node ojson.Result) []string {
+	if !node.Exists() || !node.IsArray() {
+		return nil
+	}
+	var names []string
+	node.ForEach(func(_, item ojson.Result) bool {
+		if item.Type != ojson.String {
+			return true
+		}
+		if name := strings.TrimSpace(item.String()); name != "" {
+			names = append(names, name)
+		}
+		return true
+	})
+	return names
+}
+
+func geminiBuiltinToolKey(name string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "google_search", "web_search", "googlesearch":
+		return "googleSearch", true
+	case "url_context", "urlcontext":
+		return "urlContext", true
+	case "code_execution", "codeexecution":
+		return "codeExecution", true
+	case "google_maps", "googlemaps":
+		return "googleMaps", true
+	case "file_search", "filesearch":
+		return "fileSearch", true
+	case "computer_use", "computeruse":
+		return "computerUse", true
+	case "mcp_server", "mcpserver":
+		return "mcpServer", true
+	default:
+		return "", false
+	}
+}
+
+func geminiDocDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return nil
+	}
+	var declared map[string]struct{}
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			return true
+		}
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			if name := strings.TrimSpace(decl.Get("name").String()); name != "" {
+				if declared == nil {
+					declared = make(map[string]struct{})
+				}
+				declared[name] = struct{}{}
+			}
+			return true
+		})
+		return true
+	})
+	return declared
+}
+
+// partitionInteractionsAllowedTools separates function names eligible for Gemini's
+// functionDeclarations / allowedFunctionNames from built-in Interactions tool names
+// mapped to their Gemini GenerateContent tool keys (googleSearch, urlContext, etc.).
+func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, allowedBuiltinKeys map[string]struct{}) {
+	declaredFuncs := geminiDocDeclaredFunctionNames(outDoc)
+	for _, name := range allowedNames {
+		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc {
+			if builtinKey, ok := geminiBuiltinToolKey(name); ok {
+				if allowedBuiltinKeys == nil {
+					allowedBuiltinKeys = make(map[string]struct{})
+				}
+				allowedBuiltinKeys[builtinKey] = struct{}{}
+				continue
+			}
+		}
+		functionNames = append(functionNames, name)
+	}
+	return functionNames, allowedBuiltinKeys
+}
+
+func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
+	cfg := firstExistingPath(root, []string{
+		"toolConfig.functionCallingConfig",
+		"toolConfig.function_calling_config",
+		"tool_config.functionCallingConfig",
+		"tool_config.function_calling_config",
+	})
+	if !cfg.Exists() || !cfg.IsObject() {
+		return
+	}
+	mode, known := normalizeGeminiFunctionCallingMode(cfg.Get("mode"))
+	if !known {
+		return
+	}
+	allowedNames := extractToolNameList(firstExistingPath(cfg, []string{
+		"allowedFunctionNames",
+		"allowed_function_names",
+	}))
+	if mode == "none" {
+		_ = outDoc.Set("generation_config.tool_choice", "none")
+		return
+	}
+	if len(allowedNames) > 0 {
+		effectiveMode := mode
+		if effectiveMode == "" {
+			effectiveMode = "auto"
+		}
+		choiceDoc := ojson.NewDocString(`{"allowed_tools":{"mode":"","tools":[]}}`)
+		_ = choiceDoc.Set("allowed_tools.mode", effectiveMode)
+		_ = choiceDoc.Set("allowed_tools.tools", allowedNames)
+		_ = outDoc.SetRawBytes("generation_config.tool_choice", choiceDoc.Bytes())
+		return
+	}
+	if mode != "" {
+		_ = outDoc.Set("generation_config.tool_choice", mode)
+	}
+}
+
+func filterGeminiDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedBuiltinKeys map[string]struct{}, filterFunctions bool) (matchedFuncs int, matchedBuiltins int) {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return 0, 0
+	}
+	allowedFuncSet := make(map[string]struct{}, len(allowedFunctions))
+	for _, name := range allowedFunctions {
+		allowedFuncSet[name] = struct{}{}
+	}
+	var filteredTools [][]byte
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		if !entry.IsObject() {
+			return true
+		}
+		if rawType := strings.TrimSpace(entry.Get("type").String()); rawType != "" && !entry.Get("functionDeclarations").Exists() {
+			canonicalKey, ok := geminiBuiltinToolKey(rawType)
+			if !ok {
+				canonicalKey = rawType
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			} else if _, allowedFn := allowedFuncSet[rawType]; allowedFn {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			}
+			return true
+		}
+		entryDoc := ojson.NewDocString("{}")
+		keptKeys := 0
+		entry.ForEach(func(key, val ojson.Result) bool {
+			k := key.String()
+			if k == "functionDeclarations" && val.IsArray() {
+				if !filterFunctions {
+					val.ForEach(func(_, decl ojson.Result) bool {
+						if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+							matchedFuncs++
+						}
+						return true
+					})
+					_ = entryDoc.SetRaw(k, val.Raw)
+					keptKeys++
+					return true
+				}
+				var keptDecls [][]byte
+				val.ForEach(func(_, decl ojson.Result) bool {
+					if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+						keptDecls = append(keptDecls, []byte(decl.Raw))
+						matchedFuncs++
+					}
+					return true
+				})
+				if len(keptDecls) > 0 {
+					translatorcommon.SetRawArrayItemsDoc(entryDoc, k, keptDecls)
+					keptKeys++
+				}
+				return true
+			}
+			canonicalKey, ok := geminiBuiltinToolKey(k)
+			if !ok {
+				canonicalKey = k
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				_ = entryDoc.SetRaw(k, val.Raw)
+				keptKeys++
+				matchedBuiltins++
+			}
+			return true
+		})
+		if keptKeys > 0 {
+			filteredTools = append(filteredTools, entryDoc.Bytes())
+		}
+		return true
+	})
+	if len(filteredTools) > 0 {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", filteredTools)
+	} else {
+		_ = outDoc.Delete("tools")
+	}
+	return matchedFuncs, matchedBuiltins
+}
+
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := root.Get("tool_choice")
+	toolChoice := translatorcommon.FindInteractionsToolChoice(root)
 	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
+		return
 	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
+	if toolChoice.Type == ojson.String {
+		if mode, _ := normalizeInteractionsToolChoiceMode(toolChoice); mode != "" {
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+		}
+		return
 	}
-	if !toolChoice.Exists() {
+	if !toolChoice.IsObject() {
+		return
+	}
+	if allowedTools := firstExistingPath(toolChoice, []string{"allowed_tools", "allowedTools"}); allowedTools.Exists() && allowedTools.IsObject() {
+		mode, known := normalizeInteractionsToolChoiceMode(allowedTools.Get("mode"))
+		if !known {
+			return
+		}
+		toolsField := allowedTools.Get("tools")
+		hasToolsArray := toolsField.Exists() && toolsField.IsArray()
+		allowedNames := extractToolNameList(toolsField)
+		if mode == "" {
+			if len(allowedNames) == 0 {
+				if hasToolsArray {
+					_ = outDoc.Delete("tools")
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				}
+				return
+			}
+			mode = "AUTO"
+		}
+		functionNames, allowedBuiltinKeys := partitionInteractionsAllowedTools(outDoc, allowedNames)
+		switch mode {
+		case "NONE":
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+		case "ANY", "VALIDATED":
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			if len(allowedNames) > 0 {
+				if len(functionNames) == 0 && len(allowedBuiltinKeys) > 0 {
+					_, matchedBuiltins := filterGeminiDocTools(outDoc, nil, allowedBuiltinKeys, true)
+					if matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					}
+					return
+				}
+				if outDoc.Get("tools").IsArray() {
+					matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, false)
+					if matchedFuncs == 0 && matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+						return
+					}
+				}
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+			if len(functionNames) > 0 {
+				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
+			}
+		case "AUTO":
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			if len(allowedNames) > 0 {
+				matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, true)
+				if matchedFuncs == 0 && matchedBuiltins == 0 {
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					return
+				}
+				if matchedFuncs == 0 && matchedBuiltins > 0 {
+					return
+				}
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "AUTO")
+		}
 		return
 	}
 	mode := ""
 	var allowedNames []string
-	if toolChoice.Type == ojson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
+	toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
+	switch toolType {
+	case "none":
+		mode = "NONE"
+	case "auto":
+		mode = "AUTO"
+	case "required", "any":
+		mode = "ANY"
+	case "validated":
+		mode = "VALIDATED"
+	case "function":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
-	} else if toolChoice.IsObject() {
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		case "tool":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
+	case "tool":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
 	}
 	if mode == "" {
@@ -963,6 +1309,99 @@ func toSnakeCase(s string) string {
 	return strings.ToLower(out.String())
 }
 
+func normalizeGeminiFunctionParametersJSONSchemaDoc(doc *ojson.Doc, path string) bool {
+	changed := util.NormalizeJSONSchemaNumericConstraintsDoc(doc, path)
+	if util.NormalizeJSONSchemaProtobufTypesDoc(doc, path) {
+		changed = true
+	}
+	if util.StripDanglingJSONSchemaRefsDoc(doc, path) {
+		changed = true
+	}
+	return changed
+}
+
+func normalizeGeminiFunctionDeclarationDoc(decl ojson.Result) []byte {
+	if !decl.IsObject() {
+		return []byte(decl.Raw)
+	}
+	pjs := decl.Get("parametersJsonSchema")
+	pjsSnake := decl.Get("parameters_json_schema")
+	protoParams := decl.Get("parameters")
+
+	hasNonNullPJS := pjs.Exists() && pjs.Type != ojson.Null
+	hasNonNullPJSSnake := pjsSnake.Exists() && pjsSnake.Type != ojson.Null
+
+	// Preserve valid Gemini Protobuf Schema passthroughs (e.g. uppercase OBJECT/STRING
+	// types or nullable:true without JSON-Schema-only keywords) on their native
+	// parameters carrier instead of re-homing them onto parametersJsonSchema.
+	if !hasNonNullPJS && !hasNonNullPJSSnake && protoParams.Exists() && protoParams.Type != ojson.Null && util.IsGeminiProtobufSchema(protoParams) {
+		if !pjs.Exists() && !pjsSnake.Exists() {
+			return []byte(decl.Raw)
+		}
+		declDoc := ojson.NewDocString(decl.Raw)
+		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	params := firstNonNullPath(decl, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"})
+	if !params.Exists() {
+		if !pjs.Exists() && !pjsSnake.Exists() && !protoParams.Exists() {
+			return []byte(decl.Raw)
+		}
+		declDoc := ojson.NewDocString(decl.Raw)
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	declDoc := ojson.NewDocString(decl.Raw)
+	mutated := false
+	if protoParams.Exists() {
+		_ = declDoc.Delete("parameters")
+		mutated = true
+	}
+	if pjsSnake.Exists() {
+		_ = declDoc.Delete("parameters_json_schema")
+		mutated = true
+	}
+	if !hasNonNullPJS {
+		_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+		mutated = true
+	}
+	if normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema") {
+		mutated = true
+	}
+	if !mutated {
+		return []byte(decl.Raw)
+	}
+	return declDoc.Bytes()
+}
+
+func normalizeGeminiFunctionDeclarationsArray(decls ojson.Result) []byte {
+	items := translatorcommon.NewRawArrayItems(decls.Get("#").Int())
+	decls.ForEach(func(_, decl ojson.Result) bool {
+		items = append(items, normalizeGeminiFunctionDeclarationDoc(decl))
+		return true
+	})
+	return translatorcommon.JoinRawArray(items)
+}
+
+func normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc *ojson.Doc, tool ojson.Result) {
+	for _, pair := range [][2]string{
+		{"url_context", "urlContext"},
+		{"code_execution", "codeExecution"},
+		{"google_search", "googleSearch"},
+		{"web_search", "googleSearch"},
+	} {
+		if v := tool.Get(pair[0]); v.Exists() {
+			_ = itemDoc.SetRaw(pair[1], v.Raw)
+			_ = itemDoc.Delete(pair[0])
+		}
+	}
+}
+
 func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -972,97 +1411,81 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	normalizedItems := make([][]byte, 0)
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		if tool.Get("functionDeclarations").Exists() {
-			_ = outDoc.SetRaw("tools", tools.Raw)
-			normalized = nil
-			return false
+		if !tool.IsObject() {
+			return true
 		}
-		entry := map[string]any{}
 		toolType := tool.Get("type").String()
+		if decls := tool.Get("functionDeclarations"); decls.Exists() {
+			itemDoc := ojson.NewDocString(tool.Raw)
+			if tool.Get("type").Exists() {
+				_ = itemDoc.Delete("type")
+			}
+			if decls.IsArray() {
+				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
+			}
+			normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
+			return true
+		}
 		switch toolType {
 		case "url_context":
-			raw := json.RawMessage(`{}`)
-			if uc := tool.Get("url_context"); uc.Exists() && uc.IsObject() {
-				raw = json.RawMessage(uc.Raw)
-			} else if uc := tool.Get("urlContext"); uc.Exists() && uc.IsObject() {
-				raw = json.RawMessage(uc.Raw)
+			itemDoc := ojson.NewDocString(`{"urlContext":{}}`)
+			if uc := firstObjectPath(tool, []string{"url_context", "urlContext"}); uc.Exists() {
+				_ = itemDoc.SetRaw("urlContext", uc.Raw)
 			}
-			entry["urlContext"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "code_execution":
-			raw := json.RawMessage(`{}`)
-			if ce := tool.Get("code_execution"); ce.Exists() && ce.IsObject() {
-				raw = json.RawMessage(ce.Raw)
-			} else if ce := tool.Get("codeExecution"); ce.Exists() && ce.IsObject() {
-				raw = json.RawMessage(ce.Raw)
+			itemDoc := ojson.NewDocString(`{"codeExecution":{}}`)
+			if ce := firstObjectPath(tool, []string{"code_execution", "codeExecution"}); ce.Exists() {
+				_ = itemDoc.SetRaw("codeExecution", ce.Raw)
 			}
-			entry["codeExecution"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "google_search", "web_search":
-			raw := json.RawMessage(`{}`)
-			if gs := tool.Get("google_search"); gs.Exists() && gs.IsObject() {
-				raw = json.RawMessage(gs.Raw)
-			} else if gs := tool.Get("googleSearch"); gs.Exists() && gs.IsObject() {
-				raw = json.RawMessage(gs.Raw)
+			itemDoc := ojson.NewDocString(`{"googleSearch":{}}`)
+			if gs := firstObjectPath(tool, []string{"google_search", "googleSearch"}); gs.Exists() {
+				_ = itemDoc.SetRaw("googleSearch", gs.Raw)
 			}
-			entry["googleSearch"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		default:
 			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
-				entry["functionDeclarations"] = json.RawMessage(decls.Raw)
+				itemDoc := ojson.NewDocString(tool.Raw)
+				_ = itemDoc.Delete("function_declarations")
+				if tool.Get("type").Exists() {
+					_ = itemDoc.Delete("type")
+				}
+				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
+				normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
+				normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			} else if name := tool.Get("name"); name.Exists() {
-				decl := map[string]any{"name": name.String()}
+				declDoc := ojson.NewDocString(`{}`)
+				_ = declDoc.Set("name", name.String())
 				if desc := tool.Get("description"); desc.Exists() {
-					decl["description"] = desc.String()
+					_ = declDoc.Set("description", desc.String())
 				}
-				if params := tool.Get("parameters"); params.Exists() {
-					decl["parameters"] = json.RawMessage(params.Raw)
+				if params := firstNonNullPath(tool, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() {
+					_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+					normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema")
 				}
-				entry["functionDeclarations"] = []map[string]any{decl}
+				entryDoc := ojson.NewDocString(`{"functionDeclarations":[]}`)
+				translatorcommon.SetRawArrayItemsDoc(entryDoc, "functionDeclarations", [][]byte{declDoc.Bytes()})
+				normalizedItems = append(normalizedItems, entryDoc.Bytes())
 			} else {
-				var rawMap map[string]any
-				if errUnmarshal := json.Unmarshal([]byte(tool.Raw), &rawMap); errUnmarshal == nil {
-					if toolType == "" {
-						if uc, ok := rawMap["url_context"]; ok {
-							rawMap["urlContext"] = uc
-							delete(rawMap, "url_context")
-						}
-						if ce, ok := rawMap["code_execution"]; ok {
-							rawMap["codeExecution"] = ce
-							delete(rawMap, "code_execution")
-						}
-						if gs, ok := rawMap["google_search"]; ok {
-							rawMap["googleSearch"] = gs
-							delete(rawMap, "google_search")
-						}
-						if ws, ok := rawMap["web_search"]; ok {
-							rawMap["googleSearch"] = ws
-							delete(rawMap, "web_search")
-						}
-					}
-					entry = rawMap
-				} else {
-					entry = nil
+				itemDoc := ojson.NewDocString(tool.Raw)
+				if toolType == "" {
+					normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
 				}
+				normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			}
-		}
-		if entry != nil {
-			normalized = append(normalized, entry)
 		}
 		return true
 	})
-	if normalized == nil {
-		return
-	}
-	if len(normalized) == 0 {
+	if len(normalizedItems) == 0 {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = outDoc.SetRaw("tools", tools.Raw)
-		return
-	}
-	_ = outDoc.SetRawBytes("tools", raw)
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", normalizedItems)
 }
 
 type geminiInteractionsInputContext struct {

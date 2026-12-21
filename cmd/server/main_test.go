@@ -23,6 +23,11 @@ func TestArgvEnablesBoolFlag(t *testing.T) {
 		{name: "stops at terminator", args: []string{"--", "--discover-json"}, flag: "discover-json", want: false},
 		{name: "stops at non-flag", args: []string{"foo", "--discover-json"}, flag: "discover-json", want: false},
 		{name: "skips config value", args: []string{"--config", "config.yaml", "--discover-json"}, flag: "discover-json", want: true},
+		{name: "bare check-config", args: []string{"-check-config"}, flag: "check-config", want: true},
+		{name: "check-config before config flag", args: []string{"-check-config", "-config", "config.yaml"}, flag: "check-config", want: true},
+		{name: "check-config disabled explicitly", args: []string{"--check-config=false"}, flag: "check-config", want: false},
+		{name: "config value matching check-config flag name", args: []string{"-config", "-check-config"}, flag: "check-config", want: false},
+		{name: "google-ultra-login before check-config", args: []string{"-google-ultra-login", "-check-config", "-config", "config.yaml"}, flag: "check-config", want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
