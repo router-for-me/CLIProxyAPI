@@ -310,6 +310,9 @@ func pooledTransport(kind proxyPoolKind, proxyURL string, cfg *config.Config, au
 		// credential pools would allow 51200 idle sockets. Bound the whole pool
 		// of one credential instead: at most max idle sockets in total.
 		tr.MaxIdleConns = max
+		if len(tr.TLSNextProto) == 0 && tr.ForceAttemptHTTP2 {
+			proxyutil.ConfigureHTTP2Liveness(tr)
+		}
 		if dial := tr.DialContext; dial != nil {
 			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, errDial := dial(ctx, network, addr)
