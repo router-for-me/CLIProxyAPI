@@ -143,6 +143,10 @@ type ClaudeConfig struct {
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
 	// Nil defaults to true to match native Claude Code.
 	OAuthIncludeCreateAPIKey *bool `yaml:"oauth-include-create-api-key,omitempty" json:"oauth-include-create-api-key,omitempty"`
+	// LiveModels reads the model list from Anthropic with each Claude OAuth
+	// credential and registers the models the model catalog does not list yet
+	// on that credential. Configured under oauth.providers.claude. Default false.
+	LiveModels bool `yaml:"live-models" json:"live-models"`
 	// Cloak configures provider-wide defaults for cloaked Claude requests
 	// (such as entrypoint flavor and optional top-level system-prompt prefix).
 	// Per-credential auth attributes and per-key cloak blocks override these values.
@@ -473,6 +477,10 @@ type CodexConfig struct {
 	// ResponseSteering enables full-duplex Codex WebSockets, bound to one
 	// upstream model/account/socket for their entire lifetime. Default is false.
 	ResponseSteering bool `yaml:"response-steering" json:"response-steering"`
+	// LiveModels reads the model list from ChatGPT with each Codex OAuth
+	// credential and registers the models the model catalog does not list yet
+	// for the credential's plan on that credential. Default false.
+	LiveModels bool `yaml:"live-models" json:"live-models"`
 	// SignInWithChatGPTIdentifier configures the identifier (agent_name_hint and User-Agent prefix)
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
