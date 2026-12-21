@@ -98,3 +98,48 @@ func TestSIWCRefreshDefersOnWindowsStandbyThenRenews(t *testing.T) {
 		t.Fatalf("interactive wake renewal failed: token=%+v, err=%v, calls=%d", token, errRefresh, calls)
 	}
 }
+
+func TestCodexAndSIWCRefreshWithSkipReadinessBypassesWindowsStandby(t *testing.T) {
+	resetCodexRefreshGroupForTest()
+	t.Cleanup(resetCodexRefreshGroupForTest)
+
+	previous := CheckCodexWindowsReadiness
+	t.Cleanup(func() { CheckCodexWindowsReadiness = previous })
+
+	checks := 0
+	CheckCodexWindowsReadiness = func(_ context.Context, label string) error {
+		checks++
+		return fmt.Errorf("%s renewal deferred until interactive Windows wake: Modern Standby display off: %w", label, baseauth.ErrRefreshDeferred)
+	}
+
+	outerCalls := 0
+	outerAuth := NewCodexAuth(nil)
+	outerAuth.SetRefreshJournal(&FileRefreshJournal{Dir: t.TempDir()})
+	outerAuth.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		outerCalls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"codex-win-forced-access","refresh_token":"codex-win-forced-refresh","expires_in":3600}`)),
+			Request:    req,
+		}, nil
+	})}
+
+	forcedCtx := baseauth.WithSkipRefreshReadiness(context.Background())
+	outerToken, errOuter := outerAuth.RefreshTokensWithRetry(forcedCtx, "codex-win-forced-refresh", 3)
+	if errOuter != nil || outerToken == nil || outerToken.AccessToken != "codex-win-forced-access" || outerCalls != 1 || checks != 0 {
+		t.Fatalf("forced outer refresh: token=%+v, err=%v, calls=%d, checks=%d", outerToken, errOuter, outerCalls, checks)
+	}
+
+	siwcCalls := 0
+	siwcAuth := &CodexAuth{httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		siwcCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"access_token":"siwc-win-forced-access","refresh_token":"siwc-win-forced-refresh","expires_in":3600,"scope":"chatgpt.tokens.use.direct"}`))}, nil
+	})}}
+	siwcAuth.SetRefreshJournal(&memoryRefreshJournal{})
+
+	siwcToken, errSIWC := siwcAuth.RefreshSIWCTokensWithRetry(forcedCtx, "siwc-win-forced-refresh", "oaiapp_win_forced", "", 3)
+	if errSIWC != nil || siwcToken == nil || siwcToken.RefreshToken != "siwc-win-forced-refresh" || siwcCalls != 1 || checks != 0 {
+		t.Fatalf("forced SIWC refresh: token=%+v, err=%v, calls=%d, checks=%d", siwcToken, errSIWC, siwcCalls, checks)
+	}
+}

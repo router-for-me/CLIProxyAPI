@@ -1935,7 +1935,7 @@ func WithForceRefresh(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, forceRefreshContextKey{}, true)
+	return baseauth.WithSkipRefreshReadiness(context.WithValue(ctx, forceRefreshContextKey{}, true))
 }
 
 // IsForceRefreshContext reports whether ctx carries an explicit forced credential refresh marker.

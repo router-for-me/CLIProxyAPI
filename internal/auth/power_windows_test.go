@@ -126,3 +126,40 @@ func TestWindowsPowerCallbacksActiveTrafficAllowsStandbyRefresh(t *testing.T) {
 		t.Fatalf("S0 display off Codex with Claude-only traffic = %v, want ErrRefreshDeferred", errCodex)
 	}
 }
+
+func TestWindowsPowerCallbacksRemoteSessionAndSkipReadiness(t *testing.T) {
+	now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	remoteActive := false
+	state.setRemoteSessionChecker(func() bool { return remoteActive })
+
+	displayOff := testPowerBroadcastSetting{
+		Header: powerBroadcastSettingHeader{
+			PowerSetting: guidConsoleDisplayState,
+			DataLength:   4,
+		},
+	}
+	binary.LittleEndian.PutUint32(displayOff.Data[:], windowsDisplayStateOff)
+	dispatchWindowsPowerSetting(state, windowsPBTPowerSettingChange, unsafe.Pointer(&displayOff))
+
+	if errDark := checkWindowsRefreshReadinessWithState(context.Background(), state, "Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without remote session = %v, want ErrRefreshDeferred", errDark)
+	}
+
+	// Explicit forced refresh must bypass S0 display-off deferral while still honoring context cancellation.
+	if errForced := checkWindowsRefreshReadinessWithState(WithSkipRefreshReadiness(context.Background()), state, "Claude"); errForced != nil {
+		t.Fatalf("forced readiness check during display off = %v, want nil", errForced)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if errCanceled := checkWindowsRefreshReadinessWithState(WithSkipRefreshReadiness(canceledCtx), state, "Claude"); !errors.Is(errCanceled, context.Canceled) {
+		t.Fatalf("forced readiness check with canceled context = %v, want context.Canceled", errCanceled)
+	}
+
+	// Active RDP session unblocks non-forced checks on S0 display-off hosts.
+	remoteActive = true
+	if errRemote := checkWindowsRefreshReadinessWithState(context.Background(), state, "Claude"); errRemote != nil {
+		t.Fatalf("S0 display off with active remote session = %v, want nil", errRemote)
+	}
+}
