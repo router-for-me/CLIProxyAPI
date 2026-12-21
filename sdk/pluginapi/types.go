@@ -146,7 +146,9 @@ type Capabilities struct {
 	ExecutorSupportsAntigravityCrossAccountSignatureScrubbing bool
 	// ExecutorReportsAntigravityBusinessAttempt declares that Executor explicitly
 	// reports when an Antigravity attempt crosses the business upstream send
-	// boundary. Defaults to false.
+	// boundary. Defaults to false. Only honored for in-process executors,
+	// which receive the host request context; out-of-process RPC executors
+	// have no reporting callback, so the host records their attempts itself.
 	ExecutorReportsAntigravityBusinessAttempt bool
 	// RequestTranslator converts canonical requests into provider-specific payloads.
 	RequestTranslator RequestTranslator

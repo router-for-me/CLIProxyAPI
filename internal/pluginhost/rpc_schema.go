@@ -19,6 +19,12 @@ type rpcRegistration struct {
 	Capabilities  rpcCapabilities    `json:"capabilities"`
 }
 
+// rpcCapabilities is the registration capability set an out-of-process
+// plugin advertises. It deliberately has no
+// executor_reports_antigravity_business_attempt field: RPC executors have
+// no callback to report attempts into the host request context, so the
+// host keeps recording their attempts itself. Re-add such a field only
+// together with a reporting callback.
 type rpcCapabilities struct {
 	ModelRegistrar                           bool                         `json:"model_registrar"`
 	ModelProvider                            bool                         `json:"model_provider"`
@@ -41,7 +47,6 @@ type rpcCapabilities struct {
 	ExecutorInputFormats                     []string                     `json:"executor_input_formats,omitempty"`
 	ExecutorOutputFormats                    []string                     `json:"executor_output_formats,omitempty"`
 	ExecutorAntigravityScrubbing             bool                         `json:"executor_supports_antigravity_cross_account_signature_scrubbing,omitempty"`
-	ExecutorAntigravityBusinessAttempt       bool                         `json:"executor_reports_antigravity_business_attempt,omitempty"`
 	RequestTranslator                        bool                         `json:"request_translator"`
 	RequestNormalizer                        bool                         `json:"request_normalizer"`
 	RequestInterceptor                       bool                         `json:"request_interceptor"`
@@ -358,7 +363,6 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		ExecutorInputFormats:                     append([]string(nil), caps.ExecutorInputFormats...),
 		ExecutorOutputFormats:                    append([]string(nil), caps.ExecutorOutputFormats...),
 		ExecutorAntigravityScrubbing:             executorSupportsAntigravitySignatureScrubbing(caps),
-		ExecutorAntigravityBusinessAttempt:       executorReportsAntigravityBusinessAttempt(caps),
 		RequestTranslator:                        caps.RequestTranslator != nil,
 		RequestNormalizer:                        caps.RequestNormalizer != nil,
 		RequestInterceptor:                       caps.RequestInterceptor != nil,

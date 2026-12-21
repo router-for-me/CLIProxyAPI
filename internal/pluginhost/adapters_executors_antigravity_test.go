@@ -82,12 +82,12 @@ func TestExecutorAdapterForwardsAntigravityCapabilities(t *testing.T) {
 				t.Fatalf("ReportsAntigravityBusinessAttempt() = %v, want %v", got, tc.wantReporting)
 			}
 
+			// Only scrubbing crosses the RPC boundary. Attempt reporting
+			// stays host-side for RPC executors (no reporting callback),
+			// so rpcCapabilities carries no reporting flag to forward.
 			rpcCaps := rpcCapabilitiesFromPlugin(pluginapi.Plugin{Capabilities: tc.caps})
 			if rpcCaps.ExecutorAntigravityScrubbing != tc.wantScrubbing {
 				t.Fatalf("rpc ExecutorAntigravityScrubbing = %v, want %v", rpcCaps.ExecutorAntigravityScrubbing, tc.wantScrubbing)
-			}
-			if rpcCaps.ExecutorAntigravityBusinessAttempt != tc.wantReporting {
-				t.Fatalf("rpc ExecutorReportsAntigravityBusinessAttempt = %v, want %v", rpcCaps.ExecutorAntigravityBusinessAttempt, tc.wantReporting)
 			}
 		})
 	}
