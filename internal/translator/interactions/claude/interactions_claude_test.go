@@ -215,6 +215,48 @@ data: [DONE]`),
 	if payload := findClaudeEventPayload(out, "message_stop"); ojson.GetBytesNoCopy(payload, "type").String() != "message_stop" {
 		t.Fatalf("message_stop payload = %s", payload)
 	}
+	stopCount := 0
+	for _, frame := range out {
+		if bytes.Contains(frame, []byte("event: message_stop")) {
+			stopCount++
+		}
+	}
+	if stopCount != 1 {
+		t.Fatalf("message_stop count = %d, want 1 (must not duplicate on trailing [DONE])", stopCount)
+	}
+}
+
+func TestConvertInteractionsResponseToClaudeStreamEmitsMessageStopWithoutDone(t *testing.T) {
+	var param any
+	var out [][]byte
+	chunks := [][]byte{
+		[]byte(`event: interaction.created
+data: {"interaction":{"id":"interaction_no_done","model":"gemini-4-neon"},"event_type":"interaction.created"}`),
+		[]byte(`event: step.start
+data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}`),
+		[]byte(`event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"hello"},"event_type":"step.delta"}`),
+		[]byte(`event: step.stop
+data: {"index":0,"event_type":"step.stop"}`),
+		[]byte(`event: interaction.completed
+data: {"interaction":{"id":"interaction_no_done","model":"gemini-4-neon","status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":7}},"event_type":"interaction.completed"}`),
+	}
+	for _, chunk := range chunks {
+		out = append(out, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, chunk, &param)...)
+	}
+	if payload := findClaudeEventPayload(out, "message_delta"); ojson.GetBytesNoCopy(payload, "usage.output_tokens").Int() != 7 {
+		t.Fatalf("message_delta payload = %s", payload)
+	}
+	if payload := findClaudeEventPayload(out, "message_stop"); ojson.GetBytesNoCopy(payload, "type").String() != "message_stop" {
+		t.Fatalf("expected message_stop on interaction.completed without [DONE], got %s", payload)
+	}
+	// Trailing [DONE] or done event after interaction.completed must remain a no-op.
+	if extra := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte("data: [DONE]"), &param); len(extra) != 0 {
+		t.Fatalf("expected no duplicate events on trailing [DONE], got %d", len(extra))
+	}
+	if extra := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`data: {"event_type":"done"}`), &param); len(extra) != 0 {
+		t.Fatalf("expected no duplicate events on trailing done event, got %d", len(extra))
+	}
 }
 
 func TestConvertInteractionsResponseToClaudeStreamToolCall(t *testing.T) {
@@ -348,6 +390,88 @@ func TestConvertInteractionsResponseToClaude_IncompleteMaxTokens(t *testing.T) {
 	}
 	if got := ojson.GetBytesNoCopy(msgDelta, "delta.stop_reason").String(); got != "max_tokens" {
 		t.Fatalf("delta.stop_reason = %q, want max_tokens. Payload: %s", got, string(msgDelta))
+	}
+}
+
+func TestConvertInteractionsResponseToClaude_StopReasons(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       string
+		finishReason string
+		withToolCall bool
+		want         string
+	}{
+		{name: "incomplete content_filter maps to refusal", status: "incomplete", finishReason: "content_filter", want: "refusal"},
+		{name: "safety uppercase with whitespace maps to refusal", status: "completed", finishReason: " SAFETY ", want: "refusal"},
+		{name: "image_prohibited_content maps to refusal", status: "incomplete", finishReason: "image_prohibited_content", want: "refusal"},
+		{name: "refusal overrides tool call", status: "incomplete", finishReason: "content_filter", withToolCall: true, want: "refusal"},
+		{name: "max_output_tokens overrides tool call", status: "incomplete", finishReason: "max_output_tokens", withToolCall: true, want: "max_tokens"},
+		{name: "incomplete without finish_reason maps to max_tokens", status: "incomplete", want: "max_tokens"},
+		{name: "normal tool call maps to tool_use", status: "requires_action", withToolCall: true, want: "tool_use"},
+		{name: "normal completion maps to end_turn", status: "completed", want: "end_turn"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stepsJSON := `[{"type":"model_output","content":[{"type":"text","text":"hello"}]}]`
+			if tt.withToolCall {
+				stepsJSON = `[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":{"q":"x"}}]`
+			}
+			metaDoc := ojson.NewDocString(`{"id":"i1","model":"gemini-4-neon","usage":{"total_input_tokens":3,"total_output_tokens":4}}`)
+			if tt.status != "" {
+				_ = metaDoc.Set("status", tt.status)
+			}
+			if tt.finishReason != "" {
+				_ = metaDoc.Set("finish_reason", tt.finishReason)
+			}
+			nonStreamDoc := ojson.NewDoc(metaDoc.Bytes())
+			_ = nonStreamDoc.SetRaw("steps", stepsJSON)
+
+			nonStreamOut := ConvertInteractionsResponseToClaudeNonStream(context.Background(), "gemini-4-neon", nil, nil, nonStreamDoc.Bytes(), nil)
+			if got := ojson.GetBytesNoCopy(nonStreamOut, "stop_reason").String(); got != tt.want {
+				t.Fatalf("non-stream stop_reason = %q, want %q. Output: %s", got, tt.want, string(nonStreamOut))
+			}
+
+			var param any
+			var outStream [][]byte
+			chunks := [][]byte{
+				[]byte(`data: {"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-neon"}}`),
+			}
+			if tt.withToolCall {
+				chunks = append(chunks,
+					[]byte(`data: {"event_type":"step.start","index":0,"step":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":{"q":"x"}}}`),
+					[]byte(`data: {"event_type":"step.stop","index":0}`),
+				)
+			} else {
+				chunks = append(chunks,
+					[]byte(`data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}`),
+					[]byte(`data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hello"}}`),
+					[]byte(`data: {"event_type":"step.stop","index":0}`),
+				)
+			}
+			completedDoc := ojson.NewDocString(`{"event_type":"interaction.completed"}`)
+			_ = completedDoc.SetRawBytes("interaction", metaDoc.Bytes())
+			chunks = append(chunks, append([]byte("data: "), completedDoc.Bytes()...), []byte("data: [DONE]"))
+			for _, chunk := range chunks {
+				outStream = append(outStream, ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, chunk, &param)...)
+			}
+			deltaCount, stopCount := 0, 0
+			for _, frame := range outStream {
+				if bytes.Contains(frame, []byte("event: message_delta")) {
+					deltaCount++
+				}
+				if bytes.Contains(frame, []byte("event: message_stop")) {
+					stopCount++
+				}
+			}
+			if deltaCount != 1 || stopCount != 1 {
+				t.Fatalf("message_delta=%d, message_stop=%d, want 1 and 1", deltaCount, stopCount)
+			}
+			msgDelta := findClaudeEventPayload(outStream, "message_delta")
+			if got := ojson.GetBytesNoCopy(msgDelta, "delta.stop_reason").String(); got != tt.want {
+				t.Fatalf("stream delta.stop_reason = %q, want %q. Payload: %s", got, tt.want, string(msgDelta))
+			}
+		})
 	}
 }
 
@@ -1576,4 +1700,134 @@ func TestInteractionsClaudeGeminiThoughtSignatureRoundTrip(t *testing.T) {
 			t.Fatalf("content.0.signature mismatch. Output: %s", string(outMulti))
 		}
 	})
+}
+
+func TestConvertClaudeRequestToInteractions_OfficialToolChoice(t *testing.T) {
+	cases := []struct {
+		name       string
+		toolChoice string
+		wantRaw    string
+	}{
+		{name: "auto", toolChoice: `{"type":"auto"}`, wantRaw: `"auto"`},
+		{name: "any", toolChoice: `{"type":"any"}`, wantRaw: `"any"`},
+		{name: "none", toolChoice: `{"type":"none"}`, wantRaw: `"none"`},
+		{name: "named tool", toolChoice: `{"type":"tool","name":"lookup"}`, wantRaw: `{"allowed_tools":{"mode":"any","tools":["lookup"]}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gemini-4-neon","tool_choice":` + tc.toolChoice + `,"messages":[{"role":"user","content":"hi"}]}`)
+			out, err := ConvertClaudeRequestToInteractions("gemini-4-neon", raw, false)
+			if err != nil {
+				t.Fatalf("ConvertClaudeRequestToInteractions error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice").Raw; got != tc.wantRaw {
+				t.Fatalf("generation_config.tool_choice = %s, want %s. Output: %s", got, tc.wantRaw, string(out))
+			}
+		})
+	}
+}
+
+func TestConvertInteractionsResponseToClaude_ErrorAndFailedStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		event    string
+		wantType string
+		wantMsg  string
+	}{
+		{
+			name:     "official error event emits Claude error and suppresses trailing DONE",
+			event:    `{"event_type":"error","error":{"code":"internal","message":"upstream failed"}}`,
+			wantType: "api_error",
+			wantMsg:  "upstream failed",
+		},
+		{
+			name:     "official error.code rate_limit_exceeded maps to rate_limit_error",
+			event:    `{"event_type":"error","error":{"code":"rate_limit_exceeded","message":"quota exceeded"}}`,
+			wantType: "rate_limit_error",
+			wantMsg:  "quota exceeded",
+		},
+		{
+			name:     "official error.code invalid_request maps to invalid_request_error",
+			event:    `{"event_type":"error","error":{"code":"invalid_request","message":"bad input"}}`,
+			wantType: "invalid_request_error",
+			wantMsg:  "bad input",
+		},
+		{
+			name:     "official numeric gRPC code 8 maps to rate_limit_error",
+			event:    `{"event_type":"error","error":{"code":8,"message":"resource exhausted"}}`,
+			wantType: "rate_limit_error",
+			wantMsg:  "resource exhausted",
+		},
+		{
+			name:     "official error.code unavailable maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":"unavailable","message":"temporarily unavailable"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "temporarily unavailable",
+		},
+		{
+			name:     "HTTP 408 string code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":"408","message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 408 numeric code maps to timeout_error",
+			event:    `{"event_type":"error","error":{"code":408,"message":"request timeout"}}`,
+			wantType: "timeout_error",
+			wantMsg:  "request timeout",
+		},
+		{
+			name:     "HTTP 529 string code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":"529","message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
+			name:     "HTTP 529 numeric code maps to overloaded_error",
+			event:    `{"event_type":"error","error":{"code":529,"message":"overloaded"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "overloaded",
+		},
+		{
+			name:     "explicit error.type takes precedence over error.code",
+			event:    `{"event_type":"error","error":{"type":"overloaded_error","code":"invalid_request","message":"busy"}}`,
+			wantType: "overloaded_error",
+			wantMsg:  "busy",
+		},
+		{
+			name:     "interaction.completed with failed status and errors array emits Claude error",
+			event:    `{"event_type":"interaction.completed","interaction":{"id":"i1","status":"failed","errors":[{"code":"server_error","message":"backend crashed"}]}}`,
+			wantType: "api_error",
+			wantMsg:  "backend crashed",
+		},
+		{
+			name:     "interaction.completed with cancelled status emits Claude error",
+			event:    `{"event_type":"interaction.completed","interaction":{"id":"i2","status":"cancelled"}}`,
+			wantType: "api_error",
+			wantMsg:  "interaction cancelled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var param any
+			_ = ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(`{"event_type":"interaction.created","interaction":{"id":"i1","model":"gemini-4-neon"}}`), &param)
+			events := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte(tc.event), &param)
+			combined := string(bytes.Join(events, nil))
+			if !strings.Contains(combined, "event: error") || !strings.Contains(combined, tc.wantMsg) {
+				t.Fatalf("expected Claude error event containing %q, got: %s", tc.wantMsg, combined)
+			}
+			payload := findClaudeEventPayload(events, "error")
+			if gotType := ojson.GetBytesNoCopy(payload, "error.type").String(); gotType != tc.wantType {
+				t.Fatalf("error.type = %q, want %q. Payload: %s", gotType, tc.wantType, string(payload))
+			}
+			if strings.Contains(combined, "message_stop") || strings.Contains(combined, "end_turn") {
+				t.Fatalf("failed/cancelled stream must not emit message_stop or end_turn: %s", combined)
+			}
+			doneEvents := ConvertInteractionsResponseToClaude(context.Background(), "gemini-4-neon", nil, nil, []byte("[DONE]"), &param)
+			if len(doneEvents) != 0 {
+				t.Fatalf("trailing [DONE] after error emitted unexpected events: %s", string(bytes.Join(doneEvents, nil)))
+			}
+		})
+	}
 }

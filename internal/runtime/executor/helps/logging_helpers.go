@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -147,17 +148,28 @@ func buildDeferredAPIRequestCallback(capturedInfo UpstreamRequestLog, index int,
 	reqInfo := capturedInfo
 	reqInfo.Body = capturedBody
 	return func() []byte {
-		builder := newAPIRequestLogBuilder(index, reqInfo, capturedAt)
-		if bodyEmpty {
-			builder.WriteString("<empty>")
-		} else {
-			builder.Write(reqInfo.Body)
+		var headerBuf bytes.Buffer
+		writeAPIRequestLogHeader(&headerBuf, index, reqInfo, capturedAt)
+		bodyLen := len("<empty>")
+		var truncMarker string
+		if !bodyEmpty {
+			bodyLen = len(reqInfo.Body)
 			if bodyTruncated {
-				builder.WriteString(fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(reqInfo.Body)))
+				truncMarker = fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(reqInfo.Body))
 			}
 		}
-		builder.WriteString("\n\n")
-		return []byte(builder.String())
+		out := make([]byte, 0, headerBuf.Len()+bodyLen+len(truncMarker)+2)
+		out = append(out, headerBuf.Bytes()...)
+		if bodyEmpty {
+			out = append(out, "<empty>"...)
+		} else {
+			out = append(out, reqInfo.Body...)
+			if truncMarker != "" {
+				out = append(out, truncMarker...)
+			}
+		}
+		out = append(out, '\n', '\n')
+		return out
 	}
 }
 
@@ -274,23 +286,27 @@ func appendDeferredResponseChunk(ctx context.Context, cfg *config.Config, chunk 
 
 func newAPIRequestLogBuilder(index int, info UpstreamRequestLog, timestamp time.Time) *strings.Builder {
 	builder := &strings.Builder{}
-	builder.WriteString(fmt.Sprintf("=== API REQUEST %d ===\n", index))
-	builder.WriteString(fmt.Sprintf("Timestamp: %s\n", timestamp.Format(time.RFC3339Nano)))
+	writeAPIRequestLogHeader(builder, index, info, timestamp)
+	return builder
+}
+
+func writeAPIRequestLogHeader(w io.StringWriter, index int, info UpstreamRequestLog, timestamp time.Time) {
+	_, _ = w.WriteString(fmt.Sprintf("=== API REQUEST %d ===\n", index))
+	_, _ = w.WriteString(fmt.Sprintf("Timestamp: %s\n", timestamp.Format(time.RFC3339Nano)))
 	if info.URL != "" {
-		builder.WriteString(fmt.Sprintf("Upstream URL: %s\n", info.URL))
+		_, _ = w.WriteString(fmt.Sprintf("Upstream URL: %s\n", info.URL))
 	} else {
-		builder.WriteString("Upstream URL: <unknown>\n")
+		_, _ = w.WriteString("Upstream URL: <unknown>\n")
 	}
 	if info.Method != "" {
-		builder.WriteString(fmt.Sprintf("HTTP Method: %s\n", info.Method))
+		_, _ = w.WriteString(fmt.Sprintf("HTTP Method: %s\n", info.Method))
 	}
 	if auth := formatAuthInfo(info); auth != "" {
-		builder.WriteString(fmt.Sprintf("Auth: %s\n", auth))
+		_, _ = w.WriteString(fmt.Sprintf("Auth: %s\n", auth))
 	}
-	builder.WriteString("\nHeaders:\n")
-	writeHeaders(builder, info.Headers)
-	builder.WriteString("\nBody:\n")
-	return builder
+	_, _ = w.WriteString("\nHeaders:\n")
+	writeHeadersTo(w, info.Headers)
+	_, _ = w.WriteString("\nBody:\n")
 }
 
 // RecordAPIResponseMetadata captures upstream response status/header information for the latest attempt.
@@ -1025,8 +1041,15 @@ func writeHeaders(builder *strings.Builder, headers http.Header) {
 	if builder == nil {
 		return
 	}
+	writeHeadersTo(builder, headers)
+}
+
+func writeHeadersTo(w io.StringWriter, headers http.Header) {
+	if w == nil {
+		return
+	}
 	if len(headers) == 0 {
-		builder.WriteString("<none>\n")
+		_, _ = w.WriteString("<none>\n")
 		return
 	}
 	keys := make([]string, 0, len(headers))
@@ -1037,12 +1060,12 @@ func writeHeaders(builder *strings.Builder, headers http.Header) {
 	for _, key := range keys {
 		values := headers[key]
 		if len(values) == 0 {
-			builder.WriteString(fmt.Sprintf("%s:\n", key))
+			_, _ = w.WriteString(fmt.Sprintf("%s:\n", key))
 			continue
 		}
 		for _, value := range values {
 			masked := util.MaskSensitiveHeaderValue(key, value)
-			builder.WriteString(fmt.Sprintf("%s: %s\n", key, masked))
+			_, _ = w.WriteString(fmt.Sprintf("%s: %s\n", key, masked))
 		}
 	}
 }

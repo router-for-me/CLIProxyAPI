@@ -168,7 +168,21 @@ type Auth struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq          uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when auth-level availability recovered (re-enable, cooldown
+	// clear, grant/auth recovery, or recovery success). Late failures stamped
+	// at or below it predated recovery and must not re-disable the credential.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when auth-level quota was reset or restored (ResetQuota, operator
+	// verify release, Devin early restoration, or expired credential_quota).
+	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
 	quotaForceCooldownUntil      time.Time `json:"-"`
 	credQuotaForceUntil          time.Time `json:"-"`
@@ -426,7 +440,23 @@ type ModelState struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq             uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when this model's availability recovered. Late failures stamped
+	// at or below it predated recovery and must not re-cool this model.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when this model's quota was reset or restored. Late quota/rate-limit
+	// failures stamped at or below it must not re-cool this model.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when this model's non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
+	// QuotaResetFenceAt retains the latest model-level quota reset timestamp
+	// even after a subsequent post-reset result clears QuotaResetAt, so late
+	// feedback started before that reset remains fenced across serialization.
+	QuotaResetFenceAt               time.Time `json:"quota_reset_fence_at,omitzero"`
 	forceCooldownUntil              time.Time `json:"-"`
 	quotaForceCooldownUntil         time.Time `json:"-"`
 	nonQuotaCooldownUntil           time.Time `json:"-"`

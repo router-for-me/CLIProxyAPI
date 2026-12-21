@@ -479,6 +479,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 		return nil, errThinking
 	}
 	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, false)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 
 	// Google AI Ultra per-user quota requests accept only documented fields; drop service_tier.
 	_ = util.DeleteJSONDocIfExists(doc, "service_tier")

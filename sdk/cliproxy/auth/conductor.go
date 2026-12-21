@@ -81,6 +81,10 @@ type AuthExecutionSessionCloser interface {
 type Result struct {
 	// AuthID references the auth that produced this result.
 	AuthID string
+	// AccountID stores the configured logical account identifier captured when the attempt started.
+	AccountID string
+	// accountIDCaptured distinguishes an explicitly captured empty account-id from an unset Result literal.
+	accountIDCaptured bool
 	// Provider is copied for convenience when emitting hooks.
 	Provider string
 	// Model is the upstream model identifier used for the request.

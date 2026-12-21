@@ -32,6 +32,7 @@ auths/*
 docs/*
 !docs/gemini-native-api.md
 !docs/gemini-native-api_CN.md
+!docs/codex-persistent.md
 !docs/management-api-v8.md
 !docs/websocket-tunnel.md
 !docs/websocket-tunnel_CN.md

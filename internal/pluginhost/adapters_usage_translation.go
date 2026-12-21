@@ -21,7 +21,11 @@ import (
 )
 
 func (h *Host) RegisterUsagePlugins() {
-	if h == nil {
+	h.RegisterUsagePluginsTo(coreusage.DefaultManager())
+}
+
+func (h *Host) RegisterUsagePluginsTo(manager *coreusage.Manager) {
+	if h == nil || manager == nil {
 		return
 	}
 
@@ -30,7 +34,7 @@ func (h *Host) RegisterUsagePlugins() {
 		if plugin == nil || h.isPluginFused(record.id) {
 			continue
 		}
-		coreusage.RegisterNamedPlugin("plugin:"+record.id, &usageAdapter{
+		manager.RegisterNamed("plugin:"+record.id, &usageAdapter{
 			host:     h,
 			pluginID: record.id,
 			plugin:   plugin,
@@ -180,6 +184,10 @@ type pluginUsageState struct {
 	quiesceWaiters   int
 	waitingProducers int
 	pending          []pendingPluginUsageRecord
+}
+
+func (s *pluginUsageState) isIdleLocked() bool {
+	return s.closed || (s.inFlight == 0 && !s.quiescing && !s.replaying && !s.asyncDraining && len(s.pending) == 0 && s.waitingProducers == 0 && s.quiesceWaiters == 0)
 }
 
 func (h *Host) usageStateForPlugin(pluginID string) *pluginUsageState {
@@ -455,6 +463,97 @@ func (h *Host) clearUsageReplacement(pluginID string) {
 	state.mu.Unlock()
 }
 
+// HasPendingUsage reports whether any plugin currently has in-flight, queued,
+// or asynchronously replaying usage records.
+func (h *Host) HasPendingUsage() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	states := make([]*pluginUsageState, 0, len(h.usageStates))
+	for _, state := range h.usageStates {
+		if state != nil {
+			states = append(states, state)
+		}
+	}
+	h.mu.Unlock()
+	for _, state := range states {
+		state.mu.Lock()
+		idle := state.isIdleLocked()
+		state.mu.Unlock()
+		if !idle {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainUsageContext waits until all plugin-side in-flight, queued, and
+// asynchronously replaying usage records finish draining, or until ctx is done.
+// It returns true when all plugin usage states became idle before ctx expired.
+func (h *Host) DrainUsageContext(ctx context.Context) bool {
+	if h == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		h.mu.Lock()
+		states := make([]*pluginUsageState, 0, len(h.usageStates))
+		for _, state := range h.usageStates {
+			if state != nil {
+				states = append(states, state)
+			}
+		}
+		h.mu.Unlock()
+
+		var pendingState *pluginUsageState
+		for _, state := range states {
+			state.mu.Lock()
+			idle := state.isIdleLocked()
+			state.mu.Unlock()
+			if !idle {
+				pendingState = state
+				break
+			}
+		}
+		if pendingState == nil {
+			return true
+		}
+		if !waitPluginUsageStateIdle(ctx, pendingState) {
+			return false
+		}
+	}
+}
+
+func waitPluginUsageStateIdle(ctx context.Context, state *pluginUsageState) bool {
+	if state == nil {
+		return true
+	}
+	state.mu.Lock()
+	if state.isIdleLocked() {
+		state.mu.Unlock()
+		return true
+	}
+	if contextDone(ctx) {
+		state.mu.Unlock()
+		return false
+	}
+	stopWake := context.AfterFunc(ctx, func() {
+		state.mu.Lock()
+		state.cond.Broadcast()
+		state.mu.Unlock()
+	})
+	defer stopWake()
+	for !state.isIdleLocked() && !contextDone(ctx) {
+		state.cond.Wait()
+	}
+	idle := state.isIdleLocked()
+	state.mu.Unlock()
+	return idle
+}
+
 func (h *Host) clearAllUsageReplacements() {
 	if h == nil {
 		return
@@ -643,6 +742,7 @@ func (a *usageAdapter) HandleUsage(ctx context.Context, record coreusage.Record)
 		ParentSessionID:      parentSessionID,
 		AuthID:               record.AuthID,
 		AuthIndex:            record.AuthIndex,
+		AccountID:            strings.TrimSpace(record.AccountID),
 		AuthType:             record.AuthType,
 		Source:               record.Source,
 		ReasoningEffort:      record.ReasoningEffort,
@@ -760,6 +860,71 @@ func normalizedBody(src, out []byte) []byte {
 		return bytes.Clone(out)
 	}
 	return out
+}
+
+func (h *Host) hasActiveCapability(match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil {
+		return false
+	}
+	return h.hasActiveCapabilityWithPrecheckSnapshot(h.Snapshot(), match)
+}
+
+func (h *Host) hasActiveCapabilityWithPrecheckSnapshot(precheckSnap *Snapshot, match func(pluginapi.Capabilities) bool) bool {
+	if h == nil || match == nil || precheckSnap == nil || len(precheckSnap.records) == 0 {
+		return false
+	}
+	hasCandidate := false
+	for _, record := range precheckSnap.records {
+		if match(record.plugin.Capabilities) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	currentSnap := h.Snapshot()
+	if currentSnap == nil || len(currentSnap.records) == 0 {
+		return false
+	}
+	for _, record := range currentSnap.records {
+		if match(record.plugin.Capabilities) && h.recordCurrentLocked(record) && !h.isPluginFusedLocked(record.id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) HasActiveRequestNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestNormalizer != nil
+	})
+}
+
+func (h *Host) HasActiveRequestTranslator() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.RequestTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseBeforeNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseBeforeTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseTranslator() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseTranslator != nil
+	})
+}
+
+func (h *Host) HasActiveResponseAfterNormalizer() bool {
+	return h.hasActiveCapability(func(caps pluginapi.Capabilities) bool {
+		return caps.ResponseAfterTranslator != nil
+	})
 }
 
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {

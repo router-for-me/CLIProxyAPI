@@ -16,6 +16,7 @@ type CodexClientModels struct {
 	responsesLite  map[string]bool
 	thinkingLevels map[string][]string
 	effortUpdates  map[string]bool
+	persistent     map[string]CodexPersistentTemplate
 }
 
 // ParseCodexClientModels validates the client templates and indexes their capabilities.
@@ -33,6 +34,7 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		responsesLite:  make(map[string]bool, len(payload.Models)),
 		thinkingLevels: make(map[string][]string, len(payload.Models)),
 		effortUpdates:  make(map[string]bool, len(payload.Models)),
+		persistent:     make(map[string]CodexPersistentTemplate),
 	}
 	for i, model := range payload.Models {
 		slug, err := requiredCodexClientModelString(model, "slug")
@@ -55,6 +57,9 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		index.effortUpdates[slug] = supported
 		key := strings.ToLower(slug)
 		index.thinkingLevels[key] = levels
+		if template, ok := codexPersistentTemplate(model); ok {
+			index.persistent[key] = template
+		}
 		if lite, _ := model["use_responses_lite"].(bool); lite {
 			index.responsesLite[key] = true
 		}
@@ -120,6 +125,37 @@ func (c CodexClientModels) UsesResponsesLite(slug string) bool {
 // ThinkingLevels returns a private copy of the template's reasoning levels.
 func (c CodexClientModels) ThinkingLevels(slug string) []string {
 	return slices.Clone(c.thinkingLevels[strings.ToLower(strings.TrimSpace(slug))])
+}
+
+// CodexPersistentTemplate contains the prompts used for Responses SDK conversion.
+type CodexPersistentTemplate struct {
+	Instructions       string
+	BudgetInstructions string
+	DeadlineTemplate   string
+}
+
+// PersistentTemplate returns the optional Persistent prompts for one slug.
+func (c CodexClientModels) PersistentTemplate(slug string) (CodexPersistentTemplate, bool) {
+	template, ok := c.persistent[strings.ToLower(strings.TrimSpace(slug))]
+	return template, ok
+}
+
+// An incomplete optional template disables only this mode, not the whole catalog.
+func codexPersistentTemplate(model map[string]any) (CodexPersistentTemplate, bool) {
+	messages, _ := model["model_messages"].(map[string]any)
+	budget, _ := messages["persistent_turn_budget"].(map[string]any)
+	instructions, _ := requiredCodexClientModelString(messages, "persistent_instructions")
+	budgetInstructions, _ := requiredCodexClientModelString(budget, "instructions")
+	deadline, _ := requiredCodexClientModelString(budget, "deadline_template")
+	// The Responses SDK fixes the budget at 24 hours independently of client refresh settings.
+	if instructions == "" || budgetInstructions == "" || !strings.Contains(deadline, "{{ deadline }}") {
+		return CodexPersistentTemplate{}, false
+	}
+	return CodexPersistentTemplate{
+		Instructions:       instructions,
+		BudgetInstructions: budgetInstructions,
+		DeadlineTemplate:   deadline,
+	}, true
 }
 
 func validateCodexClientModel(model map[string]any) ([]string, error) {
