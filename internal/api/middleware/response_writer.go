@@ -558,14 +558,36 @@ func (w *ResponseWriterWrapper) extractDeferredAPIRequest(c *gin.Context) []byte
 	if !ok || len(requests) == 0 {
 		return nil
 	}
-	var body bytes.Buffer
+	if len(requests) == 1 {
+		if requests[0] == nil {
+			return nil
+		}
+		return requests[0]()
+	}
+	chunks := make([][]byte, 0, len(requests))
+	totalLen := 0
 	for _, buildRequest := range requests {
 		if buildRequest == nil {
 			continue
 		}
-		body.Write(buildRequest())
+		chunk := buildRequest()
+		if len(chunk) == 0 {
+			continue
+		}
+		chunks = append(chunks, chunk)
+		totalLen += len(chunk)
 	}
-	return body.Bytes()
+	if len(chunks) == 1 {
+		return chunks[0]
+	}
+	if totalLen == 0 {
+		return nil
+	}
+	out := make([]byte, 0, totalLen)
+	for _, chunk := range chunks {
+		out = append(out, chunk...)
+	}
+	return out
 }
 
 func (w *ResponseWriterWrapper) extractDeferredAPIResponse(c *gin.Context) []byte {

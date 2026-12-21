@@ -986,8 +986,11 @@ func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionWithoutSpawnAgent(t *t
 	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
 	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 
-	if optimized {
-		t.Fatal("namespace was unexpectedly optimized without spawn_agent")
+	if !optimized {
+		t.Fatal("collaboration namespace was not optimized when message encryption was stripped without spawn_agent")
+	}
+	if namespace := ojson.GetBytesNoCopy(got, "tools.0.name").String(); namespace != codexOptimizedCollaborationNamespace {
+		t.Fatalf("namespace = %q, want %q", namespace, codexOptimizedCollaborationNamespace)
 	}
 	for _, path := range []string{"tools.0.tools.0", "tools.0.tools.1"} {
 		if encrypted := ojson.GetBytesNoCopy(got, path+".parameters.properties.message.encrypted"); encrypted.Exists() {
@@ -1011,13 +1014,232 @@ func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionInAdditionalTools(t *t
 	}`)
 	headers := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
 	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
-	got, _ := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+	got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
 
+	if !optimized {
+		t.Fatal("collaboration namespace in additional_tools was not optimized")
+	}
+	if namespace := ojson.GetBytesNoCopy(got, "input.0.tools.0.name").String(); namespace != codexOptimizedCollaborationNamespace {
+		t.Fatalf("namespace = %q, want %q", namespace, codexOptimizedCollaborationNamespace)
+	}
 	for _, path := range []string{"input.0.tools.0.tools.0", "input.0.tools.0.tools.1"} {
 		if encrypted := ojson.GetBytesNoCopy(got, path+".parameters.properties.message.encrypted"); encrypted.Exists() {
 			t.Fatalf("%s.parameters.properties.message.encrypted was not removed: %s", path, encrypted.Raw)
 		}
 	}
+}
+
+func TestOptimizeCodexMultiAgentV2RequestRenamesIncrementalCollaborationNamespaces(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}}
+	headers := http.Header{"User-Agent": []string{"codex_exec/0.179.0"}}
+
+	t.Run("standalone additional_tools send_message renames namespace", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"send_message","description":"Send a message.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true},"target":{"type":"string"}},"required":["target","message"],"additionalProperties":false}}
+					]}
+				]},
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply OK."}]}
+			]
+		}`)
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if !optimized {
+			t.Fatal("standalone collaboration.send_message was not marked optimized")
+		}
+		if namespace := ojson.GetBytesNoCopy(got, "input.0.tools.0.name").String(); namespace != codexOptimizedCollaborationNamespace {
+			t.Fatalf("input.0.tools.0.name = %q, want %q", namespace, codexOptimizedCollaborationNamespace)
+		}
+		if encrypted := ojson.GetBytesNoCopy(got, "input.0.tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+			t.Fatalf("message.encrypted was not removed: %s", encrypted.Raw)
+		}
+	})
+
+	t.Run("standalone additional_tools followup_task renames namespace", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"followup_task","description":"Follow up.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}
+					]}
+				]}
+			]
+		}`)
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if !optimized {
+			t.Fatal("standalone collaboration.followup_task was not marked optimized")
+		}
+		if namespace := ojson.GetBytesNoCopy(got, "input.0.tools.0.name").String(); namespace != codexOptimizedCollaborationNamespace {
+			t.Fatalf("input.0.tools.0.name = %q, want %q", namespace, codexOptimizedCollaborationNamespace)
+		}
+		if encrypted := ojson.GetBytesNoCopy(got, "input.0.tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+			t.Fatalf("message.encrypted was not removed: %s", encrypted.Raw)
+		}
+	})
+
+	t.Run("resume history renames initial and incremental collaboration declarations consistently", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"spawn_agent","description":"Spawns an agent.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}},
+						{"type":"function","name":"send_message","description":"Original description.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}},
+						{"type":"function","name":"followup_task","description":"Follow up.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}},
+						{"type":"function","name":"wait_agent","description":"Wait.","parameters":{"type":"object","properties":{"timeout_ms":{"type":"number"}}}}
+					]}
+				]},
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"First turn"}]},
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"send_message","description":"Updated description.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}
+					]}
+				]},
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"wait_agent","description":"Updated wait.","parameters":{"type":"object","properties":{"timeout_ms":{"type":"number"}}}}
+					]}
+				]}
+			]
+		}`)
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if !optimized {
+			t.Fatal("resumed collaboration request was not marked optimized")
+		}
+		for _, nsPath := range []string{"input.0.tools.0.name", "input.2.tools.0.name", "input.3.tools.0.name"} {
+			if namespace := ojson.GetBytesNoCopy(got, nsPath).String(); namespace != codexOptimizedCollaborationNamespace {
+				t.Fatalf("%s = %q, want %q", nsPath, namespace, codexOptimizedCollaborationNamespace)
+			}
+		}
+		for _, encPath := range []string{
+			"input.0.tools.0.tools.0.parameters.properties.message.encrypted",
+			"input.0.tools.0.tools.1.parameters.properties.message.encrypted",
+			"input.0.tools.0.tools.2.parameters.properties.message.encrypted",
+			"input.2.tools.0.tools.0.parameters.properties.message.encrypted",
+		} {
+			if encrypted := ojson.GetBytesNoCopy(got, encPath); encrypted.Exists() {
+				t.Fatalf("%s was not removed: %s", encPath, encrypted.Raw)
+			}
+		}
+	})
+
+	t.Run("prepared boundary send_message still renames collaboration namespace in executor", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"send_message","description":"Send a message.","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}
+					]}
+				]}
+			]
+		}`)
+		request := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		request.Header.Set("User-Agent", "codex_exec/0.179.0")
+		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ginCtx.Request = request
+		ctx := context.WithValue(context.Background(), "gin", ginCtx)
+
+		preparedPayload, prepared := PrepareCodexMultiAgentV2Tools(ctx, nil, payload, true, false)
+		if !prepared {
+			t.Fatal("PrepareCodexMultiAgentV2Tools did not mark request prepared")
+		}
+		if namespace := ojson.GetBytesNoCopy(preparedPayload, "input.0.tools.0.name").String(); namespace != codexCollaborationNamespace {
+			t.Fatalf("prepared namespace = %q, want %q", namespace, codexCollaborationNamespace)
+		}
+		if encrypted := ojson.GetBytesNoCopy(preparedPayload, "input.0.tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+			t.Fatalf("prepared message.encrypted was not removed: %s", encrypted.Raw)
+		}
+
+		ginCtx.Set(CodexMultiAgentV2ToolsPreparedContextKey, true)
+		got, optimized := OptimizeCodexMultiAgentV2Request(ctx, nil, preparedPayload, cfg)
+		if !optimized {
+			t.Fatal("prepared collaboration.send_message was not marked optimized")
+		}
+		if namespace := ojson.GetBytesNoCopy(got, "input.0.tools.0.name").String(); namespace != codexOptimizedCollaborationNamespace {
+			t.Fatalf("optimized namespace = %q, want %q", namespace, codexOptimizedCollaborationNamespace)
+		}
+	})
+
+	t.Run("non-message collaboration tool alone stays unrenamed", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"input":[
+				{"type":"additional_tools","role":"developer","tools":[
+					{"type":"namespace","name":"collaboration","tools":[
+						{"type":"function","name":"wait_agent","parameters":{"type":"object","properties":{"timeout_ms":{"type":"number"}}}}
+					]}
+				]}
+			]
+		}`)
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if optimized {
+			t.Fatal("non-message collaboration namespace was unexpectedly marked optimized")
+		}
+		if string(got) != string(payload) {
+			t.Fatalf("non-message collaboration payload changed: %s", got)
+		}
+	})
+
+	t.Run("flat send_message does not rename unrelated collaboration namespace", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"tools":[
+				{"type":"function","name":"send_message","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}},
+				{"type":"namespace","name":"collaboration","tools":[
+					{"type":"function","name":"wait_agent","parameters":{"type":"object","properties":{"timeout_ms":{"type":"number"}}}}
+				]}
+			]
+		}`)
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if optimized {
+			t.Fatal("flat send_message unexpectedly optimized unrelated collaboration namespace")
+		}
+		if namespace := ojson.GetBytesNoCopy(got, "tools.1.name").String(); namespace != codexCollaborationNamespace {
+			t.Fatalf("tools.1.name = %q, want %q", namespace, codexCollaborationNamespace)
+		}
+		if encrypted := ojson.GetBytesNoCopy(got, "tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+			t.Fatalf("flat send_message message.encrypted was not removed: %s", encrypted.Raw)
+		}
+	})
+
+	t.Run("namespace conflict preserves collaboration message encryption", func(t *testing.T) {
+		t.Parallel()
+
+		payload := []byte(`{
+			"tools":[
+				{"type":"namespace","name":"collaboration","tools":[
+					{"type":"function","name":"send_message","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}
+				]},
+				{"type":"namespace","name":"collaboration-optimize","tools":[]}
+			]
+		}`)
+		preparedPayload, prepared := PrepareCodexMultiAgentV2Tools(context.Background(), headers, payload, true, false)
+		if !prepared {
+			t.Fatal("PrepareCodexMultiAgentV2Tools did not mark conflicting Codex request prepared")
+		}
+		if string(preparedPayload) != string(payload) {
+			t.Fatalf("PrepareCodexMultiAgentV2Tools mutated conflicting payload: %s", preparedPayload)
+		}
+		got, optimized := OptimizeCodexMultiAgentV2Request(context.Background(), headers, payload, cfg)
+		if optimized {
+			t.Fatal("conflicting request was unexpectedly marked optimized")
+		}
+		if string(got) != string(payload) {
+			t.Fatalf("OptimizeCodexMultiAgentV2Request mutated conflicting payload: %s", got)
+		}
+	})
 }
 
 func TestOptimizeCodexMultiAgentV2RequestRemovesEncryptionFromAllThreeToolsWithSpawnAgent(t *testing.T) {

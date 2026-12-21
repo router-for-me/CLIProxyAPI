@@ -176,8 +176,8 @@ func TestConvertInteractionsResponseToOpenAIStreamFinishMetadataUsage(t *testing
 	if got := ojson.GetBytesNoCopy(completed, "usage.prompt_tokens").Int(); got != 2 {
 		t.Fatalf("prompt_tokens = %d, want 2. Payload: %s", got, string(completed))
 	}
-	if got := ojson.GetBytesNoCopy(completed, "usage.completion_tokens").Int(); got != 6 {
-		t.Fatalf("completion_tokens = %d, want 6. Payload: %s", got, string(completed))
+	if got := ojson.GetBytesNoCopy(completed, "usage.completion_tokens").Int(); got != 9 {
+		t.Fatalf("completion_tokens = %d, want 9. Payload: %s", got, string(completed))
 	}
 	if got := ojson.GetBytesNoCopy(completed, "usage.completion_tokens_details.reasoning_tokens").Int(); got != 3 {
 		t.Fatalf("reasoning_tokens = %d, want 3. Payload: %s", got, string(completed))
@@ -187,6 +187,53 @@ func TestConvertInteractionsResponseToOpenAIStreamFinishMetadataUsage(t *testing
 	}
 	if got := ojson.GetBytesNoCopy(completed, "usage.total_tokens").Int(); got != 11 {
 		t.Fatalf("total_tokens = %d, want 11. Payload: %s", got, string(completed))
+	}
+}
+
+func TestConvertInteractionsResponseToOpenAIUsageThoughtTokens(t *testing.T) {
+	tests := []struct {
+		name           string
+		usageJSON      string
+		wantCompletion int64
+		wantReasoning  int64
+	}{
+		{
+			name:           "separate native Interactions usage with total_tokens",
+			usageJSON:      `{"total_tokens":530,"total_input_tokens":62,"total_output_tokens":171,"total_thought_tokens":297}`,
+			wantCompletion: 468,
+			wantReasoning:  297,
+		},
+		{
+			name:           "separate native Interactions usage without total_tokens",
+			usageJSON:      `{"total_input_tokens":62,"total_output_tokens":171,"total_thought_tokens":297}`,
+			wantCompletion: 468,
+			wantReasoning:  297,
+		},
+		{
+			name:           "inclusive bridged usage with total_tokens does not double count",
+			usageJSON:      `{"total_tokens":25,"input_tokens":15,"total_input_tokens":15,"output_tokens":10,"total_output_tokens":10,"reasoning_tokens":4,"total_thought_tokens":4}`,
+			wantCompletion: 10,
+			wantReasoning:  4,
+		},
+		{
+			name:           "inclusive bridged usage without total_tokens does not double count",
+			usageJSON:      `{"input_tokens":15,"output_tokens":10,"reasoning_tokens":4}`,
+			wantCompletion: 10,
+			wantReasoning:  4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{"id":"i1","model":"gemini-4-neon","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}],"usage":` + tt.usageJSON + `}`)
+			out := ConvertInteractionsResponseToOpenAINonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "usage.completion_tokens").Int(); got != tt.wantCompletion {
+				t.Fatalf("completion_tokens = %d, want %d. Output: %s", got, tt.wantCompletion, string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "usage.completion_tokens_details.reasoning_tokens").Int(); got != tt.wantReasoning {
+				t.Fatalf("reasoning_tokens = %d, want %d. Output: %s", got, tt.wantReasoning, string(out))
+			}
+		})
 	}
 }
 

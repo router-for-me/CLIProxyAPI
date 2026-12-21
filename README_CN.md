@@ -95,17 +95,6 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td>kedaya.ai 是一家稳定高效的 AI 模型 API 中转服务商，覆盖 Claude、GPT、Gemini、Grok、Antigravity、DeepSeek 等主流模型，兼容 OpenAI（含 Responses）、Anthropic、Gemini 原生协议，可无缝接入 CLIProxyAPI、Claude Code、Codex、Gemini CLI、Grok CLI 等客户端。OpenAI及Grok模型价格最低可达官方0.01折！专属入口：<a href="https://kedaya.ai/register?aff=824X8RAHCYXM">https://kedaya.ai/register?aff=824X8RAHCYXM</a></td>
 </tr>
 <tr>
-  <td width="180"><a href="https://apipdx.com"><img src="./assets/paidaxing.gif" alt="派大星" width="150"></a></td>
-  <td>
-    🎁 <b>【注册即送 5 额度！】优惠码 <code>CLIPROXYAPI</code>，填了就到账，不用提工单！</b><br>
-    🚀 <b>一站式 AI 中转站：</b>Claude、GPT、Gemini、DeepSeek、KIMI、GLM 等主流模型全聚合，一个 Key 走遍全家桶。<br>
-    💰 <b>便宜：</b>GPT 低至 <b>0.06 折</b>，DeepSeek、KIMI、GLM 低至 <b>4 折</b>，量大更省，日常高频调用也不心疼。<br>
-    🛡️ <b>稳定：</b>高可用线路长时在线，兼容 Claude Code、Codex 等常用客户端，关键时候不掉链子。<br><br>
-    👉 派大星贵宾入口：<a href="https://apipdx.com">https://apipdx.com</a><br>
-    💬 优惠码：<code>CLIPROXYAPI</code>（注册时填写，直接送 5 额度）
-  </td>
-</tr>
-<tr>
 <td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
 <td><strong>10dian-API</strong><br>“用一把钥匙，召唤全世界的 AI～”<br>10dian-API 提供全品类主流 AI 模型与协议的 API 聚合接入，兼容常见客户端，个人开发者、AI 热爱者和团队用户均可低门槛使用。价格透明、低价不复杂；模型真实、倍率透明、不偷换模型；高并发稳定接入，并支持主流 AI 订阅代充。全品类一站式，支持多种充值方式，个人与团队同权，高并发接入门槛更低。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">点击注册</a></td>
 </tr>

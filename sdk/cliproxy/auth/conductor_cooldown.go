@@ -2368,7 +2368,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if routedModel != "" {
 		result.Model = routedModel
 	}
-	if m != nil {
+	// Do not hand an already reduced result to newly registered consumers.
+	snapshot, _ := ctx.Value(streamResultSnapshotKey{}).(*streamResultSnapshot)
+	if snapshot != nil {
+		// A reentrant callback may reuse ctx for an unrelated result.
+		ctx = context.WithValue(ctx, streamResultSnapshotKey{}, nil)
+	} else if m != nil {
 		if policy := m.ResultPolicy(); policy != nil {
 			result = policy.ApplyResultPolicy(ctx, result)
 			if result.AuthID == "" {
@@ -2405,7 +2410,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			m.mu.Unlock()
 			releaseMutation()
 			if !result.stateOnly {
-				m.hook.OnResult(ctx, result)
+				m.hook.onResult(ctx, result, snapshot)
 			}
 			m.publishErrorEvent(result, nil)
 			return false
@@ -2495,10 +2500,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 
 	if !result.stateOnly {
-		m.hook.OnResult(ctx, result)
+		m.hook.onResult(ctx, result, snapshot)
 	}
 	m.publishErrorEvent(result, authSnapshot)
-	m.updateSessionAffinity(result)
+	if snapshot == nil {
+		m.updateSessionAffinity(result)
+	}
 	return appliedVerification
 }
 

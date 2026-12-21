@@ -53,6 +53,16 @@ func CodexClientModelThinkingLevels(slug string) []string {
 	return modelsCatalogStore.codex.ThinkingLevels(slug)
 }
 
+type CodexPersistentTemplate = modelcatalog.CodexPersistentTemplate
+
+// CodexClientPersistentTemplate returns the template from the current catalog.
+// The selected route must independently advertise persistent mode.
+func CodexClientPersistentTemplate(slug string) (CodexPersistentTemplate, bool) {
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.PersistentTemplate(slug)
+}
+
 // loadCodexClientModelsFromBytes reports whether registered Codex models need refreshing.
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
 	client, err := modelcatalog.ParseCodexClientModels(data)

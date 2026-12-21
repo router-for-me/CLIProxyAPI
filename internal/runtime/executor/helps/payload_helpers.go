@@ -217,6 +217,20 @@ type payloadRuleHooks struct {
 	resolveCodexToolName func(string) string
 }
 
+// HasConfiguredPayloadRules reports whether cfg defines any payload rule group.
+func HasConfiguredPayloadRules(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	rules := cfg.Payload
+	return len(rules.Default) != 0 ||
+		len(rules.DefaultRaw) != 0 ||
+		len(rules.Override) != 0 ||
+		len(rules.OverrideRaw) != 0 ||
+		len(rules.Replace) != 0 ||
+		len(rules.Filter) != 0
+}
+
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
 	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
 }
@@ -235,7 +249,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 	modelPath := buildPayloadPath(root, "model")
 	if cfg != nil {
 		rules = cfg.Payload
-		hasPayloadRules = len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
+		hasPayloadRules = HasConfiguredPayloadRules(cfg)
 		if hasPayloadRules {
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 		}

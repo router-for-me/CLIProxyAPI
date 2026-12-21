@@ -191,6 +191,12 @@ func CodexResponsesLiteRequestForAuthDoc(doc *ojson.Doc, modelName string, auth 
 // reasoning effort is present on Responses-Lite models (#7270), whereas
 // standard Responses requests without reasoning effort succeed (#7384).
 func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) bool {
+	return CodexRequestHasReasoningForHostedImageDocWithItems(doc, nil, model)
+}
+
+// CodexRequestHasReasoningForHostedImageDocWithItems behaves like
+// CodexRequestHasReasoningForHostedImageDoc while reusing inputItems.
+func CodexRequestHasReasoningForHostedImageDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, model string) bool {
 	if thinking.HasThinkingSuffix(model) {
 		return true
 	}
@@ -209,14 +215,18 @@ func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) boo
 			return true
 		}
 	}
-	if input := doc.Get("input"); input.IsArray() {
-		for _, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
-				continue
-			}
-			if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
-				return true
-			}
+	items := inputItems
+	if items == nil {
+		if input := doc.Get("input"); input.IsArray() {
+			items = input.Array()
+		}
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
+			continue
+		}
+		if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
+			return true
 		}
 	}
 	return false

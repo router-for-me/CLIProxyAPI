@@ -296,17 +296,48 @@ func (c *DeferredAPICapture) RenderAPIRequests() []byte {
 	if closed || len(requests) == 0 {
 		return nil
 	}
-	var body bytes.Buffer
+	return renderDeferredAPIRequests(requests, omitted)
+}
+
+func renderDeferredAPIRequests(requests []DeferredAPIRequest, omitted int) []byte {
+	if len(requests) == 1 && omitted == 0 {
+		if requests[0] == nil {
+			return nil
+		}
+		return requests[0]()
+	}
+	chunks := make([][]byte, 0, len(requests))
+	totalLen := 0
 	for _, buildRequest := range requests {
 		if buildRequest == nil {
 			continue
 		}
-		body.Write(buildRequest())
+		chunk := buildRequest()
+		if len(chunk) == 0 {
+			continue
+		}
+		chunks = append(chunks, chunk)
+		totalLen += len(chunk)
 	}
+	if len(chunks) == 1 && omitted == 0 {
+		return chunks[0]
+	}
+	var omittedMarker string
 	if omitted > 0 {
-		body.WriteString(fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", omitted))
+		omittedMarker = fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", omitted)
+		totalLen += len(omittedMarker)
 	}
-	return body.Bytes()
+	if totalLen == 0 {
+		return nil
+	}
+	out := make([]byte, 0, totalLen)
+	for _, chunk := range chunks {
+		out = append(out, chunk...)
+	}
+	if omittedMarker != "" {
+		out = append(out, omittedMarker...)
+	}
+	return out
 }
 
 func (c *DeferredAPICapture) startAttemptLocked(index int, requestBodyBytes int) {

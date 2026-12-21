@@ -196,11 +196,21 @@ func newClaudeCodeTLSConfigWithRoots(host string, sessionCache tls.ClientSession
 	}
 }
 
+// ML-DSA TLS 1.3 signature scheme codepoints (IANA TLS SignatureScheme registry),
+// offered by BoringSSL in native Claude Code 2.1.351 (Bun 1.5.0). uTLS v1.8.2
+// does not define named constants for them.
+const (
+	tlsSignatureSchemeMLDSA44 tls.SignatureScheme = 0x0904
+	tlsSignatureSchemeMLDSA65 tls.SignatureScheme = 0x0905
+	tlsSignatureSchemeMLDSA87 tls.SignatureScheme = 0x0906
+)
+
 // claudeCodeTLSClientHelloSpec reproduces the deterministic ClientHello emitted
-// by the native Claude Code 2.1.334 build (Bun 1.4.6, BoringSSL) on linux x64.
-// It offers the hybrid post-quantum group X25519MLKEM768 first and sends key
-// shares for both X25519MLKEM768 and X25519. Keep this spec in sync with a
-// fresh native capture whenever the advertised Claude Code version changes.
+// by the native Claude Code 2.1.351 build (Bun 1.5.0, BoringSSL).
+// It offers the hybrid post-quantum group X25519MLKEM768 first, sends key
+// shares for both X25519MLKEM768 and X25519, and prepends ML-DSA-65/87/44 to
+// signature_algorithms. Keep this spec in sync with a fresh native capture
+// whenever the advertised Claude Code version changes.
 func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		CipherSuites: []uint16{
@@ -233,6 +243,9 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 			&tls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
 			&tls.StatusRequestExtension{},
 			&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+				tlsSignatureSchemeMLDSA65,
+				tlsSignatureSchemeMLDSA87,
+				tlsSignatureSchemeMLDSA44,
 				tls.ECDSAWithP256AndSHA256,
 				tls.PSSWithSHA256,
 				tls.PKCS1WithSHA256,

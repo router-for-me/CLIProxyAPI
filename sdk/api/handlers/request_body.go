@@ -35,18 +35,11 @@ func ReadRawRequestBody(c *gin.Context) ([]byte, error) {
 }
 
 func readAllWithContentLengthHint(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
-	if contentLength <= 0 {
+	if contentLength <= 0 || contentLength > maxRequestBodyPreallocBytes || (maxBytes > 0 && contentLength > maxBytes) {
 		return io.ReadAll(r)
 	}
-	prealloc := contentLength
-	if maxBytes > 0 && prealloc > maxBytes {
-		prealloc = maxBytes
-	}
-	if prealloc > maxRequestBodyPreallocBytes {
-		prealloc = maxRequestBodyPreallocBytes
-	}
 	// Allocate one extra byte so an exact Content-Length body hits EOF without triggering slice growth.
-	buf := make([]byte, 0, int(prealloc)+1)
+	buf := make([]byte, 0, int(contentLength)+1)
 	for {
 		if len(buf) == cap(buf) {
 			buf = append(buf, 0)[:len(buf)]
