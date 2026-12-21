@@ -1315,6 +1315,122 @@ func TestQuotaBucketZeroRemainingFractionPreserved(t *testing.T) {
 	}
 }
 
+func TestHostModelCatalogTypes(t *testing.T) {
+	emptyReqData, errMarshalEmpty := json.Marshal(HostModelCatalogRequest{})
+	if errMarshalEmpty != nil {
+		t.Fatalf("marshal empty request: %v", errMarshalEmpty)
+	}
+	if string(emptyReqData) != "{}" {
+		t.Fatalf("marshaled empty request = %s, want {}", string(emptyReqData))
+	}
+
+	req := HostModelCatalogRequest{Model: "claude-sonnet-5-5", Provider: "claude"}
+	reqData, errMarshalReq := json.Marshal(req)
+	if errMarshalReq != nil {
+		t.Fatalf("marshal request: %v", errMarshalReq)
+	}
+	for _, field := range []string{`"model":`, `"provider":`} {
+		if !strings.Contains(string(reqData), field) {
+			t.Fatalf("HostModelCatalogRequest JSON missing %s: %s", field, string(reqData))
+		}
+	}
+	var decodedReq HostModelCatalogRequest
+	if errUnmarshalReq := json.Unmarshal(reqData, &decodedReq); errUnmarshalReq != nil {
+		t.Fatalf("unmarshal request: %v", errUnmarshalReq)
+	}
+	if decodedReq != req {
+		t.Fatalf("decoded request = %#v, want %#v", decodedReq, req)
+	}
+
+	resp := HostModelCatalogResponse{
+		Models: []HostModelCatalogEntry{
+			{
+				ID:                         "claude-sonnet-5-5",
+				Object:                     "model",
+				Created:                    1735689600,
+				OwnedBy:                    "anthropic",
+				Type:                       "claude",
+				DisplayName:                "Claude Sonnet 5.5",
+				Name:                       "models/claude-sonnet-5-5",
+				Version:                    "2026-01",
+				Description:                "Balanced Claude model",
+				InputTokenLimit:            200000,
+				OutputTokenLimit:           64000,
+				SupportedGenerationMethods: []string{"messages"},
+				ContextLength:              200000,
+				MaxContextLength:           250000,
+				MaxCompletionTokens:        64000,
+				SupportedParameters:        []string{"temperature"},
+				SupportedInputModalities:   []string{"TEXT", "IMAGE"},
+				SupportedOutputModalities:  []string{"TEXT"},
+				SupportsWebSearch:          true,
+				SupportsDecisions:          true,
+				Thinking: &HostModelCatalogThinking{
+					Min:            1024,
+					Max:            32768,
+					ZeroAllowed:    true,
+					DynamicAllowed: true,
+					DisableType:    "between_tools",
+					Levels:         []string{"low", "high"},
+					Modes:          []string{"ultra", "persistent"},
+				},
+				UserDefined: true,
+				Providers:   []string{"claude"},
+			},
+		},
+	}
+	respData, errMarshalResp := json.Marshal(resp)
+	if errMarshalResp != nil {
+		t.Fatalf("marshal response: %v", errMarshalResp)
+	}
+	for _, field := range []string{
+		`"models":`,
+		`"id":`,
+		`"object":`,
+		`"owned_by":`,
+		`"display_name":`,
+		`"context_length":`,
+		`"max_context_length":`,
+		`"max_completion_tokens":`,
+		`"supports_web_search":`,
+		`"supports_decisions":`,
+		`"user_defined":`,
+		`"providers":`,
+		`"zero_allowed":`,
+		`"dynamic_allowed":`,
+		`"disable_type":`,
+		`"modes":`,
+	} {
+		if !strings.Contains(string(respData), field) {
+			t.Fatalf("HostModelCatalogResponse JSON missing %s: %s", field, string(respData))
+		}
+	}
+	var decodedResp HostModelCatalogResponse
+	if errUnmarshalResp := json.Unmarshal(respData, &decodedResp); errUnmarshalResp != nil {
+		t.Fatalf("unmarshal response: %v", errUnmarshalResp)
+	}
+	if len(decodedResp.Models) != 1 ||
+		decodedResp.Models[0].ID != "claude-sonnet-5-5" ||
+		decodedResp.Models[0].DisplayName != "Claude Sonnet 5.5" ||
+		decodedResp.Models[0].Thinking == nil ||
+		decodedResp.Models[0].Thinking.DisableType != "between_tools" ||
+		len(decodedResp.Models[0].Thinking.Modes) != 2 ||
+		decodedResp.Models[0].Thinking.Modes[0] != "ultra" ||
+		decodedResp.Models[0].Thinking.Modes[1] != "persistent" ||
+		len(decodedResp.Models[0].Providers) != 1 ||
+		decodedResp.Models[0].Providers[0] != "claude" {
+		t.Fatalf("decoded response = %#v, want %#v", decodedResp, resp)
+	}
+
+	emptyRespData, errMarshalEmptyResp := json.Marshal(HostModelCatalogResponse{Models: []HostModelCatalogEntry{}})
+	if errMarshalEmptyResp != nil {
+		t.Fatalf("marshal empty response: %v", errMarshalEmptyResp)
+	}
+	if string(emptyRespData) != `{"models":[]}` {
+		t.Fatalf(`empty response JSON = %s, want {"models":[]}`, string(emptyRespData))
+	}
+}
+
 func TestHostAuthModelsTypes(t *testing.T) {
 	emptyReqData, errMarshalEmpty := json.Marshal(HostAuthModelsRequest{})
 	if errMarshalEmpty != nil {

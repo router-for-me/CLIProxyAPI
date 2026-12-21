@@ -8,7 +8,7 @@ import (
 )
 
 func TestV2MethodParity(t *testing.T) {
-	if len(binaryMethods) != 75 {
+	if len(binaryMethods) != 76 {
 		t.Fatal(len(binaryMethods))
 	}
 	for k, m := range binaryMethods {
