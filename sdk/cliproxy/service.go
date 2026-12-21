@@ -119,6 +119,9 @@ type Service struct {
 	// copilotCatalogs owns provider-local discovery; protected by cfgMu.
 	copilotCatalogs *copilotCatalogRefresher
 
+	// claudeModels holds account model lists that extend the Claude catalog.
+	claudeModels claudeModelDiscovery
+
 	// cooldownStateStore persists runtime cooldown state when enabled.
 	cooldownStateStore coreauth.CooldownStateStore
 

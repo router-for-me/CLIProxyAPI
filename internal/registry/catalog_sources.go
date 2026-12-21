@@ -676,6 +676,15 @@ func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSo
 	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin}
 }
 
+// UsesOfficialModelCatalog reports whether the general catalog follows the
+// official remote source rather than a custom, embedded, or Home-managed one.
+func UsesOfficialModelCatalog(sources CatalogSources, home bool) bool {
+	catalogRuntime.Lock()
+	local := catalogRuntime.local
+	catalogRuntime.Unlock()
+	return effectiveCatalogSources(sources, local, home).Catalog == ""
+}
+
 func validateDevinCatalogBytes(data []byte) error {
 	_, errValidate := ValidateDevinModelsJSON(data)
 	return errValidate
