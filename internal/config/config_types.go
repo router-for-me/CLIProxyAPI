@@ -1183,6 +1183,9 @@ type ClaudeModel struct {
 	// Default false keeps the normal signature validation behavior.
 	IsCompat bool `yaml:"is-compat,omitempty" json:"is-compat,omitempty"`
 
+	// InputModalities declares input capabilities (e.g. text, image) for this Messages route.
+	InputModalities []string `yaml:"input-modalities,omitempty" json:"input-modalities,omitempty"`
+
 	// Thinking configures the thinking/reasoning capability for this model.
 	Thinking *registry.ThinkingSupport `yaml:"thinking,omitempty" json:"thinking,omitempty"`
 }
@@ -1191,10 +1194,11 @@ func (m ClaudeModel) GetName() string { return m.Name }
 
 func (m ClaudeModel) GetAlias() string { return m.Alias }
 
-func (m ClaudeModel) GetDisplayName() string   { return m.DisplayName }
-func (m ClaudeModel) GetMaxContextLength() int { return m.MaxContextLength }
-func (m ClaudeModel) GetForceMapping() bool    { return m.ForceMapping }
-func (m ClaudeModel) GetIsCompat() bool        { return m.IsCompat }
+func (m ClaudeModel) GetDisplayName() string       { return m.DisplayName }
+func (m ClaudeModel) GetMaxContextLength() int     { return m.MaxContextLength }
+func (m ClaudeModel) GetForceMapping() bool        { return m.ForceMapping }
+func (m ClaudeModel) GetIsCompat() bool            { return m.IsCompat }
+func (m ClaudeModel) GetInputModalities() []string { return m.InputModalities }
 
 func (m ClaudeModel) GetThinking() *registry.ThinkingSupport { return m.Thinking }
 

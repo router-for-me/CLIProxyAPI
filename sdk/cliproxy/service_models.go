@@ -751,6 +751,12 @@ func buildConfiguredModelInfo(model modelEntry, ownedBy, modelType string, creat
 	if compatModel, okCompat := any(model).(modelCompatEntry); okCompat {
 		info.IsCompat = compatModel.GetIsCompat()
 	}
+	if modalityModel, okModalities := any(model).(interface{ GetInputModalities() []string }); okModalities {
+		if modalities := normalizeCompatConfigModalities(modalityModel.GetInputModalities()); len(modalities) > 0 {
+			info.SupportedInputModalities = modalities
+			info.ExplicitInputModalities = true
+		}
+	}
 	return info
 }
 
