@@ -87,6 +87,8 @@ type scheduledAuth struct {
 	auth        *Auth
 	state       scheduledState
 	nextRetryAt time.Time
+	// claudeOverageUntil is when the auth stops drawing Claude extra usage for the shard's model.
+	claudeOverageUntil time.Time
 }
 
 // readyBucket keeps the ready views for one priority level.
@@ -489,6 +491,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 		return nil, eligibility.noCandidateError(tried, false)
 	}
 	predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+	if pinnedAuthID == "" {
+		predicate = withoutClaudeOverageLocked(time.Now(), predicate, shard)
+	}
 	if strategy == schedulerStrategyWeightedRoundRobin {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -501,7 +506,10 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 			})
 		}
 		// A pin controls selection, not the peers against which traffic is charged.
-		accountingPredicate := scheduledAuthPredicate(eligibility, model, tried, "", true)
+		accountingPredicate := predicate
+		if pinnedAuthID != "" {
+			accountingPredicate = scheduledAuthPredicate(eligibility, model, tried, "", true)
+		}
 		bucket := shard.readyByPriority[priority]
 		entries := bucket.all.flat
 		nonWebsocketOnly := false
@@ -603,12 +611,14 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 	hasCandidate := false
 	now := time.Now()
 	for providerIndex, providerKey := range normalized {
-		providerState := s.providers[providerKey]
-		if providerState == nil {
-			continue
+		if providerState := s.providers[providerKey]; providerState != nil {
+			candidateShards[providerIndex] = providerState.ensureModelLocked(modelKey, now)
 		}
-		shard := providerState.ensureModelLocked(modelKey, now)
-		candidateShards[providerIndex] = shard
+	}
+	if pinnedAuthID == "" {
+		predicate = withoutClaudeOverageLocked(now, predicate, candidateShards...)
+	}
+	for _, shard := range candidateShards {
 		if shard == nil {
 			continue
 		}
@@ -889,6 +899,25 @@ func scheduledAuthPredicate(eligibility authSelectionEligibility, model string, 
 		}
 		return true
 	}
+}
+
+// withoutClaudeOverageLocked narrows predicate to auths that are not drawing Claude
+// extra usage. Overage is a preference, never an exclusion: when no other ready auth
+// in shards matches, predicate is returned unchanged.
+func withoutClaudeOverageLocked(now time.Time, predicate func(*scheduledAuth) bool, shards ...*modelScheduler) func(*scheduledAuth) bool {
+	preferred := func(entry *scheduledAuth) bool {
+		return predicate(entry) && !entry.claudeOverageUntil.After(now)
+	}
+	for _, shard := range shards {
+		if shard == nil {
+			continue
+		}
+		shard.promoteExpiredLocked(now)
+		if _, ready := shard.highestReadyPriorityLocked(false, preferred); ready {
+			return preferred
+		}
+	}
+	return predicate
 }
 
 // normalizeProviderKeys lowercases, trims, and de-duplicates provider keys while preserving order.
@@ -1394,6 +1423,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 	entry.meta = meta
 	entry.auth = meta.auth
 	entry.nextRetryAt = time.Time{}
+	entry.claudeOverageUntil = claudeOverageUntilForModel(meta.auth, m.modelKey)
 	blocked, reason, next := isAuthBlockedForModel(meta.auth, m.modelKey, now)
 	switch {
 	case !blocked:

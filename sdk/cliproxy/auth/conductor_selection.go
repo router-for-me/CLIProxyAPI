@@ -1196,22 +1196,14 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 // availableAuthsForSelector reports the candidates handed to priority-scoped consumers such as
 // the plugin scheduler, plus the candidates handed to the configured selector. Both are equal
 // unless session affinity or an across-priorities scheduler is active, in which case the selector
-// or scheduler additionally receives lower priority tiers.
+// or scheduler additionally receives lower priority tiers. The selector's candidates also leave
+// out credentials drawing Claude extra usage for the model while any other credential is available.
 func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Selector, auths []*Auth, provider, routeModel string, now time.Time, schedulerAcross bool, clientHeaders ...http.Header) (priorityAuths, selectorAuths []*Auth, err error) {
-	_, sessionAffinity := selector.(*SessionAffinitySelector)
+	affinity, sessionAffinity := selector.(*SessionAffinitySelector)
 	if UnwrapWeightedRoundRobinSelector(selector) != nil {
 		// Exclude zero-weight credentials before priority selection, just as the
 		// scheduler predicate does, including when only a lower tier has weight.
 		auths = positiveWeightAuths(auths)
-	}
-
-	if !sessionAffinity && !schedulerAcross {
-		priorityAuths, err = m.availableAuthsForRouteModelForRequest(ctx, auths, provider, routeModel, now, false, clientHeaders...)
-		if err != nil {
-			return nil, nil, err
-		}
-		priorityAuths = cloneAuthSlice(priorityAuths)
-		return priorityAuths, priorityAuths, nil
 	}
 
 	// One availability pass and one clone pass serve both lists: the highest priority tier is a
@@ -1228,10 +1220,15 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 		priorityAuths = highestPriorityAuths(allAuths)
 	}
 
-	if sessionAffinity {
-		selectorAuths = allAuths
-	} else {
-		selectorAuths = highestPriorityAuths(allAuths)
+	// A session that must never move keeps its credential even while it draws extra usage.
+	selectorAuths = allAuths
+	if !sessionAffinity || !affinity.rebindNeverForModel(routeModel) {
+		selectorAuths = authsWithoutClaudeOverage(allAuths, func(candidate *Auth) string {
+			return m.selectionModelForAuth(candidate, routeModel)
+		}, now)
+	}
+	if !sessionAffinity {
+		selectorAuths = highestPriorityAuths(selectorAuths)
 	}
 	return priorityAuths, selectorAuths, nil
 }
@@ -1271,6 +1268,11 @@ func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Conte
 			continue
 		}
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
+		// Extra usage is a quota condition: a session that may move rebinds instead of
+		// failing over per request.
+		if !affinity.rebindNeverForModel(routeModel) && claudeOverageUntilForModel(candidate, checkModel).After(now) {
+			continue
+		}
 		if !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, routeModel, checkModel, opts, cfg, now, opts.Headers) {
 			if authIDs == nil {
 				authIDs = make(map[string]struct{}, len(affinityCandidates))
