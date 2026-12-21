@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -410,6 +411,63 @@ func TestLiveModelAdditionsFor(t *testing.T) {
 	}
 	if got := ids(liveModelAdditionsFor("codex", codexOAuthAuth("p", "", "t", "a", ""), discovered)); !slices.Equal(got, []string{"gpt-zz-everyone", "gpt-zz-plus", "gpt-zz-pro"}) {
 		t.Fatalf("additions without a plan = %v", got)
+	}
+}
+
+// paidOnlyCodexModel returns a model the Pro catalog lists and the Free one
+// does not.
+func paidOnlyCodexModel(t *testing.T) *ModelInfo {
+	t.Helper()
+	free := make(map[string]struct{})
+	for _, model := range registry.GetCodexFreeModels() {
+		free[model.ID] = struct{}{}
+	}
+	for _, model := range registry.GetCodexProModels() {
+		if _, listed := free[model.ID]; !listed {
+			return model
+		}
+	}
+	t.Skip("every Pro catalog model is also in the Free catalog")
+	return nil
+}
+
+func TestLiveModelAdditionsForCodexUseAnotherPlansCatalogDefinition(t *testing.T) {
+	paid := paidOnlyCodexModel(t)
+	additions := liveModelAdditionsFor("codex", codexOAuthAuth("free", "", "t", "a", "free"), []liveModel{
+		{id: paid.ID, displayName: "Provider Name", description: "Provider description.", contextLength: 1, thinkingLevels: []string{"low"}, inputModalities: []string{"text"}},
+	})
+	if len(additions) != 1 || !reflect.DeepEqual(additions[0], paid) {
+		t.Fatalf("addition = %+v, want the catalog definition %+v unchanged", additions, paid)
+	}
+}
+
+func TestSyncLiveModelsKeepsTheCatalogDefinitionOfAnotherPlansModel(t *testing.T) {
+	paid := paidOnlyCodexModel(t)
+	codex := newFakeModelList(t, byToken(map[string]string{
+		"pro-token": `{"models":[{"slug":"` + paid.ID + `"}]}`,
+		"free-token": `{"models":[{"slug":"` + paid.ID + `","display_name":"Approximate","description":"Approximate.","context_window":1000,
+			"supported_reasoning_levels":[{"effort":"low"}],"input_modalities":["text"]}]}`,
+	}))
+	s := newLiveModelsTestService(liveModelsConfig(false, true))
+	pro := codexOAuthAuth(t.Name()+"-pro", codex.server.URL, "pro-token", "acct-pro", "pro")
+	free := codexOAuthAuth(t.Name()+"-free", codex.server.URL, "free-token", "acct-free", "free")
+	putAuth(t, s, pro)
+	putAuth(t, s, free)
+	before := registry.LookupModelInfo(paid.ID, "codex")
+	if before == nil {
+		t.Fatalf("precondition: %s is not registered for codex", paid.ID)
+	}
+
+	syncLiveModelsAndWait(t, s, time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	if registeredLiveModel(free.ID, paid.ID) == nil {
+		t.Fatalf("the Free login did not register %s", paid.ID)
+	}
+	if after := registry.LookupModelInfo(paid.ID, "codex"); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the Free login's addition replaced the catalog definition of %s:\nbefore %+v\nafter  %+v", paid.ID, before, after)
+	}
+	putAuth(t, s, pro)
+	if after := registry.LookupModelInfo(paid.ID, "codex"); !reflect.DeepEqual(after, before) {
+		t.Fatalf("re-registering the Pro login changed the definition of %s: %+v", paid.ID, after)
 	}
 }
 

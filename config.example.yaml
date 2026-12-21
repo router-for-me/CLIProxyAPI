@@ -1339,8 +1339,11 @@ oauth:
     #   # credential shortly after start and then hourly, and register the models the model
     #   # catalog does not list yet on the credential that reported them, so a new model routes
     #   # before the catalog lists it. A discovered model copies its capability metadata from the
-    #   # catalog model with the closest name. Catalog models are never removed or changed,
-    #   # and oauth.excluded-models still applies. Default false uses the catalog alone.
+    #   # catalog model with the closest name. Models the Claude catalog lists are never
+    #   # removed or changed, and oauth.excluded-models still applies. Limit: when a Claude
+    #   # API-key entry's own models list names an ID that an OAuth login discovers, the
+    #   # discovered definition can replace that entry's metadata in model lookups.
+    #   # Default false uses the catalog alone.
     #   live-models: false
 
     # Codex provider behavior.
@@ -1350,8 +1353,9 @@ oauth:
       # When true, read the model list from ChatGPT (GET /backend-api/codex/models) with each
       # Codex OAuth credential shortly after start and then hourly, and register the models the
       # model catalog does not list yet for the credential's plan on the credential that
-      # reported them. A discovered model copies its capability metadata from the catalog model
-      # with the closest name. Catalog models are never removed or changed, and
+      # reported them. A discovered model that another plan's catalog lists is registered with
+      # that catalog definition unchanged; any other copies its capability metadata from the
+      # catalog model with the closest name. Catalog models are never removed or changed, and
       # oauth.excluded-models still applies. Default false uses the catalog alone.
       live-models: false
 
