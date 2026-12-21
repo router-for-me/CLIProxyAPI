@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,6 +63,239 @@ func TestFileRefreshClaimCreatesDurableAncestorDirectories(t *testing.T) {
 	if errReleaseCompleted := journal.RefreshRelease(context.Background(), key); errReleaseCompleted == nil {
 		t.Fatal("completed file receipt must never be released")
 	}
+}
+
+func TestFileRefreshClaimSyncsFilesystemForDeniedAncestors(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("filesystem sync fallback is Linux-only")
+	}
+	for _, mode := range []os.FileMode{0o100, 0o300} {
+		supervisor := filepath.Join(t.TempDir(), "supervisor")
+		destination := filepath.Join(supervisor, "destination")
+		dir := filepath.Join(destination, "auth")
+		if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
+			t.Fatal(errMkdir)
+		}
+		if errChmod := os.Chmod(destination, 0o750); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		if errChmod := os.Chmod(supervisor, mode); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		t.Cleanup(func() {
+			if errChmod := os.Chmod(supervisor, 0o700); errChmod != nil {
+				t.Error(errChmod)
+			}
+		})
+		if handle, errOpen := os.Open(supervisor); errOpen == nil {
+			if errClose := handle.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			t.Skip("test requires directory read permissions to be enforced")
+		}
+		journal := &FileRefreshJournal{Dir: dir}
+		claimed, errClaim := journal.RefreshClaim(context.Background(), strings.Repeat("a", 64))
+		if !claimed || errClaim != nil {
+			t.Fatalf("ancestor mode %o: claimed=%v, error=%v", mode, claimed, errClaim)
+		}
+	}
+}
+
+func TestSyncRefreshClaimDirectoriesDeniedAncestorAndMountBoundary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory fsync is unavailable on Windows")
+	}
+
+	setupHierarchy := func(t *testing.T, supervisorMode os.FileMode) (supervisor, destination, claimPath string) {
+		t.Helper()
+		supervisor = filepath.Join(t.TempDir(), "supervisor")
+		destination = filepath.Join(supervisor, "destination")
+		authDir := filepath.Join(destination, "auth")
+		claimPath = filepath.Join(authDir, ".codex-refresh", strings.Repeat("b", 64))
+		if errMkdir := os.MkdirAll(claimPath, 0o700); errMkdir != nil {
+			t.Fatal(errMkdir)
+		}
+		if errChmod := os.Chmod(destination, 0o750); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		if errChmod := os.Chmod(supervisor, supervisorMode); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		t.Cleanup(func() {
+			if errChmod := os.Chmod(supervisor, 0o700); errChmod != nil {
+				t.Error(errChmod)
+			}
+		})
+		if supervisorMode&0o400 == 0 {
+			if handle, errOpen := os.Open(supervisor); errOpen == nil {
+				if errClose := handle.Close(); errClose != nil {
+					t.Fatal(errClose)
+				}
+				t.Skip("test requires directory read permissions to be enforced")
+			}
+		}
+		canonicalSupervisor, errEval := filepath.EvalSymlinks(supervisor)
+		if errEval != nil {
+			t.Fatal(errEval)
+		}
+		canonicalDestination, errEval := filepath.EvalSymlinks(destination)
+		if errEval != nil {
+			t.Fatal(errEval)
+		}
+		return canonicalSupervisor, canonicalDestination, claimPath
+	}
+
+	t.Run("same-filesystem-denied-ancestor-uses-syncfs-fallback", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o100, 0o300} {
+			supervisor, destination, claimPath := setupHierarchy(t, mode)
+			var gotOpened, gotDenied string
+			var calls int
+			errSync := syncRefreshClaimDirectoriesWith(claimPath, syncRefreshDirectory, refreshDirectoryDevice, func(opened, denied string) error {
+				calls++
+				gotOpened = opened
+				gotDenied = denied
+				return nil
+			})
+			if errSync != nil {
+				t.Fatalf("mode %o: syncRefreshClaimDirectoriesWith failed: %v", mode, errSync)
+			}
+			if calls != 1 || gotOpened != destination || gotDenied != supervisor {
+				t.Fatalf("mode %o: syncFS called %d times with opened=%q denied=%q, want 1 call with opened=%q denied=%q",
+					mode, calls, gotOpened, gotDenied, destination, supervisor)
+			}
+		}
+	})
+
+	t.Run("mount-boundary-stops-before-denied-outer-filesystem", func(t *testing.T) {
+		supervisor, _, claimPath := setupHierarchy(t, 0o750)
+		var syncFSCalls int
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, func(dir string) error {
+			if dir == supervisor {
+				t.Fatalf("mount boundary must stop before opening outer filesystem directory %q", dir)
+			}
+			return syncRefreshDirectory(dir)
+		}, func(dir string) (uint64, bool, error) {
+			if dir == supervisor {
+				return 100, true, nil
+			}
+			return 200, true, nil
+		}, func(opened, denied string) error {
+			syncFSCalls++
+			return nil
+		})
+		if errSync != nil {
+			t.Fatalf("mount boundary sync failed: %v", errSync)
+		}
+		if syncFSCalls != 0 {
+			t.Fatalf("expected mount boundary to stop without syncFS fallback, got %d calls", syncFSCalls)
+		}
+	})
+
+	t.Run("syncfs-failure-fails-claim", func(t *testing.T) {
+		_, _, claimPath := setupHierarchy(t, 0o100)
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, syncRefreshDirectory, refreshDirectoryDevice, func(string, string) error {
+			return errors.ErrUnsupported
+		})
+		if errSync == nil || !errors.Is(errSync, fs.ErrPermission) || !errors.Is(errSync, errors.ErrUnsupported) {
+			t.Fatalf("sync error = %v, want joined permission and ErrUnsupported", errSync)
+		}
+	})
+
+	t.Run("non-permission-open-error-does-not-fallback", func(t *testing.T) {
+		supervisor, _, claimPath := setupHierarchy(t, 0o750)
+		ioErr := &fs.PathError{Op: "open", Path: supervisor, Err: errors.New("i/o error")}
+		var syncFSCalls int
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, func(dir string) error {
+			if dir == supervisor {
+				return ioErr
+			}
+			return syncRefreshDirectory(dir)
+		}, refreshDirectoryDevice, func(string, string) error {
+			syncFSCalls++
+			return nil
+		})
+		if !errors.Is(errSync, ioErr) {
+			t.Fatalf("sync error = %v, want %v", errSync, ioErr)
+		}
+		if syncFSCalls != 0 {
+			t.Fatalf("non-permission error must not trigger syncFS fallback, got %d calls", syncFSCalls)
+		}
+	})
+
+	t.Run("sync-op-permission-error-does-not-fallback", func(t *testing.T) {
+		supervisor, _, claimPath := setupHierarchy(t, 0o750)
+		syncOpErr := &fs.PathError{Op: "sync", Path: supervisor, Err: fs.ErrPermission}
+		var syncFSCalls int
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, func(dir string) error {
+			if dir == supervisor {
+				return syncOpErr
+			}
+			return syncRefreshDirectory(dir)
+		}, refreshDirectoryDevice, func(string, string) error {
+			syncFSCalls++
+			return nil
+		})
+		if !errors.Is(errSync, syncOpErr) {
+			t.Fatalf("sync error = %v, want %v", errSync, syncOpErr)
+		}
+		if syncFSCalls != 0 {
+			t.Fatalf("sync-op error must not trigger syncFS fallback, got %d calls", syncFSCalls)
+		}
+	})
+
+	t.Run("auth-dir-denied-does-not-fallback", func(t *testing.T) {
+		authDir := filepath.Join(t.TempDir(), "auth")
+		claimPath := filepath.Join(authDir, ".codex-refresh", strings.Repeat("c", 64))
+		if errMkdir := os.MkdirAll(claimPath, 0o700); errMkdir != nil {
+			t.Fatal(errMkdir)
+		}
+		if errChmod := os.Chmod(authDir, 0o300); errChmod != nil {
+			t.Fatal(errChmod)
+		}
+		t.Cleanup(func() {
+			if errChmod := os.Chmod(authDir, 0o700); errChmod != nil {
+				t.Error(errChmod)
+			}
+		})
+		if handle, errOpen := os.Open(authDir); errOpen == nil {
+			if errClose := handle.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			t.Skip("test requires directory read permissions to be enforced")
+		}
+		var syncFSCalls int
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, syncRefreshDirectory, refreshDirectoryDevice, func(string, string) error {
+			syncFSCalls++
+			return nil
+		})
+		if errSync == nil || !errors.Is(errSync, fs.ErrPermission) {
+			t.Fatalf("auth dir denied error = %v, want permission error", errSync)
+		}
+		if syncFSCalls != 0 {
+			t.Fatalf("auth dir itself must never use syncFS fallback, got %d calls", syncFSCalls)
+		}
+	})
+
+	t.Run("stat-error-fails-closed", func(t *testing.T) {
+		supervisor, _, claimPath := setupHierarchy(t, 0o750)
+		statErr := errors.New("stat failed")
+		var syncFSCalls int
+		errSync := syncRefreshClaimDirectoriesWith(claimPath, syncRefreshDirectory, func(dir string) (uint64, bool, error) {
+			if dir == supervisor {
+				return 0, false, statErr
+			}
+			return 200, true, nil
+		}, func(string, string) error {
+			syncFSCalls++
+			return nil
+		})
+		if !errors.Is(errSync, statErr) {
+			t.Fatalf("sync error = %v, want %v", errSync, statErr)
+		}
+		if syncFSCalls != 0 {
+			t.Fatalf("stat error must not trigger syncFS fallback, got %d calls", syncFSCalls)
+		}
+	})
 }
 
 type failingClaimJournal struct {

@@ -1,8 +1,10 @@
 # 标准动态库插件示例
 
+默认构建同时导出原生 ABI 1 和 2。新版宿主优先采用二进制元数据和原始字节段；仅新版构建使用 `MODE=v2`。请在 `examples/plugin` 下构建，详见[构建说明](../README_CN.md)。
+
 这是混合全部能力的完整骨架示例。单能力示例请查看 `../README_CN.md`。
 
-本目录是当前标准动态库插件 ABI 的参考骨架。ABI 与语言无关：宿主加载原生动态库，调用 `cliproxy_plugin_init`，然后通过稳定的 C 函数表交换 JSON 信封。
+本目录是当前标准动态库插件 ABI 的参考骨架。在 ABI 1 中，宿主加载原生动态库，调用 `cliproxy_plugin_init`，然后通过稳定的 C 函数表交换 JSON 信封。
 
 本目录包含同一个混合能力示例的 Go、C、Rust 三种完整实现。Go 示例使用 `-buildmode=c-shared`，C 示例使用 CMake，Rust 示例使用 `cdylib` crate。
 
@@ -31,7 +33,7 @@ void free_buffer(void* ptr, size_t len);
 
 C ABI 不传递 Go interface、Go slice、Go map、Go channel、`context.Context` 或 Go error。
 
-## JSON 信封
+## ABI 1 的 JSON 信封
 
 成功响应：
 
@@ -54,7 +56,7 @@ C ABI 不传递 Go interface、Go slice、Go map、Go channel、`context.Context
 }
 ```
 
-原始字节字段通过 JSON 自动使用 base64 编码。
+ABI 1 通过 JSON 自动使用 Base64 编码。ABI 2 使用 `SegmentRef` 与独立原始段，不使用 JSON 信封。新版导出 `cliproxy_plugin_init_v2`，详见 `sdk/pluginabi/v2/cliproxy_v2.h` 和各语言的 `binary` 源文件。
 
 ## 能力
 
@@ -79,7 +81,7 @@ C ABI 不传递 Go interface、Go slice、Go map、Go channel、`context.Context
 - `c/`：完整混合能力 C 实现，不依赖外部库。
 - `rust/`：完整混合能力 Rust 实现，不依赖外部库。
 
-三种实现都会在需要请求内容的方法中解析传入 JSON。认证方法会把原始请求作为 `StorageJSON`，请求和响应转换会回显传入 `Body`，Thinking 会解码 `Body` 并追加 `plugin_example_thinking`，执行器方法会使用 `Model`、`Format`、`Payload` 等请求字段，Usage 会维护进程内计数。
+三种旧版实现都会在需要请求内容的方法中解析传入 JSON。认证方法会把原始请求作为 `StorageJSON`，请求和响应转换会回显传入 `Body`，Thinking 会解码 `Body` 并追加 `plugin_example_thinking`，执行器方法会使用 `Model`、`Format`、`Payload` 等请求字段，Usage 会维护进程内计数。
 
 ## 构建
 
@@ -161,7 +163,7 @@ plugins:
       mode: "safe"
 ```
 
-`plugins.configs.<pluginID>` 会作为标准化 YAML 字节放进 JSON 请求，传给 `plugin.register` 或 `plugin.reconfigure`。
+`plugins.configs.<pluginID>` 会作为标准化 YAML 字节放进原始段（新版）或 JSON 请求（旧版），传给 `plugin.register` 或 `plugin.reconfigure`。
 
 ## 宿主 HTTP 桥接
 

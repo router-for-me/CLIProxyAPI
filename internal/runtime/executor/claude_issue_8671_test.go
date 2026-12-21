@@ -46,7 +46,7 @@ func buildIssue8671NativeHeaders(userAgent string) http.Header {
 func newIssue8671Config(stabilize bool) *config.Config {
 	return &config.Config{
 		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
-			UserAgent:              "claude-cli/2.1.321 (external, cli)",
+			UserAgent:              "claude-cli/2.1.351 (external, cli)",
 			PackageVersion:         "0.128.0",
 			RuntimeVersion:         "v26.12.1",
 			OS:                     "MacOS",
@@ -59,12 +59,12 @@ func newIssue8671Config(stabilize bool) *config.Config {
 func TestClaudeExecutor_StabilizeDeviceProfileAlignsBillingAndEntrypoint_Issue8671(t *testing.T) {
 	const userPrompt = "Explain the Claude billing header fingerprint."
 	clientFP := computeFingerprint(userPrompt, "2.1.331")
-	baselineFP := computeFingerprint(userPrompt, "2.1.321")
+	baselineFP := computeFingerprint(userPrompt, "2.1.351")
 	if clientFP == baselineFP {
-		t.Fatalf("test prompt produced identical fingerprints %q for 2.1.331 and 2.1.321", clientFP)
+		t.Fatalf("test prompt produced identical fingerprints %q for 2.1.331 and 2.1.351", clientFP)
 	}
 	incomingBilling := "x-anthropic-billing-header: cc_version=2.1.331." + clientFP + "; cc_entrypoint=sdk-cli;"
-	wantBillingPrefix := "x-anthropic-billing-header: cc_version=2.1.321." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
+	wantBillingPrefix := "x-anthropic-billing-header: cc_version=2.1.351." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
 
 	for _, path := range []string{"messages", "stream"} {
 		t.Run(path, func(t *testing.T) {
@@ -127,8 +127,8 @@ func TestClaudeExecutor_StabilizeDeviceProfileAlignsBillingAndEntrypoint_Issue86
 				}
 			}
 
-			if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.321 (external, sdk-cli)" {
-				t.Errorf("User-Agent = %q, want %q", gotUA, "claude-cli/2.1.321 (external, sdk-cli)")
+			if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.351 (external, sdk-cli)" {
+				t.Errorf("User-Agent = %q, want %q", gotUA, "claude-cli/2.1.351 (external, sdk-cli)")
 			}
 			gotBilling := ojson.GetBytes(seenBody, "system.0.text").String()
 			if !strings.HasPrefix(gotBilling, wantBillingPrefix) {
@@ -198,8 +198,8 @@ func TestClaudeExecutor_StabilizeDeviceProfileLeavesUnreproducibleFingerprint_Is
 		t.Fatalf("Execute() error = %v", errExec)
 	}
 
-	if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.321 (external, sdk-cli)" {
-		t.Errorf("User-Agent = %q, want %q", gotUA, "claude-cli/2.1.321 (external, sdk-cli)")
+	if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.351 (external, sdk-cli)" {
+		t.Errorf("User-Agent = %q, want %q", gotUA, "claude-cli/2.1.351 (external, sdk-cli)")
 	}
 	gotBilling := ojson.GetBytes(seenBody, "system.0.text").String()
 	wantPrefix := "x-anthropic-billing-header: cc_version=2.1.331." + fakeFP + "; cc_entrypoint=sdk-cli; cch="
@@ -315,8 +315,8 @@ func TestClaudeExecutor_StabilizeDeviceProfileCountTokensPreservesEntrypoint_Iss
 		t.Fatalf("CountTokens() error = %v", errCount)
 	}
 
-	if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.321 (external, sdk-cli)" {
-		t.Errorf("count_tokens User-Agent = %q, want %q", gotUA, "claude-cli/2.1.321 (external, sdk-cli)")
+	if gotUA := seenHeaders.Get("User-Agent"); gotUA != "claude-cli/2.1.351 (external, sdk-cli)" {
+		t.Errorf("count_tokens User-Agent = %q, want %q", gotUA, "claude-cli/2.1.351 (external, sdk-cli)")
 	}
 }
 
@@ -326,7 +326,7 @@ func TestClaudeExecutor_StabilizeDeviceProfilePayloadBarrierOrdering_Issue8671(t
 
 	const userPrompt = "Explain the Claude billing header fingerprint."
 	clientFP := computeFingerprint(userPrompt, "2.1.331")
-	baselineFP := computeFingerprint(userPrompt, "2.1.321")
+	baselineFP := computeFingerprint(userPrompt, "2.1.351")
 	incomingBilling := "x-anthropic-billing-header: cc_version=2.1.331." + clientFP + "; cc_entrypoint=sdk-cli;"
 
 	var seenBody []byte
@@ -346,7 +346,7 @@ func TestClaudeExecutor_StabilizeDeviceProfilePayloadBarrierOrdering_Issue8671(t
 
 	cfg := newIssue8671Config(true)
 	promptID := helps.ClaudeDeterministicPromptID("cpa:prompt:" + userPrompt)
-	wantPreSignBilling := "x-anthropic-billing-header: cc_version=2.1.321." + baselineFP + "; cc_entrypoint=sdk-cli; cch=00000; cc_prompt_id=" + promptID + "; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;"
+	wantPreSignBilling := "x-anthropic-billing-header: cc_version=2.1.351." + baselineFP + "; cc_entrypoint=sdk-cli; cch=00000; cc_prompt_id=" + promptID + "; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;"
 	cfg.Payload = config.PayloadConfig{
 		Override: []config.PayloadRule{
 			{
@@ -390,7 +390,7 @@ func TestClaudeExecutor_StabilizeDeviceProfilePayloadBarrierOrdering_Issue8671(t
 		t.Errorf("max_tokens = %d, want 2048 from payload override", gotMaxTokens)
 	}
 	gotBilling := ojson.GetBytes(seenBody, "system.0.text").String()
-	wantPrefix := "x-anthropic-billing-header: cc_version=2.1.321." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
+	wantPrefix := "x-anthropic-billing-header: cc_version=2.1.351." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
 	if !strings.HasPrefix(gotBilling, wantPrefix) {
 		t.Errorf("system.0.text = %q, want prefix %q", gotBilling, wantPrefix)
 	}
@@ -406,7 +406,7 @@ func TestClaudeExecutor_StabilizeDeviceProfilePayloadBarrierOrdering_Issue8671(t
 func TestRewriteClaudeBillingHeaderVersion_Issue8671(t *testing.T) {
 	const msg = "Hello from Claude Code 2.1.331"
 	fp331 := computeFingerprint(msg, "2.1.331")
-	fp321 := computeFingerprint(msg, "2.1.321")
+	fp321 := computeFingerprint(msg, "2.1.351")
 
 	tests := []struct {
 		name      string
@@ -418,35 +418,35 @@ func TestRewriteClaudeBillingHeaderVersion_Issue8671(t *testing.T) {
 		{
 			name:      "rewrites reproducible version and preserves trailing tags",
 			billing:   "x-anthropic-billing-header: cc_version=2.1.331." + fp331 + "; cc_entrypoint=sdk-cli; cc_workload=cron; cc_turn_origin=human;",
-			targetVer: "2.1.321",
-			want:      "x-anthropic-billing-header: cc_version=2.1.321." + fp321 + "; cc_entrypoint=sdk-cli; cc_workload=cron; cc_turn_origin=human;",
+			targetVer: "2.1.351",
+			want:      "x-anthropic-billing-header: cc_version=2.1.351." + fp321 + "; cc_entrypoint=sdk-cli; cc_workload=cron; cc_turn_origin=human;",
 			wantChg:   true,
 		},
 		{
 			name:      "skips when fingerprint does not match first user text",
 			billing:   "x-anthropic-billing-header: cc_version=2.1.331.zzz; cc_entrypoint=sdk-cli;",
-			targetVer: "2.1.321",
+			targetVer: "2.1.351",
 			want:      "x-anthropic-billing-header: cc_version=2.1.331.zzz; cc_entrypoint=sdk-cli;",
 			wantChg:   false,
 		},
 		{
 			name:      "skips when version has no fingerprint suffix",
 			billing:   "x-anthropic-billing-header: cc_version=2.1.331; cc_entrypoint=sdk-cli;",
-			targetVer: "2.1.321",
+			targetVer: "2.1.351",
 			want:      "x-anthropic-billing-header: cc_version=2.1.331; cc_entrypoint=sdk-cli;",
 			wantChg:   false,
 		},
 		{
 			name:      "skips when already at target version",
-			billing:   "x-anthropic-billing-header: cc_version=2.1.321." + fp321 + "; cc_entrypoint=sdk-cli;",
-			targetVer: "2.1.321",
-			want:      "x-anthropic-billing-header: cc_version=2.1.321." + fp321 + "; cc_entrypoint=sdk-cli;",
+			billing:   "x-anthropic-billing-header: cc_version=2.1.351." + fp321 + "; cc_entrypoint=sdk-cli;",
+			targetVer: "2.1.351",
+			want:      "x-anthropic-billing-header: cc_version=2.1.351." + fp321 + "; cc_entrypoint=sdk-cli;",
 			wantChg:   false,
 		},
 		{
 			name:      "ignores non-billing text",
 			billing:   "You are Claude Code; cc_version=2.1.331." + fp331 + ";",
-			targetVer: "2.1.321",
+			targetVer: "2.1.351",
 			want:      "You are Claude Code; cc_version=2.1.331." + fp331 + ";",
 			wantChg:   false,
 		},
@@ -464,7 +464,7 @@ func TestRewriteClaudeBillingHeaderVersion_Issue8671(t *testing.T) {
 	t.Run("unsigned path skips rewriting when cch is already present", func(t *testing.T) {
 		billing := "x-anthropic-billing-header: cc_version=2.1.331." + fp331 + "; cc_entrypoint=sdk-cli; cch=abcde;"
 		doc := ojson.NewDoc(buildIssue8671NativePayload(t, billing, msg))
-		if errRewrite := rewriteClaudeBillingHeaderVersionDoc(doc, "2.1.321", false); errRewrite != nil {
+		if errRewrite := rewriteClaudeBillingHeaderVersionDoc(doc, "2.1.351", false); errRewrite != nil {
 			t.Fatalf("rewriteClaudeBillingHeaderVersionDoc() error = %v", errRewrite)
 		}
 		if got := doc.Get("system.0.text").String(); got != billing {
@@ -478,7 +478,7 @@ func TestRewriteClaudeBillingHeaderVersion_Issue8671(t *testing.T) {
 			t.Fatalf("expected deterministic collision fixture computeFingerprint(%q, 2.1) = 331, got %q", collidingMsg, fp)
 		}
 		billing := "x-anthropic-billing-header: cc_version=2.1.331; cc_entrypoint=sdk-cli;"
-		got, changed := rewriteClaudeBillingHeaderVersion(billing, collidingMsg, "2.1.321")
+		got, changed := rewriteClaudeBillingHeaderVersion(billing, collidingMsg, "2.1.351")
 		if changed || got != billing {
 			t.Fatalf("rewriteClaudeBillingHeaderVersion() = (%q, %v), want unchanged (%q, false)", got, changed, billing)
 		}
@@ -491,7 +491,7 @@ func TestClaudeExecutor_StabilizeDeviceProfileStringSystemRewritesAndResigns_Iss
 
 	const userPrompt = "Explain the Claude billing header fingerprint."
 	clientFP := computeFingerprint(userPrompt, "2.1.331")
-	baselineFP := computeFingerprint(userPrompt, "2.1.321")
+	baselineFP := computeFingerprint(userPrompt, "2.1.351")
 	incomingBilling := "x-anthropic-billing-header: cc_version=2.1.331." + clientFP + "; cc_entrypoint=sdk-cli; cch=abcde;"
 
 	doc := ojson.NewDoc([]byte(`{"model":"claude-sonnet-4-6","max_tokens":1024,"system":"","messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>date</system-reminder>"},{"type":"text","text":""}]}],"metadata":{"user_id":""}}`))
@@ -545,7 +545,7 @@ func TestClaudeExecutor_StabilizeDeviceProfileStringSystemRewritesAndResigns_Iss
 		t.Fatalf("system = %s, want single normalized billing block", system.Raw)
 	}
 	gotBilling := system.Get("0.text").String()
-	wantPrefix := "x-anthropic-billing-header: cc_version=2.1.321." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
+	wantPrefix := "x-anthropic-billing-header: cc_version=2.1.351." + baselineFP + "; cc_entrypoint=sdk-cli; cch="
 	if !strings.HasPrefix(gotBilling, wantPrefix) {
 		t.Fatalf("system.0.text = %q, want prefix %q", gotBilling, wantPrefix)
 	}

@@ -111,6 +111,11 @@ func IsRequestFault(status int, err error) bool {
 	if IsDevinRequestPermissionDenied(status, err) {
 		return true
 	}
+	// Cloudflare 403 "error code: 1010" rejects the caller's browser/client
+	// signature (such as a blocked User-Agent) rather than credential validity.
+	if IsCloudflareSignatureBlock(status, err) {
+		return true
+	}
 	// Anthropic reports an exhausted API credit balance as 400 with an
 	// invalid_request_error body. Preserve credential cooldown and rotation
 	// without weakening generic 400 request-fault handling.
@@ -130,6 +135,7 @@ func IsRequestFault(status int, err error) bool {
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
@@ -442,6 +448,71 @@ func IsDevinRequestPermissionDenied(status int, err error) bool {
 		return isDevinRequestPermissionDeniedText(string(responseBody.ResponseBody()))
 	}
 	return false
+}
+
+// IsDevinContentPolicyError reports whether a 403 error from Devin is a
+// prompt content-policy rejection rather than a quota or credential failure.
+func IsDevinContentPolicyError(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsDevinContentPolicyText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsDevinContentPolicyText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsDevinContentPolicyText reports whether text describes a Devin
+// permission_denied content-policy rejection.
+func IsDevinContentPolicyText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return lower != "" &&
+		strings.Contains(lower, "devin upstream error (permission_denied):") &&
+		strings.Contains(lower, "blocked by our content policy")
+}
+
+// IsCloudflareSignatureBlock reports whether a 403 error is Cloudflare's
+// plain-text "error code: 1010" browser-signature rejection caused by the
+// request's client headers (for example a blocked User-Agent) rather than
+// a credential, quota, or model failure.
+func IsCloudflareSignatureBlock(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsCloudflareSignatureBlockText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsCloudflareSignatureBlockText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsCloudflareSignatureBlockText reports whether raw error text is Cloudflare's
+// plain-text "error code: 1010" browser-signature block.
+func IsCloudflareSignatureBlockText(text string) bool {
+	trimmed := unwrapKnownErrorWrapper(strings.TrimSpace(text))
+	if trimmed == "" || ojson.Valid(trimmed) {
+		return false
+	}
+	return strings.EqualFold(trimmed, "error code: 1010")
 }
 
 func isDevinRequestPermissionDeniedText(text string) bool {

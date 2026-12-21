@@ -109,6 +109,19 @@ type Capabilities struct {
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
+	// SessionBindingAdvisor optionally advises native session affinity when creating
+	// or replacing a session binding without taking over full scheduling or disabling
+	// host.affinity.lookup (schema v14+). It reuses the scheduler.pick RPC transport
+	// and receives only eligible candidate IDs, providers, and priorities across tiers.
+	SessionBindingAdvisor Scheduler
+	// SessionBindingOutcomeObserver optionally receives best-effort terminal outcome
+	// notifications for validated recommendations returned by this plugin's
+	// SessionBindingAdvisor (schema v15+).
+	SessionBindingOutcomeObserver SessionBindingOutcomeObserver
+	// SessionBindingRestorer optionally participates in restoring eligible explicit
+	// native session bindings after a proxy restart without changing scheduler.pick
+	// payloads or disabling host.affinity.lookup (schema v16+).
+	SessionBindingRestorer SessionBindingRestorer
 	// ModelRouter routes matching requests to a plugin executor, the router's own executor,
 	// or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouter ModelRouter
@@ -165,8 +178,16 @@ type Capabilities struct {
 	RequestLifecyclePlugin RequestLifecyclePlugin
 	// ResponseInterceptor rewrites successful non-streaming HTTP responses (execution, count_tokens, and model-directory responses) before downstream delivery.
 	ResponseInterceptor ResponseInterceptor
+	// ResponseInterceptorOmitRequestBodies opts out of receiving OriginalRequest and
+	// RequestBody in ResponseInterceptor.InterceptResponse. It is honored only on
+	// schema version 13+; RequestID, Kind, headers, and metadata remain populated.
+	ResponseInterceptorOmitRequestBodies bool
 	// StreamChunkInterceptor rewrites successful HTTP stream chunks before downstream delivery.
 	StreamChunkInterceptor StreamChunkInterceptor
+	// StreamChunkOmitRequestBodiesOnHeaderInit opts out of receiving OriginalRequest and
+	// RequestBody on StreamChunkHeaderInitIndex calls in StreamChunkInterceptor.InterceptStreamChunk.
+	// It is honored only on schema version 13+; RequestID, headers, and metadata remain populated.
+	StreamChunkOmitRequestBodiesOnHeaderInit bool
 	// WebSocketResponseObserver receives upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
 	// CompactionProvider optionally takes over local Responses compaction summary generation,
@@ -590,6 +611,169 @@ const (
 	// SelectionIDMetadataKey is the metadata key carrying the per-selection identifier in SchedulerOptions.Metadata.
 	SelectionIDMetadataKey = "selection_id"
 )
+
+const (
+	// SessionBindingOutcomeApplied reports that the advisor's recommendation created or replaced the binding.
+	SessionBindingOutcomeApplied = "applied"
+	// SessionBindingOutcomeSuperseded reports that a concurrent binding took precedence over the advisor's recommendation.
+	SessionBindingOutcomeSuperseded = "superseded"
+	// SessionBindingOutcomeUnbound reports that selection ended without committing or adopting a binding.
+	SessionBindingOutcomeUnbound = "unbound"
+)
+
+// SessionBindingOutcomeEvent describes the terminal native session-binding outcome
+// for a validated recommendation returned by a SessionBindingAdvisor plugin.
+type SessionBindingOutcomeEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// Provider is the normalized provider of the candidate recommended by the advisor.
+	Provider string `json:"provider"`
+	// Result is one of SessionBindingOutcomeApplied, SessionBindingOutcomeSuperseded,
+	// or SessionBindingOutcomeUnbound.
+	Result string `json:"result"`
+	// SelectionID matches UsageRecord.SelectionID for the same selection when available.
+	SelectionID string `json:"selection_id,omitempty"`
+}
+
+// SessionBindingOutcomeObserver optionally observes terminal native session-binding
+// outcomes for validated recommendations returned by the same plugin's SessionBindingAdvisor.
+type SessionBindingOutcomeObserver interface {
+	ObserveSessionBindingOutcome(context.Context, SessionBindingOutcomeEvent) error
+}
+
+const (
+	// SessionBindingRestoreEventCommitted reports a confirmed, committed explicit
+	// session binding after a successful request served by the bound credential.
+	// One-off fallbacks that preserve an existing binding never emit this event.
+	SessionBindingRestoreEventCommitted = "committed"
+	// SessionBindingRestoreEventRestored reports that a plugin's restore suggestion
+	// was validated and committed into native session affinity by the host.
+	SessionBindingRestoreEventRestored = "restored"
+)
+
+// SessionBindingRestoreLookupRequest asks an opted-in plugin whether it holds a
+// still-valid pre-restart binding hint for an eligible explicit session miss.
+// It carries only opaque scoped keys, host affinity timing, and minimal candidate
+// metadata without raw session IDs, request bodies, or credential contents.
+type SessionBindingRestoreLookupRequest struct {
+	// Plugin is the metadata of the plugin being consulted.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// BindingKey is a stable opaque key scoped to caller, provider, routing model,
+	// and explicit session identity.
+	BindingKey string `json:"binding_key"`
+	// SessionKey is a stable opaque key derived solely from the explicit session
+	// identity so explicit session releases can invalidate persisted entries even
+	// when the host's in-memory cache is empty.
+	SessionKey string `json:"session_key,omitempty"`
+	// AliasSessionKeys lists opaque keys derived from verified identity-equivalent
+	// aliases (for example verified Antigravity FNV aliases), excluding affinity-only aliases.
+	AliasSessionKeys []string `json:"alias_session_keys,omitempty"`
+	// Provider is the normalized routing provider for this selection.
+	Provider string `json:"provider"`
+	// Model is the canonical routing model namespace for this selection.
+	Model string `json:"model,omitempty"`
+	// AffinityTTL is the host's configured native session-affinity lifetime.
+	AffinityTTL time.Duration `json:"affinity_ttl"`
+	// HostStartedAt is the timestamp when the current host session-affinity
+	// instance started (unchanged across plugin reloads).
+	HostStartedAt time.Time `json:"host_started_at,omitempty"`
+	// Now is the host's reference timestamp for this lookup.
+	Now time.Time `json:"now,omitempty"`
+	// Candidates lists currently eligible credentials across priority tiers
+	// with minimal metadata (ID, Provider, Priority only).
+	Candidates []SchedulerAuthCandidate `json:"candidates,omitempty"`
+}
+
+// SessionBindingRestoreLookupResponse returns a persisted pre-restart candidate
+// suggestion or abstains when Handled is false.
+type SessionBindingRestoreLookupResponse struct {
+	// AuthID identifies the suggested credential from Request.Candidates.
+	AuthID string `json:"auth_id,omitempty"`
+	// Handled reports whether the plugin is suggesting a candidate.
+	// False means abstain and continue normal selection.
+	Handled bool `json:"handled,omitempty"`
+	// LastActiveAt is the timestamp when the pre-restart binding was last active
+	// or confirmed. The host enforces that it predates HostStartedAt and has not
+	// exceeded AffinityTTL.
+	LastActiveAt time.Time `json:"last_active_at,omitempty"`
+	// ExpiresAt optionally reports the stored expiration timestamp; when set,
+	// the host enforces both LastActiveAt + AffinityTTL and ExpiresAt.
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// CrossAccount reports whether the persisted binding already experienced a
+	// cross-account failover so provider-specific failover limits stay enforced.
+	CrossAccount bool `json:"cross_account,omitempty"`
+}
+
+// SessionBindingRestoreEvent records a committed explicit session binding or a
+// host-confirmed restore for plugins persisting session hints across restarts.
+type SessionBindingRestoreEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// Kind is SessionBindingRestoreEventCommitted or SessionBindingRestoreEventRestored.
+	Kind string `json:"kind"`
+	// BindingKey matches SessionBindingRestoreLookupRequest.BindingKey for the same scope.
+	BindingKey string `json:"binding_key"`
+	// SessionKey matches SessionBindingRestoreLookupRequest.SessionKey for the same session.
+	SessionKey string `json:"session_key"`
+	// AliasSessionKeys lists opaque keys for verified identity-equivalent aliases so
+	// explicit release by a verified alias can invalidate persisted records even on empty cache.
+	// Plugins updating an existing BindingKey record should preserve/union previously stored
+	// AliasSessionKeys alongside any keys in the new event.
+	AliasSessionKeys []string `json:"alias_session_keys,omitempty"`
+	// Provider is the normalized routing provider for this binding.
+	Provider string `json:"provider"`
+	// Model is the canonical routing model namespace for this binding.
+	Model string `json:"model,omitempty"`
+	// AuthID is the committed credential ID for this explicit session binding.
+	AuthID string `json:"auth_id"`
+	// AffinityTTL is the host's configured native session-affinity lifetime.
+	AffinityTTL time.Duration `json:"affinity_ttl,omitempty"`
+	// ObservedAt is the host timestamp when the binding was confirmed or refreshed.
+	ObservedAt time.Time `json:"observed_at,omitempty"`
+	// ExpiresAt is the host-computed expiration timestamp for this binding.
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// HostStartedAt identifies the current host session-affinity startup boundary.
+	HostStartedAt time.Time `json:"host_started_at,omitempty"`
+	// CrossAccount records whether this binding already experienced a cross-account failover.
+	CrossAccount bool `json:"cross_account,omitempty"`
+	// Committed reports that this event represents a committed session binding
+	// rather than a one-off fallback.
+	Committed bool `json:"committed"`
+	// Sequence is a strictly monotonic per-host event sequence number ordered with
+	// SessionBindingRestoreReleaseEvent.Sequence.
+	Sequence uint64 `json:"sequence,omitempty"`
+}
+
+// SessionBindingRestoreReleaseEvent informs an opted-in plugin that explicit
+// session-affinity invalidation occurred so matching persisted hints must be
+// invalidated even when the host's in-memory cache was empty.
+type SessionBindingRestoreReleaseEvent struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// SessionKeys lists opaque session keys whose persisted hints must be invalidated.
+	SessionKeys []string `json:"session_keys,omitempty"`
+	// BindingKeys lists exact scoped opaque binding keys to invalidate without disturbing
+	// unrelated caller or provider namespaces.
+	BindingKeys []string `json:"binding_keys,omitempty"`
+	// AuthID, when non-empty, invalidates persisted hints pointing to this credential.
+	AuthID string `json:"auth_id,omitempty"`
+	// ExcludeModels lists canonical routing models protected from credential-disable
+	// invalidation (for example per-model rebind-on: never entries).
+	ExcludeModels []string `json:"exclude_models,omitempty"`
+	// ReleasedAt is the host timestamp when the explicit release occurred.
+	ReleasedAt time.Time `json:"released_at,omitempty"`
+	// Sequence is a strictly monotonic per-host event sequence number ordered with
+	// SessionBindingRestoreEvent.Sequence.
+	Sequence uint64 `json:"sequence,omitempty"`
+}
+
+// SessionBindingRestorer optionally participates in restoring eligible explicit
+// native session bindings after a proxy restart (schema v16+).
+type SessionBindingRestorer interface {
+	LookupSessionBindingRestore(context.Context, SessionBindingRestoreLookupRequest) (SessionBindingRestoreLookupResponse, error)
+	ObserveSessionBindingRestore(context.Context, SessionBindingRestoreEvent) error
+	ReleaseSessionBindingRestore(context.Context, SessionBindingRestoreReleaseEvent) error
+}
 
 // Scheduler chooses an auth candidate before the built-in scheduler runs.
 type Scheduler interface {
@@ -1088,6 +1272,88 @@ type HostModelStreamCloseRequest struct {
 	StreamID string `json:"stream_id"`
 }
 
+// HostModelCatalogRequest asks the host for the currently published model catalog.
+type HostModelCatalogRequest struct {
+	// Model optionally filters the returned catalog to one model ID (exact match after trimming).
+	Model string `json:"model,omitempty"`
+	// Provider optionally filters the returned catalog to models available for one provider key.
+	Provider string `json:"provider,omitempty"`
+}
+
+// HostModelCatalogResponse returns the currently published model definitions and metadata.
+type HostModelCatalogResponse struct {
+	// Models lists the currently published models in deterministic ID order.
+	Models []HostModelCatalogEntry `json:"models"`
+}
+
+// HostModelCatalogThinking describes reasoning/thinking controls for a published model.
+type HostModelCatalogThinking struct {
+	// Min is the minimum accepted reasoning budget.
+	Min int `json:"min,omitempty"`
+	// Max is the maximum accepted reasoning budget.
+	Max int `json:"max,omitempty"`
+	// ZeroAllowed reports whether disabling reasoning is supported.
+	ZeroAllowed bool `json:"zero_allowed,omitempty"`
+	// DynamicAllowed reports whether automatic reasoning budget selection is supported.
+	DynamicAllowed bool `json:"dynamic_allowed,omitempty"`
+	// DisableType is the provider-specific thinking disable mode when non-default.
+	DisableType string `json:"disable_type,omitempty"`
+	// Levels lists supported named reasoning levels.
+	Levels []string `json:"levels,omitempty"`
+	// Modes lists supported client work modes when available.
+	Modes []string `json:"modes,omitempty"`
+}
+
+// HostModelCatalogEntry describes one published model from the active model catalog.
+type HostModelCatalogEntry struct {
+	// ID is the published model identifier exposed on /v1/models.
+	ID string `json:"id"`
+	// Object is the API object type, typically "model".
+	Object string `json:"object"`
+	// Created is the Unix timestamp when the model metadata was created.
+	Created int64 `json:"created,omitempty"`
+	// OwnedBy identifies the model owner or organization.
+	OwnedBy string `json:"owned_by,omitempty"`
+	// Type classifies the model capability family (e.g., "claude", "gemini", "openai").
+	Type string `json:"type,omitempty"`
+	// DisplayName is the user-facing model display name.
+	DisplayName string `json:"display_name,omitempty"`
+	// Name is the provider-native model name when present.
+	Name string `json:"name,omitempty"`
+	// Version identifies the model revision when available.
+	Version string `json:"version,omitempty"`
+	// Description is a short user-facing model summary.
+	Description string `json:"description,omitempty"`
+	// InputTokenLimit is the maximum accepted input token count.
+	InputTokenLimit int64 `json:"input_token_limit,omitempty"`
+	// OutputTokenLimit is the maximum generated output token count.
+	OutputTokenLimit int64 `json:"output_token_limit,omitempty"`
+	// SupportedGenerationMethods lists supported generation method names.
+	SupportedGenerationMethods []string `json:"supported_generation_methods,omitempty"`
+	// ContextLength is the maximum combined context length.
+	ContextLength int64 `json:"context_length,omitempty"`
+	// MaxContextLength is an explicit per-model context window override when configured.
+	MaxContextLength int64 `json:"max_context_length,omitempty"`
+	// MaxCompletionTokens is the maximum completion token count.
+	MaxCompletionTokens int64 `json:"max_completion_tokens,omitempty"`
+	// SupportedParameters lists request parameters supported by the model.
+	SupportedParameters []string `json:"supported_parameters,omitempty"`
+	// SupportedInputModalities lists accepted input modality names.
+	SupportedInputModalities []string `json:"supported_input_modalities,omitempty"`
+	// SupportedOutputModalities lists produced output modality names.
+	SupportedOutputModalities []string `json:"supported_output_modalities,omitempty"`
+	// SupportsWebSearch reports whether native web search is supported for this model.
+	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
+	// SupportsDecisions reports whether the model accepts openai-decisions requests.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
+	// Thinking describes optional reasoning/thinking controls for this model.
+	Thinking *HostModelCatalogThinking `json:"thinking,omitempty"`
+	// UserDefined reports whether the model came from user configuration.
+	UserDefined bool `json:"user_defined,omitempty"`
+	// Providers lists the provider keys currently serving this model in availability order.
+	Providers []string `json:"providers,omitempty"`
+}
+
 type HostRecentRequestEntry struct {
 	// Time is the recent request bucket label.
 	Time string `json:"time"`
@@ -1121,7 +1387,7 @@ type HostAuthFileEntry struct {
 	Unavailable bool `json:"unavailable,omitempty"`
 	// RuntimeOnly reports whether the credential has no backing auth file.
 	RuntimeOnly bool `json:"runtime_only,omitempty"`
-	// Source reports whether the credential came from file or memory.
+	// Source reports whether the credential came from file, config, or memory.
 	Source string `json:"source,omitempty"`
 	// Path is the backing auth file path when available.
 	Path string `json:"path,omitempty"`
@@ -1145,6 +1411,8 @@ type HostAuthFileEntry struct {
 	AccountType string `json:"account_type,omitempty"`
 	// Account is the credential account identifier when available.
 	Account string `json:"account,omitempty"`
+	// AccountID is the optional operator-configured logical account identifier for configured API keys.
+	AccountID string `json:"account_id,omitempty"`
 	// Priority is the credential routing priority when available.
 	Priority int `json:"priority,omitempty"`
 	// Note is the credential note when available.
@@ -1746,10 +2014,14 @@ type ResponseInterceptRequest struct {
 	Stream          bool
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
+	// OriginalRequest contains the raw client request body, or nil on model-list responses
+	// or when the plugin opts out via response_interceptor_omit_request_bodies on schema v13+.
 	OriginalRequest []byte
-	RequestBody     []byte
-	Body            []byte
-	StatusCode      int
+	// RequestBody contains the provider/executed request payload, or nil on model-list responses
+	// or when the plugin opts out via response_interceptor_omit_request_bodies on schema v13+.
+	RequestBody []byte
+	Body        []byte
+	StatusCode  int
 	// Metadata is a best-effort cloned context snapshot. Treat it as read-only, JSON-like,
 	// and an open map: plugins must ignore keys they do not recognize, and the host may add
 	// keys in any release without a schema bump.
@@ -1775,7 +2047,9 @@ type StreamChunkInterceptRequest struct {
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
 	// OriginalRequest contains the raw client request body.
-	// Always populated on header-init (ChunkIndex == StreamChunkHeaderInitIndex), as a fresh clone.
+	// On header-init (ChunkIndex == StreamChunkHeaderInitIndex):
+	//   - schema_version >= 13 with stream_chunk_omit_request_bodies_on_header_init: omitted (nil)
+	//   - otherwise: populated as a fresh clone
 	// On payload chunks (ChunkIndex >= 0):
 	//   - schema_version >= 3: omitted (nil); cache from header-init or request intercept hooks
 	//   - schema_version < 3: populated as a fresh clone each call (legacy compatibility)
@@ -1823,6 +2097,7 @@ type WebSocketResponseEvent struct {
 	AuthID         string
 	AuthLabel      string
 	AuthType       string
+	AccountID      string
 	EventType      string
 	Payload        []byte
 	Metadata       map[string]any
@@ -2053,6 +2328,8 @@ type UsageRecord struct {
 	AuthID string
 	// AuthIndex identifies the credential index when applicable.
 	AuthIndex string
+	// AccountID identifies the optional operator-configured logical account for configured API keys.
+	AccountID string
 	// AuthType identifies the credential type.
 	AuthType string
 	// Source identifies the request source or integration.

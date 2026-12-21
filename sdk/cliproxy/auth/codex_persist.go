@@ -33,6 +33,38 @@ func IsCodexAuthRecord(auth *Auth) bool {
 // read-before-write merging, and scoped refresh patches when present.
 // It returns handled=false when auth is not a Codex credential record.
 func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, error) {
+	handled, err := StageCodexAuthFile(ctx, path, auth)
+	if handled && err == nil {
+		auth.CommitCodexRefresh()
+	}
+	return handled, err
+}
+
+// CommitCodexRefresh releases the saved snapshot and acknowledges the rotation
+// to other clones only if the authoritative store accepted those credentials.
+func (a *Auth) CommitCodexRefresh() {
+	if a == nil || a.CodexRefreshPatch == nil {
+		return
+	}
+	a.CodexRefreshPatch.RecordPersistence(a.Metadata)
+	a.CodexRefreshPatch = nil
+	a.Storage = nil
+}
+
+func decodeCodexAuthFile(data []byte) (map[string]any, error) {
+	var metadata map[string]any
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return nil, fmt.Errorf("auth filestore: invalid Codex credential JSON: %w", err)
+	}
+	if metadata == nil {
+		return nil, fmt.Errorf("auth filestore: expected a Codex credential JSON object")
+	}
+	return metadata, nil
+}
+
+// StageCodexAuthFile writes a local mirror without acknowledging a pending
+// rotation. Remote stores must call CommitCodexRefresh after committing it.
+func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, error) {
 	if !IsCodexAuthRecord(auth) {
 		return false, nil
 	}
@@ -56,9 +88,9 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 				}
 				return fmt.Errorf("auth filestore: read refresh source failed: %w", errRead)
 			}
-			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || diskMap == nil {
-				return fmt.Errorf("auth filestore: invalid refresh source JSON")
+			diskMap, errDecode := decodeCodexAuthFile(existing)
+			if errDecode != nil {
+				return errDecode
 			}
 			merged := auth.CodexRefreshPatch.Apply(diskMap)
 			NormalizeCredentialMetadata(merged)
@@ -71,8 +103,6 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		if errRefresh != nil {
 			return true, errRefresh
 		}
-		auth.CodexRefreshPatch = nil
-		auth.Storage = nil
 		if disabled, ok := auth.Metadata["disabled"].(bool); ok {
 			auth.Disabled = disabled
 		}
@@ -94,32 +124,39 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		if errSave := auth.Storage.SaveTokenToFile(path); errSave != nil {
 			return true, errSave
 		}
-		if persistedBytes, errReadPersisted := os.ReadFile(path); errReadPersisted == nil && len(persistedBytes) > 0 {
-			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(persistedBytes, &diskMap); errUnmarshal == nil && len(diskMap) > 0 {
-				auth.Metadata = codex.MergeCodexCredentialsFromDisk(diskMap, auth.Metadata)
-				NormalizeCredentialMetadata(auth.Metadata)
-			}
+		persistedBytes, errRead := os.ReadFile(path)
+		if errRead != nil {
+			return true, fmt.Errorf("auth filestore: read saved Codex credentials: %w", errRead)
 		}
+		diskMap, errDecode := decodeCodexAuthFile(persistedBytes)
+		if errDecode != nil {
+			return true, errDecode
+		}
+		auth.Metadata = codex.MergeCodexCredentialsFromDisk(diskMap, auth.Metadata)
+		NormalizeCredentialMetadata(auth.Metadata)
 		return true, nil
 
 	case auth.Metadata != nil:
 		auth.Metadata["disabled"] = auth.Disabled
 		errLock := codex.WithFileLock(path, func() error {
 			existing, errRead := os.ReadFile(path)
-			if errRead == nil && len(existing) > 0 {
-				var diskMap map[string]any
-				if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal == nil && len(diskMap) > 0 {
-					if !HasAuthCreationIntent(ctx) {
-						auth.Metadata = codex.MergeCodexCredentialsFromDisk(diskMap, auth.Metadata)
-					}
-					auth.Metadata["disabled"] = auth.Disabled
-					NormalizeCredentialMetadata(auth.Metadata)
-					if raw, errMarshal := json.Marshal(auth.Metadata); errMarshal == nil && string(existing) == string(raw) {
-						return nil
-					}
+			if errRead == nil {
+				diskMap, errDecode := decodeCodexAuthFile(existing)
+				if errDecode != nil {
+					return errDecode
 				}
-			} else if errRead != nil && !os.IsNotExist(errRead) {
+				if !HasAuthCreationIntent(ctx) {
+					auth.Metadata = codex.MergeCodexCredentialsFromDisk(diskMap, auth.Metadata)
+				}
+				NormalizeCredentialMetadata(auth.Metadata)
+				raw, errMarshal := json.Marshal(auth.Metadata)
+				if errMarshal != nil {
+					return fmt.Errorf("auth filestore: encode Codex credentials: %w", errMarshal)
+				}
+				if string(existing) == string(raw) {
+					return nil
+				}
+			} else if !os.IsNotExist(errRead) {
 				return fmt.Errorf("auth filestore: read existing failed: %w", errRead)
 			}
 			return codex.WriteJSONFileAtomic(path, auth.Metadata)
