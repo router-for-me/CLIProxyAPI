@@ -100,17 +100,6 @@ PackyCode provides special discounts for our software users: register using <a h
 <td>kedaya.ai is a stable and efficient AI model API relay service provider, covering leading models including Claude, GPT, Gemini, Grok, Antigravity, and DeepSeek. It supports native OpenAI (including Responses), Anthropic, and Gemini protocols, enabling seamless integration with clients such as CLIProxyAPI, Claude Code, Codex, Gemini CLI, and Grok CLI. OpenAI and Grok model prices can be as low as 0.1% of official rates! <a href="https://kedaya.ai/register?aff=824X8RAHCYXM">Exclusive registration link</a>.</td>
 </tr>
 <tr>
-  <td width="180"><a href="https://apipdx.com"><img src="./assets/paidaxing.gif" alt="Paidaxing" width="150"></a></td>
-  <td>
-    🎁 <b>[5 free credits on sign-up!]</b> Promo code <code>CLIPROXYAPI</code> — enter it and it lands instantly, no ticket required!<br>
-    🚀 <b>One-stop AI gateway:</b> Claude, GPT, Gemini, DeepSeek, KIMI, GLM and other mainstream models all in one place — one key gets you the whole lineup.<br>
-    💰 <b>Cheap:</b> GPT as low as <b>0.06折</b> (0.6% of list price), DeepSeek / KIMI / GLM as low as <b>4折</b> (40% of list price) — the more you run, the more you save; heavy daily calls won't hurt a bit.<br>
-    🛡️ <b>Stable:</b> High-availability lines stay online around the clock, compatible with Claude Code, Codex and other common clients — it won't drop when it matters.<br><br>
-    👉 Paidaxing VIP portal: <a href="https://apipdx.com">https://apipdx.com</a><br>
-    💬 Promo code: <code>CLIPROXYAPI</code> (enter it at sign-up and 5 credits are added directly)
-  </td>
-</tr>
-<tr>
 <td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
 <td><strong>10dian-API</strong><br>One key to call on AI from around the world!<br>10dian-API brings leading AI models and protocols together in one API that works with popular clients. Independent developers, AI enthusiasts, and teams get the same access, including stable connections for high volumes of concurrent requests. Prices are low, billing multipliers are public, and you get the model you choose without substitutions. The service accepts multiple top-up methods and can also pay for popular AI subscriptions on your behalf.<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">Sign up</a></td>
 </tr>
