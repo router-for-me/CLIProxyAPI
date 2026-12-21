@@ -28,6 +28,119 @@ func parseSSEEvent(t *testing.T, chunk []byte) (string, ojson.Result) {
 	return event, ojson.Parse(dataLine)
 }
 
+func TestVertexStreamFunctionCallArgumentsResponse(t *testing.T) {
+	var param any
+	var deltas strings.Builder
+	var done, item, output string
+	parts := []string{
+		`{"thoughtSignature":"` + testResponsesGeminiThoughtSignature + `","functionCall":{"name":"reply","id":"reply_1","willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"下雨","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":"天","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[0]","stringValue":""}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.paragraphs[]"}]}}`,
+		`{"text":""}`,
+	}
+	for i, part := range parts {
+		finish := ""
+		if i == len(parts)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[` + part + `]}` + finish + `}]}`
+		before := deltas.Len()
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			switch event {
+			case "response.function_call_arguments.delta":
+				deltas.WriteString(data.Get("delta").String())
+			case "response.function_call_arguments.done":
+				if i != 4 || done != "" {
+					t.Fatalf("unexpected done at frame %d", i)
+				}
+				done = data.Get("arguments").String()
+			case "response.output_item.done":
+				if data.Get("item.type").String() == "function_call" {
+					item = data.Get("item.arguments").String()
+				}
+			case "response.completed":
+				output = data.Get("response.output").Raw
+			}
+		}
+		if (i == 1 || i == 2) && deltas.Len() == before {
+			t.Fatalf("missing incremental text at frame %d", i)
+		}
+	}
+	// As in the executor, flush the stream when STOP carries no usage metadata.
+	for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte("[DONE]"), &param) {
+		if event, data := parseSSEEvent(t, chunk); event == "response.completed" {
+			output = data.Get("response.output").Raw
+		}
+	}
+	const want = `{"paragraphs":["下雨天"]}`
+	if deltas.String() != want || done != want || item != want || output == "" {
+		t.Fatalf("deltas=%s done=%s item=%s output=%s", deltas.String(), done, item, output)
+	}
+	replay := ojson.NewDocString(`{"input":[]}`)
+	_ = replay.SetRaw("input", output)
+	translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-3.1-pro-preview", replay.Bytes(), false)
+	if !strings.Contains(string(translated), testResponsesGeminiThoughtSignature) {
+		t.Fatalf("missing first-frame signature: %s", translated)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallelParts(t *testing.T) {
+	frames := []string{
+		`{"partIndex":7,"functionCall":{"name":"reply","id":"a","willContinue":true}},{"partIndex":9,"functionCall":{"name":"reply","id":"b","willContinue":true}}`,
+		`{"partIndex":9,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"B","willContinue":true}],"willContinue":true}},{"partIndex":7,"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"A","willContinue":true}],"willContinue":true}}`,
+		`{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"1"}],"willContinue":true}},{"functionCall":{"partialArgs":[{"jsonPath":"$.x","stringValue":"2"}],"willContinue":true}}`,
+		`{"functionCall":{}},{"functionCall":{}}`,
+	}
+	var param any
+	got := map[string]string{}
+	for _, parts := range frames {
+		line := `data: {"candidates":[{"content":{"parts":[` + parts + `]}}]}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			if event, data := parseSSEEvent(t, chunk); event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+		}
+	}
+	if len(got) != 2 || got["a"] != `{"x":"A1"}` || got["b"] != `{"x":"B2"}` {
+		t.Fatalf("mixed parallel arguments: %v", got)
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsParallel(t *testing.T) {
+	var param any
+	var completed bool
+	calls := []string{
+		`{"name":"reply","id":"a","willContinue":true}`,
+		`{"name":"reply","id":"b","willContinue":true}`,
+		`{"id":"b","partialArgs":[{"jsonPath":"$.text","stringValue":"B","willContinue":true}],"willContinue":true}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"A"}]}`,
+		`{"partialArgs":[{"jsonPath":"$.text","stringValue":"2"}]}`,
+	}
+	got := map[string]string{}
+	for i, fc := range calls {
+		finish := ""
+		if i == len(calls)-1 {
+			finish = `,"finishReason":"STOP"`
+		}
+		line := `data: {"candidates":[{"content":{"parts":[{"functionCall":` + fc + `}]}` + finish + `}],"usageMetadata":{"totalTokenCount":10}}`
+		for _, chunk := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-3.1-pro-preview", nil, nil, []byte(line), &param) {
+			event, data := parseSSEEvent(t, chunk)
+			if event == "response.output_item.done" {
+				got[data.Get("item.call_id").String()] = data.Get("item.arguments").String()
+			}
+			if event == "response.completed" {
+				completed = true
+			}
+		}
+	}
+	if !completed || len(got) != 2 || got["a"] != `{"text":"A"}` || got["b"] != `{"text":"B2"}` {
+		t.Fatalf("completed=%v calls=%v", completed, got)
+	}
+}
+
 func TestConvertGeminiResponseToOpenAIResponses_VertexStreamingPartialArgs(t *testing.T) {
 	ctx := context.Background()
 	var param any

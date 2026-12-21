@@ -566,3 +566,25 @@ func TestNormalizeCodexToolSchemasDoc_StripsUniqueItems(t *testing.T) {
 		t.Fatalf("expected unchanged schema bytes to stay identical")
 	}
 }
+
+func TestNormalizeCodexToolIntegerTypesWithExtraUserAgents(t *testing.T) {
+	payload := []byte(`{"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"yield_time_ms":{"type":"number"}}}}]}`)
+	orcaHeaders := http.Header{"User-Agent": []string{"orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)"}}
+
+	if IsCodexUserAgent(orcaHeaders) {
+		t.Fatal("orca_desktop should not match without configured extra user-agents")
+	}
+	if got := ojson.GetBytesNoCopy(NormalizeCodexToolIntegerTypes(payload, orcaHeaders), "tools.0.parameters.properties.yield_time_ms.type").String(); got != "number" {
+		t.Fatalf("without extra user-agents type = %q, want number", got)
+	}
+	if !IsCodexUserAgent(orcaHeaders, "orca_desktop") {
+		t.Fatal("orca_desktop should match when configured in extra user-agents")
+	}
+	if got := ojson.GetBytesNoCopy(NormalizeCodexToolIntegerTypes(payload, orcaHeaders, "orca_desktop"), "tools.0.parameters.properties.yield_time_ms.type").String(); got != "integer" {
+		t.Fatalf("with extra user-agents type = %q, want integer", got)
+	}
+	codexHeaders := http.Header{"User-Agent": []string{"codex-tui/0.154.0"}}
+	if !IsCodexUserAgent(codexHeaders, "orca_desktop") {
+		t.Fatal("built-in codex UA must remain supported when extra user-agents are configured")
+	}
+}

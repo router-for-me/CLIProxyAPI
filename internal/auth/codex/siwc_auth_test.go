@@ -15,7 +15,6 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
-	"golang.org/x/sync/singleflight"
 )
 
 func TestGenerateSIWCAuthURL(t *testing.T) {
@@ -119,7 +118,7 @@ func TestParseOAuthCallbackClientID(t *testing.T) {
 }
 
 func TestExchangeAndRefreshSIWCTokens(t *testing.T) {
-	siwcRefreshGroup = singleflight.Group{}
+	siwcRefreshGroup.Clear()
 	var lastForm url.Values
 	var responseBody map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

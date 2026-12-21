@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -346,5 +347,149 @@ func TestApplyAntigravityRequestThinkingDoc_PreservesThinkingConfigFlags(t *test
 				t.Fatalf("enableThinking = %q (type=%v), want %v; body=%s", enableThinking.Raw, enableThinking.Type, tc.wantEnable, doc.String())
 			}
 		})
+	}
+}
+
+func TestAntigravityRequestModelTranslationModelInfoExplicitVetoPrecedence(t *testing.T) {
+	disabled := false
+	enabled := true
+	homeDisabled := &registry.ModelInfo{
+		ID:                 "gemini-4-neon-high",
+		ContextLength:      1048576,
+		SupportsWebSearch:  false,
+		NativeCapabilities: &registry.NativeCapabilities{WebSearch: &disabled},
+	}
+	homeEnabled := &registry.ModelInfo{
+		ID:                 "gemini-4-neon-high",
+		ContextLength:      1048576,
+		SupportsWebSearch:  true,
+		NativeCapabilities: &registry.NativeCapabilities{WebSearch: &enabled},
+	}
+
+	// Snapshot true + Home explicit false on same direct target -> Home veto wins.
+	snapTrue := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         true,
+			WebSearchExplicit: true,
+		},
+	}
+	reqHomeVeto := cliproxyexecutor.Request{
+		Model:    "gemini-4-neon-high",
+		Metadata: map[string]any{"cliproxy.resolved_home_model_info": homeDisabled},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapTrue.TranslationModelInfo(reqHomeVeto, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=true home=false -> %+v, want explicit false veto", format, info)
+		}
+		if format != sdktranslator.FormatClaude && info.ContextLength != 1048576 {
+			t.Fatalf("format=%s lost preserved ModelInfo fields: %+v", format, info)
+		}
+	}
+
+	// Snapshot explicit false + Home true on same direct target -> Snapshot veto wins.
+	snapFalse := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         false,
+			WebSearchExplicit: true,
+		},
+	}
+	reqHomeEnabled := cliproxyexecutor.Request{
+		Model:    "gemini-4-neon-high",
+		Metadata: map[string]any{"cliproxy.resolved_home_model_info": homeEnabled},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapFalse.TranslationModelInfo(reqHomeEnabled, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=false home=true -> %+v, want explicit false veto", format, info)
+		}
+	}
+	// Snapshot absent (WebSearchExplicit=false) + Home explicit false on same direct target -> Home veto wins.
+	snapAbsent := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                "gemini-4-neon-high",
+			WebSearch:         false,
+			WebSearchExplicit: false,
+		},
+	}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse, sdktranslator.FormatClaude} {
+		info := snapAbsent.TranslationModelInfo(reqHomeVeto, "gemini-4-neon-high", format)
+		if info == nil || info.SupportsWebSearch || info.NativeCapabilities == nil || info.NativeCapabilities.WebSearch == nil || *info.NativeCapabilities.WebSearch {
+			t.Fatalf("format=%s snapshot=absent home=false -> %+v, want explicit false veto", format, info)
+		}
+	}
+	// Ensure Home ModelInfo was not mutated in place.
+	if !homeEnabled.SupportsWebSearch || !*homeEnabled.NativeCapabilities.WebSearch {
+		t.Fatal("ResolvedModelInfo was mutated in place")
+	}
+}
+
+func TestApplyAntigravityRequestThinkingDoc_BareGeminiTieredStaticValidationIssue9082(t *testing.T) {
+	model := AntigravityRequestModel{
+		AntigravityModelSelection: cliproxyauth.AntigravityModelSelection{
+			ID:                 "gemini-3.8-flash-tiered",
+			BareGeminiResolved: true,
+		},
+		Level: thinking.LevelXHigh,
+	}
+	payloadXHigh := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}`)
+	docXHigh := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}}`)
+	// Cross-protocol Gemini -> Antigravity clamps unsupported XHIGH to static max HIGH (does not pass XHIGH through).
+	reqXHigh := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadXHigh}
+	optsXHigh := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadXHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docXHigh, reqXHigh, optsXHigh, model); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(gemini->antigravity, XHIGH) error = %v", errApply)
+	}
+	if got := docXHigh.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("clamped thinkingLevel = %q, want HIGH; body=%s", got, docXHigh.String())
+	}
+
+	// Same-protocol Antigravity -> Antigravity rejects unsupported XHIGH against static [low, medium, high].
+	payloadSameProto := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}}}`)
+	docSameProto := ojson.NewDoc(payloadSameProto)
+	reqSameProto := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadSameProto}
+	optsSameProto := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, OriginalRequest: payloadSameProto}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSameProto, reqSameProto, optsSameProto, model); errApply == nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(antigravity->antigravity, XHIGH) = nil, want validation error; body=%s", docSameProto.String())
+	}
+
+	modelHigh := model
+	modelHigh.Level = thinking.LevelHigh
+	payloadHigh := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+	docHigh := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}`)
+	reqHigh := cliproxyexecutor.Request{Model: "gemini-3.8-flash", Payload: payloadHigh}
+	optsHigh := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docHigh, reqHigh, optsHigh, modelHigh); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(gemini-3.8-flash-tiered, HIGH) error = %v", errApply)
+	}
+	if got := docHigh.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("thinkingLevel = %q, want HIGH; body=%s", got, docHigh.String())
+	}
+
+	// Suffix-only on bare model (no thinkingConfig in body) preserves suffix level.
+	payloadNoBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	docSuffixOnly := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+	reqSuffixOnly := cliproxyexecutor.Request{Model: "gemini-3.8-flash(high)", Payload: payloadNoBody}
+	optsSuffixOnly := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadNoBody}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSuffixOnly, reqSuffixOnly, optsSuffixOnly, modelHigh); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(suffix-only high) error = %v", errApply)
+	}
+	if got := docSuffixOnly.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "HIGH" {
+		t.Fatalf("suffix-only thinkingLevel = %q, want HIGH; body=%s", got, docSuffixOnly.String())
+	}
+
+	// Suffix overrides conflicting body thinkingLevel (suffix=low beats body=HIGH).
+	modelLow := model
+	modelLow.Level = thinking.LevelLow
+	docSuffixWins := ojson.NewDocString(`{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}`)
+	reqSuffixWins := cliproxyexecutor.Request{Model: "gemini-3.8-flash(low)", Payload: payloadHigh}
+	optsSuffixWins := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, OriginalRequest: payloadHigh}
+	if errApply := ApplyAntigravityRequestThinkingDoc(docSuffixWins, reqSuffixWins, optsSuffixWins, modelLow); errApply != nil {
+		t.Fatalf("ApplyAntigravityRequestThinkingDoc(suffix low vs body HIGH) error = %v", errApply)
+	}
+	if got := docSuffixWins.Get("request.generationConfig.thinkingConfig.thinkingLevel").String(); got != "LOW" {
+		t.Fatalf("suffix-override thinkingLevel = %q, want LOW; body=%s", got, docSuffixWins.String())
 	}
 }

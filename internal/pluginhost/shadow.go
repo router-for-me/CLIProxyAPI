@@ -50,7 +50,7 @@ var (
 )
 
 func shadowCopyPlugin(file pluginFile) (string, error) {
-	path, release, errShadow := shadowCopyPluginInternal(file, false)
+	path, _, release, errShadow := shadowCopyPluginInternal(file, false)
 	if release != nil {
 		release()
 	}
@@ -58,44 +58,54 @@ func shadowCopyPlugin(file pluginFile) (string, error) {
 }
 
 func acquireShadowPluginLoad(file pluginFile) (string, func(), error) {
+	path, _, release, errShadow := acquireShadowPluginLoadWithDigest(file)
+	return path, release, errShadow
+}
+
+func acquireShadowPluginLoadWithDigest(file pluginFile) (string, string, func(), error) {
 	return shadowCopyPluginInternal(file, true)
 }
 
 func acquireShadowPluginFallbackLoad(file pluginFile, failedLoadPath string) (string, func(), error) {
+	path, _, release, errShadow := acquireShadowPluginFallbackLoadWithDigest(file, failedLoadPath)
+	return path, release, errShadow
+}
+
+func acquireShadowPluginFallbackLoadWithDigest(file pluginFile, failedLoadPath string) (string, string, func(), error) {
 	source := filepath.Clean(file.Path)
 	dir, errDir := shadowPluginFallbackDir(source)
 	if errDir != nil {
-		return "", nil, errDir
+		return "", "", nil, errDir
 	}
 	if failedLoadPath != "" && filepath.Clean(filepath.Dir(failedLoadPath)) == filepath.Clean(dir) {
-		return "", nil, fmt.Errorf("shadow plugin already in fallback directory")
+		return "", "", nil, fmt.Errorf("shadow plugin already in fallback directory")
 	}
 	size, digest, errHash := cachedOrHashPluginFile(source)
 	if errHash != nil {
-		return "", nil, errHash
+		return "", "", nil, errHash
 	}
 	cleanupShadowTempFilesOnce(dir)
 	return shadowCopyPluginToDirWithGuard(file, source, dir, size, digest, true)
 }
 
-func shadowCopyPluginInternal(file pluginFile, holdGuard bool) (string, func(), error) {
+func shadowCopyPluginInternal(file pluginFile, holdGuard bool) (string, string, func(), error) {
 	shadowPluginCleanupOnce.Do(func() {
 		removeStaleShadowPluginDirs(shadowPluginBaseDir(), os.Getpid())
 	})
 	source := filepath.Clean(file.Path)
 	size, digest, errHash := hashPluginFile(source)
 	if errHash != nil {
-		return "", nil, errHash
+		return "", "", nil, errHash
 	}
 	if localDir, errLocalDir := shadowPluginLocalDir(source); errLocalDir == nil {
 		cleanupShadowTempFilesOnce(localDir)
-		if target, release, errCopy := shadowCopyPluginToDirWithGuard(file, source, localDir, size, digest, holdGuard); errCopy == nil {
-			return target, release, nil
+		if target, loadedDigest, release, errCopy := shadowCopyPluginToDirWithGuard(file, source, localDir, size, digest, holdGuard); errCopy == nil {
+			return target, loadedDigest, release, nil
 		}
 	}
 	dir, errDir := shadowPluginFallbackDir(source)
 	if errDir != nil {
-		return "", nil, errDir
+		return "", "", nil, errDir
 	}
 	cleanupShadowTempFilesOnce(dir)
 	return shadowCopyPluginToDirWithGuard(file, source, dir, size, digest, holdGuard)
@@ -143,33 +153,34 @@ func shadowCopyPluginToDir(file pluginFile, dir string) (string, error) {
 	if errHash != nil {
 		return "", errHash
 	}
-	return shadowCopyPluginToDirWithDigest(file, dir, size, digest)
+	target, _, errCopy := shadowCopyPluginToDirWithDigest(file, dir, size, digest)
+	return target, errCopy
 }
 
-func shadowCopyPluginToDirWithGuard(file pluginFile, sourcePath string, dir string, size int64, digest string, holdGuard bool) (string, func(), error) {
+func shadowCopyPluginToDirWithGuard(file pluginFile, sourcePath string, dir string, size int64, digest string, holdGuard bool) (string, string, func(), error) {
 	releaseGuard := func() {}
 	if holdGuard {
 		sourceDir := filepath.Dir(filepath.Clean(sourcePath))
 		unlockCoord, errLock := acquireShadowCoordLock(sourceDir, dir, false, false)
 		if errLock != nil {
-			return "", nil, errLock
+			return "", "", nil, errLock
 		}
 		releaseGuard = unlockCoord
 	}
-	target, errCopy := shadowCopyPluginToDirWithDigest(file, dir, size, digest)
+	target, loadedDigest, errCopy := shadowCopyPluginToDirWithDigest(file, dir, size, digest)
 	if errCopy == nil && holdGuard {
 		if _, resident := residentShadowPaths.LoadOrStore(target, struct{}{}); resident {
 			// Native Go images stay mapped after shutdown. Loading the same path
 			// would reuse the shut-down instance and its package globals.
 			file.ID = fmt.Sprintf("%s-reload-%d-%d", file.ID, os.Getpid(), shadowLoadSequence.Add(1))
-			target, errCopy = shadowCopyPluginToDirWithDigest(file, dir, size, digest)
+			target, loadedDigest, errCopy = shadowCopyPluginToDirWithDigest(file, dir, size, digest)
 		}
 	}
 	if errCopy != nil {
 		releaseGuard()
-		return "", nil, errCopy
+		return "", "", nil, errCopy
 	}
-	return target, releaseGuard, nil
+	return target, loadedDigest, releaseGuard, nil
 }
 
 func acquireShadowCoordLock(sourceDir string, fallbackDir string, exclusive bool, nonBlocking bool) (func(), error) {
@@ -202,17 +213,17 @@ func acquireShadowCoordLock(sourceDir string, fallbackDir string, exclusive bool
 	}, nil
 }
 
-func shadowCopyPluginToDirWithDigest(file pluginFile, dir string, size int64, digest string) (string, error) {
+func shadowCopyPluginToDirWithDigest(file pluginFile, dir string, size int64, digest string) (string, string, error) {
 	source := filepath.Clean(file.Path)
 	ext := filepath.Ext(source)
 	target := shadowPluginPath(dir, file.ID, digest, ext)
 	if shadowPluginMatches(target, size, digest) {
-		return target, nil
+		return target, digest, nil
 	}
 
 	tmp, errTemp := os.CreateTemp(dir, shadowPluginTempPattern(os.Getpid(), file.ID, ext))
 	if errTemp != nil {
-		return "", errTemp
+		return "", "", errTemp
 	}
 	tmpName := tmp.Name()
 	removeTemp := true
@@ -227,7 +238,7 @@ func shadowCopyPluginToDirWithDigest(file pluginFile, dir string, size int64, di
 		if errClose := tmp.Close(); errClose != nil {
 			log.WithError(errClose).Debug("pluginhost: failed to close temp shadow plugin file")
 		}
-		return "", errOpen
+		return "", "", errOpen
 	}
 	defer func() {
 		if errClose := in.Close(); errClose != nil {
@@ -240,18 +251,18 @@ func shadowCopyPluginToDirWithDigest(file pluginFile, dir string, size int64, di
 		if errClose := tmp.Close(); errClose != nil {
 			log.WithError(errClose).Debug("pluginhost: failed to close temp shadow plugin file")
 		}
-		return "", errCopy
+		return "", "", errCopy
 	}
 	if errClose := tmp.Close(); errClose != nil {
-		return "", errClose
+		return "", "", errClose
 	}
 	copiedDigest := hex.EncodeToString(hasher.Sum(nil))
 	target = shadowPluginPath(dir, file.ID, copiedDigest, ext)
 	if errPublish := publishShadowTempFile(tmpName, target, copiedSize, copiedDigest); errPublish != nil {
-		return "", errPublish
+		return "", "", errPublish
 	}
 	removeTemp = false
-	return target, nil
+	return target, copiedDigest, nil
 }
 
 func publishShadowTempFile(tmpName string, target string, size int64, digest string) error {

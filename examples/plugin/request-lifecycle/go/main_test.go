@@ -1,7 +1,8 @@
 package main
 
 import (
-	"encoding/json"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/internal/bridge"
 	"net/http"
 	"testing"
 
@@ -13,7 +14,7 @@ func TestConfigureRejectsLegacyHostSchema(t *testing.T) {
 	if errMarshal != nil {
 		t.Fatalf("marshal lifecycle request: %v", errMarshal)
 	}
-	if errConfigure := configure(raw); errConfigure == nil {
+	if errConfigure := configure(bridge.Request{Raw: raw}); errConfigure == nil {
 		t.Fatal("configure() error = nil for schema version 1")
 	}
 }
@@ -33,7 +34,7 @@ func TestConcurrencySlotReleasedByCompletion(t *testing.T) {
 	if errMarshal != nil {
 		t.Fatalf("marshal completion: %v", errMarshal)
 	}
-	completeRaw, errComplete := completeRequest(completionRaw)
+	completeRaw, errComplete := handleMethod("request.complete", completionRaw)
 	if errComplete != nil {
 		t.Fatalf("completeRequest() error = %v", errComplete)
 	}
@@ -73,7 +74,7 @@ func interceptForTest(t *testing.T, req pluginapi.RequestInterceptRequest) plugi
 	if errMarshal != nil {
 		t.Fatalf("marshal request: %v", errMarshal)
 	}
-	rawEnvelope, errIntercept := interceptBeforeAuth(raw)
+	rawEnvelope, errIntercept := handleMethod("request.intercept_before", raw)
 	if errIntercept != nil {
 		t.Fatalf("interceptBeforeAuth() error = %v", errIntercept)
 	}

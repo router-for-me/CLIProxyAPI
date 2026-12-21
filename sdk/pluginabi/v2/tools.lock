@@ -1,0 +1,4 @@
+protoc 36.2
+protoc-gen-go v1.34.1
+protobuf-c 1.5.2 sha256:e2c86271873a79c92b58fef7ebf8de1aa0df4738347a8bd5d4e65a80a16d0d24
+prost-build 0.13.5

@@ -1129,6 +1129,106 @@ func TestCodexExecutorUseSIWCImageRequestsBypassSIWCAndUseDirectImagesEndpoint(t
 	}
 }
 
+func TestReviewOverlayNoGrantPreservesRejectedAccessToken(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusError,
+		Unavailable: true, RejectedAccessToken: "revoked",
+		LastError: &cliproxyauth.Error{Code: "unauthorized", HTTPStatus: 401},
+		Metadata:  map[string]any{"access_token": "revoked", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID)
+	current, _ := manager.GetByID(auth.ID)
+	if current.RejectedAccessToken != "revoked" || !current.Unavailable || current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatalf("no-op admitted rejected token: rejected=%q unavailable=%t renewed=%t err=%v", current.RejectedAccessToken, current.Unavailable, current.RenewalVerified, errRefresh)
+	}
+	if current.Status != cliproxyauth.StatusError || current.LastError == nil || current.LastError.Code != "unauthorized" || current.LastError.HTTPStatus != http.StatusUnauthorized {
+		t.Fatal("no-op refresh cleared the original unauthorized failure")
+	}
+}
+
+func TestReviewNoOpRefreshPreservesExistingInferenceVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		legacy  bool
+		renewed bool
+	}{
+		{name: "no grant"},
+		{name: "legacy grant", legacy: true},
+		{name: "previous renewal", renewed: true},
+		{name: "legacy grant with previous renewal", legacy: true, renewed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(NewCodexExecutor(cfg))
+			verifiedAt := time.Now().UTC().Add(-time.Hour)
+			renewedAt := time.Time{}
+			if tc.renewed {
+				renewedAt = verifiedAt.Add(-time.Minute)
+			}
+			metadata := map[string]any{"access_token": "still-valid", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339)}
+			if tc.legacy {
+				metadata["refreshToken"] = "legacy"
+			}
+			auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+				ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+				InferenceVerified: true, LastInferenceVerifiedAt: verifiedAt, AdoptedAt: verifiedAt,
+				RenewalVerified: tc.renewed, LastRenewalVerifiedAt: renewedAt, Metadata: metadata,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+					t.Fatal(errRefresh)
+				}
+				got, _ := manager.GetByID(auth.ID)
+				if !got.InferenceVerified || !got.LastInferenceVerifiedAt.Equal(verifiedAt) || !got.AdoptedAt.Equal(verifiedAt) || got.AdoptedGrantHash != auth.AdoptedGrantHash {
+					t.Fatalf("no-op erased inference verification: verified=%t verifiedAt=%s adoptedAt=%s", got.InferenceVerified, got.LastInferenceVerifiedAt, got.AdoptedAt)
+				}
+				if got.RenewalVerified != tc.renewed || !got.LastRenewalVerifiedAt.Equal(renewedAt) {
+					t.Fatal("no-op changed existing renewal verification")
+				}
+				if got.Unavailable || got.Metadata["access_token"] != "still-valid" {
+					t.Fatal("no-op changed the valid access token or its availability")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexForceRefreshWithoutLocalOuterGrant(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+		Metadata: map[string]any{"access_token": "unchanged", "expired": time.Now().Add(30 * 24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	current, _ := manager.GetByID(auth.ID)
+	if current.Metadata["access_token"] != "unchanged" || current.RefreshError != nil || current.RefreshFailures != 0 || current.Unavailable {
+		t.Fatal("an explicit refresh without a usable outer grant must be a no-op")
+	}
+	if current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatal("a skipped refresh must not verify renewal")
+	}
+}
+
 func TestCodexExecutorRefreshHomeModeRefreshesSIWCWhenOnlySIWCDue(t *testing.T) {
 	idToken := makeTestCodexRefreshJWT("plus", "acc-home-1")
 	failSIWC := false
@@ -1836,4 +1936,84 @@ func TestCodexMockOAuthProxyPreservesBufferedClientHello(t *testing.T) {
 			t.Fatalf("executor.Refresh error = %v", errRefresh)
 		}
 	})
+}
+
+func TestCodexExecutorConfiguredExtraUserAgentsBypassSIWC(t *testing.T) {
+	var gotAuthHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"))
+	}))
+	defer upstream.Close()
+
+	auth := &cliproxyauth.Auth{
+		ID:       "codex-siwc-extra-ua-direct",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+			"use_siwc": "true",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-non-siwc-token",
+			"account_id":   "acct-non-siwc",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token":  "siwc-token-must-not-be-used",
+				"refresh_token": "siwc-refresh-token",
+				"client_id":     "oaiapp_direct",
+			},
+		},
+	}
+
+	cfg := &config.Config{
+		SDKConfig: config.SDKConfig{
+			Client: config.ClientConfig{
+				Codex: config.CodexClientConfig{
+					ExtraUserAgents: []string{"orca_desktop"},
+				},
+			},
+		},
+	}
+	executor := NewCodexExecutor(cfg)
+	reqPayload := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+
+	cases := []struct {
+		name     string
+		ua       string
+		wantAuth string
+	}{
+		{name: "configured orca_desktop uses outer token", ua: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "built-in codex_cli_rs uses outer token", ua: "codex_cli_rs/0.177.3", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "unrelated client uses SIWC token", ua: "curl/8.7.1", wantAuth: "Bearer siwc-token-must-not-be-used"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuthHeader = ""
+			_, errExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: reqPayload,
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      http.Header{"User-Agent": []string{tc.ua}},
+			})
+			if errExec != nil {
+				t.Fatalf("Execute(%q) error: %v", tc.ua, errExec)
+			}
+			if gotAuthHeader != tc.wantAuth {
+				t.Fatalf("Execute(%q) Authorization = %q, want %q", tc.ua, gotAuthHeader, tc.wantAuth)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/responses", nil)
+			req.Header.Set("User-Agent", tc.ua)
+			if errPrep := executor.PrepareRequest(req, auth); errPrep != nil {
+				t.Fatalf("PrepareRequest(%q) error: %v", tc.ua, errPrep)
+			}
+			if got := req.Header.Get("Authorization"); got != tc.wantAuth {
+				t.Fatalf("PrepareRequest(%q) Authorization = %q, want %q", tc.ua, got, tc.wantAuth)
+			}
+		})
+	}
 }
