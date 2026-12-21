@@ -1700,6 +1700,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 	}
+	// Upstream reset hints can be days away (weekly limits) and limits can be lifted
+	// early, so cap them; an expired cooldown re-tests the credential with real traffic.
+	if result.RetryAfter != nil && *result.RetryAfter > maxUpstreamRetryAfter {
+		capped := maxUpstreamRetryAfter
+		result.RetryAfter = &capped
+	}
 	modelKey := canonicalModelKey(result.Model)
 
 	var authSnapshot *Auth

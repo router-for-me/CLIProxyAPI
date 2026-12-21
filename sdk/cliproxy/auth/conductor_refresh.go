@@ -41,7 +41,10 @@ const (
 	quotaBackoffBase          = time.Second
 	quotaBackoffMax           = 30 * time.Minute
 	minQuotaCooldownFloor     = 10 * time.Second
-	transientErrorCooldown    = time.Minute
+	// maxUpstreamRetryAfter caps upstream reset hints so a limit lifted early is
+	// re-tested within this window instead of after a multi-day weekly reset.
+	maxUpstreamRetryAfter  = 2 * time.Hour
+	transientErrorCooldown = time.Minute
 )
 
 // StartAutoRefresh launches a background loop that evaluates auth freshness
