@@ -425,3 +425,59 @@ func TestWindowsPowerState_InteractiveWakeSettleDelayStillAppliesAfterActivity(t
 		t.Fatalf("interactive wake +15s checkReadiness() = %v, want nil", errReady)
 	}
 }
+
+func TestWindowsPowerState_S0DisplayOffWithRemoteSessionAllowsRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 21, 9, 38, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+	remoteActive := true
+	state.setRemoteSessionProbe(func() bool { return remoteActive })
+
+	// RDP-only host: the physical console display is reported off at startup and stays off.
+	state.handleDisplayState(windowsDisplayStateOff)
+	if err := state.checkReadiness("Claude"); err != nil {
+		t.Fatalf("S0 display off with active remote session checkReadiness() = %v, want nil", err)
+	}
+
+	// Once the remote session disconnects, display off is standby evidence again.
+	remoteActive = false
+	if err := state.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without remote session checkReadiness() = %v, want ErrRefreshDeferred", err)
+	}
+}
+
+func TestWindowsPowerState_RemoteSessionDoesNotBypassSuspendOrAutomaticWake(t *testing.T) {
+	now := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+	state.setRemoteSessionProbe(func() bool { return true })
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+	if err := state.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) || !strings.Contains(err.Error(), "system suspended") {
+		t.Fatalf("suspended checkReadiness() = %v, want system suspended deferral", err)
+	}
+
+	now = now.Add(time.Hour)
+	state.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+	if err := state.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) || !strings.Contains(err.Error(), "automatic wake") {
+		t.Fatalf("automatic wake checkReadiness() = %v, want automatic wake deferral", err)
+	}
+}
+
+func TestWindowsPowerState_RemoteSessionKeepsPostResumeSettleDelay(t *testing.T) {
+	now := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+	state.setRemoteSessionProbe(func() bool { return true })
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+	now = now.Add(time.Hour)
+	state.handleSuspendResume(windowsPBTAPMResumeSuspend)
+	if err := state.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) || !strings.Contains(err.Error(), "network settles") {
+		t.Fatalf("post-resume checkReadiness() = %v, want settle deferral", err)
+	}
+
+	now = now.Add(15 * time.Second)
+	if err := state.checkReadiness("Claude"); err != nil {
+		t.Fatalf("post-resume +15s checkReadiness() = %v, want nil", err)
+	}
+}

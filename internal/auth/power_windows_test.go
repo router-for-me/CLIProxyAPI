@@ -126,3 +126,33 @@ func TestWindowsPowerCallbacksActiveTrafficAllowsStandbyRefresh(t *testing.T) {
 		t.Fatalf("S0 display off Codex with Claude-only traffic = %v, want ErrRefreshDeferred", errCodex)
 	}
 }
+
+func TestHasActiveRemoteSessionIn(t *testing.T) {
+	const consoleID uint32 = 3
+	services := windows.WTS_SESSION_INFO{SessionID: 0, State: windows.WTSDisconnected}
+	console := windows.WTS_SESSION_INFO{SessionID: consoleID, State: windows.WTSConnected}
+	listener := windows.WTS_SESSION_INFO{SessionID: 65536, State: windows.WTSListen}
+	activeRDP := windows.WTS_SESSION_INFO{SessionID: 1, State: windows.WTSActive}
+	disconnectedRDP := windows.WTS_SESSION_INFO{SessionID: 1, State: windows.WTSDisconnected}
+	activeConsole := windows.WTS_SESSION_INFO{SessionID: consoleID, State: windows.WTSActive}
+	activeServices := windows.WTS_SESSION_INFO{SessionID: 0, State: windows.WTSActive}
+
+	tests := []struct {
+		name     string
+		sessions []windows.WTS_SESSION_INFO
+		want     bool
+	}{
+		{name: "rdp attached, console idle", sessions: []windows.WTS_SESSION_INFO{services, activeRDP, console, listener}, want: true},
+		{name: "rdp disconnected", sessions: []windows.WTS_SESSION_INFO{services, disconnectedRDP, console, listener}, want: false},
+		{name: "local console user only", sessions: []windows.WTS_SESSION_INFO{services, activeConsole, listener}, want: false},
+		{name: "services session ignored", sessions: []windows.WTS_SESSION_INFO{activeServices}, want: false},
+		{name: "no sessions", sessions: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasActiveRemoteSessionIn(tt.sessions, consoleID); got != tt.want {
+				t.Fatalf("hasActiveRemoteSessionIn() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

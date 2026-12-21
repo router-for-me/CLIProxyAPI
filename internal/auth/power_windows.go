@@ -108,9 +108,43 @@ func detectWindowsAoAc() bool {
 	return caps.AoAc != 0
 }
 
+// windowsServicesSessionID is session 0, which hosts services and is never interactive.
+const windowsServicesSessionID uint32 = 0
+
+// hasActiveRemoteSessionIn reports whether any session other than the services
+// session and the physical console session is in the WTSActive state, which means
+// an interactive remote session (for example RDP) is attached.
+func hasActiveRemoteSessionIn(sessions []windows.WTS_SESSION_INFO, consoleSessionID uint32) bool {
+	for _, session := range sessions {
+		if session.State != windows.WTSActive {
+			continue
+		}
+		if session.SessionID == windowsServicesSessionID || session.SessionID == consoleSessionID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func detectWindowsActiveRemoteSession() bool {
+	var sessions *windows.WTS_SESSION_INFO
+	var count uint32
+	if errEnum := windows.WTSEnumerateSessions(0, 0, 1, &sessions, &count); errEnum != nil {
+		log.Debugf("windows power monitor: WTSEnumerateSessions failed: %v", errEnum)
+		return false
+	}
+	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(sessions)))
+	if sessions == nil || count == 0 {
+		return false
+	}
+	return hasActiveRemoteSessionIn(unsafe.Slice(sessions, count), windows.WTSGetActiveConsoleSessionId())
+}
+
 func initWindowsPowerMonitor() {
 	windowsPowerMonitorOnce.Do(func() {
 		defaultWindowsPowerState.setAoAc(detectWindowsAoAc())
+		defaultWindowsPowerState.setRemoteSessionProbe(detectWindowsActiveRemoteSession)
 
 		if errFind := procPowerRegisterSuspendResumeNotification.Find(); errFind != nil {
 			log.Debugf("windows power monitor: PowerRegisterSuspendResumeNotification unavailable: %v", errFind)
@@ -189,6 +223,7 @@ func checkWindowsRefreshReadinessWithState(ctx context.Context, state *windowsPo
 
 // CheckWindowsRefreshReadiness verifies that Windows is not suspended, in an
 // unattended Modern Standby wake, or still within the post-resume settle window.
+// Console display off alone does not defer while an interactive remote session is active.
 func CheckWindowsRefreshReadiness(ctx context.Context, label string) error {
 	initWindowsPowerMonitor()
 	return checkWindowsRefreshReadinessWithState(ctx, defaultWindowsPowerState, label)

@@ -58,6 +58,10 @@ type windowsPowerState struct {
 	displayOnSinceSuspend bool
 	lastResumeAt          time.Time
 	lastActivities        map[string]windowsStandbyActivity
+	// remoteSessionActive reports whether an interactive remote session (for example
+	// RDP) is active. Windows does not enter Modern Standby while a remote session is
+	// active, so console display off is not standby evidence on remote-only hosts.
+	remoteSessionActive func() bool
 }
 
 func newWindowsPowerState(nowFunc func() time.Time, settleDelay time.Duration, aoAc bool) *windowsPowerState {
@@ -76,6 +80,22 @@ func (s *windowsPowerState) setAoAc(aoAc bool) {
 	s.mu.Lock()
 	s.aoAc = aoAc
 	s.mu.Unlock()
+}
+
+func (s *windowsPowerState) setRemoteSessionProbe(probe func() bool) {
+	s.mu.Lock()
+	s.remoteSessionActive = probe
+	s.mu.Unlock()
+}
+
+// isDisplayOffOnlyWithRemoteSessionLocked reports whether the only standby evidence
+// is the console display being off while an interactive remote session is active.
+// Suspend and unattended automatic wake evidence still defer refreshes.
+func (s *windowsPowerState) isDisplayOffOnlyWithRemoteSessionLocked() bool {
+	if s.suspended || s.automaticWake || s.remoteSessionActive == nil {
+		return false
+	}
+	return s.remoteSessionActive()
 }
 
 func (s *windowsPowerState) now() time.Time {
@@ -280,7 +300,7 @@ func (s *windowsPowerState) checkReadiness(label string) error {
 	now := s.now()
 	if s.isS0StandbyActiveLocked() {
 		gateSince := s.activeStandbyGateLocked(now)
-		if !s.hasRecentStandbyActivityLocked(label, now, gateSince) {
+		if !s.hasRecentStandbyActivityLocked(label, now, gateSince) && !s.isDisplayOffOnlyWithRemoteSessionLocked() {
 			if s.suspended {
 				return fmt.Errorf("%s renewal deferred until interactive Windows wake: system suspended: %w", label, ErrRefreshDeferred)
 			}
