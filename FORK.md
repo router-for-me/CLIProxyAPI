@@ -59,5 +59,6 @@ Code: `internal/api/management_panel_fork.go`, logo in `internal/api/assets/pane
 | --- | --- |
 | `internal/config/config_types.go` | Recognizes `quota-aware` for both startup and config validation |
 | `internal/cmd/check_config.go` | Lists `quota-aware` in the routing strategy diagnostic |
+| `internal/util/nocopy_invariant_test.go` | Records the private session hash buffer introduced in v8.1.35 until upstream records it |
 | `sdk/cliproxy/service_config.go` | Maps `routing.strategy: quota-aware` to `QuotaAwareSelector` |
 | `internal/api/server_management.go` | Serves the panel through `serveForkManagementPanel` instead of `c.File` |
