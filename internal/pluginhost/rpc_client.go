@@ -160,6 +160,8 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			ExecutorAuthProviders:         append([]string(nil), resp.Capabilities.ExecutorAuthProviders...),
 			ExecutorInputFormats:          append([]string(nil), resp.Capabilities.ExecutorInputFormats...),
 			ExecutorOutputFormats:         append([]string(nil), resp.Capabilities.ExecutorOutputFormats...),
+			ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: resp.Capabilities.Executor && resp.Capabilities.ExecutorAntigravityScrubbing,
+			ExecutorReportsAntigravityBusinessAttempt:                 resp.Capabilities.Executor && resp.Capabilities.ExecutorAntigravityBusinessAttempt,
 		},
 	}
 	if resp.Capabilities.ModelRegistrar {
