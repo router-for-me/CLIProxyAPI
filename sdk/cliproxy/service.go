@@ -193,6 +193,9 @@ type Service struct {
 	antigravityRemovedEpochs      map[string]antigravityRemovedEpochEntry
 	antigravitySnapshotsClosed    bool
 	antigravitySuppressionOwner   atomic.Uint64
+	// liveModels holds the models each OAuth credential's provider reported
+	// that the model catalog does not list, and the schedule of those reads.
+	liveModels liveModelState
 }
 
 // SetResultPolicy sets an execution result policy on the underlying core auth manager.
