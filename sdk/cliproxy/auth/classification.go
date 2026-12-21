@@ -21,6 +21,7 @@ const (
 	AttributeConfigIndex                 = "config_index"
 	AttributeConfiguredAccountID         = "configured_account_id"
 	AttributeHTTPToWebsockets            = "http_to_websockets"
+	AttributeInsecureTLS                 = "insecure"
 	AttributePath                        = "path"
 	AttributeRuntimeOnly                 = "runtime_only"
 	AttributeSource                      = "source"
@@ -32,6 +33,12 @@ const (
 // identifier for configured API keys.
 func (a *Auth) ConfiguredAccountID() string {
 	return authAttribute(a, AttributeConfiguredAccountID)
+}
+
+// InsecureTLS reports whether this credential opted out of upstream TLS
+// certificate verification.
+func (a *Auth) InsecureTLS() bool {
+	return strings.EqualFold(strings.TrimSpace(authAttribute(a, AttributeInsecureTLS)), "true")
 }
 
 // AuthKind returns the credential kind using explicit metadata first and legacy

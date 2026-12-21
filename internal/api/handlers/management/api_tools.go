@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -37,6 +38,7 @@ type apiCallRequest struct {
 	Method          string            `json:"method"`
 	URL             string            `json:"url"`
 	ProxyURL        string            `json:"proxy_url"`
+	Insecure        *bool             `json:"insecure"`
 	Header          map[string]string `json:"header"`
 	Data            string            `json:"data"`
 }
@@ -70,6 +72,8 @@ type apiCallResponse struct {
 //   - url (required): Absolute URL including scheme and host, e.g. "https://api.example.com/v1/ping".
 //   - proxy_url (optional): Proxy used for this request. Supports HTTP, HTTPS, SOCKS5, SOCKS5H,
 //     and "direct"/"none" to explicitly bypass proxies. When set, credential and global proxies are ignored.
+//   - insecure (optional): When true, skip TLS certificate verification for this request. When
+//     omitted, the selected credential's insecure setting is used.
 //   - header (optional): Request headers map.
 //     Supports magic variable "$TOKEN$" which is replaced using the selected credential:
 //     1) metadata.access_token
@@ -210,10 +214,14 @@ func (h *Handler) APICall(c *gin.Context) {
 		req.Host = hostOverride
 	}
 
+	insecure := auth.InsecureTLS()
+	if body.Insecure != nil {
+		insecure = *body.Insecure
+	}
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
-	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
+	httpClient.Transport = h.apiCallTransportWithInsecure(auth, requestProxyURL, insecure)
 
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -864,11 +872,25 @@ func (h *Handler) authByIndex(authIndex string) *coreauth.Auth {
 }
 
 func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) http.RoundTripper {
-	if proxyStr := strings.TrimSpace(requestProxyURL); proxyStr != "" {
-		if transport := buildProxyTransport(proxyStr); transport != nil {
+	return h.apiCallTransportWithInsecure(auth, requestProxyURL, auth.InsecureTLS())
+}
+
+func (h *Handler) apiCallTransportWithInsecure(auth *coreauth.Auth, requestProxyURL string, insecure bool) http.RoundTripper {
+	configure := func(transport http.RoundTripper) http.RoundTripper {
+		if !insecure {
 			return transport
 		}
-		return directAPICallTransport()
+		if httpTransport, ok := transport.(*http.Transport); ok && httpTransport != nil {
+			helps.ApplyInsecureTLS(httpTransport)
+			return httpTransport
+		}
+		return helps.WithInsecureTLS(transport)
+	}
+	if proxyStr := strings.TrimSpace(requestProxyURL); proxyStr != "" {
+		if transport := buildProxyTransport(proxyStr); transport != nil {
+			return configure(transport)
+		}
+		return configure(directAPICallTransport())
 	}
 
 	var proxyCandidates []string
@@ -890,11 +912,11 @@ func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) 
 
 	for _, proxyStr := range proxyCandidates {
 		if transport := buildProxyTransport(proxyStr); transport != nil {
-			return transport
+			return configure(transport)
 		}
 	}
 
-	return directAPICallTransport()
+	return configure(directAPICallTransport())
 }
 
 func directAPICallTransport() http.RoundTripper {

@@ -808,6 +808,9 @@ func (a *Auth) indexSeed() string {
 		if poolSeed := a.ProxyConnectionPool.seedKey(); poolSeed != "" {
 			seed += "\x00" + poolSeed
 		}
+		if a.InsecureTLS() {
+			seed += "\x00insecure"
+		}
 		return seed
 	}
 
