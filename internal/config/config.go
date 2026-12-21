@@ -157,6 +157,9 @@ type Config struct {
 	// Devin configures provider-wide Devin request behavior.
 	Devin DevinConfig `yaml:"devin" json:"devin"`
 
+	// GoogleUltra configures provider-wide Google AI Ultra OAuth credentials and client attribution.
+	GoogleUltra GoogleUltraConfig `yaml:"google-ultra" json:"google-ultra"`
+
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
@@ -175,11 +178,15 @@ type Config struct {
 	// XAI configures provider-wide xAI request behavior.
 	XAI XAIConfig `yaml:"xai" json:"xai"`
 
+	// Meta configures provider-wide Meta (Muse Code) request behavior.
+	Meta MetaConfig `yaml:"meta" json:"meta"`
+
 	// Codex configures provider-wide Codex request behavior.
 	Codex CodexConfig `yaml:"codex" json:"codex"`
 
-	// CodexHeaderDefaults configures fallback headers for Codex OAuth model requests.
-	// These are used only when the client does not send its own headers.
+	// CodexHeaderDefaults configures header values for Codex OAuth model requests.
+	// UserAgent overrides the built-in cloaking User-Agent while cloaking is enabled and takes
+	// precedence over client headers when disabled; BetaFeatures is a websocket fallback.
 	CodexHeaderDefaults CodexHeaderDefaults `yaml:"codex-header-defaults" json:"codex-header-defaults"`
 
 	// Claude configures provider-wide Claude request behavior.

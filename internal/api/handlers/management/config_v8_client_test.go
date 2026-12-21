@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -84,5 +85,49 @@ func TestConfigV8ClientMultiAgentMigration(t *testing.T) {
 				t.Fatal("delete did not restore default false or changed apply_patch")
 			}
 		})
+	}
+}
+
+func TestConfigV8ClientCodexExtraUserAgents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := "config-version: 8\nclient:\n  codex:\n    enable-apply-patch: true\n"
+	if errWrite := os.WriteFile(path, []byte(raw), 0600); errWrite != nil {
+		t.Fatalf("write: %v", errWrite)
+	}
+	cfg, errLoad := config.LoadConfig(path)
+	if errLoad != nil {
+		t.Fatalf("load: %v", errLoad)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	router := gin.New()
+	router.GET("/v8/management/config/*path", h.ConfigV8)
+	router.PUT("/v8/management/config/*path", h.ConfigV8)
+	router.DELETE("/v8/management/config/*path", h.ConfigV8)
+	request := func(method, url, body string, wantStatus int) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(method, url, strings.NewReader(body)))
+		if recorder.Code != wantStatus {
+			t.Fatalf("%s %s: status=%d body=%s", method, url, recorder.Code, recorder.Body.String())
+		}
+		return recorder.Body.String()
+	}
+
+	const endpoint = "/v8/management/config/client/codex/extra-user-agents"
+	request(http.MethodPut, endpoint, `"invalid"`, http.StatusUnprocessableEntity)
+	request(http.MethodPut, endpoint, `["orca_desktop","T3 Code/"]`, http.StatusOK)
+	if !slices.Equal(h.cfg.Client.Codex.ExtraUserAgents, []string{"orca_desktop", "T3 Code/"}) || !h.cfg.Client.Codex.EnableApplyPatch {
+		t.Fatalf("updated ExtraUserAgents = %#v, enable-apply-patch = %t", h.cfg.Client.Codex.ExtraUserAgents, h.cfg.Client.Codex.EnableApplyPatch)
+	}
+	if got := request(http.MethodGet, endpoint, "", http.StatusOK); got != `["orca_desktop","T3 Code/"]` {
+		t.Fatalf("GET extra-user-agents = %s", got)
+	}
+	loaded, errReload := config.LoadConfig(path)
+	if errReload != nil || !slices.Equal(loaded.Client.Codex.ExtraUserAgents, []string{"orca_desktop", "T3 Code/"}) {
+		t.Fatalf("reloaded ExtraUserAgents = %#v, err = %v", loaded.Client.Codex.ExtraUserAgents, errReload)
+	}
+	request(http.MethodDelete, endpoint, "", http.StatusOK)
+	if len(h.cfg.Client.Codex.ExtraUserAgents) != 0 || !h.cfg.Client.Codex.EnableApplyPatch {
+		t.Fatalf("after DELETE ExtraUserAgents = %#v, enable-apply-patch = %t", h.cfg.Client.Codex.ExtraUserAgents, h.cfg.Client.Codex.EnableApplyPatch)
 	}
 }

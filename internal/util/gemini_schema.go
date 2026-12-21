@@ -1932,6 +1932,47 @@ func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
 	return doc.String()
 }
 
+// NormalizeJSONSchemaNumericConstraintsDoc performs the same normalization as
+// NormalizeJSONSchemaNumericConstraints in place on doc at basePath (or root
+// when basePath is empty), avoiding intermediate serialization across stages.
+func NormalizeJSONSchemaNumericConstraintsDoc(doc *ojson.Doc, basePath string) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	node := schemaNodeAtPathDoc(doc, basePath)
+	if !node.IsObject() {
+		return false
+	}
+	raw := node.Raw
+	if !hasNumericSchemaConstraintKeyword(raw) && !hasNumericSchemaTypeCandidate(raw) && !strings.Contains(raw, `\u`) && !strings.Contains(raw, `\U`) {
+		return false
+	}
+	changed := false
+	walkJSONSchemaFields(node, basePath, func(key string, val ojson.Result, path string) {
+		switch key {
+		case "type":
+			if val.Type == ojson.Number {
+				if n, ok := parseSchemaNonNegativeInt(val.Raw); ok {
+					if typeName, okType := protoSchemaTypeName(n); okType {
+						if doc.Set(path, typeName) == nil {
+							changed = true
+						}
+					}
+				}
+			}
+		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+			if val.Type == ojson.String {
+				if n, ok := parseSchemaNonNegativeInt(val.String()); ok {
+					if doc.Set(path, n) == nil {
+						changed = true
+					}
+				}
+			}
+		}
+	})
+	return changed
+}
+
 func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string, doc **ojson.Doc) {
 	ensureDoc := func() *ojson.Doc {
 		if *doc == nil {

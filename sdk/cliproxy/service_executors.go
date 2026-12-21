@@ -88,7 +88,7 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 	}
 	if auth != nil && auth.AuthSourceKind() == coreauth.AuthSourceConfig && auth.Attributes != nil {
 		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[coreauth.AttributeConfigIndex])); errIndex == nil {
-			if entry, ok := c.byIndex[index]; ok && openAICompatMatchesAuth(entry.compatName, entry.baseURL, compatName, auth) {
+			if entry, ok := c.byIndex[index]; ok && coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
 				return entry, true
 			}
 		}
@@ -98,7 +98,7 @@ func (c *openAICompatibilityRegistrationCache) lookup(auth *coreauth.Auth, compa
 		return nil, false
 	}
 	if auth != nil && auth.Attributes != nil {
-		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !configBaseURLsEqual(entry.baseURL, attrBase) {
+		if attrBase := strings.TrimSpace(auth.Attributes["base_url"]); attrBase != "" && !coreauth.MatchesCatalogCompatibility(entry.compatName, entry.baseURL, compatName, auth) {
 			return nil, false
 		}
 	}
@@ -301,6 +301,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"claude",
 		constant.Gemini,
 		constant.GeminiInteractions,
+		constant.GoogleUltra,
 		"vertex",
 		"aistudio",
 		"antigravity",
@@ -388,6 +389,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewGeminiExecutor(cfg))
 	case constant.GeminiInteractions:
 		s.registerExecutor(executor.NewGeminiInteractionsExecutor(cfg))
+	case constant.GoogleUltra:
+		s.registerExecutor(executor.NewGoogleUltraExecutor(cfg))
 	case "vertex":
 		s.registerExecutor(executor.NewGeminiVertexExecutor(cfg))
 	case "aistudio":

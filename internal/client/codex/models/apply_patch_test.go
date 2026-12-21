@@ -198,3 +198,101 @@ func TestCodexCatalogApplyPatch_TemplateModelsRetainFreeformByDefault_Issue6286(
 		}
 	})
 }
+
+func TestCodexCatalogPiOpenAIGrammarToolsCapability(t *testing.T) {
+	modelRegistry := registry.GetGlobalRegistry()
+	clientID := "catalog-pi-grammar-tools-test"
+	codexClientID := "catalog-pi-grammar-tools-codex-test"
+	modelRegistry.RegisterClient(clientID, "custom-compat", []*registry.ModelInfo{
+		{ID: "catalog-grammar-alias", MetadataModelID: "gpt-5.5"},
+		{ID: "catalog-grammar-image", Type: registry.OpenAIImageModelType},
+	})
+	modelRegistry.RegisterClient(codexClientID, "codex", []*registry.ModelInfo{
+		{ID: "catalog-grammar-image-input", SupportedInputModalities: []string{"image"}},
+	})
+	t.Cleanup(func() {
+		modelRegistry.UnregisterClient(clientID)
+		modelRegistry.UnregisterClient(codexClientID)
+	})
+
+	allowAllApplyPatch := func(string) bool { return true }
+	pureCodex := func(string) []string { return []string{"codex"} }
+	baseOnlyCodex := func(id string) []string {
+		if id == "gpt-5.5" {
+			return []string{"codex"}
+		}
+		return nil
+	}
+	bridgedClaude := func(string) []string { return []string{"claude"} }
+	mixedProviders := func(string) []string { return []string{"codex", "claude"} }
+
+	for _, tc := range []struct {
+		name           string
+		model          map[string]any
+		providers      ProvidersForModelFunc
+		applyPatch     ApplyPatchCapabilityForModelFunc
+		wantApplyPatch any
+		wantGrammar    bool
+	}{
+		{"pure codex template default", map[string]any{"id": "gpt-5.5"}, pureCodex, nil, "freeform", true},
+		{"pure codex template bridged enabled", map[string]any{"id": "gpt-5.5"}, pureCodex, allowAllApplyPatch, "freeform", true},
+		{"pure codex hidden template", map[string]any{"id": "gpt-reserve"}, pureCodex, allowAllApplyPatch, "freeform", true},
+		{"pure codex exact prefixed template", map[string]any{"id": "team/gpt-5.5"}, pureCodex, allowAllApplyPatch, "freeform", true},
+		{"nil providers fails closed", map[string]any{"id": "gpt-5.5"}, nil, nil, "freeform", false},
+		{"missing exact prefixed route does not fall back to base", map[string]any{"id": "team/gpt-5.5"}, baseOnlyCodex, allowAllApplyPatch, "freeform", false},
+		{"empty input modalities intersection fails closed", map[string]any{"id": "gpt-5.5", "supportedInputModalities": []string{}}, pureCodex, allowAllApplyPatch, "freeform", false},
+		{"image-only output modalities fails closed", map[string]any{"id": "gpt-5.5", "supportedInputModalities": []string{"text"}, "supportedOutputModalities": []string{"image"}}, pureCodex, allowAllApplyPatch, "freeform", false},
+		{"bridged non-template with enable-apply-patch", map[string]any{"id": "claude-opus-5-5"}, bridgedClaude, allowAllApplyPatch, "freeform", false},
+		{"bridged non-template default", map[string]any{"id": "claude-opus-5-5"}, bridgedClaude, nil, nil, false},
+		{"bridged template alias with enable-apply-patch", map[string]any{"id": "catalog-grammar-alias"}, bridgedClaude, allowAllApplyPatch, "freeform", false},
+		{"bridged prefixed template with enable-apply-patch", map[string]any{"id": "team/gpt-5.5"}, bridgedClaude, allowAllApplyPatch, "freeform", false},
+		{"mixed codex and claude template with enable-apply-patch", map[string]any{"id": "gpt-5.5"}, mixedProviders, allowAllApplyPatch, "freeform", false},
+		{"mixed codex and claude template default", map[string]any{"id": "gpt-5.5"}, mixedProviders, nil, nil, false},
+		{"pure codex image model", map[string]any{"id": "gpt-image-2"}, pureCodex, allowAllApplyPatch, nil, false},
+		{"pure codex non-text modality model", map[string]any{"id": "catalog-grammar-image-input"}, pureCodex, allowAllApplyPatch, nil, false},
+		{"pure codex non-template model", map[string]any{"id": "custom-codex-slug"}, pureCodex, allowAllApplyPatch, "freeform", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := BuildResponseForClientWithToolCapabilities(
+				[]map[string]any{tc.model},
+				tc.providers,
+				nil,
+				tc.applyPatch,
+				nil,
+				false,
+				"pi",
+			)
+			entries := resp["models"].([]map[string]any)
+			if len(entries) != 1 {
+				t.Fatalf("models count = %d, want 1", len(entries))
+			}
+			entry := entries[0]
+			if got, present := entry["apply_patch_tool_type"]; !present || got != tc.wantApplyPatch {
+				t.Errorf("apply_patch_tool_type = %#v (present %t), want %#v", got, present, tc.wantApplyPatch)
+			}
+			gotGrammar, present := entry["supports_openai_grammar_tools"]
+			if !present || gotGrammar != tc.wantGrammar {
+				t.Errorf("supports_openai_grammar_tools = %#v (present %t), want %t", gotGrammar, present, tc.wantGrammar)
+			}
+		})
+	}
+
+	for _, version := range []string{"", "0.153.4", "cpa", "PI"} {
+		t.Run("omitted-for-"+version, func(t *testing.T) {
+			resp := BuildResponseForClientWithToolCapabilities(
+				[]map[string]any{{"id": "gpt-5.5"}, {"id": "claude-opus-5-5"}},
+				pureCodex,
+				nil,
+				allowAllApplyPatch,
+				nil,
+				false,
+				version,
+			)
+			for _, entry := range resp["models"].([]map[string]any) {
+				if val, exists := entry["supports_openai_grammar_tools"]; exists {
+					t.Errorf("version %q model %v leaked supports_openai_grammar_tools = %#v", version, entry["slug"], val)
+				}
+			}
+		})
+	}
+}
