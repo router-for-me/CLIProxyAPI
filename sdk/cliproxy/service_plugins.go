@@ -67,7 +67,7 @@ var modelRegistrationTaskPostRunHook func(authID string)
 // Parameters:
 //   - plugin: The usage plugin to register
 func (s *Service) RegisterUsagePlugin(plugin usage.Plugin) {
-	usage.RegisterPlugin(plugin)
+	s.usageMgr().Register(plugin)
 }
 
 func (s *Service) registerPluginAuthParser() {
@@ -132,7 +132,7 @@ func (s *Service) syncPluginRuntimeConfigForConfig(ctx context.Context, cfg *con
 	if s.accessManager != nil {
 		s.accessManager.SetProviders(sdkaccess.RegisteredProviders())
 	}
-	s.pluginHost.RegisterUsagePlugins()
+	s.pluginHost.RegisterUsagePluginsTo(s.usageMgr())
 	if cfg != nil && cfg.Plugins.Enabled && supportPluginHeaderValue() == "1" {
 		sdktranslator.SetPluginHooks(s.pluginHost)
 	} else {
