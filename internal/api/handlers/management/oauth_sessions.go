@@ -43,6 +43,7 @@ type oauthRecoveryTarget struct {
 	FileName         string
 	Path             string
 	Provider         string
+	Server           string
 	Email            string
 	AccountID        string
 	OrganizationID   string

@@ -26,6 +26,8 @@ type LoginOptions struct {
 	Prompt func(prompt string) (string, error)
 
 	ProxyURL string
+	// Server overrides the default OpenCode console server URL.
+	Server string
 }
 
 // DoCodexLogin triggers the Codex OAuth flow through the shared authentication manager.

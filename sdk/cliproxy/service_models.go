@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
@@ -181,6 +182,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			}
 			if authKind == "apikey" {
 				excluded = entry.ExcludedModels
+			}
+		}
+	case opencodeauth.ProviderID:
+		catalog := helps.ActiveOpenCodeCatalog(a, time.Now())
+		if catalog != nil {
+			for _, route := range catalog.Routes() {
+				models = append(models, route.ModelInfo())
 			}
 		}
 	case "copilot", "devin":

@@ -198,7 +198,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	if _, ok := providerSet[providerKey]; !ok {
 		return false
 	}
-	if (providerKey == "copilot" || providerKey == "devin") && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
+	if coreauth.UsesPublishedCredentialModels(providerKey) && h.AuthManager != nil && !h.AuthManager.HomeEnabled() {
 		source := h.AuthManager.ResolveExecutionModel(auth, resolvedModelName)
 		return source != "" && responsesWebsocketAuthAvailableForModel(auth, source, now)
 	}

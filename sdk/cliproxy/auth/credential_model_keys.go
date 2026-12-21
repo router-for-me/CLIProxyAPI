@@ -13,10 +13,32 @@ func CredentialModelID(model string) string { return canonicalModelKey(model) }
 
 func UsesPublishedCredentialModels(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "copilot", "devin":
+	case "copilot", "devin", "opencode":
 		return true
 	}
 	return false
+}
+
+// PublishedModelPrefixes returns the published model namespaces owned by a provider.
+func PublishedModelPrefixes(provider string) []string {
+	normalized := strings.ToLower(strings.TrimSpace(provider))
+	if !UsesPublishedCredentialModels(normalized) {
+		return nil
+	}
+	if normalized == "opencode" {
+		return []string{"opencode/", "opencode-go/"}
+	}
+	return []string{normalized + "/"}
+}
+
+func matchPublishedModelPrefix(prefixes []string, model string) (string, bool) {
+	lower := strings.ToLower(model)
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 // PublishedModelCandidates returns the literal route first. Copilot only
@@ -53,35 +75,68 @@ func PublishedCredentialSource(source, metadata string, legacyCopilot bool) stri
 // and provider-qualified names. The host supplies its per-credential catalog.
 func PublishedFeedbackModel[T, R any](provider, model string, states map[string]*T, routes []*R, sourceFields func(*R) (string, string)) string {
 	model = canonicalModelKey(model)
-	if model == "" || !UsesPublishedCredentialModels(provider) {
+	prefixes := PublishedModelPrefixes(provider)
+	if model == "" || len(prefixes) == 0 {
 		return model
 	}
-	prefix := strings.ToLower(strings.TrimSpace(provider)) + "/"
-	if strings.HasPrefix(strings.ToLower(model), prefix) {
+	if _, qualified := matchPublishedModelPrefix(prefixes, model); qualified {
 		return model
 	}
+	multiPrefix := len(prefixes) > 1
+	var matched []string
+	addMatched := func(id string) {
+		if id == "" {
+			return
+		}
+		for _, existing := range matched {
+			if strings.EqualFold(existing, id) {
+				return
+			}
+		}
+		matched = append(matched, id)
+	}
+	isCopilot := strings.EqualFold(strings.TrimSpace(provider), "copilot")
 	for _, route := range routes {
 		if route == nil {
 			continue
 		}
 		source, metadata := sourceFields(route)
-		id := canonicalModelKey(PublishedCredentialSource(source, metadata, prefix == "copilot/"))
+		id := canonicalModelKey(PublishedCredentialSource(source, metadata, isCopilot))
 		if id == "" {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(id), prefix) && strings.EqualFold(id[len(prefix):], model) {
-			return id
+		if prefix, qualified := matchPublishedModelPrefix(prefixes, id); qualified {
+			if strings.EqualFold(id[len(prefix):], model) {
+				if !multiPrefix {
+					return id
+				}
+				addMatched(id)
+			}
+			if multiPrefix {
+				continue
+			}
 		}
 		if source != "" && sameCanonicalModelKey(metadata, model) {
-			return id
+			if !multiPrefix {
+				return id
+			}
+			addMatched(id)
 		}
 	}
-	return publishedFeedbackStateKey(prefix, model, states)
+	if len(matched) == 1 && !multiPrefix {
+		return matched[0]
+	}
+	if multiPrefix {
+		return model
+	}
+	return publishedFeedbackStateKey(prefixes, model, states)
 }
 
-func publishedFeedbackStateKey[T any](prefix, model string, states map[string]*T) string {
-	if qualified := StoredCredentialModelKey(states, prefix+model); states[qualified] != nil {
-		return qualified
+func publishedFeedbackStateKey[T any](prefixes []string, model string, states map[string]*T) string {
+	if len(prefixes) == 1 {
+		if qualified := StoredCredentialModelKey(states, prefixes[0]+model); states[qualified] != nil {
+			return qualified
+		}
 	}
 	return model
 }
@@ -97,11 +152,15 @@ func ResolveCredentialModelKeys[T any](provider, execution, route string, states
 	model := canonicalModelKey(execution)
 	key := StoredCredentialModelKey(states, model)
 	keys := CredentialModelKeys{Canonical: key, Current: key}
-	prefix := strings.ToLower(strings.TrimSpace(provider)) + "/"
-	if !UsesPublishedCredentialModels(provider) || !strings.HasPrefix(strings.ToLower(model), prefix) || len(model) <= len(prefix) {
+	prefixes := PublishedModelPrefixes(provider)
+	prefix, qualified := matchPublishedModelPrefix(prefixes, model)
+	if len(prefixes) == 0 || !qualified || len(model) <= len(prefix) {
 		if requested := canonicalModelKey(route); requested != "" && !sameCanonicalModelKey(requested, model) {
 			keys.RouteFallback = StoredCredentialModelKey(states, requested)
 		}
+		return keys
+	}
+	if len(prefixes) > 1 {
 		return keys
 	}
 	keys.Legacy = StoredCredentialModelKey(states, model[len(prefix):])

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -291,6 +292,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	m.authEpochs[auth.ID]++
 	if auth.RegistrationEpoch != 0 {
 		auth.CopilotCatalog = nil
+		auth.OpenCodeCatalog = nil
 	}
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	resetAuthExecutionSeqWatermarks(auth)
@@ -620,6 +622,17 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.CopilotCatalog = copilot.UnavailableCatalog
 		case auth.CopilotCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:
 			auth.CopilotCatalog = existing.CopilotCatalog
+		}
+	}
+	if existing.OpenCodeCatalog != nil || auth.OpenCodeCatalog != nil {
+		switch {
+		case existing.Provider != auth.Provider || auth.Disabled || auth.Status == StatusDisabled ||
+			authMetadataString(existing, "server") != authMetadataString(auth, "server") ||
+			authMetadataString(existing, "org_id") != authMetadataString(auth, "org_id") ||
+			authMetadataString(existing, "user_id") != authMetadataString(auth, "user_id"):
+			auth.OpenCodeCatalog = opencodeauth.UnavailableCatalog
+		case auth.OpenCodeCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:
+			auth.OpenCodeCatalog = existing.OpenCodeCatalog
 		}
 	}
 	if auth.Generation <= existing.Generation {
@@ -1365,6 +1378,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			updateAggregatedAvailability(auth, now)
 		}
 		auth.CopilotCatalog = nil
+		auth.OpenCodeCatalog = nil
 		knownRegistration := m.authEpochs[auth.ID] != 0
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]

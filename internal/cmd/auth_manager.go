@@ -19,6 +19,7 @@ func newAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewKimiAuthenticator(),
 		sdkAuth.NewKimiAIAuthenticator(),
 		sdkAuth.NewKimiAIDotAuthenticator(),
+		sdkAuth.NewOpenCodeAuthenticator(),
 		sdkAuth.NewXAIAuthenticator(),
 		sdkAuth.CopilotAuthenticator{},
 		sdkAuth.NewDevinAuthenticator(),

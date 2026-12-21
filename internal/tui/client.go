@@ -1056,6 +1056,7 @@ var oauthV8Provider = map[string]string{
 	"antigravity-auth-url":  "antigravity",
 	"kimi-auth-url":         "kimi",
 	"kimi-ai-auth-url":      "kimi-ai",
+	"opencode-auth-url":     "opencode",
 	"xai-auth-url":          "xai",
 	"devin-auth-url":        "devin",
 	"meta-auth-url":         "meta",

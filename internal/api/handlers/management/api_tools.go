@@ -13,10 +13,13 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -98,6 +101,15 @@ type apiCallResponse struct {
 //	  -H "Content-Type: application/json" \
 //	  -d '{"auth_index":"<AUTH_INDEX>","method":"POST","url":"https://api.example.com/v1/fetchAvailableModels","header":{"Authorization":"Bearer $TOKEN$","Content-Type":"application/json","User-Agent":"cliproxyapi"},"data":"{}"}'
 func (h *Handler) APICall(c *gin.Context) {
+	h.apiCallWithOptions(c, false)
+}
+
+// APICallV8 adds OpenCode request validation and no-redirect handling on the v8 route.
+func (h *Handler) APICallV8(c *gin.Context) {
+	h.apiCallWithOptions(c, true)
+}
+
+func (h *Handler) apiCallWithOptions(c *gin.Context, v8OpenCode bool) {
 	var body apiCallRequest
 	if errBindJSON := c.ShouldBindJSON(&body); errBindJSON != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errBindJSON, http.StatusBadRequest), gin.H{"error": "invalid body"})
@@ -138,17 +150,40 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 
 	isV8 := c.GetBool(ConfigV8ContextKey)
+	openCodeAuth := v8OpenCode && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), opencodeauth.ProviderID)
+	if openCodeAuth {
+		if errValidate := validateOpenCodeAPICall(auth, parsedURL, urlStr, reqHeaders, body.Data); errValidate != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errValidate.Error()})
+			return
+		}
+	}
+
 	var hostOverride string
 	var token string
 	var tokenResolved bool
 	var tokenErr error
+	var validationErr error
 
 	resolveToken := func() error {
 		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuthWithOptions(c.Request.Context(), auth, requestProxyURL, isV8)
+			if openCodeAuth {
+				var prepared *coreauth.Auth
+				token, prepared, tokenErr = h.resolveOpenCodeToken(c.Request.Context(), auth, requestProxyURL)
+				if tokenErr == nil && prepared != nil {
+					if errValidate := validateOpenCodeAPICall(prepared, parsedURL, urlStr, reqHeaders, body.Data); errValidate != nil {
+						token = ""
+						validationErr = errValidate
+					}
+				}
+			} else {
+				token, tokenErr = h.resolveTokenForAuthWithOptions(c.Request.Context(), auth, requestProxyURL, isV8)
+			}
 			tokenResolved = true
 		}
 		if token == "" {
+			if validationErr != nil {
+				return validationErr
+			}
 			if tokenErr != nil {
 				return errors.New("auth token refresh failed")
 			}
@@ -231,6 +266,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		}
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
+	if openCodeAuth {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -331,6 +369,166 @@ func (h *Handler) resolveTokenForAuthWithOptions(ctx context.Context, auth *core
 	}
 
 	return tokenValueForAuth(auth), nil
+}
+
+func validateOpenCodeAPICall(auth *coreauth.Auth, parsedURL *url.URL, rawURL string, reqHeaders map[string]string, data string) error {
+	if auth == nil || parsedURL == nil {
+		return errors.New("missing OpenCode credential or url")
+	}
+	if parsedURL.User != nil {
+		return errors.New("url must not contain user information")
+	}
+	server, errServer := sdkauth.ResolveOpenCodeServer(auth)
+	if errServer != nil {
+		return errors.New("credential server is invalid")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsedURL.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return errors.New("url must use http or https")
+	}
+	if parsedURL.Fragment != "" {
+		return errors.New("url must not contain a fragment")
+	}
+	if strings.Contains(rawURL, "$TOKEN$") {
+		return errors.New("$TOKEN$ is only allowed in the Authorization header")
+	}
+	serverURL, errParse := url.Parse(server)
+	if errParse != nil || serverURL == nil {
+		return errors.New("credential server is invalid")
+	}
+	targetPath := parsedURL.EscapedPath()
+	if !opencodeauth.AllowedAPICallPath(serverURL.Path, targetPath) {
+		return errors.New("url path is not allowed for OpenCode credentials")
+	}
+	usagePath := opencodeauth.IsUsageAPICallPath(targetPath)
+	originAllowed := opencodeauth.SameOrigin(rawURL, server)
+	if !originAllowed && usagePath {
+		if catalog := helps.ActiveOpenCodeCatalog(auth, time.Now()); catalog != nil {
+			for _, route := range catalog.Routes() {
+				if opencodeauth.SameOrigin(rawURL, route.BaseURL) {
+					originAllowed = true
+					break
+				}
+			}
+		}
+	}
+	if !originAllowed {
+		if usagePath {
+			return errors.New("url origin is not the credential server or an active catalog origin")
+		}
+		return errors.New("url origin must match the credential server")
+	}
+	var hostKeys int
+	var orgHeaderKey, orgHeaderValue string
+	var orgHeaderCount int
+	for key, value := range reqHeaders {
+		trimmedKey := strings.TrimSpace(key)
+		if strings.EqualFold(trimmedKey, "host") {
+			hostKeys++
+		}
+		isOrg := strings.EqualFold(trimmedKey, "x-opencode-org-id") || strings.EqualFold(trimmedKey, "x-org-id")
+		if isOrg {
+			orgHeaderCount++
+			orgHeaderKey = key
+			orgHeaderValue = strings.TrimSpace(value)
+		}
+		if strings.Contains(value, "$TOKEN$") && !strings.EqualFold(trimmedKey, "authorization") {
+			return errors.New("$TOKEN$ is only allowed in the Authorization header")
+		}
+	}
+	if hostKeys > 0 {
+		return errors.New("Host header override is not allowed for OpenCode credentials")
+	}
+	if strings.Contains(data, "$TOKEN$") {
+		return errors.New("$TOKEN$ is only allowed in the Authorization header")
+	}
+	if orgHeaderCount > 1 {
+		return errors.New("duplicate organization header variants are not allowed")
+	}
+	canonicalOrgHeader := "x-opencode-org-id"
+	if !usagePath {
+		canonicalOrgHeader = "x-org-id"
+	}
+	orgID := sdkauth.OpenCodeOrgID(auth)
+	if orgHeaderCount == 1 {
+		if orgID == "" || orgHeaderValue == "" || orgHeaderValue != orgID {
+			return errors.New("organization header does not match the credential organization")
+		}
+		if orgHeaderKey != canonicalOrgHeader {
+			delete(reqHeaders, orgHeaderKey)
+			reqHeaders[canonicalOrgHeader] = orgHeaderValue
+		}
+	} else if orgID != "" {
+		reqHeaders[canonicalOrgHeader] = orgID
+	}
+	return nil
+}
+
+type openCodeManagementPreparer struct {
+	executor *executor.OpenCodeExecutor
+	proxyURL string
+}
+
+func (p openCodeManagementPreparer) ShouldPrepareRequestAuth(auth *coreauth.Auth) bool {
+	return p.executor != nil && p.executor.ShouldPrepareRequestAuth(auth)
+}
+
+func (p openCodeManagementPreparer) PrepareRequestAuth(ctx context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	if p.executor == nil {
+		return auth, nil
+	}
+	proxyURL := auth.ProxyURL
+	if strings.TrimSpace(p.proxyURL) != "" {
+		auth.ProxyURL = p.proxyURL
+	}
+	updated, err := p.executor.PrepareRequestAuth(ctx, auth)
+	if updated != nil {
+		updated.ProxyURL = proxyURL
+	}
+	return updated, err
+}
+
+func (h *Handler) resolveOpenCodeToken(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, *coreauth.Auth, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if auth == nil {
+		return "", nil, nil
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey {
+		return tokenValueForAuth(auth), auth, nil
+	}
+	var cfg *config.Config
+	if h != nil {
+		cfg = h.cfg
+	}
+	preparer := openCodeManagementPreparer{executor: executor.NewOpenCodeExecutor(cfg), proxyURL: requestProxyURL}
+	if !preparer.ShouldPrepareRequestAuth(auth) {
+		if token := sdkauth.OpenCodeAccessToken(auth); token != "" {
+			return token, auth, nil
+		}
+		return tokenValueForAuth(auth), auth, nil
+	}
+	if h != nil && h.authManager != nil && strings.TrimSpace(auth.ID) != "" {
+		updated, errPrepare := h.authManager.PrepareRequestAuthAtVersion(ctx, preparer, auth, auth.RegistrationEpoch, auth.CredentialVersion)
+		if errPrepare != nil {
+			return "", nil, errPrepare
+		}
+		token := sdkauth.OpenCodeAccessToken(updated)
+		if token == "" {
+			return "", updated, fmt.Errorf("opencode oauth token refresh returned empty access_token")
+		}
+		return token, updated, nil
+	}
+	updated, errPrepare := preparer.PrepareRequestAuth(ctx, auth.Clone())
+	if errPrepare != nil {
+		return "", nil, errPrepare
+	}
+	token := sdkauth.OpenCodeAccessToken(updated)
+	if token == "" {
+		return "", updated, fmt.Errorf("opencode oauth token refresh returned empty access_token")
+	}
+	return token, updated, nil
 }
 
 func (h *Handler) resolveXAIToken(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
