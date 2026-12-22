@@ -742,16 +742,32 @@ func normalizeGoogleUltraInteractionsEventPayload(payload []byte) []byte {
 	if len(payload) == 0 || payload[0] != '{' {
 		return payload
 	}
-	if strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_type").String()) != "interaction.complete" &&
-		strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String()) != "interaction.complete" {
+	eventType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "event_type").String())
+	typeField := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
+	// Translators only recognize interaction.completed/finish as terminal events.
+	// Map the other terminal aliases onto interaction.completed so translated
+	// streams still emit a finish chunk instead of ending silently.
+	incomplete := eventType == "interaction.incomplete" || typeField == "interaction.incomplete"
+	rewriteEvent := eventType == "interaction.complete" || eventType == "interaction.done" || eventType == "interaction.incomplete"
+	rewriteType := typeField == "interaction.complete" || typeField == "interaction.done" || typeField == "interaction.incomplete"
+	if !rewriteEvent && !rewriteType {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	if strings.TrimSpace(doc.Get("event_type").String()) == "interaction.complete" {
+	if rewriteEvent {
 		_ = doc.Set("event_type", "interaction.completed")
 	}
-	if strings.TrimSpace(doc.Get("type").String()) == "interaction.complete" {
+	if rewriteType {
 		_ = doc.Set("type", "interaction.completed")
+	}
+	if incomplete {
+		// Translators derive the incomplete finish reason from the interaction
+		// status; preserve it even when the event omits the status field.
+		if interaction := doc.Get("interaction"); interaction.Exists() && interaction.IsObject() {
+			_ = doc.Set("interaction.status", "incomplete")
+		} else {
+			_ = doc.Set("status", "incomplete")
+		}
 	}
 	return doc.Bytes()
 }
@@ -1044,11 +1060,12 @@ func extractGoogleUltraFinalInteractionFromSSE(data []byte) ([]byte, error) {
 				}
 				st.arguments.WriteString(delta.Get("arguments").String())
 			}
-		case "interaction.completed", "interaction.complete":
-			if interaction := ojson.GetBytesNoCopy(payload, "interaction"); interaction.Exists() && interaction.IsObject() {
+		case "interaction.completed", "interaction.complete", "interaction.done", "interaction.incomplete":
+			normalized := normalizeGoogleUltraInteractionsEventPayload(payload)
+			if interaction := ojson.GetBytesNoCopy(normalized, "interaction"); interaction.Exists() && interaction.IsObject() {
 				completed = []byte(interaction.Raw)
 			} else {
-				completed = payload
+				completed = normalized
 			}
 		}
 		return nil

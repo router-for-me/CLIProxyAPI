@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -75,6 +76,7 @@ func TestGoogleUltraExecutor_TerminalEventsAreNotStreamTruncated(t *testing.T) {
 		wantCode  int
 		wantInErr []string
 		wantNoErr bool
+		wantOut   []string
 	}{
 		{
 			// Canonical shape from the Interactions translators' fixtures.
@@ -112,13 +114,36 @@ func TestGoogleUltraExecutor_TerminalEventsAreNotStreamTruncated(t *testing.T) {
 			tail:      "data: [DONE]",
 			wantNoErr: true,
 		},
+		{
+			name:      "error_event_numeric_code_429",
+			tail:      `data: {"event_type":"error","error":{"code":"429","message":"rate limit exceeded"}}`,
+			wantCode:  http.StatusTooManyRequests,
+			wantInErr: []string{"rate limit exceeded", "429"},
+		},
+		{
+			name:      "interaction_incomplete_translated_stream",
+			tail:      `data: {"event_type":"interaction.incomplete","interaction":{"id":"int_incomplete","status":"incomplete"}}`,
+			wantNoErr: true,
+			wantOut:   []string{`"finish_reason":"length"`},
+		},
+		{
+			name:      "interaction_done_translated_stream",
+			tail:      `data: {"event_type":"interaction.done","interaction":{"id":"int_done","status":"completed"}}`,
+			wantNoErr: true,
+			wantOut:   []string{`"finish_reason":"stop"`},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, gotErr := streamTail(t, tc.tail+"\n\n")
+			out, gotErr := streamTail(t, tc.tail+"\n\n")
 			if tc.wantNoErr {
 				if gotErr != nil {
 					t.Fatalf("%s must end the stream without an error, got %v", tc.name, gotErr)
+				}
+				for _, want := range tc.wantOut {
+					if !strings.Contains(out, want) {
+						t.Fatalf("%s translated stream %q does not contain %q", tc.name, out, want)
+					}
 				}
 				return
 			}
@@ -181,6 +206,49 @@ func TestGoogleUltraExecutor_TerminalEventsAreNotStreamTruncated(t *testing.T) {
 				if !strings.Contains(msg, strings.ToLower(want)) {
 					t.Fatalf("%s error %q does not carry %q", tc.name, gotErr.Error(), want)
 				}
+			}
+		})
+	}
+}
+
+func TestGoogleUltraExecutor_NonStreamTerminalPayloadExtraction(t *testing.T) {
+	cases := []struct {
+		name       string
+		sse        string
+		wantID     string
+		wantStatus string
+	}{
+		{
+			name:       "interaction_incomplete_with_payload",
+			sse:        `data: {"event_type":"interaction.incomplete","interaction":{"id":"int_incomplete","status":"incomplete","model":"gemini-4-hydrogen"}}` + "\n\n",
+			wantID:     "int_incomplete",
+			wantStatus: "incomplete",
+		},
+		{
+			name:       "interaction_done_with_payload",
+			sse:        `data: {"event_type":"interaction.done","interaction":{"id":"int_done","status":"completed","model":"gemini-4-hydrogen"}}` + "\n\n",
+			wantID:     "int_done",
+			wantStatus: "completed",
+		},
+		{
+			name:       "interaction_incomplete_without_nested_interaction",
+			sse:        `data: {"event_type":"interaction.incomplete"}` + "\n\n",
+			wantStatus: "incomplete",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := extractGoogleUltraFinalInteractionFromSSE([]byte(tc.sse))
+			if err != nil {
+				t.Fatalf("%s extraction failed: %v", tc.name, err)
+			}
+			if tc.wantID != "" {
+				if got := ojson.GetBytesNoCopy(payload, "id").String(); got != tc.wantID {
+					t.Fatalf("%s extracted id = %q, want %q (payload=%s)", tc.name, got, tc.wantID, string(payload))
+				}
+			}
+			if got := ojson.GetBytesNoCopy(payload, "status").String(); got != tc.wantStatus {
+				t.Fatalf("%s extracted status = %q, want %q (payload=%s)", tc.name, got, tc.wantStatus, string(payload))
 			}
 		})
 	}
