@@ -1218,6 +1218,7 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 
 func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, finalize func(coreexecutor.Response) (coreexecutor.Response, error)) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
+	ctx = reporter.WithUpstreamTargetTracking(ctx)
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1340,6 +1341,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	}
 
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
+	ctx = reporter.WithUpstreamTargetTracking(ctx)
 	streamCtx := ctx
 	var streamCollector *helps.PluginUsageMeasurementCollector
 	if reporter != nil {

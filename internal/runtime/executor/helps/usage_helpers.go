@@ -38,6 +38,7 @@ type UsageReporter struct {
 	homeSelection        *usage.HomeSelection
 	provider             string
 	baseURL              string
+	upstreamTarget       usage.UpstreamTargetTracker
 	executorType         string
 	model                string
 	alias                string
@@ -487,6 +488,21 @@ func extractEffectiveServiceTier(payload []byte) string {
 	return ""
 }
 
+// WithUpstreamTargetTracking attaches the reporter to a transport bridge's context.
+func (r *UsageReporter) WithUpstreamTargetTracking(ctx context.Context) context.Context {
+	if r == nil {
+		return ctx
+	}
+	return usage.WithUpstreamTargetTracker(ctx, &r.upstreamTarget)
+}
+
+// ObserveUpstreamWebsocket records a websocket target at the transport boundary.
+func (r *UsageReporter) ObserveUpstreamWebsocket(rawURL string) {
+	if r != nil {
+		r.upstreamTarget.ObserveWebsocket(rawURL)
+	}
+}
+
 func (r *UsageReporter) TrackHTTPClient(client *http.Client) *http.Client {
 	return r.trackHTTPClient(client, false)
 }
@@ -824,7 +840,11 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	if model == r.model {
 		responseModel = r.ResponseModel()
 	}
+	target := r.upstreamTarget.Snapshot()
 	return usage.Record{
+		UpstreamEndpoint:     target.Endpoint,
+		UpstreamOrigin:       target.Origin,
+		UpstreamTransport:    target.Transport,
 		RequestID:            r.requestID,
 		TraceID:              r.traceID,
 		SelectionID:          r.selectionID,
@@ -952,6 +972,7 @@ type usageTTFTRoundTripper struct {
 
 func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	t.reporter.upstreamTarget.ObserveHTTP(req)
 	t.reporter.StartResponseTTFT()
 	resp, errRoundTrip := t.base.RoundTrip(req)
 	if errRoundTrip != nil {

@@ -179,6 +179,9 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		Model:                 modelName,
 		Alias:                 aliasName,
 		Endpoint:              resolveEndpoint(ctx),
+		UpstreamEndpoint:      record.UpstreamEndpoint,
+		UpstreamOrigin:        record.UpstreamOrigin,
+		UpstreamTransport:     record.UpstreamTransport,
 		AuthType:              authType,
 		APIKey:                apiKey,
 		IsNativeKey:           isNativeKey,
@@ -234,6 +237,9 @@ type queuedUsageDetail struct {
 	Model                 string                      `json:"model"`
 	Alias                 string                      `json:"alias"`
 	Endpoint              string                      `json:"endpoint"`
+	UpstreamEndpoint      string                      `json:"upstream_endpoint,omitempty"`
+	UpstreamOrigin        string                      `json:"upstream_origin,omitempty"`
+	UpstreamTransport     string                      `json:"upstream_transport,omitempty"`
 	AuthType              string                      `json:"auth_type"`
 	APIKey                string                      `json:"api_key"`
 	IsNativeKey           bool                        `json:"is_native_key"`

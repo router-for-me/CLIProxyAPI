@@ -1435,7 +1435,7 @@ type malformedFunctionCallUsageNoop struct{}
 
 func (malformedFunctionCallUsageNoop) HandleUsage(context.Context, usage.Record) {}
 
-func assertMalformedFunctionCallFailedUsage(t *testing.T, records <-chan usage.Record) {
+func assertMalformedFunctionCallFailedUsage(t *testing.T, records <-chan usage.Record) usage.Record {
 	t.Helper()
 	var record usage.Record
 	select {
@@ -1449,6 +1449,7 @@ func assertMalformedFunctionCallFailedUsage(t *testing.T, records <-chan usage.R
 	if record.Detail.InputTokens != 120 || record.Detail.OutputTokens != 10 || record.Detail.ReasoningTokens != 313 || record.Detail.TotalTokens != 443 {
 		t.Fatalf("usage detail = %+v, want Input=120 Output=10 Reasoning=313 Total=443", record.Detail)
 	}
+	return record
 }
 
 type malformedFunctionCallResultHook struct {
@@ -1547,7 +1548,7 @@ func TestGeminiExecutorClaudeMalformedFunctionCallReturnsRetryableError(t *testi
 	if got := ojson.Get(errExec.Error(), "error.type").String(); got != "api_error" {
 		t.Fatalf("Execute() error.type = %q, want api_error. Error: %s", got, errExec.Error())
 	}
-	assertMalformedFunctionCallFailedUsage(t, capture.records)
+	assertUpstreamUsageTarget(t, assertMalformedFunctionCallFailedUsage(t, capture.records), "POST /v1beta/models/gemini-4-argon:generateContent", server.URL, "http")
 
 	streamRes, errStream := exec.ExecuteStream(context.Background(), auth, req, opts)
 	if errStream != nil {
@@ -1576,7 +1577,7 @@ func TestGeminiExecutorClaudeMalformedFunctionCallReturnsRetryableError(t *testi
 	if got := ojson.Get(streamErr.Error(), "error.type").String(); got != "api_error" {
 		t.Fatalf("ExecuteStream() chunk.Err error.type = %q, want api_error; err=%s", got, streamErr.Error())
 	}
-	assertMalformedFunctionCallFailedUsage(t, capture.records)
+	assertUpstreamUsageTarget(t, assertMalformedFunctionCallFailedUsage(t, capture.records), "POST /v1beta/models/gemini-4-argon:streamGenerateContent", server.URL, "http")
 }
 
 func TestGeminiExecutorClaudeMalformedFunctionCallSplitUsageAndConductorFailure(t *testing.T) {

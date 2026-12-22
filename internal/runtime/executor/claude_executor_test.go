@@ -2439,6 +2439,8 @@ func TestClaudeExecutor_ExecuteStreamOpenAIResponseTranslatesCacheAndTrailingUsa
 		"api_key":  "key-123",
 		"base_url": server.URL,
 	}}
+	auth.ID = t.Name()
+	records := registerUpstreamUsageCapture(t, auth.ID)
 	payload := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":"hello"}],"stream":true}`)
 
 	result, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
@@ -2460,6 +2462,7 @@ func TestClaudeExecutor_ExecuteStreamOpenAIResponseTranslatesCacheAndTrailingUsa
 		allChunks = append(allChunks, chunk.Payload)
 	}
 
+	assertUpstreamUsageTarget(t, awaitUpstreamUsage(t, records), "POST /v1/messages", server.URL, "http")
 	var trailingUsageChunk []byte
 	for _, chunk := range allChunks {
 		choices := ojson.GetBytes(chunk, "choices")

@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -56,11 +57,16 @@ func TestHostHTTPClientMarksUpstreamAttempt(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := cliproxyexecutor.WithUpstreamAttemptTracker(context.Background())
+			tracker := &usage.UpstreamTargetTracker{}
+			ctx = usage.WithUpstreamTargetTracker(ctx, tracker)
 			if errDo := test.do(ctx); errDo != nil {
 				t.Fatalf("host HTTP request error = %v", errDo)
 			}
 			if !cliproxyexecutor.UpstreamAttempted(ctx) {
 				t.Fatal("host HTTP request did not mark an upstream attempt")
+			}
+			if got, want := tracker.Snapshot(), (usage.UpstreamTarget{Endpoint: "GET /", Origin: server.URL, Transport: "http"}); got != want {
+				t.Fatalf("upstream target = %+v, want %+v", got, want)
 			}
 		})
 	}

@@ -34,6 +34,9 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 		plugin.HandleUsage(ctx, coreusage.Record{
 			Provider:             "openai",
 			ExecutorType:         "KimiExecutor",
+			UpstreamEndpoint:     "POST /v1/responses",
+			UpstreamOrigin:       "https://upstream.example",
+			UpstreamTransport:    "http",
 			Model:                "gpt-5.4",
 			Alias:                "client-gpt",
 			APIKey:               "test-key",
@@ -64,6 +67,9 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndSuccess(t *testing.T) {
 		requireStringField(t, payload, "model", "gpt-5.4")
 		requireStringField(t, payload, "alias", "client-gpt")
 		requireStringField(t, payload, "endpoint", "POST /v1/chat/completions")
+		requireStringField(t, payload, "upstream_endpoint", "POST /v1/responses")
+		requireStringField(t, payload, "upstream_origin", "https://upstream.example")
+		requireStringField(t, payload, "upstream_transport", "http")
 		requireStringField(t, payload, "auth_type", "apikey")
 		requireStringField(t, payload, "access_token_sha256", "token-version-hash")
 		requireMissingField(t, payload, "user_api_key")
@@ -329,6 +335,9 @@ func TestUsageQueuePluginPayloadIncludesStableFieldsAndFailureAndGinRequestID(t 
 		requireStringField(t, payload, "auth_type", "apikey")
 		requireMissingField(t, payload, "user_api_key")
 		requireStringField(t, payload, "request_id", "gin-request-id")
+		requireMissingField(t, payload, "upstream_endpoint")
+		requireMissingField(t, payload, "upstream_origin")
+		requireMissingField(t, payload, "upstream_transport")
 		requireBoolField(t, payload, "failed", true)
 		requireFailField(t, payload, http.StatusInternalServerError, "upstream failed")
 	})

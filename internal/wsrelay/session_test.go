@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 func newTestWebsocketPair(t *testing.T) (*session, *websocket.Conn, func()) {
@@ -55,6 +56,26 @@ func newTestWebsocketPair(t *testing.T) (*session, *websocket.Conn, func()) {
 	}
 
 	return serverSess, clientConn, cleanup
+}
+
+func TestSessionTracksUpstreamRelayTarget(t *testing.T) {
+	sess, client, cleanup := newTestWebsocketPair(t)
+	defer cleanup()
+	tracker := &usage.UpstreamTargetTracker{}
+	ctx := usage.WithUpstreamTargetTracker(t.Context(), tracker)
+	msg := Message{ID: "relay-test", Type: MessageTypeHTTPReq, Payload: encodeRequest(&HTTPRequest{
+		Method: http.MethodPost, URL: "https://generativelanguage.googleapis.com/v1beta/models/test:streamGenerateContent?key=secret",
+	})}
+	if err := sess.send(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	var received Message
+	if err := client.ReadJSON(&received); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tracker.Snapshot(), (usage.UpstreamTarget{Endpoint: "POST /v1beta/models/test:streamGenerateContent", Origin: "https://generativelanguage.googleapis.com", Transport: "websocket_relay"}); got != want {
+		t.Fatalf("relay target = %+v, want %+v", got, want)
+	}
 }
 
 func TestPendingRequest_ConcurrentSendAndClose(t *testing.T) {

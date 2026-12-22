@@ -229,11 +229,14 @@ func TestCodexWebsocketsExecuteResponsesLiteDoesNotInjectImageGenerationTool(t *
 		Payload: []byte(`{"model":"gpt-5.6-sol","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"exec"}]},{"role":"user","content":"hello"}],"parallel_tool_calls":true,"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}`),
 	}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("codex")}
+	auth.ID = t.Name()
+	records := registerUpstreamUsageCapture(t, auth.ID)
 
 	if _, err := exec.Execute(context.Background(), auth, req, opts); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
 
+	assertUpstreamUsageTarget(t, awaitUpstreamUsage(t, records), "/responses", strings.Replace(server.URL, "http", "ws", 1), "websocket")
 	select {
 	case payload := <-capturedPayload:
 		if instructions := ojson.GetBytes(payload, "instructions"); instructions.Exists() {

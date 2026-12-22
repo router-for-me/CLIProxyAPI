@@ -203,6 +203,37 @@ retain the corresponding business operation's fields.
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
+## Upstream request target in USAGE records
+
+Existing `endpoint` continues to describe the incoming client request, and
+`base_url` continues to describe credential configuration. Optional fields
+describe the last observed outbound inference target for the usage record:
+
+| Field | Meaning |
+| --- | --- |
+| `upstream_endpoint` | HTTP method and escaped path (e.g. `POST /v1/responses`); connection path alone for direct WebSocket requests |
+| `upstream_origin` | Destination scheme, host and optional port |
+| `upstream_transport` | `http` (including SSE), `websocket`, or `websocket_relay` |
+
+For an HTTP request relayed via AI Studio, the endpoint and origin describe
+the requested HTTP destination in the WebSocket envelope; CPA cannot observe
+redirects or transport details inside the remote relay. For plugin executors,
+the last request observed via the host HTTP bridge is captured within the
+execution scope; plugin-owned network connections are not visible to CPA.
+
+These fields are independent of detailed request logging. They are omitted
+if no target was observed, or if the URL cannot be safely represented.
+Queries, fragments and userinfo are excluded; credential-like or oversized
+paths are omitted. Do not place credentials in custom URL paths: arbitrary
+path segments cannot reliably be identified as secrets. Origin and path may
+contain deployment-specific information and should be handled accordingly.
+
+Retries and redirects within a reporter replace its target; separate reporters
+have independent snapshots. WebSocket reuse records the existing connection's
+target at inference send, not a new HTTP handshake. An HTTP fallback uses its
+own reporter. The fields do not change accounting or the number of records,
+and existing consumers may ignore them.
+
 ## Credential model aliases
 
 `POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an

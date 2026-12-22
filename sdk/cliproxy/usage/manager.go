@@ -35,6 +35,11 @@ type Record struct {
 	Provider      string
 	// BaseURL stores the configured upstream base URL when available.
 	BaseURL string
+	// UpstreamEndpoint, UpstreamOrigin and UpstreamTransport describe the observed outbound target.
+	// They are empty when no target is available and do not replace the inbound endpoint or BaseURL.
+	UpstreamEndpoint  string
+	UpstreamOrigin    string
+	UpstreamTransport string
 	// ExecutorType stores the concrete executor type that handled the request.
 	ExecutorType string
 	Model        string

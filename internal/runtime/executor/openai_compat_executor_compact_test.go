@@ -450,6 +450,8 @@ func TestOpenAICompatExecutorPromptCacheKeyExecute(t *testing.T) {
 			"provider_key": "compat",
 		},
 	}
+	auth.ID = t.Name()
+	records := registerUpstreamUsageCapture(t, auth.ID)
 	_, errExecute := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gpt-5.6",
 		Payload: []byte(`{"model":"gpt-5.6","messages":[{"role":"user","content":"hello"}]}`),
@@ -460,6 +462,7 @@ func TestOpenAICompatExecutorPromptCacheKeyExecute(t *testing.T) {
 	if errExecute != nil {
 		t.Fatalf("Execute error: %v", errExecute)
 	}
+	assertUpstreamUsageTarget(t, awaitUpstreamUsage(t, records), "POST /v1/chat/completions", server.URL, "http")
 	if gotKey := ojson.GetBytes(gotBody, "prompt_cache_key").String(); gotKey == "" {
 		t.Fatalf("prompt_cache_key is missing from upstream body: %s", string(gotBody))
 	}

@@ -1065,7 +1065,7 @@ func TestXAIWebsocketsExecuteStreamRewritesRepeatedResponseIDForDownstream(t *te
 			}
 			previousID := ojson.GetBytes(payload, "previous_response_id").String()
 			capturedPreviousIDs <- previousID
-			completed := []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp-real","previous_response_id":%q,"output":[{"id":"rs_resp-real","type":"reasoning","status":"completed"}],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`, previousID))
+			completed := []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp-real","previous_response_id":%q,"output":[{"id":"rs_resp-real","type":"reasoning","status":"completed"}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`, previousID))
 			if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
 				t.Errorf("write completed websocket message: %v", errWrite)
 				return
@@ -1096,6 +1096,7 @@ func TestXAIWebsocketsExecuteStreamRewritesRepeatedResponseIDForDownstream(t *te
 		},
 	}
 	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+	records := registerUpstreamUsageCapture(t, auth.ID)
 
 	runRequest := func(previousID string) (string, string, string) {
 		body := []byte(`{"model":"grok-4.3","input":[{"type":"message","role":"user","content":"hello"}]}`)
@@ -1115,6 +1116,7 @@ func TestXAIWebsocketsExecuteStreamRewritesRepeatedResponseIDForDownstream(t *te
 				t.Fatalf("chunk error = %v", chunk.Err)
 			}
 			payload := bytes.TrimSpace(chunk.Payload)
+			assertUpstreamUsageTarget(t, awaitUpstreamUsage(t, records), "/responses", strings.Replace(server.URL, "http", "ws", 1), "websocket")
 			return ojson.GetBytes(payload, "response.id").String(),
 				ojson.GetBytes(payload, "response.output.0.id").String(),
 				ojson.GetBytes(payload, "response.previous_response_id").String()
