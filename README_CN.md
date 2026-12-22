@@ -120,7 +120,7 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 </tr>
 <tr>
 <td width="180"><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
-<td><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh">XiuAI</a> 是面向开发者和团队的多模型 API 平台。一把密钥就能按原生协议调用多家厂商的模型，沿用已有工具和兼容的 SDK。多款模型的单价大幅低于厂商公开参考价，按量付费，无需包月，也不另收平台费。</td>
+<td><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh">XiuAI</a> 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。</td>
 </tr>
 </tbody>
 </table>
@@ -326,6 +326,10 @@ Claude Code 状态栏，按当前 CPA 实例展示 Codex / Grok / Antigravity / 
 ### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
 
 面向 [OpenCode](https://opencode.ai) 的模型自动发现插件（`opencode-models-discovery`），从 CLIProxyAPI 的 `/v1/models` 接口动态发现并注入模型，无需在 `opencode.json` 中手动维护静态 `models` 与 `variants` 配置。内置 `modelInfoFormat: "cliproxyapi"`，结合 `models.dev` 基础能力元数据与 CLIProxyAPI 的 `/v1/models?client_version=...` 目录，自动叠加模型上下文/输出上限及 `supported_reasoning_levels` 推理强度档位。
+
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+基于 CLIProxyAPI 原生接口的轻量级一站式管理台，适合个人使用、朋友合用以及小团队和课题组协作。可在 Linux 上全新部署或接入同机已有实例，支持多号池管理、按池授权、Codex OAuth 账号接入、API Key 发放与限额、用量统计。集成 Key Billing 和 Usage Keeper，托管模式下可按额度自动启停 Codex 账号并执行定时维护。模型请求始终沿用原有网关。
 
 > [!NOTE]  
 > 如果你开发了基于 CLIProxyAPI 的项目，请提交一个 PR（拉取请求）将其添加到此列表中。

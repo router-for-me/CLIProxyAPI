@@ -185,6 +185,7 @@ func fetchModels(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, m
 	hints, status := sdkauth.FetchAntigravityAvailableModels(ctx, sdkauth.AntigravityModelProbeRequest{
 		BaseURLs: []string{sdkauth.AntigravityModelBaseURLDaily}, ProxyURL: cfg.ProxyURL,
 		AccessToken: coreauth.AntigravityAccessToken(auth), ProjectID: project,
+		AccountTrack: sdkauth.AntigravityAccountTrack(auth.Metadata),
 	})
 	if status != sdkauth.AntigravityProbeStatusSuccess {
 		return nil, fmt.Errorf("v1internal catalog request failed (status %v)", status)

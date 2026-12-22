@@ -31,7 +31,7 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 		return cliproxyexecutor.Response{}, err
 	}
 	var originalTranslatedForPayload []byte
-	if helps.HasConfiguredPayloadRules(e.cfg) {
+	if needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, auth); needsFullOriginal {
 		if len(opts.OriginalRequest) > 0 {
 			originalTranslatedForPayload, _, _ = helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, opts.Headers, e.cfg, e.Identifier(), from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
 		} else if doc != nil {

@@ -124,7 +124,7 @@ type ClaudeConfig struct {
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
 	// ServerSideFallback opts cloaked Claude requests into Anthropic server-side
-	// refusal fallback injection (claude-opus-5-5 -> claude-opus-4-8 and
+	// refusal fallback injection (claude-opus-5-5/5-6 -> claude-opus-4-8 and
 	// claude-fable-5-1 -> claude-opus-5) when the request body does not already
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
