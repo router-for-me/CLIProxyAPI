@@ -39,11 +39,13 @@ func ConvertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 	return convertOpenAIRequestToResponses(modelName, inputRawJSON, stream, false)
 }
 
-// convertOpenAIRequestToResponses also reports a file or audio part Responses cannot
-// receive when it leaves a user turn with nothing to send.
+// convertOpenAIRequestToResponses also rejects unsupported video_url parts in
+// user turns (even alongside sendable text) and reports a file or audio part
+// Responses cannot receive when it leaves a user turn with nothing to send.
 func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stream, codex bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var unsupportedPartErr error
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	tools := root.Get("tools")
 	toolResults := tools.Array()
@@ -350,11 +352,18 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 									drops.Drop(t)
 								}
 							}
+						case "video_url":
+							if role == "user" && unsupportedPartErr == nil {
+								unsupportedPartErr = &translatorcommon.UnsupportedPartError{Type: t}
+							}
 						}
 					}
 				}
 				if role == "user" {
 					drops.EndTurn(turnSendable)
+					if unsupportedPartErr == nil {
+						unsupportedPartErr = drops.Err()
+					}
 				}
 
 				// Don't emit empty assistant messages when only tool_calls
@@ -617,6 +626,9 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 
 	if codex {
 		_ = outDoc.Set("store", false)
+	}
+	if unsupportedPartErr != nil {
+		return outDoc.Bytes(), unsupportedPartErr
 	}
 	return outDoc.Bytes(), drops.Err()
 }

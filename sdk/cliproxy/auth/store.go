@@ -21,6 +21,8 @@ type Store interface {
 	// CredentialVersion or Generation. The manager merges these changes even on non-fatal save errors.
 	// Do not retain auth or mutate shared nested values in place: replace metadata
 	// values, pointers, Storage and Runtime instead. Auth.Clone shares these objects.
+	// Acknowledge a Codex rotation with CommitCodexRefresh only after the
+	// authoritative write succeeds and Metadata reflects the stored version.
 	// Save may call manager read APIs, but must not synchronously mutate the
 	// manager or call Load (the reload barrier remains held until publication).
 	Save(ctx context.Context, auth *Auth) (string, error)

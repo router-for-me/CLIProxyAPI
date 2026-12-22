@@ -5,30 +5,13 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // ResolveKimiBaseURL resolves the upstream API base URL for Kimi API requests based on auth.
-func ResolveKimiBaseURL(auth *cliproxyauth.Auth) string {
-	if auth != nil {
-		if auth.Attributes != nil {
-			if raw := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/"); raw != "" {
-				return raw
-			}
-		}
-		if auth.Metadata != nil {
-			if raw, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(raw) != "" {
-				return strings.TrimRight(strings.TrimSpace(raw), "/")
-			}
-		}
-		if kimiauth.IsKimiAIAuth(auth) {
-			return kimiauth.KimiAIAPIBaseURL
-		}
-	}
-	return kimiauth.KimiAPIBaseURL
-}
+func ResolveKimiBaseURL(auth *cliproxyauth.Auth) string { return sdkauth.KimiBaseURL(auth) }
 
 // ResolveKimiResponsesURL resolves the upstream URL for Kimi Responses API requests.
 func ResolveKimiResponsesURL(auth *cliproxyauth.Auth) string {

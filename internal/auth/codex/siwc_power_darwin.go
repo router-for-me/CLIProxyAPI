@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 // ReadSIWCSystemState reads the macOS power capabilities used by SIWC renewal.
@@ -19,6 +21,14 @@ func siwcRefreshReadiness(ctx context.Context) error {
 }
 
 func codexRefreshReadiness(ctx context.Context, label string) error {
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
+		if baseauth.ShouldSkipRefreshReadiness(ctx) {
+			return nil
+		}
+	}
 	probeCtx, cancelProbe := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelProbe()
 	// shortcut: checks entry state; use native sleep coordination if in-flight sleep still breaks renewal.

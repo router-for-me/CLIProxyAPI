@@ -34,7 +34,8 @@ extern void cliproxyPluginShutdown(void);
 import "C"
 
 import (
-	"encoding/json"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/internal/bridge"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -79,8 +80,7 @@ type registrationCapability struct {
 
 func main() {}
 
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func initLegacy(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
@@ -125,23 +125,34 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 func cliproxyPluginShutdown() {}
 
 func handleMethod(method string, request []byte) ([]byte, error) {
+	v, err := dispatch(method, bridge.Request{Raw: request})
+	if e, ok := err.(*pluginabi.Error); ok {
+		return errorEnvelope(e.Code, e.Message), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(v)
+}
+
+func dispatch(method string, request bridge.Request) (any, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		if errConfigure := configure(request); errConfigure != nil {
 			return nil, errConfigure
 		}
-		return okEnvelope(pluginRegistration())
+		return pluginRegistration(), nil
 	case pluginabi.MethodSchedulerPick:
 		return pickAuth(request)
 	default:
-		return errorEnvelope("unknown_method", "unknown method: "+method), nil
+		return nil, pluginabi.NewError("unknown_method", "unknown method: "+method)
 	}
 }
 
-func configure(raw []byte) error {
+func configure(raw bridge.Request) error {
 	var req lifecycleRequest
-	if len(raw) > 0 {
-		if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if raw.Present() {
+		if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 			return errUnmarshal
 		}
 	}
@@ -202,38 +213,38 @@ func pluginRegistration() registration {
 	}
 }
 
-func pickAuth(raw []byte) ([]byte, error) {
+func pickAuth(raw bridge.Request) (any, error) {
 	var req pluginapi.SchedulerPickRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
 
 	cfg := loadedConfig()
 	if cfg.Deny {
-		return errorEnvelope("scheduler_denied", "scheduler pick denied by plugin configuration"), nil
+		return nil, pluginabi.NewError("scheduler_denied", "scheduler pick denied by plugin configuration")
 	}
 	switch cfg.Delegate {
 	case pluginapi.SchedulerBuiltinFillFirst, pluginapi.SchedulerBuiltinRoundRobin:
-		return okEnvelope(pluginapi.SchedulerPickResponse{
+		return pluginapi.SchedulerPickResponse{
 			DelegateBuiltin: cfg.Delegate,
 			Handled:         true,
-		})
+		}, nil
 	case "":
 	default:
-		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+		return pluginapi.SchedulerPickResponse{Handled: false}, nil
 	}
 	if cfg.AuthID == "" {
-		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+		return pluginapi.SchedulerPickResponse{Handled: false}, nil
 	}
 	for _, candidate := range req.Candidates {
 		if candidate.ID == cfg.AuthID {
-			return okEnvelope(pluginapi.SchedulerPickResponse{
+			return pluginapi.SchedulerPickResponse{
 				AuthID:  cfg.AuthID,
 				Handled: true,
-			})
+			}, nil
 		}
 	}
-	return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+	return pluginapi.SchedulerPickResponse{Handled: false}, nil
 }
 
 func loadedConfig() pluginConfig {
@@ -267,4 +278,8 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	}
 	response.ptr = ptr
 	response.len = C.size_t(len(raw))
+}
+
+func legacyInit(host, plugin unsafe.Pointer) int {
+	return int(initLegacy((*C.cliproxy_host_api)(host), (*C.cliproxy_plugin_api)(plugin)))
 }

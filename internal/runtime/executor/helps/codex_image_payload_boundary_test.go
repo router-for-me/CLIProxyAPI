@@ -11,6 +11,36 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+func TestCodexModelSkipsAutoImageGeneration(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{model: "muse-ember-1.1-free", want: true},
+		{model: "muse-spark-1.2", want: true},
+		{model: "muse-spark-1.3-contributor", want: true},
+		{model: "muse-wonder-1.0", want: true},
+		{model: "Muse-Ember-1.1-Free", want: true},
+		{model: "meta/muse-ember-1.1-free", want: true},
+		{model: "opencode/muse-spark-1.2", want: true},
+		{model: "meta-muse-spark-1.3", want: true},
+		{model: "muse_ember_1_1", want: true},
+		{model: "muse-ember-1.1-free(high)", want: true},
+		{model: "gpt-5.3-codex-spark", want: false},
+		{model: "gpt-5.4", want: false},
+		{model: "gpt-6-astra", want: false},
+		{model: "museum-1", want: false},
+		{model: "amuse-model", want: false},
+		{model: "muse-proxy/gpt-5.4", want: false},
+		{model: "", want: false},
+	}
+	for _, tc := range cases {
+		if got := CodexModelSkipsAutoImageGeneration(tc.model); got != tc.want {
+			t.Errorf("CodexModelSkipsAutoImageGeneration(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
 func TestCodexImagePayloadCompatibility(t *testing.T) {
 	const original = `{"model":"gpt-6-astra","input":[{"role":"user","content":"hero"}]}`
 	const injected = `{"model":"gpt-6-astra","input":[{"role":"user","content":"hero"}],"tools":[{"type":"image_generation"}]}`
@@ -116,9 +146,25 @@ func TestCodexImagePayloadCompatibility(t *testing.T) {
 			filters:   []string{"tools"}, wantEffort: "medium",
 		},
 		{
-			name:      "spark_model_override_retracts_automatic_tool",
+			name:      "muse_ember_model_override_retracts_automatic_tool",
+			overrides: map[string]any{"model": "muse-ember-1.1-free"},
+			wantModel: "muse-ember-1.1-free",
+		},
+		{
+			name:      "muse_spark_model_override_retracts_automatic_tool",
+			overrides: map[string]any{"model": "muse-spark-1.2"},
+			wantModel: "muse-spark-1.2",
+		},
+		{
+			name:      "namespaced_muse_model_override_retracts_automatic_tool",
+			overrides: map[string]any{"model": "meta/muse-ember-1.1-free"},
+			wantModel: "meta/muse-ember-1.1-free",
+		},
+		{
+			name:      "spark_suffix_model_override_retains_automatic_tool",
 			overrides: map[string]any{"model": "gpt-5.3-codex-spark"},
 			wantModel: "gpt-5.3-codex-spark",
+			wantTypes: []string{"image_generation"},
 		},
 		{
 			name:      "model_override_header_retracts_automatic_tool",

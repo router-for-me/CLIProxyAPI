@@ -140,15 +140,12 @@ func prepareClaudeCompactionSummaryPayload(payload []byte, modelName string) []b
 }
 
 func prepareClaudeCompactionSummaryPayloadWithPrompt(payload []byte, modelName, summaryPrompt string) []byte {
-	tools := ojson.GetBytesNoCopy(payload, "tools")
-	additionalTools := ojson.GetBytesNoCopy(payload, "additional_tools")
 	doc := ojson.NewDoc(payload)
-	helps.PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, modelName, summaryPrompt)
-	if tools.Exists() {
-		_ = doc.SetRaw("tools", tools.Raw)
-	}
-	if additionalTools.Exists() {
-		_ = doc.SetRaw("additional_tools", additionalTools.Raw)
+	helps.PrepareCompactionSummaryPayloadWithToolsDocWithPrompt(doc, modelName, summaryPrompt)
+	// Clear tool_choice so allowed_tools cannot filter out historical tools
+	// before finalizeClaudeCompactionSummaryBodyDoc sets tool_choice=none.
+	if doc.Get("tool_choice").Exists() {
+		_ = doc.Delete("tool_choice")
 	}
 	return doc.Bytes()
 }
@@ -177,7 +174,10 @@ func finalizeClaudeCompactionSummaryBodyDoc(doc *ojson.Doc) bool {
 
 func claudeBodyHasToolDefinitions(body []byte) bool {
 	tools := ojson.GetBytesNoCopy(body, "tools")
-	return tools.IsArray() && len(tools.Array()) > 0
+	if tools.IsArray() && len(tools.Array()) > 0 {
+		return true
+	}
+	return claudeMessagesHaveInlineToolDefinition(ojson.GetBytesNoCopy(body, "messages"))
 }
 
 func claudeDocHasToolDefinitions(doc *ojson.Doc) bool {
@@ -185,7 +185,34 @@ func claudeDocHasToolDefinitions(doc *ojson.Doc) bool {
 		return false
 	}
 	tools := doc.Get("tools")
-	return tools.IsArray() && len(tools.Array()) > 0
+	if tools.IsArray() && len(tools.Array()) > 0 {
+		return true
+	}
+	return claudeMessagesHaveInlineToolDefinition(doc.Get("messages"))
+}
+
+func claudeMessagesHaveInlineToolDefinition(messages ojson.Result) bool {
+	if !messages.IsArray() {
+		return false
+	}
+	found := false
+	messages.ForEach(func(_, msg ojson.Result) bool {
+		content := msg.Get("content")
+		if !content.IsArray() {
+			return true
+		}
+		content.ForEach(func(_, part ojson.Result) bool {
+			if part.Get("type").String() == "tool_addition" &&
+				part.Get("tool.type").String() == "tool_definition" &&
+				part.Get("tool.definition").IsObject() {
+				found = true
+				return false
+			}
+			return true
+		})
+		return !found
+	})
+	return found
 }
 
 func flattenClaudeToolBlocksForCompaction(body []byte) []byte {

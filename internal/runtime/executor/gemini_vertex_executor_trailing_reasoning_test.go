@@ -27,6 +27,12 @@ const (
 // executor path and returns the raw contents array received upstream.
 func issue6630VertexContents(t *testing.T, cfg *config.Config, authMode string, stream bool, input string) string {
 	t.Helper()
+	payload := []byte(fmt.Sprintf(`{"model":"gemini-4-argon","input":[%s],"stream":%t,"store":false}`, input, stream))
+	return ojson.GetBytes(captureVertexResponsesRequest(t, cfg, authMode, stream, payload, nil), "contents").Raw
+}
+
+func captureVertexResponsesRequest(t *testing.T, cfg *config.Config, authMode string, stream bool, payload []byte, configure func(*cliproxyauth.Auth)) []byte {
+	t.Helper()
 	const okBody = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`
 	captured := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +76,9 @@ func issue6630VertexContents(t *testing.T, cfg *config.Config, authMode string, 
 		ctx = context.WithValue(ctx, "cliproxy.roundtripper", issue6258RedirectTransport{target: target, base: transport})
 	}
 
-	payload := []byte(fmt.Sprintf(`{"model":"gemini-4-argon","input":[%s],"stream":%t,"store":false}`, input, stream))
+	if configure != nil {
+		configure(auth)
+	}
 	req := cliproxyexecutor.Request{Model: "gemini-4-argon", Payload: payload}
 	opts := cliproxyexecutor.Options{
 		SourceFormat:    sdktranslator.FormatOpenAIResponse,
@@ -92,7 +100,52 @@ func issue6630VertexContents(t *testing.T, cfg *config.Config, authMode string, 
 	} else if _, errExecute := exec.Execute(ctx, auth, req, opts); errExecute != nil {
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
-	return ojson.GetBytes(<-captured, "contents").Raw
+	return <-captured
+}
+
+func TestVertexStreamFunctionCallArgumentsRequest(t *testing.T) {
+	const path = "toolConfig.functionCallingConfig.streamFunctionCallArguments"
+	const tools = `,"tools":[{"type":"function","name":"reply","parameters":{"type":"object","properties":{}}}]`
+	for _, tc := range []struct {
+		name, extra               string
+		enabled, stream, override bool
+		want                      string
+	}{
+		{"default", tools, false, true, false, ""},
+		{"without choice", tools, true, true, false, "true"},
+		{"named choice", tools + `,"tool_choice":{"type":"function","name":"reply"}`, true, true, false, "true"},
+		{"nonstream", tools, true, false, false, ""},
+		{"no functions", "", true, true, false, ""},
+		{"payload wins", tools, true, true, true, "false"},
+	} {
+		for _, mode := range []string{"api_key", "service_account"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cfg := &config.Config{}
+				if tc.override {
+					cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "gemini-4-argon"}}, Params: map[string]any{path: false}}}
+				}
+				payload := []byte(fmt.Sprintf(`{"model":"gemini-4-argon","input":"hi","stream":%t%s}`, tc.stream, tc.extra))
+				body := captureVertexResponsesRequest(t, cfg, mode, tc.stream, payload, func(auth *cliproxyauth.Auth) {
+					if tc.enabled {
+						if mode == "api_key" {
+							auth.Attributes["stream_function_call_arguments"] = "true"
+						} else {
+							auth.Metadata["stream_function_call_arguments"] = true
+						}
+					}
+				})
+				if got := ojson.GetBytes(body, path).Raw; got != tc.want {
+					t.Fatalf("%s = %q, want %q: %s", path, got, tc.want, body)
+				}
+				if tc.name == "named choice" {
+					fc := ojson.GetBytes(body, "toolConfig.functionCallingConfig")
+					if fc.Get("mode").String() != "ANY" || fc.Get("allowedFunctionNames.0").String() != "reply" {
+						t.Fatalf("lost tool choice: %s", fc.Raw)
+					}
+				}
+			})
+		}
+	}
 }
 
 // issue6630AssertContents compares upstream contents with a hand-written JSON

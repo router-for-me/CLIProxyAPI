@@ -75,6 +75,14 @@ func Enqueue(payload []byte) {
 	global.enqueue(payload)
 }
 
+// EnqueueForHome keeps feedback in the outbound queue for LPUSH USAGE,
+// including retries after a failed handoff to Home.
+func EnqueueForHome(payload []byte) {
+	if Enabled() && len(payload) > 0 {
+		global.enqueue(payload)
+	}
+}
+
 func EnqueueError(payload []byte) {
 	if !Enabled() {
 		return

@@ -229,20 +229,7 @@ func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, projectID string) st
 // AntigravityAuthMode returns the optional auth_mode / authMode attribute or
 // metadata value (e.g. business_agent_platform_paygo, business_licensed_enterprise).
 func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthAttrString(auth, key); v != "" {
-			return v
-		}
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthMetaString(auth, key); v != "" {
-			return v
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAuthMode(auth)
 }
 
 func isVerifiedAntigravityPaidTier(tier string) bool {

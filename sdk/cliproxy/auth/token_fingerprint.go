@@ -43,6 +43,14 @@ func NotifyAccessTokenFingerprint(ctx context.Context, auth *Auth) {
 	}
 }
 
+// HasAccessToken checks for an active token without computing or exposing a digest.
+func (a *Auth) HasAccessToken() bool {
+	if IsCodexUseSIWC(a) {
+		return authSIWCTokenField(a, "access_token") != ""
+	}
+	return accessTokenForFingerprint(a) != ""
+}
+
 func accessTokenForFingerprint(auth *Auth) string {
 	if auth == nil || auth.Metadata == nil {
 		return ""

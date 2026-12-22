@@ -75,7 +75,7 @@ func legacyAntigravityReasoningReplayItemsFromRequest(payload []byte) [][]byte {
 	return items
 }
 
-func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas map[string]any) [][]byte {
+func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) [][]byte {
 	filtered := make([][]byte, 0, len(items))
 	for _, item := range items {
 		itemResult := ojson.ParseBytes(item)
@@ -126,7 +126,7 @@ func legacyFilterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []
 	return filtered
 }
 
-func legacyApplyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func legacyApplyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	updated := payload
 	changed := false
 	for _, item := range items {
@@ -586,7 +586,7 @@ func TestApplyAntigravityReasoningReplayItemsSegmentsLateStructuralFallback(t *t
 	if errSet != nil {
 		t.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"lookup": {clientName: "lookup", schema: map[string]any{"type": "object"}}}
 
 	if _, _, handled := applyAntigravityReplayItemsBatch(
 		newAntigravityReplayRequestIndex(payload), payload, items, toolSchemas,
@@ -976,7 +976,7 @@ func BenchmarkApplyAntigravityReasoningReplayItemsLargeSegmentedFallback(b *test
 	if errSet != nil {
 		b.Fatalf("set legacy call ID: %v", errSet)
 	}
-	toolSchemas := map[string]any{"lookup": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"lookup": {clientName: "lookup", schema: map[string]any{"type": "object"}}}
 	if _, changed := applyAntigravityReasoningReplayItems(payload, items, toolSchemas); !changed {
 		b.Fatal("benchmark payload applies nothing")
 	}
@@ -1009,7 +1009,7 @@ func TestApplyAntigravityReasoningReplayItems_PreservesContextHashRejectionLoggi
 	item2 := []byte(fmt.Sprintf(`{"type":"function_call_part","call_id":%q,"name":%q,"args":%s,"thoughtSignature":"sig-2"}`, nativeID2, name2, args2))
 	item3 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-3","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{"search": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"search": {clientName: "search", schema: map[string]any{"type": "object"}}}
 	updated, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2, item3}, toolSchemas)
 	if !changed {
 		t.Fatal("expected item2 to apply and change payload")
@@ -1054,9 +1054,9 @@ func TestApplyAntigravityReasoningReplayItems_MultiPartContextHashRejectionLoggi
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(`{"type":"function_call_part","call_id":"call-2","name":"read","args":{"path":"a.txt"},"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{
-		"exec": map[string]any{"type": "object"},
-		"read": map[string]any{"type": "object"},
+	toolSchemas := antigravityReplayToolSchemas{
+		"exec": {clientName: "exec", schema: map[string]any{"type": "object"}},
+		"read": {clientName: "read", schema: map[string]any{"type": "object"}},
 	}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, toolSchemas)
 	if changed {
@@ -1104,7 +1104,7 @@ func TestApplyAntigravityReasoningReplayItems_SameToolMultiPartContextHashReject
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(`{"type":"function_call_part","call_id":"call-2","name":"exec","args":{"cmd":"pwd"},"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`)
 
-	toolSchemas := map[string]any{"exec": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"exec": {clientName: "exec", schema: map[string]any{"type": "object"}}}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, toolSchemas)
 	if changed {
 		t.Fatal("expected payload not to change")
@@ -1147,8 +1147,8 @@ func TestApplyAntigravityReasoningReplayItems_SameToolDifferentOpaqueIDTypesRema
 	item1 := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 	item2 := []byte(fmt.Sprintf(`{"type":"function_call_part","call_id":%q,"name":%q,"args":%s,"thoughtSignature":"sig-2","contextHash":"wrong-hash-2"}`, nativeID, name, args))
 
-	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, map[string]any{
-		"exec": map[string]any{"type": "object"},
+	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{item1, item2}, antigravityReplayToolSchemas{
+		"exec": {clientName: "exec", schema: map[string]any{"type": "object"}},
 	})
 
 	entries := make([]string, 0, 2)
@@ -1182,7 +1182,7 @@ func TestApplyAntigravityReasoningReplayItems_SingleContextHashRejectionLogs(t *
 
 	item := []byte(`{"type":"function_call_part","call_id":"call-1","name":"exec","args":{"cmd":"ls"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
 
-	toolSchemas := map[string]any{"exec": map[string]any{"type": "object"}}
+	toolSchemas := antigravityReplayToolSchemas{"exec": {clientName: "exec", schema: map[string]any{"type": "object"}}}
 	_, changed := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, toolSchemas)
 	if changed {
 		t.Fatal("expected payload to remain unchanged on rejection")
@@ -1220,9 +1220,9 @@ func TestApplyAntigravityReasoningReplayItems_ContextHashRejectionSkipsBatchRetr
 
 	applied := []byte(`{"type":"function_call_part","call_id":"call-ok","name":"exec","args":{"cmd":"pwd"},"thoughtSignature":"sig-ok"}`)
 	rejected := []byte(`{"type":"function_call_part","call_id":"call-1","name":"tool_call","args":{"id":"web_search"},"thoughtSignature":"sig-1","contextHash":"wrong-hash-1"}`)
-	toolSchemas := map[string]any{
-		"exec":      map[string]any{"type": "object"},
-		"tool_call": map[string]any{"type": "object"},
+	toolSchemas := antigravityReplayToolSchemas{
+		"exec":      {clientName: "exec", schema: map[string]any{"type": "object"}},
+		"tool_call": {clientName: "tool_call", schema: map[string]any{"type": "object"}},
 	}
 	_, _ = applyAntigravityReasoningReplayItems(payload, [][]byte{applied, rejected}, toolSchemas)
 

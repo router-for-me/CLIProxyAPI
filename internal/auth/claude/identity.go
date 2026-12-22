@@ -189,6 +189,39 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	return value
 }
 
+func parseOptionalMetadataBool(raw any) *bool {
+	switch typed := raw.(type) {
+	case bool:
+		v := typed
+		return &v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true":
+			v := true
+			return &v
+		case "false":
+			v := false
+			return &v
+		}
+	}
+	return nil
+}
+
+// ReadMetadataBoolPtr reads an optional boolean metadata entry (stored as a
+// JSON bool or "true"/"false" string) under the metadata lock.
+func ReadMetadataBoolPtr(metadata *map[string]any, key string) *bool {
+	if metadata == nil {
+		return nil
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata == nil {
+		return nil
+	}
+	return parseOptionalMetadataBool((*metadata)[key])
+}
+
 // ReadMetadataStringMap reads a map[string]string metadata entry under the metadata
 // lock, copying out string pairs from either map[string]string or map[string]any.
 func ReadMetadataStringMap(metadata *map[string]any, key string) map[string]string {
@@ -496,6 +529,33 @@ func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, syst
 	systemPromptPrefix, _ = cloakMap["system-prompt-prefix"].(string)
 	cacheTTL, _ = cloakMap["cache-ttl"].(string)
 	return strings.TrimSpace(entrypoint), systemPromptPrefix, strings.TrimSpace(cacheTTL)
+}
+
+// ReadMetadataHomeCloakCallerSystemAsReminder extracts the optional
+// credential_options.cloak.caller-system-as-reminder boolean under the metadata lock.
+func ReadMetadataHomeCloakCallerSystemAsReminder(metadata *map[string]any) *bool {
+	if metadata == nil {
+		return nil
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata == nil {
+		return nil
+	}
+	opts, ok := (*metadata)["credential_options"].(map[string]any)
+	if !ok || opts == nil {
+		return nil
+	}
+	rawCloak, exists := opts["cloak"]
+	if !exists || rawCloak == nil {
+		return nil
+	}
+	cloakMap, ok := rawCloak.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return parseOptionalMetadataBool(cloakMap["caller-system-as-reminder"])
 }
 
 // StoreMetadataString writes a string-valued metadata entry under the metadata

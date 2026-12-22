@@ -5,7 +5,27 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestVertexStreamFunctionCallArgumentsFormats(t *testing.T) {
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"stream_function_call_arguments": "true"}}
+	const input = `{"tools":[{"function_declarations":[{"name":"lookup"}]}],"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["lookup"]}}}`
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, sdktranslator.FormatInteractions} {
+		doc := ojson.NewDocString(input)
+		EnableVertexStreamingArgumentsDoc(doc, auth, format)
+		if doc.String() != input {
+			t.Errorf("unexpected change for %s", format)
+		}
+	}
+	doc := ojson.NewDocString(input)
+	EnableVertexStreamingArgumentsDoc(doc, auth, sdktranslator.FormatGemini)
+	fc := doc.Get("tool_config.function_calling_config")
+	if doc.Get("toolConfig").Exists() || doc.Get("tool_config.functionCallingConfig").Exists() || !fc.Get("stream_function_call_arguments").Bool() || fc.Get("mode").String() != "ANY" || fc.Get("allowed_function_names.0").String() != "lookup" {
+		t.Fatalf("unexpected tool config: %s", doc.String())
+	}
+}
 
 func TestStripVertexToolCallIDsReusesPayloadWithoutIDs(t *testing.T) {
 	input := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"id":9007199254740993}}}]}]}`)

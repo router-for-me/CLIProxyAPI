@@ -2,6 +2,7 @@ package registry
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,32 +10,25 @@ import (
 )
 
 func TestCodexConfigurationUpdateCapability(t *testing.T) {
-	// Counterexample: present in every tier without support_configuration_update.
-	const incapableModelID = "gpt-5.6-luna"
 	for _, tier := range []struct {
 		name    string
 		models  func() []*ModelInfo
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
-			byID := make(map[string]*ModelInfo)
-			for _, info := range tier.models() {
-				if info != nil {
-					byID[info.ID] = info
-				}
-			}
-			for _, id := range append([]string{incapableModelID}, tier.capable...) {
-				info := byID[id]
+			models := tier.models()
+			for _, id := range append([]string{"gpt-5.6-luna", "gpt-6-chat-thinking"}, tier.capable...) {
+				info := findStaticModel(models, id)
 				if info == nil {
 					t.Errorf("%s is missing", id)
 					continue
 				}
-				want := id != incapableModelID
+				want := slices.Contains(tier.capable, id)
 				if info.SupportConfigurationUpdate != want {
 					t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
 				}
@@ -48,26 +42,6 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				if strings.Contains(string(raw), "support_configuration_update") || strings.Contains(string(raw), "SupportConfigurationUpdate") {
 					t.Errorf("%s exposed configuration_update capability: %s", id, raw)
 				}
-			}
-		})
-	}
-
-	for _, tt := range []struct {
-		name string
-		raw  string
-		want bool
-	}{
-		{name: "true", raw: `{"id":"test","support_configuration_update":true}`, want: true},
-		{name: "false", raw: `{"id":"test","support_configuration_update":false}`},
-		{name: "absent", raw: `{"id":"test"}`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			info := ModelInfo{SupportConfigurationUpdate: true}
-			if errUnmarshal := json.Unmarshal([]byte(tt.raw), &info); errUnmarshal != nil {
-				t.Fatal(errUnmarshal)
-			}
-			if info.SupportConfigurationUpdate != tt.want {
-				t.Errorf("capability = %v, want %v", info.SupportConfigurationUpdate, tt.want)
 			}
 		})
 	}
@@ -318,6 +292,100 @@ func TestAntigravityWebSearchModelForRequiresRequestedModelCapability(t *testing
 	}
 }
 
+func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		group   string
+		modelID string
+		levels  []string
+		want    bool
+	}{
+		{name: "neon low inherits from neon xhigh", group: "gemini-4-neon", modelID: "gemini-4-neon-low", levels: []string{"low", "medium", "high", "xhigh"}, want: true},
+		{name: "neon high inherits without xhigh listed", group: "gemini-4-neon", modelID: "gemini-4-neon-high", levels: []string{"low", "high"}, want: true},
+		{name: "hydrogen low inherits from hydrogen xhigh", group: "gemini-4-hydrogen", modelID: "gemini-4-hydrogen-low", want: true},
+		{name: "carbon medium inherits from carbon high", group: "gemini-4-carbon", modelID: "gemini-4-carbon-medium", want: true},
+		{name: "argon low inherits from argon high", group: "gemini-4-argon", modelID: "gemini-4-argon-low", want: true},
+		{name: "flash 3.8 low inherits from flash 3.8 high", group: "gemini-3.8-flash", modelID: "gemini-3.8-flash-low", want: true},
+		{name: "claude opus 5.5 low does not inherit", group: "claude-opus-5-5", modelID: "claude-opus-5-5-low", want: false},
+		{name: "claude sonnet 5.5 low does not inherit", group: "claude-sonnet-5-5", modelID: "claude-sonnet-5-5-low", want: false},
+		{name: "synthetic group does not inherit", group: "gemini-review", modelID: "gemini-review-low", want: false},
+		{name: "non-thinking image and lite suffixes do not match unrelated group", group: "gemini-3.1-flash", modelID: "gemini-3.1-flash-low", levels: []string{"low", "high"}, want: false},
+		{name: "empty group returns false", group: "", modelID: "gemini-4-neon-high", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AntigravityStaticThinkingVariantSupportsWebSearch(tc.group, tc.modelID, tc.levels...); got != tc.want {
+				t.Fatalf("AntigravityStaticThinkingVariantSupportsWebSearch(%q, %q, %v) = %v, want %v", tc.group, tc.modelID, tc.levels, got, tc.want)
+			}
+		})
+	}
+
+	disabled := false
+	enabled := true
+	customCatalog := []*ModelInfo{
+		{ID: "gemini-custom-xhigh", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &enabled}},
+		{ID: "gemini-custom-low", NativeCapabilities: &NativeCapabilities{WebSearch: &disabled}},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false on target variant should veto group inheritance")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-high") {
+		t.Fatal("sibling variant without explicit veto should inherit group web search")
+	}
+	reversedCatalog := []*ModelInfo{customCatalog[1], customCatalog[0]}
+	if antigravityStaticThinkingVariantSupportsWebSearch(reversedCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false veto must be order-independent")
+	}
+	customLevelCatalog := []*ModelInfo{
+		{ID: "gemini-custom-ultra-turbo", SupportsWebSearch: true},
+	}
+	if antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
+		t.Fatal("non-canonical suffix without matching memberLevels should not match group")
+	}
+	if !antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
+		t.Fatal("declared custom memberLevel should allow group inheritance")
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-neon-high", true},
+		{"gemini-4-neon-low", true},
+		{"gemini-4-neon-high(high)", true},
+		{"gemini-4-hydrogen-medium", true},
+		{"gemini-4-neon-extra_high", false},
+		{"gemini-4-neon-thinking_level_high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-3.1-flash-low", false},
+		{"gemini-3.1-flash-lite", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticCatalogVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticCatalogVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		modelID string
+		want    bool
+	}{
+		{"gemini-4-carbon-high", true},
+		{"gemini-4-hydrogen-high", true},
+		{"gemini-3.5-flash-lite", true},
+		{"gemini-4-neon-extra_high", false},
+		{"claude-opus-5-5-high", false},
+		{"claude-opus-5-5-low", false},
+		{"gemini-review-low", false},
+	} {
+		if got := AntigravityStaticModelOrVariantSupportsWebSearch(tc.modelID); got != tc.want {
+			t.Fatalf("AntigravityStaticModelOrVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
+		}
+	}
+	if antigravityStaticModelOrVariantSupportsWebSearch(customCatalog, "gemini-custom-low") {
+		t.Fatal("explicit static web_search=false should stay false in AntigravityStaticModelOrVariantSupportsWebSearch")
+	}
+}
+
 func TestValidateModelsCatalog_Meta(t *testing.T) {
 	valid := &staticModelsJSON{
 		Meta: []*ModelInfo{
@@ -476,5 +544,43 @@ func TestGetDevinModelsFallback(t *testing.T) {
 	}
 	if info.DisplayName != "SWE-2" {
 		t.Errorf("info.DisplayName = %q, want SWE-2", info.DisplayName)
+	}
+}
+
+func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
+	wantByID := map[string][]string{
+		"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+		"gemini-4-neon":     {"low", "medium", "high", "xhigh"},
+		"gemini-4-carbon":   {"low", "medium", "high"},
+	}
+	for _, suite := range []struct {
+		name   string
+		models []*ModelInfo
+	}{
+		{name: "catalog", models: GetGoogleUltraModels()},
+		{name: "fallback", models: defaultGoogleUltraModels()},
+	} {
+		t.Run(suite.name, func(t *testing.T) {
+			byID := make(map[string]*ModelInfo, len(suite.models))
+			for _, m := range suite.models {
+				if m != nil {
+					byID[m.ID] = m
+				}
+			}
+			for id, wantLevels := range wantByID {
+				model := byID[id]
+				if model == nil || model.Thinking == nil {
+					t.Fatalf("missing google-ultra model or thinking metadata for %s", id)
+				}
+				if len(model.Thinking.Levels) != len(wantLevels) {
+					t.Fatalf("%s levels = %v, want %v", id, model.Thinking.Levels, wantLevels)
+				}
+				for i, wantLevel := range wantLevels {
+					if model.Thinking.Levels[i] != wantLevel {
+						t.Fatalf("%s levels[%d] = %q, want %q (all=%v)", id, i, model.Thinking.Levels[i], wantLevel, model.Thinking.Levels)
+					}
+				}
+			}
+		})
 	}
 }

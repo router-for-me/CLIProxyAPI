@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(cliproxy_abi_v2 C)
+add_library(cliproxy_abi_v2 STATIC cliproxy_v2.c contract.pb-c.c)
+set_target_properties(cliproxy_abi_v2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+find_path(PROTOBUF_C_INCLUDE_DIR protobuf-c/protobuf-c.h REQUIRED)
+find_library(PROTOBUF_C_LIBRARY NAMES libprotobuf-c.a protobuf-c REQUIRED)
+target_include_directories(cliproxy_abi_v2 PUBLIC . "${PROTOBUF_C_INCLUDE_DIR}")
+target_link_libraries(cliproxy_abi_v2 PUBLIC "${PROTOBUF_C_LIBRARY}")

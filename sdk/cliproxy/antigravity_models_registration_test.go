@@ -1482,3 +1482,279 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 		t.Fatalf("expected version 2 hints to survive preemption and stale-snapshot Update, got %v", loadedHints.ModelIDs)
 	}
 }
+
+func TestAntigravityCatalogThinkingVariantsInheritStaticWebSearch(t *testing.T) {
+	auth := &coreauth.Auth{ID: "ag-catalog-ws-inherit", Provider: "antigravity"}
+	baseHints := func() antigravityModelCapabilityHints {
+		return antigravityModelCapabilityHints{
+			ModelIDs: map[string]struct{}{
+				"gemini-4-neon-xhigh":       {},
+				"gemini-4-neon-high":        {},
+				"gemini-4-neon-low":         {},
+				"gemini-4-neon-ultra-turbo": {},
+				"gemini-4-neon-extra_high":  {},
+				"claude-opus-5-5-high":      {},
+				"claude-opus-5-5-low":       {},
+				"gemini-3.5-flash-lite":     {},
+			},
+			WebSearchModelIDs: map[string]struct{}{
+				"gemini-3.5-flash-lite": {},
+			},
+			catalogModels: map[string]sdkAuth.AntigravityCatalogModel{
+				"gemini-4-neon-high":        {DisplayName: "Gemini 4 Neon (High)"},
+				"gemini-4-neon-low":         {DisplayName: "Gemini 4 Neon (Low)"},
+				"gemini-4-neon-ultra-turbo": {DisplayName: "Gemini 4 Neon (Ultra Turbo)"},
+				"gemini-4-neon-extra_high":  {DisplayName: "Gemini 4 Neon (Invalid Underscore)"},
+				"claude-opus-5-5-low":       {DisplayName: "Claude Opus 5.5 (Low)"},
+			},
+		}
+	}
+	groups := map[string]map[string]int{
+		"gemini-4-neon": {
+			"low":         262144,
+			"high":        262144,
+			"ultra-turbo": 262144,
+			"xhigh":       262144,
+		},
+		"claude-opus-5-5": {
+			"low":  64000,
+			"high": 64000,
+		},
+	}
+	svc := &Service{}
+
+	for _, tc := range []struct {
+		name  string
+		build func() antigravityModelCapabilityHints
+	}{
+		{
+			name: "direct_thinking_groups",
+			build: func() antigravityModelCapabilityHints {
+				h := baseHints()
+				h.thinkingGroups = groups
+				return h
+			},
+		},
+		{
+			name: "extracted_and_cloned_after_group_clear",
+			build: func() antigravityModelCapabilityHints {
+				h := baseHints()
+				h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+				return h.clone()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			models, _ := svc.antigravityModelsAndCandidatesForHintsWithConfig(auth, tc.build(), &config.Config{})
+			byID := make(map[string]*ModelInfo, len(models))
+			for _, m := range models {
+				byID[m.ID] = m
+			}
+			for _, id := range []string{"gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-low", "gemini-4-neon-ultra-turbo"} {
+				m := byID[id]
+				if m == nil {
+					t.Fatalf("missing model %s in registered list", id)
+				}
+				if !m.SupportsWebSearch || m.NativeCapabilities == nil || m.NativeCapabilities.WebSearch == nil || !*m.NativeCapabilities.WebSearch {
+					t.Fatalf("model %s = SupportsWebSearch:%v NativeCapabilities:%+v, want web search enabled", id, m.SupportsWebSearch, m.NativeCapabilities)
+				}
+			}
+			for _, id := range []string{"gemini-4-neon-extra_high", "claude-opus-5-5-low"} {
+				m := byID[id]
+				if m == nil || m.SupportsWebSearch || (m.NativeCapabilities != nil && m.NativeCapabilities.WebSearch != nil && *m.NativeCapabilities.WebSearch) {
+					t.Fatalf("%s should not inherit web search: %+v", id, m)
+				}
+			}
+		})
+	}
+
+	t.Run("explicit_false_overrides_both_static_and_dynamic_including_web_search_ids", func(t *testing.T) {
+		h := baseHints()
+		h.WebSearchModelIDs["gemini-4-neon-high"] = struct{}{}
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+		h.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(map[string]bool{
+			"gemini-4-neon-xhigh": false,
+			"gemini-4-neon-high":  false,
+		})
+		models, _ := svc.antigravityModelsAndCandidatesForHintsWithConfig(auth, h.clone(), &config.Config{})
+		byID := make(map[string]*ModelInfo, len(models))
+		for _, m := range models {
+			byID[m.ID] = m
+		}
+		for _, id := range []string{"gemini-4-neon-xhigh", "gemini-4-neon-high"} {
+			m := byID[id]
+			if m == nil {
+				t.Fatalf("missing %s in registered models", id)
+			}
+			if m.SupportsWebSearch || m.NativeCapabilities == nil || m.NativeCapabilities.WebSearch == nil || *m.NativeCapabilities.WebSearch {
+				t.Fatalf("model %s = SupportsWebSearch:%v NativeCapabilities:%+v, want explicit false", id, m.SupportsWebSearch, m.NativeCapabilities)
+			}
+		}
+	})
+
+	t.Run("declared_group_negative_result_not_overridden_by_name_fallback_and_longest_group_wins", func(t *testing.T) {
+		hNeg := baseHints()
+		hNeg.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
+			"gemini-4": {"neon-high": 262144},
+		})
+		modelsNeg, _ := svc.antigravityModelsAndCandidatesForHintsWithConfig(auth, hNeg, &config.Config{})
+		var negHigh *ModelInfo
+		for _, m := range modelsNeg {
+			if m.ID == "gemini-4-neon-high" {
+				negHigh = m
+				break
+			}
+		}
+		if negHigh == nil {
+			t.Fatal("missing gemini-4-neon-high in registered models")
+		}
+		if negHigh.SupportsWebSearch || (negHigh.NativeCapabilities != nil && negHigh.NativeCapabilities.WebSearch != nil && *negHigh.NativeCapabilities.WebSearch) {
+			t.Fatalf("declared negative group gemini-4/neon-high must not fall back to name heuristic: %+v", negHigh)
+		}
+
+		hOverlap := baseHints()
+		hOverlap.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
+			"gemini-4":      {"neon-high": 262144},
+			"gemini-4-neon": {"high": 262144},
+		})
+		modelsOverlap, _ := svc.antigravityModelsAndCandidatesForHintsWithConfig(auth, hOverlap, &config.Config{})
+		var overlapHigh *ModelInfo
+		for _, m := range modelsOverlap {
+			if m.ID == "gemini-4-neon-high" {
+				overlapHigh = m
+				break
+			}
+		}
+		if overlapHigh == nil || !overlapHigh.SupportsWebSearch || overlapHigh.NativeCapabilities == nil || overlapHigh.NativeCapabilities.WebSearch == nil || !*overlapHigh.NativeCapabilities.WebSearch {
+			t.Fatalf("overlapping longest group gemini-4-neon/high should inherit web search: %+v", overlapHigh)
+		}
+	})
+
+	t.Run("persisted_hints_round_trip_preserves_custom_suffix_reroute_web_search", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
+		persistAuth := &coreauth.Auth{
+			ID:       "ag-persist-custom-reroute-ws",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token":  "at-persist",
+				"refresh_token": "rt-persist",
+				"project_id":    "proj-persist",
+			},
+		}
+		h := baseHints()
+		h.deprecatedModelReroutes = map[string]string{
+			"legacy-neon-custom": "gemini-4-neon-ultra-turbo",
+		}
+		h.deprecatedModelEnums = map[string]string{
+			"legacy-neon-custom": "MODEL_PLACEHOLDER_M539",
+		}
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(persistAuth)
+		h.routeFingerprint = sdkAuth.AntigravityCapabilityRouteFingerprint("", sdkAuth.AntigravityUserAgent())
+		h.expiresAt = time.Now().Add(time.Hour)
+
+		endpoint := sdkAuth.AntigravityModelBaseURLDaily
+		persistedVal := buildPersistedAntigravityCapabilityHintsValue("proj-persist", endpoint, h.clone())
+		persistAuth.Metadata[antigravityPersistedHintsMetaKey] = persistedVal
+
+		parsed, okParsed := parsePersistedAntigravityCapabilityHints(persistAuth.Metadata, "proj-persist", endpoint)
+		if !okParsed {
+			t.Fatal("parsePersistedAntigravityCapabilityHints() = false")
+		}
+		if _, ok := parsed.WebSearchModelIDs["gemini-4-neon-ultra-turbo"]; !ok {
+			t.Fatalf("persisted WebSearchModelIDs = %v, want gemini-4-neon-ultra-turbo", parsed.WebSearchModelIDs)
+		}
+
+		sel := coreauth.SelectAntigravityModel(t.Context(), persistAuth, "legacy-neon-custom", "", nil)
+		if sel.ID != "gemini-4-neon-ultra-turbo" || sel.Enum != "MODEL_PLACEHOLDER_M539" || !sel.WebSearch {
+			t.Fatalf("SelectAntigravityModel(persisted custom reroute) = %+v, want ID=gemini-4-neon-ultra-turbo Enum=MODEL_PLACEHOLDER_M539 WebSearch=true", sel)
+		}
+	})
+
+	t.Run("persisted_hints_round_trip_preserves_explicit_false_veto_on_reroute", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
+		vetoAuth := &coreauth.Auth{
+			ID:       "ag-persist-explicit-veto-ws",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token":  "at-veto",
+				"refresh_token": "rt-veto",
+				"project_id":    "proj-veto",
+			},
+		}
+		h := baseHints()
+		h.deprecatedModelReroutes = map[string]string{
+			"legacy-neon-veto": "gemini-4-neon-high",
+		}
+		h.deprecatedModelEnums = map[string]string{
+			"legacy-neon-veto": "MODEL_PLACEHOLDER_M532",
+		}
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(groups)
+		h.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(map[string]bool{
+			"gemini-4-neon-high": false,
+		})
+		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(vetoAuth)
+		h.routeFingerprint = sdkAuth.AntigravityCapabilityRouteFingerprint("", sdkAuth.AntigravityUserAgent())
+		h.expiresAt = time.Now().Add(time.Hour)
+
+		endpoint := sdkAuth.AntigravityModelBaseURLDaily
+		vetoAuth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue("proj-veto", endpoint, h.clone())
+
+		parsed, okParsed := parsePersistedAntigravityCapabilityHints(vetoAuth.Metadata, "proj-veto", endpoint)
+		if !okParsed {
+			t.Fatal("parsePersistedAntigravityCapabilityHints() = false")
+		}
+		if enabled, exists := parsed.explicitThinkingWebSearch["gemini-4-neon-high"]; !exists || enabled {
+			t.Fatalf("parsed explicitThinkingWebSearch = %v, want gemini-4-neon-high=false", parsed.explicitThinkingWebSearch)
+		}
+		sel := coreauth.SelectAntigravityModel(t.Context(), vetoAuth, "legacy-neon-veto", "", nil)
+		if sel.ID != "gemini-4-neon-high" || sel.Enum != "MODEL_PLACEHOLDER_M532" || sel.WebSearch || !sel.WebSearchExplicit {
+			t.Fatalf("SelectAntigravityModel(persisted explicit false reroute) = %+v, want ID=gemini-4-neon-high WebSearch=false WebSearchExplicit=true", sel)
+		}
+		selDirect := coreauth.SelectAntigravityModel(t.Context(), vetoAuth, "gemini-4-neon-high", "", nil)
+		if selDirect.ID != "gemini-4-neon-high" || selDirect.WebSearch || !selDirect.WebSearchExplicit {
+			t.Fatalf("SelectAntigravityModel(persisted explicit false direct) = %+v, want WebSearch=false WebSearchExplicit=true", selDirect)
+		}
+	})
+
+	t.Run("persisted_hints_round_trip_preserves_declared_group_negative_on_reroute", func(t *testing.T) {
+		t.Setenv("USE_AICODE", "")
+		negAuth := &coreauth.Auth{
+			ID:       "ag-persist-group-neg-ws",
+			Provider: "antigravity",
+			Metadata: map[string]any{
+				"access_token":  "at-neg",
+				"refresh_token": "rt-neg",
+				"project_id":    "proj-neg",
+			},
+		}
+		h := baseHints()
+		h.deprecatedModelReroutes = map[string]string{
+			"legacy-neon-neg": "gemini-4-neon-high",
+		}
+		h.deprecatedModelEnums = map[string]string{
+			"legacy-neon-neg": "MODEL_PLACEHOLDER_M532",
+		}
+		h.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(map[string]map[string]int{
+			"gemini-4": {"neon-high": 262144},
+		})
+		h.grantFingerprint = coreauth.AntigravityAuthGrantFingerprint(negAuth)
+		h.routeFingerprint = sdkAuth.AntigravityCapabilityRouteFingerprint("", sdkAuth.AntigravityUserAgent())
+		h.expiresAt = time.Now().Add(time.Hour)
+
+		endpoint := sdkAuth.AntigravityModelBaseURLDaily
+		negAuth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue("proj-neg", endpoint, h.clone())
+
+		parsed, okParsed := parsePersistedAntigravityCapabilityHints(negAuth.Metadata, "proj-neg", endpoint)
+		if !okParsed {
+			t.Fatal("parsePersistedAntigravityCapabilityHints() = false")
+		}
+		if enabled, exists := parsed.thinkingGroupWebSearch["gemini-4-neon-high"]; !exists || enabled {
+			t.Fatalf("parsed thinkingGroupWebSearch = %v, want gemini-4-neon-high=false", parsed.thinkingGroupWebSearch)
+		}
+		sel := coreauth.SelectAntigravityModel(t.Context(), negAuth, "legacy-neon-neg", "", nil)
+		if sel.ID != "gemini-4-neon-high" || sel.Enum != "MODEL_PLACEHOLDER_M532" || sel.WebSearch || !sel.WebSearchExplicit {
+			t.Fatalf("SelectAntigravityModel(persisted group negative reroute) = %+v, want ID=gemini-4-neon-high WebSearch=false WebSearchExplicit=true", sel)
+		}
+	})
+}

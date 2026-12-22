@@ -13,10 +13,23 @@ const (
 	pluginOAuthModelAliasesAttributeKey = "plugin_model_aliases"
 )
 
-type modelAliasEntry interface {
+// ModelAliasEntry exposes alias and response mapping rules from typed or stored config.
+type ModelAliasEntry interface {
 	GetName() string
 	GetAlias() string
 	GetForceMapping() bool
+}
+
+type modelAliasEntry = ModelAliasEntry
+
+// ResolveConfiguredModel selects the first upstream route and the matching
+// response rewrite for an API-key model, including thinking suffixes.
+func ResolveConfiguredModel(requested string, entries []ModelAliasEntry) OAuthModelAliasResult {
+	result := resolveModelAliasResultFromConfigModels(requested, entries)
+	if result.UpstreamModel == "" {
+		result.UpstreamModel = resolveModelAliasFromConfigModels(requested, entries)
+	}
+	return result
 }
 
 // oauthModelAliasEntry stores the upstream model name and mapping flags for an alias.
@@ -26,7 +39,8 @@ type oauthModelAliasEntry struct {
 	forceMapping  bool
 }
 
-type oauthModelAliasTable struct {
+// OAuthModelAliasTable is an immutable index of channel aliases.
+type OAuthModelAliasTable struct {
 	// reverse maps channel -> alias (lower) -> entry with upstream model and flags.
 	reverse map[string]map[string]oauthModelAliasEntry
 }
@@ -38,11 +52,12 @@ type OAuthModelAliasResult struct {
 	OriginalAlias string // client-visible model for response rewrite; only applied when ForceMapping is true (see rewriteForceMappedResponse / wrapStreamResult)
 }
 
-func compileOAuthModelAliasTable(aliases map[string][]internalconfig.OAuthModelAlias) *oauthModelAliasTable {
+// CompileOAuthModelAliasTable builds a reusable channel index.
+func CompileOAuthModelAliasTable(aliases map[string][]internalconfig.OAuthModelAlias) *OAuthModelAliasTable {
 	if len(aliases) == 0 {
-		return &oauthModelAliasTable{}
+		return &OAuthModelAliasTable{}
 	}
-	out := &oauthModelAliasTable{
+	out := &OAuthModelAliasTable{
 		reverse: make(map[string]map[string]oauthModelAliasEntry, len(aliases)),
 	}
 	for rawChannel, entries := range aliases {
@@ -87,10 +102,10 @@ func (m *Manager) SetOAuthModelAlias(aliases map[string][]internalconfig.OAuthMo
 	if m == nil {
 		return
 	}
-	table := compileOAuthModelAliasTable(aliases)
+	table := CompileOAuthModelAliasTable(aliases)
 	// atomic.Value requires non-nil store values.
 	if table == nil {
-		table = &oauthModelAliasTable{}
+		table = &OAuthModelAliasTable{}
 	}
 	m.publishOAuthModelAliasAndReconcileStates(nil, table)
 }
@@ -135,7 +150,7 @@ func (m *Manager) configuredOAuthAliasRoutes(auth *Auth) []oauthResolvedAliasRou
 		addAlias(entry.Alias)
 	}
 	raw := m.oauthModelAlias.Load()
-	if table, _ := raw.(*oauthModelAliasTable); table != nil && table.reverse != nil {
+	if table, _ := raw.(*OAuthModelAliasTable); table != nil && table.reverse != nil {
 		for _, entry := range table.reverse[channel] {
 			addAlias(entry.configAlias)
 		}
@@ -312,14 +327,11 @@ func (m *Manager) resolveOAuthUpstreamModel(auth *Auth, requestedModel string) s
 }
 
 func (m *Manager) resolveOAuthModelAliasWithResult(auth *Auth, requestedModel string) OAuthModelAliasResult {
-	channel := modelAliasChannel(auth)
-	if channel == "" {
-		return OAuthModelAliasResult{}
+	var table *OAuthModelAliasTable
+	if m != nil {
+		table, _ = m.oauthModelAlias.Load().(*OAuthModelAliasTable)
 	}
-	if result, matched := resolveUpstreamModelFromAliases(OAuthModelAliasesFromAttributes(authAttributes(auth)), requestedModel); matched {
-		return result
-	}
-	return resolveUpstreamModelFromAliasTable(m, auth, requestedModel, channel)
+	return table.Resolve(auth, requestedModel)
 }
 
 // lookupExactOAuthModelAlias reads the configured entry without suffix fallback or inheritance.
@@ -333,7 +345,7 @@ func (m *Manager) lookupExactOAuthModelAlias(auth *Auth, alias string) oauthMode
 			return oauthModelAliasEntry{upstreamModel: entry.Name, configAlias: entry.Alias, forceMapping: entry.ForceMapping}
 		}
 	}
-	if table, _ := m.oauthModelAlias.Load().(*oauthModelAliasTable); table != nil {
+	if table, _ := m.oauthModelAlias.Load().(*OAuthModelAliasTable); table != nil {
 		return table.reverse[channel][strings.ToLower(alias)]
 	}
 	return oauthModelAliasEntry{}
@@ -475,19 +487,19 @@ func (m *Manager) applyOAuthModelAliasWithResult(auth *Auth, requestedModel stri
 	return result
 }
 
-func resolveUpstreamModelFromAliasTable(m *Manager, auth *Auth, requestedModel, channel string) OAuthModelAliasResult {
-	if m == nil || auth == nil {
-		return OAuthModelAliasResult{}
-	}
+// Resolve maps the requested model using per-credential rules before channel
+// aliases, retaining the request suffix and response rewrite policy.
+func (table *OAuthModelAliasTable) Resolve(auth *Auth, requestedModel string) OAuthModelAliasResult {
+	channel := modelAliasChannel(auth)
 	if channel == "" {
 		return OAuthModelAliasResult{}
 	}
-
+	if result, matched := resolveUpstreamModelFromAliases(OAuthModelAliasesFromAttributes(authAttributes(auth)), requestedModel); matched {
+		return result
+	}
 	requestResult, candidates := modelAliasLookupCandidates(requestedModel)
 	baseModel := requestResult.ModelName
 
-	raw := m.oauthModelAlias.Load()
-	table, _ := raw.(*oauthModelAliasTable)
 	if table == nil || table.reverse == nil {
 		return OAuthModelAliasResult{}
 	}
@@ -545,6 +557,37 @@ func resolveUpstreamModelFromAliasTable(m *Manager, auth *Auth, requestedModel, 
 	return OAuthModelAliasResult{}
 }
 
+// OAuthModelAliasesForAuth merges account and channel aliases for model publication.
+// The first mapping for a visible alias wins, matching execution lookup.
+func OAuthModelAliasesForAuth(attributes map[string]string, globalAliases []internalconfig.OAuthModelAlias) []internalconfig.OAuthModelAlias {
+	perAuthAliases := OAuthModelAliasesFromAttributes(attributes)
+	if len(perAuthAliases) == 0 {
+		return globalAliases
+	}
+	if len(globalAliases) == 0 {
+		return perAuthAliases
+	}
+	out := make([]internalconfig.OAuthModelAlias, 0, len(perAuthAliases)+len(globalAliases))
+	seenAlias := make(map[string]struct{}, len(perAuthAliases)+len(globalAliases))
+	add := func(aliases []internalconfig.OAuthModelAlias) {
+		for _, entry := range aliases {
+			alias := strings.TrimSpace(entry.Alias)
+			if alias == "" {
+				continue
+			}
+			key := strings.ToLower(alias)
+			if _, exists := seenAlias[key]; exists {
+				continue
+			}
+			seenAlias[key] = struct{}{}
+			out = append(out, entry)
+		}
+	}
+	add(perAuthAliases)
+	add(globalAliases)
+	return out
+}
+
 // modelAliasChannel extracts the OAuth model alias channel from an Auth object.
 // It determines the provider and auth kind from the Auth's attributes and delegates
 // to OAuthModelAliasChannel for the actual channel resolution.
@@ -578,7 +621,7 @@ func OAuthModelAliasChannel(provider, authKind string) string {
 		return "claude"
 	case "codex":
 		return "codex"
-	case "aistudio", "antigravity", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "xai", "meta":
+	case "aistudio", "antigravity", "google-ultra", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "xai", "meta":
 		return provider
 	default:
 		return provider
@@ -593,4 +636,85 @@ func normalizeOAuthModelAliasAuthKind(authKind string) string {
 	default:
 		return authKind
 	}
+}
+
+// PublishOAuthAliases applies CPA's fork, ordering and collision rules to a
+// host catalog. The host supplies its model identity and clone operations.
+func PublishOAuthAliases[T any](aliases []internalconfig.OAuthModelAlias, models []*T, modelID func(*T) string, cloneAlias func(*T, string, internalconfig.OAuthModelAlias) *T) []*T {
+	forward := make(map[string][]internalconfig.OAuthModelAlias, len(aliases))
+	for _, entry := range aliases {
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Alias = strings.TrimSpace(entry.Alias)
+		entry.DisplayName = strings.TrimSpace(entry.DisplayName)
+		if entry.Name == "" || entry.Alias == "" || entry.Name == entry.Alias {
+			continue
+		}
+		key := strings.ToLower(entry.Name)
+		forward[key] = append(forward[key], entry)
+	}
+	if len(forward) == 0 {
+		return models
+	}
+
+	out := make([]*T, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		id := strings.TrimSpace(modelID(model))
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		entries := forward[key]
+		if len(entries) == 0 {
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, model)
+			continue
+		}
+
+		keepOriginal := false
+		for _, entry := range entries {
+			if entry.Fork {
+				keepOriginal = true
+				break
+			}
+		}
+		if keepOriginal {
+			if _, exists := seen[id]; !exists {
+				seen[id] = struct{}{}
+				out = append(out, model)
+			}
+		}
+
+		addedAlias := false
+		for _, entry := range entries {
+			mappedID := entry.Alias
+			if mappedID == "" {
+				continue
+			}
+			if mappedID == id {
+				continue
+			}
+			if _, exists := seen[mappedID]; exists {
+				continue
+			}
+			seen[mappedID] = struct{}{}
+			out = append(out, cloneAlias(model, id, entry))
+			addedAlias = true
+		}
+
+		if !keepOriginal && !addedAlias {
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, model)
+		}
+	}
+	return out
 }

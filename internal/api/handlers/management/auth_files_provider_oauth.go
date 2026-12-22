@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
@@ -313,6 +314,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	}
 
 	isWebUI := isWebUIRequest(c)
+	callbackPort := codexCallbackPort
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/codex/callback")
@@ -321,8 +323,16 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
 			return
 		}
+		siwcTargetURL, errSIWCTarget := h.managementCallbackURL("/v8/management/oauth/callback")
+		if errSIWCTarget != nil {
+			log.WithError(errSIWCTarget).Error("failed to compute SIWC callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
 		var errStart error
-		if forwarder, errStart = startCallbackForwarder(codexCallbackPort, "codex", targetURL); errStart != nil {
+		if forwarder, errStart = startCallbackForwarderWithTargetResolver(callbackPort, "codex", func(r *http.Request) string {
+			return h.resolveCodexCallbackForwardTarget(r, targetURL, siwcTargetURL)
+		}); errStart != nil {
 			log.WithError(errStart).Error("failed to start codex callback forwarder")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
 			return
@@ -331,7 +341,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 	go func() {
 		if isWebUI {
-			defer stopCallbackForwarderInstance(codexCallbackPort, forwarder)
+			defer stopCallbackForwarderInstance(callbackPort, forwarder)
 		}
 
 		// Wait for callback file
@@ -2330,6 +2340,119 @@ func (h *Handler) rollbackSavedPluginLoginRecords(ctx context.Context, rollbacks
 			h.removeAuthsForPath(ctx, savedPath, savedPath)
 		}
 	}
+}
+
+// RequestGoogleUltraToken initiates the Google AI Ultra OAuth flow with PKCE and RFC 9449 DPoP.
+func (h *Handler) RequestGoogleUltraToken(c *gin.Context) {
+	ctx := context.Background()
+	ctx = PopulateAuthContext(ctx, c)
+
+	fmt.Println("Initializing Google AI Ultra authentication...")
+
+	sessionProxyURL := oauthSessionProxyURLFromContext(c)
+	cfg := h.oauthConfigWithProxy(sessionProxyURL)
+	state, errState := misc.GenerateRandomState()
+	if errState != nil {
+		log.Errorf("Failed to generate state parameter: %v", errState)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
+		return
+	}
+	login, errLogin := sdkAuth.BeginBrowserLogin(ctx, cfg, "google-ultra", state, cfg != nil && googleultra.ShouldForceReconsent(cfg.AuthDir))
+	if errLogin != nil {
+		if errors.Is(errLogin, sdkAuth.ErrLoginNotConfigured) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": errLogin.Error()})
+		} else {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization URL"})
+		}
+		return
+	}
+	RegisterOAuthSessionWithProxy(state, "google-ultra", sessionProxyURL)
+	respPayload := gin.H{"status": "ok", "url": login.URL, "state": state, "expires_in": int(login.Lifetime.Seconds())}
+	bindOAuthSessionTarget(c, state, respPayload)
+
+	isWebUI := isWebUIRequest(c)
+	var forwarder *callbackForwarder
+	if isWebUI {
+		targetURL, errTarget := h.managementCallbackURL("/google-ultra/callback")
+		if errTarget != nil {
+			CancelOAuthSession(state)
+			log.WithError(errTarget).Error("failed to compute google-ultra callback target")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "callback server unavailable"})
+			return
+		}
+		var errStart error
+		if forwarder, errStart = startCallbackForwarder(googleultra.CallbackPort, "google-ultra", targetURL); errStart != nil {
+			CancelOAuthSession(state)
+			log.WithError(errStart).Error("failed to start google-ultra callback forwarder")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start callback server"})
+			return
+		}
+	}
+
+	go func() {
+		if isWebUI {
+			defer stopCallbackForwarderInstance(googleultra.CallbackPort, forwarder)
+		}
+
+		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-google-ultra-%s.oauth", state))
+		defer func() {
+			if errRemove := os.Remove(waitFile); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+				log.Warn("Failed to clean up Google AI Ultra OAuth callback file")
+			}
+		}()
+
+		deadline := time.Now().Add(login.Lifetime)
+		var authCode string
+		for {
+			if !IsOAuthSessionPending(state, "google-ultra") {
+				return
+			}
+			if time.Now().After(deadline) {
+				log.Error("google-ultra oauth flow timed out")
+				SetOAuthSessionError(state, "OAuth flow timed out")
+				return
+			}
+			if data, errReadFile := os.ReadFile(waitFile); errReadFile == nil {
+				var payload map[string]string
+				_ = json.Unmarshal(data, &payload)
+				_ = os.Remove(waitFile)
+				if errStr := strings.TrimSpace(payload["error"]); errStr != "" {
+					SetOAuthSessionError(state, "Authentication failed")
+					return
+				}
+				if payloadState := strings.TrimSpace(payload["state"]); payloadState != "" && payloadState != state {
+					log.Errorf("google-ultra authentication failed: state mismatch")
+					SetOAuthSessionError(state, "Authentication failed: state mismatch")
+					return
+				}
+				authCode = strings.TrimSpace(payload["code"])
+				if authCode == "" {
+					log.Error("google-ultra authentication failed: code not found")
+					SetOAuthSessionError(state, "Authentication failed: code not found")
+					return
+				}
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+
+		record, errExchange := sdkAuth.CompleteBrowserLogin(ctx, cfg, login.SessionProvider, state, authCode, login.SessionData, nil)
+		if errExchange != nil {
+			if errors.Is(errExchange, googleultra.ErrScopeMissing) || errors.Is(errExchange, googleultra.ErrMissingRefreshToken) {
+				googleultra.MarkReconsentRequired(cfg.AuthDir)
+			}
+			log.Error("google-ultra token exchange failed")
+			SetOAuthSessionError(state, "Failed to exchange token")
+			return
+		}
+		googleultra.ClearReconsentRequired(cfg.AuthDir)
+
+		if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "google-ultra", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+			fmt.Println("Google AI Ultra authentication successful")
+		}
+	}()
+
+	c.JSON(http.StatusOK, respPayload)
 }
 
 // PopulateAuthContext extracts request info and adds it to the context

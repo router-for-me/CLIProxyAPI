@@ -760,3 +760,104 @@ func TestCodexExecutorOptimizeMultiAgentV2RestoresDottedFlatToolName(t *testing.
 		t.Fatalf("execute output name = %q, want spawn_agent; payload=%s", executeName, response.Payload)
 	}
 }
+
+func TestCodexExecutorOptimizeMultiAgentV2IncrementalSendMessage(t *testing.T) {
+	var upstreamBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		upstreamBody, _ = io.ReadAll(request.Body)
+		namespace := ojson.GetBytes(upstreamBody, "input.0.tools.0.name").String()
+		if request.URL.Path == "/responses/compact" {
+			w.Header().Set("Content-Type", "application/json")
+			compact := fmt.Sprintf(`{"id":"resp_1","object":"response.compaction","output":[{"type":"function_call","name":"send_message","namespace":%q,"arguments":"{}","call_id":"call_1"}]}`, namespace)
+			_, _ = w.Write([]byte(compact))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		completed := fmt.Sprintf(`data: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[{"type":"function_call","name":"send_message","namespace":%q,"arguments":"{}","call_id":"call_1"}]}}`+"\n\n", namespace)
+		_, _ = w.Write([]byte(completed))
+	}))
+	defer server.Close()
+
+	payload := []byte(`{
+		"model":"gpt-5.4",
+		"stream":true,
+		"input":[
+			{
+				"type":"additional_tools",
+				"role":"developer",
+				"tools":[
+					{
+						"type":"namespace",
+						"name":"collaboration",
+						"tools":[
+							{
+								"type":"function",
+								"name":"send_message",
+								"description":"Send a message.",
+								"parameters":{
+									"type":"object",
+									"properties":{
+										"message":{"type":"string","encrypted":true},
+										"target":{"type":"string"}
+									},
+									"required":["target","message"],
+									"additionalProperties":false
+								}
+							}
+						]
+					}
+				]
+			},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply OK."}]}
+		]
+	}`)
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"base_url": server.URL,
+		"api_key":  "test",
+	}}
+	executor := NewCodexExecutor(&config.Config{SDKConfig: config.SDKConfig{Client: config.ClientConfig{Codex: config.CodexClientConfig{OptimizeMultiAgentV2: true}}}})
+
+	for _, mode := range []string{"execute", "stream", "compact"} {
+		t.Run(mode, func(t *testing.T) {
+			upstreamBody = nil
+			req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+			opts := cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FromString("openai-response"),
+				Headers:      http.Header{"User-Agent": []string{"codex_exec/0.179.0"}},
+			}
+
+			var clientPayload []byte
+			switch mode {
+			case "stream":
+				result, errStream := executor.ExecuteStream(context.Background(), auth, req, opts)
+				if errStream != nil {
+					t.Fatalf("ExecuteStream() error = %v", errStream)
+				}
+				for chunk := range result.Chunks {
+					clientPayload = append(clientPayload, chunk.Payload...)
+				}
+			case "compact":
+				opts.Alt = "responses/compact"
+				response, errExecute := executor.Execute(context.Background(), auth, req, opts)
+				if errExecute != nil {
+					t.Fatalf("compact Execute() error = %v", errExecute)
+				}
+				clientPayload = response.Payload
+			default:
+				response, errExecute := executor.Execute(context.Background(), auth, req, opts)
+				if errExecute != nil {
+					t.Fatalf("Execute() error = %v", errExecute)
+				}
+				clientPayload = response.Payload
+			}
+
+			if namespace := ojson.GetBytes(upstreamBody, "input.0.tools.0.name").String(); namespace != "collaboration-optimize" {
+				t.Fatalf("upstream namespace = %q, want collaboration-optimize", namespace)
+			}
+			if encrypted := ojson.GetBytes(upstreamBody, "input.0.tools.0.tools.0.parameters.properties.message.encrypted"); encrypted.Exists() {
+				t.Fatalf("message.encrypted was not removed: %s", encrypted.Raw)
+			}
+			assertCodexSpawnAgentClientNamespace(t, clientPayload)
+		})
+	}
+}

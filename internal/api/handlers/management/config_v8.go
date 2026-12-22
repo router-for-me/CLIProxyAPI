@@ -20,6 +20,8 @@ const ConfigV8ContextKey = "management.config-v8"
 
 // ConfigV8 serves the persisted configuration using v8 names. GET is a view;
 // only a successful configuration mutation migrates the stored document.
+// GET /config.yaml?raw=true returns the exact stored file bytes without v8
+// layout projection or re-encoding.
 //
 // Reads return an ETag holding the SHA-256 of the on-disk config bytes.
 // Writes honour an optional If-Match against that token, so a client can
@@ -41,6 +43,16 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusPreconditionFailed, gin.H{"error": "precondition_failed"})
 		return
 	}
+	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
+	if c.Request.Method == http.MethodGet && yamlRequest && configV8RawYAMLRequested(c) {
+		rawBytes := onDisk.Bytes()
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("ETag", configV8ETag(diskHash))
+		useConfigServerID(c, rawConfigServerID(rawBytes, managementRequestIdentity(c).id))
+		c.Data(http.StatusOK, configYAMLContentType(rawBytes), rawBytes)
+		return
+	}
 	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": err.Error()})
@@ -57,7 +69,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	if path != "" {
 		parts = strings.Split(path, "/")
 	}
-	yamlRequest := strings.HasSuffix(c.FullPath(), "/config.yaml")
 	if c.Request.Method == http.MethodGet {
 		id, errID := config.ProjectConfigServerID(root, managementRequestIdentity(c).id)
 		if errID != nil {
@@ -232,10 +243,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		}
 	}
 	data = normalized
-	if errArchive := config.ValidateV8ConfigArchives(data, commentedSections); errArchive != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
-		return
-	}
 	// Save the validated canonical tree directly: projecting runtime defaults
 	// back onto it loses explicit nulls, empty maps, and opaque plugin settings.
 	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, data)
@@ -274,6 +281,26 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	c.Header("ETag", configV8ETag(next.SourceHash))
 	useConfigServerID(c, id)
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "config-version": 8, "server-id": id})
+}
+
+func configV8RawYAMLRequested(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	raw := strings.TrimSpace(c.Query("raw"))
+	return strings.EqualFold(raw, "true") || raw == "1"
+}
+
+func rawConfigServerID(rawBytes []byte, fallback string) string {
+	doc, errDecode := config.DecodeFirstConfigDocument(rawBytes)
+	if errDecode != nil || doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return fallback
+	}
+	id, errID := config.ProjectConfigServerID(doc.Content[0], fallback)
+	if errID != nil || id == "" {
+		return fallback
+	}
+	return id
 }
 
 func configYAMLContentType(data []byte) string {

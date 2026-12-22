@@ -39,6 +39,7 @@ const (
 const (
 	APIEndpoint                     = "https://cloudcode-pa.googleapis.com"
 	DailyAPIEndpoint                = "https://daily-cloudcode-pa.googleapis.com"
+	DailySandboxAPIEndpoint         = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 	APIVersion                      = "v1internal"
 	AICodeAPIEndpoint               = "https://aicode.googleapis.com"
 	AICodePreprodAPIEndpoint        = "https://preprod-aicode.sandbox.googleapis.com"

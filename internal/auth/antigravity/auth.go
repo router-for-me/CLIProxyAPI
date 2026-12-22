@@ -439,6 +439,8 @@ const (
 // GoogleInBandRPCError represents a Google RPC error envelope extracted from
 // an HTTP response body (either {"error":{...}} or [{"error":{...}}]).
 type GoogleInBandRPCError struct {
+	HasUntypedDenial      bool
+	PolicyApprovalID      string
 	Code                  int
 	Status                string
 	RawStatus             string
@@ -705,7 +707,7 @@ func parseGoogleInBandRPCErrorObject(obj ojson.Result, info GoogleRPCErrorInfoSu
 		if !singleObject && !isNonEmptyNonObjectRPCError(errNode) {
 			return GoogleInBandRPCError{}, false
 		}
-		return GoogleInBandRPCError{HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
+		return GoogleInBandRPCError{HasUntypedDenial: info.HasUntypedDenial, PolicyApprovalID: info.PolicyApprovalID, HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
 	}
 	switch errNode.Type {
 	case ojson.String:
@@ -778,6 +780,8 @@ func parseGoogleInBandRPCErrorObject(obj ojson.Result, info GoogleRPCErrorInfoSu
 			return GoogleInBandRPCError{}, false
 		}
 	}
+	out.HasUntypedDenial = info.HasUntypedDenial
+	out.PolicyApprovalID = info.PolicyApprovalID
 	out.HasErrorInfo = info.HasErrorInfo
 	out.ErrorInfoReasons = info.Reasons
 	out.HasStrictDenial = info.StrictDenialReason != ""
@@ -832,6 +836,8 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		}
 		if hasObject && info.StrictDenialReason != "" {
 			return GoogleInBandRPCError{
+				HasUntypedDenial:   info.HasUntypedDenial,
+				PolicyApprovalID:   info.PolicyApprovalID,
 				HasErrorInfo:       info.HasErrorInfo,
 				HasStrictDenial:    true,
 				StrictDenialReason: info.StrictDenialReason,
@@ -1460,23 +1466,13 @@ func extractAntigravityPaidTierID(loadResp map[string]any) string {
 }
 
 func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string) (map[string]any, error) {
-	userAgent := o.shortUserAgent()
-	doc := ojson.NewDocString("{}")
-	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
-	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {
-		_ = doc.Set("cloudaicompanionProject", trimmedProject)
-	}
-
-	// Always discover against the fixed endpoint so a broken dynamic endpoint cannot wedge future discovery.
-	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", DailyAPIEndpoint, APIVersion)
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(doc.String()))
+	// Keep initial project discovery independent of any dynamically selected endpoint.
+	req, errReq := (CloudCodeProbeRequest{
+		AccessToken: accessToken, UserAgent: o.shortUserAgent(), ProjectID: cloudaicompanionProject,
+	}).NewRequest(ctx, LoadCodeAssistPath, "")
 	if errReq != nil {
 		return nil, fmt.Errorf("create request: %w", errReq)
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {

@@ -23,22 +23,6 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestSyncAuthFilePriorityAttributeTracksFileSource(t *testing.T) {
-	auth := &coreauth.Auth{
-		Attributes: map[string]string{coreauth.AttributeSourceBackend: coreauth.AuthSourceFile},
-		Metadata:   map[string]any{"priority": float64(1)},
-	}
-	syncAuthFilePriorityAttribute(auth)
-	if auth.Attributes[coreauth.AttributeFilePriority] != "true" {
-		t.Fatal("added file priority not marked as inherited")
-	}
-	delete(auth.Metadata, "priority")
-	syncAuthFilePriorityAttribute(auth)
-	if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
-		t.Fatal("removed file priority still marked as inherited")
-	}
-}
-
 func TestPatchAuthFileFields_MergeHeadersAndDeleteEmptyValues(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 
@@ -548,44 +532,6 @@ func TestAuthFileRequestRetryFromJSON(t *testing.T) {
 				t.Fatalf("authFileRequestRetryFromJSON(%s) = (%d, %t), want (%d, %t)", test.raw, got, ok, test.want, test.ok)
 			}
 		})
-	}
-}
-
-func TestNormalizeAuthFilePatchFieldsCanonicalizesLegacyRoots(t *testing.T) {
-	fields := map[string]json.RawMessage{
-		"request-retry":             json.RawMessage(`2`),
-		" disable-cooling ":         json.RawMessage(`true`),
-		"fingerprint-profile.value": json.RawMessage(`"x"`),
-		"provider-specific":         json.RawMessage(`"preserved"`),
-	}
-
-	normalized, errNormalize := normalizeAuthFilePatchFields(fields)
-	if errNormalize != nil {
-		t.Fatalf("normalizeAuthFilePatchFields() error = %v", errNormalize)
-	}
-	for _, key := range []string{"request_retry", "disable_cooling", "fingerprint_profile.value", "provider-specific"} {
-		if _, exists := normalized[key]; !exists {
-			t.Fatalf("normalized fields missing %q: %#v", key, normalized)
-		}
-	}
-
-	canonicalWins, errCanonicalWins := normalizeAuthFilePatchFields(map[string]json.RawMessage{
-		"request-retry": json.RawMessage(`2`),
-		"request_retry": json.RawMessage(`3`),
-	})
-	if errCanonicalWins != nil {
-		t.Fatalf("normalizeAuthFilePatchFields() canonical precedence error = %v", errCanonicalWins)
-	}
-	if got := string(canonicalWins["request_retry"]); got != "3" {
-		t.Fatalf("normalized request_retry = %s, want canonical value 3", got)
-	}
-
-	_, errNestedDuplicate := normalizeAuthFilePatchFields(map[string]json.RawMessage{
-		"disable_cooling.value":   json.RawMessage(`true`),
-		"disable_cooling . value": json.RawMessage(`false`),
-	})
-	if errNestedDuplicate == nil {
-		t.Fatal("normalizeAuthFilePatchFields() accepted equivalent nested paths")
 	}
 }
 

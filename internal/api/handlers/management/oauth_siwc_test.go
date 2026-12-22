@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +39,10 @@ type testSIWCOAuth struct {
 
 func (s *testSIWCOAuth) GenerateSIWCAuthURL(state, nonce, deviceID, redirect string, pkce *codex.PKCECodes) (string, error) {
 	return codex.NewCodexAuth(nil).GenerateSIWCAuthURL(state, nonce, deviceID, redirect, pkce)
+}
+
+func (s *testSIWCOAuth) GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redirect string, pkce *codex.PKCECodes) (string, error) {
+	return codex.NewCodexAuth(nil).GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redirect, pkce)
 }
 
 func (s *testSIWCOAuth) ExchangeSIWCCodeForTokens(ctx context.Context, code, clientID, redirect, deviceID string, pkce *codex.PKCECodes) (*codex.CodexSIWCTokenData, error) {
@@ -159,13 +164,20 @@ func (f *siwcFixture) start(t *testing.T) (string, *siwcBindSession) {
 	if errURL != nil {
 		t.Fatal(errURL)
 	}
-	q := u.Query()
-	if q.Get("client_id") != codex.SIWCDynamicClientID || q.Get("redirect_uri") != codex.SIWCRedirectURI || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
-		t.Fatal("missing SIWC authorization parameters")
-	}
 	session, ok := f.store.Get(response.State)
 	if !ok || session.SIWC == nil {
 		t.Fatal("missing SIWC session")
+	}
+	q := u.Query()
+	if session.SIWC.savedClientID != "" {
+		if q.Get("client_id") != session.SIWC.savedClientID || q.Has("agent_name_hint") {
+			t.Fatalf("reauth authorization URL did not reuse saved client_id or kept agent_name_hint: %s", response.URL)
+		}
+	} else if q.Get("client_id") != codex.SIWCDynamicClientID || q.Get("agent_name_hint") == "" {
+		t.Fatalf("initial SIWC authorization URL missing dynamic registration parameters: %s", response.URL)
+	}
+	if q.Get("redirect_uri") != codex.SIWCRedirectURI || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
+		t.Fatal("missing SIWC authorization parameters")
 	}
 	if strings.Contains(w.Body.String(), session.SIWC.pkce.CodeVerifier) {
 		t.Fatal("PKCE verifier exposed")
@@ -1256,4 +1268,627 @@ func TestSIWCBindProxyEndToEndAndValidation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCodexWebUICallbackForwarderRoutesSIWCToV8Callback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalNewCodexOAuthService := newCodexOAuthService
+	newCodexOAuthService = func(cfg *config.Config) codexOAuthService {
+		return &fakeCodexOAuthService{}
+	}
+	t.Cleanup(func() {
+		newCodexOAuthService = originalNewCodexOAuthService
+	})
+
+	originalCodexCallbackPort := codexCallbackPort
+	codexCallbackPort = 0
+	t.Cleanup(func() {
+		codexCallbackPort = originalCodexCallbackPort
+	})
+
+	f := setupSIWCFlow(t, false)
+	f.router.GET("/v8/management/oauth/auth-url", f.h.StartOAuthV8)
+	f.router.GET("/v8/management/oauth/callback", f.h.GetOAuthCallbackV8)
+
+	mgmtServer := httptest.NewServer(f.router)
+	t.Cleanup(mgmtServer.Close)
+	srvPort := mgmtServer.Listener.Addr().(*net.TCPAddr).Port
+	f.h.cfg.Port = srvPort
+
+	startReq := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=codex&is_webui=true", nil)
+	startRec := httptest.NewRecorder()
+	f.router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start codex webui oauth: status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var codexStart struct {
+		State string `json:"state"`
+	}
+	if errJSON := json.Unmarshal(startRec.Body.Bytes(), &codexStart); errJSON != nil {
+		t.Fatalf("decode codex start response: %v", errJSON)
+	}
+	if codexStart.State == "" {
+		t.Fatalf("missing codex state: %s", startRec.Body.String())
+	}
+
+	callbackForwardersMu.Lock()
+	forwarder := callbackForwarders[0]
+	callbackForwardersMu.Unlock()
+	if forwarder == nil || forwarder.port <= 0 {
+		t.Fatalf("expected active codex callback forwarder, got %+v", forwarder)
+	}
+	t.Cleanup(func() {
+		CancelOAuthSession(codexStart.State)
+		select {
+		case <-forwarder.done:
+		case <-time.After(3 * time.Second):
+			stopCallbackForwarderInstance(0, forwarder)
+			t.Errorf("timed out waiting for codex callback forwarder shutdown")
+		}
+	})
+
+	siwcState, flow := f.start(t)
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	forwarderBase := fmt.Sprintf("http://127.0.0.1:%d/auth/callback", forwarder.port)
+	expectedHost := fmt.Sprintf("127.0.0.1:%d", srvPort)
+
+	// 1. Pending SIWC state must be redirected to /v8/management/oauth/callback and complete the bind.
+	siwcQuery := url.Values{
+		"code":      {"issued-code"},
+		"scope":     {"chatgpt.tokens.use.direct email offline_access openid profile resource.invoke"},
+		"state":     {siwcState},
+		"iss":       {"https://auth.openai.com"},
+		"client_id": {"oaiapp_issued"},
+	}
+	siwcResp, errGetSIWC := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetSIWC != nil {
+		t.Fatalf("GET forwarder with SIWC state: %v", errGetSIWC)
+	}
+	defer func() {
+		if errClose := siwcResp.Body.Close(); errClose != nil {
+			t.Errorf("close siwc forwarder response body: %v", errClose)
+		}
+	}()
+	if siwcResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC forwarder status = %d, want 302", siwcResp.StatusCode)
+	}
+	if gotCC := siwcResp.Header.Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("SIWC forwarder Cache-Control = %q, want no-store", gotCC)
+	}
+	locRaw := siwcResp.Header.Get("Location")
+	loc, errParseLoc := url.Parse(locRaw)
+	if errParseLoc != nil {
+		t.Fatalf("parse Location %q: %v", locRaw, errParseLoc)
+	}
+	if loc.Scheme != "http" || loc.Host != expectedHost || loc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC forwarder Location = %q, want http://%s/v8/management/oauth/callback", locRaw, expectedHost)
+	}
+	if loc.Query().Get("state") != siwcState || loc.Query().Get("code") != "issued-code" || loc.Query().Get("client_id") != "oaiapp_issued" {
+		t.Fatalf("SIWC forwarder dropped callback parameters in Location %q", locRaw)
+	}
+
+	// Follow the redirect to /v8/management/oauth/callback and verify SIWC bind succeeds.
+	cbResp, errFollow := http.Get(locRaw)
+	if errFollow != nil {
+		t.Fatalf("follow SIWC redirect %q: %v", locRaw, errFollow)
+	}
+	defer func() {
+		if errClose := cbResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC callback response body: %v", errClose)
+		}
+	}()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("v8 callback status = %d, want 200", cbResp.StatusCode)
+	}
+	waitSIWCExchange(t, flow)
+	if status := performOAuthStatusRequest(t, f.router, siwcState); status.Status != "ok" {
+		t.Fatalf("SIWC status after forwarded callback = %#v, want ok", status)
+	}
+	gotAuth, okGot := f.manager.GetByID(f.auth.ID)
+	if !okGot || gotAuth == nil || gotAuth.Metadata["use_siwc"] != true {
+		t.Fatalf("SIWC binding was not persisted after forwarded callback")
+	}
+
+	// 2. Duplicate/completed SIWC callback must still route to /v8/management/oauth/callback, not /codex/callback.
+	dupResp, errGetDup := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetDup != nil {
+		t.Fatalf("GET forwarder with completed SIWC state: %v", errGetDup)
+	}
+	defer func() {
+		if errClose := dupResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate forwarder response body: %v", errClose)
+		}
+	}()
+	if dupResp.StatusCode != http.StatusFound {
+		t.Fatalf("duplicate SIWC forwarder status = %d, want 302", dupResp.StatusCode)
+	}
+	dupLoc, errParseDup := url.Parse(dupResp.Header.Get("Location"))
+	if errParseDup != nil {
+		t.Fatalf("parse duplicate Location: %v", errParseDup)
+	}
+	if dupLoc.Scheme != "http" || dupLoc.Host != expectedHost || dupLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("duplicate SIWC forwarder Location = %q, want /v8/management/oauth/callback", dupResp.Header.Get("Location"))
+	}
+	dupFollowResp, errFollowDup := http.Get(dupResp.Header.Get("Location"))
+	if errFollowDup != nil {
+		t.Fatalf("follow duplicate SIWC redirect: %v", errFollowDup)
+	}
+	defer func() {
+		if errClose := dupFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate callback response body: %v", errClose)
+		}
+	}()
+	if dupFollowResp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate SIWC callback status = %d, want 409", dupFollowResp.StatusCode)
+	}
+
+	// 3. SIWC error callback must also route to /v8/management/oauth/callback and fail the SIWC session.
+	errSIWCState, _ := f.start(t)
+	errSIWCQuery := url.Values{
+		"error":             {"access_denied"},
+		"error_description": {"User denied"},
+		"state":             {errSIWCState},
+	}
+	errSIWCResp, errGetSIWCErr := noRedirectClient.Get(forwarderBase + "?" + errSIWCQuery.Encode())
+	if errGetSIWCErr != nil {
+		t.Fatalf("GET forwarder with SIWC error state: %v", errGetSIWCErr)
+	}
+	defer func() {
+		if errClose := errSIWCResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error forwarder response body: %v", errClose)
+		}
+	}()
+	if errSIWCResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC error forwarder status = %d, want 302", errSIWCResp.StatusCode)
+	}
+	errSIWCLoc, errParseSIWCErr := url.Parse(errSIWCResp.Header.Get("Location"))
+	if errParseSIWCErr != nil {
+		t.Fatalf("parse SIWC error Location: %v", errParseSIWCErr)
+	}
+	if errSIWCLoc.Scheme != "http" || errSIWCLoc.Host != expectedHost || errSIWCLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC error forwarder Location = %q, want http://%s/v8/management/oauth/callback", errSIWCResp.Header.Get("Location"), expectedHost)
+	}
+	errFollowResp, errFollowSIWCErr := http.Get(errSIWCResp.Header.Get("Location"))
+	if errFollowSIWCErr != nil {
+		t.Fatalf("follow SIWC error redirect: %v", errFollowSIWCErr)
+	}
+	defer func() {
+		if errClose := errFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error callback response body: %v", errClose)
+		}
+	}()
+	if errFollowResp.StatusCode != http.StatusOK {
+		t.Fatalf("SIWC error callback status = %d, want 200", errFollowResp.StatusCode)
+	}
+	if errStatus := performOAuthStatusRequest(t, f.router, errSIWCState); errStatus.Status != "error" {
+		t.Fatalf("SIWC status after forwarded error = %#v, want error", errStatus)
+	}
+
+	// 4. Regular Codex WebUI OAuth state, foreign-handler SIWC state, and unknown/empty state must redirect to /codex/callback.
+	foreignState := "foreign-siwc-state"
+	foreignCtx, foreignCancel := context.WithCancel(context.Background())
+	t.Cleanup(foreignCancel)
+	if !f.store.registerSIWC(foreignState, &siwcBindSession{owner: &Handler{}, manager: f.manager, targetID: "foreign.json", ctx: foreignCtx, cancel: foreignCancel}) {
+		t.Fatal("register foreign SIWC session failed")
+	}
+	for _, tc := range []struct {
+		name  string
+		query url.Values
+	}{
+		{name: "regular_codex_state", query: url.Values{"code": {"codex-code"}, "state": {codexStart.State}}},
+		{name: "foreign_handler_siwc_state", query: url.Values{"code": {"issued-code"}, "state": {foreignState}, "client_id": {"oaiapp_issued"}}},
+		{name: "unknown_state", query: url.Values{"code": {"codex-code"}, "state": {"unknown-state"}}},
+		{name: "empty_state", query: url.Values{"code": {"codex-code"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, errGet := noRedirectClient.Get(forwarderBase + "?" + tc.query.Encode())
+			if errGet != nil {
+				t.Fatalf("GET forwarder (%s): %v", tc.name, errGet)
+			}
+			defer func() {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Errorf("close forwarder response body (%s): %v", tc.name, errClose)
+				}
+			}()
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("forwarder (%s) status = %d, want 302", tc.name, resp.StatusCode)
+			}
+			gotLoc, errParse := url.Parse(resp.Header.Get("Location"))
+			if errParse != nil {
+				t.Fatalf("parse Location (%s): %v", tc.name, errParse)
+			}
+			if gotLoc.Scheme != "http" || gotLoc.Host != expectedHost || gotLoc.Path != "/codex/callback" {
+				t.Fatalf("forwarder (%s) Location = %q, want http://%s/codex/callback", tc.name, resp.Header.Get("Location"), expectedHost)
+			}
+		})
+	}
+}
+
+func setupBoundSIWCFlow(t *testing.T, savedSIWC map[string]any, useRealService bool) *siwcFixture {
+	t.Helper()
+	store := newOAuthSessionStore(time.Minute)
+	replaceOAuthSessionStoreForTest(t, store)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codex.json")
+	metadata := map[string]any{
+		"type":          "codex",
+		"access_token":  "outer",
+		"refresh_token": "outer-refresh",
+		"account_id":    "account",
+		"note":          "keep",
+		"use_siwc":      true,
+		"siwc":          savedSIWC,
+	}
+	if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg := &config.Config{AuthDir: dir}
+	cfg.Codex.SignInWithChatGPTIdentifier = "CustomAgent"
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex.json",
+		FileName:   "codex.json",
+		Provider:   "codex",
+		Metadata:   metadata,
+		Attributes: map[string]string{"path": path},
+		Status:     coreauth.StatusActive,
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	service := &testSIWCOAuth{inputs: make(chan siwcExchangeInput, 4)}
+	h := &Handler{cfg: cfg, authManager: manager}
+	if !useRealService {
+		h.siwcOAuthFactory = func(*config.Config, string) siwcOAuthService { return service }
+	}
+	router := gin.New()
+	router.POST("/bind", h.StartSIWCBind)
+	router.POST("/callback", h.PostOAuthCallbackV8)
+	router.GET("/callback", h.GetOAuthCallbackV8)
+	router.GET("/status", h.GetAuthStatus)
+	t.Cleanup(func() {
+		store.mu.Lock()
+		var flows []*siwcBindSession
+		for _, session := range store.sessions {
+			if session.SIWC != nil {
+				flows = append(flows, session.SIWC)
+			}
+		}
+		store.mu.Unlock()
+		for _, flow := range flows {
+			flow.cancel()
+			flow.mu.Lock()
+			done := flow.exchangeDone
+			flow.mu.Unlock()
+			if done != nil {
+				<-done
+			}
+		}
+	})
+	return &siwcFixture{h: h, router: router, manager: manager, auth: auth, path: path, service: service, store: store, unblock: func() {}}
+}
+
+func TestSIWCBindReusesSavedClientID(t *testing.T) {
+	const (
+		savedClientID = "oaiapp_saved"
+		savedDeviceID = "e61bbe28-07ef-466d-8e5d-a344f94ab305"
+	)
+
+	defaultSavedSIWC := func() map[string]any {
+		return map[string]any{
+			"access_token":  "old-siwc",
+			"refresh_token": "old-siwc-refresh",
+			"client_id":     " " + savedClientID + " ",
+			"device_id":     strings.ToUpper(savedDeviceID),
+		}
+	}
+
+	startAndAssertReauthURL := func(t *testing.T, f *siwcFixture) (string, *siwcBindSession) {
+		t.Helper()
+		w := siwcRequest(t, f.router, http.MethodPost, "/bind", map[string]any{"name": f.auth.FileName})
+		if w.Code != http.StatusOK {
+			t.Fatalf("start reauth: status=%d body=%s", w.Code, w.Body.String())
+		}
+		var response struct {
+			URL, State, Flow string
+			ExpiresIn        int `json:"expires_in"`
+		}
+		if errJSON := json.Unmarshal(w.Body.Bytes(), &response); errJSON != nil {
+			t.Fatal(errJSON)
+		}
+		u, errParse := url.Parse(response.URL)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+		q := u.Query()
+		if q.Get("client_id") != savedClientID {
+			t.Fatalf("reauth client_id = %q, want %q (url=%s)", q.Get("client_id"), savedClientID, response.URL)
+		}
+		if q.Has("agent_name_hint") {
+			t.Fatalf("reauth URL unexpectedly included agent_name_hint: %s", response.URL)
+		}
+		if q.Get("ext_agent_host_id") != "urn:uuid:"+savedDeviceID {
+			t.Fatalf("reauth ext_agent_host_id = %q, want urn:uuid:%s", q.Get("ext_agent_host_id"), savedDeviceID)
+		}
+		if q.Get("redirect_uri") != codex.SIWCRedirectURI || q.Get("nonce") == "" || q.Get("code_challenge") == "" {
+			t.Fatalf("reauth URL missing required OAuth parameters: %s", response.URL)
+		}
+		session, ok := f.store.Get(response.State)
+		if !ok || session.SIWC == nil {
+			t.Fatal("missing SIWC session")
+		}
+		return response.State, session.SIWC
+	}
+
+	t.Run("real_codex_auth_service_reuses_client_id_and_omits_agent_name_hint", func(t *testing.T) {
+		f := setupBoundSIWCFlow(t, defaultSavedSIWC(), true)
+		state, _ := startAndAssertReauthURL(t, f)
+		CancelOAuthSession(state)
+	})
+
+	for _, form := range []string{"redirect", "json", "get"} {
+		for _, tc := range []struct {
+			name           string
+			clientID       string
+			includeEmptyID bool
+			wantSuccess    bool
+		}{
+			{name: "omits_client_id", clientID: "", wantSuccess: true},
+			{name: "empty_client_id", clientID: "", includeEmptyID: true, wantSuccess: true},
+			{name: "matches_saved_client_id", clientID: savedClientID, wantSuccess: true},
+			{name: "mismatches_saved_client_id", clientID: "oaiapp_other", wantSuccess: false},
+			{name: "dynamic_client_id_rejected", clientID: codex.SIWCDynamicClientID, wantSuccess: false},
+		} {
+			t.Run(form+"_"+tc.name, func(t *testing.T) {
+				f := setupBoundSIWCFlow(t, defaultSavedSIWC(), false)
+				initialDisk, errReadInit := os.ReadFile(f.path)
+				if errReadInit != nil {
+					t.Fatal(errReadInit)
+				}
+				state, flow := startAndAssertReauthURL(t, f)
+
+				var w *httptest.ResponseRecorder
+				switch form {
+				case "redirect":
+					values := url.Values{"state": {state}, "code": {"reauth-code"}}
+					if tc.clientID != "" || tc.includeEmptyID {
+						values.Set("client_id", tc.clientID)
+					}
+					w = siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{
+						"provider":     "codex",
+						"redirect_url": codex.SIWCRedirectURI + "?" + values.Encode(),
+					})
+				case "json":
+					body := map[string]any{"state": state, "code": "reauth-code"}
+					if tc.clientID != "" || tc.includeEmptyID {
+						body["client_id"] = tc.clientID
+					}
+					w = siwcRequest(t, f.router, http.MethodPost, "/callback", body)
+				case "get":
+					values := url.Values{"state": {state}, "code": {"reauth-code"}}
+					if tc.clientID != "" || tc.includeEmptyID {
+						values.Set("client_id", tc.clientID)
+					}
+					w = siwcRequest(t, f.router, http.MethodGet, "/callback?"+values.Encode(), nil)
+				}
+
+				if tc.wantSuccess {
+					if w.Code != http.StatusOK {
+						t.Fatalf("callback: status=%d want=200 body=%s", w.Code, w.Body.String())
+					}
+					waitSIWCExchange(t, flow)
+					input := <-f.service.inputs
+					if input.clientID != savedClientID || input.code != "reauth-code" || input.deviceID != savedDeviceID {
+						t.Fatalf("exchange input = %+v, want clientID=%q code=reauth-code deviceID=%q", input, savedClientID, savedDeviceID)
+					}
+					if status := performOAuthStatusRequest(t, f.router, state); status.Status != "ok" {
+						t.Fatalf("status = %#v, want ok", status)
+					}
+					rawDisk, errReadDisk := os.ReadFile(f.path)
+					if errReadDisk != nil {
+						t.Fatal(errReadDisk)
+					}
+					if ojson.GetBytes(rawDisk, "siwc.client_id").String() != savedClientID ||
+						ojson.GetBytes(rawDisk, "siwc.device_id").String() != savedDeviceID ||
+						ojson.GetBytes(rawDisk, "siwc.access_token").String() != "new-siwc" ||
+						ojson.GetBytes(rawDisk, "siwc.refresh_token").String() != "new-siwc-refresh" ||
+						ojson.GetBytes(rawDisk, "note").String() != "keep" {
+						t.Fatalf("unexpected persisted credential after reauth: %s", string(rawDisk))
+					}
+					return
+				}
+
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("mismatched callback: status=%d want=400 body=%s", w.Code, w.Body.String())
+				}
+				if strings.Contains(w.Body.String(), savedClientID) || strings.Contains(w.Body.String(), tc.clientID) {
+					t.Fatalf("callback error exposed client_id values: %s", w.Body.String())
+				}
+				if f.service.calls.Load() != 0 {
+					t.Fatalf("mismatched callback triggered token exchange (%d calls)", f.service.calls.Load())
+				}
+				if !f.store.IsPending(state, "codex") {
+					t.Fatal("invalid callback consumed pending SIWC session")
+				}
+				afterDisk, errReadAfter := os.ReadFile(f.path)
+				if errReadAfter != nil {
+					t.Fatal(errReadAfter)
+				}
+				if string(afterDisk) != string(initialDisk) {
+					t.Fatalf("mismatched callback modified credential file: got %s, want %s", string(afterDisk), string(initialDisk))
+				}
+				gotAuth, _ := f.manager.GetByID(f.auth.ID)
+				siwcSection, _ := gotAuth.Metadata["siwc"].(map[string]any)
+				if siwcSection["access_token"] != "old-siwc" || siwcSection["refresh_token"] != "old-siwc-refresh" {
+					t.Fatalf("mismatched callback modified in-memory credential: %#v", siwcSection)
+				}
+			})
+		}
+	}
+
+	t.Run("reauth_missing_code_rejected", func(t *testing.T) {
+		f := setupBoundSIWCFlow(t, defaultSavedSIWC(), false)
+		state, _ := startAndAssertReauthURL(t, f)
+		w := siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{"state": state, "client_id": savedClientID})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("missing code: status=%d want=400 body=%s", w.Code, w.Body.String())
+		}
+		if f.service.calls.Load() != 0 {
+			t.Fatalf("missing code triggered exchange")
+		}
+	})
+
+	t.Run("blank_saved_client_id_uses_initial_dynamic_registration", func(t *testing.T) {
+		f := setupBoundSIWCFlow(t, map[string]any{
+			"device_id": savedDeviceID,
+			"client_id": "   ",
+		}, false)
+		state, flow := f.start(t)
+		if flow.savedClientID != "" {
+			t.Fatalf("blank saved client_id = %q, want empty", flow.savedClientID)
+		}
+		wMissing := siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{"state": state, "code": "initial-code"})
+		if wMissing.Code != http.StatusBadRequest {
+			t.Fatalf("initial bind missing client_id: status=%d want=400 body=%s", wMissing.Code, wMissing.Body.String())
+		}
+		CancelOAuthSession(state)
+	})
+
+	t.Run("initial_bind_then_reauth_reuses_first_issued_client_id", func(t *testing.T) {
+		f := setupSIWCFlow(t, false)
+		state1, flow1 := f.start(t)
+		if flow1.savedClientID != "" {
+			t.Fatalf("initial flow savedClientID = %q, want empty", flow1.savedClientID)
+		}
+		w1 := siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{
+			"provider":     "codex",
+			"redirect_url": siwcCallbackURL(state1),
+		})
+		if w1.Code != http.StatusOK {
+			t.Fatalf("initial callback: status=%d body=%s", w1.Code, w1.Body.String())
+		}
+		waitSIWCExchange(t, flow1)
+		<-f.service.inputs
+		if status := performOAuthStatusRequest(t, f.router, state1); status.Status != "ok" {
+			t.Fatalf("initial bind status = %#v, want ok", status)
+		}
+
+		state2, flow2 := f.start(t)
+		if flow2.savedClientID != "oaiapp_issued" {
+			t.Fatalf("reauth flow savedClientID = %q, want oaiapp_issued", flow2.savedClientID)
+		}
+		w2 := siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{
+			"provider":     "codex",
+			"redirect_url": codex.SIWCRedirectURI + "?" + url.Values{"state": {state2}, "code": {"reauth-code-2"}}.Encode(),
+		})
+		if w2.Code != http.StatusOK {
+			t.Fatalf("reauth callback: status=%d body=%s", w2.Code, w2.Body.String())
+		}
+		waitSIWCExchange(t, flow2)
+		input2 := <-f.service.inputs
+		if input2.clientID != "oaiapp_issued" || input2.deviceID != savedDeviceID || input2.code != "reauth-code-2" {
+			t.Fatalf("reauth exchange input = %+v, want clientID=oaiapp_issued deviceID=%s code=reauth-code-2", input2, savedDeviceID)
+		}
+		if status := performOAuthStatusRequest(t, f.router, state2); status.Status != "ok" {
+			t.Fatalf("reauth status = %#v, want ok", status)
+		}
+		rawDisk, errReadDisk := os.ReadFile(f.path)
+		if errReadDisk != nil {
+			t.Fatal(errReadDisk)
+		}
+		if ojson.GetBytes(rawDisk, "siwc.client_id").String() != "oaiapp_issued" ||
+			ojson.GetBytes(rawDisk, "siwc.device_id").String() != savedDeviceID ||
+			ojson.GetBytes(rawDisk, "access_token").String() != "outer" {
+			t.Fatalf("unexpected credential after initial bind + reauth: %s", string(rawDisk))
+		}
+	})
+}
+
+func TestSIWCBindFirstBindRejectsDynamicClientID(t *testing.T) {
+	f := setupSIWCFlow(t, false)
+	state, flow := f.start(t)
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{
+			name:   "redirect_dynamic_client_id",
+			method: http.MethodPost,
+			path:   "/callback",
+			body: map[string]any{
+				"provider":     "codex",
+				"redirect_url": codex.SIWCRedirectURI + "?" + url.Values{"state": {state}, "code": {"issued-code"}, "client_id": {codex.SIWCDynamicClientID}}.Encode(),
+			},
+		},
+		{
+			name:   "json_dynamic_client_id",
+			method: http.MethodPost,
+			path:   "/callback",
+			body:   map[string]any{"state": state, "code": "issued-code", "client_id": codex.SIWCDynamicClientID},
+		},
+		{
+			name:   "get_dynamic_client_id",
+			method: http.MethodGet,
+			path:   "/callback?" + url.Values{"state": {state}, "code": {"issued-code"}, "client_id": {codex.SIWCDynamicClientID}}.Encode(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := siwcRequest(t, f.router, tc.method, tc.path, tc.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status=%d want=400 body=%s", tc.name, w.Code, w.Body.String())
+			}
+			if f.service.calls.Load() != 0 || !f.store.IsPending(state, "codex") {
+				t.Fatalf("%s: dynamic client_id exchanged or consumed pending session", tc.name)
+			}
+		})
+	}
+
+	w := siwcRequest(t, f.router, http.MethodPost, "/callback", map[string]any{
+		"provider":     "codex",
+		"redirect_url": siwcCallbackURL(state),
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid issued callback after rejection: status=%d body=%s", w.Code, w.Body.String())
+	}
+	waitSIWCExchange(t, flow)
+	if status := performOAuthStatusRequest(t, f.router, state); status.Status != "ok" {
+		t.Fatalf("status = %#v, want ok", status)
+	}
+}
+
+func TestSIWCBindRejectsInvalidSavedClientID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		clientID any
+	}{
+		{name: "null", clientID: nil},
+		{name: "number", clientID: 12345},
+		{name: "bool", clientID: true},
+		{name: "dynamic_placeholder", clientID: codex.SIWCDynamicClientID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupBoundSIWCFlow(t, map[string]any{
+				"device_id": "e61bbe28-07ef-466d-8e5d-a344f94ab305",
+				"client_id": tc.clientID,
+			}, false)
+			w := siwcRequest(t, f.router, http.MethodPost, "/bind", map[string]any{"name": f.auth.FileName})
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("invalid saved client_id (%s): status=%d want=400 body=%s", tc.name, w.Code, w.Body.String())
+			}
+			f.store.mu.Lock()
+			sessionCount := len(f.store.sessions)
+			f.store.mu.Unlock()
+			if sessionCount != 0 || f.service.calls.Load() != 0 {
+				t.Fatalf("invalid saved client_id (%s) created session (%d) or exchanged tokens", tc.name, sessionCount)
+			}
+		})
+	}
 }

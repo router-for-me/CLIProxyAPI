@@ -95,7 +95,7 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 
 	t.Run("validates nested thought parts drops invalid ones and strips unsupported fields", func(t *testing.T) {
 		body := []byte(`{"input":[{"role":"model","content":[` +
-			`{"type":"thought","id":"th_1","text":"internal","content":[{"type":"text","text":"legacy"}],"thought_signature":"` + validGeminiThoughtSig + `","summary":[{"type":"text","text":"kept summary"}]},` +
+			`{"type":"thought","id":"th_1","text":"internal","signature_type":"gemini","content":[{"type":"text","text":"legacy"}],"thought_signature":"` + validGeminiThoughtSig + `","summary":[{"type":"text","text":"kept summary"}]},` +
 			`{"type":"thought","signature":"not-a-valid-gemini-signature"},` +
 			`{"type":"thought","signature":"skip_thought_signature_validator"},` +
 			`{"type":"text","id":"txt_2","text":"answer"}` +
@@ -115,7 +115,7 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 		if summary := parts[0].Get("summary.0.text").String(); summary != "kept summary" {
 			t.Fatalf("parts[0].summary.0.text = %q, want kept summary; body=%s", summary, got)
 		}
-		for _, field := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
+		for _, field := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
 			if parts[0].Get(field).Exists() {
 				t.Fatalf("nested thought unsupported field %q must be stripped; body=%s", field, got)
 			}
@@ -216,4 +216,27 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 			t.Fatalf("input.2.content.0.call_id must be stripped; body=%s", got)
 		}
 	})
+}
+
+func TestSanitizeGeminiInteractionsToolSchemasDoc_Issue9166(t *testing.T) {
+	validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+	raw := []byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"broken","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}},{"type":"function","name":"valid","parameters":` + validSchema + `}]}`)
+
+	doc := ojson.NewDoc(raw)
+	if !SanitizeGeminiInteractionsToolSchemasDoc(doc) {
+		t.Fatalf("expected dangling schema to trigger sanitization")
+	}
+	out := doc.Bytes()
+	broken := ojson.GetBytesNoCopy(out, "tools.0.parameters")
+	if broken.Get("oneOf").Exists() || broken.Get("$defs").Exists() || broken.Get("type").String() != "object" {
+		t.Fatalf("broken tool schema not sanitized: %s", broken.Raw)
+	}
+	if got := ojson.GetBytesNoCopy(out, "tools.1.parameters").Raw; got != validSchema {
+		t.Fatalf("valid tool schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
+	}
+
+	cleanDoc := ojson.NewDoc([]byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"valid","parameters":` + validSchema + `}]}`))
+	if SanitizeGeminiInteractionsToolSchemasDoc(cleanDoc) {
+		t.Fatalf("expected valid schema to be a no-op")
+	}
 }

@@ -34,8 +34,9 @@ extern void cliproxyPluginShutdown(void);
 import "C"
 
 import (
-	"encoding/json"
 	"fmt"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/internal/bridge"
 	"net/http"
 	"strings"
 	"sync"
@@ -91,8 +92,7 @@ type registrationCapability struct {
 
 func main() {}
 
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func initLegacy(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
@@ -142,12 +142,23 @@ func cliproxyPluginShutdown() {
 }
 
 func handleMethod(method string, request []byte) ([]byte, error) {
+	v, err := dispatch(method, bridge.Request{Raw: request})
+	if e, ok := err.(*pluginabi.Error); ok {
+		return errorEnvelope(e.Code, e.Message), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(v)
+}
+
+func dispatch(method string, request bridge.Request) (any, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		if errConfigure := configure(request); errConfigure != nil {
 			return nil, errConfigure
 		}
-		return okEnvelope(pluginRegistration())
+		return pluginRegistration(), nil
 	case pluginabi.MethodRequestInterceptBefore:
 		return interceptBeforeAuth(request)
 	case pluginabi.MethodRequestInterceptAfter:
@@ -155,14 +166,14 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 	case pluginabi.MethodRequestComplete:
 		return completeRequest(request)
 	default:
-		return errorEnvelope("unknown_method", "unknown method: "+method), nil
+		return nil, pluginabi.NewError("unknown_method", "unknown method: "+method)
 	}
 }
 
-func configure(raw []byte) error {
+func configure(raw bridge.Request) error {
 	var req lifecycleRequest
-	if len(raw) > 0 {
-		if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if raw.Present() {
+		if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 			return errUnmarshal
 		}
 	}
@@ -214,9 +225,9 @@ func pluginRegistration() registration {
 	}
 }
 
-func interceptBeforeAuth(raw []byte) ([]byte, error) {
+func interceptBeforeAuth(raw bridge.Request) (any, error) {
 	var req pluginapi.RequestInterceptRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
 	if req.RequestID == "" {
@@ -226,7 +237,7 @@ func interceptBeforeAuth(raw []byte) ([]byte, error) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if _, exists := state.active[req.RequestID]; exists {
-		return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+		return pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body}, nil
 	}
 	if state.config.RejectKeyword != "" && strings.Contains(string(req.Body), state.config.RejectKeyword) {
 		return terminatedResponse(http.StatusForbidden, "request blocked by plugin policy", nil)
@@ -235,18 +246,18 @@ func interceptBeforeAuth(raw []byte) ([]byte, error) {
 		return terminatedResponse(http.StatusTooManyRequests, "plugin concurrency limit reached", http.Header{"Retry-After": {"1"}})
 	}
 	state.active[req.RequestID] = struct{}{}
-	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	return pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body}, nil
 }
 
-func passThroughRequest(raw []byte) ([]byte, error) {
+func passThroughRequest(raw bridge.Request) (any, error) {
 	var req pluginapi.RequestInterceptRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	return pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body}, nil
 }
 
-func terminatedResponse(statusCode int, message string, headers http.Header) ([]byte, error) {
+func terminatedResponse(statusCode int, message string, headers http.Header) (any, error) {
 	body, errMarshal := json.Marshal(map[string]any{
 		"error": map[string]any{
 			"type":    "plugin_request_rejected",
@@ -260,23 +271,23 @@ func terminatedResponse(statusCode int, message string, headers http.Header) ([]
 		headers = make(http.Header)
 	}
 	headers.Set("Content-Type", "application/json")
-	return okEnvelope(pluginapi.RequestInterceptResponse{
+	return pluginapi.RequestInterceptResponse{
 		Terminate:       true,
 		StatusCode:      statusCode,
 		ResponseHeaders: headers,
 		ResponseBody:    body,
-	})
+	}, nil
 }
 
-func completeRequest(raw []byte) ([]byte, error) {
+func completeRequest(raw bridge.Request) (any, error) {
 	var completion pluginapi.RequestCompletion
-	if errUnmarshal := json.Unmarshal(raw, &completion); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&completion); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	delete(state.active, completion.RequestID)
-	return okEnvelope(struct{}{})
+	return struct{}{}, nil
 }
 
 func okEnvelope(v any) ([]byte, error) {
@@ -305,4 +316,8 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	}
 	response.ptr = ptr
 	response.len = C.size_t(len(raw))
+}
+
+func legacyInit(host, plugin unsafe.Pointer) int {
+	return int(initLegacy((*C.cliproxy_host_api)(host), (*C.cliproxy_plugin_api)(plugin)))
 }

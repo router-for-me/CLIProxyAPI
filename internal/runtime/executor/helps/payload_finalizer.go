@@ -80,7 +80,10 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 	requestedModel := PayloadRequestedModel(opts, req.Model)
 	requestPath := PayloadRequestPath(opts)
 	headers := opts.Headers.Clone()
-	source := append([]byte(nil), original...)
+	var source []byte
+	if HasConfiguredPayloadRules(cfg) {
+		source = append([]byte(nil), original...)
+	}
 	var formatCallback func(string)
 	if opts.Metadata != nil {
 		formatCallback, _ = opts.Metadata[cliproxyexecutor.FinalizedResponseFormatCallbackMetadataKey].(func(string))

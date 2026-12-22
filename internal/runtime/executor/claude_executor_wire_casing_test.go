@@ -37,6 +37,7 @@ var claudeCode2_1_220WireHeaderOrder = []string{
 	"anthropic-dangerous-direct-browser-access",
 	"anthropic-version",
 	"x-app",
+	"x-claude-1p-request-class",
 	"x-claude-code-prompt-id",
 	"x-claude-code-request-class",
 	"x-claude-code-sandy-plover",

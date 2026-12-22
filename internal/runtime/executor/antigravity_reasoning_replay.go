@@ -1037,7 +1037,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 		}
 		return scope, false, err
 	}
-	var toolSchemas map[string]any
+	var toolSchemas antigravityReplayToolSchemas
 	if opts.SourceFormat.String() == "claude" {
 		toolSchemas = antigravityReplayToolSchemasFromRequests(opts.OriginalRequest, req.Payload)
 	}
@@ -1105,11 +1105,11 @@ func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
 	return buf.Bytes(), true
 }
 
-func applyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func applyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	return applyAntigravityReasoningReplayItemsWithOptions(payload, items, toolSchemas, false)
 }
 
-func applyAntigravityReasoningReplayItemsWithOptions(payload []byte, items [][]byte, toolSchemas map[string]any, compactionLookup bool) ([]byte, bool) {
+func applyAntigravityReasoningReplayItemsWithOptions(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas, compactionLookup bool) ([]byte, bool) {
 	updated := payload
 	changed := false
 	tracker := newAntigravityReplayContextHashLogTracker()
@@ -1170,7 +1170,7 @@ func applyAntigravityReasoningReplayItemsWithOptions(payload []byte, items [][]b
 	return updated, changed
 }
 
-func applyAntigravityReasoningReplayItemsSequential(index *antigravityReplayRequestIndex, payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func applyAntigravityReasoningReplayItemsSequential(index *antigravityReplayRequestIndex, payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	updated := payload
 	changed := false
 	for itemIndex, item := range items {
@@ -1230,7 +1230,7 @@ func applyAntigravityReplayItemsBatch(
 	index *antigravityReplayRequestIndex,
 	payload []byte,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayToolSchemas,
 ) ([]byte, bool, bool) {
 	batch := newAntigravityReplayBatch(index)
 	for _, item := range items {
@@ -1245,7 +1245,7 @@ func applyAntigravityReplayItemsBatch(
 	return updated, batch.applied, true
 }
 
-func (b *antigravityReplayBatch) apply(item []byte, toolSchemas map[string]any) bool {
+func (b *antigravityReplayBatch) apply(item []byte, toolSchemas antigravityReplayToolSchemas) bool {
 	itemResult := util.ParseGJSONBytesNoCopy(item)
 	switch strings.TrimSpace(itemResult.Get("type").String()) {
 	case "thought_signature":
@@ -1336,7 +1336,7 @@ func (b *antigravityReplayBatch) applyThoughtSignature(itemResult ojson.Result) 
 	return true
 }
 
-func (b *antigravityReplayBatch) applyFunctionCallSignature(itemResult ojson.Result, toolSchemas map[string]any) bool {
+func (b *antigravityReplayBatch) applyFunctionCallSignature(itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) bool {
 	location, found := b.index.functionCallPartLocationForReplayWithSchemas(itemResult, toolSchemas)
 	if !found {
 		location, found = b.index.functionCallProvenanceLocation(itemResult, toolSchemas)
@@ -1549,7 +1549,7 @@ func (b *antigravityReplayBatch) indexedPart(key antigravityReplayPartKey) (ojso
 	return parts[key.partIndex], true
 }
 
-func filterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas map[string]any) [][]byte {
+func filterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) [][]byte {
 	index := newAntigravityReplayRequestIndex(payload)
 	return filterAntigravityReasoningReplayItemsForRequestWithIndex(index, items, toolSchemas)
 }
@@ -1557,7 +1557,7 @@ func filterAntigravityReasoningReplayItemsForRequestWithSchemas(payload []byte, 
 func filterAntigravityReasoningReplayItemsForRequestWithIndex(
 	index *antigravityReplayRequestIndex,
 	items [][]byte,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayToolSchemas,
 ) [][]byte {
 	filtered := make([][]byte, 0, len(items))
 	for _, item := range items {
@@ -1728,7 +1728,7 @@ func (i *antigravityReplayRequestIndex) functionResponseContentIndexForReplay(it
 
 func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSchemas(
 	itemResult ojson.Result,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayToolSchemas,
 ) (antigravityReplayIndexedPart, bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
@@ -1831,7 +1831,7 @@ func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSch
 
 func (i *antigravityReplayRequestIndex) functionCallProvenanceLocation(
 	itemResult ojson.Result,
-	toolSchemas map[string]any,
+	toolSchemas antigravityReplayToolSchemas,
 ) (antigravityReplayIndexedPart, bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
@@ -2572,8 +2572,17 @@ func isAntigravityReasoningOnlyPart(part ojson.Result) bool {
 	return onlyCarrierFields && hasSignature && hasEmptyText
 }
 
-func antigravityReplayToolSchemasFromRequests(rawRequests ...[]byte) map[string]any {
-	toolSchemas := make(map[string]any)
+// Keep the client name alongside the schema: Claude fallback IDs use the
+// original name even when Gemini requires a different declaration name.
+type antigravityReplayToolSchemas map[string]antigravityReplayToolSchema
+
+type antigravityReplayToolSchema struct {
+	clientName string
+	schema     any
+}
+
+func antigravityReplayToolSchemasFromRequests(rawRequests ...[]byte) antigravityReplayToolSchemas {
+	toolSchemas := make(antigravityReplayToolSchemas)
 	for _, raw := range rawRequests {
 		if len(raw) == 0 {
 			continue
@@ -2612,7 +2621,7 @@ func antigravityReplayToolSchemasFromRequests(rawRequests ...[]byte) map[string]
 						continue
 					}
 					if _, exists := toolSchemas[schemaName]; !exists {
-						toolSchemas[schemaName] = schemaValue
+						toolSchemas[schemaName] = antigravityReplayToolSchema{clientName: name, schema: schemaValue}
 					}
 				}
 			}
@@ -2662,7 +2671,7 @@ func antigravityNormalizeReplayToolValue(value, schema any) any {
 	}
 }
 
-func antigravityFunctionCallMatchesReplayItem(functionCall, itemResult ojson.Result, toolSchemas map[string]any) bool {
+func antigravityFunctionCallMatchesReplayItem(functionCall, itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) bool {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	if name == "" || strings.TrimSpace(functionCall.Get("name").String()) != name {
 		return false
@@ -2675,7 +2684,7 @@ func antigravityFunctionCallMatchesReplayItem(functionCall, itemResult ojson.Res
 	if bytes.Equal(antigravityCanonicalReplayJSON([]byte(currentArgs.Raw)), antigravityCanonicalReplayJSON([]byte(nativeArgs.Raw))) {
 		return true
 	}
-	schema, okSchema := toolSchemas[name]
+	tool, okSchema := toolSchemas[name]
 	if !okSchema {
 		return false
 	}
@@ -2684,7 +2693,7 @@ func antigravityFunctionCallMatchesReplayItem(functionCall, itemResult ojson.Res
 	if !okCurrent || !okNative {
 		return false
 	}
-	return reflect.DeepEqual(antigravityNormalizeReplayToolValue(currentValue, schema), antigravityNormalizeReplayToolValue(nativeValue, schema))
+	return reflect.DeepEqual(antigravityNormalizeReplayToolValue(currentValue, tool.schema), antigravityNormalizeReplayToolValue(nativeValue, tool.schema))
 }
 
 func antigravityPayloadHasClaudeToolProvenanceID(payload []byte) bool {
@@ -2946,7 +2955,7 @@ func antigravityReplayPartWritePath(payload []byte, contentIndex int, partIndex 
 // insertAntigravityReasoningReplayItemsWithSchemas applies items sequentially.
 // index must describe payload on entry and is rebuilt after any mutation so each
 // item observes exactly the payload the previous item produced.
-func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRequestIndex, payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func insertAntigravityReasoningReplayItemsWithSchemas(index *antigravityReplayRequestIndex, payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	out := payload
 	changed := false
 	// The index only exists to serve later items in this loop, so it is refreshed
@@ -3056,7 +3065,7 @@ func antigravityFunctionResponsesCanRestoreID(payload []byte, currentID, nativeN
 // thoughtSignature may be replayed as well; identity-only restores pass false
 // because the surrounding context no longer matches the one the signature was
 // issued for.
-func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, partIndex int, itemResult ojson.Result, allowLegacyIDRestore, allowSignature bool) ([]byte, bool) {
+func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, partIndex int, itemResult ojson.Result, legacyToolName string, allowSignature bool) ([]byte, bool) {
 	partPath := fmt.Sprintf("request.contents.%d.parts.%d", contentIndex, partIndex)
 	currentCall := ojson.GetBytesNoCopy(payload, partPath+".functionCall")
 	if !currentCall.Exists() {
@@ -3065,7 +3074,15 @@ func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, pa
 	currentID := strings.TrimSpace(currentCall.Get("id").String())
 	nativeID := strings.TrimSpace(itemResult.Get("call_id").String())
 	nativeName := strings.TrimSpace(itemResult.Get("name").String())
-	restoreIdentity := currentID == nativeID || util.IsGeminiClaudeToolUseID(currentID) || allowLegacyIDRestore
+	restoreIdentity := currentID == nativeID || util.IsGeminiClaudeToolUseID(currentID)
+	if !restoreIdentity && legacyToolName != "" {
+		// Legacy Claude IDs were generated as <tool>-<suffix>. Schema-equivalent
+		// arguments alone cannot identify a different native call after a retry.
+		if currentID != "" && !strings.HasPrefix(currentID, util.SanitizeClaudeToolID(legacyToolName)+"-") {
+			return payload, false
+		}
+		restoreIdentity = true
+	}
 	if !restoreIdentity {
 		signature := strings.TrimSpace(itemResult.Get("thoughtSignature").String())
 		if !allowSignature || signature == "" || antigravityHasNativeThoughtSignature(ojson.GetBytesNoCopy(payload, partPath+".thoughtSignature").String()) {
@@ -3128,7 +3145,7 @@ func restoreAntigravityNativeFunctionCallReplay(payload []byte, contentIndex, pa
 // index, which must describe exactly the payload passed alongside it. Every
 // lookup happens before the first mutation, so one index is valid for the whole
 // call.
-func mergeAntigravityFunctionCallPartReplayWithSchemas(index *antigravityReplayRequestIndex, payload []byte, itemResult ojson.Result, toolSchemas map[string]any) ([]byte, bool) {
+func mergeAntigravityFunctionCallPartReplayWithSchemas(index *antigravityReplayRequestIndex, payload []byte, itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
 	callID := strings.TrimSpace(itemResult.Get("call_id").String())
@@ -3137,15 +3154,14 @@ func mergeAntigravityFunctionCallPartReplayWithSchemas(index *antigravityReplayR
 		return payload, false
 	}
 	if location, exists := index.functionCallPartLocationForReplayWithSchemas(itemResult, toolSchemas); exists {
-		_, allowLegacyIDRestore := toolSchemas[name]
-		return restoreAntigravityNativeFunctionCallReplay(payload, location.contentIndex, location.partIndex, itemResult, allowLegacyIDRestore, true)
+		return restoreAntigravityNativeFunctionCallReplay(payload, location.contentIndex, location.partIndex, itemResult, toolSchemas[name].clientName, true)
 	}
 	// The context drifted, but an exact opaque ID match still proves this call's
 	// identity. Gemini validates a thought signature's own integrity and nothing
 	// about the history around it, so the drift costs the signature nothing: restore
 	// the native call and its signature rather than making the model re-reason.
 	if location, exists := index.functionCallProvenanceLocation(itemResult, toolSchemas); exists {
-		return restoreAntigravityNativeFunctionCallReplay(payload, location.contentIndex, location.partIndex, itemResult, false, true)
+		return restoreAntigravityNativeFunctionCallReplay(payload, location.contentIndex, location.partIndex, itemResult, "", true)
 	}
 	if callID != "" {
 		stableID := util.GeminiClaudeToolUseID(callID, name, args.Raw)

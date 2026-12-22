@@ -1,11 +1,13 @@
 package helps
 
 import (
+	"context"
 	"hash/fnv"
 	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
@@ -33,6 +35,24 @@ func ProviderSessionUUID(provider string, metadataSets ...map[string]any) string
 		}
 	}
 	return DerivedSessionUUID(provider, metadataSets...)
+}
+
+// CodexHeaderSessionUUID scopes explicit generic and OpenCode sessions to the caller.
+// The execution context reflects interceptor changes, including an explicit clear.
+func CodexHeaderSessionUUID(ctx context.Context, metadata map[string]any) string {
+	id := util.SessionIDFromContext(ctx)
+	if !util.HasExplicitSessionID(ctx) {
+		id = metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+	}
+	// Canonical metadata can also contain routing-only identities such as LCP matches.
+	if !strings.HasPrefix(id, "header:") && !strings.HasPrefix(id, "affinity:") {
+		return ""
+	}
+	caller := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	if caller == "" {
+		caller = cliproxysession.CallerScope(APIKeyFromContext(ctx))
+	}
+	return stableProviderSessionUUID("codex", "header-session", caller+"\x00"+id)
 }
 
 func stableProviderSessionUUID(provider string, kind string, identityValue string) string {

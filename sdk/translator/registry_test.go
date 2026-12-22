@@ -581,3 +581,22 @@ func TestApplyPatchRegistryNativeNilDoesNotInvokeRecovery(t *testing.T) {
 		t.Fatal("native nonstream nil became raw success")
 	}
 }
+
+func TestModelOnlyStreamRequiresOptInAndNoHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatOpenAIResponse, FormatCodex
+	transform := ResponseTransform{Stream: func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} }}
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) == nil {
+		t.Fatal("missing model-only transform")
+	}
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("plugin hooks require full request bodies")
+	}
+	r.SetPluginHooks(nil)
+	r.Register(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("a replacement transform inherited the previous opt-in")
+	}
+}

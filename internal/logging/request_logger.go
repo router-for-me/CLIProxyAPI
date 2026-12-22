@@ -5,6 +5,7 @@ package logging
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"time"
 
@@ -33,6 +34,40 @@ type APIResponseSnapshotter interface {
 
 // DeferredAPIRequest builds an upstream request log only when an error log needs it.
 type DeferredAPIRequest func() []byte
+
+// DeferredAPIRequestRenderer formats an upstream request log on demand,
+// supporting both streaming WriteTo output and contiguous byte rendering.
+type DeferredAPIRequestRenderer interface {
+	Render() []byte
+	io.WriterTo
+}
+
+// NonStreamingLogInput holds all fields for a non-streaming request log entry,
+// including optional streaming writers to avoid materializing large bodies in memory.
+type NonStreamingLogInput struct {
+	URL                        string
+	Method                     string
+	RequestHeaders             map[string][]string
+	RequestBody                []byte
+	RequestBodyWriter          io.WriterTo
+	StatusCode                 int
+	ResponseHeaders            map[string][]string
+	Response                   []byte
+	WebsocketTimeline          []byte
+	WebsocketTimelineSource    *FileBodySource
+	APIRequest                 []byte
+	APIRequestSource           *FileBodySource
+	APIRequestWriter           io.WriterTo
+	APIResponse                []byte
+	APIResponseSource          *FileBodySource
+	APIWebsocketTimeline       []byte
+	APIWebsocketTimelineSource *FileBodySource
+	APIResponseErrors          []*interfaces.ErrorMessage
+	Force                      bool
+	RequestID                  string
+	RequestTimestamp           time.Time
+	APIResponseTimestamp       time.Time
+}
 
 // RequestLogger defines the interface for logging HTTP requests and responses.
 // It provides methods for logging both regular and streaming HTTP request/response cycles.

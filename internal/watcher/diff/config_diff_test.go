@@ -48,6 +48,28 @@ func TestBuildConfigChangeDetailsClientCodexOptimizeMultiAgentV2(t *testing.T) {
 	}
 }
 
+func TestBuildConfigChangeDetailsClientCodexExtraUserAgents(t *testing.T) {
+	oldCfg, newCfg := &config.Config{}, &config.Config{}
+	newCfg.Client.Codex.ExtraUserAgents = []string{"orca_desktop", "T3 Code/"}
+	for _, tc := range []struct {
+		old, new *config.Config
+		want     string
+	}{
+		{oldCfg, newCfg, "client.codex.extra-user-agents: [] -> [orca_desktop T3 Code/]"},
+		{newCfg, oldCfg, "client.codex.extra-user-agents: [orca_desktop T3 Code/] -> []"},
+	} {
+		changes := BuildConfigChangeDetails(tc.old, tc.new)
+		if len(changes) != 1 || changes[0] != tc.want {
+			t.Fatalf("changes = %v, want [%s]", changes, tc.want)
+		}
+	}
+	sameNormalized := &config.Config{}
+	sameNormalized.Client.Codex.ExtraUserAgents = []string{" orca_desktop ", "", "ORCA_DESKTOP", "T3 Code/"}
+	if changes := BuildConfigChangeDetails(newCfg, sameNormalized); len(changes) != 0 {
+		t.Fatalf("equivalent normalized ExtraUserAgents produced changes: %v", changes)
+	}
+}
+
 func TestBuildConfigChangeDetailsClientCodexWebSearchResultCache(t *testing.T) {
 	oldCfg, newCfg := &config.Config{}, &config.Config{}
 	newCfg.Client.Codex.WebSearchResultCache = config.CodexWebSearchResultCacheConfig{
@@ -1013,4 +1035,33 @@ func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
 	if noDiff := BuildConfigChangeDetails(emptyNil, emptySlice); len(noDiff) != 0 {
 		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
 	}
+}
+
+func TestBuildConfigChangeDetails_MetaConnectionPool(t *testing.T) {
+	disabled := false
+	enabled := true
+	maxOld := 2
+	maxNew := 4
+	oldCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &disabled,
+				IdleConnTimeout:     "90s",
+				MaxIdleConnsPerHost: &maxOld,
+			},
+		},
+	}
+	newCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &enabled,
+				IdleConnTimeout:     "120s",
+				MaxIdleConnsPerHost: &maxNew,
+			},
+		},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "meta.connection-pool.enabled: false -> true")
+	expectContains(t, changes, `meta.connection-pool.idle-conn-timeout: "90s" -> "120s"`)
+	expectContains(t, changes, "meta.connection-pool.max-idle-conns-per-host: 2 -> 4")
 }

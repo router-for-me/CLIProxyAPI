@@ -5,12 +5,9 @@ import (
 )
 
 func TestDetectChangedProviders_CodexConfigurationUpdate(t *testing.T) {
-	oldData := &staticModelsJSON{
-		CodexFree: []*ModelInfo{{ID: "gpt-6-luna"}},
-	}
-	newData := &staticModelsJSON{
-		CodexFree: []*ModelInfo{{ID: "gpt-6-luna", SupportConfigurationUpdate: true}},
-	}
+	oldData, newData := &staticModelsJSON{}, &staticModelsJSON{}
+	oldData.CodexFree = []*ModelInfo{{ID: "gpt-6-luna"}}
+	newData.CodexFree = []*ModelInfo{{ID: "gpt-6-luna", SupportConfigurationUpdate: true}}
 
 	changed := detectChangedProviders(oldData, newData)
 	if len(changed) != 1 || changed[0] != "codex" {

@@ -4157,3 +4157,32 @@ func TestConvertOpenAIResponsesRequestToClaude_ToolChoiceAllowedTools(t *testing
 		}
 	})
 }
+
+func TestConvertOpenAIResponsesRequestToClaude_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "claude-sonnet-5-5",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "regex", "definition": "^[a-z]+$"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errTranslate := ConvertOpenAIResponsesRequestToClaude("claude-sonnet-5-5", req, false)
+	if errTranslate != nil {
+		t.Fatalf("unexpected error: %v", errTranslate)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (regex):", "^[a-z]+$"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("claude codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("input_schema.properties.input.type").String() != "string" {
+		t.Fatalf("claude codemode input_schema = %s", codemode.Get("input_schema").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("claude plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
+}

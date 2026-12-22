@@ -2,6 +2,18 @@ package common
 
 import "github.com/MoeForge/moego/ojson"
 
+// ChatApplyPatchKey carries an optional, request-local ChatApplyPatchHandler.
+// Other Chat Completions providers retain strict JSON-only translation.
+type ChatApplyPatchKey struct{}
+
+// ChatApplyPatchHandler lets the executor validate complete bare arguments and
+// classify rejected calls without parsing the upstream frames a second time.
+type ChatApplyPatchHandler interface {
+	CanBeBarePrefix(raw string) bool
+	RecoverBare(raw string) (string, bool)
+	Reject(err error, arguments string)
+}
+
 // ApplyPatchCallState owns the input decoder and identity of one tool call.
 type ApplyPatchCallState struct {
 	ItemID      string

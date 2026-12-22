@@ -37,7 +37,9 @@ extern void cliproxyPluginShutdown(void);
 import "C"
 
 import (
-	"encoding/json"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/internal/bridge"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -106,8 +108,7 @@ type managementRegistrationResponse struct {
 
 func main() {}
 
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func initLegacy(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
@@ -152,76 +153,87 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 func cliproxyPluginShutdown() {}
 
 func handleMethod(method string, request []byte) ([]byte, error) {
+	v, err := dispatch(method, bridge.Request{Raw: request})
+	if e, ok := err.(*pluginabi.Error); ok {
+		return errorEnvelope(e.Code, e.Message), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(v)
+}
+
+func dispatch(method string, request bridge.Request) (any, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
-		return okEnvelope(exampleRegistration())
+		return exampleRegistration(), nil
 	case pluginabi.MethodModelRegister:
-		return okEnvelope(pluginapi.ModelRegistrationResponse{Provider: "plugin-example", Models: exampleModels()})
+		return pluginapi.ModelRegistrationResponse{Provider: "plugin-example", Models: exampleModels()}, nil
 	case pluginabi.MethodModelStatic, pluginabi.MethodModelForAuth:
-		return okEnvelope(pluginapi.ModelResponse{Provider: "plugin-example", Models: exampleModels()})
+		return pluginapi.ModelResponse{Provider: "plugin-example", Models: exampleModels()}, nil
 	case pluginabi.MethodAuthIdentifier:
-		return okEnvelope(identifierResponse{Identifier: "plugin-example"})
+		return identifierResponse{Identifier: "plugin-example"}, nil
 	case pluginabi.MethodAuthParse:
-		return okEnvelope(pluginapi.AuthParseResponse{Handled: true, Auth: exampleAuthData(request)})
+		return pluginapi.AuthParseResponse{Handled: true, Auth: exampleAuthData(request.AuthBytes())}, nil
 	case pluginabi.MethodAuthLoginStart:
-		return okEnvelope(pluginapi.AuthLoginStartResponse{
+		return pluginapi.AuthLoginStartResponse{
 			Provider:  "plugin-example",
 			URL:       "https://example.invalid/plugin-login",
 			State:     "example-state",
 			ExpiresAt: time.Now().Add(5 * time.Minute).UTC(),
-		})
+		}, nil
 	case pluginabi.MethodAuthLoginPoll:
-		return okEnvelope(pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: "example plugin has no interactive login"})
+		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: "example plugin has no interactive login"}, nil
 	case pluginabi.MethodAuthRefresh:
-		return okEnvelope(pluginapi.AuthRefreshResponse{Auth: exampleAuthData(request)})
+		return pluginapi.AuthRefreshResponse{Auth: exampleAuthData(request.AuthBytes())}, nil
 	case pluginabi.MethodFrontendAuthIdentifier:
-		return okEnvelope(identifierResponse{Identifier: "plugin-example"})
+		return identifierResponse{Identifier: "plugin-example"}, nil
 	case pluginabi.MethodFrontendAuthAuthenticate:
-		return okEnvelope(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: "plugin-example"})
+		return pluginapi.FrontendAuthResponse{Authenticated: true, Principal: "plugin-example"}, nil
 	case pluginabi.MethodExecutorIdentifier:
-		return okEnvelope(identifierResponse{Identifier: "plugin-example"})
+		return identifierResponse{Identifier: "plugin-example"}, nil
 	case pluginabi.MethodExecutorExecute:
-		return okEnvelope(pluginapi.ExecutorResponse{Payload: []byte(`{"id":"plugin-example","object":"chat.completion"}`)})
+		return pluginapi.ExecutorResponse{Payload: []byte(`{"id":"plugin-example","object":"chat.completion"}`)}, nil
 	case pluginabi.MethodExecutorExecuteStream:
-		return okEnvelope(streamResponse{Chunks: []pluginapi.ExecutorStreamChunk{{Payload: []byte("plugin-example")}}})
+		return streamResponse{Chunks: []pluginapi.ExecutorStreamChunk{{Payload: []byte("plugin-example")}}}, nil
 	case pluginabi.MethodExecutorCountTokens:
-		return okEnvelope(pluginapi.ExecutorResponse{Payload: []byte(`{"total_tokens":0}`)})
+		return pluginapi.ExecutorResponse{Payload: []byte(`{"total_tokens":0}`)}, nil
 	case pluginabi.MethodExecutorHTTPRequest:
-		return okEnvelope(pluginapi.ExecutorHTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"plugin":"example"}`)})
+		return pluginapi.ExecutorHTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"plugin":"example"}`)}, nil
 	case pluginabi.MethodRequestTranslate, pluginabi.MethodRequestNormalize:
 		return payloadEcho(request)
 	case pluginabi.MethodResponseTranslate, pluginabi.MethodResponseNormalizeBefore, pluginabi.MethodResponseNormalizeAfter:
 		return responsePayloadEcho(request)
 	case pluginabi.MethodThinkingIdentifier:
-		return okEnvelope(identifierResponse{Identifier: "plugin-example"})
+		return identifierResponse{Identifier: "plugin-example"}, nil
 	case pluginabi.MethodThinkingApply:
 		return applyThinking(request)
 	case pluginabi.MethodUsageHandle:
 		usageCount.Add(1)
-		return okEnvelope(map[string]any{})
+		return map[string]any{}, nil
 	case pluginabi.MethodCommandLineRegister:
-		return okEnvelope(pluginapi.CommandLineRegistrationResponse{Flags: []pluginapi.CommandLineFlag{{
+		return pluginapi.CommandLineRegistrationResponse{Flags: []pluginapi.CommandLineFlag{{
 			Name:  "plugin-example-command",
 			Usage: "Run the example C ABI plugin command",
 			Type:  "bool",
-		}}})
+		}}}, nil
 	case pluginabi.MethodCommandLineExecute:
-		return okEnvelope(pluginapi.CommandLineExecutionResponse{Stdout: []byte("plugin example command\n")})
+		return pluginapi.CommandLineExecutionResponse{Stdout: []byte("plugin example command\n")}, nil
 	case pluginabi.MethodManagementRegister:
 		// CPA exposes menu resources under /v0/resource/plugins/<plugin-id>/.
-		return okEnvelope(managementRegistrationResponse{Resources: []pluginapi.ResourceRoute{{
+		return managementRegistrationResponse{Resources: []pluginapi.ResourceRoute{{
 			Path:        "/status",
 			Menu:        "Example Plugin",
 			Description: "Shows example plugin status as a browser-navigable resource.",
-		}}})
+		}}}, nil
 	case pluginabi.MethodManagementHandle:
-		return okEnvelope(pluginapi.ManagementResponse{
+		return pluginapi.ManagementResponse{
 			StatusCode: http.StatusOK,
 			Headers:    http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
 			Body:       []byte(`<!doctype html><title>Example Plugin</title><main>Example Plugin</main>`),
-		})
+		}, nil
 	default:
-		return errorEnvelope("unknown_method", "unknown method: "+method), nil
+		return nil, pluginabi.NewError("unknown_method", "unknown method: "+method)
 	}
 }
 
@@ -287,39 +299,32 @@ func exampleAuthData(raw []byte) pluginapi.AuthData {
 	}
 }
 
-func payloadEcho(raw []byte) ([]byte, error) {
+func payloadEcho(raw bridge.Request) (any, error) {
 	var req pluginapi.RequestTransformRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	return okEnvelope(pluginapi.PayloadResponse{Body: req.Body})
+	return pluginapi.PayloadResponse{Body: req.Body}, nil
 }
 
-func responsePayloadEcho(raw []byte) ([]byte, error) {
+func responsePayloadEcho(raw bridge.Request) (any, error) {
 	var req pluginapi.ResponseTransformRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	return okEnvelope(pluginapi.PayloadResponse{Body: req.Body})
+	return pluginapi.PayloadResponse{Body: req.Body}, nil
 }
 
-func applyThinking(raw []byte) ([]byte, error) {
+func applyThinking(raw bridge.Request) (any, error) {
 	var req pluginapi.ThinkingApplyRequest
-	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	body := map[string]any{}
-	_ = json.Unmarshal(req.Body, &body)
-	body["plugin_example_thinking"] = map[string]any{
-		"mode":   req.Config.Mode,
-		"budget": req.Config.Budget,
-		"level":  req.Config.Level,
+	doc := ojson.NewDoc(req.Body)
+	if err := doc.Set("plugin_example_thinking", map[string]any{"mode": req.Config.Mode, "budget": req.Config.Budget, "level": req.Config.Level}); err != nil {
+		return nil, err
 	}
-	out, errMarshal := json.Marshal(body)
-	if errMarshal != nil {
-		return nil, errMarshal
-	}
-	return okEnvelope(pluginapi.PayloadResponse{Body: out})
+	return pluginapi.PayloadResponse{Body: doc.Bytes()}, nil
 }
 
 func okEnvelope(v any) ([]byte, error) {
@@ -345,4 +350,8 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	}
 	response.ptr = ptr
 	response.len = C.size_t(len(raw))
+}
+
+func legacyInit(host, plugin unsafe.Pointer) int {
+	return int(initLegacy((*C.cliproxy_host_api)(host), (*C.cliproxy_plugin_api)(plugin)))
 }
