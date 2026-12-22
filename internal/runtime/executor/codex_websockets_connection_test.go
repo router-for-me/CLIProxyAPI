@@ -195,3 +195,25 @@ func TestCodexWebsocketPeerCloseKeepsCloseCode(t *testing.T) {
 		}
 	}
 }
+
+// A turn that starts while the reader records an idle close must always see a lost turn.
+func TestCodexWebsocketActivateRacingReadError(t *testing.T) {
+	for i := 0; i < 5000; i++ {
+		conn := &websocket.Conn{}
+		sess := &codexWebsocketSession{conn: conn, recoverTransport: true}
+		start, recorded := make(chan struct{}), make(chan error, 1)
+		go func() {
+			<-start
+			recorded <- sess.markReadError(conn, &websocket.CloseError{Code: websocket.CloseNormalClosure})
+		}()
+		close(start)
+		ch := sess.activate(conn)
+		errRead := <-recorded
+		if active, _ := sess.activeForConn(conn); active == nil {
+			errRead = (<-ch).err
+		}
+		if !cliproxyexecutor.IsUpstreamWebsocketTurnError(errRead) {
+			t.Fatalf("iteration %d: turn got %T, want turn error", i, errRead)
+		}
+	}
+}

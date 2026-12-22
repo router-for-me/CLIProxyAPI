@@ -275,6 +275,23 @@ func (s *codexWebsocketSession) markTerminalError(conn *websocket.Conn, err erro
 	return true
 }
 
+// markReadError classifies a read error and records it in one step: a concurrent activate
+// either counts as the turn in flight or finds the recorded error.
+func (s *codexWebsocketSession) markReadError(conn *websocket.Conn, err error) error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.recoverTransport {
+		err = classifyCodexWebsocketTeardown(codexWebsocketTurnTransportError(err), s.hasActiveTurnLocked(conn))
+	}
+	if s.conn == conn {
+		s.terminalConn = conn
+		s.terminalErr = err
+	}
+	return err
+}
+
 // claimIdleClose turns a recorded idle close into a turn loss: a create raced the teardown.
 func (s *codexWebsocketSession) claimIdleClose(conn *websocket.Conn) {
 	if s == nil || conn == nil {
@@ -953,13 +970,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 		extendCodexWebsocketReadDeadline(conn)
 		msgType, payload, errRead := conn.ReadMessage()
 		if errRead != nil {
-			sess.connMu.Lock()
-			recoverTransport := sess.recoverTransport
-			sess.connMu.Unlock()
-			if recoverTransport {
-				errRead = classifyCodexWebsocketTeardown(codexWebsocketTurnTransportError(errRead), sess.hasActiveTurn(conn))
-			}
-			sess.markTerminalError(conn, errRead)
+			errRead = sess.markReadError(conn, errRead)
 			invalidate := func() {
 				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
 			}
