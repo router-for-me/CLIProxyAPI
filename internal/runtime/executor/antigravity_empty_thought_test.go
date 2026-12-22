@@ -38,6 +38,13 @@ func TestAntigravityExecuteDropsEmptyThoughtParts(t *testing.T) {
 			wantPartIndex: "1",
 		},
 		{
+			name:          "parts with their own index keep grounding references",
+			parts:         `{"thought":true,"text":""},{"text":"first","partIndex":1},{"text":"second","partIndex":2}`,
+			partIndex:     "2",
+			want:          `[{"text":"first","partIndex":1},{"text":"second","partIndex":2}]`,
+			wantPartIndex: "2",
+		},
+		{
 			name:  "thoughts with text or a signature are kept",
 			parts: `{"thought":true,"text":"plan"},{"thought":true,"text":"","thoughtSignature":"` + signature + `"},{"text":"answer"}`,
 			want:  `[{"thought":true,"text":"plan"},{"thought":true,"text":"","thoughtSignature":"` + signature + `"},{"text":"answer"}]`,

@@ -21,16 +21,20 @@ func StripAntigravityEmptyThoughtPartsDoc(doc *ojson.Doc) bool {
 		for i, candidate := range doc.Get(prefix).Array() {
 			candidatePath := prefix + "." + strconv.Itoa(i)
 			var removed []int64
+			explicitIndexes := false
 			for j, part := range candidate.Get("content.parts").Array() {
 				if isEmptyAntigravityThoughtPart(part) {
 					removed = append(removed, int64(j))
 					deletePaths = append(deletePaths, candidatePath+".content.parts."+strconv.Itoa(j))
+				} else if part.Get("partIndex").Exists() || part.Get("index").Exists() {
+					explicitIndexes = true
 				}
 			}
-			if len(removed) == 0 {
+			// Parts with their own index keep it, so grounding references to them stay valid.
+			if len(removed) == 0 || explicitIndexes {
 				continue
 			}
-			// Keep explicit grounding references on the part they named before the removal.
+			// Otherwise references are positional: keep them on the part they named.
 			for j, support := range candidate.Get("groundingMetadata.groundingSupports").Array() {
 				partIndex := support.Get("segment.partIndex").Int()
 				var shift int64
