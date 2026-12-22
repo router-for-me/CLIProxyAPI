@@ -646,7 +646,7 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	if auth != nil {
 		attrs = auth.Attributes
 	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, openAICompatHeadersWithoutConsumedEncoding(opts.Headers))
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -2058,6 +2058,23 @@ func openAICompatContentEncoding(headers http.Header) string {
 // path forwards the payload before translating it, so an encoded body would
 // otherwise skip alias resolution and payload rules and reach the provider
 // without its Content-Encoding. Stacked encodings are decoded outermost first.
+// openAICompatHeadersWithoutConsumedEncoding is the header source for provider custom
+// headers once a raw request body has been decoded. A provider header such as
+// Content-Encoding: "$Content-Encoding" must not put the consumed encoding back onto the
+// plaintext body. The caller's map is left untouched (a retry with another credential decodes
+// the same payload again) and the result is never nil, because a nil source would make the
+// resolver fall back to the client request headers, which still carry the encoding.
+func openAICompatHeadersWithoutConsumedEncoding(headers http.Header) http.Header {
+	out := make(http.Header, len(headers))
+	for key, values := range headers {
+		if strings.EqualFold(key, "Content-Encoding") {
+			continue
+		}
+		out[key] = append([]string(nil), values...)
+	}
+	return out
+}
+
 // openAICompatRawRequestLimit bounds the plaintext of a decoded raw request body: the data-plane
 // cap, lowered to server.max-request-body-bytes when the operator configured a smaller limit.
 func openAICompatRawRequestLimit(cfg *config.Config) int64 {
