@@ -161,7 +161,8 @@ type ClaudeClientConfig struct {
 // CodexClientConfig configures Codex client compatibility and the model catalog.
 type CodexClientConfig struct {
 	// OptimizeMultiAgentV2 optimizes official Codex multi-agent requests across providers.
-	// Default false leaves the client's multi-agent behavior unchanged.
+	// This request adapter does not certify V2/V3 subagent protocol compatibility;
+	// the Codex model catalog independently defaults conversation models to V1.
 	OptimizeMultiAgentV2 bool `yaml:"optimize-multi-agent-v2" json:"optimize-multi-agent-v2"`
 
 	// EnableApplyPatch advertises freeform apply_patch only for supported models.

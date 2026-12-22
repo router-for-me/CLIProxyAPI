@@ -148,6 +148,11 @@ optional metadata; missing usage cannot compensate a reused turn.
 
 ### Codex multi-agent configuration migration
 
+The Codex catalog advertises V1 for conversation-tool models across all providers
+and aliases. Remote templates and `optimize-multi-agent-v2` do not establish
+end-to-end V2/V3 compatibility and cannot upgrade this protocol. Non-conversation
+models do not advertise a subagent protocol. Dynamic model discovery is unchanged.
+
 `client.codex.optimize-multi-agent-v2` is the sole runtime setting. Loading older
 YAML accepts `providers.codex.optimize-multi-agent-v2`,
 `oauth.providers.codex.optimize-multi-agent-v2`, and the flat
