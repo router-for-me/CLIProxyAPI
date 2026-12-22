@@ -45,6 +45,20 @@ func TestAntigravityExecuteDropsEmptyThoughtParts(t *testing.T) {
 			wantPartIndex: "2",
 		},
 		{
+			name:          "mixed parts shift a positional reference",
+			parts:         `{"thought":true,"text":""},{"text":"first"},{"text":"second","partIndex":2}`,
+			partIndex:     "1",
+			want:          `[{"text":"first"},{"text":"second","partIndex":2}]`,
+			wantPartIndex: "0",
+		},
+		{
+			name:          "mixed parts keep a reference to an explicit index",
+			parts:         `{"thought":true,"text":""},{"text":"first"},{"text":"second","partIndex":2}`,
+			partIndex:     "2",
+			want:          `[{"text":"first"},{"text":"second","partIndex":2}]`,
+			wantPartIndex: "2",
+		},
+		{
 			name:  "thoughts with text or a signature are kept",
 			parts: `{"thought":true,"text":"plan"},{"thought":true,"text":"","thoughtSignature":"` + signature + `"},{"text":"answer"}`,
 			want:  `[{"thought":true,"text":"plan"},{"thought":true,"text":"","thoughtSignature":"` + signature + `"},{"text":"answer"}]`,
