@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -22,11 +23,6 @@ import (
 )
 
 const defaultAPICallTimeout = 60 * time.Second
-
-const (
-	antigravityOAuthClientID     = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-	antigravityOAuthClientSecret = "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"
-)
 
 var antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
 
@@ -141,6 +137,7 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
+	isV8 := c.GetBool(ConfigV8ContextKey)
 	var hostOverride string
 	var token string
 	var tokenResolved bool
@@ -148,7 +145,7 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	resolveToken := func() error {
 		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
+			token, tokenErr = h.resolveTokenForAuthWithOptions(c.Request.Context(), auth, requestProxyURL, isV8)
 			tokenResolved = true
 		}
 		if token == "" {
@@ -209,9 +206,29 @@ func (h *Handler) APICall(c *gin.Context) {
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
+	autoInjectedAccountTrack := false
+	if isV8 && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+		isTrustedAntigravityCloudCodeAPICallTarget(req.URL, hostOverride) &&
+		req.Header.Get(antigravity.AccountTrackHeader) == "" {
+		if track := antigravity.AccountTrackForMetadata(auth.Metadata); track != "" {
+			antigravity.ApplyAccountTrackHeader(req.Header, track)
+			autoInjectedAccountTrack = true
+		}
+	}
 
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
+	}
+	if autoInjectedAccountTrack {
+		httpClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !isTrustedAntigravityCloudCodeAPICallTarget(nextReq.URL, "") {
+				nextReq.Header.Del(antigravity.AccountTrackHeader)
+			}
+			return nil
+		}
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
@@ -270,13 +287,36 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 	return ""
 }
 
+func isTrustedAntigravityCloudCodeAPICallTarget(targetURL *url.URL, hostOverride string) bool {
+	if targetURL == nil || !strings.EqualFold(targetURL.Scheme, "https") || !strings.HasPrefix(targetURL.Path, "/v1internal") {
+		return false
+	}
+	if !antigravity.IsCloudCodeV1InternalHost(targetURL.Hostname()) {
+		return false
+	}
+	if trimmedOverride := strings.TrimSpace(hostOverride); trimmedOverride != "" {
+		overrideHost := trimmedOverride
+		if parsed, errParse := url.Parse("https://" + trimmedOverride); errParse == nil && parsed.Hostname() != "" {
+			overrideHost = parsed.Hostname()
+		}
+		if !antigravity.IsCloudCodeV1InternalHost(overrideHost) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
+	return h.resolveTokenForAuthWithOptions(ctx, auth, requestProxyURL, false)
+}
+
+func (h *Handler) resolveTokenForAuthWithOptions(ctx context.Context, auth *coreauth.Auth, requestProxyURL string, allowUnifiedAntigravity bool) (string, error) {
 	if auth == nil {
 		return "", nil
 	}
 
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		token, errToken := h.refreshAntigravityOAuthAccessToken(ctx, auth, requestProxyURL)
+		token, errToken := h.refreshAntigravityOAuthAccessTokenWithOptions(ctx, auth, requestProxyURL, allowUnifiedAntigravity)
 		return token, errToken
 	}
 
@@ -540,6 +580,10 @@ func xaiOAuthTokenNeedsRefresh(auth *coreauth.Auth) bool {
 }
 
 func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
+	return h.refreshAntigravityOAuthAccessTokenWithOptions(ctx, auth, requestProxyURL, false)
+}
+
+func (h *Handler) refreshAntigravityOAuthAccessTokenWithOptions(ctx context.Context, auth *coreauth.Auth, requestProxyURL string, allowUnified bool) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -569,9 +613,13 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 	if tokenURL == "" {
 		tokenURL = "https://oauth2.googleapis.com/token"
 	}
+	clientID, clientSecret := antigravity.ClientID, antigravity.ClientSecret
+	if allowUnified {
+		clientID, clientSecret = antigravity.OAuthClientCredentials(metadata)
+	}
 	form := url.Values{}
-	form.Set("client_id", antigravityOAuthClientID)
-	form.Set("client_secret", antigravityOAuthClientSecret)
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
 

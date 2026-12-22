@@ -120,7 +120,7 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 </tr>
 <tr>
 <td width="180"><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
-<td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けに複数社のモデルを提供する API プラットフォームです。ひとつのキーで各モデルのネイティブプロトコルに接続でき、既存のツールや対応する SDK を使い続けられます。多くのモデルの料金は提供元の公開参考価格を大幅に下回ります。利用した分だけの支払いで、月額料金やプラットフォーム手数料はかかりません。</td>
+<td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けのマルチモデル API プラットフォームです。ひとつのキーで Claude、GPT、Gemini、DeepSeek などの主要モデルへネイティブ API から接続でき、XiuAI が自社で運用する無検閲オープンソースモデルも利用できます。多くの主力モデルを提供元の公開参考価格より安く、プラットフォーム手数料なしの従量課金で提供します。無料の XIU デスクトップアプリで Claude Code と Codex をワンクリック設定でき、チームでのプロジェクト別予算・利用量管理や、企業の自社ネットワーク内への接続基盤の構築にも対応しています。</td>
 </tr>
 </tbody>
 </table>
@@ -325,6 +325,10 @@ AI 支援による部品作成、リファレンスデザインの採用、お�
 ### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
 
 CLIProxyAPI の `/v1/models` エンドポイントからモデルを自動検出し、`opencode.json` に静的な `models` や `variants` を手書きせずに実行時注入する [OpenCode](https://opencode.ai) 向けプラグイン（`opencode-models-discovery`）。内蔵の `modelInfoFormat: "cliproxyapi"` により、`models.dev` の基本メタデータと CLIProxyAPI の `/v1/models?client_version=...` カタログを組み合わせ、コンテキスト／出力上限および `supported_reasoning_levels` 推論レベルを自動で反映します。
+
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+CLIProxyAPI のネイティブ API を使った Linux 向けの軽量な統合管理画面です。個人や友人同士、小規模チーム、研究室での利用を想定し、新規構築にも同一ホスト上の既存環境にも対応します。複数のプールを一元管理し、プールごとに管理者を割り当てられます。OAuth による Codex アカウントの追加、API キーの発行や利用上限の設定、利用状況の確認が可能です。Key Billing や Usage Keeper と連携し、マネージドモードでは利用枠に応じた Codex アカウントの自動停止・再開や定期メンテナンスも行えます。モデルへのリクエストは引き続き既存のゲートウェイを経由します。
 
 > [!NOTE]
 > CLIProxyAPIをベースにプロジェクトを開発した場合は、PRを送ってこのリストに追加してください。
