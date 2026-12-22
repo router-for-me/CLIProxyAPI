@@ -6,18 +6,25 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 type vertexListTransport func(*http.Request) (*http.Response, error)
@@ -174,6 +181,83 @@ func testVertexModelDiscovery(t *testing.T) {
 	}
 }
 
+func TestVertexDiscoveredHeliumThinking(t *testing.T) {
+	s, a := newVertexDiscoveryService(t)
+	s.coreManager.RegisterExecutor(executor.NewGeminiVertexExecutor(s.currentConfig()))
+	var upstream []byte
+	rt := vertexListTransport(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case r.URL.Host == "oauth2.googleapis.com":
+			body = `{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}`
+		case r.URL.Path == "/v1beta1/publishers/google/models":
+			body = `{"publisherModels":[{"name":"publishers/google/models/gemini-helium"},{"name":"publishers/google/models/gemini-future"}]}`
+		case strings.HasSuffix(r.URL.Path, "/publishers/google/models/gemini-helium:generateContent"):
+			data, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				return nil, errRead
+			}
+			upstream = data
+			body = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"modelVersion":"gemini-helium"}`
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			return nil, context.Canceled
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", rt)
+	s.registerModelsForAuth(ctx, a)
+	s.vertexWorkers.Wait()
+	catalog := s.vertexCatalog(a.ID)
+	if catalog == nil || !slices.Contains(catalog.ids, "gemini-helium") || !GlobalModelRegistry().ClientSupportsModel(a.ID, "gemini-helium") {
+		t.Fatal("Helium was not discovered and registered")
+	}
+	if other := registry.LookupModelInfo("gemini-future", "vertex"); other == nil || other.UserDefined || other.Thinking != nil {
+		t.Fatalf("unexpected capabilities for unknown model: %+v", other)
+	}
+	info := registry.LookupModelInfo("gemini-helium", "vertex")
+	want := []string{"minimal", "low", "medium", "high", "xhigh"}
+	if info == nil || info.UserDefined || info.Thinking == nil || !slices.Equal(info.Thinking.Levels, want) {
+		t.Fatalf("unexpected Helium capabilities: %+v", info)
+	}
+	for _, tc := range []struct {
+		model  string
+		format translator.Format
+		body   string
+	}{
+		{"gemini-helium", translator.FormatOpenAI, `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"minimal"}`},
+		{"gemini-helium(minimal)", translator.FormatGemini, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`},
+	} {
+		upstream = nil
+		req := coreexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
+		if _, errExecute := s.coreManager.Execute(ctx, []string{"vertex"}, req, coreexecutor.Options{SourceFormat: tc.format}); errExecute != nil {
+			t.Fatal(errExecute)
+		}
+		thinkingConfig := ojson.GetBytes(upstream, "generationConfig.thinkingConfig")
+		if thinkingConfig.Get("thinkingLevel").String() != "minimal" || thinkingConfig.Get("thinkingBudget").Exists() {
+			t.Fatalf("%s: unexpected upstream thinking config: %s", tc.model, thinkingConfig.Raw)
+		}
+	}
+}
+
+func TestVertexUnknownGeminiThinkingPassthrough(t *testing.T) {
+	const id = "gemini-future-preview"
+	models := appendVertexServiceAccountModels(nil, &coreauth.Auth{}, nil, []string{id, "imagen-9.0-generate-001"})
+	if len(models) != 2 || models[0].UserDefined || models[0].Thinking != nil || !models[0].ThinkingUnknown || models[1].ThinkingUnknown {
+		t.Fatalf("unexpected discovered capabilities: %+v", models)
+	}
+	reg := GlobalModelRegistry()
+	reg.RegisterClient(t.Name(), "vertex", models)
+	t.Cleanup(func() { reg.UnregisterClient(t.Name()) })
+	for _, field := range []string{`"thinkingBudget":0`, `"thinkingBudget":2048`, `"thinkingLevel":"high"`} {
+		body := []byte(`{"generationConfig":{"thinkingConfig":{` + field + `}}}`)
+		got, errApply := thinking.ApplyThinking(body, id, "gemini", "gemini", "vertex")
+		if errApply != nil || ojson.GetBytes(got, "generationConfig.thinkingConfig").Raw != "{"+field+"}" {
+			t.Fatalf("lost explicit %s: got %s, err=%v", field, got, errApply)
+		}
+	}
+}
+
 func TestVertexDiscoveredModelMetadata(t *testing.T) {
 	const known = "gemini-2.5-pro"
 	static := registry.LookupStaticModelInfo(known)
@@ -193,9 +277,66 @@ func TestVertexDiscoveredModelMetadata(t *testing.T) {
 	if m := models[2]; m.UserDefined || m.Thinking != nil || m.ID != "gemini-9.0-pro" || m.OwnedBy != "google" {
 		t.Fatalf("unexpected inferred capabilities: %+v", m)
 	}
-	if m := models[3]; m.UserDefined || m.Thinking != nil || !slices.Contains(m.SupportedGenerationMethods, "predict") {
+	if m := models[3]; m.UserDefined || m.ThinkingUnknown || m.Thinking != nil || !slices.Contains(m.SupportedGenerationMethods, "predict") {
 		t.Fatalf("non-thinking model lost its capabilities: %+v", m)
 	}
+}
+
+func TestVertexDiscoveryLimitsConcurrentLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, template := newVertexDiscoveryService(t)
+		const limit = modelRegistrationMaxWorkersPerCategory
+		var tokens, lists atomic.Int32
+		release := make(chan struct{})
+		rt := vertexListTransport(func(r *http.Request) (*http.Response, error) {
+			body := `{}`
+			if r.URL.Host == "oauth2.googleapis.com" {
+				tokens.Add(1)
+				body = `{"access_token":"mock","expires_in":3600,"token_type":"Bearer"}`
+			} else {
+				lists.Add(1)
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-release:
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
+		register := func(ctx context.Context, n int) string {
+			a := template.Clone()
+			a.ID = fmt.Sprintf("%s-%d", template.ID, n)
+			registered, errRegister := s.coreManager.Register(ctx, a)
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(a.ID) })
+			s.registerModelsForAuth(ctx, registered)
+			return a.ID
+		}
+		for i := range limit {
+			register(ctx, i)
+		}
+		synctest.Wait()
+		queued, cancel := context.WithCancel(ctx)
+		cancelledID := register(queued, limit)
+		nextID := register(ctx, limit+1)
+		synctest.Wait()
+		if tokens.Load() != limit || lists.Load() != limit || !GlobalModelRegistry().ClientSupportsModel(nextID, "custom") {
+			t.Fatalf("expected bounded discovery and immediate registration, tokens=%d lists=%d", tokens.Load(), lists.Load())
+		}
+		cancel()
+		synctest.Wait()
+		if s.vertexCatalog(cancelledID) != nil {
+			t.Fatal("cancelled lookup still waiting for a slot")
+		}
+		close(release)
+		synctest.Wait()
+		if tokens.Load() != limit+1 || lists.Load() != limit+1 {
+			t.Fatalf("expected only the remaining queued lookup to run, tokens=%d lists=%d", tokens.Load(), lists.Load())
+		}
+	})
 }
 
 func TestVertexDiscoveryLifecycle(t *testing.T) {

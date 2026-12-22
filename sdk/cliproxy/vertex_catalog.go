@@ -120,6 +120,9 @@ func (s *Service) startVertexDiscovery(ctx context.Context, id string, key verte
 	if s.vertexCatalogs == nil {
 		s.vertexCatalogs = make(map[string]*vertexCatalog)
 	}
+	if s.vertexSlots == nil {
+		s.vertexSlots = make(chan struct{}, modelRegistrationMaxWorkersPerCategory)
+	}
 	s.vertexCatalogs[id] = pending
 	s.vertexWorkers.Go(func() {
 		defer cancel()
@@ -128,20 +131,24 @@ func (s *Service) startVertexDiscovery(ctx context.Context, id string, key verte
 }
 
 func (s *Service) discoverVertexModels(ctx context.Context, id string, pending *vertexCatalog) {
-	// Recheck after reserving the slot. Removal can precede reservation, and a
-	// config reload can change the effective route before the worker starts.
-	a, cfg := s.currentVertexAuth(id, pending.key)
+	// Limit OAuth and listing together without blocking model registration.
 	var ids []string
-	if a != nil && ctx.Err() == nil {
-		var errList error
-		ids, errList = executor.NewGeminiVertexExecutor(cfg).ListModels(s.coreManager.WithAuthTransport(ctx, a), a)
-		if errList != nil && ctx.Err() == nil {
-			log.WithError(errList).Debug("vertex: publisher discovery failed")
+	select {
+	case s.vertexSlots <- struct{}{}:
+		// Credentials and proxy settings may have changed while queued.
+		if a, cfg := s.currentVertexAuth(id, pending.key); a != nil && ctx.Err() == nil {
+			var errList error
+			ids, errList = executor.NewGeminiVertexExecutor(cfg).ListModels(s.coreManager.WithAuthTransport(ctx, a), a)
+			if errList != nil && ctx.Err() == nil {
+				log.WithError(errList).Debug("vertex: publisher discovery failed")
+			}
 		}
-		slices.Sort(ids)
-		ids = slices.Compact(ids)
-		a, _ = s.currentVertexAuth(id, pending.key)
+		<-s.vertexSlots
+	case <-ctx.Done():
 	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	a, _ := s.currentVertexAuth(id, pending.key)
 	s.vertexMu.Lock()
 	if s.vertexCatalogs[id] != pending {
 		s.vertexMu.Unlock()

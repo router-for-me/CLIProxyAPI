@@ -50,9 +50,19 @@ func TestVertexListModels(t *testing.T) {
 					return reply(200, `{"publisherModels":[
 						{"name":"publishers/google/models/gemini-3.1-flash-image-preview"},
 						{"name":"projects/p1/locations/global/publishers/google/models/gemini-4-argon"},
+						{"name":"publishers/google/models/gemini-helium"},
+						{"name":"publishers/google/models/gemini-future-2.1-preview"},
 						{"name":"publishers/google/models/gemini-embedding-001"},
 						{"name":"publishers/google/models/gemini-2.5-flash-preview-tts"},
 						{"name":"publishers/google/models/gemini-2.5-flash-native-audio"},
+						{"name":"publishers/google/models/gemini-live-2.5-flash"},
+						{"name":"publishers/google/models/gemini-4-live-translate"},
+						{"name":"publishers/google/models/gemini-3.5-transcribe-preview"},
+						{"name":"publishers/google/models/gemini-omni-1.1-flash-preview"},
+						{"name":"publishers/google/models/gemini-robotics-er-2-preview-info"},
+						{"name":"publishers/google/models/gemini-"},
+						{"name":"publishers/google/models/gemini-helium:predict"},
+						{"name":"publishers/google/models/gemini-helium(minimal)"},
 						{"name":"publishers/google/models/gemini-2.5-flash@001"},
 						{"name":"publishers/google/models/gemini-2.5-flash/video"},
 						{"name":"publishers/google/models/veo-3.0-generate-001"},
@@ -70,7 +80,7 @@ func TestVertexListModels(t *testing.T) {
 				return reply(200, `{"publisherModels":[{"name":"publishers/google/models/imagen-4.0-ultra-generate-001"},{"name":"/projects/p1/locations/global/publishers/google/models/gemini-3-pro"}]}`)
 			})
 			ids, errList := exec.ListModels(context.WithValue(t.Context(), "cliproxy.roundtripper", rt), auth)
-			want := []string{"gemini-3.1-flash-image-preview", "gemini-4-argon", "imagen-4.0-ultra-generate-001", "gemini-3-pro"}
+			want := []string{"gemini-3.1-flash-image-preview", "gemini-4-argon", "gemini-helium", "gemini-future-2.1-preview", "imagen-4.0-ultra-generate-001", "gemini-3-pro"}
 			if errList != nil || !slices.Equal(ids, want) || tokens != 1 || pages != 2 {
 				t.Fatalf("ids=%v err=%v tokens=%d pages=%d", ids, errList, tokens, pages)
 			}

@@ -2107,9 +2107,10 @@ const (
 var (
 	vertexCatalogLocation = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	vertexCatalogResource = regexp.MustCompile(`^(?:/?projects/[a-z0-9][a-z0-9-]*/locations/[a-z][a-z0-9-]*/)?publishers/google/models/([^/]+)$`)
-	// The publisher catalog also includes embeddings, live/audio models and
-	// specialized prediction tasks. Only advertise supported request formats.
-	vertexGeminiGenerationID = regexp.MustCompile(`^gemini-(?:nano-banana-3|4-(?:argon|carbon|hydrogen|neon)|(?:[0-9]+(?:[.-][0-9]+)?-)?(?:pro|flash(?:-lite)?)(?:-image)?(?:-(?:preview|exp|latest))?(?:-[0-9]+)*)$`)
+	// Publisher names do not consistently expose supported methods. Accept new
+	// Gemini names while excluding specialized endpoints and catalog-only entries.
+	vertexGeminiID           = regexp.MustCompile(`^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$`)
+	vertexGeminiExcluded     = regexp.MustCompile(`[.-](?:embeddings?|live|tts|transcribe|transcription|audio|speech|video|omni|info)(?:[.-]|$)`)
 	vertexImagenGenerationID = regexp.MustCompile(`^imagen-[0-9]+\.[0-9]+-(?:fast-|ultra-)?generate-(?:[0-9]+|preview-[0-9]+)$`)
 )
 
@@ -2185,7 +2186,7 @@ func (e *GeminiVertexExecutor) ListModels(ctx context.Context, auth *cliproxyaut
 				continue
 			}
 			id := match[1]
-			if vertexGeminiGenerationID.MatchString(id) || vertexImagenGenerationID.MatchString(id) {
+			if (vertexGeminiID.MatchString(id) && !vertexGeminiExcluded.MatchString(id)) || vertexImagenGenerationID.MatchString(id) {
 				ids = append(ids, id)
 			}
 		}

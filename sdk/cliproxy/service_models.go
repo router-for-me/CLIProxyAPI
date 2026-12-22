@@ -908,6 +908,16 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	return models
 }
 
+func vertexServiceAccountModelInfo(name string) *ModelInfo {
+	info := modelconfig.ResolveModelInfo(name, "vertex", nil)
+	// Helium accepts discrete levels including minimal, but no thinking budget.
+	// Supply its capabilities only when missing from the catalog.
+	if info.Thinking == nil && strings.EqualFold(info.ID, "gemini-helium") {
+		info.Thinking = &registry.ThinkingSupport{Levels: []string{"minimal", "low", "medium", "high", "xhigh"}}
+	}
+	return info
+}
+
 func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo, discovered []string) []*ModelInfo {
 	if a == nil {
 		return baseModels
@@ -1000,7 +1010,7 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 			UserDefined:     true,
 			Thinking:        &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}},
 		}
-		if resolved := modelconfig.ResolveModelInfo(name, "vertex", nil); resolved.Thinking != nil {
+		if resolved := vertexServiceAccountModelInfo(name); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
 		out = append(out, info)
@@ -1013,7 +1023,10 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 			continue
 		}
 		seen[key] = struct{}{}
-		info := modelconfig.ResolveModelInfo(name, "vertex", nil)
+		info := vertexServiceAccountModelInfo(name)
+		if info.Thinking == nil && strings.HasPrefix(key, "gemini-") && registry.LookupStaticModelInfo(name) == nil {
+			info.ThinkingUnknown = true
+		}
 		info.MetadataModelID = name
 		info.OwnedBy = "google"
 		info.Object = "model"
