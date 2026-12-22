@@ -424,6 +424,33 @@
       }
     },
     {
+      "id": "gemini-helium",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "Gemini Helium",
+      "context_length": 1048576,
+      "inputTokenLimit": 983040,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
       "id": "kimi-k3",
       "object": "model",
       "owned_by": "copilot",
