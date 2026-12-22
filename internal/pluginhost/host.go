@@ -141,6 +141,7 @@ type Host struct {
 	resourceRoutes                     map[string]resourceRouteRecord
 	dataPlaneRoutes                    map[string]dataPlaneRouteRecord
 	managementRebuildSeq               uint64
+	dataPlaneRebuildSeq                uint64
 	streams                            *streamBridge
 	httpStreams                        *hostHTTPStreamBridge
 	httpOperations                     *hostHTTPOperationBridge

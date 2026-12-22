@@ -44,7 +44,9 @@ type dataPlaneRouteRecord struct {
 	// plugin-declared UpstreamPath, or Path with a leading "/v1" stripped when
 	// none was declared. Empty means the route has no upstream path.
 	upstreamPath string
-	route        pluginapi.DataPlaneRoute
+	// runtimeGeneration is the plugin runtime that registered the route.
+	runtimeGeneration uint64
+	route             pluginapi.DataPlaneRoute
 }
 
 // dataPlaneUpstreamPathContextKey carries the resolved upstream path of the
@@ -98,12 +100,23 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 		return
 	}
 
+	h.mu.Lock()
+	// Ordered against other data-plane rebuilds, and abandoned when the plugin set changes
+	// meanwhile: managementRebuildSeq is advanced on every plugin load, reload and unload.
+	h.dataPlaneRebuildSeq++
+	seq := h.dataPlaneRebuildSeq
+	lifecycle := h.managementRebuildSeq
+	h.mu.Unlock()
+
 	nextRoutes := make(map[string]dataPlaneRouteRecord)
 	for _, record := range h.activeRecords() {
 		plugin := record.plugin.Capabilities.DataPlaneAPI
 		if plugin == nil || h.isPluginFused(record.id) {
 			continue
 		}
+		// Captured before the registrar runs: a reload during the call must not tag the
+		// routes it returns with the replacement's generation.
+		runtimeGeneration, _ := h.pluginRuntimeIdentity(record)
 		resp, errRegister := h.callDataPlaneRegistrar(ctx, record, plugin)
 		if errRegister != nil {
 			log.Warnf("pluginhost: data-plane registrar %s failed: %v", record.id, errRegister)
@@ -129,16 +142,31 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 			item.Path = path
 			item.UpstreamPath = upstreamPath
 			nextRoutes[key] = dataPlaneRouteRecord{
-				pluginID:     record.id,
-				path:         record.path,
-				version:      record.version,
-				upstreamPath: upstreamPath,
-				route:        item,
+				pluginID:          record.id,
+				path:              record.path,
+				version:           record.version,
+				upstreamPath:      upstreamPath,
+				runtimeGeneration: runtimeGeneration,
+				route:             item,
 			}
 		}
 	}
 
 	h.mu.Lock()
+	if h.dataPlaneRebuildSeq != seq || h.managementRebuildSeq != lifecycle {
+		// A newer rebuild, or a plugin change, makes this table outdated; whatever is
+		// current installs its own instead of this one being published over it.
+		h.mu.Unlock()
+		return
+	}
+	for key, routeRecord := range nextRoutes {
+		if routeRecord.runtimeGeneration != 0 {
+			loaded := h.loaded[routeRecord.pluginID]
+			if loaded == nil || loaded.runtimeGeneration != routeRecord.runtimeGeneration {
+				delete(nextRoutes, key)
+			}
+		}
+	}
 	h.dataPlaneRoutes = nextRoutes
 	h.mu.Unlock()
 }
@@ -147,9 +175,10 @@ func (h *Host) callDataPlaneRegistrar(ctx context.Context, record capabilityReco
 	if h == nil || plugin == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
 		return pluginapi.DataPlaneRegistrationResponse{}, nil
 	}
+	runtimeGeneration, _ := h.pluginRuntimeIdentity(record)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "DataPlaneAPI.RegisterDataPlane", recovered)
+			h.fusePluginForGeneration(record.id, runtimeGeneration, "DataPlaneAPI.RegisterDataPlane", recovered)
 			resp = pluginapi.DataPlaneRegistrationResponse{}
 			err = fmt.Errorf("data-plane registrar panic: %v", recovered)
 		}
@@ -436,22 +465,35 @@ func (h *Host) dataPlaneRouteForRequest(method, path string) (dataPlaneRouteReco
 	if !okRoute || record.route.Handler == nil || h.isPluginFused(record.pluginID) {
 		return dataPlaneRouteRecord{}, false
 	}
-	if !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) {
+	if !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) || !h.dataPlaneRuntimeCurrent(record) {
 		return dataPlaneRouteRecord{}, false
 	}
 	return record, true
+}
+
+// dataPlaneRuntimeCurrent reports whether the runtime generation that registered the route is
+// still the loaded one. A route without a generation (in-memory plugins) is always current.
+func (h *Host) dataPlaneRuntimeCurrent(record dataPlaneRouteRecord) bool {
+	if h == nil || record.runtimeGeneration == 0 {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	loaded := h.loaded[record.pluginID]
+	return loaded != nil && loaded.runtimeGeneration == record.runtimeGeneration
 }
 
 func (h *Host) callDataPlaneHandler(ctx context.Context, record dataPlaneRouteRecord, req pluginapi.DataPlaneRequest) (resp pluginapi.DataPlaneResponse, err error) {
 	if h == nil || record.route.Handler == nil {
 		return pluginapi.DataPlaneResponse{}, fmt.Errorf("data-plane route is unavailable")
 	}
-	if h.isPluginFused(record.pluginID) || !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) {
+	if h.isPluginFused(record.pluginID) || !h.pluginIdentityCurrent(record.pluginID, record.path, record.version) ||
+		!h.dataPlaneRuntimeCurrent(record) {
 		return pluginapi.DataPlaneResponse{}, fmt.Errorf("data-plane route plugin %s is no longer active", record.pluginID)
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.pluginID, "DataPlaneHandler.HandleDataPlane", recovered)
+			h.fusePluginForGeneration(record.pluginID, record.runtimeGeneration, "DataPlaneHandler.HandleDataPlane", recovered)
 			resp = pluginapi.DataPlaneResponse{}
 			err = fmt.Errorf("data-plane handler panic: %v", recovered)
 		}
