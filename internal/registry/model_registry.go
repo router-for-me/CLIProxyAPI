@@ -1774,6 +1774,7 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 
 	cooldownSuspended := 0
 	otherSuspended := 0
+	unauthorized := 0
 	quotaAndSuspended := 0
 	if registration.SuspendedClients != nil {
 		for clientID := range registration.SuspendedClients {
@@ -1792,6 +1793,9 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 				continue
 			}
 			otherSuspended++
+			if strings.EqualFold(reason, "unauthorized") {
+				unauthorized++
+			}
 		}
 	}
 
@@ -1802,7 +1806,7 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 		effectiveClients = 0
 	}
 
-	available := effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0)
+	available := effectiveClients > 0 || (availableClients > unauthorized && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == unauthorized)
 	return available, expiresAt
 }
 
@@ -1934,11 +1938,12 @@ func (r *ModelRegistry) availableProvidersForRegistrationLocked(registration *Mo
 	}
 
 	var cooldownByProvider map[string]int
-	var otherByProvider map[string]int
+	var otherByProvider, unauthorizedByProvider map[string]int
 	var quotaAndSuspendedByProvider map[string]int
 	if len(registration.SuspendedClients) > 0 {
 		cooldownByProvider = make(map[string]int)
 		otherByProvider = make(map[string]int)
+		unauthorizedByProvider = make(map[string]int)
 		quotaAndSuspendedByProvider = make(map[string]int)
 		for clientID := range registration.SuspendedClients {
 			if clientID == "" {
@@ -1960,6 +1965,9 @@ func (r *ModelRegistry) availableProvidersForRegistrationLocked(registration *Mo
 				continue
 			}
 			otherByProvider[provider]++
+			if strings.EqualFold(reason, "unauthorized") {
+				unauthorizedByProvider[provider]++
+			}
 		}
 	}
 
@@ -1981,7 +1989,7 @@ func (r *ModelRegistry) availableProvidersForRegistrationLocked(registration *Mo
 		if effective < 0 {
 			effective = 0
 		}
-		if effective > 0 || ((expired > 0 || cooldown > 0) && other == 0) {
+		if effective > 0 || (count > other && (expired > 0 || cooldown > 0) && other == unauthorizedByProvider[name]) {
 			providers = append(providers, providerAvailability{
 				name:      name,
 				effective: effective,
@@ -2141,6 +2149,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		expiredClients := 0
 		cooldownSuspended := 0
 		otherSuspended := 0
+		unauthorized := 0
 		quotaAndSuspended := 0
 		if ok && registration != nil {
 			if registration.QuotaExceededClients != nil {
@@ -2176,6 +2185,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 						continue
 					}
 					otherSuspended++
+					if strings.EqualFold(reason, "unauthorized") {
+						unauthorized++
+					}
 				}
 			}
 		}
@@ -2186,7 +2198,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 			effectiveClients = 0
 		}
 
-		if effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0) {
+		if effectiveClients > 0 || (availableClients > unauthorized && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == unauthorized) {
 			var cloned *ModelInfo
 			if entry.info != nil {
 				cloned = cloneModelInfo(entry.info)
