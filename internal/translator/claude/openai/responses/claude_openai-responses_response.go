@@ -72,6 +72,8 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	StopCategory      string
+	StopExplanation   string
 	FallbackModel     string
 	Fallbacks         translatorcommon.ClaudeFallbackChain
 	// usage aggregation
@@ -182,6 +184,27 @@ func claudeResponsesIncompleteDetails(stopReason string) ([]byte, bool) {
 		return []byte(`{"reason":"content_filter"}`), true
 	}
 	return nil, false
+}
+
+// claudeRefusalErrorObject builds the Responses error object carrying the
+// Anthropic refusal stop_details (category/explanation) that would otherwise
+// be lost when refusal is mapped to incomplete_details.reason=content_filter.
+// It returns nil when upstream sent no stop_details, keeping error:null for
+// refusals without details. A missing category with an explanation falls
+// back to code "refusal" so clients still get a stable machine-readable code.
+func claudeRefusalErrorObject(category, explanation string) []byte {
+	category = strings.TrimSpace(category)
+	explanation = strings.TrimSpace(explanation)
+	if category == "" && explanation == "" {
+		return nil
+	}
+	if category == "" {
+		category = "refusal"
+	}
+	errDoc := ojson.NewDocString(`{"code":"","message":""}`)
+	_ = errDoc.Set("code", category)
+	_ = errDoc.Set("message", explanation)
+	return errDoc.Bytes()
 }
 
 // claudeStopReasonPauseTurn reports Anthropic's server-tool iteration pause.
@@ -990,6 +1013,8 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningIndex = -1
 			st.ReasoningItems = nil
 			st.StopReason = ""
+			st.StopCategory = ""
+			st.StopExplanation = ""
 			st.FallbackModel = ""
 			st.Fallbacks.Reset()
 			st.ApplyPatchCalls = make(map[string]*translatorcommon.ApplyPatchCallState)
@@ -1317,6 +1342,12 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		if stopReason := root.Get("delta.stop_reason"); stopReason.Exists() {
 			st.StopReason = strings.Clone(stopReason.String())
 		}
+		if category := root.Get("delta.stop_details.category"); category.Exists() {
+			st.StopCategory = strings.Clone(category.String())
+		}
+		if explanation := root.Get("delta.stop_details.explanation"); explanation.Exists() {
+			st.StopExplanation = strings.Clone(explanation.String())
+		}
 		defaultFrom := st.RequestEcho.model
 		if defaultFrom == "" {
 			defaultFrom = modelName
@@ -1364,6 +1395,11 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		_ = completedDoc.Set("response.status", responseStatus)
 		if len(incompleteDetails) > 0 {
 			_ = completedDoc.SetRawBytes("response.incomplete_details", incompleteDetails)
+		}
+		if strings.EqualFold(strings.TrimSpace(st.StopReason), "refusal") {
+			if refusalErr := claudeRefusalErrorObject(st.StopCategory, st.StopExplanation); len(refusalErr) > 0 {
+				_ = completedDoc.SetRawBytes("response.error", refusalErr)
+			}
 		}
 		if claudeStopReasonPauseTurn(st.StopReason) {
 			_ = completedDoc.Set("response.end_turn", false)
@@ -1684,6 +1720,8 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 		responseID      string
 		createdAt       int64
 		stopReason      string
+		stopCategory    string
+		stopExplanation string
 		usageTokens     claudeResponsesUsageTokens
 		fallbackModel   string
 		fallbacks       translatorcommon.ClaudeFallbackChain
@@ -1944,6 +1982,12 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 			if value := root.Get("delta.stop_reason"); value.Exists() {
 				stopReason = value.String()
 			}
+			if value := root.Get("delta.stop_details.category"); value.Exists() {
+				stopCategory = value.String()
+			}
+			if value := root.Get("delta.stop_details.explanation"); value.Exists() {
+				stopExplanation = value.String()
+			}
 			defaultFrom := st.RequestEcho.model
 			if defaultFrom == "" {
 				defaultFrom = modelName
@@ -1976,6 +2020,11 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 	_ = outDoc.Set("status", responseStatus)
 	if len(incompleteDetails) > 0 {
 		_ = outDoc.SetRawBytes("incomplete_details", incompleteDetails)
+	}
+	if !failed && strings.EqualFold(strings.TrimSpace(stopReason), "refusal") {
+		if refusalErr := claudeRefusalErrorObject(stopCategory, stopExplanation); len(refusalErr) > 0 {
+			_ = outDoc.SetRawBytes("error", refusalErr)
+		}
 	}
 	if !failed && claudeStopReasonPauseTurn(stopReason) {
 		_ = outDoc.Set("end_turn", false)

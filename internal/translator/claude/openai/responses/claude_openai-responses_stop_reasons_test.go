@@ -499,3 +499,53 @@ func TestDeferredSearchContinuationEmitsSinglePair(t *testing.T) {
 		t.Fatalf("replayed server_tool_use query = %q, want deferred query: %s", got, blocks[1].Raw)
 	}
 }
+
+func TestRefusalStopDetailsSurfacedInStreamIncompleteError(t *testing.T) {
+	chunks := [][]byte{
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_r","usage":{"input_tokens":7,"output_tokens":0}}}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"frontier_llm","explanation":"This request was blocked by our safety classifiers."}},"usage":{"output_tokens":0}}`),
+		[]byte(`data: {"type":"message_stop"}`),
+	}
+	event, response := streamTerminal(t, chunks)
+	if event != "response.incomplete" {
+		t.Fatalf("terminal event = %s, want response.incomplete", event)
+	}
+	if got := response.Get("incomplete_details.reason").String(); got != "content_filter" {
+		t.Fatalf("incomplete_details.reason = %q, want content_filter", got)
+	}
+	if got := response.Get("error.code").String(); got != "frontier_llm" {
+		t.Fatalf("error.code = %q, want frontier_llm: %s", got, response.Raw)
+	}
+	if got := response.Get("error.message").String(); got != "This request was blocked by our safety classifiers." {
+		t.Fatalf("error.message = %q: %s", got, response.Raw)
+	}
+}
+
+func TestRefusalStopDetailsSurfacedInNonStreamError(t *testing.T) {
+	raw := []byte(`{"id":"msg_r2","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request triggered restrictions on violative cyber content."},"usage":{"input_tokens":4,"output_tokens":0}}`)
+	output := util.ParseGJSONBytesNoCopy(ConvertClaudeResponseToOpenAIResponsesNonStream(context.Background(), "claude-test", nil, nil, raw, nil))
+	if output.Get("status").String() != "incomplete" || output.Get("incomplete_details.reason").String() != "content_filter" {
+		t.Fatalf("response = %s", output.Raw)
+	}
+	if got := output.Get("error.code").String(); got != "cyber" {
+		t.Fatalf("error.code = %q, want cyber: %s", got, output.Raw)
+	}
+	if got := output.Get("error.message").String(); got != "This request triggered restrictions on violative cyber content." {
+		t.Fatalf("error.message = %q: %s", got, output.Raw)
+	}
+}
+
+func TestRefusalWithoutCategoryFallsBackToRefusalCode(t *testing.T) {
+	chunks := [][]byte{
+		[]byte(`data: {"type":"message_start","message":{"id":"msg_r3","usage":{"input_tokens":7,"output_tokens":0}}}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":"Blocked."}},"usage":{"output_tokens":0}}`),
+		[]byte(`data: {"type":"message_stop"}`),
+	}
+	_, response := streamTerminal(t, chunks)
+	if got := response.Get("error.code").String(); got != "refusal" {
+		t.Fatalf("error.code = %q, want refusal: %s", got, response.Raw)
+	}
+	if got := response.Get("error.message").String(); got != "Blocked." {
+		t.Fatalf("error.message = %q: %s", got, response.Raw)
+	}
+}
