@@ -2386,6 +2386,9 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		} else {
 			result["display_name"] = model.ID
 		}
+		if model.Description != "" {
+			result["description"] = model.Description
+		}
 		maxInput := model.ContextLength
 		if maxInput <= 0 {
 			maxInput = DefaultClaudeMaxInputTokens
