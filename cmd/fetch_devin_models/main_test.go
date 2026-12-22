@@ -1,8 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"os"
 	"reflect"
+	"slices"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestSplitDevinUID(t *testing.T) {
@@ -135,5 +142,135 @@ func TestAggregateModels_PreservesCatalogThinkingLevels(t *testing.T) {
 	}
 	if aggregated[0].Thinking == nil || len(aggregated[0].Thinking.Levels) == 0 {
 		t.Fatalf("expected thinking levels seeded from catalog for claude-fable-5-1, got nil")
+	}
+}
+
+func TestResolveCredentialsFromEnvironment(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("DEVIN_API_KEY", " eyJtest.payload.signature ")
+	_, auth, key, err := resolveCredentials(t.Context(), "", "")
+	if err != nil || auth != nil || key != "devin-session-token$eyJtest.payload.signature" {
+		t.Fatalf("expected normalized environment credential without config or auth files: %v", err)
+	}
+
+	t.Setenv("DEVIN_API_KEY", " ")
+	if _, _, _, err := resolveCredentials(t.Context(), "", ""); err == nil {
+		t.Fatal("empty environment credential should not select a local account")
+	}
+}
+
+func TestResolveCredentialsFromFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("DEVIN_API_KEY", "")
+	if err := os.Unsetenv("DEVIN_API_KEY"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("config.yaml", []byte("auth-dir: .\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("devin.json", []byte(`{"type":"devin","api_key":"devin-session-token$test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, auth, key, err := resolveCredentials(t.Context(), "", "")
+	if err != nil || auth == nil || key != "devin-session-token$test" {
+		t.Fatalf("expected stored Devin credential: %v", err)
+	}
+}
+
+func bytesField(num protowire.Number, value []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), value)
+}
+
+func varintField(num protowire.Number, value uint64) []byte {
+	return protowire.AppendVarint(protowire.AppendTag(nil, num, protowire.VarintType), value)
+}
+
+func TestDevinCatalogLimitsAndFeatures(t *testing.T) {
+	// Put model_info first to verify precedence is independent of wire order.
+	info := bytes.Join([][]byte{varintField(4, 1048576), varintField(13, 384000), bytesField(6, varintField(11, 1))}, nil)
+	model := append(bytesField(23, info), bytesField(22, []byte("deepseek-v4-1-flash-1214-high"))...)
+	raw, err := parseRawDevinModelsProto(bytesField(1, model))
+	if err != nil || len(raw) != 1 {
+		t.Fatalf("parse model config: %v, got %d entries", err, len(raw))
+	}
+	for _, models := range [][]devinModelJSON{formatRawModels(raw), aggregateModels(raw)} {
+		if len(models) != 1 || models[0].ContextLength != 1048576 || models[0].MaxCompletionTokens != 384000 ||
+			!slices.Equal(models[0].SupportedInputModalities, []string{"text", "image"}) {
+			t.Fatalf("unexpected catalog capabilities: %+v", models)
+		}
+	}
+	encoded, err := json.Marshal(devinCatalogOutput{Devin: aggregateModels(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := registry.ValidateDevinModelsJSON(encoded)
+	if err != nil || len(catalog) != 1 || catalog[0].ID != "deepseek-v4-1-flash-1214" ||
+		catalog[0].InputTokenLimit != 1048576 || catalog[0].OutputTokenLimit != 384000 {
+		t.Fatalf("unexpected registry catalog: %+v, %v", catalog, err)
+	}
+}
+
+func TestDevinModelInfoPrecedence(t *testing.T) {
+	legacy := append(varintField(5, 1), varintField(18, 262144)...)
+	info := append(varintField(4, 200000), bytesField(6, nil)...)
+	m, err := parseSingleModelConfig(append(bytesField(23, info), legacy...))
+	if err != nil || m.ContextLength != 262144 || m.Multimodal {
+		t.Fatalf("top-level context and nested features should win: %+v, %v", m, err)
+	}
+	m, err = parseSingleModelConfig(legacy)
+	if err != nil || !m.Multimodal || m.catalogModel().MaxCompletionTokens != 64000 {
+		t.Fatalf("legacy fields and missing output limit: %+v, %v", m, err)
+	}
+}
+
+func TestDevinIncompleteCatalog(t *testing.T) {
+	good := bytesField(1, bytesField(22, []byte("valid")))
+	truncated := bytesField(1, bytesField(23, []byte{0x68, 0x80}))
+	if models, err := parseRawDevinModelsProto(append(good, truncated...)); err == nil || len(models) != 0 {
+		t.Fatal("malformed model info must not produce a partial catalog")
+	}
+}
+
+func TestDevinFamilyMetadata(t *testing.T) {
+	entry := func(key, name string, order uint64) []byte {
+		value := append(bytesField(2, []byte(name)), varintField(1, order)...)
+		return bytesField(2, append(bytesField(1, []byte(key)), bytesField(2, value)...))
+	}
+	family := append(entry("Reasoning Effort", "High", 2), entry("1M Context", "On", 1)...)
+	m, err := parseSingleModelConfig(bytesField(30, family))
+	if err != nil || m.EffortTier != "high" || !m.OneMillionContext {
+		t.Fatalf("unexpected family metadata: %+v, %v", m, err)
+	}
+	m.UID, m.Label = "example-1m", "Example High 1M"
+	models := aggregateModels([]rawDevinModel{m, {UID: "example-max-1m", MaxCompletionTokens: 8192}})
+	if len(models) != 1 || models[0].DisplayName != "Example 1M" || models[0].MaxCompletionTokens != 8192 ||
+		models[0].Thinking == nil || !slices.Equal(models[0].Thinking.Levels, []string{"high", "max"}) {
+		t.Fatalf("unexpected family: %+v", models)
+	}
+	m, err = parseSingleModelConfig(bytesField(30, append(entry("Thinking", "Off", 0), family...)))
+	if err != nil || m.EffortTier != "none" {
+		t.Fatalf("explicit thinking switch must override the effort label: %+v, %v", m, err)
+	}
+}
+
+func TestDevinSelectableModels(t *testing.T) {
+	raw := []rawDevinModel{
+		{UID: "disabled", Disabled: true},
+		{UID: "review", DisplayOption: 4},
+		{UID: "internal", DisplayOption: 6},
+		{UID: "adaptive", DisplayOption: 3},
+		{UID: "router", IsRouter: true},
+		{UID: "fusion-lead-sidekick-other"},
+		{UID: "fusion-sidekick-other", IsRouter: true, HasHarness: true},
+		{UID: "fusion-sidekick-other", Multimodal: true},
+		{UID: "swe-1-6", Multimodal: true},
+	}
+	got := aggregateModels(raw)
+	if len(got) != 2 || got[0].ID != "fusion-sidekick-other" || got[1].ID != "swe-1-6" ||
+		len(got[0].SupportedInputModalities) != 1 || len(got[1].SupportedInputModalities) != 1 {
+		t.Fatalf("unexpected selectable models: %+v", got)
+	}
+	if len(formatRawModels(raw)) != len(raw) {
+		t.Fatal("raw mode must keep all configurations")
 	}
 }
