@@ -2,17 +2,14 @@ package cliproxy
 
 import (
 	"context"
-	"crypto/sha256"
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -49,6 +46,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	// not overwrite or remove the newer registration when it finishes last.
 	fence := newModelRegistrationFence(a, cfg)
 	s.cancelStaleAntigravityProbes(a.ID)
+	s.cancelStaleVertexCatalog(a.ID)
 	if a.Disabled {
 		if s != nil && s.coreManager != nil {
 			if current, ok := s.coreManager.GetByID(a.ID); ok && current != nil && !current.Disabled {
@@ -130,16 +128,16 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			}
 		} else {
 			var ids []string
-			if sa, _ := a.Metadata["service_account"].(map[string]any); len(sa) > 0 && s.coreManager != nil {
-				key := vertexKey(a)
-				cached, _ := s.vertexCatalogs.Load(a.ID)
-				if c, _ := cached.(*vertexCatalog); c.valid(key) {
-					ids = c.ids
-				} else {
-					// Publish known models before starting any network work.
+			if key, ok := vertexKey(a, cfg); ok && s != nil && s.coreManager != nil {
+				cached := s.vertexCatalog(a.ID)
+				if cached != nil && cached.key == key {
+					// Keep the last complete catalog visible during refresh.
+					ids = cached.ids
+				}
+				if cached.needsRefresh(key) {
 					defer func() {
 						if published && ctx.Err() == nil {
-							go s.discoverVertexModels(ctx, cfg, a.ID, key)
+							s.startVertexDiscovery(ctx, a.ID, key)
 						}
 					}()
 				}
@@ -910,76 +908,6 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	return models
 }
 
-type vertexCatalogKey struct {
-	epoch, version uint64
-	digest         [sha256.Size]byte
-}
-
-func vertexKey(a *coreauth.Auth) vertexCatalogKey {
-	// CredentialVersion does not track edits to the service account JSON.
-	data, _ := json.Marshal([]any{a.Metadata["service_account"], a.Metadata["project_id"], a.Metadata["project"], a.Metadata["location"]})
-	return vertexCatalogKey{a.RegistrationEpoch, a.CredentialVersion, sha256.Sum256(data)}
-}
-
-// Entries are immutable. A pending lookup owns its slot until completion or replacement.
-type vertexCatalog struct {
-	key     vertexCatalogKey
-	expires time.Time
-	ids     []string
-	cancel  context.CancelFunc
-}
-
-func (c *vertexCatalog) valid(key vertexCatalogKey) bool {
-	return c != nil && c.key == key && (c.cancel != nil || time.Now().Before(c.expires))
-}
-
-func (s *Service) discoverVertexModels(ctx context.Context, cfg *config.Config, id string, key vertexCatalogKey) {
-	s.cfgMu.RLock()
-	lifetime := s.antigravityContext // Service.Run context shared by background probes.
-	s.cfgMu.RUnlock()
-	if lifetime != nil {
-		ctx = lifetime
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	pending := &vertexCatalog{key: key, cancel: cancel}
-	var a *coreauth.Auth
-	for {
-		value, _ := s.vertexCatalogs.Load(id)
-		previous, _ := value.(*vertexCatalog)
-		if previous.valid(key) {
-			return
-		}
-		a, _ = s.latestAuthForModelRegistration(id)
-		if a == nil || a.Disabled || vertexKey(a) != key || ctx.Err() != nil {
-			return
-		}
-		if previous == nil {
-			if _, loaded := s.vertexCatalogs.LoadOrStore(id, pending); !loaded {
-				break
-			}
-		} else if s.vertexCatalogs.CompareAndSwap(id, previous, pending) {
-			if previous.cancel != nil {
-				previous.cancel()
-			}
-			break
-		}
-	}
-	ids, err := executor.NewGeminiVertexExecutor(cfg).ListModels(s.coreManager.WithAuthTransport(ctx, a), a)
-	if ctx.Err() != nil {
-		s.vertexCatalogs.CompareAndDelete(id, pending)
-		return
-	}
-	ttl := registry.ModelsRefreshInterval
-	if err != nil || len(ids) == 0 {
-		ttl = 5 * time.Minute
-	}
-	result := &vertexCatalog{key: key, ids: ids, expires: time.Now().Add(ttl)}
-	if s.vertexCatalogs.CompareAndSwap(id, pending, result) && len(ids) > 0 {
-		s.completeModelRegistrationForAuth(ctx, a)
-	}
-}
-
 func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo, discovered []string) []*ModelInfo {
 	if a == nil {
 		return baseModels
@@ -1049,15 +977,12 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 		addName(aliasEntry.Name)
 	}
 
-	for _, id := range discovered {
-		addName(id)
-	}
-	if len(extraNames) == 0 {
+	if len(extraNames) == 0 && len(discovered) == 0 {
 		return baseModels
 	}
 
 	now := time.Now().Unix()
-	out := make([]*ModelInfo, 0, len(baseModels)+len(extraNames))
+	out := make([]*ModelInfo, 0, len(baseModels)+len(extraNames)+len(discovered))
 	out = append(out, baseModels...)
 	for _, name := range extraNames {
 		ownedBy := "google"
@@ -1077,6 +1002,26 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 		}
 		if resolved := modelconfig.ResolveModelInfo(name, "vertex", nil); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
+		}
+		out = append(out, info)
+	}
+	// Discovery is not an explicit capability override. Keep configured models
+	// authoritative and preserve known metadata without inventing thinking levels.
+	for _, name := range discovered {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if _, exists := seen[key]; exists || key == "" {
+			continue
+		}
+		seen[key] = struct{}{}
+		info := modelconfig.ResolveModelInfo(name, "vertex", nil)
+		info.MetadataModelID = name
+		info.OwnedBy = "google"
+		info.Object = "model"
+		if info.DisplayName == "" {
+			info.DisplayName = name
+		}
+		if info.Created == 0 {
+			info.Created = now
 		}
 		out = append(out, info)
 	}

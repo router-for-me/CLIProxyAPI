@@ -706,12 +706,7 @@ func (s *Service) applyCoreAuthRemoval(ctx context.Context, id string) {
 	// refresh can adopt the tombstone epoch while the auth still exists and
 	// republish its cached models after the registry has been cleared.
 	s.coreManager.Remove(ctx, id)
-	if value, ok := s.vertexCatalogs.Load(id); ok {
-		c := value.(*vertexCatalog)
-		if c.key.epoch == existingRegistration && s.vertexCatalogs.CompareAndDelete(id, c) && c.cancel != nil {
-			c.cancel()
-		}
-	}
+	s.cancelStaleVertexCatalog(id)
 	GlobalModelRegistry().UnregisterClient(id)
 	s.cancelStaleAntigravityProbes(id)
 	s.clearAntigravityPublishedSnapshotForAuth(id, existingRegistration, true)
