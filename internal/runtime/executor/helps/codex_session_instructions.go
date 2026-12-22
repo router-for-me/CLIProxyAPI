@@ -114,12 +114,28 @@ func (s *codexSessionInstructionStore) load(ctx context.Context, key, candidate 
 }
 
 func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	scope := codexSessionScope(req, opts)
+	if scope == "" {
+		return ""
+	}
+	return "cpa:codex:session-instructions:v1:" + scope
+}
+
+func codexCallerHash(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	caller, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	if caller == "" {
 		caller, _ = req.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	}
 	caller = strings.TrimSpace(caller)
 	if caller == "" || len(caller) > 256 {
+		return ""
+	}
+	return kvstore.HashKeyPart(caller)
+}
+
+func codexSessionScope(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	caller := codexCallerHash(req, opts)
+	if caller == "" {
 		return ""
 	}
 	var sessionID string
@@ -138,7 +154,7 @@ func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	if sessionID == "" {
 		return ""
 	}
-	return "cpa:codex:session-instructions:v1:" + kvstore.HashKeyPart(caller) + ":" + kvstore.HashKeyPart(sessionID)
+	return caller + ":" + kvstore.HashKeyPart(sessionID)
 }
 
 func CodexSessionInstructionErrorStatus(err error) int {
@@ -185,6 +201,22 @@ func ValidateCodexSessionInstructionMarker(body []byte, from sdktranslator.Forma
 		if marker, _ := codexSessionMarker(ojson.GetBytesNoCopy(body, "@this")); marker.Exists() {
 			return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
 		}
+	}
+	return nil
+}
+
+// ValidateCodexSessionInstructionMarkerDoc verifies the finalized doc does not contain
+// the reserved session instructions marker without materializing a contiguous byte copy.
+func ValidateCodexSessionInstructionMarkerDoc(doc *ojson.Doc, from sdktranslator.Format) error {
+	if doc == nil || from != sdktranslator.FormatOpenAIResponse || !doc.Get("client_metadata").Exists() {
+		return nil
+	}
+	if doc.Get(codexSessionInstructionPath).Exists() {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
+	}
+	hasMarker, errScan := docHasCodexSessionInstructionMarker(doc)
+	if errScan == nil && hasMarker {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
 	}
 	return nil
 }
@@ -373,6 +405,24 @@ func (t *CodexInstructionTurn) CheckFinal(body []byte) error {
 		return codexSessionInstructionsReplay()
 	}
 	if t.managed && t.parent == "" && !codexSessionInstructionPrefix(root.Get("input.0"), t.digest) {
+		t.digest = ""
+	}
+	return nil
+}
+
+// CheckFinalDoc mirrors CheckFinal directly on a finalized doc without flattening it.
+func (t *CodexInstructionTurn) CheckFinalDoc(doc *ojson.Doc) error {
+	if !t.checkParent {
+		return nil
+	}
+	if doc == nil {
+		return codexSessionInstructionsReplay()
+	}
+	unique, errScan := docTopLevelKeysUnique(doc, "previous_response_id", "input", "type", "instructions")
+	if errScan != nil || !unique || doc.Get("previous_response_id").String() != t.parent {
+		return codexSessionInstructionsReplay()
+	}
+	if t.managed && t.parent == "" && !codexSessionInstructionPrefix(doc.Get("input.0"), t.digest) {
 		t.digest = ""
 	}
 	return nil

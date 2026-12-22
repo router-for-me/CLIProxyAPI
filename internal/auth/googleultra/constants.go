@@ -45,6 +45,9 @@ const (
 	// DefaultAPIVersion is the Gemini API version for Interactions per-user quota requests.
 	DefaultAPIVersion = "v1beta"
 
+	// UsageAPIVersion is the Gemini API version for the per-user quota usage endpoint.
+	UsageAPIVersion = "v1alpha"
+
 	// ConfigKeyClientID is the v8 config path for the Google AI Ultra OAuth client ID.
 	ConfigKeyClientID = "oauth.providers.google-ultra.client-id"
 

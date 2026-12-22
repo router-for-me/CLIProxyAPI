@@ -106,12 +106,22 @@ func newClaudeOAuthTLSConfig(host string, sessionCache tls.ClientSessionCache) *
 	}
 }
 
+// ML-DSA TLS 1.3 signature scheme codepoints (IANA TLS SignatureScheme registry),
+// offered by BoringSSL in native Claude Code 2.1.351 (Bun 1.5.0). uTLS v1.8.2
+// does not define named constants for them.
+const (
+	tlsSignatureSchemeMLDSA44 tls.SignatureScheme = 0x0904
+	tlsSignatureSchemeMLDSA65 tls.SignatureScheme = 0x0905
+	tlsSignatureSchemeMLDSA87 tls.SignatureScheme = 0x0906
+)
+
 // claudeOAuthTLSClientHelloSpec reproduces the compact profile the native
-// Claude Code 2.1.334 build (Bun 1.4.6, BoringSSL) uses for Axios OAuth
+// Claude Code 2.1.351 build (Bun 1.5.0, BoringSSL) uses for Axios OAuth
 // control-plane requests. Unlike the inference profile, it advertises no ALPN
 // extension and therefore uses HTTP/1.1 without negotiating a protocol. Its
 // cipher order follows Node's default cipher list as applied by Bun's node:tls,
-// and it offers X25519MLKEM768 first like the inference profile.
+// and it offers X25519MLKEM768 first and ML-DSA-65/87/44 signature algorithms
+// like the inference profile.
 func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		TLSVersMin:         tls.VersionTLS12,
@@ -145,6 +155,9 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 			&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&tls.SessionTicketExtension{},
 			&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+				tlsSignatureSchemeMLDSA65,
+				tlsSignatureSchemeMLDSA87,
+				tlsSignatureSchemeMLDSA44,
 				tls.ECDSAWithP256AndSHA256,
 				tls.PSSWithSHA256,
 				tls.PKCS1WithSHA256,

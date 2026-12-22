@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,11 +41,24 @@ type GoogleUltraExecutor struct {
 	cfg           *config.Config
 	tokenURL      string
 	thoughtReplay *helps.GoogleUltraThoughtReplayCache
+	usageCache    *helps.GoogleUltraUsageCache
+	nowFunc       func() time.Time
 }
 
 // NewGoogleUltraExecutor constructs a new Google AI Ultra executor.
 func NewGoogleUltraExecutor(cfg *config.Config) *GoogleUltraExecutor {
-	return &GoogleUltraExecutor{cfg: cfg, thoughtReplay: helps.NewGoogleUltraThoughtReplayCache()}
+	return &GoogleUltraExecutor{
+		cfg:           cfg,
+		thoughtReplay: helps.NewGoogleUltraThoughtReplayCache(),
+		usageCache:    helps.NewGoogleUltraUsageCache(),
+	}
+}
+
+func (e *GoogleUltraExecutor) now() time.Time {
+	if e != nil && e.nowFunc != nil {
+		return e.nowFunc()
+	}
+	return time.Now()
 }
 
 // Identifier returns the provider identifier "google-ultra".
@@ -158,7 +172,7 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newGoogleUltraStatusErr(httpResp.StatusCode, httpResp.Header, data)
+		err = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, newGoogleUltraStatusErrAt(httpResp.StatusCode, httpResp.Header, data, e.now()))
 		return resp, err
 	}
 
@@ -166,11 +180,11 @@ func (e *GoogleUltraExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if strings.Contains(strings.ToLower(httpResp.Header.Get("Content-Type")), "text/event-stream") {
 		extracted, errExtract := extractGoogleUltraFinalInteractionFromSSE(data)
 		if errExtract != nil {
-			return resp, errExtract
+			return resp, e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, errExtract)
 		}
 		responsePayload = extracted
 	} else if statusErrResp := checkGoogleUltraInteractionsResponseStatus(responsePayload); statusErrResp != nil {
-		return resp, statusErrResp
+		return resp, e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, statusErrResp)
 	}
 
 	reporter.ObserveResponseModel(responsePayload)
@@ -255,7 +269,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newGoogleUltraStatusErr(httpResp.StatusCode, httpResp.Header, data)
+		err = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, newGoogleUltraStatusErrAt(httpResp.StatusCode, httpResp.Header, data, e.now()))
 		return nil, err
 	}
 
@@ -303,6 +317,7 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					streamUsage.Observe(detail, true)
 				}
 				if streamErr := checkGoogleUltraInteractionsStreamError(payload); streamErr != nil {
+					streamErr = e.enrichGoogleUltraStatusErr(ctx, auth, accessToken, settings.ClientVersion, streamErr)
 					reporter.PublishFailure(ctx, streamErr)
 					select {
 					case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
@@ -464,6 +479,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 		return nil, errThinking
 	}
 	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, false)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 
 	// Google AI Ultra per-user quota requests accept only documented fields; drop service_tier.
 	_ = util.DeleteJSONDocIfExists(doc, "service_tier")
@@ -483,7 +499,7 @@ func (e *GoogleUltraExecutor) buildInteractionsRequestBody(ctx context.Context, 
 	return doc.Bytes(), nil
 }
 
-func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
+func resolveGoogleUltraBaseURL(auth *cliproxyauth.Auth) string {
 	baseURL := ""
 	if auth != nil {
 		if auth.Attributes != nil {
@@ -498,11 +514,28 @@ func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
 	if baseURL == "" {
 		baseURL = googleultra.DefaultAPIBaseURL
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	return strings.TrimRight(baseURL, "/")
+}
+
+func resolveGoogleUltraInteractionsURL(auth *cliproxyauth.Auth) string {
+	baseURL := resolveGoogleUltraBaseURL(auth)
 	if strings.HasSuffix(strings.ToLower(baseURL), "/"+googleultra.DefaultAPIVersion) {
 		return baseURL + "/interactions:createPerUserQuota"
 	}
 	return fmt.Sprintf("%s/%s/interactions:createPerUserQuota", baseURL, googleultra.DefaultAPIVersion)
+}
+
+func resolveGoogleUltraUsageURL(auth *cliproxyauth.Auth) string {
+	baseURL := resolveGoogleUltraBaseURL(auth)
+	lower := strings.ToLower(baseURL)
+	interactionsVersion := "/" + googleultra.DefaultAPIVersion
+	usageVersion := "/" + googleultra.UsageAPIVersion
+	if strings.HasSuffix(lower, interactionsVersion) {
+		baseURL = baseURL[:len(baseURL)-len(interactionsVersion)]
+	} else if strings.HasSuffix(lower, usageVersion) {
+		return baseURL + ":getUsagePerUserQuota"
+	}
+	return fmt.Sprintf("%s%s:getUsagePerUserQuota", baseURL, usageVersion)
 }
 
 func applyGoogleUltraHeaders(req *http.Request, auth *cliproxyauth.Auth, accessToken, clientVersion string, clientHeaders http.Header, stream bool) {
@@ -557,6 +590,31 @@ func googleUltraAccessToken(auth *cliproxyauth.Auth) string {
 	return ""
 }
 
+// buildGoogleUltraUsageHeaders snapshots immutable static headers for the
+// auxiliary usage probe without reading caller or Gin request context state.
+func buildGoogleUltraUsageHeaders(auth *cliproxyauth.Auth, accessToken, clientVersion string) http.Header {
+	tmpReq := &http.Request{Header: make(http.Header)}
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(tmpReq, attrs, http.Header{})
+
+	tmpReq.Header.Del("x-goog-api-key")
+	tmpReq.Header.Del("x-goog-user-project")
+	tmpReq.Header.Del("DPoP")
+	if trimmedToken := strings.TrimSpace(accessToken); trimmedToken != "" {
+		tmpReq.Header.Set("Authorization", "Bearer "+trimmedToken)
+	} else {
+		tmpReq.Header.Del("Authorization")
+	}
+	tmpReq.Header.Set("Accept", "application/json")
+	if trimmedVersion := strings.TrimSpace(clientVersion); trimmedVersion != "" {
+		tmpReq.Header.Set("User-Agent", trimmedVersion)
+	}
+	return tmpReq.Header
+}
+
 func googleUltraAuthLogFields(auth *cliproxyauth.Auth) (string, string, string, string) {
 	if auth == nil {
 		return "", "", "", ""
@@ -566,15 +624,127 @@ func googleUltraAuthLogFields(auth *cliproxyauth.Auth) (string, string, string, 
 }
 
 func newGoogleUltraStatusErr(statusCode int, headers http.Header, body []byte) statusErr {
-	retryAfter := helps.ParseGoogleRetryAfter(statusCode, headers, body, time.Now())
+	return newGoogleUltraStatusErrAt(statusCode, headers, body, time.Now())
+}
+
+func newGoogleUltraStatusErrAt(statusCode int, headers http.Header, body []byte, now time.Time) statusErr {
+	retryAfter := helps.ParseGoogleRetryAfter(statusCode, headers, body, now)
 	if retryAfter == nil && statusCode == http.StatusTooManyRequests {
 		retryAfter = parseGoogleUltraRefreshesIn(body)
 	}
 	return statusErr{
-		code:       statusCode,
-		msg:        string(body),
-		retryAfter: retryAfter,
+		code:             statusCode,
+		msg:              string(body),
+		retryAfter:       retryAfter,
+		credentialScoped: helps.IsGoogleUltraMonthlyAllowanceError(statusCode, body),
 	}
+}
+
+func (e *GoogleUltraExecutor) enrichGoogleUltraStatusErr(ctx context.Context, auth *cliproxyauth.Auth, accessToken, clientVersion string, err error) error {
+	if e == nil || err == nil {
+		return err
+	}
+	var se statusErr
+	if !errors.As(err, &se) {
+		return err
+	}
+	if se.code != http.StatusTooManyRequests || !se.credentialScoped || se.retryAfter != nil {
+		return err
+	}
+	if retryAfter := e.resolveGoogleUltraMonthlyRetryAfter(ctx, auth, accessToken, clientVersion); retryAfter != nil {
+		se.retryAfter = retryAfter
+		return se
+	}
+	return err
+}
+
+func (e *GoogleUltraExecutor) resolveGoogleUltraMonthlyRetryAfter(ctx context.Context, auth *cliproxyauth.Auth, accessToken, clientVersion string) *time.Duration {
+	if trimmedToken := strings.TrimSpace(accessToken); trimmedToken != "" {
+		usageURL := resolveGoogleUltraUsageURL(auth)
+		authID := ""
+		if auth != nil {
+			authID = auth.ID
+		}
+		credential := sdkauth.GoogleUltraRefreshToken(auth)
+		if credential == "" {
+			credential = trimmedToken
+		}
+		// Snapshot headers and proxy-aware HTTP client synchronously before any
+		// shared async flight so the background goroutine never touches caller
+		// request state (such as a pooled *gin.Context).
+		usageHeaders := buildGoogleUltraUsageHeaders(auth, trimmedToken, clientVersion)
+		httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+		cacheKey := helps.GoogleUltraUsageCacheKey(authID, usageURL, credential)
+		fetch := func(flightCtx context.Context) (helps.GoogleUltraUsageQuota, bool, bool) {
+			return e.fetchGoogleUltraUsageQuota(flightCtx, httpClient, usageURL, usageHeaders)
+		}
+		var (
+			quota helps.GoogleUltraUsageQuota
+			ok    bool
+		)
+		if e.usageCache != nil {
+			quota, ok = e.usageCache.Lookup(ctx, cacheKey, fetch)
+		} else {
+			quota, ok, _ = fetch(ctx)
+		}
+		if ok {
+			if !quota.Exhausted() {
+				return nil
+			}
+			if quota.HasResetTime {
+				return helps.GoogleUltraQuotaRetryAfter(quota.ResetAt, e.now())
+			}
+		}
+	}
+	if auth != nil && len(auth.Quota.Signals) > 0 {
+		return helps.GoogleUltraQuotaSignalRetryAfter(auth.Quota.Signals, e.now())
+	}
+	return nil
+}
+
+func (e *GoogleUltraExecutor) fetchGoogleUltraUsageQuota(ctx context.Context, httpClient *http.Client, usageURL string, headers http.Header) (helps.GoogleUltraUsageQuota, bool, bool) {
+	if httpClient == nil {
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodGet, usageURL, nil)
+	if errReq != nil {
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	httpReq.Header = headers.Clone()
+
+	httpResp, errDo := httpClient.Do(httpReq)
+	if errDo != nil {
+		log.Debugf("google-ultra executor: usage quota lookup failed: %v", errDo)
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("google-ultra executor: close usage quota response body error: %v", errClose)
+		}
+	}()
+
+	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, googleultra.MaxTokenResponseBytes+1))
+	if errRead != nil {
+		log.Debugf("google-ultra executor: read usage quota response failed: %v", errRead)
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		log.Debugf("google-ultra executor: usage quota lookup returned status %d", httpResp.StatusCode)
+		cacheNegative := httpResp.StatusCode == http.StatusBadRequest ||
+			httpResp.StatusCode == http.StatusForbidden ||
+			httpResp.StatusCode == http.StatusNotFound
+		return helps.GoogleUltraUsageQuota{}, false, cacheNegative
+	}
+	if len(data) > googleultra.MaxTokenResponseBytes {
+		log.Debugf("google-ultra executor: usage quota response exceeded max size")
+		return helps.GoogleUltraUsageQuota{}, false, false
+	}
+	quota, ok := helps.ParseGoogleUltraUsageQuota(data)
+	if !ok {
+		log.Debugf("google-ultra executor: usage quota response contained no usable quota fields")
+		return helps.GoogleUltraUsageQuota{}, false, true
+	}
+	return quota, true, false
 }
 
 func parseGoogleUltraRefreshesIn(body []byte) *time.Duration {
@@ -667,6 +837,19 @@ func googleUltraStreamErrorHTTPStatus(code string) int {
 	}
 }
 
+func newGoogleUltraInteractionsError(code, msg string, payload []byte) statusErr {
+	statusCode := googleUltraStreamErrorHTTPStatus(code)
+	se := statusErr{code: statusCode, msg: msg}
+	if statusCode == http.StatusTooManyRequests {
+		se.retryAfter = helps.ParseGoogleRetryAfter(statusCode, nil, payload, time.Now())
+		if se.retryAfter == nil {
+			se.retryAfter = parseGoogleUltraRefreshesIn(payload)
+		}
+		se.credentialScoped = helps.IsGoogleUltraMonthlyAllowanceError(statusCode, payload)
+	}
+	return se
+}
+
 func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 	if len(payload) == 0 || payload[0] != '{' {
 		return nil
@@ -683,7 +866,7 @@ func checkGoogleUltraInteractionsResponseStatus(payload []byte) error {
 		if code != "" && !strings.Contains(msg, code) {
 			msg = fmt.Sprintf("%s (%s)", msg, code)
 		}
-		return statusErr{code: googleUltraStreamErrorHTTPStatus(code), msg: msg}
+		return newGoogleUltraInteractionsError(code, msg, payload)
 	}
 	status := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "interaction.status").String())
 	if status == "" {
@@ -712,7 +895,7 @@ func checkGoogleUltraInteractionsStreamError(payload []byte) error {
 		if code != "" && !strings.Contains(msg, code) {
 			msg = fmt.Sprintf("%s (%s)", msg, code)
 		}
-		return statusErr{code: googleUltraStreamErrorHTTPStatus(code), msg: msg}
+		return newGoogleUltraInteractionsError(code, msg, payload)
 	}
 	if eventType == "interaction.completed" || eventType == "interaction.complete" {
 		return checkGoogleUltraInteractionsResponseStatus(payload)

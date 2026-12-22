@@ -2400,10 +2400,14 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 			return "+OK\r\n"
 		}
 	})
+	// Test the probe/ready ordering without racing a short heartbeat expiry.
+	client.testOperationTimeout = homeRedisOperationTimeout
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var bootstrap *redis.Client
 	var freshCommandClient *redis.Client
-	ready := make(chan struct{}, 1)
-	errRun := client.RunConfigSubscriberLifetime(context.Background(), func([]byte) error {
+	var probedBeforeReady bool
+	errRun := client.RunConfigSubscriberLifetime(ctx, func([]byte) error {
 		client.mu.Lock()
 		bootstrap = client.cmd
 		client.mu.Unlock()
@@ -2412,20 +2416,16 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 		client.mu.Lock()
 		freshCommandClient = client.cmd
 		client.mu.Unlock()
-		ready <- struct{}{}
+		probedBeforeReady = findRedisCommand(commands.All(), "PING") != nil
+		cancel()
 	})
-	if errRun == nil {
-		t.Fatal("RunConfigSubscriberLifetime() error = nil after heartbeat loss")
-	}
-	select {
-	case <-ready:
-	default:
-		t.Fatalf("RunConfigSubscriberLifetime() did not invoke onReady: %v", errRun)
+	if !errors.Is(errRun, context.Canceled) {
+		t.Fatalf("subscriber did not stop on readiness: %v", errRun)
 	}
 	if bootstrap == nil || freshCommandClient == nil || freshCommandClient == bootstrap {
 		t.Fatalf("command pools bootstrap=%p fresh=%p, want distinct non-nil pools", bootstrap, freshCommandClient)
 	}
-	if got := findRedisCommand(commands.All(), "PING"); got == nil {
+	if !probedBeforeReady {
 		t.Fatalf("commands = %#v, want fresh command PING before onReady", commands.All())
 	}
 }

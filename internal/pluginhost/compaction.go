@@ -52,7 +52,7 @@ func (h *Host) CompactExcept(ctx context.Context, req pluginapi.CompactionReques
 		if provider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) || record.id == skipPluginID {
 			continue
 		}
-		nextReq := cloneCompactionRequest(req)
+		nextReq := cloneCompactionRequestFor(req, provider)
 		nextReq.Plugin = clonePluginMetadata(record.meta)
 		nextReq.PluginID = record.id
 		attemptCtx, attemptNested := handlers.BeginNestedExecutionAttempt(ctx)
@@ -121,7 +121,7 @@ func (h *Host) ExpandCompactionExcept(ctx context.Context, req pluginapi.Compact
 		if provider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) || record.id == skipPluginID {
 			continue
 		}
-		nextReq := cloneCompactionExpandRequest(req)
+		nextReq := cloneCompactionExpandRequestFor(req, provider)
 		nextReq.Plugin = clonePluginMetadata(record.meta)
 		nextReq.PluginID = record.id
 		resp, ok := h.callCompactionExpand(ctx, record, provider, nextReq)
@@ -273,8 +273,11 @@ func normalizeCompactionExpandResponse(pluginID string, resp pluginapi.Compactio
 }
 
 func cloneCompactionRequest(req pluginapi.CompactionRequest) pluginapi.CompactionRequest {
+	return cloneCompactionRequestFor(req, nil)
+}
+func cloneCompactionRequestFor(req pluginapi.CompactionRequest, c any) pluginapi.CompactionRequest {
 	req.Headers = cloneHeader(req.Headers)
-	req.Body = bytes.Clone(req.Body)
+	req.Body = adapterBody(req.Body, c)
 	req.Metadata = cloneInterceptorMetadata(req.Metadata)
 	return req
 }
@@ -285,7 +288,10 @@ func cloneCompactionSealRequest(req pluginapi.CompactionSealRequest) pluginapi.C
 }
 
 func cloneCompactionExpandRequest(req pluginapi.CompactionExpandRequest) pluginapi.CompactionExpandRequest {
-	req.RawItem = bytes.Clone(req.RawItem)
+	return cloneCompactionExpandRequestFor(req, nil)
+}
+func cloneCompactionExpandRequestFor(req pluginapi.CompactionExpandRequest, c any) pluginapi.CompactionExpandRequest {
+	req.RawItem = adapterBody(req.RawItem, c)
 	req.Metadata = cloneInterceptorMetadata(req.Metadata)
 	return req
 }

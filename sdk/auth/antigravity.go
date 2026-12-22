@@ -69,7 +69,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	defer closeAntigravityCallbackServer(srv)
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", port)
-	authURL := authSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
 		fmt.Println("Opening browser for antigravity authentication")
@@ -161,7 +161,7 @@ waitForCallback:
 	}
 
 	closeAntigravityCallbackServer(srv)
-	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
+	return completeAntigravityUnifiedLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
 }
 
 func closeAntigravityCallbackServer(srv *http.Server) {
@@ -247,11 +247,19 @@ type AntigravityTokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
 	Scope        string `json:"scope"`
+	OAuthClient  string `json:"oauth_client,omitempty"`
 }
 
 // AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
 func AntigravityDefaultCallbackURI() string {
 	return fmt.Sprintf("http://localhost:%d/oauth-callback", AntigravityDefaultCallbackPort)
+}
+
+// AntigravityAccountTrack returns the X-Aicode-Account-Track header value required
+// on Cloud Code v1internal requests for Unified OAuth credentials, or empty string
+// for legacy Consumer credentials.
+func AntigravityAccountTrack(metadata map[string]any) string {
+	return antigravity.AccountTrackForMetadata(metadata)
 }
 
 // AntigravityUserAgent returns the canonical User-Agent string used by the Antigravity Hub family.
@@ -308,6 +316,14 @@ func BuildAntigravityAuthURLWithPKCE(state, redirectURI, codeChallenge string) s
 	return authSvc.BuildAuthURLWithPKCE(state, redirectURI, codeChallenge)
 }
 
+// BuildAntigravityUnifiedAuthURLWithPKCE generates the Unified OAuth authorization URL
+// for Antigravity (884354919052 client + flexible-api scope + PKCE S256).
+// If redirectURI is empty, AntigravityDefaultCallbackURI() is used.
+func BuildAntigravityUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
+	authSvc := antigravity.NewAntigravityAuth(nil, nil)
+	return authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge)
+}
+
 // ExchangeAntigravityCode exchanges an authorization code for access and refresh tokens.
 func ExchangeAntigravityCode(ctx context.Context, code, redirectURI string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
 	return ExchangeAntigravityCodeWithPKCE(ctx, code, redirectURI, "", httpClient)
@@ -333,6 +349,31 @@ func ExchangeAntigravityCodeWithPKCE(ctx context.Context, code, redirectURI, cod
 		ExpiresIn:    tokenResp.ExpiresIn,
 		TokenType:    tokenResp.TokenType,
 		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
+	}, nil
+}
+
+// ExchangeAntigravityUnifiedCodeWithPKCE exchanges an authorization code using the Unified
+// Antigravity OAuth client (defaulting redirectURI to AntigravityDefaultCallbackURI()).
+func ExchangeAntigravityUnifiedCodeWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = AntigravityDefaultCallbackURI()
+	}
+	authSvc := antigravity.NewAntigravityAuth(nil, httpClient)
+	tokenResp, errExchange := authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	if errExchange != nil {
+		return nil, errExchange
+	}
+	if tokenResp == nil {
+		return nil, fmt.Errorf("antigravity: empty token response")
+	}
+	return &AntigravityTokenResponse{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: tokenResp.RefreshToken,
+		ExpiresIn:    tokenResp.ExpiresIn,
+		TokenType:    tokenResp.TokenType,
+		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
 	}, nil
 }
 
@@ -374,6 +415,9 @@ func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, pr
 		metadata["scope"] = scope
 		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
 	}
+	if oauthClient := strings.TrimSpace(tokenResp.OAuthClient); oauthClient != "" {
+		metadata[antigravity.OAuthClientMetadataKey] = oauthClient
+	}
 	paidTierID = strings.TrimSpace(paidTierID)
 	if paidTierID != "" && !strings.EqualFold(paidTierID, "free-tier") {
 		metadata["paid_tier"] = paidTierID
@@ -406,17 +450,38 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier)
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, false)
 }
 
-func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
+// CompleteAntigravityUnifiedOAuthWithPKCE performs Unified PKCE-authenticated code exchange,
+// user identity retrieval, and GCP project discovery using an injected HTTP client.
+func CompleteAntigravityUnifiedOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = AntigravityDefaultCallbackURI()
+	}
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, true)
+}
+
+func completeAntigravityUnifiedLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
+	return completeAntigravityLogin(ctx, authSvc, code, redirectURI, codeVerifier, true)
+}
+
+func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, unified bool) (*coreauth.Auth, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, antigravity.OAuthLoginTimeout)
 	defer cancel()
 
-	token, errExchange := authSvc.ExchangeCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	var (
+		token       *antigravity.TokenResponse
+		errExchange error
+	)
+	if unified {
+		token, errExchange = authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	} else {
+		token, errExchange = authSvc.ExchangeCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	}
 	if errExchange != nil {
 		return nil, fmt.Errorf("antigravity: token exchange failed: %w", errExchange)
 	}

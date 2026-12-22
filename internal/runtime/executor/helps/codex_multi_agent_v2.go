@@ -59,8 +59,9 @@ func TranslateRequestWithCodexMultiAgentV2(ctx context.Context, headers http.Hea
 // compatibility while respecting the actual target executor identity.
 func TranslateRequestWithCodexMultiAgentV2ForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream bool) []byte {
 	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
-	if IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
-		payload = NormalizeCodexToolIntegerTypes(payload, headers)
+	extraUAs := codexExtraUserAgents(cfg)
+	if IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
+		payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 	}
 	return multiagentv2.TranslateRequestWithCodexMultiAgentV2(ctx, headers, cfg, from, to, model, payload, stream)
 }
@@ -168,12 +169,31 @@ func TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx 
 	return translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, headers, cfg, targetExecutor, from, to, model, payload, stream, isCompat, false)
 }
 
+// TranslateRequestDocWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor
+// translates a request into an in-place *ojson.Doc when supported, avoiding
+// intermediate full-body serialization.
+func TranslateRequestDocWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) (*ojson.Doc, []ojson.Result, bool, error) {
+	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
+	if !isCompat || (to == sdktranslator.FormatCodex && from != sdktranslator.FormatClaude) {
+		translated := sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: payload}
+		extraUAs := codexExtraUserAgents(cfg)
+		if IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
+			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers, extraUAs...)
+		}
+		docEnv := multiagentv2.TranslateRequestEnvelopeDocWithCodexMultiAgentV2(ctx, headers, cfg, from, to, translated)
+		return docEnv.Doc, docEnv.InputItems, docEnv.ConfigurationUpdatesChanged, docEnv.Err
+	}
+	body, err := translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx, headers, cfg, targetExecutor, from, to, model, payload, stream, isCompat)
+	return ojson.NewDoc(body), nil, false, err
+}
+
 func translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat, skipCodexIntNorm bool) ([]byte, bool, error) {
 	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
 	if !isCompat || (to == sdktranslator.FormatCodex && from != sdktranslator.FormatClaude) {
 		translated := sdktranslator.RequestEnvelope{Format: from, Model: model, Stream: stream, Body: payload}
-		if !skipCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
-			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers)
+		extraUAs := codexExtraUserAgents(cfg)
+		if !skipCodexIntNorm && IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model) {
+			translated.Body = NormalizeCodexToolIntegerTypes(translated.Body, headers, extraUAs...)
 		}
 		translated = multiagentv2.TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx, headers, cfg, from, to, translated)
 		return translated.Body, translated.ConfigurationUpdatesChanged, translated.Err
@@ -202,10 +222,11 @@ func TranslateRequestReturningError(ctx context.Context, headers http.Header, cf
 
 func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context, headers http.Header, cfg *config.Config, targetExecutor string, from, to sdktranslator.Format, model string, payload []byte, stream, isCompat bool) ([]byte, error) {
 	payload = StripDisabledResponsesImageGenerationPayload(cfg, PayloadRequestPathFromContext(ctx), from, to, payload)
-	needsIntNorm := IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model)
+	extraUAs := codexExtraUserAgents(cfg)
+	needsIntNorm := IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(targetExecutor, to.String(), model)
 	if !isCompat {
 		if needsIntNorm {
-			payload = NormalizeCodexToolIntegerTypes(payload, headers)
+			payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 		}
 		return translateRequestWithCodexMultiAgentV2Checked(ctx, headers, cfg, from, to, model, payload, stream)
 	}
@@ -213,7 +234,7 @@ func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context
 		if len(payload) > 0 {
 			doc := ojson.NewDoc(payload)
 			changed := false
-			if needsIntNorm && NormalizeCodexToolIntegerTypesDoc(doc, headers) {
+			if needsIntNorm && NormalizeCodexToolIntegerTypesDoc(doc, headers, extraUAs...) {
 				changed = true
 			}
 			if RewriteCodexOrphanDelegationInputDoc(doc, ctx, headers, cfg) {
@@ -229,7 +250,7 @@ func translateRequestWithAPIKeyModelCompatibilityForExecutor(ctx context.Context
 			}
 		}
 	} else if needsIntNorm {
-		payload = NormalizeCodexToolIntegerTypes(payload, headers)
+		payload = NormalizeCodexToolIntegerTypes(payload, headers, extraUAs...)
 	}
 
 	var translated []byte
@@ -268,6 +289,12 @@ func HasCodexMultiAgentV2NamespaceConflictDoc(doc *ojson.Doc) bool {
 	return multiagentv2.HasCodexMultiAgentV2NamespaceConflictDoc(doc)
 }
 
+// HasCodexMultiAgentV2NamespaceConflictDocWithItems behaves like
+// HasCodexMultiAgentV2NamespaceConflictDoc while reusing inputItems.
+func HasCodexMultiAgentV2NamespaceConflictDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) bool {
+	return multiagentv2.HasCodexMultiAgentV2NamespaceConflictDocWithItems(doc, inputItems)
+}
+
 // OptimizeCodexMultiAgentV2Request rewrites an eligible spawn_agent request and
 // reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2Request(ctx context.Context, headers http.Header, payload []byte, cfg *config.Config) ([]byte, bool) {
@@ -297,18 +324,29 @@ func OptimizeCodexMultiAgentV2RequestForAuth(ctx context.Context, headers http.H
 // request optimization in place on doc and reports whether the collaboration namespace
 // was renamed for upstream use.
 func OptimizeCodexMultiAgentV2RequestForAuthDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) bool {
+	_, optimized := OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, nil, ctx, headers, cfg, auth, isCompat)
+	return optimized
+}
+
+// OptimizeCodexMultiAgentV2RequestForAuthDocWithItems behaves like
+// OptimizeCodexMultiAgentV2RequestForAuthDoc while reusing and maintaining
+// inputItems to avoid re-materializing doc's input array.
+func OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, isCompat bool) ([]ojson.Result, bool) {
 	if doc == nil || doc.Len() == 0 {
-		return false
+		return inputItems, false
 	}
 	if auth != nil && auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		cfg = cfg.ForAPIKey()
 	}
-	multiagentv2.RewriteCodexOrphanDelegationInputForConfigDoc(doc, ctx, headers, cfg)
-	optimized := multiagentv2.OptimizeCodexMultiAgentV2RequestDoc(doc, ctx, headers, cfg)
+	inputItems, _ = multiagentv2.RewriteCodexOrphanDelegationInputForConfigDocWithItems(doc, inputItems, ctx, headers, cfg)
+	var optimized bool
+	inputItems, optimized = multiagentv2.OptimizeCodexMultiAgentV2RequestDocWithItems(doc, inputItems, ctx, headers, cfg)
 	if isCompat {
-		multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg, true)
+		if multiagentv2.RewriteCodexMultiAgentV2InputDocWithItems(doc, inputItems, ctx, headers, cfg, true) {
+			inputItems = nil
+		}
 	}
-	return optimized
+	return inputItems, optimized
 }
 
 // RestoreCodexMultiAgentV2Response restores optimized collaboration namespace

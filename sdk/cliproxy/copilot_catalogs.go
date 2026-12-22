@@ -86,6 +86,9 @@ func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *copilotCatalo
 	return r
 }
 
+// The catalog refresher observes credential changes only.
+func (*copilotCatalogRefresher) NeedsOriginalRequestOnResult() bool { return false }
+
 func (r *copilotCatalogRefresher) OnAuthRegistered(ctx context.Context, auth *coreauth.Auth) {
 	r.OnAuthUpdated(ctx, auth)
 }
