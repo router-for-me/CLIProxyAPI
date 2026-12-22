@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.351 (external, cli)"
+	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.354 (external, cli)"
 	defaultClaudeFingerprintPackageVersion = "0.128.0"
 	defaultClaudeFingerprintRuntimeVersion = "v26.12.1"
 	defaultClaudeFingerprintOS             = "MacOS"
@@ -97,7 +97,7 @@ func (p ClaudeDeviceProfile) Entrypoint() string {
 	return entrypoint
 }
 
-// Version returns the semantic version string (e.g. "2.1.351") from the profile's User-Agent.
+// Version returns the semantic version string (e.g. "2.1.354") from the profile's User-Agent.
 func ParseClaudeCodeVersion(userAgent string) (int, bool) {
 	version, ok := parseClaudeCodeUserAgent(userAgent)
 	if !ok || version.version.major != 2 || version.version.minor != 1 {
@@ -313,7 +313,8 @@ func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfil
 	if entrypoint != "cli" && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
 		return false
 	}
-	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
+	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
+		floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
 		floor.patch = 321
 	}
 	return plausibleClaudeCLIVersion(candidate.version, floor) &&
@@ -711,14 +712,14 @@ func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfil
 	r.Header.Set("X-Stainless-Arch", profile.Arch)
 }
 
-// DefaultClaudeVersion returns the version string (e.g. "2.1.351") from the
+// DefaultClaudeVersion returns the version string (e.g. "2.1.354") from the
 // current baseline device profile. It extracts the version from the User-Agent.
 func DefaultClaudeVersion(cfg *config.Config) string {
 	profile := defaultClaudeDeviceProfile(cfg)
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
 	}
-	return "2.1.351"
+	return "2.1.354"
 }
 
 func ApplyClaudeDefaultDeviceProfileHeaders(r *http.Request, cfg *config.Config) {

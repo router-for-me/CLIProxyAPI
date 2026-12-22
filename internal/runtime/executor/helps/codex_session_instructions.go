@@ -205,6 +205,22 @@ func ValidateCodexSessionInstructionMarker(body []byte, from sdktranslator.Forma
 	return nil
 }
 
+// ValidateCodexSessionInstructionMarkerDoc verifies the finalized doc does not contain
+// the reserved session instructions marker without materializing a contiguous byte copy.
+func ValidateCodexSessionInstructionMarkerDoc(doc *ojson.Doc, from sdktranslator.Format) error {
+	if doc == nil || from != sdktranslator.FormatOpenAIResponse || !doc.Get("client_metadata").Exists() {
+		return nil
+	}
+	if doc.Get(codexSessionInstructionPath).Exists() {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
+	}
+	hasMarker, errScan := docHasCodexSessionInstructionMarker(doc)
+	if errScan == nil && hasMarker {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
+	}
+	return nil
+}
+
 func codexInstructionFieldsUnique(root ojson.Result, fields ...string) bool {
 	var seen uint32
 	unique := true
@@ -389,6 +405,24 @@ func (t *CodexInstructionTurn) CheckFinal(body []byte) error {
 		return codexSessionInstructionsReplay()
 	}
 	if t.managed && t.parent == "" && !codexSessionInstructionPrefix(root.Get("input.0"), t.digest) {
+		t.digest = ""
+	}
+	return nil
+}
+
+// CheckFinalDoc mirrors CheckFinal directly on a finalized doc without flattening it.
+func (t *CodexInstructionTurn) CheckFinalDoc(doc *ojson.Doc) error {
+	if !t.checkParent {
+		return nil
+	}
+	if doc == nil {
+		return codexSessionInstructionsReplay()
+	}
+	unique, errScan := docTopLevelKeysUnique(doc, "previous_response_id", "input", "type", "instructions")
+	if errScan != nil || !unique || doc.Get("previous_response_id").String() != t.parent {
+		return codexSessionInstructionsReplay()
+	}
+	if t.managed && t.parent == "" && !codexSessionInstructionPrefix(doc.Get("input.0"), t.digest) {
 		t.digest = ""
 	}
 	return nil

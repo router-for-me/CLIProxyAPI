@@ -585,9 +585,11 @@ upstream:
     tool-search: false
 
     # When true, inject Anthropic server-side refusal fallbacks on cloaked Claude requests
-    # when the request body does not already specify fallbacks (claude-opus-5-5 -> claude-opus-4-8,
-    # claude-fable-5-1 -> claude-opus-5). Default false never opts requests into cross-model
-    # fallback unless the caller or requests.payload rules explicitly provide fallbacks.
+    # when the request body does not already specify fallbacks:
+    #   claude-opus-5-5 and claude-opus-5-6 -> claude-opus-4-8
+    #   claude-fable-5-1 -> claude-opus-5
+    # Default false never opts requests into cross-model fallback unless the caller or
+    # requests.payload rules explicitly provide fallbacks.
     # When fallback occurs, translated OpenAI Chat Completions and Responses payloads report
     # the actual serving model and attach structured fallback metadata (choices[0].delta.fallback /
     # choices[0].message.fallback and fallbacks for Chat; response.fallback and response.fallbacks
@@ -652,7 +654,7 @@ upstream:
     # the same exact software baseline rather than learning newer client versions (unless the
     # credential resolves to cloak_mode: never, which preserves the confirmed caller's headers).
     # header-defaults:
-    #   user-agent: "claude-cli/2.1.351 (external, cli)"
+    #   user-agent: "claude-cli/2.1.354 (external, cli)"
     #   package-version: "0.128.0"
     #   runtime-version: "v26.12.1"
     #   os: "MacOS"

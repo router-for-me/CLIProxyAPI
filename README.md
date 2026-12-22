@@ -125,7 +125,7 @@ PackyCode provides special discounts for our software users: register using <a h
 </tr>
 <tr>
 <td width="180"><a href="https://xiu.ai/?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_en"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
-<td><a href="https://xiu.ai/?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_en">XiuAI</a> is a multi-model API platform for developers and teams. One key connects existing tools and compatible SDKs to multiple providers through native protocols. Many models cost substantially less than providers’ published rates. Billing is usage-based, with no subscription or platform fee.</td>
+<td><a href="https://xiu.ai/?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_en">XiuAI</a> gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network.</td>
 </tr>
 </tbody>
 </table>
@@ -335,6 +335,10 @@ Native macOS schematic and PCB design app with AI-assisted component creation, r
 ### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
 
 [OpenCode](https://opencode.ai) plugin (`opencode-models-discovery`) that auto-discovers models from CLIProxyAPI's `/v1/models` endpoint and injects them at runtime without maintaining static `models` or `variants` blocks in `opencode.json`. Built-in `modelInfoFormat: "cliproxyapi"` combines `models.dev` capabilities with CLIProxyAPI's `/v1/models?client_version=...` catalog to overlay context/output limits and `supported_reasoning_levels` variants.
+
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+A lightweight, all-in-one Linux console built on CLIProxyAPI's native APIs. Run a personal pool, share one with friends, or manage separate pools for small teams and research groups. Start from scratch or connect existing instances on the same host. Assign admins per pool, add Codex accounts via OAuth and issue API keys. Deck integrates with Key Billing and Usage Keeper for per-key limits, usage reports and account quotas. Managed mode supports scheduled maintenance and can automatically pause and resume Codex accounts based on quota. Model requests stay on your existing gateway.
 
 > [!NOTE]  
 > If you developed a project based on CLIProxyAPI, please open a PR to add it to this list.

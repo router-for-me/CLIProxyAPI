@@ -1,6 +1,10 @@
 package registry
 
-import "testing"
+import (
+	"slices"
+	"testing"
+	"time"
+)
 
 func TestGetAvailableModelsReturnsClonedSnapshots(t *testing.T) {
 	r := newTestModelRegistry()
@@ -160,5 +164,131 @@ func TestGetAvailableModelsInvalidatesCacheOnRegistryChanges(t *testing.T) {
 	models = r.GetAvailableModels("openai")
 	if len(models) != 1 {
 		t.Fatalf("expected model to reappear after resume, got %d", len(models))
+	}
+}
+
+func TestGetAvailableModelsReturnsDeterministicOrderAcrossCacheRebuilds(t *testing.T) {
+	baseNow := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	mockNow := baseNow
+
+	r := newTestModelRegistry()
+	r.nowFunc = func() time.Time { return mockNow }
+
+	geminiModels := []*ModelInfo{
+		{ID: "gemini-helium", Name: "models/gemini-helium", OwnedBy: "google"},
+		{ID: "aistudio-helium", OwnedBy: "google"},
+		{ID: "gemini-2.5-pro", Name: "models/gemini-2.5-pro", OwnedBy: "google"},
+	}
+	codexModels := []*ModelInfo{
+		{ID: "gpt-5.6-terra", OwnedBy: "openai"},
+		{ID: "gpt-image-2.6-flare", OwnedBy: "openai"},
+		{ID: "codex-auto-review", OwnedBy: "openai"},
+	}
+	claudeModels := []*ModelInfo{
+		{ID: "claude-opus-5.6", OwnedBy: "anthropic"},
+		{ID: "zeta-model", OwnedBy: "anthropic"},
+		{ID: "alpha-model", OwnedBy: "anthropic"},
+		{ID: "beta-model", OwnedBy: "anthropic"},
+		{ID: " beta-model ", OwnedBy: "anthropic"},
+	}
+
+	r.RegisterClient("gemini-client", "gemini", geminiModels)
+	r.RegisterClient("codex-client", "codex", codexModels)
+	r.RegisterClient("claude-client", "claude", claudeModels)
+
+	wantIDs := []string{
+		"aistudio-helium",
+		"alpha-model",
+		" beta-model ",
+		"beta-model",
+		"claude-opus-5.6",
+		"codex-auto-review",
+		"gemini-2.5-pro",
+		"gemini-helium",
+		"gpt-5.6-terra",
+		"gpt-image-2.6-flare",
+		"zeta-model",
+	}
+	wantGeminiNames := []string{
+		"aistudio-helium",
+		"alpha-model",
+		" beta-model ",
+		"beta-model",
+		"claude-opus-5.6",
+		"codex-auto-review",
+		"models/gemini-2.5-pro",
+		"models/gemini-helium",
+		"gpt-5.6-terra",
+		"gpt-image-2.6-flare",
+		"zeta-model",
+	}
+
+	extractField := func(models []map[string]any, field string) []string {
+		out := make([]string, 0, len(models))
+		for _, m := range models {
+			val, _ := m[field].(string)
+			out = append(out, val)
+		}
+		return out
+	}
+
+	for iter := 0; iter < 20; iter++ {
+		// Simulate periodic credential refresh with an unchanged model set,
+		// which invalidates availableModelsCache.
+		r.RegisterClient("gemini-client", "gemini", geminiModels)
+
+		for _, tc := range []struct {
+			handlerType string
+			field       string
+			want        []string
+		}{
+			{handlerType: "openai", field: "id", want: wantIDs},
+			{handlerType: "gemini", field: "name", want: wantGeminiNames},
+			{handlerType: "claude", field: "id", want: wantIDs},
+			{handlerType: "custom", field: "id", want: wantIDs},
+		} {
+			got := extractField(r.GetAvailableModels(tc.handlerType), tc.field)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("iter %d handlerType=%q order = %v, want %v", iter, tc.handlerType, got, tc.want)
+			}
+		}
+	}
+
+	// Verify unavailable models with bounded suspension deadlines still govern cache expiry
+	// and return in their deterministic sorted position once the deadline passes.
+	deadline := baseNow.Add(time.Minute)
+	epoch := r.ClientRegistrationEpoch("codex-client")
+	if !r.ApplyClientModelProjections("codex-client", epoch, 1, []ClientModelProjection{
+		{ModelID: "gpt-5.6-terra"},
+		{ModelID: "gpt-image-2.6-flare"},
+		{ModelID: "codex-auto-review", Suspended: true, SuspendReason: "transient", SuspendUntil: deadline},
+	}) {
+		t.Fatal("expected projection to apply")
+	}
+
+	duringIDs := extractField(r.GetAvailableModels("openai"), "id")
+	wantDuring := []string{
+		"aistudio-helium",
+		"alpha-model",
+		" beta-model ",
+		"beta-model",
+		"claude-opus-5.6",
+		"gemini-2.5-pro",
+		"gemini-helium",
+		"gpt-5.6-terra",
+		"gpt-image-2.6-flare",
+		"zeta-model",
+	}
+	if !slices.Equal(duringIDs, wantDuring) {
+		t.Fatalf("during suspension order = %v, want %v", duringIDs, wantDuring)
+	}
+	if cached := r.availableModelsCache["openai"]; !cached.expiresAt.Equal(deadline) {
+		t.Fatalf("availableModelsCache expiresAt = %v, want %v", cached.expiresAt, deadline)
+	}
+
+	mockNow = deadline
+	afterIDs := extractField(r.GetAvailableModels("openai"), "id")
+	if !slices.Equal(afterIDs, wantIDs) {
+		t.Fatalf("after deadline order = %v, want %v", afterIDs, wantIDs)
 	}
 }
