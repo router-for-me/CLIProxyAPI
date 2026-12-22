@@ -589,7 +589,8 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 		return resp, err
 	}
 
-	decodedPayload, errDecode := openAICompatDecodeRawRequestBody(req.Payload, opts.Headers)
+	requestLimit := openAICompatRawRequestLimit(e.cfg)
+	decodedPayload, errDecode := openAICompatDecodeRawRequestBody(req.Payload, opts.Headers, requestLimit)
 	if errDecode != nil {
 		// A rejected client payload must not rotate credentials or cool down the
 		// model: no upstream request was made.
@@ -603,9 +604,13 @@ func (e *OpenAICompatExecutor) executeRawEndpoint(ctx context.Context, auth *cli
 	decodedReq := req
 	decodedReq.Payload = decodedPayload
 	if len(opts.OriginalRequest) > 0 {
-		decodedOriginal, errOriginal := openAICompatDecodeRawRequestBody(opts.OriginalRequest, opts.Headers)
+		decodedOriginal, errOriginal := openAICompatDecodeRawRequestBody(opts.OriginalRequest, opts.Headers, requestLimit)
 		if errOriginal != nil {
-			err = cliproxyauth.NewRequestScopedError(errOriginal.Error(), http.StatusUnsupportedMediaType)
+			code := http.StatusUnsupportedMediaType
+			if errors.Is(errOriginal, errRawBodyTooLarge) {
+				code = http.StatusRequestEntityTooLarge
+			}
+			err = cliproxyauth.NewRequestScopedError(errOriginal.Error(), code)
 			return resp, err
 		}
 		opts.OriginalRequest = decodedOriginal
@@ -2053,12 +2058,22 @@ func openAICompatContentEncoding(headers http.Header) string {
 // path forwards the payload before translating it, so an encoded body would
 // otherwise skip alias resolution and payload rules and reach the provider
 // without its Content-Encoding. Stacked encodings are decoded outermost first.
-func openAICompatDecodeRawRequestBody(body []byte, headers http.Header) ([]byte, error) {
+// openAICompatRawRequestLimit bounds the plaintext of a decoded raw request body: the data-plane
+// cap, lowered to server.max-request-body-bytes when the operator configured a smaller limit.
+func openAICompatRawRequestLimit(cfg *config.Config) int64 {
+	const dataPlaneCap = int64(32 << 20)
+	if cfg != nil && cfg.MaxRequestBodyBytes > 0 && cfg.MaxRequestBodyBytes < dataPlaneCap {
+		return cfg.MaxRequestBodyBytes
+	}
+	return dataPlaneCap
+}
+
+func openAICompatDecodeRawRequestBody(body []byte, headers http.Header, limit int64) ([]byte, error) {
 	encoding := openAICompatContentEncoding(headers)
 	if strings.TrimSpace(encoding) == "" {
 		return body, nil
 	}
-	decoded, errDecode := openAICompatDecodeRawBody(body, encoding, 32<<20)
+	decoded, errDecode := openAICompatDecodeRawBody(body, encoding, limit)
 	if errDecode != nil {
 		return nil, errDecode
 	}
@@ -2074,24 +2089,33 @@ func openAICompatDecodeRawResponseBody(body []byte, headers http.Header) ([]byte
 	return openAICompatDecodeRawBody(body, encoding, 64<<20)
 }
 
+// The codings are decoded one layer at a time, outermost (last listed) first, and the output
+// of every layer is bounded. A decoder chain would stream an arbitrarily large intermediate
+// layer into the next decoder while the limiter only saw the small end result.
 func openAICompatDecodeRawBody(body []byte, encoding string, limit int64) ([]byte, error) {
-	decoded, errDecode := helps.DecodeResponseBody(io.NopCloser(bytes.NewReader(body)), http.Header{"Content-Encoding": []string{encoding}})
-	if errDecode != nil {
-		return nil, errDecode
-	}
-	defer func() {
+	codings := strings.Split(encoding, ",")
+	for index := len(codings) - 1; index >= 0; index-- {
+		coding := strings.TrimSpace(codings[index])
+		if coding == "" || strings.EqualFold(coding, "identity") {
+			continue
+		}
+		decoded, errDecode := helps.DecodeResponseBody(io.NopCloser(bytes.NewReader(body)), http.Header{"Content-Encoding": []string{coding}})
+		if errDecode != nil {
+			return nil, errDecode
+		}
+		out, errRead := io.ReadAll(io.LimitReader(decoded, limit+1))
 		if errClose := decoded.Close(); errClose != nil {
 			log.Warnf("openai compat executor: close body decoder: %v", errClose)
 		}
-	}()
-	out, errRead := io.ReadAll(io.LimitReader(decoded, limit+1))
-	if errRead != nil {
-		return nil, fmt.Errorf("decode body: %w", errRead)
+		if errRead != nil {
+			return nil, fmt.Errorf("decode body: %w", errRead)
+		}
+		if int64(len(out)) > limit {
+			return nil, errRawBodyTooLarge
+		}
+		body = out
 	}
-	if int64(len(out)) > limit {
-		return nil, errRawBodyTooLarge
-	}
-	return out, nil
+	return body, nil
 }
 
 // openAICompatMetadataWithRequestPath copies metadata with the request path set
