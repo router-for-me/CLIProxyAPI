@@ -47,7 +47,7 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "scope", "aicode_scope_granted":
+			case "scope", "aicode_scope_granted", "oauth_client", "unified", "client_id":
 				// These describe the current OAuth grant, not operator policy.
 				continue
 			case "antigravity_capability_hints":

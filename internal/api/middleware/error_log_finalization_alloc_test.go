@@ -20,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 func TestErrorLogFinalizationAvoidsLargeIntermediateAllocations(t *testing.T) {
@@ -191,8 +192,13 @@ func TestErrorLogStreamingMatchesBufferedFormatAndEdgeCases(t *testing.T) {
 		headers := map[string][]string{
 			"Content-Type":  {"application/json"},
 			"Authorization": {"Bearer super-secret-client-token"},
+			"X-Custom":      {"first", "second"},
 		}
-		respHeaders := map[string][]string{"Content-Type": {"application/json"}}
+		respHeaders := map[string][]string{
+			"X-Request-Id": {"req-parity-12345678"},
+			"Content-Type": {"application/json"},
+			"Set-Cookie":   {"a=1", "b=2"},
+		}
 		respBody := []byte(`{"error":"bad request"}`)
 
 		srcDir := t.TempDir()
@@ -287,6 +293,19 @@ func TestErrorLogStreamingMatchesBufferedFormatAndEdgeCases(t *testing.T) {
 		bufferedBytes := readSingleLog(bufferedDir)
 		if !bytes.Equal(streamBytes, bufferedBytes) {
 			t.Fatalf("streaming error log differs from buffered log (stream len=%d, buffered len=%d)", len(streamBytes), len(bufferedBytes))
+		}
+		if bytes.Contains(streamBytes, []byte("super-secret-client-token")) {
+			t.Fatal("streaming error log leaked unmasked client Authorization token")
+		}
+		wantReqHeaders := "=== HEADERS ===\nAuthorization: " +
+			util.MaskSensitiveHeaderValue("Authorization", "Bearer super-secret-client-token") +
+			"\nContent-Type: application/json\nX-Custom: first\nX-Custom: second\n"
+		if !bytes.Contains(streamBytes, []byte(wantReqHeaders)) {
+			t.Fatalf("streaming error log missing expected deterministic request headers block %q", wantReqHeaders)
+		}
+		wantRespHeaders := "\nHeaders:\nContent-Type: application/json\nSet-Cookie: a=1\nSet-Cookie: b=2\nX-Request-Id: req-parity-12345678\n"
+		if !bytes.Contains(streamBytes, []byte(wantRespHeaders)) {
+			t.Fatalf("streaming error log missing expected deterministic response headers block %q", wantRespHeaders)
 		}
 	})
 
