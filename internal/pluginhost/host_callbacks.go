@@ -565,7 +565,7 @@ func modelExecutionRequestFromPlugin(req pluginapi.HostModelExecutionRequest, sk
 		Model:                   req.Model,
 		Stream:                  req.Stream,
 		Body:                    req.Body,
-		Headers:                 cloneHeader(req.Headers),
+		Headers:                 canonicalHeader(req.Headers),
 		Query:                   cloneValues(req.Query),
 		Alt:                     req.Alt,
 		SkipInterceptorPluginID: skipPluginID,

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/textproto"
 	neturl "net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2029,12 +2030,31 @@ func openAICompatRequestScopedUpstreamStatus(status int) bool {
 	return false
 }
 
+// openAICompatContentEncoding joins every Content-Encoding value. A plugin supplies
+// callback header names as it received them, so the name is matched case-insensitively:
+// http.Header lookups only find canonical MIME keys and would miss a lowercase one.
+// Values of the canonical key come first; other spellings follow in key order.
+func openAICompatContentEncoding(headers http.Header) string {
+	values := append([]string(nil), headers.Values("Content-Encoding")...)
+	var folded []string
+	for key := range headers {
+		if key != "Content-Encoding" && strings.EqualFold(key, "Content-Encoding") {
+			folded = append(folded, key)
+		}
+	}
+	sort.Strings(folded)
+	for _, key := range folded {
+		values = append(values, headers[key]...)
+	}
+	return strings.Join(values, ",")
+}
+
 // openAICompatDecodeRawRequestBody decodes a compressed inbound body. The raw
 // path forwards the payload before translating it, so an encoded body would
 // otherwise skip alias resolution and payload rules and reach the provider
 // without its Content-Encoding. Stacked encodings are decoded outermost first.
 func openAICompatDecodeRawRequestBody(body []byte, headers http.Header) ([]byte, error) {
-	encoding := strings.Join(headers.Values("Content-Encoding"), ",")
+	encoding := openAICompatContentEncoding(headers)
 	if strings.TrimSpace(encoding) == "" {
 		return body, nil
 	}
@@ -2047,7 +2067,7 @@ func openAICompatDecodeRawRequestBody(body []byte, headers http.Header) ([]byte,
 
 // openAICompatDecodeRawResponseBody decodes a compressed upstream response.
 func openAICompatDecodeRawResponseBody(body []byte, headers http.Header) ([]byte, error) {
-	encoding := strings.Join(headers.Values("Content-Encoding"), ",")
+	encoding := openAICompatContentEncoding(headers)
 	if strings.TrimSpace(encoding) == "" {
 		return body, nil
 	}

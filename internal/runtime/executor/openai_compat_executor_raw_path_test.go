@@ -975,3 +975,37 @@ func TestOpenAICompatRawPath_DecodesDeflateResponse(t *testing.T) {
 		t.Fatalf("Content-Encoding = %q, want removed", enc)
 	}
 }
+
+func TestOpenAICompatRawPath_DecodesLowercaseContentEncodingHeader(t *testing.T) {
+	status := http.StatusOK
+	respond := `{}`
+	server, capture := newRawPathServer(t, &status, &respond)
+	exec, auth := newRawPathExecutor(server.URL)
+	exec.cfg.Payload.Default = []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "upstream-model"}},
+		Params: map[string]any{"metadata.user_id": "configured"},
+	}}
+
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	_, _ = zw.Write([]byte(`{"model":"client-alias","input":"x"}`))
+	_ = zw.Close()
+
+	// A plugin supplies callback headers as it received them, so the MIME key
+	// case is not guaranteed.
+	opts := rawPathOpts("/embeddings")
+	opts.Headers = http.Header{"content-encoding": []string{"gzip"}}
+	if _, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "upstream-model",
+		Payload: compressed.Bytes(),
+	}, opts); err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	body := string(capture.body)
+	if !strings.Contains(body, `"user_id":"configured"`) || !strings.Contains(body, "upstream-model") {
+		t.Fatalf("compressed body was forwarded undecoded; payload rules and alias resolution were skipped: %q", capture.body)
+	}
+	if capture.contentEncoding != "" {
+		t.Fatalf("upstream Content-Encoding = %q, want none for a decoded body", capture.contentEncoding)
+	}
+}
