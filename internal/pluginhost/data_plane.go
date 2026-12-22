@@ -15,8 +15,11 @@ import (
 )
 
 const (
-	dataPlaneBasePath           = "/v1"
-	maxDataPlaneBodyBytes int64 = 32 << 20
+	dataPlaneBasePath = "/v1"
+	// DataPlaneMaxBodyBytes caps the body of a plugin data-plane request. The API
+	// layer installs the same cap before authentication so that a frontend-auth
+	// provider cannot be made to buffer more than a data-plane handler would accept.
+	DataPlaneMaxBodyBytes int64 = 32 << 20
 	// dataPlaneManagementRoot is the host management namespace. Plugin
 	// data-plane routes may never be registered under it.
 	dataPlaneManagementRoot = "/v0"
@@ -364,7 +367,7 @@ func (h *Host) ServeDataPlaneHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 	var body []byte
 	if r.Body != nil {
-		limited := http.MaxBytesReader(w, r.Body, maxDataPlaneBodyBytes)
+		limited := http.MaxBytesReader(w, r.Body, DataPlaneMaxBodyBytes)
 		var errRead error
 		body, errRead = io.ReadAll(limited)
 		if errRead != nil {

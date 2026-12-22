@@ -43,6 +43,12 @@ func serveDataPlaneNoRoute(c *gin.Context, host dataPlaneRouteHost, auth gin.Han
 		})
 		return true
 	}
+	// A frontend-auth provider may read the request body while it authenticates. Cap
+	// the body now, before authentication: ServeDataPlaneHTTP only limits what reaches
+	// the plugin, and the global max-request-body-bytes limit may be disabled.
+	if c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, pluginhost.DataPlaneMaxBodyBytes)
+	}
 	if auth != nil {
 		auth(c)
 	}

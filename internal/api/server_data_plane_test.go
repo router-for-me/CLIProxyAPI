@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -404,5 +405,62 @@ func TestServeDataPlaneNoRoutePassesGinContextToHandlers(t *testing.T) {
 	}
 	if !sawGin {
 		t.Fatal("plugin handler did not receive the gin context; caller scope would be empty")
+	}
+}
+
+// dataPlaneEndlessBody yields zero bytes for as long as it is read.
+type dataPlaneEndlessBody struct{}
+
+func (dataPlaneEndlessBody) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+func (dataPlaneEndlessBody) Close() error { return nil }
+
+func TestServeDataPlaneNoRouteBoundsBodyBeforeAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var authRead int64
+	var authErr error
+	authCalls := 0
+	host := newDataPlaneTestMatchedHost(func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusOK)
+		return true
+	})
+	ctx, recorder := newDataPlaneNoRouteTestContext(t, http.MethodPost, "/v1/kimi/tools")
+	// Twice the data-plane cap. The global max-request-body-bytes limit is not
+	// consulted on this path.
+	ctx.Request.Body = io.NopCloser(io.LimitReader(dataPlaneEndlessBody{}, 2*pluginhost.DataPlaneMaxBodyBytes))
+	ctx.Request.ContentLength = -1
+
+	served := serveDataPlaneNoRoute(ctx, host, func(c *gin.Context) {
+		authCalls++
+		// A frontend-auth provider reads the request body while it authenticates.
+		var read []byte
+		read, authErr = io.ReadAll(c.Request.Body)
+		authRead = int64(len(read))
+		c.AbortWithStatus(http.StatusUnauthorized)
+	}, false)
+	if !served {
+		t.Fatal("serveDataPlaneNoRoute() = false, want true for a matched route")
+	}
+	if authCalls != 1 {
+		t.Fatalf("auth calls = %d, want 1", authCalls)
+	}
+	var tooLarge *http.MaxBytesError
+	if !errors.As(authErr, &tooLarge) {
+		t.Fatalf("authentication read %d bytes with error %v; want the data-plane cap to stop the read", authRead, authErr)
+	}
+	if authRead != pluginhost.DataPlaneMaxBodyBytes {
+		t.Fatalf("authentication read %d bytes, want exactly the data-plane cap %d", authRead, pluginhost.DataPlaneMaxBodyBytes)
+	}
+	if host.serveCalls != 0 {
+		t.Fatalf("plugin handler calls = %d, want 0: nothing may reach the plugin before authentication succeeds", host.serveCalls)
+	}
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 from the rejecting auth handler", recorder.Code)
 	}
 }

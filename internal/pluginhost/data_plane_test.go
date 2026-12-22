@@ -679,7 +679,7 @@ func TestServeDataPlaneHTTP(t *testing.T) {
 		host := newDataPlaneHostForTest("kimi-tools", 5, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{route}})
 		host.RegisterDataPlaneRoutes(context.Background(), nil)
 
-		oversized := bytes.Repeat([]byte("a"), int(maxDataPlaneBodyBytes)+1)
+		oversized := bytes.Repeat([]byte("a"), int(DataPlaneMaxBodyBytes)+1)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/v1/kimi/tools", bytes.NewReader(oversized))
 		if served := host.ServeDataPlaneHTTP(rec, req); !served {
