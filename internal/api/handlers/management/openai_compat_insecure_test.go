@@ -171,7 +171,10 @@ func TestAPICallInsecureTLS(t *testing.T) {
 
 	h := &Handler{cfg: &config.Config{}}
 	router := gin.New()
-	router.POST("/api-call", h.APICall)
+	router.POST("/api-call", func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+		h.APICall(c)
+	})
 
 	post := func(body string) (int, apiCallResponse) {
 		t.Helper()
@@ -242,7 +245,10 @@ func TestAPICallInsecureTLSFromSavedAuth(t *testing.T) {
 		authManager: manager,
 	}
 	router := gin.New()
-	router.POST("/api-call", h.APICall)
+	router.POST("/api-call", func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+		h.APICall(c)
+	})
 
 	post := func(body string) (int, apiCallResponse) {
 		t.Helper()
@@ -310,7 +316,10 @@ func TestAPICallInsecureTLSUsesDistinctAuthIndexes(t *testing.T) {
 
 	h := &Handler{cfg: &config.Config{}, authManager: manager}
 	router := gin.New()
-	router.POST("/api-call", h.APICall)
+	router.POST("/api-call", func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+		h.APICall(c)
+	})
 	post := func(body string) (int, apiCallResponse) {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -332,5 +341,48 @@ func TestAPICallInsecureTLSUsesDistinctAuthIndexes(t *testing.T) {
 	code, response := post(`{"auth_index":"` + insecure.Index + `","method":"GET","url":"` + server.URL + `"}`)
 	if code != http.StatusOK || response.Body != "ok" {
 		t.Fatalf("insecure auth index failed code=%d body=%q", code, response.Body)
+	}
+}
+
+func TestAPICallLegacyIgnoresInsecureTLS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{
+		ID:       "openai-compat:legacy-insecure",
+		Provider: "openai-compatibility",
+		Attributes: map[string]string{
+			"api_key":                     "key",
+			"base_url":                    server.URL,
+			coreauth.AttributeInsecureTLS: "true",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	authIndex := auth.EnsureIndex()
+
+	h := &Handler{cfg: &config.Config{}, authManager: manager}
+	router := gin.New()
+	router.POST("/api-call", h.APICall)
+	post := func(body string) int {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api-call", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(recorder, req)
+		return recorder.Code
+	}
+
+	if code := post(`{"method":"GET","url":"` + server.URL + `","insecure":true}`); code != http.StatusBadGateway {
+		t.Fatalf("legacy api-call honored insecure=true: code=%d", code)
+	}
+	if code := post(`{"auth_index":"` + authIndex + `","method":"GET","url":"` + server.URL + `"}`); code != http.StatusBadGateway {
+		t.Fatalf("legacy api-call inherited credential insecure policy: code=%d", code)
 	}
 }

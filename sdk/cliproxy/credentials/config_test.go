@@ -25,6 +25,29 @@ func TestExecutionOptionsFromConfigUsesOneCompatibilityKey(t *testing.T) {
 	}
 }
 
+func TestExecutionOptionsProjectInsecureTLS(t *testing.T) {
+	source := map[string]any{"base-url": "https://compat.example/v1", "insecure": true, "api-key": "private"}
+	options, errExec := ExecutionOptionsFromConfig("openai-compatibility", source, nil)
+	if errExec != nil {
+		t.Fatalf("ExecutionOptionsFromConfig() error = %v", errExec)
+	}
+	if options["insecure"] != true {
+		t.Fatalf("options[insecure] = %#v, want true", options["insecure"])
+	}
+	attrs := map[string]string{"other": "preserve"}
+	meta := map[string]any{}
+	if errDispatch := DispatchOptions("openai-compatibility", options, attrs, meta, nil); errDispatch != nil {
+		t.Fatalf("DispatchOptions() error = %v", errDispatch)
+	}
+	if attrs["insecure"] != "true" || attrs["other"] != "preserve" {
+		t.Fatalf("attrs = %v, want insecure=true and preserved fields", attrs)
+	}
+	storedOptions, _ := meta["credential_options"].(map[string]any)
+	if storedOptions["insecure"] != true {
+		t.Fatalf("credential_options[insecure] = %#v, want true", storedOptions["insecure"])
+	}
+}
+
 func TestExecutionOptionsUseProviderNormalization(t *testing.T) {
 	for _, provider := range []string{"meta", "xai", "codex"} {
 		t.Run(provider, func(t *testing.T) {
@@ -76,6 +99,7 @@ func TestReprojectExplicitFalseClearsLegacyAttributes(t *testing.T) {
 		{"codex", "alpha-search", "codex_alpha_search"},
 		{"codex", "websockets", "websockets"},
 		{"codex", "http-to-websockets", "http_to_websockets"},
+		{"custom", "insecure", "insecure"},
 	} {
 		t.Run(tt.field, func(t *testing.T) {
 			old := map[string]any{tt.field: true}

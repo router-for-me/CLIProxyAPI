@@ -66,6 +66,16 @@ func ApplyCompatibilityOptions(supportPromptCacheKey bool, attrs map[string]stri
 	attrs["support_prompt_cache_key"] = strconv.FormatBool(supportPromptCacheKey)
 }
 
+// ApplyInsecureTLS projects the optional upstream TLS certificate verification
+// override. Explicit false clears a stale attribute from a previous configuration.
+func ApplyInsecureTLS(insecure bool, attrs map[string]string) {
+	if insecure {
+		attrs[auth.AttributeInsecureTLS] = "true"
+		return
+	}
+	delete(attrs, auth.AttributeInsecureTLS)
+}
+
 // ApplyAccountID projects the optional configured logical account identifier
 // without affecting credential identity or routing.
 func ApplyAccountID(accountID string, attrs map[string]string) {
@@ -194,6 +204,7 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 		AccountID             string `json:"account-id"`
 		Weight                *int   `json:"weight"`
 		SupportPromptCacheKey *bool  `json:"support-prompt-cache-key"`
+		Insecure              *bool  `json:"insecure"`
 	}
 	if err = json.Unmarshal(data, &common); err != nil {
 		return err
@@ -223,6 +234,9 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 	}
 	if common.SupportPromptCacheKey != nil {
 		ApplyCompatibilityOptions(*common.SupportPromptCacheKey, attrs)
+	}
+	if common.Insecure != nil {
+		ApplyInsecureTLS(*common.Insecure, attrs)
 	}
 	ApplyWeight(common.Weight, attrs)
 	if rules, ok := options["request-scoped-errors"]; ok && rules != nil {

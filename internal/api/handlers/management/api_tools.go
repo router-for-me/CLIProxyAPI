@@ -72,8 +72,9 @@ type apiCallResponse struct {
 //   - url (required): Absolute URL including scheme and host, e.g. "https://api.example.com/v1/ping".
 //   - proxy_url (optional): Proxy used for this request. Supports HTTP, HTTPS, SOCKS5, SOCKS5H,
 //     and "direct"/"none" to explicitly bypass proxies. When set, credential and global proxies are ignored.
-//   - insecure (optional): When true, skip TLS certificate verification for this request. When
-//     omitted, the selected credential's insecure setting is used.
+//   - insecure (optional, v8 only): When true, skip TLS certificate verification for this request.
+//     When omitted, the selected credential's insecure setting is used. Legacy v0 api-call
+//     requests keep the original strict TLS behavior.
 //   - header (optional): Request headers map.
 //     Supports magic variable "$TOKEN$" which is replaced using the selected credential:
 //     1) metadata.access_token
@@ -214,9 +215,12 @@ func (h *Handler) APICall(c *gin.Context) {
 		req.Host = hostOverride
 	}
 
-	insecure := auth.InsecureTLS()
-	if body.Insecure != nil {
-		insecure = *body.Insecure
+	insecure := false
+	if c.GetBool(ConfigV8ContextKey) {
+		insecure = auth.InsecureTLS()
+		if body.Insecure != nil {
+			insecure = *body.Insecure
+		}
 	}
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
