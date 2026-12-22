@@ -61,6 +61,7 @@ type Handler struct {
 	pluginStoreRateLimiter  *pluginstore.GitHubRateLimiter
 	pluginReleases          pluginReleaseCache
 	authCache               managementAuthCache
+	apiCallCache            apiCallQuotaCache
 	siwcOAuthFactory        func(*config.Config, string) siwcOAuthService
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
