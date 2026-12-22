@@ -103,10 +103,10 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 
 	h.mu.Lock()
 	// Ordered against other data-plane rebuilds, and abandoned when the plugin set changes
-	// meanwhile: managementRebuildSeq is advanced on every plugin load, reload and unload.
+	// meanwhile: advancePluginLifecycleLocked advances this sequence as well. A management
+	// route refresh alone does not, because it does not change the plugin set.
 	h.dataPlaneRebuildSeq++
 	seq := h.dataPlaneRebuildSeq
-	lifecycle := h.managementRebuildSeq
 	h.mu.Unlock()
 
 	nextRoutes := make(map[string]dataPlaneRouteRecord)
@@ -154,7 +154,7 @@ func (h *Host) RegisterDataPlaneRoutes(ctx context.Context, reserved []RoutePatt
 	}
 
 	h.mu.Lock()
-	if h.dataPlaneRebuildSeq != seq || h.managementRebuildSeq != lifecycle {
+	if h.dataPlaneRebuildSeq != seq {
 		// A newer rebuild, or a plugin change, makes this table outdated; whatever is
 		// current installs its own instead of this one being published over it.
 		h.mu.Unlock()
@@ -360,7 +360,9 @@ func (h *Host) HasDataPlaneRoute(method, path string) bool {
 	if h.isPluginFused(record.pluginID) {
 		return false
 	}
-	return h.pluginIdentityCurrent(record.pluginID, record.path, record.version)
+	// A route that ServeDataPlaneHTTP would refuse must not be advertised: callers would
+	// authenticate (and a frontend-auth provider would read the body) just to get a 404.
+	return h.pluginIdentityCurrent(record.pluginID, record.path, record.version) && h.dataPlaneRuntimeCurrent(record)
 }
 
 func dataPlaneRouteKey(method, path string) string {

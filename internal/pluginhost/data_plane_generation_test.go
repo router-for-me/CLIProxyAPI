@@ -219,14 +219,52 @@ func TestDataPlaneRouteRebuildIsDroppedWhenPluginsChangeMeanwhile(t *testing.T) 
 		host.RegisterDataPlaneRoutes(context.Background(), nil)
 	}()
 	<-registrar.started
-	// A plugin load, reload or unload advances the lifecycle epoch while the registrar is blocked.
+	// A plugin load, reload or unload advances the lifecycle while the registrar is blocked.
 	host.mu.Lock()
-	host.managementRebuildSeq++
+	host.advancePluginLifecycleLocked()
 	host.mu.Unlock()
 	close(registrar.release)
 	<-done
 
 	if len(dataPlaneRoutesForTest(host)) != 0 {
 		t.Fatal("a rebuild that overlapped a plugin change published its routes")
+	}
+}
+
+func TestDataPlaneRouteOfARetiredRuntimeIsNotAdvertised(t *testing.T) {
+	const id = "kimi-tools"
+	host := dataPlaneHostAtGeneration(t, id, 1, &dataPlaneRegistrarDouble{routes: []pluginapi.DataPlaneRoute{dataPlaneTestRoute(http.MethodPost, "/v1/kimi/tools")}})
+	host.RegisterDataPlaneRoutes(context.Background(), nil)
+	if !host.HasDataPlaneRoute(http.MethodPost, "/v1/kimi/tools") {
+		t.Fatal("route not advertised before the runtime was replaced")
+	}
+
+	host.mu.Lock()
+	host.loaded[id].runtimeGeneration++
+	host.mu.Unlock()
+	// Advertising a route that will then be refused makes callers authenticate first and get 404 after.
+	if host.HasDataPlaneRoute(http.MethodPost, "/v1/kimi/tools") {
+		t.Fatal("a route of a retired runtime is still advertised")
+	}
+}
+
+func TestDataPlaneRouteRebuildSurvivesConcurrentManagementRefresh(t *testing.T) {
+	registrar := newDataPlaneBlockingRegistrar()
+	host := newDataPlaneHostForTest("kimi-tools", 5, registrar)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		host.RegisterDataPlaneRoutes(context.Background(), nil)
+	}()
+	<-registrar.started
+	// Management routes are refreshed while the data-plane registrar is still blocked. That is
+	// not a change to the plugin set and must not discard the data-plane rebuild.
+	host.UpdateReservedManagementRoutes(nil)
+	host.RegisterManagementRoutes(context.Background(), nil)
+	close(registrar.release)
+	<-done
+
+	if _, ok := dataPlaneRoutesForTest(host)[dataPlaneRouteKey(http.MethodPost, "/v1/kimi/first")]; !ok {
+		t.Fatal("a concurrent management-route refresh discarded the data-plane rebuild")
 	}
 }

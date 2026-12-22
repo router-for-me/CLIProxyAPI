@@ -55,7 +55,7 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 	sortRecords(records)
 	delete(h.fused, id)
 	h.loaded[id] = lp
-	h.managementRebuildSeq++
+	h.advancePluginLifecycleLocked()
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
