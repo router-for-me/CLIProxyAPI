@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestClaude56ModelPredicates(t *testing.T) {
@@ -90,6 +91,15 @@ func TestClaude56CLIBetas(t *testing.T) {
 	}
 }
 
+func claude56SignedThinkingDoc(t *testing.T, model, thinking string) *ojson.Doc {
+	t.Helper()
+	doc := ojson.NewDoc(preservedThinkingReplayPayload(model))
+	if errSet := doc.SetRaw("thinking", thinking); errSet != nil {
+		t.Fatal(errSet)
+	}
+	return doc
+}
+
 func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
 		for _, tc := range []struct {
@@ -103,13 +113,66 @@ func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 			{name: "between_tools", thinking: `{"type":"between_tools"}`, wantBinding: false},
 		} {
 			t.Run(model+"_"+tc.name, func(t *testing.T) {
-				payload := []byte(`{"model":"` + model + `","thinking":` + tc.thinking + `, "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"` + preservedThinkingTestSignature + `"}]},{"role":"user","content":"continue"}]}`)
-				seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, model, payload)
-				hasBinding := ojson.GetBytes(seenBody, "thinking.block_binding").Exists()
-				if hasBinding != tc.wantBinding {
-					t.Fatalf("thinking.block_binding exists = %t, want %t; body=%s", hasBinding, tc.wantBinding, seenBody)
+				doc := claude56SignedThinkingDoc(t, model, tc.thinking)
+				if got := applyClaudePreservedThinkingBindingDoc(doc); got != tc.wantBinding {
+					t.Fatalf("applyClaudePreservedThinkingBindingDoc() = %t, want %t; body=%s", got, tc.wantBinding, doc.String())
+				}
+				if !tc.wantBinding {
+					if got := doc.Get("thinking").Raw; got != tc.thinking {
+						t.Fatalf("thinking = %s, want unchanged %s", got, tc.thinking)
+					}
+					return
+				}
+				if got := doc.Get("thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
+					t.Fatalf("thinking.block_binding.prefix_mismatch_behavior = %q, want drop_block", got)
 				}
 			})
 		}
+	}
+}
+
+func TestClaude56ThinkingNormalizesBeforeBlockBinding(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		t.Run(model, func(t *testing.T) {
+			clientID := t.Name()
+			reg.RegisterClient(clientID, "claude", []*registry.ModelInfo{{
+				ID:   model,
+				Type: "claude",
+				Thinking: &registry.ThinkingSupport{
+					Levels:         []string{"low", "medium", "high", "xhigh", "max"},
+					ZeroAllowed:    false,
+					DynamicAllowed: true,
+				},
+			}})
+			t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+			for _, tc := range []struct {
+				name       string
+				thinking   string
+				wantEffort string
+			}{
+				{name: "enabled", thinking: `{"type":"enabled","budget_tokens":2048}`, wantEffort: "medium"},
+				{name: "disabled", thinking: `{"type":"disabled"}`, wantEffort: "low"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					doc := claude56SignedThinkingDoc(t, model, tc.thinking)
+					body, _ := runClaudeExecutorCapture(t, nil, "", false, model, doc.Bytes())
+					thinking := ojson.GetBytes(body, "thinking")
+					if got := thinking.Get("type").String(); got != "adaptive" {
+						t.Fatalf("thinking.type = %q, want adaptive; body=%s", got, body)
+					}
+					if got := ojson.GetBytes(body, "output_config.effort").String(); got != tc.wantEffort {
+						t.Fatalf("output_config.effort = %q, want %q; body=%s", got, tc.wantEffort, body)
+					}
+					if thinking.Get("budget_tokens").Exists() {
+						t.Fatalf("unexpected thinking.budget_tokens; body=%s", body)
+					}
+					if got := thinking.Get("block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
+						t.Fatalf("thinking.block_binding.prefix_mismatch_behavior = %q, want drop_block; body=%s", got, body)
+					}
+				})
+			}
+		})
 	}
 }

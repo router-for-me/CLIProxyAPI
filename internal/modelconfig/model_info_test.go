@@ -1,6 +1,7 @@
 package modelconfig
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -19,6 +20,30 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 	}
 	if info.UserDefined {
 		t.Fatal("resolved capability snapshot must not be user-defined")
+	}
+}
+
+func TestResolveModelInfoAnthropicQualifiedClaude(t *testing.T) {
+	// Use a known dated variant as well as models that may not be in the catalog yet.
+	for _, id := range []string{"claude-sonnet-5-5-20261001[1m](high)", "claude-opus-5-6", "claude-sonnet-5-6"} {
+		name := "anthropic/" + id
+		got := ResolveModelInfo(name, "claude", nil)
+		want := ResolveModelInfo(id, "claude", nil)
+		if got.ID != name || !reflect.DeepEqual(got.Thinking, want.Thinking) {
+			t.Errorf("resolved %q as %q with thinking %+v, want original ID and %+v", name, got.ID, got.Thinking, want.Thinking)
+		}
+	}
+
+	const name = "anthropic/claude-sonnet-5-5[1m]"
+	configured := &registry.ThinkingSupport{Levels: []string{"high"}}
+	if got := ResolveModelInfo(name, "claude", configured).Thinking; got == nil || !reflect.DeepEqual(got.Levels, configured.Levels) {
+		t.Fatalf("explicit thinking levels lost: %+v", got)
+	}
+	if got := ResolveModelInfo(name, "openai-compatibility", nil); got.Thinking != nil {
+		t.Errorf("unrelated provider inherited Claude thinking: %+v", got.Thinking)
+	}
+	if got := ResolveModelInfo("other/claude-sonnet-5-5[1m]", "claude", nil); got.Thinking != nil {
+		t.Errorf("unrelated namespace inherited Claude thinking: %+v", got.Thinking)
 	}
 }
 
