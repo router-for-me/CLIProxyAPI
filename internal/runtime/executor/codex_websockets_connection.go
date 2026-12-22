@@ -174,6 +174,50 @@ func codexWebsocketTurnTransportError(err error) error {
 	return &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: err}
 }
 
+// codexWebsocketPeerTeardown reports an upstream close that is only a failure when a turn
+// is in flight: close 1000, 1001 or 1012, or a socket timeout such as the read deadline.
+func codexWebsocketPeerTeardown(err error) bool {
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseServiceRestart) {
+		return true
+	}
+	// gorilla/websocket replaces the read deadline error, so os.ErrDeadlineExceeded does not match.
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// classifyCodexWebsocketTeardown maps a peer teardown to the turn loss that the client is
+// told about when a turn is in flight, and to an idle close otherwise.
+func classifyCodexWebsocketTeardown(err error, turnInFlight bool) error {
+	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) || !codexWebsocketPeerTeardown(err) {
+		return err
+	}
+	if turnInFlight {
+		return &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: err}
+	}
+	return &cliproxyexecutor.UpstreamWebsocketIdleCloseError{Cause: err}
+}
+
+// codexWebsocketPeerClose replaces ErrCloseSent, which writes return once the peer's close
+// frame was answered, with that close frame so its code decides how the loss is reported.
+func codexWebsocketPeerClose(sess *codexWebsocketSession, conn *websocket.Conn, err error) error {
+	if !errors.Is(err, websocket.ErrCloseSent) {
+		return err
+	}
+	if peerErr := sess.upstreamDisconnectError(conn); peerErr != nil {
+		return mapCodexWebsocketReadError(peerErr)
+	}
+	return err
+}
+
+// codexWebsocketIdleCloseAsTurnLoss reclassifies an idle close that a new create ran into.
+func codexWebsocketIdleCloseAsTurnLoss(err error) error {
+	var idleErr *cliproxyexecutor.UpstreamWebsocketIdleCloseError
+	if !errors.As(err, &idleErr) {
+		return err
+	}
+	return &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: idleErr.Cause}
+}
+
 // codexWebsocketTurnEventID lets a lost turn's error carry the create's event_id.
 func codexWebsocketTurnEventID(err error, payload []byte) error {
 	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError

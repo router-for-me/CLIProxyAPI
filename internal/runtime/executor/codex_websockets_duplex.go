@@ -865,19 +865,29 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					preserveClassification = failure.preserveClassification
 				default:
 				}
+				errRead = codexWebsocketPeerClose(sess, conn, errRead)
 				if ctx.Err() == nil {
 					var connectionErr error = &codexDuplexConnectionError{cause: errRead}
 					if preserveClassification {
 						// HTTP business failures must retain credential/cooldown policy.
 						connectionErr = errRead
 					}
-					if lost := codexWebsocketTurnTransportError(errRead); !preserveClassification && cliproxyexecutor.IsUpstreamWebsocketTurnError(lost) {
+					var idleErr *cliproxyexecutor.UpstreamWebsocketIdleCloseError
+					idleClose := errors.As(errRead, &idleErr)
+					lost := idleClose || codexWebsocketPeerTeardown(errRead) || cliproxyexecutor.IsUpstreamWebsocketTurnError(codexWebsocketTurnTransportError(errRead))
+					if lost && !preserveClassification {
 						// Stop and join the writer first: after that nothing else is sent
 						// upstream and the outcome of every operation is known.
 						cancel()
 						<-writerDone
 						metadataMu.Lock()
 						idle := !firstResponse && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
+						if idleClose && !idle {
+							// An input raced the idle close, so it is a loss after all.
+							errRead = idleErr.Cause
+							sess.claimIdleClose(conn)
+							idleClose = false
+						}
 						turnErr := &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: errRead, Idle: idle}
 						if firstResponse || responseActive {
 							turnErr.EventID = strings.Clone(ojson.GetBytesNoCopy(current.originalPayload, "event_id").String())
@@ -920,10 +930,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						}
 						known := terminalBusinessRejection && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
 						metadataMu.Unlock()
-						if known {
+						switch {
+						case idleClose:
+							// Nothing was outstanding: connectionErr already ends the downstream socket.
+						case known:
 							// Already forwarded; EOF only ends the finished operation. Drop the loss marker.
 							connectionErr = &codexDuplexConnectionError{cause: errors.Unwrap(errRead)}
-						} else {
+						default:
 							if sess != nil {
 								sess.markTerminalError(conn, turnErr)
 								e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "upstream_disconnected", turnErr)

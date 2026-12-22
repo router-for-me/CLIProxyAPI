@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"math/rand"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -127,6 +129,69 @@ func TestWebsocketCompressionRoundTrip(t *testing.T) {
 					t.Fatalf("frame RSV1 = %v, want %v", got, tc.want)
 				}
 			})
+		}
+	}
+}
+
+func TestClassifyCodexWebsocketTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		teardown bool
+	}{
+		{"close 1000", &websocket.CloseError{Code: websocket.CloseNormalClosure}, true},
+		{"close 1001", &websocket.CloseError{Code: websocket.CloseGoingAway}, true},
+		{"close 1012", &websocket.CloseError{Code: websocket.CloseServiceRestart}, true},
+		{"close 1008", &websocket.CloseError{Code: websocket.ClosePolicyViolation}, false},
+		{"close 1009", &websocket.CloseError{Code: websocket.CloseMessageTooBig}, false},
+		{"other", errors.New("boom"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idle := classifyCodexWebsocketTeardown(tc.err, false)
+			inFlight := classifyCodexWebsocketTeardown(tc.err, true)
+			if !tc.teardown {
+				if idle != tc.err || inFlight != tc.err {
+					t.Fatalf("non-teardown error was reclassified: idle=%v in_flight=%v", idle, inFlight)
+				}
+				return
+			}
+			if !cliproxyexecutor.IsUpstreamWebsocketIdleClose(idle) || cliproxyexecutor.IsUpstreamWebsocketTurnError(idle) {
+				t.Fatalf("idle teardown = %T, want idle close", idle)
+			}
+			if !cliproxyexecutor.IsUpstreamWebsocketTurnError(inFlight) || cliproxyexecutor.IsUpstreamWebsocketIdleClose(inFlight) {
+				t.Fatalf("in-flight teardown = %T, want turn error", inFlight)
+			}
+			if !errors.Is(idle, tc.err) || !errors.Is(inFlight, tc.err) {
+				t.Fatal("classification must keep the cause")
+			}
+		})
+	}
+	// A loss already classified as a turn error keeps its classification.
+	turnErr := codexWebsocketTurnTransportError(&websocket.CloseError{Code: websocket.CloseAbnormalClosure})
+	if got := classifyCodexWebsocketTeardown(turnErr, false); got != turnErr {
+		t.Fatalf("turn error reclassified as %T", got)
+	}
+}
+
+// A follow-up write that fails after the peer's close must keep the peer's close code.
+func TestCodexWebsocketPeerCloseKeepsCloseCode(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		lost bool
+	}{
+		{websocket.CloseNormalClosure, true},
+		{websocket.CloseServiceRestart, true},
+		{websocket.ClosePolicyViolation, false},
+	} {
+		sess, conn := &codexWebsocketSession{}, &websocket.Conn{}
+		sess.resetUpstreamDisconnectError(conn)
+		sess.setUpstreamDisconnectError(conn, &websocket.CloseError{Code: tc.code})
+		got := codexWebsocketPeerClose(sess, conn, websocket.ErrCloseSent)
+		if !websocket.IsCloseError(got, tc.code) {
+			t.Errorf("close %d became %v", tc.code, got)
+		}
+		if lost := codexWebsocketPeerTeardown(got); lost != tc.lost {
+			t.Errorf("close %d lost=%t, want %t", tc.code, lost, tc.lost)
 		}
 	}
 }

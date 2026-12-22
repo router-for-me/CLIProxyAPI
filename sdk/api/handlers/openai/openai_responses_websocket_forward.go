@@ -106,7 +106,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
-		h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+		// An idle upstream teardown ends the socket without being an API error.
+		if errMsg == nil || !cliproxyexecutor.IsUpstreamWebsocketIdleClose(errMsg.Error) {
+			h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+		}
 		if opts.suppressError != nil && opts.suppressError(errMsg) {
 			cancel(errMsg.Error)
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, nil
