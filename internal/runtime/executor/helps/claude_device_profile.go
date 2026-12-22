@@ -313,7 +313,8 @@ func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfil
 	if entrypoint != "cli" && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
 		return false
 	}
-	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) {
+	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
+		floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
 		floor.patch = 321
 	}
 	return plausibleClaudeCLIVersion(candidate.version, floor) &&

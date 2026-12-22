@@ -538,3 +538,31 @@ func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing
 		})
 	}
 }
+
+func TestExplicit351BaselinePreserves321CompatibilityFloor(t *testing.T) {
+	cfg := &config.Config{
+		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			UserAgent: "claude-cli/2.1.351 (external, cli)",
+		},
+	}
+
+	nativeHeaders := http.Header{
+		"User-Agent":     {"claude-cli/2.1.331 (external, cli)"},
+		"X-App":          {"cli"},
+		"Anthropic-Beta": {"claude-code-20250219"},
+	}
+	nativePayload := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"}}`)
+	if det := DetectClaudeCodeRequest(nativeHeaders, nativePayload, false, cfg); !det.Confirmed {
+		t.Fatalf("DetectClaudeCodeRequest(2.1.331 with explicit 2.1.351 baseline) confirmed = false, want true")
+	}
+
+	baseline := defaultClaudeDeviceProfile(cfg)
+	candidate := defaultClaudeDeviceProfile(&config.Config{
+		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			UserAgent: "claude-cli/2.1.331 (external, cli)",
+		},
+	})
+	if !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
+		t.Fatalf("plausibleClaudeDeviceProfileBaseline(2.1.331, 2.1.351) = false, want true")
+	}
+}
