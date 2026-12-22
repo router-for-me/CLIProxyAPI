@@ -1680,6 +1680,7 @@ func (r *ModelRegistry) IsModelQuotaExceededForClient(clientID, modelID string) 
 }
 
 // GetAvailableModels returns all models that have at least one available client
+// in deterministic model ID order.
 // Parameters:
 //   - handlerType: The handler type to filter models for (e.g., "openai", "claude", "gemini")
 //
@@ -2011,19 +2012,49 @@ func (r *ModelRegistry) availableProvidersForRegistrationLocked(registration *Mo
 }
 
 func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.Time) ([]map[string]any, time.Time) {
-	models := make([]map[string]any, 0, len(r.models))
+	type availableModelEntry struct {
+		key  string
+		id   string
+		info *ModelInfo
+	}
+	entries := make([]availableModelEntry, 0, len(r.models))
 	var expiresAt time.Time
 
-	for _, registration := range r.models {
+	for modelID, registration := range r.models {
 		available, registrationExpiresAt := modelRegistrationAvailability(registration, now)
 		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
 			expiresAt = registrationExpiresAt
 		}
-		if !available || registration == nil {
+		if !available || registration == nil || registration.Info == nil {
 			continue
 		}
 
-		model := r.convertModelToMap(registration.Info, handlerType)
+		id := registration.Info.ID
+		if id == "" {
+			id = modelID
+		}
+		entries = append(entries, availableModelEntry{
+			key:  modelID,
+			id:   id,
+			info: registration.Info,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		leftTrim := strings.TrimSpace(entries[i].id)
+		rightTrim := strings.TrimSpace(entries[j].id)
+		if leftTrim != rightTrim {
+			return leftTrim < rightTrim
+		}
+		if entries[i].id != entries[j].id {
+			return entries[i].id < entries[j].id
+		}
+		return entries[i].key < entries[j].key
+	})
+
+	models := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		model := r.convertModelToMap(entry.info, handlerType)
 		if model != nil {
 			models = append(models, model)
 		}
