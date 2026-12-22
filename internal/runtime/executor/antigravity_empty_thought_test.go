@@ -19,14 +19,23 @@ import (
 func TestAntigravityExecuteDropsEmptyThoughtParts(t *testing.T) {
 	signature := strings.Repeat("s", 128)
 	tests := []struct {
-		name  string
-		parts string
-		want  string
+		name          string
+		parts         string
+		partIndex     string
+		want          string
+		wantPartIndex string
 	}{
 		{
 			name:  "googleSearch answer behind empty thoughts",
 			parts: `{"thought":true,"text":""},{"thought":true,"text":""},{"text":"answer"}`,
 			want:  `[{"text":"answer"}]`,
+		},
+		{
+			name:          "explicit grounding part index follows its part",
+			parts:         `{"thought":true,"text":""},{"text":"first"},{"thought":true,"text":""},{"text":"second"}`,
+			partIndex:     "3",
+			want:          `[{"text":"first"},{"text":"second"}]`,
+			wantPartIndex: "1",
 		},
 		{
 			name:  "thoughts with text or a signature are kept",
@@ -36,7 +45,11 @@ func TestAntigravityExecuteDropsEmptyThoughtParts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			body := `{"response":{"candidates":[{"content":{"role":"model","parts":[` + tt.parts + `]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3.1-flash-lite"}}`
+			segment := `{"endIndex":5}`
+			if tt.partIndex != "" {
+				segment = `{"partIndex":` + tt.partIndex + `,"endIndex":5}`
+			}
+			body := `{"response":{"candidates":[{"content":{"role":"model","parts":[` + tt.parts + `]},"finishReason":"STOP","groundingMetadata":{"groundingSupports":[{"segment":` + segment + `,"groundingChunkIndices":[0]}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-3.1-flash-lite"}}`
 			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				if !strings.HasSuffix(r.URL.Path, ":generateContent") {
 					t.Errorf("request path = %q, want :generateContent", r.URL.Path)
@@ -66,6 +79,9 @@ func TestAntigravityExecuteDropsEmptyThoughtParts(t *testing.T) {
 			}
 			if got := ojson.GetBytes(resp.Payload, "candidates.0.content.parts").Raw; got != tt.want {
 				t.Fatalf("parts = %s, want %s", got, tt.want)
+			}
+			if got := ojson.GetBytes(resp.Payload, "candidates.0.groundingMetadata.groundingSupports.0.segment.partIndex").Raw; got != tt.wantPartIndex {
+				t.Fatalf("partIndex = %q, want %q", got, tt.wantPartIndex)
 			}
 		})
 	}

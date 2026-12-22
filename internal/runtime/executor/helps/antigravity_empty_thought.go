@@ -1,41 +1,58 @@
 package helps
 
 import (
-	"bytes"
 	"strconv"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-// StripAntigravityEmptyThoughtParts removes thought parts that carry neither text nor a
-// signature from a non-streaming response. Upstream can place them before the answer, for
-// example with googleSearch, and clients that read the first part then see an empty reply.
-// Stream aggregation already drops the same parts. Any part with other fields is kept.
-func StripAntigravityEmptyThoughtParts(payload []byte) []byte {
-	if !bytes.Contains(payload, []byte(`"thought"`)) || !ojson.ValidBytes(payload) {
-		return payload
+// StripAntigravityEmptyThoughtPartsDoc removes thought parts that carry neither text nor a
+// signature from a non-streaming response, in place on doc, and reports whether it changed.
+// Upstream can place them before the answer, for example with googleSearch, and clients that
+// read the first part then see an empty reply. Stream aggregation already drops the same
+// parts. Any part with other fields is kept.
+func StripAntigravityEmptyThoughtPartsDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
 	}
-	root := util.ParseGJSONBytesNoCopy(payload)
-	var paths []string
+	var deletePaths []string
+	partIndexes := map[string]int64{}
 	for _, prefix := range []string{"response.candidates", "candidates"} {
-		for i, candidate := range root.Get(prefix).Array() {
+		for i, candidate := range doc.Get(prefix).Array() {
+			candidatePath := prefix + "." + strconv.Itoa(i)
+			var removed []int64
 			for j, part := range candidate.Get("content.parts").Array() {
 				if isEmptyAntigravityThoughtPart(part) {
-					paths = append(paths, prefix+"."+strconv.Itoa(i)+".content.parts."+strconv.Itoa(j))
+					removed = append(removed, int64(j))
+					deletePaths = append(deletePaths, candidatePath+".content.parts."+strconv.Itoa(j))
+				}
+			}
+			if len(removed) == 0 {
+				continue
+			}
+			// Keep explicit grounding references on the part they named before the removal.
+			for j, support := range candidate.Get("groundingMetadata.groundingSupports").Array() {
+				partIndex := support.Get("segment.partIndex").Int()
+				var shift int64
+				for _, index := range removed {
+					if index < partIndex {
+						shift++
+					}
+				}
+				if shift > 0 {
+					partIndexes[candidatePath+".groundingMetadata.groundingSupports."+strconv.Itoa(j)+".segment.partIndex"] = partIndex - shift
 				}
 			}
 		}
 	}
-	if len(paths) == 0 {
-		return payload
-	}
-	doc := ojson.NewDoc(payload)
 	// Delete from the end so earlier part indexes stay valid.
-	for i := len(paths) - 1; i >= 0; i-- {
-		_ = doc.Delete(paths[i])
+	for i := len(deletePaths) - 1; i >= 0; i-- {
+		_ = doc.Delete(deletePaths[i])
 	}
-	return doc.Bytes()
+	for path, partIndex := range partIndexes {
+		_ = doc.Set(path, partIndex)
+	}
+	return len(deletePaths) > 0
 }
 
 func isEmptyAntigravityThoughtPart(part ojson.Result) bool {
