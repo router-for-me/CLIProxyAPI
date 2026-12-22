@@ -802,6 +802,7 @@ unaryLegLoop:
 		}
 		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
 	}
+	bodyBytes = helps.StripAntigravityEmptyThoughtParts(bodyBytes)
 	bodyBytes = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, bodyBytes)
 	var param any
 	converted := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bodyBytes, &param)
