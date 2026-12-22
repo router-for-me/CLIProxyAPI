@@ -56,6 +56,8 @@ var binaryMethods = map[wire.Key]binaryMethod{
 	{Direction: 1, ID: 48}: {newBinaryRecord[pluginapi.CommandLineExecutionRequest], newBinaryRecord[pluginapi.CommandLineExecutionResponse]},               // command_line.execute
 	{Direction: 1, ID: 49}: {newBinaryRecord[pluginapi.ManagementRegistrationRequest], newBinaryRecord[rpcManagementRegistrationResponse]},                  // management.register
 	{Direction: 1, ID: 50}: {newBinaryRecord[rpcManagementRequest], newBinaryRecord[pluginapi.ManagementResponse]},                                          // management.handle
+	{Direction: 1, ID: 55}: {newBinaryRecord[pluginapi.DataPlaneRegistrationRequest], newBinaryRecord[rpcDataPlaneRegistrationResponse]},                    // data_plane.register
+	{Direction: 1, ID: 56}: {newBinaryRecord[rpcDataPlaneRequest], newBinaryRecord[pluginapi.DataPlaneResponse]},                                            // data_plane.handle
 	{Direction: 1, ID: 51}: {newBinaryRecord[rpcEmptyResponse], newBinaryRecord[rpcIdentifierResponse]},                                                     // quota.identifier
 	{Direction: 1, ID: 52}: {newBinaryRecord[pluginapi.QuotaDescribeRequest], newBinaryRecord[pluginapi.QuotaDescribeResponse]},                             // quota.describe
 	{Direction: 1, ID: 53}: {newBinaryRecord[rpcQuotaFetchRequest], newBinaryRecord[pluginapi.QuotaFetchResponse]},                                          // quota.fetch
@@ -153,6 +155,13 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("encrypted_content", &x.EncryptedContent)
 		visit("item_id", &x.ItemID)
 		visit("response_id", &x.ResponseID)
+	case *pluginapi.DataPlaneRegistrationRequest:
+		visit("Plugin", &x.Plugin)
+		visit("BasePath", &x.BasePath)
+	case *pluginapi.DataPlaneResponse:
+		visit("StatusCode", &x.StatusCode)
+		visit("Headers", &x.Headers)
+		visit("Body", &x.Body)
 	case *pluginapi.ExecutorHTTPResponse:
 		visit("StatusCode", &x.StatusCode)
 		visit("Headers", &x.Headers)
@@ -246,10 +255,6 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("Plugin", &x.Plugin)
 		visit("BasePath", &x.BasePath)
 		visit("ResourceBasePath", &x.ResourceBasePath)
-	case *pluginapi.ManagementResponse:
-		visit("StatusCode", &x.StatusCode)
-		visit("Headers", &x.Headers)
-		visit("Body", &x.Body)
 	case *pluginapi.ModelRegistrationRequest:
 		visit("Plugin", &x.Plugin)
 		visit("multi_provider_models", &x.MultiProviderModels)
@@ -514,6 +519,15 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("summary", &x.Summary)
 		visit("caller_scope", &x.CallerScope)
 		visit("metadata", &x.Metadata)
+		visit("host_callback_id", &x.HostCallbackID)
+	case *rpcDataPlaneRegistrationResponse:
+		visit("routes", &x.Routes)
+	case *rpcDataPlaneRequest:
+		visit("Method", &x.Method)
+		visit("Path", &x.Path)
+		visit("Headers", &x.Headers)
+		visit("Query", &x.Query)
+		visit("Body", &x.Body)
 		visit("host_callback_id", &x.HostCallbackID)
 	case *rpcEmptyResponse:
 	case *rpcExecutorHTTPRequest:
