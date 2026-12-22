@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
@@ -370,6 +371,9 @@ func dataPlaneRouteKey(method, path string) string {
 
 // dataPlaneHopByHopHeaders lists connection-specific headers that must never be
 // forwarded from a plugin response.
+// dataPlaneHopByHopHeaders lists the headers a plugin response never forwards: the RFC 7230
+// hop-by-hop headers and security-sensitive ones. Set-Cookie is excluded because it would be
+// planted on the gateway's origin.
 var dataPlaneHopByHopHeaders = map[string]struct{}{
 	"Connection":          {},
 	"Keep-Alive":          {},
@@ -379,6 +383,7 @@ var dataPlaneHopByHopHeaders = map[string]struct{}{
 	"Trailer":             {},
 	"Transfer-Encoding":   {},
 	"Upgrade":             {},
+	"Set-Cookie":          {},
 }
 
 // ServeDataPlaneHTTP dispatches a public plugin data-plane request to the
@@ -531,6 +536,11 @@ func writeDataPlaneResponseHeaders(dst, src http.Header) {
 			continue
 		}
 		if _, connectionSpecific := connectionHeaders[canonical]; connectionSpecific {
+			continue
+		}
+		// The host owns its CORS headers and trace id: they are already on the response, and a
+		// second value (two origins, for example) makes browsers reject it.
+		if handlers.IsCPAReservedResponseHeader(canonical) {
 			continue
 		}
 		for _, value := range values {
