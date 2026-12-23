@@ -314,7 +314,7 @@ func prepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc *ojson.Doc, mod
 			switch strings.TrimSpace(item.Get("type").String()) {
 			case "compaction_trigger", "configuration_update":
 				continue
-			case "additional_tools":
+			case "additional_tools", "reasoning_deadline", "clock_call", "clock_call_output":
 				if !keepToolDeclarations {
 					continue
 				}

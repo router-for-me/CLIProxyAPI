@@ -1272,6 +1272,88 @@ type HostModelStreamCloseRequest struct {
 	StreamID string `json:"stream_id"`
 }
 
+// HostModelCatalogRequest asks the host for the currently published model catalog.
+type HostModelCatalogRequest struct {
+	// Model optionally filters the returned catalog to one model ID (exact match after trimming).
+	Model string `json:"model,omitempty"`
+	// Provider optionally filters the returned catalog to models available for one provider key.
+	Provider string `json:"provider,omitempty"`
+}
+
+// HostModelCatalogResponse returns the currently published model definitions and metadata.
+type HostModelCatalogResponse struct {
+	// Models lists the currently published models in deterministic ID order.
+	Models []HostModelCatalogEntry `json:"models"`
+}
+
+// HostModelCatalogThinking describes reasoning/thinking controls for a published model.
+type HostModelCatalogThinking struct {
+	// Min is the minimum accepted reasoning budget.
+	Min int `json:"min,omitempty"`
+	// Max is the maximum accepted reasoning budget.
+	Max int `json:"max,omitempty"`
+	// ZeroAllowed reports whether disabling reasoning is supported.
+	ZeroAllowed bool `json:"zero_allowed,omitempty"`
+	// DynamicAllowed reports whether automatic reasoning budget selection is supported.
+	DynamicAllowed bool `json:"dynamic_allowed,omitempty"`
+	// DisableType is the provider-specific thinking disable mode when non-default.
+	DisableType string `json:"disable_type,omitempty"`
+	// Levels lists supported named reasoning levels.
+	Levels []string `json:"levels,omitempty"`
+	// Modes lists supported client work modes when available.
+	Modes []string `json:"modes,omitempty"`
+}
+
+// HostModelCatalogEntry describes one published model from the active model catalog.
+type HostModelCatalogEntry struct {
+	// ID is the published model identifier exposed on /v1/models.
+	ID string `json:"id"`
+	// Object is the API object type, typically "model".
+	Object string `json:"object"`
+	// Created is the Unix timestamp when the model metadata was created.
+	Created int64 `json:"created,omitempty"`
+	// OwnedBy identifies the model owner or organization.
+	OwnedBy string `json:"owned_by,omitempty"`
+	// Type classifies the model capability family (e.g., "claude", "gemini", "openai").
+	Type string `json:"type,omitempty"`
+	// DisplayName is the user-facing model display name.
+	DisplayName string `json:"display_name,omitempty"`
+	// Name is the provider-native model name when present.
+	Name string `json:"name,omitempty"`
+	// Version identifies the model revision when available.
+	Version string `json:"version,omitempty"`
+	// Description is a short user-facing model summary.
+	Description string `json:"description,omitempty"`
+	// InputTokenLimit is the maximum accepted input token count.
+	InputTokenLimit int64 `json:"input_token_limit,omitempty"`
+	// OutputTokenLimit is the maximum generated output token count.
+	OutputTokenLimit int64 `json:"output_token_limit,omitempty"`
+	// SupportedGenerationMethods lists supported generation method names.
+	SupportedGenerationMethods []string `json:"supported_generation_methods,omitempty"`
+	// ContextLength is the maximum combined context length.
+	ContextLength int64 `json:"context_length,omitempty"`
+	// MaxContextLength is an explicit per-model context window override when configured.
+	MaxContextLength int64 `json:"max_context_length,omitempty"`
+	// MaxCompletionTokens is the maximum completion token count.
+	MaxCompletionTokens int64 `json:"max_completion_tokens,omitempty"`
+	// SupportedParameters lists request parameters supported by the model.
+	SupportedParameters []string `json:"supported_parameters,omitempty"`
+	// SupportedInputModalities lists accepted input modality names.
+	SupportedInputModalities []string `json:"supported_input_modalities,omitempty"`
+	// SupportedOutputModalities lists produced output modality names.
+	SupportedOutputModalities []string `json:"supported_output_modalities,omitempty"`
+	// SupportsWebSearch reports whether native web search is supported for this model.
+	SupportsWebSearch bool `json:"supports_web_search,omitempty"`
+	// SupportsDecisions reports whether the model accepts openai-decisions requests.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
+	// Thinking describes optional reasoning/thinking controls for this model.
+	Thinking *HostModelCatalogThinking `json:"thinking,omitempty"`
+	// UserDefined reports whether the model came from user configuration.
+	UserDefined bool `json:"user_defined,omitempty"`
+	// Providers lists the provider keys currently serving this model in availability order.
+	Providers []string `json:"providers,omitempty"`
+}
+
 type HostRecentRequestEntry struct {
 	// Time is the recent request bucket label.
 	Time string `json:"time"`
@@ -1305,7 +1387,7 @@ type HostAuthFileEntry struct {
 	Unavailable bool `json:"unavailable,omitempty"`
 	// RuntimeOnly reports whether the credential has no backing auth file.
 	RuntimeOnly bool `json:"runtime_only,omitempty"`
-	// Source reports whether the credential came from file or memory.
+	// Source reports whether the credential came from file, config, or memory.
 	Source string `json:"source,omitempty"`
 	// Path is the backing auth file path when available.
 	Path string `json:"path,omitempty"`
@@ -1329,6 +1411,8 @@ type HostAuthFileEntry struct {
 	AccountType string `json:"account_type,omitempty"`
 	// Account is the credential account identifier when available.
 	Account string `json:"account,omitempty"`
+	// AccountID is the optional operator-configured logical account identifier for configured API keys.
+	AccountID string `json:"account_id,omitempty"`
 	// Priority is the credential routing priority when available.
 	Priority int `json:"priority,omitempty"`
 	// Note is the credential note when available.
@@ -2013,6 +2097,7 @@ type WebSocketResponseEvent struct {
 	AuthID         string
 	AuthLabel      string
 	AuthType       string
+	AccountID      string
 	EventType      string
 	Payload        []byte
 	Metadata       map[string]any
@@ -2243,6 +2328,8 @@ type UsageRecord struct {
 	AuthID string
 	// AuthIndex identifies the credential index when applicable.
 	AuthIndex string
+	// AccountID identifies the optional operator-configured logical account for configured API keys.
+	AccountID string
 	// AuthType identifies the credential type.
 	AuthType string
 	// Source identifies the request source or integration.

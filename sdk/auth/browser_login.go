@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
@@ -77,7 +78,8 @@ func BeginBrowserLogin(ctx context.Context, cfg *config.Config, provider, state 
 		setPKCE(pkce.CodeVerifier, pkce.CodeChallenge)
 		redirect := AntigravityDefaultCallbackURI()
 		data["redirect_uri"] = redirect
-		login.URL = BuildAntigravityAuthURLWithPKCE(state, redirect, pkce.CodeChallenge)
+		data[antigravity.OAuthClientMetadataKey] = antigravity.OAuthClientUnified
+		login.URL = BuildAntigravityUnifiedAuthURLWithPKCE(state, redirect, pkce.CodeChallenge)
 	case "xai":
 		pkce, err := codex.GeneratePKCECodes()
 		if err != nil {
@@ -161,6 +163,9 @@ func CompleteBrowserLogin(ctx context.Context, cfg *config.Config, session, stat
 	case "antigravity":
 		isolated, cleanup := AntigravityOAuthClient(client)
 		defer cleanup()
+		if strings.EqualFold(grantString(data, antigravity.OAuthClientMetadataKey), antigravity.OAuthClientUnified) {
+			return CompleteAntigravityUnifiedOAuthWithPKCE(ctx, code, redirect, verifier, isolated)
+		}
 		return CompleteAntigravityOAuthWithPKCE(ctx, code, redirect, verifier, isolated)
 	case "xai":
 		if redirect == "" {

@@ -95,17 +95,6 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td>kedaya.ai 是一家稳定高效的 AI 模型 API 中转服务商，覆盖 Claude、GPT、Gemini、Grok、Antigravity、DeepSeek 等主流模型，兼容 OpenAI（含 Responses）、Anthropic、Gemini 原生协议，可无缝接入 CLIProxyAPI、Claude Code、Codex、Gemini CLI、Grok CLI 等客户端。OpenAI及Grok模型价格最低可达官方0.01折！专属入口：<a href="https://kedaya.ai/register?aff=824X8RAHCYXM">https://kedaya.ai/register?aff=824X8RAHCYXM</a></td>
 </tr>
 <tr>
-  <td width="180"><a href="https://apipdx.com"><img src="./assets/paidaxing.gif" alt="派大星" width="150"></a></td>
-  <td>
-    🎁 <b>【注册即送 5 额度！】优惠码 <code>CLIPROXYAPI</code>，填了就到账，不用提工单！</b><br>
-    🚀 <b>一站式 AI 中转站：</b>Claude、GPT、Gemini、DeepSeek、KIMI、GLM 等主流模型全聚合，一个 Key 走遍全家桶。<br>
-    💰 <b>便宜：</b>GPT 低至 <b>0.06 折</b>，DeepSeek、KIMI、GLM 低至 <b>4 折</b>，量大更省，日常高频调用也不心疼。<br>
-    🛡️ <b>稳定：</b>高可用线路长时在线，兼容 Claude Code、Codex 等常用客户端，关键时候不掉链子。<br><br>
-    👉 派大星贵宾入口：<a href="https://apipdx.com">https://apipdx.com</a><br>
-    💬 优惠码：<code>CLIPROXYAPI</code>（注册时填写，直接送 5 额度）
-  </td>
-</tr>
-<tr>
 <td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
 <td><strong>10dian-API</strong><br>“用一把钥匙，召唤全世界的 AI～”<br>10dian-API 提供全品类主流 AI 模型与协议的 API 聚合接入，兼容常见客户端，个人开发者、AI 热爱者和团队用户均可低门槛使用。价格透明、低价不复杂；模型真实、倍率透明、不偷换模型；高并发稳定接入，并支持主流 AI 订阅代充。全品类一站式，支持多种充值方式，个人与团队同权，高并发接入门槛更低。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">点击注册</a></td>
 </tr>
@@ -128,6 +117,10 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和图片、语音、视频最新多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，并提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 注册即享 5 折 DeepSeek V4.1 Flash 1214 最新版，首次充值最高还可享 25 美元奖励。</td>
+</tr>
+<tr>
+<td width="180"><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
+<td><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh">XiuAI</a> 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。</td>
 </tr>
 </tbody>
 </table>
@@ -333,6 +326,10 @@ Claude Code 状态栏，按当前 CPA 实例展示 Codex / Grok / Antigravity / 
 ### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
 
 面向 [OpenCode](https://opencode.ai) 的模型自动发现插件（`opencode-models-discovery`），从 CLIProxyAPI 的 `/v1/models` 接口动态发现并注入模型，无需在 `opencode.json` 中手动维护静态 `models` 与 `variants` 配置。内置 `modelInfoFormat: "cliproxyapi"`，结合 `models.dev` 基础能力元数据与 CLIProxyAPI 的 `/v1/models?client_version=...` 目录，自动叠加模型上下文/输出上限及 `supported_reasoning_levels` 推理强度档位。
+
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+基于 CLIProxyAPI 原生接口的轻量级一站式管理台，适合个人使用、朋友合用以及小团队和课题组协作。可在 Linux 上全新部署或接入同机已有实例，支持多号池管理、按池授权、Codex OAuth 账号接入、API Key 发放与限额、用量统计。集成 Key Billing 和 Usage Keeper，托管模式下可按额度自动启停 Codex 账号并执行定时维护。模型请求始终沿用原有网关。
 
 > [!NOTE]  
 > 如果你开发了基于 CLIProxyAPI 的项目，请提交一个 PR（拉取请求）将其添加到此列表中。

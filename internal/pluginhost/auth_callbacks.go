@@ -765,16 +765,21 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 	}
 	auth.EnsureIndex()
 	runtimeOnly := isRuntimeOnlyAuth(auth)
+	configBacked := auth.AuthSourceKind() == coreauth.AuthSourceConfig
 	if runtimeOnly && (auth.Disabled || auth.Status == coreauth.StatusDisabled) {
 		return nil
 	}
 	path := strings.TrimSpace(authAttribute(auth, "path"))
-	if path == "" && !runtimeOnly {
+	if path == "" && !runtimeOnly && !configBacked {
 		return nil
 	}
 	name := strings.TrimSpace(auth.FileName)
 	if name == "" {
 		name = auth.ID
+	}
+	source := coreauth.AuthSourceMemory
+	if !runtimeOnly && configBacked && path == "" {
+		source = coreauth.AuthSourceConfig
 	}
 	entry := &pluginapi.HostAuthFileEntry{
 		ID:             auth.ID,
@@ -787,8 +792,8 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 		StatusMessage:  auth.StatusMessage,
 		Disabled:       auth.Disabled,
 		Unavailable:    auth.Unavailable,
-		RuntimeOnly:    runtimeOnly,
-		Source:         "memory",
+		RuntimeOnly:    runtimeOnly || (configBacked && path == ""),
+		Source:         source,
 		Success:        auth.Success,
 		Failed:         auth.Failed,
 		RecentRequests: hostRecentRequests(auth),
@@ -804,6 +809,9 @@ func (h *Host) buildHostAuthFileEntry(auth *coreauth.Auth) *pluginapi.HostAuthFi
 		if accountType != "api_key" {
 			entry.Account = account
 		}
+	}
+	if accountID := auth.ConfiguredAccountID(); accountID != "" {
+		entry.AccountID = accountID
 	}
 	if !auth.CreatedAt.IsZero() {
 		entry.CreatedAt = auth.CreatedAt

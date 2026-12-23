@@ -995,7 +995,7 @@ const ProtobufCEnumDescriptor cpa__plugin_method__descriptor =
   cpa__plugin_method__value_ranges,
   NULL,NULL,NULL,NULL   /* reserved[1234] */
 };
-static const ProtobufCEnumValue cpa__host_method__enum_values_by_number[23] =
+static const ProtobufCEnumValue cpa__host_method__enum_values_by_number[24] =
 {
   { "H_INVALID", "CPA__HOST_METHOD__H_INVALID", 0 },
   { "H_HTTP_DO", "CPA__HOST_METHOD__H_HTTP_DO", 1 },
@@ -1020,11 +1020,12 @@ static const ProtobufCEnumValue cpa__host_method__enum_values_by_number[23] =
   { "H_CONTEXT_DONE", "CPA__HOST_METHOD__H_CONTEXT_DONE", 20 },
   { "H_CONTEXT_WAIT", "CPA__HOST_METHOD__H_CONTEXT_WAIT", 21 },
   { "H_ROUTING_RESET_COOLDOWN", "CPA__HOST_METHOD__H_ROUTING_RESET_COOLDOWN", 22 },
+  { "H_MODEL_CATALOG", "CPA__HOST_METHOD__H_MODEL_CATALOG", 23 },
 };
 static const ProtobufCIntRange cpa__host_method__value_ranges[] = {
-{0, 0},{0, 23}
+{0, 0},{0, 24}
 };
-static const ProtobufCEnumValueIndex cpa__host_method__enum_values_by_name[23] =
+static const ProtobufCEnumValueIndex cpa__host_method__enum_values_by_name[24] =
 {
   { "H_AFFINITY_LOOKUP", 19 },
   { "H_AUTH_GET", 15 },
@@ -1042,6 +1043,7 @@ static const ProtobufCEnumValueIndex cpa__host_method__enum_values_by_name[23] =
   { "H_HTTP_STREAM_READ", 5 },
   { "H_INVALID", 0 },
   { "H_LOG", 13 },
+  { "H_MODEL_CATALOG", 23 },
   { "H_MODEL_EXECUTE", 7 },
   { "H_MODEL_EXECUTE_STREAM", 8 },
   { "H_MODEL_STREAM_CLOSE", 10 },
@@ -1057,9 +1059,9 @@ const ProtobufCEnumDescriptor cpa__host_method__descriptor =
   "HostMethod",
   "Cpa__HostMethod",
   "cpa",
-  23,
+  24,
   cpa__host_method__enum_values_by_number,
-  23,
+  24,
   cpa__host_method__enum_values_by_name,
   1,
   cpa__host_method__value_ranges,

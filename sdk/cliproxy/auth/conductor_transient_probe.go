@@ -61,11 +61,12 @@ func (m *Manager) presentTransientProbeCandidate(req *pluginapi.SchedulerPickReq
 		return
 	}
 	auth := candidates[0]
-	if auth == nil || auth.Provider != "codex" || auth.Status != StatusError || !isTransientCooldownStatus(statusCodeFromResult(auth.LastError)) {
+	if auth == nil || auth.Provider != "codex" || auth.Status != StatusError {
 		return
 	}
 	state := existingModelState(auth, m.selectionModelForAuth(auth, model))
-	if state == nil || state.transientProbeDelay == 0 || state.NextRetryAfter.After(time.Now()) {
+	if state == nil || state.transientProbeDelay == 0 || state.NextRetryAfter.After(time.Now()) ||
+		!isTransientCooldownStatus(statusCodeFromResult(state.LastError)) {
 		return
 	}
 	m.mu.RLock()

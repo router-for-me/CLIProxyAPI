@@ -20,6 +20,9 @@ func TestWithoutWebsocketTransport_DetachesTrackersSafelyWithoutOuterMutation(t 
 	outer = WithWebsocketInput(outer, inputCh)
 	outer = WithLocalWebsocketTurnTracker(outer)
 	MarkLocalWebsocketTurn(outer)
+	outer = WithDuplexWebsocketTerminalErrorTracker(outer)
+	RecordDuplexWebsocketDataChunk(outer, false)
+	RecordDuplexWebsocketDataChunk(outer, true)
 	outer = WithUpstreamAttemptTracker(outer)
 	MarkUpstreamAttempt(outer)
 	SetUpstreamAttemptModel(outer, "outer-model")
@@ -40,6 +43,9 @@ func TestWithoutWebsocketTransport_DetachesTrackersSafelyWithoutOuterMutation(t 
 	if LocalWebsocketTurnExecuted(detached) {
 		t.Fatal("LocalWebsocketTurnExecuted(detached) = true, want false")
 	}
+	if IsDuplexWebsocketTerminalErrorChunk(detached, 2) {
+		t.Fatal("IsDuplexWebsocketTerminalErrorChunk(detached, 2) = true, want false")
+	}
 	if UpstreamAttempted(detached) {
 		t.Fatal("UpstreamAttempted(detached) = true, want false")
 	}
@@ -51,6 +57,8 @@ func TestWithoutWebsocketTransport_DetachesTrackersSafelyWithoutOuterMutation(t 
 	SetUpstreamAttemptModel(detached, "nested-model")
 	MarkUpstreamAttempt(detached)
 	ResetLocalWebsocketTurn(detached)
+	RecordDuplexWebsocketDataChunk(detached, true)
+	ResetDuplexWebsocketTerminalErrorTracker(detached)
 	NotifyContinuityWaitStart(detached)
 	NotifyContinuityWaitEnd(detached)
 
@@ -62,6 +70,12 @@ func TestWithoutWebsocketTransport_DetachesTrackersSafelyWithoutOuterMutation(t 
 	}
 	if !LocalWebsocketTurnExecuted(outer) {
 		t.Fatal("outer LocalWebsocketTurnExecuted was cleared by detached ResetLocalWebsocketTurn")
+	}
+	if IsDuplexWebsocketTerminalErrorChunk(outer, 1) {
+		t.Fatal("outer chunk 1 unexpectedly marked as paired terminal error")
+	}
+	if !IsDuplexWebsocketTerminalErrorChunk(outer, 2) {
+		t.Fatal("outer chunk 2 paired terminal error was cleared by detached ResetDuplexWebsocketTerminalErrorTracker")
 	}
 	if observer.starts != 0 || observer.ends != 0 {
 		t.Fatalf("outer continuity observer mutated via detached context: starts=%d ends=%d", observer.starts, observer.ends)

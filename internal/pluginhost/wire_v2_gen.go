@@ -82,6 +82,7 @@ var binaryMethods = map[wire.Key]binaryMethod{
 	{Direction: 2, ID: 20}: {newBinaryRecord[pluginapi.HostContextDoneRequest], newBinaryRecord[pluginapi.HostContextDoneResponse]},                         // host.context.done
 	{Direction: 2, ID: 21}: {newBinaryRecord[pluginapi.HostContextWaitRequest], newBinaryRecord[pluginapi.HostContextWaitResponse]},                         // host.context.wait
 	{Direction: 2, ID: 22}: {newBinaryRecord[pluginapi.HostRoutingResetCooldownRequest], newBinaryRecord[pluginapi.HostRoutingResetCooldownResponse]},       // host.routing.reset_cooldown
+	{Direction: 2, ID: 23}: {newBinaryRecord[pluginapi.HostModelCatalogRequest], newBinaryRecord[pluginapi.HostModelCatalogResponse]},                       // host.model.catalog
 }
 
 func binaryFields(value any, visit func(string, any)) bool {
@@ -215,6 +216,11 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("timed_out", &x.TimedOut)
 		visit("reason", &x.Reason)
 		visit("error", &x.Error)
+	case *pluginapi.HostModelCatalogRequest:
+		visit("model", &x.Model)
+		visit("provider", &x.Provider)
+	case *pluginapi.HostModelCatalogResponse:
+		visit("models", &x.Models)
 	case *pluginapi.HostModelExecutionResponse:
 		visit("status_code", &x.StatusCode)
 		visit("headers", &x.Headers)
@@ -417,6 +423,7 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("ParentSessionID", &x.ParentSessionID)
 		visit("AuthID", &x.AuthID)
 		visit("AuthIndex", &x.AuthIndex)
+		visit("AccountID", &x.AccountID)
 		visit("AuthType", &x.AuthType)
 		visit("Source", &x.Source)
 		visit("ReasoningEffort", &x.ReasoningEffort)
@@ -750,6 +757,7 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("AuthID", &x.AuthID)
 		visit("AuthLabel", &x.AuthLabel)
 		visit("AuthType", &x.AuthType)
+		visit("AccountID", &x.AccountID)
 		visit("EventType", &x.EventType)
 		visit("Payload", &x.Payload)
 		visit("Metadata", &x.Metadata)

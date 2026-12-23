@@ -194,6 +194,8 @@ func (s *continuitySession) setLastStreamContext(providers []string, model strin
 	s.streamProviderMu.Lock()
 	s.lastStreamProviders = append([]string(nil), providers...)
 	s.lastStreamModel = model
+	// The pre-output quota gate needs routing metadata, not the replay body.
+	opts.OriginalRequest = nil
 	s.lastStreamOpts = opts
 	s.streamProviderMu.Unlock()
 }

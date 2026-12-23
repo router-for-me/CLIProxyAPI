@@ -1818,15 +1818,18 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 }
 
 func pluginExecutorTokenCount(format sdktranslator.Format, payload []byte) (int64, bool) {
-	for _, path := range []string{"choices", "content", "candidates", "output", "response.output"} {
+	for _, path := range []string{"choices", "content", "candidates", "output", "response.output", "steps", "interaction"} {
 		if ojson.GetBytesNoCopy(payload, path).Exists() {
 			return 0, false
 		}
 	}
 	// response.usage.input_tokens is the native Codex count shape.
 	paths := []string{"usage.prompt_tokens", "input_tokens", "response.usage.input_tokens", "totalTokens", "total_tokens"}
-	if format == sdktranslator.FormatGemini {
+	switch format {
+	case sdktranslator.FormatGemini:
 		paths = []string{"totalTokens", "usageMetadata.promptTokenCount", "input_tokens", "total_tokens"}
+	case sdktranslator.FormatInteractions:
+		paths = []string{"totalTokens", "usageMetadata.promptTokenCount", "total_input_tokens", "usage.total_input_tokens", "input_tokens", "usage.input_tokens", "total_tokens", "usage.total_tokens"}
 	}
 	for _, path := range paths {
 		value := ojson.GetBytesNoCopy(payload, path)
@@ -1932,7 +1935,12 @@ func authAttributes(auth *coreauth.Auth) map[string]string {
 	if auth == nil {
 		return nil
 	}
-	return cloneStringMap(auth.Attributes)
+	attrs := cloneStringMap(auth.Attributes)
+	delete(attrs, coreauth.AttributeConfiguredAccountID)
+	if len(attrs) == 0 {
+		return nil
+	}
+	return attrs
 }
 
 func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]any {

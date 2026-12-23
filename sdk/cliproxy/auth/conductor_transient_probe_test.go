@@ -3,8 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -89,6 +91,18 @@ func TestSingleCodexTransientProbeAdmissionAndBackoff(t *testing.T) {
 	expire()
 	if err := m.claimTransientProbe(winner, credential, model, cliproxyexecutor.Options{}); err != nil {
 		t.Fatalf("the same request could not claim a later probe: %v", err)
+	}
+	for _, transportErr := range []error{io.EOF, syscall.ECONNRESET} {
+		m.MarkResult(winner, Result{
+			AuthID: credential.ID, Provider: "codex", Model: model,
+			ExecutionSeq: m.NextExecutionSeq(), Error: resultErrorFromError(transportErr),
+		})
+		if state.transientProbeDelay != 20*time.Second || state.transientProbeOwner != nil {
+			t.Fatalf("transport failure %v changed the delay or retained ownership", transportErr)
+		}
+		if err := m.claimTransientProbe(winner, credential, model, cliproxyexecutor.Options{}); err != nil {
+			t.Fatalf("retry after %v could not claim another probe: %v", transportErr, err)
+		}
 	}
 	inFlightScopeFromContext(winner).end()
 	expire()
@@ -243,5 +257,71 @@ func TestSingleCodexTransientProbeHonorsCoolingReload(t *testing.T) {
 		if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
 			t.Fatalf("probe gate still enabled after disabling cooling: %v", err)
 		}
+	}
+}
+
+func TestSingleCodexTransientProbeUsesRequestedModelFailure(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	credential := &Auth{ID: "codex", Provider: "codex", Status: StatusActive}
+	m.auths[credential.ID] = credential
+	scope := m.beginInFlight("")
+	defer scope.end()
+	ctx := contextWithInFlightScope(context.Background(), scope)
+	const model = "gpt-6.2"
+	m.MarkResult(ctx, Result{
+		AuthID: credential.ID, Provider: "codex", Model: model, ExecutionSeq: m.NextExecutionSeq(),
+		Error: &Error{HTTPStatus: http.StatusBadGateway, Message: "Bad Gateway"},
+	})
+	m.MarkResult(ctx, Result{
+		AuthID: credential.ID, Provider: "codex", Model: "other", ExecutionSeq: m.NextExecutionSeq(),
+		Error: &Error{HTTPStatus: http.StatusNotFound, Message: "model not found"},
+	})
+	state := existingModelState(credential, model)
+	if state.transientProbeDelay != transientProbeInitialDelay || statusCodeFromResult(credential.LastError) != http.StatusNotFound {
+		t.Fatal("test setup did not leave the armed probe with an unrelated credential summary")
+	}
+	state.NextRetryAfter = time.Now().Add(-time.Second)
+	candidates := []*Auth{credential}
+	request := pluginapi.SchedulerPickRequest{Candidates: schedulerAuthCandidates(candidates)}
+	m.presentTransientProbeCandidate(&request, candidates, model)
+	if got := request.Candidates[0].Status; got != string(StatusActive) {
+		t.Fatalf("armed candidate sent to plugin as %q", got)
+	}
+	request = pluginapi.SchedulerPickRequest{Candidates: schedulerAuthCandidates(candidates)}
+	m.presentTransientProbeCandidate(&request, candidates, "other")
+	if got := request.Candidates[0].Status; got != string(StatusError) {
+		t.Fatalf("unrelated failed model sent to plugin as %q", got)
+	}
+}
+
+func TestSingleCodexTransientProbeSurvivesCooldownRestore(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true, SaveCooldownStatus: true, AuthDir: t.TempDir()})
+	const model = "gpt-6.2"
+	credential := &Auth{ID: "codex", Provider: "codex", Status: StatusActive}
+	m.auths[credential.ID] = credential
+	scope := m.beginInFlight("")
+	defer scope.end()
+	ctx := contextWithInFlightScope(context.Background(), scope)
+	m.MarkResult(ctx, Result{
+		AuthID: credential.ID, Provider: "codex", Model: model, ExecutionSeq: m.NextExecutionSeq(),
+		Error: &Error{HTTPStatus: http.StatusBadGateway, Message: "Bad Gateway"},
+	})
+	state := existingModelState(credential, model)
+	// Model an already reserved probe while an unexpired store observation
+	// is being reapplied to the same live model state.
+	state.transientProbeOwner = scope
+	records := m.cooldownStateRecordsForAuthLocked(credential, time.Now())
+	if len(records) == 0 {
+		t.Fatal("expected a stored cooldown observation")
+	}
+	m.cooldownStore = &mockCooldownStateStore{records: records}
+	if err := m.RestoreCooldownStates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state = existingModelState(m.auths[credential.ID], model)
+	if state.transientProbeDelay != transientProbeInitialDelay || state.transientProbeOwner != scope {
+		t.Fatal("restoring cooldowns discarded the live recovery probe")
 	}
 }

@@ -103,6 +103,7 @@ func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, mod
 		ParentSessionID:   clientMeta.ParentSessionID,
 		AuthID:            auth.ID,
 		AuthIndex:         authIndex,
+		AccountID:         auth.ConfiguredAccountID(),
 		AccessTokenSHA256: accessTokenSHA256,
 		AuthType:          auth.AuthKind(),
 		Source:            auth.AuthSourceKind(),

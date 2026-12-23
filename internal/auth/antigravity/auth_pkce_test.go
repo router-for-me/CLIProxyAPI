@@ -186,6 +186,133 @@ func TestAntigravityAuthURLAndExchangePKCES256(t *testing.T) {
 	}
 }
 
+func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
+	pkce, errPKCE := GeneratePKCECodes()
+	if errPKCE != nil {
+		t.Fatalf("GeneratePKCECodes() error: %v", errPKCE)
+	}
+
+	authSvc := NewAntigravityAuth(nil, nil)
+	parsedURL, errParse := url.Parse(authSvc.BuildUnifiedAuthURLWithPKCE("state-unified", "", pkce.CodeChallenge))
+	if errParse != nil {
+		t.Fatalf("url.Parse(BuildUnifiedAuthURLWithPKCE) error: %v", errParse)
+	}
+	q := parsedURL.Query()
+	if got := q.Get("client_id"); got != UnifiedClientID {
+		t.Fatalf("client_id = %q, want %q", got, UnifiedClientID)
+	}
+	const wantDefaultRedirect = "http://localhost:51121/oauth-callback"
+	if got := q.Get("redirect_uri"); got != wantDefaultRedirect {
+		t.Fatalf("redirect_uri = %q, want %q", got, wantDefaultRedirect)
+	}
+	if got := q.Get("scope"); got != FlexibleAPIScope {
+		t.Fatalf("scope = %q, want %q", got, FlexibleAPIScope)
+	}
+	if got := q.Get("code_challenge"); got != pkce.CodeChallenge {
+		t.Fatalf("code_challenge = %q, want %q", got, pkce.CodeChallenge)
+	}
+	if got := q.Get("code_challenge_method"); got != "S256" {
+		t.Fatalf("code_challenge_method = %q, want S256", got)
+	}
+
+	var forms []url.Values
+	client := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body, errRead := io.ReadAll(req.Body)
+			if errRead != nil {
+				return nil, errRead
+			}
+			form, errForm := url.ParseQuery(string(body))
+			if errForm != nil {
+				return nil, errForm
+			}
+			forms = append(forms, form)
+			if len(forms) == 1 {
+				return jsonResponse(`{"access_token":"narrow-at","refresh_token":"unified-rt","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/flexible-api"}`), nil
+			}
+			return jsonResponse(`{"access_token":"broad-at","expires_in":3599,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/aicode openid"}`), nil
+		}),
+	}
+
+	exchangeSvc := NewAntigravityAuth(nil, client)
+	tok, errEx := exchangeSvc.ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-code", "", pkce.CodeVerifier)
+	if errEx != nil {
+		t.Fatalf("ExchangeUnifiedCodeForTokensWithPKCE() error: %v", errEx)
+	}
+	if len(forms) != 2 {
+		t.Fatalf("expected 2 token requests (code exchange + broad refresh), got %d", len(forms))
+	}
+	if forms[0].Get("grant_type") != "authorization_code" ||
+		forms[0].Get("client_id") != UnifiedClientID ||
+		forms[0].Get("client_secret") != UnifiedClientSecret ||
+		forms[0].Get("redirect_uri") != wantDefaultRedirect ||
+		forms[0].Get("code") != "4/0A-code" ||
+		forms[0].Get("code_verifier") != pkce.CodeVerifier {
+		t.Fatalf("unexpected authorization_code form: %v", forms[0])
+	}
+	if forms[1].Get("grant_type") != "refresh_token" ||
+		forms[1].Get("client_id") != UnifiedClientID ||
+		forms[1].Get("client_secret") != UnifiedClientSecret ||
+		forms[1].Get("refresh_token") != "unified-rt" {
+		t.Fatalf("unexpected broad refresh form: %v", forms[1])
+	}
+	if tok.AccessToken != "broad-at" || tok.RefreshToken != "unified-rt" || tok.OAuthClient != OAuthClientUnified || !HasAICodeScope(tok.Scope) {
+		t.Fatalf("unexpected unified token: %+v", tok)
+	}
+
+	// Empty scope on initial exchange must also trigger broad refresh.
+	emptyScopeCalls := 0
+	emptyScopeClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			emptyScopeCalls++
+			if emptyScopeCalls == 1 {
+				return jsonResponse(`{"access_token":"no-scope-at","refresh_token":"unified-rt-2","expires_in":3600,"token_type":"Bearer"}`), nil
+			}
+			return jsonResponse(`{"access_token":"broad-at-2","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/aicode"}`), nil
+		}),
+	}
+	tok2, errEx2 := NewAntigravityAuth(nil, emptyScopeClient).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-empty-scope", "", pkce.CodeVerifier)
+	if errEx2 != nil || emptyScopeCalls != 2 || tok2.AccessToken != "broad-at-2" || !HasAICodeScope(tok2.Scope) {
+		t.Fatalf("empty-scope unified exchange = (%+v, %v, calls=%d), want broad refresh", tok2, errEx2, emptyScopeCalls)
+	}
+
+	// Verify dual-client metadata resolution.
+	if cid, csec := OAuthClientCredentials(nil); cid != ClientID || csec != ClientSecret {
+		t.Fatalf("default credentials = (%q, %q), want consumer", cid, csec)
+	}
+	if cid, csec := OAuthClientCredentials(map[string]any{"oauth_client": "unified"}); cid != UnifiedClientID || csec != UnifiedClientSecret {
+		t.Fatalf("unified credentials = (%q, %q), want unified", cid, csec)
+	}
+	if cid, csec := OAuthClientCredentials(map[string]any{"unified": true}); cid != UnifiedClientID || csec != UnifiedClientSecret {
+		t.Fatalf("agy unified bool credentials = (%q, %q), want unified", cid, csec)
+	}
+	if cid, csec := OAuthClientCredentials(map[string]any{"oauth_client": "consumer", "unified": true}); cid != ClientID || csec != ClientSecret {
+		t.Fatalf("explicit consumer override = (%q, %q), want consumer", cid, csec)
+	}
+
+	// Verify X-Aicode-Account-Track header propagation on CloudCodeProbeRequest.
+	unifiedReq, errUniReq := (CloudCodeProbeRequest{
+		AccessToken:  "tok",
+		AccountTrack: AccountTrackForMetadata(map[string]any{"oauth_client": "unified"}),
+	}).NewRequest(context.Background(), LoadCodeAssistPath, "")
+	if errUniReq != nil {
+		t.Fatalf("CloudCodeProbeRequest.NewRequest(unified) error: %v", errUniReq)
+	}
+	if got := unifiedReq.Header.Get(AccountTrackHeader); got != AccountTrackConsumer {
+		t.Fatalf("unified probe %s = %q, want %q", AccountTrackHeader, got, AccountTrackConsumer)
+	}
+	legacyReq, errLegReq := (CloudCodeProbeRequest{
+		AccessToken:  "tok",
+		AccountTrack: AccountTrackForMetadata(nil),
+	}).NewRequest(context.Background(), LoadCodeAssistPath, "")
+	if errLegReq != nil {
+		t.Fatalf("CloudCodeProbeRequest.NewRequest(legacy) error: %v", errLegReq)
+	}
+	if got := legacyReq.Header.Get(AccountTrackHeader); got != "" {
+		t.Fatalf("legacy probe unexpectedly set %s = %q", AccountTrackHeader, got)
+	}
+}
+
 func TestClaimAICodeBankedQuotaResetAuthModeAndStrictDenialPrecedence(t *testing.T) {
 	t.Run("ClaimAICodeBankedQuotaReset honors configured authMode for X-Goog-User-Project omission", func(t *testing.T) {
 		cases := []struct {

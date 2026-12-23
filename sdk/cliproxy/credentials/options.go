@@ -66,6 +66,14 @@ func ApplyCompatibilityOptions(supportPromptCacheKey bool, attrs map[string]stri
 	attrs["support_prompt_cache_key"] = strconv.FormatBool(supportPromptCacheKey)
 }
 
+// ApplyAccountID projects the optional configured logical account identifier
+// without affecting credential identity or routing.
+func ApplyAccountID(accountID string, attrs map[string]string) {
+	if trimmed := strings.TrimSpace(accountID); trimmed != "" {
+		attrs[auth.AttributeConfiguredAccountID] = trimmed
+	}
+}
+
 // ApplyWeight projects the optional weight; an explicit zero disables selection.
 func ApplyWeight(weight *int, attrs map[string]string) {
 	if weight != nil {
@@ -183,8 +191,9 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 		return fmt.Errorf("encode credential options: %w", err)
 	}
 	var common struct {
-		Weight                *int  `json:"weight"`
-		SupportPromptCacheKey *bool `json:"support-prompt-cache-key"`
+		AccountID             string `json:"account-id"`
+		Weight                *int   `json:"weight"`
+		SupportPromptCacheKey *bool  `json:"support-prompt-cache-key"`
 	}
 	if err = json.Unmarshal(data, &common); err != nil {
 		return err
@@ -203,6 +212,13 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 			case "alpha-search":
 				delete(attrs, auth.AttributeCodexAlphaSearch)
 			}
+		}
+	}
+	if _, hasAccountID := options["account-id"]; hasAccountID {
+		if trimmed := strings.TrimSpace(common.AccountID); trimmed == "" {
+			delete(attrs, auth.AttributeConfiguredAccountID)
+		} else {
+			ApplyAccountID(trimmed, attrs)
 		}
 	}
 	if common.SupportPromptCacheKey != nil {

@@ -44,7 +44,7 @@ var binaryMethods = map[wire.Key]binaryMethod{
 		records[r[2]] = true
 		fmt.Fprintf(&b, "{Direction:%d,ID:%d}: {newBinaryRecord[%s],newBinaryRecord[%s]}, // %s\n", direction, k.ID, r[1], r[2], r[0])
 	}
-	if len(seen) != 75 {
+	if len(seen) != 76 {
 		panic("incomplete method mapping")
 	}
 	b.WriteString("}\n")

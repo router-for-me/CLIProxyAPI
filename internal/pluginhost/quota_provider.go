@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -57,6 +59,72 @@ func (h *Host) RegisterPluginWithPriorityForTest(id string, priority int, plugin
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
+}
+
+type guardedUsageTestClient struct {
+	onUsage    func(ctx context.Context, record pluginapi.UsageRecord) error
+	onShutdown func()
+}
+
+func (c *guardedUsageTestClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {
+	if method != pluginabi.MethodUsageHandle {
+		return nil, fmt.Errorf("unexpected test plugin method %s", method)
+	}
+	var record pluginapi.UsageRecord
+	if errUnmarshal := json.Unmarshal(request, &record); errUnmarshal != nil {
+		return nil, errUnmarshal
+	}
+	if c.onUsage != nil {
+		if errUsage := c.onUsage(ctx, record); errUsage != nil {
+			return nil, errUsage
+		}
+	}
+	return []byte("{}"), nil
+}
+
+func (c *guardedUsageTestClient) Shutdown() {
+	if c.onShutdown != nil {
+		c.onShutdown()
+	}
+}
+
+// RegisterGuardedUsagePluginForTest registers an RPC-style usage plugin backed by a
+// real guardedPluginClient so cross-package shutdown tests can exercise guarded call tracking.
+func (h *Host) RegisterGuardedUsagePluginForTest(id string, onUsage func(ctx context.Context, record pluginapi.UsageRecord) error, onShutdown func()) {
+	if h == nil {
+		return
+	}
+	guarded := newGuardedPluginClient(&guardedUsageTestClient{
+		onUsage:    onUsage,
+		onShutdown: onShutdown,
+	})
+	adapter := &rpcPluginAdapter{
+		id:     id,
+		host:   h,
+		client: guarded,
+	}
+	plugin := pluginapi.Plugin{
+		Metadata: pluginapi.Metadata{Name: id},
+		Capabilities: pluginapi.Capabilities{
+			UsagePlugin: adapter,
+		},
+	}
+	h.RegisterPluginForTest(id, plugin)
+	h.mu.Lock()
+	if lp := h.loaded[id]; lp != nil {
+		lp.client = guarded
+	}
+	h.mu.Unlock()
+}
+
+// BeginUsageReplacementForTest puts pluginID into usage-replacement quiescing mode for tests.
+func (h *Host) BeginUsageReplacementForTest(ctx context.Context, pluginID string) bool {
+	return h.beginUsageReplacement(ctx, pluginID)
+}
+
+// FinishUsageReplacementForTest completes usage-replacement quiescing and starts replay for tests.
+func (h *Host) FinishUsageReplacementForTest(pluginID string) {
+	h.finishUsageReplacement(pluginID)
 }
 
 // SetPluginArtifactSHA256ForTest sets the loaded binary SHA-256 digest of a test-registered plugin.
@@ -449,7 +517,7 @@ func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, prov
 				req.Metadata = auth.Metadata
 			}
 			if req.Attributes == nil {
-				req.Attributes = auth.Attributes
+				req.Attributes = authAttributes(auth)
 			}
 		}
 	}
@@ -493,7 +561,7 @@ func (h *Host) callQuotaReset(ctx context.Context, record capabilityRecord, prov
 				req.Metadata = auth.Metadata
 			}
 			if req.Attributes == nil {
-				req.Attributes = auth.Attributes
+				req.Attributes = authAttributes(auth)
 			}
 		}
 	}

@@ -188,6 +188,33 @@
       }
     },
     {
+      "id": "claude-opus-5.6",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "Claude Opus 5.6",
+      "context_length": 1000000,
+      "inputTokenLimit": 1000000,
+      "outputTokenLimit": 128000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
       "id": "claude-opus-5.5",
       "object": "model",
       "owned_by": "copilot",
@@ -240,6 +267,33 @@
           "max"
         ],
         "zero_allowed": true
+      }
+    },
+    {
+      "id": "claude-sonnet-5.6",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "Claude Sonnet 5.6",
+      "context_length": 1000000,
+      "inputTokenLimit": 936000,
+      "outputTokenLimit": 128000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
       }
     },
     {
@@ -366,6 +420,33 @@
           "low",
           "medium",
           "high"
+        ]
+      }
+    },
+    {
+      "id": "gemini-helium",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "Gemini Helium",
+      "context_length": 1048576,
+      "inputTokenLimit": 983040,
+      "outputTokenLimit": 65536,
+      "max_completion_tokens": 65536,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
         ]
       }
     },
@@ -1120,6 +1201,38 @@
       ]
     },
     {
+      "id": "claude-opus-5-6",
+      "object": "model",
+      "created": 1797811200,
+      "owned_by": "anthropic",
+      "type": "claude",
+      "display_name": "Claude Opus 5.6",
+      "description": "Claude Opus 5.6 for long-running coding agents and complex knowledge work",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "zero_allowed": false,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
+    },
+    {
       "id": "claude-opus-5-5",
       "native_capabilities": {
         "web_search": true
@@ -1150,6 +1263,38 @@
       "supportedOutputModalities": [
         "text"
       ]
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "object": "model",
+      "created": 1797811200,
+      "owned_by": "anthropic",
+      "type": "claude",
+      "display_name": "Claude Sonnet 5.6",
+      "description": "Claude Sonnet 5.6 for fast coding, agentic tasks, and enterprise workflows",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "zero_allowed": false,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "native_capabilities": {
+        "web_search": true
+      }
     },
     {
       "id": "claude-sonnet-5-5",
@@ -4051,7 +4196,8 @@
       ],
       "native_capabilities": {
         "web_search": true
-      }
+      },
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
@@ -4537,7 +4683,8 @@
       ],
       "native_capabilities": {
         "web_search": true
-      }
+      },
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
@@ -5023,7 +5170,8 @@
       ],
       "native_capabilities": {
         "web_search": true
-      }
+      },
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",

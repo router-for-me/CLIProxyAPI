@@ -25,7 +25,7 @@ func TestV2CallbackParity(t *testing.T) {
 			t.Fatal(k)
 		}
 	}
-	if n != 22 {
+	if n != 23 {
 		t.Fatal(n)
 	}
 }

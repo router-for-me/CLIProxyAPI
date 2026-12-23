@@ -73,3 +73,4 @@ host.affinity.lookup	pluginapi.HostAffinityLookupRequest	pluginapi.HostAffinityL
 host.context.done	pluginapi.HostContextDoneRequest	pluginapi.HostContextDoneResponse
 host.context.wait	pluginapi.HostContextWaitRequest	pluginapi.HostContextWaitResponse
 host.routing.reset_cooldown	pluginapi.HostRoutingResetCooldownRequest	pluginapi.HostRoutingResetCooldownResponse
+host.model.catalog	pluginapi.HostModelCatalogRequest	pluginapi.HostModelCatalogResponse
