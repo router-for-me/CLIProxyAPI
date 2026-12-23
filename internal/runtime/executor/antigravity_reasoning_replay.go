@@ -707,16 +707,16 @@ func antigravityReasoningReplayResolveContentIndex(payload []byte, cached int) i
 // failed and the request continued without it. A Home that predates the CAS
 // command fails every call, and the Home client already warns once about that,
 // so those are logged at debug level to avoid one warning per request.
-func logAntigravityReasoningReplayDegraded(scope antigravityReasoningReplayScope, stage string, err error) {
+func logAntigravityReasoningReplayDegraded(ctx context.Context, scope antigravityReasoningReplayScope, stage string, err error) {
 	if err == nil {
 		return
 	}
 	if errors.Is(err, homekv.ErrCompareAndSwapUnsupported) {
-		log.Debugf("antigravity executor: reasoning replay %s unavailable on this Home (session=%s): %v",
+		helps.LogWithRequestID(ctx).Debugf("antigravity executor: reasoning replay %s unavailable on this Home (session=%s): %v",
 			stage, antigravityReplayLogKey(scope.sessionKey), err)
 		return
 	}
-	log.Warnf("antigravity executor: reasoning replay %s failed; continuing without replay (session=%s): %v",
+	helps.LogWithRequestID(ctx).Warnf("antigravity executor: reasoning replay %s failed; continuing without replay (session=%s): %v",
 		stage, antigravityReplayLogKey(scope.sessionKey), err)
 }
 
@@ -900,7 +900,7 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 	scope, replayApplied, errReplay := applyAntigravityReasoningReplayCacheDocWithOptions(ctx, modelName, req, opts, doc, reserveOnMiss, compactionLookup)
 	changed := replayApplied
 	if errReplay != nil {
-		logAntigravityReasoningReplayDegraded(scope, "read", errReplay)
+		logAntigravityReasoningReplayDegraded(ctx, scope, "read", errReplay)
 		if originalContentsRaw != "" && doc.Get("request.contents").Raw != originalContentsRaw {
 			_ = doc.SetRawBytes("request.contents", []byte(originalContentsRaw))
 		}
@@ -915,7 +915,7 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 		if contents.IsArray() {
 			wrapped := []byte(`{"request":{"contents":` + contents.Raw + `}}`)
 			degradedPayload, degradedCount := degradeAntigravityClaudeToolProvenanceIDs(wrapped)
-			log.Warnf("antigravity executor: replay state missing for %d tool ID(s); rewriting them to synthetic IDs and continuing without reasoning replay for those calls", degradedCount)
+			helps.LogWithRequestID(ctx).Warnf("antigravity executor: replay state missing for %d tool ID(s); rewriting them to synthetic IDs and continuing without reasoning replay for those calls", degradedCount)
 			updatedContents := util.GetGJSONBytesNoCopy(degradedPayload, "request.contents")
 			if updatedContents.IsArray() && updatedContents.Raw != contents.Raw {
 				if doc.SetRawBytes("request.contents", []byte(updatedContents.Raw)) == nil {
@@ -958,12 +958,12 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 		if replayApplied && originalPairingValid {
 			if scope.valid() && reserveOnMiss {
 				if nextSnapshot, deleted, errDelete := internalcache.DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(ctx, scope.modelName, scope.sessionKey, scope.cacheSnapshot); errDelete != nil {
-					logAntigravityReasoningReplayDegraded(scope, "invalidate", errDelete)
+					logAntigravityReasoningReplayDegraded(ctx, scope, "invalidate", errDelete)
 				} else if deleted {
 					scope.cacheSnapshot = nextSnapshot
 				}
 			}
-			log.Warnf("antigravity executor: reasoning replay broke Gemini function call pairing (%v); degrading to original payload", errPairing)
+			helps.LogWithRequestID(ctx).Warnf("antigravity executor: reasoning replay broke Gemini function call pairing (%v); degrading to original payload", errPairing)
 			if originalContentsRaw != "" {
 				_ = doc.SetRawBytes("request.contents", []byte(originalContentsRaw))
 			}
@@ -1032,7 +1032,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	reservedBefore := antigravityCountClaudeToolProvenanceIDsDoc(doc)
 	if err != nil || !ok || len(items) == 0 {
 		if reservedBefore > 0 {
-			log.Debugf("antigravity replay: ledger miss with %d reserved tool provenance ID(s) present (session=%s found=%t)",
+			helps.LogWithRequestID(ctx).Debugf("antigravity replay: ledger miss with %d reserved tool provenance ID(s) present (session=%s found=%t)",
 				reservedBefore, antigravityReplayLogKey(scope.sessionKey), ok)
 		}
 		return scope, false, err
@@ -1045,7 +1045,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	if !ok {
 		return scope, false, nil
 	}
-	updated, changed := applyAntigravityReasoningReplayItemsWithOptions(wrapped, items, toolSchemas, compactionLookup)
+	updated, changed := applyAntigravityReasoningReplayItemsWithOptionsContext(ctx, wrapped, items, toolSchemas, compactionLookup)
 	if changed {
 		updatedContents := util.GetGJSONBytesNoCopy(updated, "request.contents")
 		if updatedContents.Exists() {
@@ -1053,7 +1053,7 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 		}
 	}
 	if reservedBefore > 0 {
-		log.Debugf("antigravity replay: ledger items=%d reserved before=%d after=%d applied=%t (session=%s)",
+		helps.LogWithRequestID(ctx).Debugf("antigravity replay: ledger items=%d reserved before=%d after=%d applied=%t (session=%s)",
 			len(items), reservedBefore, antigravityCountClaudeToolProvenanceIDsDoc(doc), changed,
 			antigravityReplayLogKey(scope.sessionKey))
 	}
@@ -1110,9 +1110,13 @@ func applyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSc
 }
 
 func applyAntigravityReasoningReplayItemsWithOptions(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas, compactionLookup bool) ([]byte, bool) {
+	return applyAntigravityReasoningReplayItemsWithOptionsContext(context.Background(), payload, items, toolSchemas, compactionLookup)
+}
+
+func applyAntigravityReasoningReplayItemsWithOptionsContext(ctx context.Context, payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas, compactionLookup bool) ([]byte, bool) {
 	updated := payload
 	changed := false
-	tracker := newAntigravityReplayContextHashLogTracker()
+	tracker := newAntigravityReplayContextHashLogTrackerWithContext(ctx)
 	defer tracker.log()
 	index := newAntigravityReplayRequestIndexWithOptions(payload, tracker, compactionLookup)
 	for len(items) > 0 {
@@ -1756,7 +1760,7 @@ func (i *antigravityReplayRequestIndex) functionCallPartLocationForReplayWithSch
 			if antigravityFunctionCallMatchesReplayItem(location.functionCall, itemResult, toolSchemas) {
 				return location, true
 			}
-			log.Debugf("antigravity replay: located call %q at contents[%d].parts[%d] but name/args did not match ledger item (opaque_id=%t)",
+			i.logTracker.logEntry().Debugf("antigravity replay: located call %q at contents[%d].parts[%d] but name/args did not match ledger item (opaque_id=%t)",
 				name, location.contentIndex, location.partIndex, util.IsGeminiClaudeToolUseID(candidateID))
 			return antigravityReplayIndexedPart{}, false
 		}
@@ -2167,6 +2171,7 @@ type antigravityReplayContextHashGroup struct {
 }
 
 type antigravityReplayContextHashLogTracker struct {
+	ctx                        context.Context
 	phase                      antigravityReplayPhase
 	totalContextHashRejections int
 	groups                     map[antigravityReplayContextHashGroupKey]*antigravityReplayContextHashGroup
@@ -2174,9 +2179,21 @@ type antigravityReplayContextHashLogTracker struct {
 }
 
 func newAntigravityReplayContextHashLogTracker() *antigravityReplayContextHashLogTracker {
+	return newAntigravityReplayContextHashLogTrackerWithContext(context.Background())
+}
+
+func newAntigravityReplayContextHashLogTrackerWithContext(ctx context.Context) *antigravityReplayContextHashLogTracker {
 	return &antigravityReplayContextHashLogTracker{
+		ctx:    ctx,
 		groups: make(map[antigravityReplayContextHashGroupKey]*antigravityReplayContextHashGroup),
 	}
+}
+
+func (t *antigravityReplayContextHashLogTracker) logEntry() *log.Entry {
+	if t == nil {
+		return helps.LogWithRequestID(context.Background())
+	}
+	return helps.LogWithRequestID(t.ctx)
 }
 
 func (t *antigravityReplayContextHashLogTracker) setPhase(phase antigravityReplayPhase) {
@@ -2234,7 +2251,7 @@ func (t *antigravityReplayContextHashLogTracker) log() {
 		if partsCount == 1 {
 			partsNoun = "part"
 		}
-		log.Debugf("antigravity replay: context hash rejected %d %s (first=%q at contents[%d].parts[%d], opaque_id=%t, batch=%d, seq=%d)",
+		t.logEntry().Debugf("antigravity replay: context hash rejected %d %s (first=%q at contents[%d].parts[%d], opaque_id=%t, batch=%d, seq=%d)",
 			partsCount, partsNoun, group.key.toolName, group.sampleContentIndex, group.samplePartIndex, group.key.opaqueID,
 			group.batchRejections, group.sequentialRejections)
 	}
@@ -4022,7 +4039,7 @@ func (a *antigravityReasoningReplayAccumulator) Commit(ctx context.Context) bool
 	if a == nil || !a.scope.valid() {
 		return false
 	}
-	log.Debugf("antigravity replay: accumulator commit terminal=%t overflow=%t items=%d (session=%s)",
+	helps.LogWithRequestID(ctx).Debugf("antigravity replay: accumulator commit terminal=%t overflow=%t items=%d (session=%s)",
 		a.terminal, a.overflow, len(a.items), antigravityReplayLogKey(a.scope.sessionKey))
 	if !a.terminal || a.activeStreamingFC != nil || a.hasIncompleteFC {
 		// No terminal finishReason (or an unclosed/corrupted streaming tool call)

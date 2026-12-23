@@ -246,7 +246,9 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 								_ = partDoc.Set("functionCall.args.params", functionArgs)
 							}
 						}
-						_ = partDoc.Set("thoughtSignature", openAIToolCallGeminiThoughtSignature(tc))
+						if thoughtSignature := openAIToolCallGeminiThoughtSignature(tc, len(toolCalls) == 0); thoughtSignature != "" {
+							_ = partDoc.Set("thoughtSignature", thoughtSignature)
+						}
 						partItems = append(partItems, partDoc.Bytes())
 						toolCalls = append(toolCalls, assistantToolCall{
 							id:   functionID,
@@ -619,7 +621,7 @@ func geminiContentNode(role string, parts [][]byte) []byte {
 	return contentDoc.Bytes()
 }
 
-func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result) string {
+func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result, isFirstFunctionCall bool) string {
 	for _, path := range []string{
 		"extra_content.google.thought_signature",
 		"function.extra_content.google.thought_signature",
@@ -627,10 +629,21 @@ func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result) string {
 		"thought_signature",
 	} {
 		if signatureResult := toolCall.Get(path); signatureResult.Exists() {
-			return sigcompat.GeminiReplaySignatureOrBypass(signatureResult.String(), sigcompat.SignatureBlockKindGeminiFunctionCall)
+			rawSignature := signatureResult.String()
+			if isFirstFunctionCall {
+				return sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			}
+			decision := sigcompat.DecideSignatureCompatibility(sigcompat.SignatureProviderGemini, rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			if decision.Action == sigcompat.SignatureActionPreserve && !sigcompat.IsGeminiThoughtSignatureBypass(sigcompat.SignaturePayloadWithoutProviderPrefix(rawSignature)) {
+				return decision.NormalizedSignature
+			}
+			return ""
 		}
 	}
-	return geminiFunctionThoughtSignature
+	if isFirstFunctionCall {
+		return geminiFunctionThoughtSignature
+	}
+	return ""
 }
 
 func openAIInputAudioMimeType(audioFormat string) string {

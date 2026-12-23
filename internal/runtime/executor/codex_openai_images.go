@@ -799,7 +799,7 @@ func (e *CodexExecutor) prepareCodexOpenAIImageDoc(ctx context.Context, auth *cl
 	if mainModel == "" {
 		mainModel = codexOpenAIImagesMainModel
 	}
-	if errThinking := helps.ApplyThinkingWithSourcePayloadDoc(doc, body, body, mainModel, codexOpenAIImageSourceFormat, "codex", e.Identifier()); errThinking != nil {
+	if errThinking := helps.ApplyThinkingWithSourcePayloadDocContext(ctx, doc, body, body, mainModel, codexOpenAIImageSourceFormat, "codex", e.Identifier()); errThinking != nil {
 		return nil, errThinking
 	}
 
