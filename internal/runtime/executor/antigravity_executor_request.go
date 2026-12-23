@@ -590,7 +590,7 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		canonicalizeAntigravityToolConfigForValidatedDoc(ccpaBaseDoc)
 		_ = ccpaBaseDoc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 	}
-	contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, ccpaBaseDoc, continuationToken, modelID)
+	contPayload, errCont := buildContinuationV1InternalPayload(ctx, auth, built, ccpaBaseDoc, continuationToken, modelID)
 	if errCont != nil {
 		return nil, nil, nil, errCont
 	}
@@ -621,6 +621,7 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 
 func buildContinuationV1InternalPayload(
 	ctx context.Context,
+	auth *cliproxyauth.Auth,
 	built antigravityBuiltRequest,
 	baseDoc *ojson.Doc,
 	continuationToken string,
@@ -636,7 +637,7 @@ func buildContinuationV1InternalPayload(
 	if !helps.HasAntigravityWireContinuationTokenDoc(contDoc) {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "antigravity continuation aborted: continuationToken removed by payload configuration"}
 	}
-	legIsAgent := helps.AntigravityPayloadIsAgentOrder(contDoc, modelID)
+	legIsAgent := helps.AntigravityPayloadIsAgentOrderForAuth(contDoc, auth, modelID)
 	contWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, contDoc, contStagedCredits)
 	if contStagedCredits.SuppressedInitialPaidCredits && !helps.AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx, contDoc) {
 		contWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contWireDoc)
@@ -1957,7 +1958,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
-	isImageModel := helps.IsAntigravityImageModel(modelName)
+	isImageModel := helps.IsAntigravityImageModelForAuth(auth, modelName)
 	deleteAllRequestTypes := func() {
 		for _, key := range []string{"requestType", "request_type"} {
 			for doc.Get(key).Exists() {
@@ -2037,22 +2038,6 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	}
 
 	switch {
-	case isImageModel:
-		newRequestID := ""
-		if crossAccountFailover || strings.TrimSpace(doc.Get("requestId").String()) == "" {
-			newRequestID = generateImageGenRequestID()
-			_ = doc.Set("requestId", newRequestID)
-		}
-		if crossAccountFailover {
-			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
-		}
-		if incomingSessionID != "" {
-			if authID != "" {
-				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
-			} else {
-				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
-			}
-		}
 	case reqType == "web_search":
 		if incomingSessionID != "" {
 			if authID != "" {
@@ -2069,6 +2054,41 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				_ = doc.Set("requestId", rotatedReqID)
 			}
 			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, rotatedReqID)
+		}
+	case reqType == "image_gen" || (isImageModel && reqType == ""):
+		newRequestID := ""
+		if crossAccountFailover || strings.TrimSpace(doc.Get("requestId").String()) == "" {
+			newRequestID = generateImageGenRequestID()
+			_ = doc.Set("requestId", newRequestID)
+		}
+		if crossAccountFailover {
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
+		}
+		if incomingSessionID != "" {
+			if authID != "" {
+				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+			} else {
+				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
+			}
+		}
+	case isImageModel:
+		if incomingSessionID != "" {
+			if authID != "" {
+				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+			} else {
+				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
+			}
+		}
+		scopedSessionID := strings.TrimSpace(doc.Get("request.sessionId").String())
+		if crossAccountFailover {
+			rotatedReqID := ""
+			if strings.TrimSpace(doc.Get("requestId").String()) != "" || strings.TrimSpace(doc.Get("request_id").String()) != "" {
+				rotatedReqID = generateNonAgentAntigravityRequestID(reqType, scopedSessionID, strict)
+				_ = doc.Set("requestId", rotatedReqID)
+			}
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, rotatedReqID)
+		} else if strings.TrimSpace(doc.Get("requestId").String()) == "" {
+			_ = doc.Set("requestId", generateNonAgentAntigravityRequestID(reqType, scopedSessionID, strict))
 		}
 	default:
 		incomingCascadeID := strings.TrimSpace(doc.Get("request.labels.cascade_id").String())

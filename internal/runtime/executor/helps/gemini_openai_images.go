@@ -18,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -201,6 +202,22 @@ func IsGeminiGenerateContentImageModelInfo(info *registry.ModelInfo) bool {
 	return true
 }
 
+type geminiImageModelMatch uint8
+
+const (
+	geminiImageMatchUnknown geminiImageModelMatch = iota
+	geminiImageMatchYes
+	geminiImageMatchExplicitNo
+)
+
+func stripGeminiModelsPrefixFold(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= len("models/") && strings.EqualFold(trimmed[:len("models/")], "models/") {
+		return strings.TrimSpace(trimmed[len("models/"):])
+	}
+	return trimmed
+}
+
 func appendUniqueGeminiModelCandidate(dst []string, raw string) []string {
 	cand := strings.TrimSpace(raw)
 	if cand == "" {
@@ -214,8 +231,16 @@ func appendUniqueGeminiModelCandidate(dst []string, raw string) []string {
 	return append(dst, cand)
 }
 
+func appendUniqueGeminiModelCandidateWithLower(dst []string, raw string) []string {
+	dst = appendUniqueGeminiModelCandidate(dst, raw)
+	if lower := strings.ToLower(strings.TrimSpace(raw)); lower != "" {
+		dst = appendUniqueGeminiModelCandidate(dst, lower)
+	}
+	return dst
+}
+
 func geminiImageModelLookupCandidates(models ...string) []string {
-	candidates := make([]string, 0, len(models)*4)
+	candidates := make([]string, 0, len(models)*8)
 	for _, raw := range models {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
@@ -226,16 +251,54 @@ func geminiImageModelLookupCandidates(models ...string) []string {
 		if idx := strings.LastIndex(plain, "/"); idx >= 0 && idx < len(plain)-1 {
 			plain = strings.TrimSpace(plain[idx+1:])
 		}
-		plainNoPrefix := strings.TrimPrefix(plain, "models/")
+		plainNoPrefix := stripGeminiModelsPrefixFold(plain)
 		parsedPlain := strings.TrimSpace(thinking.ParseSuffix(plainNoPrefix).ModelName)
 
-		candidates = appendUniqueGeminiModelCandidate(candidates, trimmed)
-		candidates = appendUniqueGeminiModelCandidate(candidates, parsedFull)
-		candidates = appendUniqueGeminiModelCandidate(candidates, plain)
-		candidates = appendUniqueGeminiModelCandidate(candidates, plainNoPrefix)
-		candidates = appendUniqueGeminiModelCandidate(candidates, parsedPlain)
+		candidates = appendUniqueGeminiModelCandidateWithLower(candidates, trimmed)
+		candidates = appendUniqueGeminiModelCandidateWithLower(candidates, parsedFull)
+		candidates = appendUniqueGeminiModelCandidateWithLower(candidates, plain)
+		candidates = appendUniqueGeminiModelCandidateWithLower(candidates, plainNoPrefix)
+		candidates = appendUniqueGeminiModelCandidateWithLower(candidates, parsedPlain)
 	}
 	return candidates
+}
+
+func geminiImageModelLookupCandidatesForAuth(auth *cliproxyauth.Auth, models ...string) []string {
+	if auth == nil || strings.TrimSpace(auth.Prefix) == "" {
+		return geminiImageModelLookupCandidates(models...)
+	}
+	prefix := strings.TrimSpace(auth.Prefix)
+	expanded := make([]string, 0, len(models)*2)
+	for _, raw := range models {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.Contains(trimmed, "/") {
+			expanded = append(expanded, prefix+"/"+trimmed)
+		}
+		expanded = append(expanded, trimmed)
+	}
+	return geminiImageModelLookupCandidates(expanded...)
+}
+
+func lookupGeminiStaticImageInfoInChannel(parsed, channel string) *registry.ModelInfo {
+	if info := registry.LookupStaticModelInfoByChannel(parsed, channel); IsGeminiGenerateContentImageModelInfo(info) {
+		return info
+	}
+	if lower := strings.ToLower(parsed); lower != parsed {
+		if info := registry.LookupStaticModelInfoByChannel(lower, channel); IsGeminiGenerateContentImageModelInfo(info) {
+			return info
+		}
+	}
+	if channel == "antigravity" {
+		if family, _, ok := antigravitycatalog.BareGeminiFamilyID(parsed); ok && family != "" {
+			if info := registry.LookupStaticModelInfoByChannel(family, channel); IsGeminiGenerateContentImageModelInfo(info) {
+				return info
+			}
+		}
+	}
+	return nil
 }
 
 func lookupGeminiStaticImageInfo(modelID, provider string) *registry.ModelInfo {
@@ -248,76 +311,181 @@ func lookupGeminiStaticImageInfo(modelID, provider string) *registry.ModelInfo {
 		parsed = modelID
 	}
 	if provider != "" && IsGeminiImageProviderType(provider) {
-		if info := registry.LookupStaticModelInfoByChannel(parsed, provider); IsGeminiGenerateContentImageModelInfo(info) {
-			return info
-		}
-		return nil
+		return lookupGeminiStaticImageInfoInChannel(parsed, provider)
 	}
 	for _, channel := range geminiImageProviderChannels {
-		if info := registry.LookupStaticModelInfoByChannel(parsed, channel); IsGeminiGenerateContentImageModelInfo(info) {
+		if info := lookupGeminiStaticImageInfoInChannel(parsed, channel); info != nil {
 			return info
 		}
 	}
 	return nil
 }
 
-// IsGeminiGenerateContentImageModelForProvider checks whether any of modelCandidates
-// supports Gemini generateContent image output for provider (or across Gemini-family
-// providers/static channels when provider is empty), without using unscoped global lookups.
-func IsGeminiGenerateContentImageModelForProvider(provider string, modelCandidates ...string) bool {
+func classifyRegisteredGeminiImageModelInfo(info *registry.ModelInfo, provider string) geminiImageModelMatch {
+	if info == nil {
+		return geminiImageMatchUnknown
+	}
+	if IsGeminiGenerateContentImageModelInfo(info) {
+		return geminiImageMatchYes
+	}
+	if len(info.SupportedOutputModalities) > 0 {
+		return geminiImageMatchExplicitNo
+	}
+	if IsGeminiImageProviderType(info.Type) && strings.TrimSpace(info.MetadataModelID) != "" {
+		lookupProvider := provider
+		if lookupProvider == "" {
+			lookupProvider = strings.ToLower(strings.TrimSpace(info.Type))
+		}
+		if lookupGeminiStaticImageInfo(info.MetadataModelID, lookupProvider) != nil {
+			return geminiImageMatchYes
+		}
+	}
+	return geminiImageMatchUnknown
+}
+
+func classifyGeminiImageModelForAuth(auth *cliproxyauth.Auth, provider string, modelCandidates ...string) geminiImageModelMatch {
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	candidates := geminiImageModelLookupCandidates(modelCandidates...)
+	candidates := geminiImageModelLookupCandidatesForAuth(auth, modelCandidates...)
 	if len(candidates) == 0 {
-		return false
+		return geminiImageMatchUnknown
 	}
 
 	modelRegistry := registry.GetGlobalRegistry()
+	if auth != nil && strings.TrimSpace(auth.ID) != "" {
+		clientModels := modelRegistry.GetModelsForClient(strings.TrimSpace(auth.ID))
+		if len(clientModels) > 0 {
+			explicitNonImage := false
+			matchSlice := func(matchID bool) geminiImageModelMatch {
+				for _, cand := range candidates {
+					for _, info := range clientModels {
+						if info == nil {
+							continue
+						}
+						target := info.ID
+						if !matchID {
+							target = info.SourceModelID
+						}
+						if target == "" || !strings.EqualFold(strings.TrimSpace(target), cand) {
+							continue
+						}
+						switch classifyRegisteredGeminiImageModelInfo(info, provider) {
+						case geminiImageMatchYes:
+							return geminiImageMatchYes
+						case geminiImageMatchExplicitNo:
+							explicitNonImage = true
+						}
+					}
+				}
+				return geminiImageMatchUnknown
+			}
+			if matchSlice(true) == geminiImageMatchYes {
+				return geminiImageMatchYes
+			}
+			if explicitNonImage {
+				return geminiImageMatchExplicitNo
+			}
+			if matchSlice(false) == geminiImageMatchYes {
+				return geminiImageMatchYes
+			}
+			if explicitNonImage {
+				return geminiImageMatchExplicitNo
+			}
+		}
+		if provider != "" && !IsGeminiImageProviderType(provider) {
+			return geminiImageMatchUnknown
+		}
+		for _, cand := range candidates {
+			if lookupGeminiStaticImageInfo(cand, provider) != nil {
+				return geminiImageMatchYes
+			}
+		}
+		return geminiImageMatchUnknown
+	}
+
 	if provider != "" {
 		explicitNonImage := false
 		for _, cand := range candidates {
 			if info := modelRegistry.GetModelInfo(cand, provider); info != nil {
-				if IsGeminiGenerateContentImageModelInfo(info) {
-					return true
-				}
-				if len(info.SupportedOutputModalities) > 0 {
+				switch classifyRegisteredGeminiImageModelInfo(info, provider) {
+				case geminiImageMatchYes:
+					return geminiImageMatchYes
+				case geminiImageMatchExplicitNo:
 					explicitNonImage = true
-					continue
-				}
-				if IsGeminiImageProviderType(info.Type) && strings.TrimSpace(info.MetadataModelID) != "" {
-					if lookupGeminiStaticImageInfo(info.MetadataModelID, provider) != nil {
-						return true
-					}
 				}
 			}
 		}
-		if explicitNonImage || !IsGeminiImageProviderType(provider) {
-			return false
+		if explicitNonImage {
+			return geminiImageMatchExplicitNo
+		}
+		if !IsGeminiImageProviderType(provider) {
+			return geminiImageMatchUnknown
 		}
 		for _, cand := range candidates {
 			if lookupGeminiStaticImageInfo(cand, provider) != nil {
-				return true
+				return geminiImageMatchYes
 			}
 		}
-		return false
+		return geminiImageMatchUnknown
 	}
 
+	vetoedChannels := make(map[string]bool)
+	explicitExactPrefixedVeto := false
 	for _, cand := range candidates {
-		for _, regProvider := range modelRegistry.GetModelProviders(cand) {
+		providers := modelRegistry.GetModelProviders(cand)
+		if len(providers) == 0 {
+			continue
+		}
+		allExplicitNo := true
+		for _, regProvider := range providers {
 			info := modelRegistry.GetModelInfo(cand, regProvider)
-			if IsGeminiGenerateContentImageModelInfo(info) {
-				return true
-			}
-			if info != nil && IsGeminiImageProviderType(info.Type) && len(info.SupportedOutputModalities) == 0 && strings.TrimSpace(info.MetadataModelID) != "" {
-				if lookupGeminiStaticImageInfo(info.MetadataModelID, regProvider) != nil {
-					return true
-				}
+			switch classifyRegisteredGeminiImageModelInfo(info, regProvider) {
+			case geminiImageMatchYes:
+				return geminiImageMatchYes
+			case geminiImageMatchExplicitNo:
+				vetoedChannels[strings.ToLower(strings.TrimSpace(regProvider))] = true
+			default:
+				allExplicitNo = false
 			}
 		}
-		if lookupGeminiStaticImageInfo(cand, "") != nil {
-			return true
+		if allExplicitNo && strings.Contains(cand, "/") {
+			explicitExactPrefixedVeto = true
 		}
 	}
-	return false
+	if explicitExactPrefixedVeto {
+		return geminiImageMatchExplicitNo
+	}
+	for _, cand := range candidates {
+		parsed := strings.TrimSpace(thinking.ParseSuffix(cand).ModelName)
+		if parsed == "" {
+			parsed = cand
+		}
+		for _, channel := range geminiImageProviderChannels {
+			if vetoedChannels[channel] {
+				continue
+			}
+			if lookupGeminiStaticImageInfoInChannel(parsed, channel) != nil {
+				return geminiImageMatchYes
+			}
+		}
+	}
+	if len(vetoedChannels) > 0 {
+		return geminiImageMatchExplicitNo
+	}
+	return geminiImageMatchUnknown
+}
+
+// IsGeminiGenerateContentImageModelForAuth checks whether any of modelCandidates
+// supports Gemini generateContent image output for auth/provider, scoping registry
+// lookups to auth.ID when present so credentials never cross-pollute each other.
+func IsGeminiGenerateContentImageModelForAuth(auth *cliproxyauth.Auth, provider string, modelCandidates ...string) bool {
+	return classifyGeminiImageModelForAuth(auth, provider, modelCandidates...) == geminiImageMatchYes
+}
+
+// IsGeminiGenerateContentImageModelForProvider checks whether any of modelCandidates
+// supports Gemini generateContent image output for provider (or across Gemini-family
+// providers/static channels when provider is empty), without using unscoped global lookups.
+func IsGeminiGenerateContentImageModelForProvider(provider string, modelCandidates ...string) bool {
+	return classifyGeminiImageModelForAuth(nil, provider, modelCandidates...) == geminiImageMatchYes
 }
 
 // ExecuteGeminiOpenAIImage bridges a non-streaming OpenAI Images API request through
@@ -330,7 +498,7 @@ func ExecuteGeminiOpenAIImage(
 	opts cliproxyexecutor.Options,
 	execFn func(context.Context, *cliproxyauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error),
 ) (cliproxyexecutor.Response, error) {
-	if !IsGeminiGenerateContentImageModelForProvider(provider, req.Model, PayloadRequestedModel(opts, req.Model)) {
+	if !IsGeminiGenerateContentImageModelForAuth(auth, provider, req.Model, PayloadRequestedModel(opts, req.Model)) {
 		return cliproxyexecutor.Response{}, geminiImageStatusErr{
 			code:          http.StatusBadRequest,
 			msg:           fmt.Sprintf("model %s does not support Gemini image generation", strings.TrimSpace(req.Model)),
@@ -366,7 +534,7 @@ func ExecuteGeminiOpenAIImageStream(
 	opts cliproxyexecutor.Options,
 	execStreamFn func(context.Context, *cliproxyauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error),
 ) (*cliproxyexecutor.StreamResult, error) {
-	if !IsGeminiGenerateContentImageModelForProvider(provider, req.Model, PayloadRequestedModel(opts, req.Model)) {
+	if !IsGeminiGenerateContentImageModelForAuth(auth, provider, req.Model, PayloadRequestedModel(opts, req.Model)) {
 		return nil, geminiImageStatusErr{
 			code:          http.StatusBadRequest,
 			msg:           fmt.Sprintf("model %s does not support Gemini image generation", strings.TrimSpace(req.Model)),
@@ -401,7 +569,10 @@ func prepareGeminiOpenAIImageRequest(req cliproxyexecutor.Request, opts cliproxy
 		streamPrefix = "image_edit"
 	}
 
-	imageModel := strings.TrimSpace(req.Model)
+	imageModel := strings.TrimSpace(PayloadRequestedModel(opts, req.Model))
+	if imageModel == "" {
+		imageModel = strings.TrimSpace(req.Model)
+	}
 	var (
 		prompt         string
 		images         []string

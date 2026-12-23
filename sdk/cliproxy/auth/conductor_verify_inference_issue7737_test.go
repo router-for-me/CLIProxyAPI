@@ -1626,4 +1626,23 @@ func TestSelectVerifyInferenceModel_DeprioritizesImageOutputWithoutImageInName(t
 	if got := selectVerifyInferenceModel(models[:1]); got != "gemini-nano-banana-3" {
 		t.Fatalf("selectVerifyInferenceModel(only image-output) = %q, want fallback gemini-nano-banana-3", got)
 	}
+
+	// Sparse ModelInfo omitting SupportedOutputModalities and Thinking must still
+	// fall back to static modalities so gemini-nano-banana-3 does not outrank gemini-3-flash.
+	sparseModels := []*registry.ModelInfo{
+		{
+			ID:   "gemini-nano-banana-3",
+			Type: "antigravity",
+		},
+		{
+			ID:                        "gemini-3-flash",
+			Type:                      "antigravity",
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+			Thinking:                  &registry.ThinkingSupport{Min: 128, Max: 32768},
+		},
+	}
+	if got := selectVerifyInferenceModel(sparseModels); got != "gemini-3-flash" {
+		t.Fatalf("selectVerifyInferenceModel(sparse) = %q, want gemini-3-flash over sparse gemini-nano-banana-3", got)
+	}
 }

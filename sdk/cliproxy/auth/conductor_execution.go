@@ -4835,14 +4835,64 @@ func modelModalitiesContain(modalities []string, target string) bool {
 	return false
 }
 
+func verifyInferenceEffectiveModalities(info *registry.ModelInfo) (input, output []string) {
+	if info == nil {
+		return nil, nil
+	}
+	input = info.SupportedInputModalities
+	output = info.SupportedOutputModalities
+	if len(input) > 0 && len(output) > 0 {
+		return input, output
+	}
+	var staticInfo *registry.ModelInfo
+	channel := strings.ToLower(strings.TrimSpace(info.Type))
+	for _, raw := range []string{info.MetadataModelID, info.SourceModelID, info.ID} {
+		cand := strings.TrimSpace(raw)
+		if cand == "" {
+			continue
+		}
+		bare := cand
+		if idx := strings.LastIndex(bare, "/"); idx >= 0 && idx < len(bare)-1 {
+			bare = strings.TrimSpace(bare[idx+1:])
+		}
+		for _, id := range []string{cand, strings.ToLower(cand), bare, strings.ToLower(bare)} {
+			if id == "" {
+				continue
+			}
+			if channel != "" {
+				if found := registry.LookupStaticModelInfoByChannel(id, channel); found != nil {
+					staticInfo = found
+					break
+				}
+			} else if found := registry.LookupModelInfo(id); found != nil && (len(found.SupportedInputModalities) > 0 || len(found.SupportedOutputModalities) > 0) {
+				staticInfo = found
+				break
+			}
+		}
+		if staticInfo != nil {
+			break
+		}
+	}
+	if staticInfo != nil {
+		if len(input) == 0 {
+			input = staticInfo.SupportedInputModalities
+		}
+		if len(output) == 0 {
+			output = staticInfo.SupportedOutputModalities
+		}
+	}
+	return input, output
+}
+
 func modelSupportsTextProbeModalities(info *registry.ModelInfo) bool {
 	if info == nil {
 		return false
 	}
-	if len(info.SupportedInputModalities) > 0 && !modelModalitiesContain(info.SupportedInputModalities, "text") {
+	inputMods, outputMods := verifyInferenceEffectiveModalities(info)
+	if len(inputMods) > 0 && !modelModalitiesContain(inputMods, "text") {
 		return false
 	}
-	if len(info.SupportedOutputModalities) > 0 && !modelModalitiesContain(info.SupportedOutputModalities, "text") {
+	if len(outputMods) > 0 && !modelModalitiesContain(outputMods, "text") {
 		return false
 	}
 	return true
@@ -4864,10 +4914,11 @@ func selectVerifyInferenceModel(models []*registry.ModelInfo) string {
 		if !modelSupportsTextProbeModalities(info) {
 			continue
 		}
+		_, outputMods := verifyInferenceEffectiveModalities(info)
 		lowerID := strings.ToLower(id)
 		if strings.Contains(lowerID, "image") || strings.Contains(lowerID, "video") ||
-			modelModalitiesContain(info.SupportedOutputModalities, "image") ||
-			modelModalitiesContain(info.SupportedOutputModalities, "video") {
+			modelModalitiesContain(outputMods, "image") ||
+			modelModalitiesContain(outputMods, "video") {
 			if textModalityFallback == "" {
 				textModalityFallback = id
 			}

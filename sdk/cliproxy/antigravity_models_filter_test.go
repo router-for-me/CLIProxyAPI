@@ -68,6 +68,31 @@ func TestAntigravityNanoBanana3StaticMetadataPreservedWhenLiveDescriptorSparse(t
 	if !slices.Contains(found.SupportedOutputModalities, "image") {
 		t.Fatalf("SupportedOutputModalities = %v, want image included", found.SupportedOutputModalities)
 	}
+	if found.SupportsWebSearch {
+		t.Fatal("SupportsWebSearch = true when absent from live WebSearchModelIDs, want false")
+	}
+	if found.NativeCapabilities != nil && found.NativeCapabilities.WebSearch != nil {
+		t.Fatalf("NativeCapabilities.WebSearch = %v, want unknown (nil)", *found.NativeCapabilities.WebSearch)
+	}
+
+	withWebSearch := svc.antigravityModelsForHintsWithConfig(auth, antigravityModelCapabilityHints{
+		ModelIDs: map[string]struct{}{
+			"gemini-nano-banana-3": {},
+		},
+		WebSearchModelIDs: map[string]struct{}{
+			"gemini-nano-banana-3": {},
+		},
+	}, &config.Config{})
+	var foundWS *ModelInfo
+	for _, m := range withWebSearch {
+		if m != nil && m.ID == "gemini-nano-banana-3" {
+			foundWS = m
+			break
+		}
+	}
+	if foundWS == nil || !foundWS.SupportsWebSearch {
+		t.Fatalf("gemini-nano-banana-3 with live WebSearchModelIDs = %+v, want SupportsWebSearch=true", foundWS)
+	}
 
 	unlisted := svc.antigravityModelsForHintsWithConfig(auth, antigravityModelCapabilityHints{
 		ModelIDs: map[string]struct{}{

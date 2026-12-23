@@ -6310,7 +6310,6 @@
       "object": "model",
       "owned_by": "antigravity",
       "type": "antigravity",
-      "supports_web_search": true,
       "display_name": "Gemini Nano Banana 3",
       "name": "gemini-nano-banana-3",
       "description": "Gemini Nano Banana 3",
@@ -6331,10 +6330,7 @@
       "supportedOutputModalities": [
         "text",
         "image"
-      ],
-      "native_capabilities": {
-        "web_search": true
-      }
+      ]
     },
     {
       "id": "gpt-oss-120b-medium",

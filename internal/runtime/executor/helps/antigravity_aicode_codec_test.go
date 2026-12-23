@@ -2855,4 +2855,27 @@ func TestIssue8820AICodeCodecProtoJSONAndControlChars(t *testing.T) {
 			t.Errorf("cross-object thinkingLevel = %q, want XHIGH (doc=%s)", got, crossObj.String())
 		}
 	})
+
+	t.Run("CanonicalizeAntigravityAICodeRequestDoc folds snake_case image_config without duplicate proto-JSON keys", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"generation_config":{"image_config":{"aspect_ratio":"16:9","image_size":"8K","image_output_options":{"mime_type":"image/png","compression_quality":90}}}}`)
+		CanonicalizeAntigravityAICodeRequestDoc(doc)
+		if doc.Get("generation_config").Exists() || doc.Get("request.generation_config").Exists() || doc.Get("request.generationConfig.image_config").Exists() {
+			t.Fatalf("snake_case image_config alias remained after canonicalization: %s", doc.String())
+		}
+		if got := doc.Get("request.generationConfig.imageConfig.aspectRatio").String(); got != "16:9" {
+			t.Fatalf("aspectRatio = %q, want 16:9 (doc=%s)", got, doc.String())
+		}
+		if got := doc.Get("request.generationConfig.imageConfig.imageSize").String(); got != "8K" {
+			t.Fatalf("imageSize = %q, want 8K (doc=%s)", got, doc.String())
+		}
+		if got := doc.Get("request.generationConfig.imageConfig.imageOutputOptions.mimeType").String(); got != "image/png" {
+			t.Fatalf("mimeType = %q, want image/png (doc=%s)", got, doc.String())
+		}
+		if got := doc.Get("request.generationConfig.imageConfig.imageOutputOptions.compressionQuality").Int(); got != 90 {
+			t.Fatalf("compressionQuality = %d, want 90 (doc=%s)", got, doc.String())
+		}
+		if doc.Get("request.generationConfig.imageConfig.image_size").Exists() || doc.Get("request.generationConfig.imageConfig.image_output_options").Exists() {
+			t.Fatalf("nested snake_case imageConfig keys leaked: %s", doc.String())
+		}
+	})
 }

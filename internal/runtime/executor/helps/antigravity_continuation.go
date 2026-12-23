@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -808,23 +809,53 @@ func IsAntigravityNativeContinuationPassthrough(responseFormat sdktranslator.For
 }
 
 // IsAntigravityImageModel reports whether modelName is an Antigravity image
-// generation model, matching either legacy "image" naming or Antigravity
-// registry/static metadata declaring Gemini image output.
+// generation model, matching Antigravity registry/static metadata declaring
+// Gemini image output (with explicit non-image overrides vetoing fallback) or
+// legacy "image" naming.
 func IsAntigravityImageModel(modelName string) bool {
-	trimmed := strings.TrimSpace(modelName)
-	if trimmed == "" {
+	return IsAntigravityImageModelForAuth(nil, modelName)
+}
+
+// IsAntigravityImageModelForAuth reports whether any of modelCandidates is an
+// Antigravity image generation model for auth, scoping registry checks to
+// auth.ID (and auth.Prefix) when present so credentials never cross-pollute.
+// Explicit non-image output modalities on the credential/provider veto both
+// static catalog fallback and legacy "image" substring matching.
+func IsAntigravityImageModelForAuth(auth *cliproxyauth.Auth, modelCandidates ...string) bool {
+	hasNonEmpty := false
+	for _, raw := range modelCandidates {
+		if strings.TrimSpace(raw) != "" {
+			hasNonEmpty = true
+			break
+		}
+	}
+	if !hasNonEmpty {
 		return false
 	}
-	if strings.Contains(strings.ToLower(trimmed), "image") {
+	switch classifyGeminiImageModelForAuth(auth, "antigravity", modelCandidates...) {
+	case geminiImageMatchYes:
 		return true
+	case geminiImageMatchExplicitNo:
+		return false
 	}
-	return IsGeminiGenerateContentImageModelForProvider("antigravity", trimmed)
+	for _, raw := range modelCandidates {
+		if strings.Contains(strings.ToLower(strings.TrimSpace(raw)), "image") {
+			return true
+		}
+	}
+	return false
 }
 
 // AntigravityPayloadIsAgentOrder reports whether doc should be serialized using
 // Antigravity agent key ordering.
 func AntigravityPayloadIsAgentOrder(doc *ojson.Doc, modelName string) bool {
-	if doc == nil || IsAntigravityImageModel(modelName) {
+	return AntigravityPayloadIsAgentOrderForAuth(doc, nil, modelName)
+}
+
+// AntigravityPayloadIsAgentOrderForAuth reports whether doc should be serialized
+// using Antigravity agent key ordering for auth and modelCandidates.
+func AntigravityPayloadIsAgentOrderForAuth(doc *ojson.Doc, auth *cliproxyauth.Auth, modelCandidates ...string) bool {
+	if doc == nil || IsAntigravityImageModelForAuth(auth, modelCandidates...) {
 		return false
 	}
 	requestType := doc.Get("requestType")
