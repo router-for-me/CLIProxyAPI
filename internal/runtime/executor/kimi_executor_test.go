@@ -555,6 +555,11 @@ func TestKimiExecutorNormalizesMidConversationToolChanges_Issue7570(t *testing.T
 				t.Errorf("Kimi body without tool changes = %s, want byte-identical %s", got, unchanged)
 			}
 
+			removeAll := []byte(prefix + `[` + history + `{"role":"system","content":[` + remove + `]}], "tools":[` + existingTool + `], "tool_choice":{"type":"any"}}`)
+			if got := ojson.GetBytes(capture(t, removeAll, &config.Config{}), "tool_choice"); got.Exists() {
+				t.Errorf("Kimi tool_choice after removing every tool = %s, want absent", got.Raw)
+			}
+
 			t.Run("payload_rules_last", func(t *testing.T) {
 				cfg := &config.Config{Payload: config.PayloadConfig{
 					Filter: []config.PayloadFilterRule{{
@@ -565,6 +570,16 @@ func TestKimiExecutorNormalizesMidConversationToolChanges_Issue7570(t *testing.T
 				body := capture(t, payload, cfg)
 				if got, want := ojson.GetBytes(body, "tools").Raw, `[`+addedTool+`,`+keptTool+`]`; got != want {
 					t.Errorf("Kimi tools after payload filter = %s, want %s", got, want)
+				}
+
+				cfg = &config.Config{Payload: config.PayloadConfig{
+					OverrideRaw: []config.PayloadRule{{
+						Models: []config.PayloadModelRule{{Name: "kimi-k3"}},
+						Params: map[string]any{"tool_choice": `{"type":"none"}`},
+					}},
+				}}
+				if got := ojson.GetBytes(capture(t, removeAll, cfg), "tool_choice").Raw; got != `{"type":"none"}` {
+					t.Errorf("Kimi tool_choice after payload override = %s, want {\"type\":\"none\"}", got)
 				}
 			})
 		})

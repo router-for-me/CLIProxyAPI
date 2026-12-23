@@ -187,8 +187,15 @@ func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
 	if !changed {
 		return nil
 	}
+	// Kimi must not receive a tool_choice its remaining tools cannot satisfy.
+	choice := doc.Get("tool_choice")
+	if len(entries) == 0 || (choice.Get("type").String() == "tool" && !slices.Contains(names, choice.Get("name").String())) {
+		if err := util.DeleteJSONDocIfExists(doc, "tool_choice"); err != nil {
+			return fmt.Errorf("remove Kimi tool choice: %w", err)
+		}
+	}
 	if len(entries) == 0 {
-		if err := doc.Delete("tools"); err != nil {
+		if err := util.DeleteJSONDocIfExists(doc, "tools"); err != nil {
 			return fmt.Errorf("remove Kimi tools: %w", err)
 		}
 		return nil
