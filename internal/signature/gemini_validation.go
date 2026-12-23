@@ -119,8 +119,8 @@ const (
 	// the Vertex channel, 2026-10-26): the Tink primitive output is carried directly
 	// in the thoughtSignature field with no protobuf wrapper. The decoded payload is
 	// byte 0 = 0x01 (TINK prefix-type), bytes 1..4 = big-endian key id, remainder
-	// ciphertext. Only Vertex accepts it; Antigravity and AI Studio reject it, so
-	// non-Vertex callers must treat it as incompatible
+	// ciphertext. Vertex AI and newer Antigravity Gemini 4 models emit and accept
+	// it, whereas AI Studio and standard Gemini API endpoints reject it
 	// (see IsGeminiVertexBareTinkSignature).
 	GeminiThoughtSignatureEnvelopeBareTink  GeminiThoughtSignatureEnvelope = "bare_tink"
 	GeminiThoughtSignatureEnvelopeASCIIUUID GeminiThoughtSignatureEnvelope = "ascii_uuid"
@@ -619,9 +619,9 @@ func isGeminiBareTinkEnvelope(decoded []byte) bool {
 	return false
 }
 
-// IsGeminiVertexBareTinkSignature reports whether rawSignature is a Vertex AI
-// bare-Tink thought signature. Callers sending to Gemini endpoints other than
-// Vertex AI must treat such signatures as incompatible.
+// IsGeminiVertexBareTinkSignature reports whether rawSignature is a bare-Tink
+// thought signature. Callers sending to Gemini endpoints that do not accept
+// bare-Tink must treat such signatures as incompatible.
 func IsGeminiVertexBareTinkSignature(rawSignature string) bool {
 	info, err := InspectGeminiThoughtSignature(
 		SignaturePayloadWithoutProviderPrefix(rawSignature),

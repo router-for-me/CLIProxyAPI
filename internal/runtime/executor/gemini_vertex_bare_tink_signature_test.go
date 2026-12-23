@@ -112,6 +112,202 @@ func TestAntigravityExecutorReplacesVertexBareTinkSignature(t *testing.T) {
 	}
 }
 
+func TestAntigravityExecutorPreservesOwnedBareTinkSignatures(t *testing.T) {
+	internalcache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(internalcache.ClearAntigravityCredentialSignatures)
+
+	funcSig := testVertexBareTinkSignature()
+	textPayload := []byte{0x01, 0x8f, 0x3d, 0x6b, 0x5f}
+	for len(textPayload) < 405 {
+		textPayload = append(textPayload, byte(0xB0+len(textPayload)%0x20))
+	}
+	textSig := base64.StdEncoding.EncodeToString(textPayload)
+
+	history := []byte(`{"contents":[` +
+		`{"role":"user","parts":[{"text":"list"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + funcSig + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"list_dir","response":{"files":[]}}}]},` +
+		`{"role":"model","parts":[{"text":"done","thoughtSignature":"` + textSig + `"}]},` +
+		`{"role":"user","parts":[{"text":"next"}]}],` +
+		`"tools":[{"functionDeclarations":[{"name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}]}`)
+
+	assertPreserved := func(t *testing.T, body []byte) {
+		t.Helper()
+		var gotFuncSig, gotTextSig string
+		for _, content := range ojson.GetBytes(body, "request.contents").Array() {
+			for _, part := range content.Get("parts").Array() {
+				if part.Get("functionCall").Exists() {
+					gotFuncSig = part.Get("thoughtSignature").String()
+				}
+				if part.Get("text").String() == "done" {
+					gotTextSig = part.Get("thoughtSignature").String()
+				}
+			}
+		}
+		if gotFuncSig != funcSig {
+			t.Fatalf("functionCall thoughtSignature = %q, want %q; body=%s", gotFuncSig, funcSig, body)
+		}
+		if gotTextSig != textSig {
+			t.Fatalf("text part thoughtSignature = %q, want %q; body=%s", gotTextSig, textSig, body)
+		}
+	}
+
+	t.Run("execute", func(t *testing.T) {
+		var upstreamBody []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			upstreamBody = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":` + vertexBareTinkTestOKResponse + `}`))
+		}))
+		defer server.Close()
+
+		exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+		auth := testAntigravityAuth(server.URL)
+		auth.Metadata["project_id"] = "project-1"
+		scope := antigravitySignatureOwnershipScope(auth)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, funcSig)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, textSig)
+
+		req := cliproxyexecutor.Request{Model: "gemini-4-neon-high", Payload: history}
+		if _, errExec := exec.Execute(context.Background(), auth, req, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			OriginalRequest: req.Payload,
+		}); errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		assertPreserved(t, upstreamBody)
+	})
+
+	t.Run("execute_stream", func(t *testing.T) {
+		var upstreamBody []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			upstreamBody = body
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"response\":" + vertexBareTinkTestOKResponse + "}\n\n"))
+		}))
+		defer server.Close()
+
+		exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+		auth := testAntigravityAuth(server.URL)
+		auth.Metadata["project_id"] = "project-1"
+		scope := antigravitySignatureOwnershipScope(auth)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, funcSig)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, textSig)
+
+		req := cliproxyexecutor.Request{Model: "gemini-4-neon-high", Payload: history}
+		streamRes, errStream := exec.ExecuteStream(context.Background(), auth, req, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			OriginalRequest: req.Payload,
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for chunk := range streamRes.Chunks {
+			if chunk.Err != nil {
+				t.Fatalf("stream chunk error = %v", chunk.Err)
+			}
+		}
+		assertPreserved(t, upstreamBody)
+	})
+
+	t.Run("count_tokens", func(t *testing.T) {
+		var upstreamBody []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Fatalf("read request body: %v", errRead)
+			}
+			upstreamBody = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"totalTokens":42}`))
+		}))
+		defer server.Close()
+
+		exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+		auth := testAntigravityAuth(server.URL)
+		auth.Metadata["project_id"] = "project-1"
+		scope := antigravitySignatureOwnershipScope(auth)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, funcSig)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), scope, textSig)
+
+		req := cliproxyexecutor.Request{Model: "gemini-4-neon-high", Payload: history}
+		if _, errCount := exec.CountTokens(context.Background(), auth, req, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			OriginalRequest: req.Payload,
+		}); errCount != nil {
+			t.Fatalf("CountTokens() error = %v", errCount)
+		}
+		assertPreserved(t, upstreamBody)
+	})
+
+	t.Run("foreign_account_bare_tink_scrubbed", func(t *testing.T) {
+		internalcache.ClearAntigravityCredentialSignatures()
+
+		var upstreamBody []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Fatalf("read request body: %v", errRead)
+			}
+			upstreamBody = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"response":` + vertexBareTinkTestOKResponse + `}`))
+		}))
+		defer server.Close()
+
+		exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+		ownerAuth := testAntigravityAuth(server.URL)
+		ownerAuth.ID = "owner-account"
+		ownerAuth.Metadata["project_id"] = "project-owner"
+		ownerScope := antigravitySignatureOwnershipScope(ownerAuth)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), ownerScope, funcSig)
+		internalcache.RecordAntigravityCredentialSignatureContext(t.Context(), ownerScope, textSig)
+
+		otherAuth := testAntigravityAuth(server.URL)
+		otherAuth.ID = "other-account"
+		otherAuth.Metadata["access_token"] = "other-token"
+		otherAuth.Metadata["project_id"] = "project-other"
+
+		req := cliproxyexecutor.Request{Model: "gemini-4-neon-high", Payload: history}
+		if _, errExec := exec.Execute(context.Background(), otherAuth, req, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatGemini,
+			ResponseFormat:  sdktranslator.FormatGemini,
+			OriginalRequest: req.Payload,
+		}); errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+
+		var gotFuncSig, gotTextSig string
+		for _, content := range ojson.GetBytes(upstreamBody, "request.contents").Array() {
+			for _, part := range content.Get("parts").Array() {
+				if part.Get("functionCall").Exists() {
+					gotFuncSig = part.Get("thoughtSignature").String()
+				}
+				if part.Get("text").String() == "done" {
+					gotTextSig = part.Get("thoughtSignature").String()
+				}
+			}
+		}
+		if gotFuncSig != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("foreign functionCall thoughtSignature = %q, want bypass sentinel; body=%s", gotFuncSig, upstreamBody)
+		}
+		if gotTextSig != "" {
+			t.Fatalf("foreign text part thoughtSignature = %q, want stripped; body=%s", gotTextSig, upstreamBody)
+		}
+	})
+}
+
 func TestGeminiVertexSanitizePreservesBareTinkSignature(t *testing.T) {
 	sig := testVertexBareTinkSignature()
 	out := internalsignature.SanitizeGeminiRequestThoughtSignatures(vertexBareTinkGeminiHistory(sig), "contents")

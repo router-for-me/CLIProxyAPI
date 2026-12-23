@@ -606,7 +606,7 @@ func sanitizeAntigravityGeminiRequestSignatures(modelName string, rawJSON []byte
 	if !antigravityUsesReasoningReplayCache(modelName) {
 		return rawJSON
 	}
-	rawJSON = internalsignature.SanitizeNonVertexGeminiRequestThoughtSignatures(rawJSON, "request.contents")
+	rawJSON = internalsignature.SanitizeGeminiRequestThoughtSignatures(rawJSON, "request.contents")
 	return normalizeAntigravityGeminiFunctionResponseRoles(rawJSON)
 }
 
@@ -660,7 +660,7 @@ func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
 	}
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "request.contents")
+	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "request.contents")
 	normalizeAntigravityGeminiFunctionResponseRolesDoc(doc)
 }
 

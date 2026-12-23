@@ -54,7 +54,8 @@ func SanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 }
 
 // SanitizeNonVertexGeminiRequestThoughtSignatures applies the same policy for
-// Gemini endpoints other than Vertex AI (Antigravity, AI Studio, Gemini API).
+// Gemini endpoints that reject bare-Tink signatures (AI Studio and Gemini API
+// without allow-vertex-signatures).
 func SanitizeNonVertexGeminiRequestThoughtSignatures(payload []byte, contentsPath string) []byte {
 	return sanitizeGeminiRequestThoughtSignatures(payload, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
 }
