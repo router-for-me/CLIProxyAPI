@@ -300,11 +300,7 @@ func ClaudeInlineToolAdditionDefinition(part ojson.Result) (ojson.Result, bool) 
 	if part.Get("type").String() != "tool_addition" {
 		return ojson.Result{}, false
 	}
-	toolSpec := part.Get("tool")
-	if toolSpec.Get("type").String() != "tool_definition" && !toolSpec.Get("definition").IsObject() {
-		return ojson.Result{}, false
-	}
-	def := toolSpec.Get("definition")
+	def := part.Get("tool.definition")
 	return def, def.IsObject()
 }
 
