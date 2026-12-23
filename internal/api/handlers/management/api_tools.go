@@ -141,6 +141,14 @@ func (h *Handler) APICall(c *gin.Context) {
 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
 	auth := h.authByIndex(authIndex)
 
+	insecure := false
+	if c.GetBool(ConfigV8ContextKey) {
+		insecure = auth.InsecureTLS()
+		if body.Insecure != nil {
+			insecure = *body.Insecure
+		}
+	}
+
 	reqHeaders := body.Header
 	if reqHeaders == nil {
 		reqHeaders = map[string]string{}
@@ -153,7 +161,7 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	resolveToken := func() error {
 		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
+			token, tokenErr = h.resolveTokenForAuthWithInsecure(c.Request.Context(), auth, requestProxyURL, insecure)
 			tokenResolved = true
 		}
 		if token == "" {
@@ -215,13 +223,6 @@ func (h *Handler) APICall(c *gin.Context) {
 		req.Host = hostOverride
 	}
 
-	insecure := false
-	if c.GetBool(ConfigV8ContextKey) {
-		insecure = auth.InsecureTLS()
-		if body.Insecure != nil {
-			insecure = *body.Insecure
-		}
-	}
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
@@ -283,12 +284,16 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
+	return h.resolveTokenForAuthWithInsecure(ctx, auth, requestProxyURL, false)
+}
+
+func (h *Handler) resolveTokenForAuthWithInsecure(ctx context.Context, auth *coreauth.Auth, requestProxyURL string, insecure bool) (string, error) {
 	if auth == nil {
 		return "", nil
 	}
 
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
-		token, errToken := h.refreshAntigravityOAuthAccessToken(ctx, auth, requestProxyURL)
+		token, errToken := h.refreshAntigravityOAuthAccessTokenWithInsecure(ctx, auth, requestProxyURL, insecure)
 		return token, errToken
 	}
 
@@ -552,6 +557,10 @@ func xaiOAuthTokenNeedsRefresh(auth *coreauth.Auth) bool {
 }
 
 func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
+	return h.refreshAntigravityOAuthAccessTokenWithInsecure(ctx, auth, requestProxyURL, false)
+}
+
+func (h *Handler) refreshAntigravityOAuthAccessTokenWithInsecure(ctx context.Context, auth *coreauth.Auth, requestProxyURL string, insecure bool) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -596,7 +605,7 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 	base := auth.Clone()
 	httpClient := &http.Client{
 		Timeout:   defaultAPICallTimeout,
-		Transport: h.apiCallTransport(auth, requestProxyURL),
+		Transport: h.apiCallTransportWithInsecure(auth, requestProxyURL, insecure),
 	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -876,7 +885,7 @@ func (h *Handler) authByIndex(authIndex string) *coreauth.Auth {
 }
 
 func (h *Handler) apiCallTransport(auth *coreauth.Auth, requestProxyURL string) http.RoundTripper {
-	return h.apiCallTransportWithInsecure(auth, requestProxyURL, auth.InsecureTLS())
+	return h.apiCallTransportWithInsecure(auth, requestProxyURL, false)
 }
 
 func (h *Handler) apiCallTransportWithInsecure(auth *coreauth.Auth, requestProxyURL string, insecure bool) http.RoundTripper {

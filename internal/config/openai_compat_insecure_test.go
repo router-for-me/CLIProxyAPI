@@ -96,6 +96,69 @@ api-keys:
 	}
 }
 
+func TestSaveConfigPreserveCommentsOpenAICompatInsecureTrueToFalse(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "legacy",
+			raw: `openai-compatibility:
+  - name: compat
+    base-url: https://compat.example/v1
+    insecure: true
+    api-key-entries:
+      - api-key: key
+`,
+		},
+		{
+			name: "v8",
+			raw: `config-version: 8
+api-keys:
+  openai-compatibility:
+    - name: compat
+      base-url: https://compat.example/v1
+      insecure: true
+      keys:
+        - api-key: key
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, errLoad := LoadConfig(path)
+			if errLoad != nil {
+				t.Fatal(errLoad)
+			}
+			if len(cfg.OpenAICompatibility) != 1 || !cfg.OpenAICompatibility[0].Insecure {
+				t.Fatalf("loaded Insecure = %+v, want true", cfg.OpenAICompatibility)
+			}
+			cfg.OpenAICompatibility[0].Insecure = false
+			if errSave := SaveConfigPreserveComments(path, cfg); errSave != nil {
+				t.Fatalf("SaveConfigPreserveComments() error = %v", errSave)
+			}
+			saved, errRead := os.ReadFile(path)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			if strings.Contains(string(saved), "insecure: true") {
+				t.Fatalf("saved config still contains insecure: true:\n%s", saved)
+			}
+			reloaded, errReload := LoadConfig(path)
+			if errReload != nil {
+				t.Fatal(errReload)
+			}
+			if len(reloaded.OpenAICompatibility) != 1 || reloaded.OpenAICompatibility[0].Insecure {
+				t.Fatalf("reloaded Insecure = %+v, want false", reloaded.OpenAICompatibility)
+			}
+		})
+	}
+}
+
 func TestOpenAICompatInsecureHotReload(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	write := func(insecure bool) {

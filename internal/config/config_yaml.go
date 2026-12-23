@@ -118,6 +118,7 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 
 	// Merge generated into original in-place, preserving comments/order of existing nodes.
 	mergeMappingPreserve(original.Content[0], generated.Content[0])
+	syncOpenAICompatInsecurePresence(original.Content[0], generated.Content[0])
 	if err = restoreV8Layout(original.Content[0], layout, data, generated.Content[0]); err != nil {
 		return nil, nil, nil, err
 	}
@@ -1053,6 +1054,31 @@ func NormalizeCollectionNodeStyles(node *yaml.Node) {
 		}
 	default:
 		// Scalars keep their existing style to preserve quoting
+	}
+}
+
+// syncOpenAICompatInsecurePresence removes a stale insecure key when the
+// generated OpenAI-compatible provider omits it because Insecure is false.
+// This makes true -> false saves deterministic regardless of merge pruning.
+func syncOpenAICompatInsecurePresence(root, generated *yaml.Node) {
+	dstSeq := yamlPath(root, "openai-compatibility")
+	srcSeq := yamlPath(generated, "openai-compatibility")
+	if dstSeq == nil || srcSeq == nil || dstSeq.Kind != yaml.SequenceNode || srcSeq.Kind != yaml.SequenceNode {
+		return
+	}
+	limit := len(dstSeq.Content)
+	if len(srcSeq.Content) < limit {
+		limit = len(srcSeq.Content)
+	}
+	for i := range limit {
+		dst := dstSeq.Content[i]
+		src := srcSeq.Content[i]
+		if dst == nil || src == nil || dst.Kind != yaml.MappingNode || src.Kind != yaml.MappingNode {
+			continue
+		}
+		if findMapKeyIndex(src, "insecure") < 0 {
+			removeMapKey(dst, "insecure")
+		}
 	}
 }
 

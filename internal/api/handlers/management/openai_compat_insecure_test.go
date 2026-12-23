@@ -86,6 +86,60 @@ api-keys:
 	}
 }
 
+func TestLegacyQuotaProbeKeepsStrictTLS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"summary":[{"key":"balance","label":"Balance","value":42,"unit":"credits"}]}`))
+	}))
+	defer server.Close()
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{
+		ID:         "legacy-quota-insecure",
+		FileName:   "legacy-quota.json",
+		Provider:   "probe-provider",
+		Attributes: map[string]string{coreauth.AttributeInsecureTLS: "true"},
+		Metadata: map[string]any{
+			"quota_probe": map[string]any{"url": server.URL, "method": "GET"},
+		},
+	}
+	authIndex := auth.EnsureIndex()
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v0/management/quota/fetch", strings.NewReader(`{"auth_index":"`+authIndex+`"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	h.FetchCredentialQuota(ctx)
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("legacy quota probe code=%d, want 502 (strict TLS); body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestAPICallTransportStrictUnlessOptedIn(t *testing.T) {
+	t.Parallel()
+	h := &Handler{}
+	auth := &coreauth.Auth{Attributes: map[string]string{coreauth.AttributeInsecureTLS: "true"}}
+
+	strictTransport, ok := h.apiCallTransport(auth, "").(*http.Transport)
+	if !ok {
+		t.Fatal("strict api-call transport is not *http.Transport")
+	}
+	if strictTransport.TLSClientConfig != nil && strictTransport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("apiCallTransport honored auth insecure policy without opt-in")
+	}
+	insecureTransport, ok := h.apiCallTransportWithInsecure(auth, "", true).(*http.Transport)
+	if !ok {
+		t.Fatal("insecure api-call transport is not *http.Transport")
+	}
+	if insecureTransport.TLSClientConfig == nil || !insecureTransport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("apiCallTransportWithInsecure(..., true) did not disable TLS verification")
+	}
+}
+
 func TestPutOpenAICompatLegacyIgnoresInsecure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "config.yaml")
