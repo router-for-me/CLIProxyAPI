@@ -5246,6 +5246,56 @@ func TestIssue8032_NormalizeJSONSchemaNumericProtoTypes(t *testing.T) {
 		}
 	})
 
+	t.Run("normalizes string schema types without rewriting literal values", func(t *testing.T) {
+		input := `{
+			"type": "OBJECT",
+			"properties": {
+				"text": {"type": "STRING"},
+				"count": {"type": "INTEGER"},
+				"enabled": {"type": "BOOLEAN"},
+				"values": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+				"union": {"type": ["STRING", "NULL"]},
+				"literal": {"type": "STRING", "default": {"type": "OBJECT"}, "enum": [{"type": "ARRAY"}], "example": {"type": "BOOLEAN"}},
+				"unknown": {"type": "CUSTOM"}
+			},
+			"additionalProperties": {"type": "OBJECT"}
+		}`
+		got := NormalizeJSONSchemaNumericConstraints(input)
+		parsed := ojson.Parse(got)
+
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{"type", "object"},
+			{"properties.text.type", "string"},
+			{"properties.count.type", "integer"},
+			{"properties.enabled.type", "boolean"},
+			{"properties.values.type", "array"},
+			{"properties.values.items.type", "number"},
+			{"properties.union.type.0", "string"},
+			{"properties.union.type.1", "null"},
+			{"additionalProperties.type", "object"},
+		} {
+			if gotType := parsed.Get(tc.path); gotType.Type != ojson.String || gotType.String() != tc.want {
+				t.Errorf("%s = %s (type %v), want string %q; output=%s", tc.path, gotType.Raw, gotType.Type, tc.want, got)
+			}
+		}
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{"properties.literal.default.type", "OBJECT"},
+			{"properties.literal.enum.0.type", "ARRAY"},
+			{"properties.literal.example.type", "BOOLEAN"},
+			{"properties.unknown.type", "CUSTOM"},
+		} {
+			if gotType := parsed.Get(tc.path); gotType.Type != ojson.String || gotType.String() != tc.want {
+				t.Errorf("literal %s = %s (type %v), want string %q; output=%s", tc.path, gotType.Raw, gotType.Type, tc.want, got)
+			}
+		}
+	})
+
 	t.Run("normalizes unicode-escaped type keyword", func(t *testing.T) {
 		input := `{"\u0074ype":6,"\u0070roperties":{"q":{"\u0074ype":1}}}`
 		got := NormalizeJSONSchemaNumericConstraints(input)
@@ -5360,6 +5410,30 @@ func TestIssue8032_NormalizeJSONSchemaNumericProtoTypes(t *testing.T) {
 			t.Fatalf("non-object numeric type must not wrap unknown nested map into properties: %s", got)
 		}
 	})
+}
+
+func TestNormalizeJSONSchemaStringTypes_Boundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"mixed case", `{"type":"Object","properties":{"value":{"type":"sTrInG"}}}`, `{"type":"object","properties":{"value":{"type":"string"}}}`},
+		{"type array only", `{"type":["STRING","NULL"]}`, `{"type":["string","null"]}`},
+		{"escaped keyword and value", `{"type":"OBJECT"}`, `{"type":"object"}`},
+		{"missing type", `{"description":"unchanged"}`, `{"description":"unchanged"}`},
+		{"already lowercase", `{"type":"object","properties":{"value":{"type":"string"}}}`, `{"type":"object","properties":{"value":{"type":"string"}}}`},
+		{"unknown type", `{"type":"CUSTOM"}`, `{"type":"CUSTOM"}`},
+		{"literal only", `{"default":{"type":"OBJECT"},"x-data":{"type":"STRING"}}`, `{"default":{"type":"OBJECT"},"x-data":{"type":"STRING"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeJSONSchemaNumericConstraints(tc.input)
+			compareJSON(t, tc.want, got)
+			if second := NormalizeJSONSchemaNumericConstraints(got); second != got {
+				t.Fatalf("normalization is not idempotent: %s -> %s", got, second)
+			}
+		})
+	}
 }
 
 func TestIssue8571_EmptyEnumValuesStripped(t *testing.T) {
