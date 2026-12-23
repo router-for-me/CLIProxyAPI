@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -32,24 +33,35 @@ func TestAntigravityDualClientGrantAndRefresh(t *testing.T) {
 			metadata   map[string]any
 			wantID     string
 			wantSecret string
+			wantScope  string
 		}{
 			{
 				name:       "legacy_consumer",
 				metadata:   map[string]any{"type": "antigravity", "refresh_token": "rt-old"},
 				wantID:     antigravity.ClientID,
 				wantSecret: antigravity.ClientSecret,
+				wantScope:  "",
 			},
 			{
 				name:       "unified_oauth_client",
 				metadata:   map[string]any{"type": "antigravity", "refresh_token": "rt-uni", "oauth_client": "unified"},
 				wantID:     antigravity.UnifiedClientID,
 				wantSecret: antigravity.UnifiedClientSecret,
+				wantScope:  strings.Join(antigravity.Scopes, " "),
+			},
+			{
+				name:       "unified_without_aicode_uses_business_scopes",
+				metadata:   map[string]any{"type": "antigravity", "refresh_token": "rt-biz", "oauth_client": "unified", "aicode_scope_granted": false},
+				wantID:     antigravity.UnifiedClientID,
+				wantSecret: antigravity.UnifiedClientSecret,
+				wantScope:  strings.Join(antigravity.UnifiedBusinessScopes, " "),
 			},
 			{
 				name:       "agy_unified_bool",
 				metadata:   map[string]any{"type": "antigravity", "refresh_token": "rt-agy", "unified": true},
 				wantID:     antigravity.UnifiedClientID,
 				wantSecret: antigravity.UnifiedClientSecret,
+				wantScope:  strings.Join(antigravity.Scopes, " "),
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -74,11 +86,53 @@ func TestAntigravityDualClientGrantAndRefresh(t *testing.T) {
 				if err != nil || !res.Acquired || res.Auth == nil {
 					t.Fatalf("RefreshCredential() = (%+v, %v), want acquired", res, err)
 				}
-				if gotForm.Get("client_id") != tc.wantID || gotForm.Get("client_secret") != tc.wantSecret {
-					t.Fatalf("refresh form client = (%q, %q), want (%q, %q)", gotForm.Get("client_id"), gotForm.Get("client_secret"), tc.wantID, tc.wantSecret)
+				if gotForm.Get("client_id") != tc.wantID || gotForm.Get("client_secret") != tc.wantSecret || gotForm.Get("scope") != tc.wantScope {
+					t.Fatalf("refresh form = (id=%q, sec=%q, scope=%q), want (%q, %q, %q)", gotForm.Get("client_id"), gotForm.Get("client_secret"), gotForm.Get("scope"), tc.wantID, tc.wantSecret, tc.wantScope)
 				}
 			})
 		}
+
+		t.Run("Unified RefreshCredential falls back to business scopes on invalid_scope", func(t *testing.T) {
+			var seenScopes []string
+			client := &http.Client{
+				Transport: browserGrantTransport(func(r *http.Request) (*http.Response, error) {
+					body, _ := io.ReadAll(r.Body)
+					form, _ := url.ParseQuery(string(body))
+					seenScopes = append(seenScopes, form.Get("scope"))
+					if len(seenScopes) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusBadRequest,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_scope"}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"biz-refreshed-at","expires_in":3600,"token_type":"Bearer"}`)),
+					}, nil
+				}),
+			}
+			record := &coreauth.Auth{
+				ID:       "ag-uni-fallback.json",
+				Provider: "antigravity",
+				Metadata: map[string]any{"type": "antigravity", "refresh_token": "rt-uni", "oauth_client": "unified"},
+			}
+			res, err := RefreshCredential(context.Background(), nil, record, client)
+			if err != nil || !res.Acquired || res.Auth == nil || len(seenScopes) != 2 {
+				t.Fatalf("RefreshCredential fallback = (%+v, %v, scopes=%v)", res, err, seenScopes)
+			}
+			if seenScopes[0] != strings.Join(antigravity.Scopes, " ") || seenScopes[1] != strings.Join(antigravity.UnifiedBusinessScopes, " ") {
+				t.Fatalf("unexpected fallback scopes: %v", seenScopes)
+			}
+
+			// Verify ExchangeAntigravityGrantForMetadata populates omitted response scope from the winning request.
+			seenScopes = nil
+			grant, errGrant := ExchangeAntigravityGrantForMetadata(context.Background(), client, "rt-uni", map[string]any{"oauth_client": "unified"}, time.Now)
+			if errGrant != nil || grant == nil || grant.Scope != strings.Join(antigravity.UnifiedBusinessScopes, " ") {
+				t.Fatalf("ExchangeAntigravityGrantForMetadata fallback grant = (%+v, %v), want business scopes", grant, errGrant)
+			}
+		})
 	})
 }
 
@@ -171,5 +225,45 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 	}
 	if record.Metadata["aicode_scope_granted"] != true {
 		t.Fatalf("aicode_scope_granted = %v, want true", record.Metadata["aicode_scope_granted"])
+	}
+}
+
+func TestFetchAntigravityProjectIDWithTierForMetadataAccountTrack(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		metadata  map[string]any
+		wantTrack string
+	}{
+		{
+			name:      "unified_sets_consumer_track",
+			metadata:  map[string]any{"oauth_client": "unified"},
+			wantTrack: antigravity.AccountTrackConsumer,
+		},
+		{
+			name:      "legacy_omits_track",
+			metadata:  nil,
+			wantTrack: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenTrack string
+			client := &http.Client{
+				Transport: browserGrantTransport(func(r *http.Request) (*http.Response, error) {
+					seenTrack = r.Header.Get(antigravity.AccountTrackHeader)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"cloudaicompanionProject":"aicode-consumers","paidTier":{"id":"ws-gemini-teams-premium-tier"}}`)),
+					}, nil
+				}),
+			}
+			projectID, paidTier, errFetch := FetchAntigravityProjectIDWithTierForMetadata(t.Context(), "tok", tc.metadata, client)
+			if errFetch != nil || projectID != "aicode-consumers" || paidTier != "ws-gemini-teams-premium-tier" {
+				t.Fatalf("FetchAntigravityProjectIDWithTierForMetadata() = (%q, %q, %v)", projectID, paidTier, errFetch)
+			}
+			if seenTrack != tc.wantTrack {
+				t.Fatalf("%s = %q, want %q", antigravity.AccountTrackHeader, seenTrack, tc.wantTrack)
+			}
+		})
 	}
 }
