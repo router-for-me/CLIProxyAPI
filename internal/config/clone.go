@@ -3,7 +3,7 @@ package config
 import (
 	"reflect"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 var yamlNodeType = reflect.TypeOf(yaml.Node{})

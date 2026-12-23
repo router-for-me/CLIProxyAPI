@@ -23,7 +23,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // CheckConfigDiagnostic describes a single validation error or advisory warning.
@@ -569,6 +569,13 @@ func redactURLForDiagnostic(u *url.URL) string {
 	}
 }
 
+// yamlErrorsHeaders are the headings the YAML library puts before its conversion errors
+// (the current release says "construct", the previous one said "unmarshal").
+var yamlErrorsHeaders = []string{"yaml: construct errors:", "yaml: unmarshal errors:"}
+
+// yamlConversionMarkers precede the offending scalar in a conversion error.
+var yamlConversionMarkers = []string{"cannot construct ", "cannot unmarshal "}
+
 var trustedDiagnosticSuffixes = []string{
 	": must be \"sync\", \"batch\", or \"periodic\"",
 	" (supported: \"claude-code-cli\" or empty)",
@@ -586,15 +593,21 @@ func sanitizeDiagnosticError(err error) string {
 	var typeErr *yaml.TypeError
 	if errors.As(err, &typeErr) {
 		raw := err.Error()
-		prefix := ""
-		if idx := strings.Index(raw, "yaml: unmarshal errors:"); idx > 0 {
-			prefix = sanitizeDiagnosticMessage(raw[:idx])
+		prefix, header := "", yamlErrorsHeaders[0]
+		for _, candidate := range yamlErrorsHeaders {
+			if idx := strings.Index(raw, candidate); idx >= 0 {
+				header = candidate
+				if idx > 0 {
+					prefix = sanitizeDiagnosticMessage(raw[:idx])
+				}
+				break
+			}
 		}
 		sanitized := make([]string, 0, len(typeErr.Errors))
 		for _, item := range typeErr.Errors {
 			sanitized = append(sanitized, sanitizeDiagnosticMessage(item))
 		}
-		return prefix + "yaml: unmarshal errors:\n  " + strings.Join(sanitized, "\n  ")
+		return prefix + header + "\n  " + strings.Join(sanitized, "\n  ")
 	}
 
 	msg := err.Error()
@@ -637,7 +650,13 @@ func sanitizeDiagnosticMessage(msg string) string {
 }
 
 func redactYAMLUnmarshalBackticks(msg string) string {
-	const prefixMarker = "cannot unmarshal "
+	for _, marker := range yamlConversionMarkers {
+		msg = redactBackticksAfter(msg, marker)
+	}
+	return msg
+}
+
+func redactBackticksAfter(msg, prefixMarker string) string {
 	const intoMarker = "` into "
 	searchFrom := 0
 	for {

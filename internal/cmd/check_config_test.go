@@ -314,14 +314,14 @@ func TestCheckConfigRedactsSecretsInParseAndValidationErrors(t *testing.T) {
 			yaml:         "config-version: 8\nserver:\n  port: 8317\naccess:\n  api-keys: \"sk-yaml-type-secret-123\"\n",
 			wantCode:     "config_parse_failed",
 			forbidden:    []string{"sk-yaml-type-secret-123"},
-			wantContains: []string{"cannot unmarshal", "<redacted>"},
+			wantContains: []string{"cannot construct", "<redacted>"},
 		},
 		{
 			name:         "yaml_type_error_port_secret",
 			yaml:         "config-version: 8\nserver:\n  port: \"sk-port-type-secret-456\"\n",
 			wantCode:     "config_parse_failed",
 			forbidden:    []string{"sk-port-type-secret-456"},
-			wantContains: []string{"cannot unmarshal", "<redacted>"},
+			wantContains: []string{"cannot construct", "<redacted>"},
 		},
 		{
 			name:         "quoted_config_validation_error_secret",

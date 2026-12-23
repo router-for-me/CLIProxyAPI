@@ -7,9 +7,9 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/text/encoding"
 	textunicode "golang.org/x/text/encoding/unicode"
-	"gopkg.in/yaml.v3"
 )
 
 // DecodeFirstConfigDocument validates the complete YAML stream before returning

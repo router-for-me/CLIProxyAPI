@@ -9,8 +9,8 @@ import (
 	"os"
 
 	log "github.com/sirupsen/logrus"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 // LoadConfig loads the configuration and applies startup file rewrites.
