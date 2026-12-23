@@ -7,10 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
-
-// requestIDKey is the context key for storing/retrieving request IDs.
-type requestIDKey struct{}
 
 // ginRequestIDKey is the Gin context key for request IDs.
 const ginRequestIDKey = "__request_id__"
@@ -49,19 +47,13 @@ func ShortRequestID(requestID string) string {
 
 // WithRequestID returns a new context with the request ID attached.
 func WithRequestID(ctx context.Context, requestID string) context.Context {
-	return context.WithValue(ctx, requestIDKey{}, requestID)
+	return util.WithRequestID(ctx, requestID)
 }
 
 // GetRequestID retrieves the request ID from the context.
 // Returns empty string if not found.
 func GetRequestID(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	if id, ok := ctx.Value(requestIDKey{}).(string); ok {
-		return id
-	}
-	return ""
+	return util.GetRequestID(ctx)
 }
 
 // SetGinRequestID stores the request ID in the Gin context.

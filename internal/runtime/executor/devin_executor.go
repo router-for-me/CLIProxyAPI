@@ -493,7 +493,7 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 		}
 	}
 
-	chatModelUID := helps.ResolveDevinChatModelUID(req.Model, thinkingLevel, budgetTokens)
+	chatModelUID := helps.ResolveDevinChatModelUIDContext(ctx, req.Model, thinkingLevel, budgetTokens)
 
 	helps.RestoreDevinToolCallIDs(prompts)
 	matcher := e.getSensitiveWordMatcher()

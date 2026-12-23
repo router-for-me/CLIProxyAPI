@@ -671,7 +671,7 @@ func resolveClaudeContinuityTags(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(payload))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
@@ -746,7 +746,7 @@ func resolveClaudeContinuityTagsDoc(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageTextDoc(doc))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
@@ -778,6 +778,16 @@ func resolveClaudeContinuityTagsDoc(
 		cCtx.PreviousRequestID = ""
 	}
 	return prevReq, promptID, cCtx, true
+}
+
+// deriveClaudeDeterministicPromptID generates a deterministic RFC 4122 UUIDv4
+// prompt ID scoped to the selected credential, session, and initial user
+// message so one conversation stays cache-stable on one credential while
+// differing across credentials and sessions.
+func deriveClaudeDeterministicPromptID(auth *cliproxyauth.Auth, sessionID, messageText string) string {
+	apiKey, _ := claudeCreds(auth)
+	credScope := helps.ClaudeCredentialSessionScope(auth, apiKey)
+	return helps.ClaudeDeterministicPromptID("cpa:prompt:" + credScope + "\x00" + sessionID + "\x00" + messageText)
 }
 
 func claudeBillingFingerprintMessageText(payload []byte) string {
@@ -1317,12 +1327,12 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.351", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 func checkSystemInstructionsWithModeDoc(doc *ojson.Doc, strictMode bool, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.351", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude

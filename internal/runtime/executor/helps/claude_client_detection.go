@@ -724,7 +724,8 @@ func plausibleClaudeCodeVersion(candidate claudeCLIVersion, cfg *config.Config) 
 	if !okBaseline {
 		return false
 	}
-	if baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
+	if baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
+		baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
 		baseline.patch = 321
 	}
 	return plausibleClaudeCLIVersion(candidate, baseline)

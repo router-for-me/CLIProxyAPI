@@ -336,6 +336,10 @@ Native macOS schematic and PCB design app with AI-assisted component creation, r
 
 [OpenCode](https://opencode.ai) plugin (`opencode-models-discovery`) that auto-discovers models from CLIProxyAPI's `/v1/models` endpoint and injects them at runtime without maintaining static `models` or `variants` blocks in `opencode.json`. Built-in `modelInfoFormat: "cliproxyapi"` combines `models.dev` capabilities with CLIProxyAPI's `/v1/models?client_version=...` catalog to overlay context/output limits and `supported_reasoning_levels` variants.
 
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+A lightweight, all-in-one Linux console built on CLIProxyAPI's native APIs. Run a personal pool, share one with friends, or manage separate pools for small teams and research groups. Start from scratch or connect existing instances on the same host. Assign admins per pool, add Codex accounts via OAuth and issue API keys. Deck integrates with Key Billing and Usage Keeper for per-key limits, usage reports and account quotas. Managed mode supports scheduled maintenance and can automatically pause and resume Codex accounts based on quota. Model requests stay on your existing gateway.
+
 > [!NOTE]  
 > If you developed a project based on CLIProxyAPI, please open a PR to add it to this list.
 

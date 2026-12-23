@@ -34,6 +34,46 @@ func TestAuthKind(t *testing.T) {
 			want: AuthKindOAuth,
 		},
 		{
+			name: "attribute wins over conflicting metadata",
+			auth: &Auth{Attributes: map[string]string{AttributeAuthKind: "api-key"}, Metadata: map[string]any{AttributeAuthKind: "oauth"}},
+			want: AuthKindAPIKey,
+		},
+		{
+			name: "explicit metadata wins over legacy api key",
+			auth: &Auth{Attributes: map[string]string{AttributeAPIKey: "k"}, Metadata: map[string]any{AttributeAuthKind: "oauth2"}},
+			want: AuthKindOAuth,
+		},
+		{
+			name: "codex siwc overrides explicit api key",
+			auth: &Auth{Provider: "codex", Attributes: map[string]string{AttributeAuthKind: "apikey"}, Metadata: map[string]any{"use_siwc": true}},
+			want: AuthKindOAuth,
+		},
+		{
+			name: "claude ignores codex siwc",
+			auth: &Auth{Provider: "claude", Attributes: map[string]string{AttributeAuthKind: "apikey"}, Metadata: map[string]any{"use_siwc": true}},
+			want: AuthKindAPIKey,
+		},
+		{
+			name: "nested token",
+			auth: &Auth{Metadata: map[string]any{"token": map[string]any{"access_token": "token"}}},
+			want: AuthKindOAuth,
+		},
+		{
+			name: "nested siwc",
+			auth: &Auth{Metadata: map[string]any{"siwc": map[string]any{"refresh_token": "token"}}},
+			want: AuthKindOAuth,
+		},
+		{
+			name: "nested service account",
+			auth: &Auth{Metadata: map[string]any{"service_account": map[string]any{"client_email": "user@example.com"}}},
+			want: AuthKindOAuth,
+		},
+		{
+			name: "nil metadata",
+			auth: &Auth{},
+			want: "",
+		},
+		{
 			name: "unknown metadata shape",
 			auth: &Auth{Metadata: map[string]any{"type": "test"}},
 			want: "",

@@ -144,7 +144,7 @@ func (e *XAIExecutor) prepareResponsesRequestToDoc(ctx context.Context, req clip
 		helps.StripResponsesIncludeValuesDoc(doc, "output.encrypted_content", "web_search_call.results")
 	}
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), e.Identifier(), e.Identifier(), updatesChanged); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), e.Identifier(), e.Identifier(), updatesChanged); err != nil {
 		return nil, err
 	}
 
