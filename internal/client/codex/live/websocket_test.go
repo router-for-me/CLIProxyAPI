@@ -1,6 +1,7 @@
 package live
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 func TestHandleDirectWebsocketRejectsClientSecretModelMismatch(t *testing.T) {
@@ -287,5 +290,38 @@ func TestHandleDirectWebsocketRelaysStandardRealtimeFrames(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("upstream event not captured")
+	}
+}
+
+func TestHandleDirectWebsocketForwardsCallerScopeToAuthSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	selector := &metadataCaptureSelector{err: errors.New("stop after capture")}
+	manager := auth.NewManager(nil, selector, nil)
+	manager.RegisterExecutor(&captureExecutor{})
+	registerCredential(t, manager, &auth.Auth{
+		ID:       "codex-oauth",
+		Provider: "codex",
+		Status:   auth.StatusActive,
+		Metadata: map[string]any{"access_token": "oauth-token"},
+	})
+	handler := NewHandler(manager, nil)
+	router := gin.New()
+	router.GET("/v1/realtime", func(c *gin.Context) {
+		c.Set("userApiKey", "ws-caller-key")
+		c.Next()
+	}, handler.HandleRealtimeWebsocket)
+
+	request := httptest.NewRequest(http.MethodGet, "/v1/realtime?model=gpt-realtime", nil)
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if !selector.called {
+		t.Fatalf("selector.Pick was not called; status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	wantScope := coresession.CallerScope("ws-caller-key")
+	if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+		t.Fatalf("direct websocket selection metadata caller_scope = %q, want %q", got, wantScope)
 	}
 }
