@@ -867,22 +867,62 @@ func (h *Handler) GetOpenAICompat(c *gin.Context) {
 	c.JSON(200, gin.H{"openai-compatibility": h.openAICompatibilityWithAuthIndex()})
 }
 func (h *Handler) PutOpenAICompat(c *gin.Context) {
+	type legacyOpenAICompatibility struct {
+		Name                  string                             `json:"name"`
+		AccountID             string                             `json:"account-id,omitempty"`
+		Priority              int                                `json:"priority,omitempty"`
+		Disabled              bool                               `json:"disabled,omitempty"`
+		Prefix                string                             `json:"prefix,omitempty"`
+		BaseURL               string                             `json:"base-url"`
+		APIKeyEntries         []config.OpenAICompatibilityAPIKey `json:"api-key-entries,omitempty"`
+		ConnectionPool        *config.ProxyConnectionPoolConfig  `json:"connection-pool,omitempty"`
+		Models                []config.OpenAICompatibilityModel  `json:"models"`
+		Headers               map[string]string                  `json:"headers,omitempty"`
+		SupportPromptCacheKey bool                               `json:"support-prompt-cache-key,omitempty"`
+		DisableCooling        *bool                              `json:"disable-cooling,omitempty"`
+		RequestRetry          *int                               `json:"request-retry,omitempty"`
+		RequestScopedErrors   []config.RequestScopedErrorRule    `json:"request-scoped-errors,omitempty"`
+	}
+	toConfig := func(entries []legacyOpenAICompatibility) []config.OpenAICompatibility {
+		arr := make([]config.OpenAICompatibility, len(entries))
+		for i := range entries {
+			entry := entries[i]
+			arr[i] = config.OpenAICompatibility{
+				Name:                  entry.Name,
+				AccountID:             entry.AccountID,
+				Priority:              entry.Priority,
+				Disabled:              entry.Disabled,
+				Prefix:                entry.Prefix,
+				BaseURL:               entry.BaseURL,
+				APIKeyEntries:         entry.APIKeyEntries,
+				ConnectionPool:        entry.ConnectionPool,
+				Models:                entry.Models,
+				Headers:               entry.Headers,
+				SupportPromptCacheKey: entry.SupportPromptCacheKey,
+				DisableCooling:        entry.DisableCooling,
+				RequestRetry:          entry.RequestRetry,
+				RequestScopedErrors:   entry.RequestScopedErrors,
+			}
+		}
+		return arr
+	}
 	data, err := c.GetRawData()
 	if err != nil {
 		c.JSON(400, gin.H{"error": "failed to read body"})
 		return
 	}
-	var arr []config.OpenAICompatibility
-	if err = json.Unmarshal(data, &arr); err != nil {
+	var entries []legacyOpenAICompatibility
+	if err = json.Unmarshal(data, &entries); err != nil {
 		var obj struct {
-			Items []config.OpenAICompatibility `json:"items"`
+			Items []legacyOpenAICompatibility `json:"items"`
 		}
 		if err2 := json.Unmarshal(data, &obj); err2 != nil || len(obj.Items) == 0 {
 			c.JSON(400, gin.H{"error": "invalid body"})
 			return
 		}
-		arr = obj.Items
+		entries = obj.Items
 	}
+	arr := toConfig(entries)
 	filtered := make([]config.OpenAICompatibility, 0, len(arr))
 	for i := range arr {
 		normalizeOpenAICompatibilityEntry(&arr[i])

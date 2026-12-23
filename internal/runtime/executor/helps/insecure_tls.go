@@ -17,7 +17,7 @@ type RoundTripperCloner interface {
 	CloneWithRoundTripper(http.RoundTripper) http.RoundTripper
 }
 
-var insecureDefaultTransportCache = NewTransportCache[*http.Transport](1)
+var insecureTransportCache = NewTransportCache[*http.Transport](DefaultTransportCacheCapacity)
 
 // insecureTLSConfig returns a cloned TLS config with certificate verification disabled.
 func insecureTLSConfig(base *tls.Config) *tls.Config {
@@ -41,14 +41,14 @@ func ApplyInsecureTLS(transport *http.Transport) {
 }
 
 // WithInsecureTLS returns a RoundTripper that skips TLS certificate verification
-// without mutating shared transports. Standard *http.Transport values are cloned;
-// explicit RoundTripperCloner wrappers are cloned recursively; the default
-// transport is reused per TLS policy. If a custom RoundTripper cannot be
-// configured, the setting is surfaced in the log instead of being silently ignored.
+// without mutating shared transports. Standard *http.Transport values are cloned
+// and reused per source transport and TLS policy; explicit RoundTripperCloner
+// wrappers are cloned recursively. If a custom RoundTripper cannot be configured,
+// the setting is surfaced in the log instead of being silently ignored.
 func WithInsecureTLS(rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
 		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			return defaultInsecureTransport(base)
+			return insecureTransportFor(base)
 		}
 		rt = http.DefaultTransport
 	}
@@ -56,12 +56,7 @@ func WithInsecureTLS(rt http.RoundTripper) http.RoundTripper {
 		if transport == nil {
 			return rt
 		}
-		if base, defaultOK := http.DefaultTransport.(*http.Transport); defaultOK && base == transport {
-			return defaultInsecureTransport(transport)
-		}
-		cloned := transport.Clone()
-		ApplyInsecureTLS(cloned)
-		return cloned
+		return insecureTransportFor(transport)
 	}
 	if configured, ok := configureRoundTripperWithInsecureTLS(rt, 0); ok {
 		return configured
@@ -70,11 +65,11 @@ func WithInsecureTLS(rt http.RoundTripper) http.RoundTripper {
 	return rt
 }
 
-func defaultInsecureTransport(base *http.Transport) *http.Transport {
+func insecureTransportFor(base *http.Transport) *http.Transport {
 	if base == nil {
 		return nil
 	}
-	transport, errGet := insecureDefaultTransportCache.Get(base, func() (*http.Transport, error) {
+	transport, errGet := insecureTransportCache.Get(base, func() (*http.Transport, error) {
 		cloned := base.Clone()
 		ApplyInsecureTLS(cloned)
 		return cloned, nil
@@ -95,9 +90,7 @@ func configureRoundTripperWithInsecureTLS(rt http.RoundTripper, depth int) (http
 		if transport == nil {
 			return rt, false
 		}
-		cloned := transport.Clone()
-		ApplyInsecureTLS(cloned)
-		return cloned, true
+		return insecureTransportFor(transport), true
 	}
 	cloner, ok := rt.(RoundTripperCloner)
 	if !ok {

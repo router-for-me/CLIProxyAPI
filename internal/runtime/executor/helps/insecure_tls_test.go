@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -102,6 +103,42 @@ func TestNewProxyAwareHTTPClientInsecureTLSPreservesTrustedCA(t *testing.T) {
 	}
 	if err := requestTLS(t, client, server.URL); err != nil {
 		t.Fatalf("trusted CA request failed with insecure=true: %v", err)
+	}
+}
+
+func TestNewProxyAwareHTTPClientReusesInsecureInjectedTransport(t *testing.T) {
+	ResetProxyTransports()
+	t.Cleanup(ResetProxyTransports)
+
+	var newConnections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConnections.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(base))
+	firstClient := NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("injected-insecure-1", true), 0)
+	secondClient := NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("injected-insecure-2", true), 0)
+	if firstClient.Transport != secondClient.Transport {
+		t.Fatalf("injected insecure transport was cloned per request: %T %p != %T %p", firstClient.Transport, firstClient.Transport, secondClient.Transport, secondClient.Transport)
+	}
+	for range 3 {
+		if err := requestTLS(t, NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("injected-insecure-request", true), 0), server.URL); err != nil {
+			t.Fatalf("insecure injected transport request failed: %v", err)
+		}
+	}
+	if got := newConnections.Load(); got != 1 {
+		t.Fatalf("new TLS connections = %d, want 1 (connection pool not reused)", got)
+	}
+	if base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("source injected transport was mutated")
 	}
 }
 

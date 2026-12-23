@@ -220,7 +220,7 @@ func RetireProxyPoolPublisher(publisher uint64) {
 // ResetProxyTransports closes idle connections in cached proxy transports.
 func ResetProxyTransports() {
 	proxyTransportCache.Purge()
-	insecureDefaultTransportCache.Purge()
+	insecureTransportCache.Purge()
 }
 
 func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyauth.Auth) *http.Transport {

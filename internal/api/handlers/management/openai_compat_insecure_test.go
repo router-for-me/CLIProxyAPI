@@ -86,6 +86,36 @@ api-keys:
 	}
 }
 
+func TestPutOpenAICompatLegacyIgnoresInsecure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("port: 8317\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, errLoad := config.LoadConfig(path)
+	if errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	router := gin.New()
+	router.PUT("/openai-compatibility", h.PutOpenAICompat)
+
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/openai-compatibility", strings.NewReader(`[{"name":"legacy","base-url":"https://legacy.example/v1","insecure":true,"api-key-entries":[{"api-key":"key"}]}]`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("legacy PUT status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	loaded, errReload := config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatal(errReload)
+	}
+	if len(loaded.OpenAICompatibility) != 1 || loaded.OpenAICompatibility[0].Insecure {
+		t.Fatalf("legacy PUT persisted insecure = %+v, want false", loaded.OpenAICompatibility)
+	}
+}
+
 func TestConfigV8OpenAICompatInsecureAuthIndexes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "config.yaml")
