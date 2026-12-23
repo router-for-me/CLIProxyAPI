@@ -2360,6 +2360,38 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 	return nil
 }
 
+// claudeEffortLevels are the effort levels of the Anthropic Models API.
+var claudeEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+// ClaudeModelCapabilities describes a model's effort levels in the "capabilities" format of the
+// Anthropic Models API. It returns nil when no such level is known: a client reads missing
+// capabilities as unknown, but may hide a model that reports thinking without adaptive support.
+// Other providers' models get none, since OpenAI-compatible ones have levels by default.
+func ClaudeModelCapabilities(modelType string, thinking *ThinkingSupport) map[string]any {
+	if modelType != "claude" || thinking == nil {
+		return nil
+	}
+	known := false
+	effort := map[string]any{"supported": true}
+	for _, level := range claudeEffortLevels {
+		supported := slices.ContainsFunc(thinking.Levels, func(raw string) bool {
+			return strings.EqualFold(strings.TrimSpace(raw), level)
+		})
+		known = known || supported
+		effort[level] = map[string]any{"supported": supported}
+	}
+	if !known {
+		return nil
+	}
+	return map[string]any{
+		"effort": effort,
+		"thinking": map[string]any{
+			"supported": true,
+			"types":     map[string]any{"adaptive": map[string]any{"supported": true}},
+		},
+	}
+}
+
 // convertModelToMap converts ModelInfo to the appropriate format for different handler types
 func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) map[string]any {
 	if model == nil {
@@ -2427,6 +2459,9 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		}
 		result["max_input_tokens"] = maxInput
 		result["max_tokens"] = maxOutput
+		if capabilities := ClaudeModelCapabilities(model.Type, model.Thinking); capabilities != nil {
+			result["capabilities"] = capabilities
+		}
 		return result
 
 	case "gemini":

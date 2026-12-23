@@ -2780,6 +2780,34 @@ func TestFormatHomeClaudeModelIncludesAnthropicSchemaFields(t *testing.T) {
 		t.Fatalf("max_tokens = %v, want 64000", got)
 	}
 
+	if _, stated := withMetadata["capabilities"]; stated {
+		t.Fatal("capabilities stated for a model without effort levels")
+	}
+	levels := &registry.ThinkingSupport{Levels: []string{"low", "high"}}
+	supported := func(value bool) map[string]any { return map[string]any{"supported": value} }
+	want := map[string]any{
+		"effort": map[string]any{
+			"supported": true,
+			"low":       supported(true),
+			"medium":    supported(false),
+			"high":      supported(true),
+			"xhigh":     supported(false),
+			"max":       supported(false),
+		},
+		"thinking": map[string]any{
+			"supported": true,
+			"types":     map[string]any{"adaptive": supported(true)},
+		},
+	}
+	withLevels := formatHomeClaudeModel(homeModelEntry{id: "claude-sonnet-4-6", modelType: "claude", thinking: levels})
+	if got := withLevels["capabilities"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("capabilities = %v, want %v", got, want)
+	}
+	alias := formatHomeClaudeModel(homeModelEntry{id: "claude-alias", modelType: "openai-compatibility", thinking: levels})
+	if got, stated := alias["capabilities"]; stated {
+		t.Fatalf("capabilities = %v for another provider's model, want none", got)
+	}
+
 	withDefaults := formatHomeClaudeModel(homeModelEntry{id: "claude-no-limits"})
 	if got := withDefaults["display_name"]; got != "claude-no-limits" {
 		t.Fatalf("display_name fallback = %v, want claude-no-limits", got)
