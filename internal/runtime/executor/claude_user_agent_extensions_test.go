@@ -46,6 +46,7 @@ func testClaudeExecutorUserAgentFields(t *testing.T, stabilize bool) {
 				userAgent, stabilizedUserAgent, xApp string
 			}{
 				{userAgent: "claude-cli/2.1.353 (external, cli)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli)", xApp: "cli"},
+				{userAgent: "claude-cli/2.1.351 (external, cli)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli)", xApp: "cli"},
 				{userAgent: "claude-cli/2.1.353 (external, cli)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli)", xApp: "cli-bg"},
 				{userAgent: "claude-cli/2.1.353 (external, cli, workload/cron)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli, workload/cron)", xApp: "cli"},
 				{userAgent: "claude-cli/2.1.353 (external, cli, future-feature/value, agent-sdk/0.2.133)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli, agent-sdk/0.2.133, future-feature/value)", xApp: "cli"},

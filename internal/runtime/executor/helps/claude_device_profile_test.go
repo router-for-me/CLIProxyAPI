@@ -539,30 +539,40 @@ func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing
 	}
 }
 
-func TestExplicit351BaselinePreserves321CompatibilityFloor(t *testing.T) {
-	cfg := &config.Config{
-		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
-			UserAgent: "claude-cli/2.1.351 (external, cli)",
-		},
-	}
+func TestClaudeCodeNativeVersionFloor(t *testing.T) {
+	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
+	for _, tc := range []struct {
+		baseline, client string
+		want             bool
+	}{
+		{"2.1.351", "2.1.331", true},
+		{"2.1.352", "2.1.351", true},
+		{"2.1.352", "2.1.345", true},
+		{"2.1.354", "2.1.321", true},
+		{"2.1.355", "2.1.321", true},
+		{"2.1.355", "2.1.320", false},
+		{"2.1.352", "2.1.353", true},
+		{"2.1.350", "2.1.349", false},
+		{"2.1.352", "2.2.352", false},
+		{"2.2.352", "2.2.351", false},
+	} {
+		t.Run(tc.baseline+"/"+tc.client, func(t *testing.T) {
+			cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+				UserAgent: "claude-cli/" + tc.baseline + " (external, cli)",
+			}}
+			headers := confirmedClaudeCodeHeaders()
+			headers.Set("User-Agent", "claude-cli/"+tc.client+" (external, cli)")
 
-	nativeHeaders := http.Header{
-		"User-Agent":     {"claude-cli/2.1.331 (external, cli)"},
-		"X-App":          {"cli"},
-		"Anthropic-Beta": {"claude-code-20250219"},
-	}
-	nativePayload := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"}}`)
-	if det := DetectClaudeCodeRequest(nativeHeaders, nativePayload, false, cfg); !det.Confirmed {
-		t.Fatalf("DetectClaudeCodeRequest(2.1.331 with explicit 2.1.351 baseline) confirmed = false, want true")
-	}
-
-	baseline := defaultClaudeDeviceProfile(cfg)
-	candidate := defaultClaudeDeviceProfile(&config.Config{
-		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
-			UserAgent: "claude-cli/2.1.331 (external, cli)",
-		},
-	})
-	if !plausibleClaudeDeviceProfileBaseline(candidate, baseline) {
-		t.Fatalf("plausibleClaudeDeviceProfileBaseline(2.1.331, 2.1.351) = false, want true")
+			if got := DetectClaudeCodeRequest(headers, payload, false, cfg); got.UserAgent != tc.want || got.Confirmed != tc.want {
+				t.Errorf("UserAgent = %v, Confirmed = %v, want both %v", got.UserAgent, got.Confirmed, tc.want)
+			}
+			candidate, ok := extractClaudeDeviceProfile(headers, cfg)
+			if !ok {
+				t.Fatal("failed to extract client profile")
+			}
+			if got := plausibleClaudeDeviceProfileBaseline(candidate, defaultClaudeDeviceProfile(cfg)); got != tc.want {
+				t.Errorf("plausibleClaudeDeviceProfileBaseline = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
