@@ -48,7 +48,6 @@ You can access the following providers locally and with multiple CLI accounts th
 </tbody>
 </table>
 
-
 ## Sponsor
 
 [![https://www.packyapi.com/register?aff=cliproxyapi](./assets/packycode-en.png)](https://www.packyapi.com/register?aff=cliproxyapi)
