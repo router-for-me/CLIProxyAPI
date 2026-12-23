@@ -345,7 +345,7 @@ func TestClaudeExecutor_StabilizeDeviceProfilePayloadBarrierOrdering_Issue8671(t
 	})
 
 	cfg := newIssue8671Config(true)
-	promptID := helps.ClaudeDeterministicPromptID("cpa:prompt:" + userPrompt)
+	promptID := claudeAnchoredPromptID("id:auth-issue-8671-barrier", nil, userPrompt)
 	wantPreSignBilling := "x-anthropic-billing-header: cc_version=2.1.354." + baselineFP + "; cc_entrypoint=sdk-cli; cch=00000; cc_prompt_id=" + promptID + "; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;"
 	cfg.Payload = config.PayloadConfig{
 		Override: []config.PayloadRule{

@@ -631,6 +631,17 @@ func hasExplicitNativeClaudeSessionDoc(incomingHeaders http.Header, doc *ojson.D
 	return false
 }
 
+// claudeAnchoredPromptID derives a prompt ID that stays stable for a conversation
+// without continuity state, so the cloaked system prefix remains cacheable. The
+// credential is part of the seed because the same text on another account must
+// not produce the same upstream identifier. The session is added only when the
+// caller names one in its headers: a session derived from message content can
+// change on every request (#6963) and would rotate the prompt ID with it.
+func claudeAnchoredPromptID(credentialIdentity string, incomingHeaders http.Header, messageText string) string {
+	sessionID := cliproxyauth.ExplicitRequestSessionID(incomingHeaders, nil, nil)
+	return helps.ClaudeDeterministicPromptID("cpa:prompt\x00" + credentialIdentity + "\x00" + sessionID + "\x00" + messageText)
+}
+
 func resolveClaudeContinuityTags(
 	ctx context.Context,
 	cfg *config.Config,
@@ -671,7 +682,7 @@ func resolveClaudeContinuityTags(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(payload))
+		promptID = claudeAnchoredPromptID(credIdentity, incomingHeaders, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
@@ -746,7 +757,7 @@ func resolveClaudeContinuityTagsDoc(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageTextDoc(doc))
+		promptID = claudeAnchoredPromptID(credIdentity, incomingHeaders, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
