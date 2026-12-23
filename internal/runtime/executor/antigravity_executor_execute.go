@@ -231,7 +231,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
-	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-flash-image") {
+	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || helps.IsAntigravityImageModel(baseModel) {
 		return e.executeClaudeNonStream(ctx, auth, req, opts)
 	}
 

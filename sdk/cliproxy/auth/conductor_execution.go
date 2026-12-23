@@ -4865,7 +4865,9 @@ func selectVerifyInferenceModel(models []*registry.ModelInfo) string {
 			continue
 		}
 		lowerID := strings.ToLower(id)
-		if strings.Contains(lowerID, "image") || strings.Contains(lowerID, "video") {
+		if strings.Contains(lowerID, "image") || strings.Contains(lowerID, "video") ||
+			modelModalitiesContain(info.SupportedOutputModalities, "image") ||
+			modelModalitiesContain(info.SupportedOutputModalities, "video") {
 			if textModalityFallback == "" {
 				textModalityFallback = id
 			}

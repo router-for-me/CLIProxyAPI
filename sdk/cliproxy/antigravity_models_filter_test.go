@@ -1,6 +1,13 @@
 package cliproxy
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
 
 func TestFilterAntigravityModelsNilCatalogPreservesModels(t *testing.T) {
 	models := []*ModelInfo{
@@ -28,5 +35,48 @@ func TestFilterAntigravityModelsEmptyCatalogFiltersModels(t *testing.T) {
 	})
 	if len(filtered) != 0 {
 		t.Fatalf("empty known catalog preserved %d models", len(filtered))
+	}
+}
+
+func TestAntigravityNanoBanana3StaticMetadataPreservedWhenLiveDescriptorSparse(t *testing.T) {
+	svc := &Service{cfg: &config.Config{}}
+	auth := &coreauth.Auth{ID: "ag-nb3-sparse", Provider: "antigravity"}
+
+	models := svc.antigravityModelsForHintsWithConfig(auth, antigravityModelCapabilityHints{
+		ModelIDs: map[string]struct{}{
+			"gemini-nano-banana-3": {},
+		},
+		catalogModels: map[string]sdkauth.AntigravityCatalogModel{
+			"gemini-nano-banana-3": {},
+		},
+	}, &config.Config{})
+
+	var found *ModelInfo
+	for _, m := range models {
+		if m != nil && m.ID == "gemini-nano-banana-3" {
+			found = m
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("gemini-nano-banana-3 not registered when authorized in live catalog")
+	}
+	wantLevels := []string{"minimal", "medium", "high"}
+	if found.Thinking == nil || !slices.Equal(found.Thinking.Levels, wantLevels) {
+		t.Fatalf("Thinking = %#v, want levels %v", found.Thinking, wantLevels)
+	}
+	if !slices.Contains(found.SupportedOutputModalities, "image") {
+		t.Fatalf("SupportedOutputModalities = %v, want image included", found.SupportedOutputModalities)
+	}
+
+	unlisted := svc.antigravityModelsForHintsWithConfig(auth, antigravityModelCapabilityHints{
+		ModelIDs: map[string]struct{}{
+			"gemini-3-flash": {},
+		},
+	}, &config.Config{})
+	for _, m := range unlisted {
+		if m != nil && m.ID == "gemini-nano-banana-3" {
+			t.Fatal("gemini-nano-banana-3 must not be exposed when absent from live ModelIDs")
+		}
 	}
 }

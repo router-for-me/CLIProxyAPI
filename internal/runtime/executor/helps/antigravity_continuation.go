@@ -807,10 +807,24 @@ func IsAntigravityNativeContinuationPassthrough(responseFormat sdktranslator.For
 	return responseFormat == sdktranslator.FormatGemini || responseFormat == sdktranslator.FormatAntigravity
 }
 
+// IsAntigravityImageModel reports whether modelName is an Antigravity image
+// generation model, matching either legacy "image" naming or Antigravity
+// registry/static metadata declaring Gemini image output.
+func IsAntigravityImageModel(modelName string) bool {
+	trimmed := strings.TrimSpace(modelName)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(strings.ToLower(trimmed), "image") {
+		return true
+	}
+	return IsGeminiGenerateContentImageModelForProvider("antigravity", trimmed)
+}
+
 // AntigravityPayloadIsAgentOrder reports whether doc should be serialized using
 // Antigravity agent key ordering.
 func AntigravityPayloadIsAgentOrder(doc *ojson.Doc, modelName string) bool {
-	if doc == nil || strings.Contains(strings.ToLower(modelName), "image") {
+	if doc == nil || IsAntigravityImageModel(modelName) {
 		return false
 	}
 	requestType := doc.Get("requestType")

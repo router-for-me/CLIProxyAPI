@@ -27,6 +27,9 @@ func TestImagesModelValidationAllowsGeminiImageModels(t *testing.T) {
 	if !isSupportedImagesModel("gemini-nano-banana-3(high)") {
 		t.Fatal("expected gemini-nano-banana-3(high) to be supported on /v1/images/*")
 	}
+	if !isSupportedImagesModel("antigravity/gemini-nano-banana-3") {
+		t.Fatal("expected antigravity/gemini-nano-banana-3 to be supported on /v1/images/*")
+	}
 	if !isSupportedImagesModel("gemini-3.1-flash-image") {
 		t.Fatal("expected gemini-3.1-flash-image to be supported on /v1/images/*")
 	}
@@ -298,4 +301,120 @@ func TestGeminiImagesGenerationsAndEditsNanoBanana3(t *testing.T) {
 			t.Fatalf("upscale task = %q, want UPSCALE; body=%s", got, upCaptured)
 		}
 	})
+}
+
+func TestAntigravityImagesGenerationsNanoBanana3(t *testing.T) {
+	const (
+		modelID = "gemini-nano-banana-3"
+		pngB64  = "UE5HX0FHX05CMw=="
+	)
+	var (
+		mu             sync.Mutex
+		capturedPaths  []string
+		capturedBodies [][]byte
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedPaths = append(capturedPaths, r.URL.Path)
+		capturedBodies = append(capturedBodies, raw)
+		mu.Unlock()
+
+		sseFrame := `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"` + pngB64 + `"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":20,"totalTokenCount":28},"modelVersion":"` + modelID + `","responseId":"resp_ag_img_nb3"}}` + "\n\n"
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseFrame)
+	}))
+	defer upstream.Close()
+
+	cfg := &internalconfig.Config{SDKConfig: sdkconfig.SDKConfig{}}
+	exec := runtimeexecutor.NewAntigravityExecutor(cfg)
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(exec)
+
+	auth := &coreauth.Auth{
+		ID:       "antigravity-nb3-images-test-auth",
+		Provider: "antigravity",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "token-ag-img",
+			"refresh_token": "refresh-ag-img",
+			"project_id":    "project-ag-img",
+			"expired":       "2099-01-01T00:00:00Z",
+		},
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("manager.Register: %v", errRegister)
+	}
+
+	prefixedAuth := &coreauth.Auth{
+		ID:       "antigravity-nb3-images-prefixed-test-auth",
+		Provider: "antigravity",
+		Prefix:   "antigravity",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "token-ag-img-prefixed",
+			"refresh_token": "refresh-ag-img-prefixed",
+			"project_id":    "project-ag-img",
+			"expired":       "2099-01-01T00:00:00Z",
+		},
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), prefixedAuth); errRegister != nil {
+		t.Fatalf("manager.Register(prefixed): %v", errRegister)
+	}
+
+	// Simulate a live Antigravity descriptor that omits SupportedOutputModalities
+	// so static [antigravity] fallback is exercised end-to-end.
+	modelRegistry := registry.GetGlobalRegistry()
+	modelRegistry.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{
+		{
+			ID:      modelID,
+			Object:  "model",
+			OwnedBy: "antigravity",
+			Type:    "antigravity",
+			Name:    modelID,
+		},
+	})
+	modelRegistry.RegisterClient(prefixedAuth.ID, prefixedAuth.Provider, []*registry.ModelInfo{
+		{
+			ID:      "antigravity/" + modelID,
+			Object:  "model",
+			OwnedBy: "antigravity",
+			Type:    "antigravity",
+			Name:    modelID,
+		},
+	})
+	manager.RefreshSchedulerEntry(auth.ID)
+	manager.RefreshSchedulerEntry(prefixedAuth.ID)
+	t.Cleanup(func() {
+		modelRegistry.UnregisterClient(auth.ID)
+		modelRegistry.UnregisterClient(prefixedAuth.ID)
+	})
+
+	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
+	for _, reqModel := range []string{modelID, "antigravity/" + modelID} {
+		t.Run(reqModel, func(t *testing.T) {
+			body := strings.NewReader(`{"model":"` + reqModel + `","prompt":"A minimalist banana icon"}`)
+			resp := performImagesEndpointRequest(t, imagesGenerationsPath, "application/json", body, handler.ImagesGenerations)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+			}
+			if got := ojson.GetBytesNoCopy(resp.Body.Bytes(), "data.0.b64_json").String(); got != pngB64 {
+				t.Fatalf("data[0].b64_json = %q, want %q; body=%s", got, pngB64, resp.Body.String())
+			}
+			mu.Lock()
+			lastBody := capturedBodies[len(capturedBodies)-1]
+			mu.Unlock()
+			if got := ojson.GetBytesNoCopy(lastBody, "requestType").String(); got != "image_gen" {
+				t.Fatalf("requestType = %q, want image_gen; body=%s", got, lastBody)
+			}
+		})
+	}
 }

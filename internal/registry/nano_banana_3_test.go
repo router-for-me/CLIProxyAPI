@@ -7,12 +7,19 @@ import (
 
 func TestNanoBanana3ModelDefinitions(t *testing.T) {
 	sections := []struct {
-		name   string
-		models []*ModelInfo
+		name               string
+		models             []*ModelInfo
+		wantName           string
+		wantContextLength  int
+		wantMaxCompletion  int
+		wantInputLimit     int
+		wantOutputLimit    int
+		wantSupportsSearch bool
 	}{
-		{name: "gemini", models: GetGeminiModels()},
-		{name: "vertex", models: GetGeminiVertexModels()},
-		{name: "aistudio", models: GetAIStudioModels()},
+		{name: "gemini", models: GetGeminiModels(), wantName: "models/gemini-nano-banana-3", wantInputLimit: 131072, wantOutputLimit: 65536},
+		{name: "vertex", models: GetGeminiVertexModels(), wantName: "models/gemini-nano-banana-3", wantInputLimit: 131072, wantOutputLimit: 65536},
+		{name: "aistudio", models: GetAIStudioModels(), wantName: "models/gemini-nano-banana-3", wantInputLimit: 131072, wantOutputLimit: 65536},
+		{name: "antigravity", models: GetAntigravityModels(), wantName: "gemini-nano-banana-3", wantContextLength: 131072, wantMaxCompletion: 65536, wantSupportsSearch: true},
 	}
 
 	wantLevels := []string{"minimal", "medium", "high"}
@@ -28,14 +35,23 @@ func TestNanoBanana3ModelDefinitions(t *testing.T) {
 			if found == nil {
 				t.Fatalf("gemini-nano-banana-3 not found in %s catalog", sec.name)
 			}
-			if found.Name != "models/gemini-nano-banana-3" {
-				t.Fatalf("Name = %q, want models/gemini-nano-banana-3", found.Name)
+			if found.Name != sec.wantName {
+				t.Fatalf("Name = %q, want %q", found.Name, sec.wantName)
 			}
-			if found.InputTokenLimit != 131072 {
-				t.Fatalf("InputTokenLimit = %d, want 131072", found.InputTokenLimit)
+			if sec.wantInputLimit > 0 && found.InputTokenLimit != sec.wantInputLimit {
+				t.Fatalf("InputTokenLimit = %d, want %d", found.InputTokenLimit, sec.wantInputLimit)
 			}
-			if found.OutputTokenLimit != 65536 {
-				t.Fatalf("OutputTokenLimit = %d, want 65536", found.OutputTokenLimit)
+			if sec.wantOutputLimit > 0 && found.OutputTokenLimit != sec.wantOutputLimit {
+				t.Fatalf("OutputTokenLimit = %d, want %d", found.OutputTokenLimit, sec.wantOutputLimit)
+			}
+			if sec.wantContextLength > 0 && found.ContextLength != sec.wantContextLength {
+				t.Fatalf("ContextLength = %d, want %d", found.ContextLength, sec.wantContextLength)
+			}
+			if sec.wantMaxCompletion > 0 && found.MaxCompletionTokens != sec.wantMaxCompletion {
+				t.Fatalf("MaxCompletionTokens = %d, want %d", found.MaxCompletionTokens, sec.wantMaxCompletion)
+			}
+			if sec.wantSupportsSearch && !found.SupportsWebSearch {
+				t.Fatalf("SupportsWebSearch = false, want true")
 			}
 			if found.Thinking == nil || !slices.Equal(found.Thinking.Levels, wantLevels) {
 				t.Fatalf("Thinking = %#v, want levels %v", found.Thinking, wantLevels)

@@ -1957,7 +1957,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
-	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
+	isImageModel := helps.IsAntigravityImageModel(modelName)
 	deleteAllRequestTypes := func() {
 		for _, key := range []string{"requestType", "request_type"} {
 			for doc.Get(key).Exists() {
