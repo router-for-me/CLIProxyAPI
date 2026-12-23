@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/http2"
 )
 
 const maxRoundTripperUnwrapDepth = 16
@@ -70,16 +71,30 @@ func insecureTransportFor(base *http.Transport) *http.Transport {
 		return nil
 	}
 	transport, errGet := insecureTransportCache.Get(base, func() (*http.Transport, error) {
-		cloned := base.Clone()
-		ApplyInsecureTLS(cloned)
-		return cloned, nil
+		return cloneTransportForInsecureTLS(base), nil
 	})
 	if errGet != nil || transport == nil {
-		cloned := base.Clone()
-		ApplyInsecureTLS(cloned)
-		return cloned
+		return cloneTransportForInsecureTLS(base)
 	}
 	return transport
+}
+
+// cloneTransportForInsecureTLS clones base without sharing another TLS
+// policy's HTTP/2 connection pool. Transport.Clone copies TLSNextProto callbacks
+// whose closures can retain the source transport's HTTP/2 pool, so an explicit
+// HTTP/2 configuration is recreated on the clone.
+func cloneTransportForInsecureTLS(base *http.Transport) *http.Transport {
+	cloned := base.Clone()
+	ApplyInsecureTLS(cloned)
+	if cloned.TLSNextProto == nil || cloned.TLSNextProto["h2"] == nil {
+		return cloned
+	}
+	delete(cloned.TLSNextProto, "h2")
+	delete(cloned.TLSNextProto, "unencrypted_http2")
+	if errConfigure := http2.ConfigureTransport(cloned); errConfigure != nil {
+		log.Warnf("insecure TLS: failed to recreate HTTP/2 transport on clone: %v", errConfigure)
+	}
+	return cloned
 }
 
 func configureRoundTripperWithInsecureTLS(rt http.RoundTripper, depth int) (http.RoundTripper, bool) {

@@ -18,6 +18,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
+	"golang.org/x/net/http2"
 )
 
 func insecureTestAuth(id string, insecure bool) *cliproxyauth.Auth {
@@ -103,6 +104,36 @@ func TestNewProxyAwareHTTPClientInsecureTLSPreservesTrustedCA(t *testing.T) {
 	}
 	if err := requestTLS(t, client, server.URL); err != nil {
 		t.Fatalf("trusted CA request failed with insecure=true: %v", err)
+	}
+}
+
+func TestInsecureTLSDoesNotShareHTTP2PoolWithClonedTransport(t *testing.T) {
+	ResetProxyTransports()
+	t.Cleanup(ResetProxyTransports)
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	if errConfigure := http2.ConfigureTransport(base); errConfigure != nil {
+		t.Fatalf("http2.ConfigureTransport() error = %v", errConfigure)
+	}
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(base))
+	strict := NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("h2-strict-before", false), 0)
+	if err := requestTLS(t, strict, server.URL); err == nil {
+		t.Fatal("strict HTTP/2 client unexpectedly trusted self-signed certificate before insecure request")
+	}
+	insecure := NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("h2-insecure", true), 0)
+	if err := requestTLS(t, insecure, server.URL); err != nil {
+		t.Fatalf("insecure HTTP/2 client failed: %v", err)
+	}
+	strictAfter := NewProxyAwareHTTPClient(ctx, &config.Config{}, insecureTestAuth("h2-strict-after", false), 0)
+	if err := requestTLS(t, strictAfter, server.URL); err == nil {
+		t.Fatal("strict HTTP/2 client reused connection from insecure clone pool")
 	}
 }
 
