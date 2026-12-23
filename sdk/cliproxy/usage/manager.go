@@ -48,6 +48,8 @@ type Record struct {
 	ParentSessionID string
 	AuthID          string
 	AuthIndex       string
+	// AccountID stores the optional operator-configured logical account identifier for configured API keys.
+	AccountID string
 	// AccessTokenSHA256 identifies the OAuth token version without exposing the token.
 	AccessTokenSHA256 string
 	AuthType          string
@@ -637,16 +639,22 @@ type queueItem struct {
 	record Record
 }
 
+var closedDoneCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // Manager maintains a queue of usage records and delivers them to registered plugins.
 type Manager struct {
-	once     sync.Once
-	stopOnce sync.Once
-	cancel   context.CancelFunc
-
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []queueItem
-	closed bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      []queueItem
+	started    bool
+	closed     bool
+	cancel     context.CancelFunc
+	done       chan struct{}
+	doneClosed bool
 
 	queueSink Plugin
 	pluginsMu sync.RWMutex
@@ -656,9 +664,28 @@ type Manager struct {
 
 // NewManager constructs a manager with a buffered queue.
 func NewManager(buffer int) *Manager {
-	m := &Manager{}
+	m := &Manager{
+		done: make(chan struct{}),
+	}
 	m.cond = sync.NewCond(&m.mu)
 	return m
+}
+
+func (m *Manager) ensureInitLocked() {
+	if m.cond == nil {
+		m.cond = sync.NewCond(&m.mu)
+	}
+	if m.done == nil {
+		m.done = make(chan struct{})
+	}
+}
+
+func (m *Manager) closeDoneLocked() {
+	m.ensureInitLocked()
+	if !m.doneClosed {
+		m.doneClosed = true
+		close(m.done)
+	}
 }
 
 // Start launches the background dispatcher. Calling Start multiple times is safe.
@@ -666,30 +693,58 @@ func (m *Manager) Start(ctx context.Context) {
 	if m == nil {
 		return
 	}
-	m.once.Do(func() {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		var workerCtx context.Context
-		workerCtx, m.cancel = context.WithCancel(ctx)
-		go m.run(workerCtx)
-	})
+	m.mu.Lock()
+	m.ensureInitLocked()
+	if m.started || m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.started = true
+	m.mu.Unlock()
+	go m.run(workerCtx)
 }
 
-// Stop stops the dispatcher and drains the queue.
+// Stop stops accepting new records and signals the dispatcher to drain queued
+// records and exit. Callers can wait on Done() for drain completion.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
-	m.stopOnce.Do(func() {
-		if m.cancel != nil {
-			m.cancel()
-		}
-		m.mu.Lock()
+	var cancel context.CancelFunc
+	m.mu.Lock()
+	m.ensureInitLocked()
+	if !m.closed {
 		m.closed = true
-		m.mu.Unlock()
-		m.cond.Broadcast()
-	})
+		cancel = m.cancel
+		m.cancel = nil
+		if !m.started {
+			m.closeDoneLocked()
+		}
+	}
+	cond := m.cond
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cond.Broadcast()
+}
+
+// Done returns a channel that is closed after Stop has been called and the
+// dispatcher has finished draining all accepted usage records.
+func (m *Manager) Done() <-chan struct{} {
+	if m == nil {
+		return closedDoneCh
+	}
+	m.mu.Lock()
+	m.ensureInitLocked()
+	done := m.done
+	m.mu.Unlock()
+	return done
 }
 
 // Register appends a plugin to the delivery list.
@@ -787,18 +842,36 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
 	}
 	// ensure worker is running even if Start was not called explicitly
-	m.Start(context.Background())
 	m.mu.Lock()
+	m.ensureInitLocked()
 	if m.closed {
 		m.mu.Unlock()
 		return
 	}
+	var workerCtx context.Context
+	startWorker := false
+	if !m.started {
+		var cancel context.CancelFunc
+		workerCtx, cancel = context.WithCancel(context.Background())
+		m.cancel = cancel
+		m.started = true
+		startWorker = true
+	}
 	m.queue = append(m.queue, queueItem{ctx: ctx, record: record})
+	cond := m.cond
 	m.mu.Unlock()
-	m.cond.Signal()
+	if startWorker {
+		go m.run(workerCtx)
+	}
+	cond.Signal()
 }
 
 func (m *Manager) run(ctx context.Context) {
+	defer func() {
+		m.mu.Lock()
+		m.closeDoneLocked()
+		m.mu.Unlock()
+	}()
 	for {
 		m.mu.Lock()
 		for !m.closed && len(m.queue) == 0 {

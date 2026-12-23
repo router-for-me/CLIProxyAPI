@@ -414,9 +414,62 @@ func isLowerHexString(value string, length int) bool {
 	return true
 }
 
-// rewriteClaudeBillingHeaderVersionDoc aligns an existing x-anthropic-billing-header
-// block's cc_version and fingerprint with targetVersion when stabilize-device-profile
-// pins a confirmed native client to a different software version.
+// rewriteClaudeBillingHeaderIdentityDoc aligns billing identity with the stabilized
+// device profile while preserving already signed headers on unsigned paths.
+func rewriteClaudeBillingHeaderIdentityDoc(doc *ojson.Doc, profile helps.ClaudeDeviceProfile, allowSignedRewrite bool) error {
+	if !allowSignedRewrite {
+		system := doc.Get("system")
+		if system.IsArray() {
+			if claudeBillingRawHasCCHDigits(doc.Get("system.0.text").Raw) || claudeBillingRawHasCCHDigits(doc.Get("system.0.text").String()) {
+				return nil
+			}
+		} else if system.Type == ojson.String && (claudeBillingRawHasCCHDigits(system.Raw) || claudeBillingRawHasCCHDigits(system.String())) {
+			return nil
+		}
+	}
+	entrypoint := profile.Entrypoint()
+	if errRewrite := rewriteClaudeBillingHeaderVersionDoc(doc, profile.Version(), allowSignedRewrite); errRewrite != nil {
+		return errRewrite
+	}
+	if entrypoint == "" {
+		return nil
+	}
+	billing := doc.Get("system.0.text").String()
+	if billing == "" {
+		billing = doc.Get("system").String()
+	}
+	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") {
+		return nil
+	}
+	const marker = "cc_entrypoint="
+	start := strings.Index(billing, marker)
+	if start < 0 {
+		return nil
+	}
+	start += len(marker)
+	end := start
+	for end < len(billing) && billing[end] != ';' && billing[end] != ' ' && billing[end] != '\t' {
+		end++
+	}
+	if strings.TrimSpace(billing[start:end]) == entrypoint {
+		return nil
+	}
+	systemPath := "system.0.text"
+	if doc.Get(systemPath).Type != ojson.String {
+		systemPath = "system"
+	}
+	updatedBilling := billing[:start] + entrypoint + billing[end:]
+	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); existingOrigin != "" && claudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
+		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", claudeTurnOriginForEntrypoint(entrypoint))
+	}
+	if errSet := doc.Set(systemPath, updatedBilling); errSet != nil {
+		return fmt.Errorf("rewrite Claude billing header entrypoint: %w", errSet)
+	}
+	return nil
+}
+
+// rewriteClaudeBillingHeaderVersionDoc aligns an existing billing block's
+// version and fingerprint with targetVersion when device stabilization applies.
 func rewriteClaudeBillingHeaderVersionDoc(doc *ojson.Doc, targetVersion string, allowSignedRewrite bool) error {
 	if doc == nil || strings.TrimSpace(targetVersion) == "" {
 		return nil
@@ -618,7 +671,7 @@ func resolveClaudeContinuityTags(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(payload))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
@@ -693,7 +746,7 @@ func resolveClaudeContinuityTagsDoc(
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageTextDoc(doc))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
@@ -725,6 +778,16 @@ func resolveClaudeContinuityTagsDoc(
 		cCtx.PreviousRequestID = ""
 	}
 	return prevReq, promptID, cCtx, true
+}
+
+// deriveClaudeDeterministicPromptID generates a deterministic RFC 4122 UUIDv4
+// prompt ID scoped to the selected credential, session, and initial user
+// message so one conversation stays cache-stable on one credential while
+// differing across credentials and sessions.
+func deriveClaudeDeterministicPromptID(auth *cliproxyauth.Auth, sessionID, messageText string) string {
+	apiKey, _ := claudeCreds(auth)
+	credScope := helps.ClaudeCredentialSessionScope(auth, apiKey)
+	return helps.ClaudeDeterministicPromptID("cpa:prompt:" + credScope + "\x00" + sessionID + "\x00" + messageText)
 }
 
 func claudeBillingFingerprintMessageText(payload []byte) string {
@@ -852,6 +915,20 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	)
 }
 
+func rewriteClaudeBillingTag(billingText, key, value string) string {
+	needle := key + "="
+	start := strings.Index(billingText, needle)
+	if start < 0 {
+		return billingText
+	}
+	start += len(needle)
+	end := strings.IndexByte(billingText[start:], ';')
+	if end < 0 {
+		end = len(billingText) - start
+	}
+	return billingText[:start] + value + billingText[start+end:]
+}
+
 func extractClaudeBillingTagValue(billingText, key string) string {
 	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") || key == "" {
 		return ""
@@ -945,7 +1022,7 @@ func completeClaudePassthroughBillingTurnFieldsDoc(
 	if !isSubagent {
 		billingEntrypoint := extractClaudeBillingTagValue(updated, "cc_entrypoint")
 		if billingEntrypoint == "" {
-			billingEntrypoint = defaultEntrypoint
+			billingEntrypoint = strings.TrimSpace(defaultEntrypoint)
 		}
 		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
@@ -1250,12 +1327,12 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 func checkSystemInstructionsWithModeDoc(doc *ojson.Doc, strictMode bool, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
@@ -2663,7 +2740,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		switch {
 		case isClaudeFable51Model(currentModel):
 			wantFallback = "claude-opus-5"
-		case isClaudeOpus55Model(currentModel):
+		case isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel):
 			wantFallback = "claude-opus-4-8"
 		}
 		if doc.Get("fallbacks.0.model").String() != wantFallback {
@@ -2729,7 +2806,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		return changed
 	}
 
-	if isClaudeOpus55Model(currentModel) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
+	if (isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel)) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
 		_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		changed = true
 	}
@@ -3739,7 +3816,7 @@ func applyCloakingInternalDoc(
 	// enabled via upstream.claude.server-side-fallback.
 	if settings.serverSideFallback && !isProbeOrHelper && !doc.Get("fallbacks").Exists() {
 		model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
-		if isClaudeOpus55Model(model) {
+		if isClaudeOpus55Model(model) || isClaudeOpus56Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		} else if isClaudeFable51Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-5"}]`))

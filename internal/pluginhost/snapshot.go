@@ -10,13 +10,14 @@ import (
 )
 
 type capabilityRecord struct {
-	id       string
-	path     string
-	version  string
-	priority int
-	meta     pluginapi.Metadata
-	plugin   pluginapi.Plugin
-	loaded   *loadedPlugin
+	id               string
+	path             string
+	version          string
+	priority         int
+	configGeneration uint64
+	meta             pluginapi.Metadata
+	plugin           pluginapi.Plugin
+	loaded           *loadedPlugin
 }
 
 type Snapshot struct {

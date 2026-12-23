@@ -136,6 +136,47 @@ func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testin
 	}
 }
 
+func TestCodexClientPersistentTemplateRefresh(t *testing.T) {
+	original, _ := GetCodexClientModelsSnapshot()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	template, ok := CodexClientPersistentTemplate("GPT-6.3-ASTRA")
+	if !ok || template.Instructions == "" || template.BudgetInstructions == "" || template.DeadlineTemplate == "" {
+		t.Fatal("missing embedded persistent prompts")
+	}
+	model := testCodexClientModel("new-model", 1)
+	budget := map[string]any{"instructions": "budget", "deadline_template": "Due {{ deadline }}"}
+	model["model_messages"] = map[string]any{"persistent_instructions": "work", "persistent_turn_budget": budget}
+	load := func() {
+		t.Helper()
+		if _, err := loadCodexClientModelsFromBytes(testCodexClientCatalog(t, model), "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load()
+	if _, ok = CodexClientPersistentTemplate("gpt-6.3-astra"); ok {
+		t.Fatal("stale template survived catalog refresh")
+	}
+	template, ok = CodexClientPersistentTemplate("new-model")
+	if !ok || template.Instructions != "work" || template.BudgetInstructions != "budget" || template.DeadlineTemplate != "Due {{ deadline }}" {
+		t.Fatalf("unexpected template: %+v", template)
+	}
+	for key, value := range map[string]any{
+		"instructions": " ", "deadline_template": "missing placeholder",
+	} {
+		old := budget[key]
+		budget[key] = value
+		load()
+		if _, ok = CodexClientPersistentTemplate("new-model"); ok {
+			t.Errorf("invalid %s accepted", key)
+		}
+		budget[key] = old
+	}
+}
+
 func TestValidateCodexClientModelsJSON(t *testing.T) {
 	validDefault := testCodexClientModel("gpt-5.5", 1)
 	validOther := testCodexClientModel("gpt-5.6-sol", 2)

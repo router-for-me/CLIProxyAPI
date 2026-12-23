@@ -81,6 +81,10 @@ type AuthExecutionSessionCloser interface {
 type Result struct {
 	// AuthID references the auth that produced this result.
 	AuthID string
+	// AccountID stores the configured logical account identifier captured when the attempt started.
+	AccountID string
+	// accountIDCaptured distinguishes an explicitly captured empty account-id from an unset Result literal.
+	accountIDCaptured bool
 	// Provider is copied for convenience when emitting hooks.
 	Provider string
 	// Model is the upstream model identifier used for the request.
@@ -177,6 +181,16 @@ type PluginSessionBindingOutcomeAdvisor interface {
 	AdviseSessionBindingWithOutcome(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error)
 }
 
+// PluginSessionBindingRestorer is an optional interface implemented by plugin hosts
+// that restore eligible explicit native session bindings after a proxy restart and
+// synchronize committed bindings and explicit releases with persisted plugin hints.
+type PluginSessionBindingRestorer interface {
+	HasSessionBindingRestorer() bool
+	LookupSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, func(observedAt, expiresAt time.Time, crossAccount bool, stillValid func() bool), error)
+	ObserveSessionBindingCommitted(pluginapi.SessionBindingRestoreEvent, func() bool)
+	ReleaseSessionBindingRestore(context.Context, pluginapi.SessionBindingRestoreReleaseEvent)
+}
+
 type pluginSchedulerState interface {
 	HasScheduler() bool
 }
@@ -259,6 +273,11 @@ type Manager struct {
 	authEpochs                  map[string]uint64
 	authChangeWatchers          map[string]map[chan struct{}]struct{}
 	scheduler                   *authScheduler
+	// startedAt anchors the process-level restart restore boundary across selector rebuilds.
+	startedAt time.Time
+	// selectorGeneration increments whenever SetSelector replaces m.selector so stale
+	// restore confirmations and commit observations from a superseded selector are dropped.
+	selectorGeneration atomic.Uint64
 	// pluginScheduler runs outside m.mu before falling back to native selection.
 	pluginScheduler     PluginScheduler
 	homePluginExecutors HomePluginExecutorResolver
@@ -339,9 +358,18 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	if hook == nil {
 		hook = NoopHook{}
 	}
+	startedAt := time.Now()
+	if affinitySel, ok := selector.(*SessionAffinitySelector); ok && affinitySel != nil {
+		if affinitySel.startedAtOverridden && !affinitySel.startedAt.IsZero() {
+			startedAt = affinitySel.startedAt
+		} else {
+			affinitySel.inheritHostStartedAt(startedAt)
+		}
+	}
 	manager := &Manager{
 		inFlightTracker:       newInFlightTracker(),
 		store:                 store,
+		startedAt:             startedAt,
 		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),
 		executorRevisions:     make(map[string]uint64),

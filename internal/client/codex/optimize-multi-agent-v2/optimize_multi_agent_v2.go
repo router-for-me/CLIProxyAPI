@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -82,6 +83,12 @@ func RewriteCodexMultiAgentV2Input(ctx context.Context, headers http.Header, pay
 // RewriteCodexMultiAgentV2InputDoc converts official Codex multi-agent input in doc
 // into standard Responses API messages in place.
 func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config, isCompat ...bool) bool {
+	return RewriteCodexMultiAgentV2InputDocWithItems(doc, nil, ctx, headers, cfg, isCompat...)
+}
+
+// RewriteCodexMultiAgentV2InputDocWithItems behaves like RewriteCodexMultiAgentV2InputDoc
+// while reusing a caller-supplied input items slice.
+func RewriteCodexMultiAgentV2InputDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config, isCompat ...bool) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
@@ -90,7 +97,7 @@ func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, heade
 	if !compatMode && !optimizeEnabled {
 		return false
 	}
-	return rewriteCodexAgentMessageInputDoc(doc, optimizeEnabled, compatMode)
+	return rewriteCodexAgentMessageInputDocWithItems(doc, inputItems, optimizeEnabled, compatMode)
 }
 
 // RewriteCodexOrphanDelegationInputForConfig applies RewriteCodexOrphanDelegationInput
@@ -105,10 +112,17 @@ func RewriteCodexOrphanDelegationInputForConfig(ctx context.Context, headers htt
 // RewriteCodexOrphanDelegationInputForConfigDoc applies RewriteCodexOrphanDelegationInputDoc
 // in place on doc based on cfg.Codex.OrphanDelegationCompatibility and the X-Openai-Subagent header.
 func RewriteCodexOrphanDelegationInputForConfigDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
+	_, changed := RewriteCodexOrphanDelegationInputForConfigDocWithItems(doc, nil, ctx, headers, cfg)
+	return changed
+}
+
+// RewriteCodexOrphanDelegationInputForConfigDocWithItems behaves like
+// RewriteCodexOrphanDelegationInputForConfigDoc while reusing inputItems.
+func RewriteCodexOrphanDelegationInputForConfigDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config) ([]ojson.Result, bool) {
 	if cfg == nil || !cfg.Codex.OrphanDelegationCompatibility {
-		return false
+		return inputItems, false
 	}
-	return RewriteCodexOrphanDelegationInputDoc(doc, ctx, headers, true)
+	return RewriteCodexOrphanDelegationInputDocWithItems(doc, inputItems, ctx, headers, true)
 }
 
 // TranslateRequestWithCodexMultiAgentV2 normalizes official Codex multi-agent
@@ -140,6 +154,24 @@ func TranslateRequestEnvelopeWithCodexMultiAgentV2(ctx context.Context, headers 
 	return sdktranslator.TranslateRequestEnvelope(ctx, from, to, req)
 }
 
+// TranslateRequestEnvelopeDocWithCodexMultiAgentV2 normalizes official Codex
+// multi-agent input and translates into an in-place *ojson.Doc.
+func TranslateRequestEnvelopeDocWithCodexMultiAgentV2(ctx context.Context, headers http.Header, cfg *config.Config, from, to sdktranslator.Format, req sdktranslator.RequestEnvelope) sdktranslator.RequestDocEnvelope {
+	if from == sdktranslator.FormatOpenAIResponse && len(req.Body) > 0 {
+		doc := ojson.NewDoc(req.Body)
+		changed := RewriteCodexOrphanDelegationInputForConfigDoc(doc, ctx, headers, cfg)
+		if to != sdktranslator.FormatCodex && to != sdktranslator.FormatOpenAIResponse {
+			if RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg) {
+				changed = true
+			}
+		}
+		if changed {
+			req.Body = doc.Bytes()
+		}
+	}
+	return sdktranslator.TranslateRequestEnvelopeDoc(ctx, from, to, req)
+}
+
 // PrepareCodexMultiAgentV2Tools prepares collaboration tool definitions at the
 // Responses API boundary without changing the collaboration namespace.
 func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, payload []byte, enabled, homeEnabled bool, extraUserAgents ...string) ([]byte, bool) {
@@ -168,25 +200,26 @@ func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, heade
 		return false, true
 	}
 
-	toolPaths := codexSpawnAgentToolPathsDoc(doc)
 	messageToolPaths := codexCollaborationMessageToolPathsDoc(doc)
-	if len(toolPaths) == 0 && len(messageToolPaths) == 0 {
+	if len(messageToolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
 		return false, true
 	}
-	if hasCodexOptimizedCollaborationConflictDoc(doc) {
-		return removeCodexCollaborationMessageEncryptionDoc(doc, messageToolPaths), true
-	}
 
+	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths), true
+}
+
+func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string) bool {
+	toolPaths := filterCodexSpawnAgentToolPathsDoc(doc, messageToolPaths)
 	var models []codexSpawnAgentModel
 	var formattedMarkdown string
 	if len(toolPaths) > 0 {
 		models, formattedMarkdown = codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
 	}
 
-	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown), true
+	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown)
 }
 
-// OptimizeCodexMultiAgentV2Request rewrites an eligible spawn_agent request and
+// OptimizeCodexMultiAgentV2Request rewrites an eligible collaboration request and
 // reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2Request(ctx context.Context, headers http.Header, payload []byte, cfg *config.Config) ([]byte, bool) {
 	if len(payload) == 0 {
@@ -200,36 +233,102 @@ func OptimizeCodexMultiAgentV2Request(ctx context.Context, headers http.Header, 
 	return doc.Bytes(), optimized
 }
 
-// OptimizeCodexMultiAgentV2RequestDoc rewrites an eligible spawn_agent request in doc
+// OptimizeCodexMultiAgentV2RequestDoc rewrites an eligible collaboration request in doc
 // and reports whether the collaboration namespace was renamed for upstream use.
 func OptimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
 	_, optimized := optimizeCodexMultiAgentV2RequestDoc(doc, ctx, headers, cfg)
 	return optimized
 }
 
+// OptimizeCodexMultiAgentV2RequestDocWithItems rewrites an eligible collaboration
+// request in doc while reusing and refreshing inputItems to avoid re-materializing
+// doc's input array.
+func OptimizeCodexMultiAgentV2RequestDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config) ([]ojson.Result, bool) {
+	updatedItems, _, optimized := optimizeCodexMultiAgentV2RequestDocWithItems(doc, inputItems, ctx, headers, cfg)
+	return updatedItems, optimized
+}
+
 func optimizeCodexMultiAgentV2RequestDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) (bool, bool) {
+	_, changed, optimized := optimizeCodexMultiAgentV2RequestDocWithItems(doc, nil, ctx, headers, cfg)
+	return changed, optimized
+}
+
+func optimizeCodexMultiAgentV2RequestDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config) ([]ojson.Result, bool, bool) {
 	if doc == nil || doc.Len() == 0 || !codexMultiAgentV2Enabled(ctx, headers, cfg) {
-		return false, false
+		return inputItems, false, false
 	}
-	changed := rewriteCodexAgentMessageContentDoc(doc)
+	var changed bool
+	inputItems, changed = rewriteCodexAgentMessageContentDocWithItems(doc, inputItems)
+	messageToolPaths := codexCollaborationMessageToolPathsDocWithItems(doc, inputItems)
+	if len(messageToolPaths) == 0 || hasCodexOptimizedCollaborationConflictDocWithItems(doc, inputItems) {
+		return inputItems, changed, false
+	}
+	toolInputIndices := collectInputIndicesFromPaths(messageToolPaths)
+	var preEditItems []ojson.Result
+	if inputItems == nil && len(toolInputIndices) > 0 {
+		if input := doc.Get("input"); input.IsArray() {
+			preEditItems = input.Array()
+		}
+	}
+	toolsChanged := false
 	if codexMultiAgentV2ToolsPrepared(ctx) {
-		if removeCodexCollaborationMessageEncryptionDoc(doc, codexCollaborationMessageToolPathsDoc(doc)) {
-			changed = true
+		if removeCodexCollaborationMessageEncryptionDoc(doc, messageToolPaths) {
+			toolsChanged = true
 		}
 	} else {
-		if toolsChanged, _ := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, cfg.Client.Codex.OptimizeMultiAgentV2, cfg.Home.Enabled, cfg.Client.Codex.ExtraUserAgents...); toolsChanged {
-			changed = true
+		if prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, cfg.Home.Enabled, messageToolPaths) {
+			toolsChanged = true
 		}
 	}
-	toolPaths := codexSpawnAgentToolPathsDoc(doc)
-	if len(toolPaths) == 0 || hasCodexOptimizedCollaborationConflictDoc(doc) {
-		return changed, false
+	if toolsChanged && len(toolInputIndices) > 0 {
+		if inputItems == nil {
+			inputItems = preEditItems
+		}
+		refreshInputItemsByIndices(doc, inputItems, toolInputIndices)
 	}
-	optimized := optimizeCodexCollaborationNamespaceDoc(doc, toolPaths)
-	if optimized {
+	var optimized bool
+	inputItems, optimized = optimizeCodexCollaborationNamespaceDocWithItems(doc, inputItems, messageToolPaths)
+	if toolsChanged || optimized {
 		changed = true
 	}
-	return changed, optimized
+	return inputItems, changed, optimized
+}
+
+func collectInputIndicesFromPaths(paths []string) []int {
+	var indices []int
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "input.") {
+			continue
+		}
+		rest := p[len("input."):]
+		dot := strings.IndexByte(rest, '.')
+		if dot <= 0 {
+			continue
+		}
+		idx, errIdx := strconv.Atoi(rest[:dot])
+		if errIdx != nil || idx < 0 {
+			continue
+		}
+		indices = append(indices, idx)
+	}
+	return indices
+}
+
+func refreshInputItemsByIndices(doc *ojson.Doc, inputItems []ojson.Result, indices []int) {
+	if doc == nil || len(inputItems) == 0 || len(indices) == 0 {
+		return
+	}
+	seen := make(map[int]struct{}, len(indices))
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(inputItems) {
+			continue
+		}
+		if _, ok := seen[idx]; ok {
+			continue
+		}
+		seen[idx] = struct{}{}
+		inputItems[idx] = doc.Get("input." + strconv.Itoa(idx))
+	}
 }
 
 func codexMultiAgentV2Enabled(ctx context.Context, headers http.Header, cfg *config.Config) bool {
@@ -757,7 +856,13 @@ func HasCodexMultiAgentV2NamespaceConflict(payload []byte) bool {
 // HasCodexMultiAgentV2NamespaceConflictDoc reports whether doc defines
 // the reserved optimized namespace, which must remain untouched.
 func HasCodexMultiAgentV2NamespaceConflictDoc(doc *ojson.Doc) bool {
-	return hasCodexOptimizedCollaborationConflictDoc(doc)
+	return hasCodexOptimizedCollaborationConflictDocWithItems(doc, nil)
+}
+
+// HasCodexMultiAgentV2NamespaceConflictDocWithItems behaves like
+// HasCodexMultiAgentV2NamespaceConflictDoc while reusing inputItems.
+func HasCodexMultiAgentV2NamespaceConflictDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) bool {
+	return hasCodexOptimizedCollaborationConflictDocWithItems(doc, inputItems)
 }
 
 func hasCodexOptimizedCollaborationConflict(payload []byte) bool {
@@ -777,17 +882,25 @@ func hasCodexOptimizedCollaborationConflict(payload []byte) bool {
 }
 
 func hasCodexOptimizedCollaborationConflictDoc(doc *ojson.Doc) bool {
+	return hasCodexOptimizedCollaborationConflictDocWithItems(doc, nil)
+}
+
+func hasCodexOptimizedCollaborationConflictDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) bool {
 	if doc == nil {
 		return false
 	}
 	if codexToolsHaveOptimizedCollaborationConflict(doc.Get("tools")) {
 		return true
 	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false
+	items := inputItems
+	if items == nil {
+		input := doc.Get("input")
+		if !input.IsArray() {
+			return false
+		}
+		items = input.Array()
 	}
-	for _, item := range input.Array() {
+	for _, item := range items {
 		if strings.TrimSpace(item.Get("type").String()) == "additional_tools" && codexToolsHaveOptimizedCollaborationConflict(item.Get("tools")) {
 			return true
 		}
@@ -823,10 +936,15 @@ func optimizeCodexCollaborationNamespace(payload []byte, toolPaths []string) ([]
 }
 
 func optimizeCodexCollaborationNamespaceDoc(doc *ojson.Doc, toolPaths []string) bool {
+	_, optimized := optimizeCodexCollaborationNamespaceDocWithItems(doc, nil, toolPaths)
+	return optimized
+}
+
+func optimizeCodexCollaborationNamespaceDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, toolPaths []string) ([]ojson.Result, bool) {
 	if doc == nil || len(toolPaths) == 0 {
-		return false
+		return inputItems, false
 	}
-	optimized := false
+	hasTargetNamespace := false
 	for _, toolPath := range toolPaths {
 		separatorIndex := strings.LastIndex(toolPath, ".tools.")
 		if separatorIndex < 0 {
@@ -834,15 +952,72 @@ func optimizeCodexCollaborationNamespaceDoc(doc *ojson.Doc, toolPaths []string) 
 		}
 		namespacePath := toolPath[:separatorIndex]
 		namespace := doc.Get(namespacePath)
-		if strings.TrimSpace(namespace.Get("type").String()) != "namespace" || strings.TrimSpace(namespace.Get("name").String()) != codexCollaborationNamespace {
+		if strings.TrimSpace(namespace.Get("type").String()) == "namespace" && strings.TrimSpace(namespace.Get("name").String()) == codexCollaborationNamespace {
+			hasTargetNamespace = true
+			break
+		}
+	}
+	if !hasTargetNamespace {
+		return inputItems, false
+	}
+	return renameCodexCollaborationNamespacesDocWithItems(doc, inputItems)
+}
+
+func renameCodexCollaborationNamespacesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) ([]ojson.Result, bool) {
+	var namespacePaths []string
+	collectCodexCollaborationNamespacePaths(doc.Get("tools"), "tools", &namespacePaths)
+	items := inputItems
+	if items == nil {
+		if input := doc.Get("input"); input.IsArray() {
+			items = input.Array()
+		}
+	}
+	for index, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
 			continue
 		}
+		collectCodexCollaborationNamespacePaths(item.Get("tools"), fmt.Sprintf("input.%d.tools", index), &namespacePaths)
+	}
+	optimized := false
+	var renamedInputPaths []string
+	for _, namespacePath := range namespacePaths {
 		if errSet := doc.Set(namespacePath+".name", codexOptimizedCollaborationNamespace); errSet != nil {
-			return false
+			if len(renamedInputPaths) > 0 {
+				if inputItems == nil {
+					inputItems = items
+				}
+				refreshInputItemsByIndices(doc, inputItems, collectInputIndicesFromPaths(renamedInputPaths))
+			}
+			return inputItems, false
 		}
 		optimized = true
+		if strings.HasPrefix(namespacePath, "input.") {
+			renamedInputPaths = append(renamedInputPaths, namespacePath)
+		}
 	}
-	return optimized
+	if len(renamedInputPaths) > 0 {
+		if inputItems == nil {
+			inputItems = items
+		}
+		refreshInputItemsByIndices(doc, inputItems, collectInputIndicesFromPaths(renamedInputPaths))
+	}
+	return inputItems, optimized
+}
+
+func collectCodexCollaborationNamespacePaths(tools ojson.Result, path string, paths *[]string) {
+	if !tools.IsArray() {
+		return
+	}
+	for index, tool := range tools.Array() {
+		toolPath := fmt.Sprintf("%s.%d", path, index)
+		if strings.TrimSpace(tool.Get("type").String()) != "namespace" {
+			continue
+		}
+		if strings.TrimSpace(tool.Get("name").String()) == codexCollaborationNamespace {
+			*paths = append(*paths, toolPath)
+		}
+		collectCodexCollaborationNamespacePaths(tool.Get("tools"), toolPath+".tools", paths)
+	}
 }
 
 // RestoreCodexMultiAgentV2Response restores optimized collaboration namespace
@@ -927,21 +1102,29 @@ func rewriteCodexAgentMessageInput(payload []byte, optimizeEnabled bool, compatM
 }
 
 func rewriteCodexAgentMessageInputDoc(doc *ojson.Doc, optimizeEnabled bool, compatMode bool) bool {
+	return rewriteCodexAgentMessageInputDocWithItems(doc, nil, optimizeEnabled, compatMode)
+}
+
+func rewriteCodexAgentMessageInputDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, optimizeEnabled bool, compatMode bool) bool {
 	if doc == nil {
 		return false
 	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false
+	items := inputItems
+	if items == nil {
+		input := doc.Get("input")
+		if !input.IsArray() {
+			return false
+		}
+		items = input.Array()
 	}
 
 	changed := false
 	if optimizeEnabled {
-		if rewriteCodexAgentMessageContentInItemsDoc(doc, input) {
+		if rewriteCodexAgentMessageContentInItemSliceDoc(doc, items) {
 			changed = true
 		}
 	}
-	for itemIndex, item := range input.Array() {
+	for itemIndex, item := range items {
 		itemType := strings.TrimSpace(item.Get("type").String())
 		itemPath := fmt.Sprintf("input.%d", itemIndex)
 		if itemType == "agent_message" && optimizeEnabled {
@@ -989,19 +1172,33 @@ func rewriteCodexAgentMessageContent(payload []byte) []byte {
 }
 
 func rewriteCodexAgentMessageContentDoc(doc *ojson.Doc) bool {
-	if doc == nil {
-		return false
-	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false
-	}
-	return rewriteCodexAgentMessageContentInItemsDoc(doc, input)
+	_, changed := rewriteCodexAgentMessageContentDocWithItems(doc, nil)
+	return changed
 }
 
-func rewriteCodexAgentMessageContentInItemsDoc(doc *ojson.Doc, input ojson.Result) bool {
+func rewriteCodexAgentMessageContentDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) ([]ojson.Result, bool) {
+	if doc == nil {
+		return inputItems, false
+	}
+	callerSupplied := inputItems != nil
+	items := inputItems
+	if !callerSupplied {
+		input := doc.Get("input")
+		if !input.IsArray() {
+			return nil, false
+		}
+		items = input.Array()
+	}
+	changed := rewriteCodexAgentMessageContentInItemSliceDoc(doc, items)
+	if !changed && !callerSupplied {
+		return nil, false
+	}
+	return items, changed
+}
+
+func rewriteCodexAgentMessageContentInItemSliceDoc(doc *ojson.Doc, items []ojson.Result) bool {
 	changed := false
-	for itemIndex, item := range input.Array() {
+	for itemIndex, item := range items {
 		if strings.TrimSpace(item.Get("type").String()) != "agent_message" {
 			continue
 		}
@@ -1009,6 +1206,7 @@ func rewriteCodexAgentMessageContentInItemsDoc(doc *ojson.Doc, input ojson.Resul
 		if !content.IsArray() {
 			continue
 		}
+		itemChanged := false
 		for partIndex, part := range content.Array() {
 			if strings.TrimSpace(part.Get("type").String()) != "encrypted_content" {
 				continue
@@ -1027,7 +1225,11 @@ func rewriteCodexAgentMessageContentInItemsDoc(doc *ojson.Doc, input ojson.Resul
 			if errDelete := doc.Delete(partPath + ".encrypted_content"); errDelete != nil {
 				return false
 			}
+			itemChanged = true
 			changed = true
+		}
+		if itemChanged {
+			items[itemIndex] = doc.Get("input." + strconv.Itoa(itemIndex))
 		}
 	}
 	return changed
@@ -1037,8 +1239,14 @@ func codexSpawnAgentToolPaths(payload []byte) []string {
 	return codexToolPathsByNames(payload, map[string]struct{}{"spawn_agent": {}})
 }
 
-func codexSpawnAgentToolPathsDoc(doc *ojson.Doc) []string {
-	return codexToolPathsByNamesDoc(doc, map[string]struct{}{"spawn_agent": {}})
+func filterCodexSpawnAgentToolPathsDoc(doc *ojson.Doc, toolPaths []string) []string {
+	var spawnPaths []string
+	for _, toolPath := range toolPaths {
+		if strings.TrimSpace(doc.Get(toolPath+".name").String()) == "spawn_agent" {
+			spawnPaths = append(spawnPaths, toolPath)
+		}
+	}
+	return spawnPaths
 }
 
 // codexCollaborationMessageToolPaths discovers function tools named
@@ -1049,7 +1257,11 @@ func codexCollaborationMessageToolPaths(payload []byte) []string {
 }
 
 func codexCollaborationMessageToolPathsDoc(doc *ojson.Doc) []string {
-	return codexToolPathsByNamesDoc(doc, codexCollaborationMessageTools)
+	return codexToolPathsByNamesDocWithItems(doc, nil, codexCollaborationMessageTools)
+}
+
+func codexCollaborationMessageToolPathsDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) []string {
+	return codexToolPathsByNamesDocWithItems(doc, inputItems, codexCollaborationMessageTools)
 }
 
 func codexToolPathsByNames(payload []byte, names map[string]struct{}) []string {
@@ -1068,21 +1280,24 @@ func codexToolPathsByNames(payload []byte, names map[string]struct{}) []string {
 	return paths
 }
 
-func codexToolPathsByNamesDoc(doc *ojson.Doc, names map[string]struct{}) []string {
+func codexToolPathsByNamesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, names map[string]struct{}) []string {
 	if doc == nil {
 		return nil
 	}
 	paths := make([]string, 0, len(names))
 	collectCodexToolPathsByNames(doc.Get("tools"), "tools", &paths, names)
 
-	input := doc.Get("input")
-	if input.IsArray() {
-		for index, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
-				continue
-			}
-			collectCodexToolPathsByNames(item.Get("tools"), fmt.Sprintf("input.%d.tools", index), &paths, names)
+	items := inputItems
+	if items == nil {
+		if input := doc.Get("input"); input.IsArray() {
+			items = input.Array()
 		}
+	}
+	for index, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
+			continue
+		}
+		collectCodexToolPathsByNames(item.Get("tools"), fmt.Sprintf("input.%d.tools", index), &paths, names)
 	}
 	return paths
 }

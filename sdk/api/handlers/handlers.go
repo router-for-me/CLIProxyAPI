@@ -80,11 +80,28 @@ func BuildErrorResponseBody(status int, errText string) []byte {
 // preserving structured classifications (such as terminal upstream auth failures and retryable flags)
 // present in err.
 func BuildErrorResponseBodyWithError(status int, errText string, err error) []byte {
+	return buildErrorResponseBodyWithError(status, errText, err, false)
+}
+
+func extractJSONErrorMessage(raw string) string {
+	if msg := strings.TrimSpace(ojson.Get(raw, "error.message").String()); msg != "" {
+		return msg
+	}
+	if msg := strings.TrimSpace(ojson.Get(raw, "message").String()); msg != "" {
+		return msg
+	}
+	return ""
+}
+
+func buildErrorResponseBodyWithError(status int, errText string, err error, forceRebuildJSON bool) []byte {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
 	if strings.TrimSpace(errText) == "" {
 		errText = http.StatusText(status)
+		if errText == "" {
+			errText = fmt.Sprintf("HTTP %d", status)
+		}
 	}
 
 	trimmed := strings.TrimSpace(errText)
@@ -92,15 +109,8 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	if coreauth.IsTerminalAuthError(err) {
 		message := errText
 		if trimmed != "" && json.Valid([]byte(trimmed)) {
-			var parsed map[string]any
-			if errUnmarshal := json.Unmarshal([]byte(trimmed), &parsed); errUnmarshal == nil {
-				if msg, ok := parsed["message"].(string); ok && msg != "" {
-					message = msg
-				} else if errMap, ok := parsed["error"].(map[string]any); ok {
-					if msg, ok := errMap["message"].(string); ok && msg != "" {
-						message = msg
-					}
-				}
+			if extracted := extractJSONErrorMessage(trimmed); extracted != "" {
+				message = extracted
 			}
 		}
 		r := false
@@ -119,11 +129,28 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	}
 
 	if trimmed != "" && json.Valid([]byte(trimmed)) {
-		var compact bytes.Buffer
-		if errCompact := json.Compact(&compact, []byte(trimmed)); errCompact == nil {
-			return compact.Bytes()
+		if !forceRebuildJSON {
+			var compact bytes.Buffer
+			if errCompact := json.Compact(&compact, []byte(trimmed)); errCompact == nil {
+				return compact.Bytes()
+			}
+			return []byte(trimmed)
 		}
-		return []byte(trimmed)
+		if extracted := extractJSONErrorMessage(trimmed); extracted != "" {
+			errText = extracted
+		} else if err != nil {
+			if fallback := strings.TrimSpace(err.Error()); fallback != "" && !json.Valid([]byte(fallback)) {
+				errText = fallback
+			} else if statusText := http.StatusText(status); statusText != "" {
+				errText = statusText
+			} else {
+				errText = fmt.Sprintf("HTTP %d", status)
+			}
+		} else if statusText := http.StatusText(status); statusText != "" {
+			errText = statusText
+		} else {
+			errText = fmt.Sprintf("HTTP %d", status)
+		}
 	}
 
 	if coreauth.IsTOSViolationError(err) {
@@ -174,7 +201,9 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) {
+		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) ||
+			clienterror.IsCloudflareSignatureBlock(status, err) || clienterror.IsCloudflareSignatureBlockText(errText) ||
+			(authErr != nil && clienterror.IsCloudflareSignatureBlockText(authErr.Message)) {
 			code = "unauthorized_client"
 		} else {
 			code = "insufficient_quota"

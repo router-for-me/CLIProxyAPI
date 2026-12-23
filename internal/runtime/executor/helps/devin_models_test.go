@@ -536,15 +536,39 @@ func TestResolveDevinChatModelUID(t *testing.T) {
 			want:          "claude-sonnet-4-6",
 		},
 		{
+			name:          "claude-opus-4-6 with none maps to claude-opus-4-6",
+			rawModel:      "devin/claude-opus-4-6",
+			thinkingLevel: "none",
+			want:          "claude-opus-4-6",
+		},
+		{
 			name:          "claude-opus-4-6 with high maps to claude-opus-4-6-thinking",
 			rawModel:      "devin/claude-opus-4-6",
 			thinkingLevel: "high",
 			want:          "claude-opus-4-6-thinking",
 		},
 		{
+			name:          "claude-opus-4-6 with auto suffix maps to claude-opus-4-6-thinking",
+			rawModel:      "devin/claude-opus-4-6(auto)",
+			thinkingLevel: "",
+			want:          "claude-opus-4-6-thinking",
+		},
+		{
+			name:          "claude-sonnet-4-6 with none maps to claude-sonnet-4-6",
+			rawModel:      "devin/claude-sonnet-4-6",
+			thinkingLevel: "none",
+			want:          "claude-sonnet-4-6",
+		},
+		{
 			name:          "claude-sonnet-4-6 with high maps to claude-sonnet-4-6-thinking",
 			rawModel:      "devin/claude-sonnet-4-6",
 			thinkingLevel: "high",
+			want:          "claude-sonnet-4-6-thinking",
+		},
+		{
+			name:          "claude-sonnet-4-6 with auto suffix maps to claude-sonnet-4-6-thinking",
+			rawModel:      "devin/claude-sonnet-4-6(auto)",
+			thinkingLevel: "",
 			want:          "claude-sonnet-4-6-thinking",
 		},
 		{
@@ -554,9 +578,21 @@ func TestResolveDevinChatModelUID(t *testing.T) {
 			want:          "claude-opus-4-6-1m",
 		},
 		{
+			name:          "claude-opus-4-6-1m with none maps to claude-opus-4-6-1m",
+			rawModel:      "devin/claude-opus-4-6-1m",
+			thinkingLevel: "none",
+			want:          "claude-opus-4-6-1m",
+		},
+		{
 			name:          "claude-opus-4-6-1m with high maps to claude-opus-4-6-thinking-1m",
 			rawModel:      "devin/claude-opus-4-6-1m",
 			thinkingLevel: "high",
+			want:          "claude-opus-4-6-thinking-1m",
+		},
+		{
+			name:          "claude-opus-4-6-1m with auto suffix maps to claude-opus-4-6-thinking-1m",
+			rawModel:      "devin/claude-opus-4-6-1m(auto)",
+			thinkingLevel: "",
 			want:          "claude-opus-4-6-thinking-1m",
 		},
 		{
@@ -566,15 +602,33 @@ func TestResolveDevinChatModelUID(t *testing.T) {
 			want:          "claude-sonnet-4-6-1m",
 		},
 		{
+			name:          "claude-sonnet-4-6-1m with none maps to claude-sonnet-4-6-1m",
+			rawModel:      "devin/claude-sonnet-4-6-1m",
+			thinkingLevel: "none",
+			want:          "claude-sonnet-4-6-1m",
+		},
+		{
 			name:          "claude-sonnet-4-6-1m with high maps to claude-sonnet-4-6-thinking-1m",
 			rawModel:      "devin/claude-sonnet-4-6-1m",
 			thinkingLevel: "high",
 			want:          "claude-sonnet-4-6-thinking-1m",
 		},
 		{
+			name:          "claude-sonnet-4-6-1m with auto suffix maps to claude-sonnet-4-6-thinking-1m",
+			rawModel:      "devin/claude-sonnet-4-6-1m(auto)",
+			thinkingLevel: "",
+			want:          "claude-sonnet-4-6-thinking-1m",
+		},
+		{
 			name:          "glm-5-2-1m default maps to glm-5-2-1m",
 			rawModel:      "devin/glm-5-2-1m",
 			thinkingLevel: "",
+			want:          "glm-5-2-1m",
+		},
+		{
+			name:          "glm-5-2-1m with high maps to glm-5-2-1m",
+			rawModel:      "devin/glm-5-2-1m",
+			thinkingLevel: "high",
 			want:          "glm-5-2-1m",
 		},
 		{
@@ -732,9 +786,12 @@ func TestResolveDevinChatModelUID_AutoEffort(t *testing.T) {
 		{"gpt-6-sol", "gpt-6-sol-medium"},
 		{"swe-2", "swe-2-medium"},
 		{"swe-2-lightning", "swe-2-medium-lightning"},
+		{"swe-1-7", "swe-1-7-medium"},
 		{"glm-5-3", "glm-5-3-low"},
 		{"deepseek-v4-flash", "deepseek-v4-flash-high"},
-		{"glm-5-2-1m", "glm-5-2-max-1m"},
+		// Bare glm-5-2 / glm-5-2-1m is the upstream "high" tier, so auto clamps medium -> high.
+		{"glm-5-2", "glm-5-2"},
+		{"glm-5-2-1m", "glm-5-2-1m"},
 		{"MODEL_GPT_5_2", "MODEL_GPT_5_2_MEDIUM"},
 		{"kimi-k2-6", "kimi-k2-6"},
 	} {
@@ -746,6 +803,23 @@ func TestResolveDevinChatModelUID_AutoEffort(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func allowsBareDevinThinkingUID(baseID, effort string) bool {
+	switch baseID {
+	case "swe-1-7", "swe-1-6-slow":
+		return true
+	case "glm-5-2", "glm-5-2-1m":
+		// Bare UID is the upstream "high" tier; only none and max carry suffixes.
+		return effort != "none" && effort != "max"
+	case "model_claude_4_5_opus",
+		"claude-opus-4-6", "claude-opus-4-6-1m",
+		"claude-sonnet-4-6", "claude-sonnet-4-6-1m":
+		// Bare UID is the non-thinking variant; enabled efforts carry a thinking suffix.
+		return effort == "" || effort == "none"
+	default:
+		return false
 	}
 }
 
@@ -765,7 +839,7 @@ func TestResolveDevinChatModelUID_AllCatalogModels(t *testing.T) {
 			}
 			// If model defines thinking levels, resolved UID must have an effort suffix
 			if m.Thinking != nil && len(m.Thinking.Levels) > 0 {
-				if !HasDevinEffortSuffix(resolved) && baseID != "swe-1-7" && baseID != "glm-5-2" && baseID != "glm-5-2-1m" && baseID != "swe-1-6-slow" && baseID != "model_claude_4_5_opus" {
+				if !HasDevinEffortSuffix(resolved) && !allowsBareDevinThinkingUID(baseID, eff) {
 					t.Errorf("thinking model %q with effort %q resolved to bare UID %q without effort suffix", baseID, eff, resolved)
 				}
 			}

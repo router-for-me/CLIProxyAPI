@@ -265,6 +265,7 @@ func (h *Host) closeHostHTTPCallbackInstance(pluginID string, instance *hostCall
 	if h == nil {
 		return
 	}
+	h.streams.closeInstance(pluginID, instance)
 	if h.httpOperations != nil {
 		h.httpOperations.closeInstance(pluginID, instance)
 	}

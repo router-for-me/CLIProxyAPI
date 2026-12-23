@@ -297,6 +297,10 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+    # HTTP status code returned to clients when all eligible credentials for a model are cooling down.
+    # Set to 0 (default) to keep HTTP 429; values in 400-599 are honored as-is (e.g. 529 for Claude Code overloaded retries).
+    status-code: 0
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
@@ -581,9 +585,11 @@ upstream:
     tool-search: false
 
     # When true, inject Anthropic server-side refusal fallbacks on cloaked Claude requests
-    # when the request body does not already specify fallbacks (claude-opus-5-5 -> claude-opus-4-8,
-    # claude-fable-5-1 -> claude-opus-5). Default false never opts requests into cross-model
-    # fallback unless the caller or requests.payload rules explicitly provide fallbacks.
+    # when the request body does not already specify fallbacks:
+    #   claude-opus-5-5 and claude-opus-5-6 -> claude-opus-4-8
+    #   claude-fable-5-1 -> claude-opus-5
+    # Default false never opts requests into cross-model fallback unless the caller or
+    # requests.payload rules explicitly provide fallbacks.
     # When fallback occurs, translated OpenAI Chat Completions and Responses payloads report
     # the actual serving model and attach structured fallback metadata (choices[0].delta.fallback /
     # choices[0].message.fallback and fallbacks for Chat; response.fallback and response.fallbacks
@@ -648,7 +654,7 @@ upstream:
     # the same exact software baseline rather than learning newer client versions (unless the
     # credential resolves to cloak_mode: never, which preserves the confirmed caller's headers).
     # header-defaults:
-    #   user-agent: "claude-cli/2.1.321 (external, cli)"
+    #   user-agent: "claude-cli/2.1.354 (external, cli)"
     #   package-version: "0.128.0"
     #   runtime-version: "v26.12.1"
     #   os: "MacOS"
@@ -1368,9 +1374,12 @@ oauth:
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
       # Default headers for Codex OAuth model requests.
-      # These are used only for file-backed/OAuth Codex requests when the client
-      # does not send the header. `user-agent` applies to HTTP and websocket requests;
-      # `beta-features` only applies to websocket requests. They do not apply to api-keys.codex entries.
+      # These are used only for file-backed/OAuth Codex requests and do not apply to
+      # api-keys.codex entries. `user-agent` applies to HTTP/SSE and websocket requests;
+      # it overrides the built-in cloaking User-Agent while cloaking remains enabled
+      # (Originator and downstream header masking stay enforced), and takes precedence
+      # over client headers when cloaking is disabled. `beta-features` only applies to
+      # websocket requests when the client does not send the header.
       # header-defaults:
       #   user-agent: "codex_cli_rs/0.114.0 (Mac OS 14.2.0; x86_64) vscode/1.111.0"
       #   beta-features: "multi_agent"

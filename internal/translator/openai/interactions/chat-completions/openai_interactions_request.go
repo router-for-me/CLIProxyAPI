@@ -358,16 +358,14 @@ func copyOpenAIChatGenerationConfigToInteractionsDoc(outDoc *ojson.Doc, root ojs
 		}
 	}
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
-		if isAntigravityModel(model) && toolChoice.IsObject() {
-			tcRaw := []byte(toolChoice.Raw)
-			if fnName := toolChoice.Get("function.name").String(); fnName != "" {
-				tcRaw, _ = ojson.SetBytes(tcRaw, "function.name", translatorcommon.AntigravityToolNameToUpstream(fnName))
-			} else if name := toolChoice.Get("name").String(); name != "" {
-				tcRaw, _ = ojson.SetBytes(tcRaw, "name", translatorcommon.AntigravityToolNameToUpstream(name))
+		forAntigravity := isAntigravityModel(model)
+		if parsed, ok := translatorcommon.ParseOpenAIToolChoiceToInteractions(toolChoice, func(_, name string) (string, bool) {
+			if forAntigravity {
+				return translatorcommon.AntigravityToolNameToUpstream(name), true
 			}
-			_ = outDoc.SetRawBytes("generation_config.tool_choice", tcRaw)
-		} else {
-			_ = outDoc.SetRaw("generation_config.tool_choice", toolChoice.Raw)
+			return name, true
+		}); ok {
+			translatorcommon.SetInteractionsToolChoiceDoc(outDoc, "generation_config.tool_choice", parsed)
 		}
 	}
 	if effort := root.Get("reasoning_effort"); effort.Exists() && effort.Type == ojson.String {
@@ -419,6 +417,7 @@ func openAIChatToolToInteractions(tool ojson.Result, forAntigravity bool) ([]byt
 	}
 	if parameters := firstExisting(tool.Get("function.parameters"), tool.Get("parameters")); parameters.Exists() {
 		_ = outDoc.SetRaw("parameters", parameters.Raw)
+		util.StripDanglingJSONSchemaRefsDoc(outDoc, "parameters")
 	}
 	return outDoc.Bytes(), true
 }

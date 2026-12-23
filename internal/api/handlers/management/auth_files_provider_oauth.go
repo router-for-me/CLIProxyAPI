@@ -56,6 +56,11 @@ type antigravityPKCEOAuthService interface {
 	ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
 }
 
+type antigravityUnifiedPKCEOAuthService interface {
+	BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string
+	ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*antigravity.TokenResponse, error)
+}
+
 type claudeOAuthService interface {
 	GenerateAuthURL(state string, pkceCodes *claude.PKCECodes) (string, string, error)
 	ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *claude.PKCECodes) (*claude.ClaudeAuthBundle, error)
@@ -779,13 +784,16 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 	}
 
 	var (
-		pkceSvc      antigravityPKCEOAuthService
-		supportsPKCE bool
-		pkceCodes    *antigravity.PKCECodes
+		unifiedSvc      antigravityUnifiedPKCEOAuthService
+		supportsUnified bool
+		pkceSvc         antigravityPKCEOAuthService
+		supportsPKCE    bool
+		pkceCodes       *antigravity.PKCECodes
 	)
 	if v8Login {
+		unifiedSvc, supportsUnified = authSvc.(antigravityUnifiedPKCEOAuthService)
 		pkceSvc, supportsPKCE = authSvc.(antigravityPKCEOAuthService)
-		if supportsPKCE {
+		if supportsUnified || supportsPKCE {
 			var errPKCE error
 			pkceCodes, errPKCE = antigravity.GeneratePKCECodes()
 			if errPKCE != nil {
@@ -798,9 +806,12 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
 	var authURL string
-	if supportsPKCE {
+	switch {
+	case supportsUnified:
+		authURL = unifiedSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	case supportsPKCE:
 		authURL = pkceSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
-	} else {
+	default:
 		authURL = authSvc.BuildAuthURL(state, redirectURI)
 	}
 
@@ -890,9 +901,12 @@ func (h *Handler) requestAntigravityToken(c *gin.Context, v8Login bool) {
 		}
 		var tokenResp *antigravity.TokenResponse
 		var errToken error
-		if supportsPKCE {
+		switch {
+		case supportsUnified:
+			tokenResp, errToken = unifiedSvc.ExchangeUnifiedCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
+		case supportsPKCE:
 			tokenResp, errToken = pkceSvc.ExchangeCodeForTokensWithPKCE(credentialCtx, authCode, redirectURI, pkceCodes.CodeVerifier)
-		} else {
+		default:
 			tokenResp, errToken = authSvc.ExchangeCodeForTokens(credentialCtx, authCode, redirectURI)
 		}
 		if errToken != nil {

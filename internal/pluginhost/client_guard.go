@@ -49,6 +49,7 @@ type guardedPluginClient struct {
 	inner          pluginClient
 	instance       *hostCallbackInstance
 	artifactDigest string
+	binary         bool
 	calls          int
 	closed         bool
 	shutdownDone   chan struct{}
@@ -61,6 +62,7 @@ func newGuardedPluginClient(inner pluginClient) *guardedPluginClient {
 	}
 	client := &guardedPluginClient{
 		inner:          inner,
+		binary:         usesV2(inner),
 		instance:       instance,
 		artifactDigest: pluginArtifactSHA256(inner),
 		shutdownDone:   make(chan struct{}),
@@ -104,15 +106,22 @@ func pluginArtifactSHA256(client pluginClient) string {
 }
 
 func (c *guardedPluginClient) Call(ctx context.Context, method string, request []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return guardedCall(ctx, c, func(inner pluginClient) ([]byte, error) { return inner.Call(ctx, method, request) })
+}
+func guardedCall[T any](ctx context.Context, c *guardedPluginClient, invoke func(pluginClient) (T, error)) (T, error) {
+	var zero T
 	inner, errAcquire := c.acquire()
 	if errAcquire != nil {
-		return nil, errAcquire
+		return zero, errAcquire
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	onFinish := claimPluginCallFinish(ctx)
-	result := make(chan guardedPluginCallResult, 1)
+	result := make(chan guardedPluginCallResult[T], 1)
 	go func() {
 		defer c.release()
 		defer func() {
@@ -120,14 +129,14 @@ func (c *guardedPluginClient) Call(ctx context.Context, method string, request [
 				if onFinish != nil {
 					onFinish()
 				}
-				result <- guardedPluginCallResult{recovered: recovered}
+				result <- guardedPluginCallResult[T]{recovered: recovered}
 			}
 		}()
-		response, errCall := inner.Call(ctx, method, request)
+		response, errCall := invoke(inner)
 		if onFinish != nil {
 			onFinish()
 		}
-		result <- guardedPluginCallResult{response: response, err: errCall}
+		result <- guardedPluginCallResult[T]{response: response, err: errCall}
 	}()
 	select {
 	case callResult := <-result:
@@ -136,12 +145,12 @@ func (c *guardedPluginClient) Call(ctx context.Context, method string, request [
 		}
 		return callResult.response, callResult.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	}
 }
 
-type guardedPluginCallResult struct {
-	response  []byte
+type guardedPluginCallResult[T any] struct {
+	response  T
 	err       error
 	recovered any
 }

@@ -156,7 +156,15 @@ func PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload []byte, baseMo
 	if publicMode {
 		return PrepareAntigravityPublicCompactionSummaryPayloadWithPrompt(sourcePayload, baseModel, customPrompt), nil
 	}
-	return PrepareAntigravityCompactionSummaryPayloadWithPrompt(sourcePayload, baseModel, customPrompt), nil
+	doc := ojson.NewDoc(sourcePayload)
+	// A tool-free summary cannot inherit the client's clock-dependent mode.
+	if doc.Get(sdkPersistentPath).Exists() {
+		if err := removeSDKPersistentSetting(doc, ""); err != nil {
+			return nil, err
+		}
+	}
+	PrepareAntigravityCompactionSummaryPayloadDocWithPrompt(doc, baseModel, customPrompt)
+	return doc.Bytes(), nil
 }
 
 // SealResponsesCompactionSummary seals summary text via the configured plugin hook when handled, falling back to core AES-GCM sealing.
