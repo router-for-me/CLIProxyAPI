@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	auth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	translator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -342,5 +344,84 @@ func TestCodexWebsocketCreateRacingIdleClose(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A slow client can leave the idle close queued until a follow-up create has failed to write.
+// The write error then reports the loss, and the next continuation must still find it.
+func TestCodexWebsocketWriteErrorClaimsQueuedIdleClose(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if errUpgrade != nil {
+			t.Error(errUpgrade)
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _, _ = c.ReadMessage()
+		// The client never reads the last frame before the close, so it blocks the stream.
+		for _, payload := range []string{`{"type":"response.created","response":{"id":"r1"}}`, `{"type":"response.completed","response":{"id":"r1","output":[]}}`, `{"type":"codex.rate_limits"}`} {
+			_ = c.WriteMessage(websocket.TextMessage, []byte(payload))
+		}
+		_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_, _, _ = c.ReadMessage()
+	}))
+	defer upstream.Close()
+	cfg := &config.Config{}
+	cfg.Codex.ResponseSteering = true
+	cfg.CodexResponseSteering = true
+	exec := NewCodexWebsocketsExecutor(cfg)
+	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
+	const sessionID = "queued-idle-close"
+	detached := make(chan struct{})
+	previousHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(previousHooks)
+	released := make(chan struct{})
+	close(released)
+	log.AddHook(&disconnectLogBarrierHook{sessionID: sessionID, entered: detached, release: released})
+
+	a := &auth.Auth{ID: "queued-idle-auth", Provider: "codex", Attributes: map[string]string{"api_key": "k", "base_url": upstream.URL, "websockets": "true"}}
+	opts := core.Options{SourceFormat: translator.FormatOpenAIResponse, Metadata: map[string]any{core.ExecutionSessionMetadataKey: sessionID}}
+	// The follow-up create's context ends once its write error is queued.
+	writerCtx := make(chan context.Context, 1)
+	opts.RequestAfterAuthInterceptor = func(ctx context.Context, _ core.RequestAfterAuthInterceptRequest) core.RequestAfterAuthInterceptResponse {
+		writerCtx <- ctx
+		return core.RequestAfterAuthInterceptResponse{}
+	}
+	ctx, cancel := context.WithTimeout(core.WithDownstreamWebsocket(context.Background()), 10*time.Second)
+	defer cancel()
+	input := make(chan core.WebsocketInput)
+	stream, errStream := exec.ExecuteStream(core.WithWebsocketInput(ctx, input), a, core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","input":[]}`)}, opts)
+	if errStream != nil {
+		t.Fatal(errStream)
+	}
+	for chunk := range stream.Chunks {
+		if ojson.GetBytes(chunk.Payload, "type").String() == "response.completed" {
+			break
+		}
+	}
+	select {
+	case <-detached:
+	case <-ctx.Done():
+		t.Fatal("the reader never recorded the idle close")
+	}
+	select {
+	case input <- core.WebsocketInput{Payload: []byte(`{"type":"response.create","event_id":"second","model":"gpt-5.4","input":[]}`)}:
+	case <-ctx.Done():
+		t.Fatal("the second create was not accepted")
+	}
+	<-(<-writerCtx).Done()
+	var errLost error
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			errLost = chunk.Err
+		}
+	}
+	if !core.IsUpstreamWebsocketTurnError(errLost) {
+		t.Fatalf("second create error = %v, want turn error", errLost)
+	}
+	_, errContinue := exec.ExecuteStream(core.WithRequiredUpstreamWebsocket(ctx), a, core.Request{Model: "gpt-5.4", Payload: []byte(`{"model":"gpt-5.4","previous_response_id":"r1","input":[]}`)}, opts)
+	var turnErr *core.UpstreamWebsocketTurnError
+	if !errors.As(errContinue, &turnErr) || !turnErr.FullContextRequired {
+		t.Fatalf("continuation error = %v, want full context required", errContinue)
 	}
 }

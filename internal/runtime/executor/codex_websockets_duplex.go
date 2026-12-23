@@ -882,11 +882,14 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						<-writerDone
 						metadataMu.Lock()
 						idle := !firstResponse && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
-						if idleClose && !idle {
-							// An input raced the idle close, so it is a loss after all.
-							errRead = idleErr.Cause
+						if !idle {
+							// An input raced the idle close, so it is a loss after all. A write
+							// error can hide the idle close, so claim the recorded one either way.
 							sess.claimIdleClose(conn)
-							idleClose = false
+							if idleClose {
+								errRead = idleErr.Cause
+								idleClose = false
+							}
 						}
 						turnErr := &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: errRead, Idle: idle}
 						if firstResponse || responseActive {
