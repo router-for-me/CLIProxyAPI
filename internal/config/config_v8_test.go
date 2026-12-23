@@ -154,15 +154,9 @@ func TestV8PresencePrecedenceAndCleanup(t *testing.T) {
 				t.Fatalf("unexpected effective config: retry=%d cooling=%v keys=%d", cfg.RequestRetry, cfg.DisableCooling, len(cfg.APIKeys))
 			}
 			saved, _ := os.ReadFile(path)
-			if tc.unchanged && !bytes.HasPrefix(saved, []byte(tc.raw)) {
-				t.Fatal("startup changed legacy settings instead of only adding identity")
-			}
-			if !tc.unchanged {
-				var doc yaml.Node
-				_ = yaml.Unmarshal(saved, &doc)
-				if yamlPath(doc.Content[0], "request-retry") != nil || legacyPath(doc.Content[0], "api-keys") != nil || yamlPath(doc.Content[0], "disable-cooling") != nil {
-					t.Fatal("conflicting legacy fields remain")
-				}
+			// Startup shadows conflicting legacy keys in memory; it never deletes them from the file.
+			if !bytes.HasPrefix(saved, []byte(tc.raw)) {
+				t.Fatal("startup changed the settings instead of only adding identity")
 			}
 		})
 	}
@@ -287,7 +281,7 @@ openai-compatibility:
 	}
 }
 
-func TestV8MigrationCommentsUnknownLegacySections(t *testing.T) {
+func TestV8MigrationKeepsUnknownLegacySections(t *testing.T) {
 	raw := []byte(`home:
   enabled: true
   host: ignored.example
@@ -308,17 +302,20 @@ proxy-url: old
 	if err = yaml.Unmarshal(migrated, &doc); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"home", "enable-gemini-cli-endpoint", "forgotten-setting", "proxy-url"} {
-		if yamlPath(doc.Content[0], key) != nil {
-			t.Fatalf("legacy section %s remained active after migration", key)
+	if yamlPath(doc.Content[0], "proxy-url") != nil {
+		t.Fatal("known legacy field proxy-url was not moved to its v8 path")
+	}
+	for _, key := range []string{"home", "enable-gemini-cli-endpoint", "forgotten-setting"} {
+		if yamlPath(doc.Content[0], key) == nil {
+			t.Fatalf("unknown legacy section %s was not kept verbatim", key)
 		}
 	}
-	for _, text := range []string{"# home:", "#     enabled: true", "#     host: ignored.example", "# enable-gemini-cli-endpoint: true", "# forgotten-setting:", "#     items: [first, second]"} {
-		if !strings.Contains(string(migrated), text) {
-			t.Fatalf("unknown legacy section was not preserved as a comment: %s\n%s", text, migrated)
+	for _, text := range []string{"\nhome:", "host: ignored.example", "\nenable-gemini-cli-endpoint: true", "\nforgotten-setting:", "items: [first, second]"} {
+		if !strings.Contains("\n"+string(migrated), text) || strings.Contains(string(migrated), "# "+strings.TrimLeft(text, "\n")) {
+			t.Fatalf("unknown legacy section was commented out or changed: %s\n%s", text, migrated)
 		}
 	}
-	if err = ValidateV8Config(migrated); err != nil {
+	if err = ValidateV8ConfigChange(raw, migrated); err != nil {
 		t.Fatalf("migrated file is invalid: %v", err)
 	}
 	cfg, err := ParseConfigBytes(migrated)
@@ -326,12 +323,12 @@ proxy-url: old
 		t.Fatalf("migration changed effective settings: cfg=%+v error=%v", cfg, err)
 	}
 	remigrated, _, err := NormalizeConfigLayout(migrated, true)
-	if err != nil || strings.Count(string(remigrated), "# home:") != 1 || strings.Count(string(remigrated), "# forgotten-setting:") != 1 {
-		t.Fatalf("repeated migration lost or duplicated comments: %v\n%s", err, remigrated)
+	if err != nil || string(remigrated) != string(migrated) {
+		t.Fatalf("repeated migration changed the document: %v\n%s", err, remigrated)
 	}
 }
 
-func TestV8MigrationCommentsUnknownNestedFields(t *testing.T) {
+func TestV8MigrationKeepsUnknownNestedFields(t *testing.T) {
 	raw := []byte(`server: {port: 8317}
 routing: {strategy: fill-first, session-affinity: true}
 oauth:
@@ -348,27 +345,27 @@ oauth:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = ValidateV8Config(migrated); err != nil {
+	if err = ValidateV8ConfigChange(raw, migrated); err != nil {
 		t.Fatalf("migrated config is invalid: %v\n%s", err, migrated)
 	}
 	var doc yaml.Node
 	if err = yaml.Unmarshal(migrated, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if yamlPath(doc.Content[0], "oauth.providers.codex.retired-setting") != nil || !strings.Contains(string(migrated), "# oauth.providers.codex.retired-setting:") {
-		t.Fatalf("unknown nested field was not preserved as a comment: %s", migrated)
+	if yamlPath(doc.Content[0], "oauth.providers.codex.retired-setting") == nil || strings.Contains(string(migrated), "# oauth.providers.codex.retired-setting:") {
+		t.Fatalf("unknown nested field was commented out or dropped: %s", migrated)
 	}
 	cfg, err := ParseConfigBytes(migrated)
 	if err != nil || cfg.Routing.Strategy != "fill-first" || !cfg.Routing.SessionAffinity || !cfg.Codex.DisableCodexCloaking {
 		t.Fatalf("migration changed known settings: cfg=%+v error=%v", cfg, err)
 	}
 	remigrated, _, err := NormalizeConfigLayout(migrated, true)
-	if err != nil || strings.Count(string(remigrated), "# oauth.providers.codex.retired-setting:") != 1 {
-		t.Fatalf("repeated migration lost or duplicated the comment: %v\n%s", err, remigrated)
+	if err != nil || strings.Count(string(remigrated), "retired-setting:") != 1 || string(remigrated) != string(migrated) {
+		t.Fatalf("repeated migration changed the document: %v\n%s", err, remigrated)
 	}
 }
 
-func TestV8MigrationCommentsUnknownLegacySectionsWarnsConsole(t *testing.T) {
+func TestV8MigrationKeepsUnknownLegacySectionsAndWarnsConsole(t *testing.T) {
 	logger := log.StandardLogger()
 	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
 	previousLevel := logger.GetLevel()
@@ -393,8 +390,8 @@ another-legacy-key:
 	if errMigrate != nil || !changed {
 		t.Fatalf("NormalizeConfigLayout() error = %v, changed = %v", errMigrate, changed)
 	}
-	if !strings.Contains(string(migrated), "# some-obsolete-legacy-block:") || !strings.Contains(string(migrated), "# another-legacy-key:") {
-		t.Fatalf("expected unknown sections to be commented out, got: %s", string(migrated))
+	if strings.Contains(string(migrated), "# some-obsolete-legacy-block:") || !strings.Contains("\n"+string(migrated), "\nsome-obsolete-legacy-block:") || !strings.Contains("\n"+string(migrated), "\nanother-legacy-key:") {
+		t.Fatalf("expected unknown sections to be kept verbatim, got: %s", string(migrated))
 	}
 
 	foundSections := make(map[string]bool)
@@ -406,8 +403,8 @@ another-legacy-key:
 			if strings.Contains(entry.Message, "another-legacy-key") {
 				foundSections["another-legacy-key"] = true
 			}
-			if !strings.Contains(entry.Message, "unrecognized") || !strings.Contains(entry.Message, "commented out") {
-				t.Fatalf("expected warning message to convey 'unrecognized' and 'commented out', got: %s", entry.Message)
+			if !strings.Contains(entry.Message, "unrecognized") || !strings.Contains(entry.Message, "is ignored") {
+				t.Fatalf("expected warning message to convey 'unrecognized' and 'is ignored', got: %s", entry.Message)
 			}
 			if strings.Contains(entry.Message, "server") || strings.Contains(entry.Message, "host") || strings.Contains(entry.Message, "port") {
 				t.Fatalf("known section falsely reported in warning: %s", entry.Message)
@@ -468,22 +465,15 @@ debug: true
 		t.Fatalf("expected no warnings for purely known configuration, got logs=%+v hook=%s", hook.AllEntries(), hookBuf.String())
 	}
 
-	// Silent normalization collects sections without emitting warnings until explicitly flushed.
+	// Unknown sections stay in the document exactly as written; they are only reported.
 	hook.Reset()
 	hookBuf.Reset()
-	silentOut, silentChanged, commented, errSilent := NormalizeConfigLayoutSilent(raw, true)
-	if errSilent != nil || !silentChanged {
-		t.Fatalf("NormalizeConfigLayoutSilent() changed=%v err=%v", silentChanged, errSilent)
+	keptOut, keptChanged, errKept := NormalizeConfigLayout(raw, true)
+	if errKept != nil || !keptChanged {
+		t.Fatalf("NormalizeConfigLayout() changed=%v err=%v", keptChanged, errKept)
 	}
-	if len(hook.AllEntries()) != 0 || hookBuf.Len() != 0 {
-		t.Fatalf("expected no warnings during silent normalization, got logs=%+v hook=%s", hook.AllEntries(), hookBuf.String())
-	}
-	if len(commented) != 2 || !strings.Contains(string(silentOut), "# some-obsolete-legacy-block:") {
-		t.Fatalf("unexpected silent normalization output: commented=%v out=%s", commented, string(silentOut))
-	}
-	WarnUnrecognizedV8Sections(commented)
-	if !strings.Contains(hookBuf.String(), "HOOK: some-obsolete-legacy-block") || !strings.Contains(hookBuf.String(), "HOOK: another-legacy-key") {
-		t.Fatalf("expected WarnUnrecognizedV8Sections to flush collected warnings, got: %s", hookBuf.String())
+	if strings.Contains(string(keptOut), "# some-obsolete-legacy-block:") || !strings.Contains("\n"+string(keptOut), "\nsome-obsolete-legacy-block:") {
+		t.Fatalf("unknown section was not kept verbatim: %s", string(keptOut))
 	}
 
 	// SaveConfigPreserveComments must not emit migration warnings when writing fails.
@@ -545,7 +535,7 @@ some-concurrent-legacy-block:
 	wg.Wait()
 }
 
-func TestV8SaveCommentsObsoleteSections(t *testing.T) {
+func TestV8SaveKeepsObsoleteSections(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	raw := `auth: {old: true}
 ampcode: {old: true}
@@ -569,15 +559,15 @@ proxy-url: old
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = ValidateV8Config(saved); err != nil {
+	if err = ValidateV8ConfigChange([]byte(raw), saved); err != nil {
 		t.Fatalf("saved migration is invalid: %v", err)
 	}
 	for _, key := range []string{"auth", "ampcode", "amp-upstream-url", "amp-upstream-api-key", "generative-language-api-key", "home"} {
-		if !strings.Contains(string(saved), "# "+key+":") {
-			t.Errorf("obsolete setting %s was discarded rather than commented", key)
+		if !strings.Contains("\n"+string(saved), "\n"+key+":") || strings.Contains(string(saved), "# "+key+":") {
+			t.Errorf("obsolete setting %s was discarded or commented out instead of kept", key)
 		}
 	}
-	if !strings.Contains(string(saved), "# amp-upstream-api-key: old-secret") {
+	if !strings.Contains("\n"+string(saved), "\namp-upstream-api-key: old-secret") {
 		t.Fatal("obsolete setting lost its value")
 	}
 }
@@ -718,7 +708,7 @@ func TestV8PrivateIPAliasPrecedenceAndMigration(t *testing.T) {
 				t.Fatal("migration inverted the policy")
 			}
 			data, err := os.ReadFile(path)
-			if err != nil || strings.Contains(string(data), "allow-private-remote-ips") {
+			if err != nil || (!strings.Contains(tc.raw, "disable-private-remote-ips") && strings.Contains(string(data), "allow-private-remote-ips")) {
 				t.Fatalf("legacy alias remained: %v", err)
 			}
 		})

@@ -53,15 +53,17 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.Data(http.StatusOK, configYAMLContentType(rawBytes), rawBytes)
 		return
 	}
-	data, commentedSections, err := config.ProjectV8ConfigLayout(onDisk.Bytes())
+	// The view is the stored document migrated in memory; nodes keep their source
+	// positions so only edited ranges are spliced back and unknown keys survive.
+	data := onDisk.Bytes()
+	doc, err := config.ProjectV8ConfigView(data)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	doc, err := config.DecodeFirstConfigDocument(data)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config"})
-		return
+	var ignoredSections []string
+	if !config.IsV8ConfigBytes(data) {
+		ignoredSections = config.IgnoredV8Sections(doc)
 	}
 	root := doc.Content[0]
 	path := strings.Trim(c.Param("path"), "/")
@@ -139,9 +141,12 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 			return
 		}
 		if yamlRequest {
-			// YAML PUT replaces the stream. JSON and path operations can only
-			// edit the first document and keep the current suffix.
+			// YAML PUT replaces the stream: the body is the text that gets spliced,
+			// so its positions stay. JSON and path operations can only edit the
+			// first document and keep the current suffix.
 			data = body
+		} else {
+			config.ClearConfigNodePositions(update)
 		}
 		stripAPIKeysAuthIndexesFromUpdate(parts, update)
 		if len(parts) == 0 && update.Content[0].Kind != yaml.MappingNode {
@@ -213,7 +218,6 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": errID.Error()})
 		return
 	}
-	config.NormalizeCollectionNodeStyles(root)
 	data, err = config.ReplaceFirstConfigDocument(data, doc)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
@@ -224,11 +228,11 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	if err = config.ValidateV8Config(data); err != nil {
+	if err = config.ValidateV8ConfigChange(onDisk.Bytes(), data); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
+	normalized, _, errNormalize := config.NormalizeConfigLayout(data, true)
 	if errNormalize != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
 		return
@@ -261,10 +265,8 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errSave.Error()})
 		return
 	}
-	// Emit migration warnings only after the migrated document is persisted
-	// and only for sections whose archived comment block is in the written document.
-	config.WarnUnrecognizedV8Sections(config.FilterArchivedV8Sections(data, commentedSections))
-	config.WarnUnrecognizedV8Sections(finalCommented)
+	// Warn only once the migrated document is persisted; the keys themselves stay in the file.
+	config.WarnIgnoredV8Sections(config.PresentConfigSections(data, ignoredSections))
 	// Runtime-only ownership state is never sourced from an uploaded YAML document.
 	prevSecretHash := ""
 	if h.cfg != nil {

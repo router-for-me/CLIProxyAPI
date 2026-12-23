@@ -110,16 +110,15 @@ func WriteConfig(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	var commented []config.ArchivedV8Section
 	if config.IsV8ConfigLayout(doc.Content[0]) {
-		normalized, _, sections, errNorm := config.NormalizeConfigLayoutSilent(data, true)
+		normalized, _, errNorm := config.NormalizeConfigLayout(data, true)
 		if errNorm != nil {
 			return errNorm
 		}
 		if errValidate := config.ValidateConfigSave(data, normalized); errValidate != nil {
 			return errValidate
 		}
-		data, commented = normalized, sections
+		data = normalized
 	}
 	onDisk, err := config.ReadConfigFileSnapshot(path)
 	switch {
@@ -131,7 +130,6 @@ func WriteConfig(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	config.WarnUnrecognizedV8Sections(commented)
 	return nil
 }
 

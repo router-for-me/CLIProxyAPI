@@ -117,7 +117,7 @@ func TestConfigV8MigrationAndLegacyAPI(t *testing.T) {
 	}
 }
 
-func TestConfigV8CommentsUnknownLegacySectionsOnWrite(t *testing.T) {
+func TestConfigV8KeepsUnknownLegacySectionsOnWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	raw := "home: {enabled: true, host: ignored.example}\nenable-gemini-cli-endpoint: false\nformer-feature: {mode: old}\nserver: {port: 8317}\nproxy-url: \"\"\n"
@@ -145,7 +145,6 @@ func TestConfigV8CommentsUnknownLegacySectionsOnWrite(t *testing.T) {
 	}
 	request(http.MethodGet, "/v8/management/config", "", http.StatusOK)
 	request(http.MethodPatch, "/v8/management/config", `{"server":{"port":"invalid"}}`, http.StatusUnprocessableEntity)
-	request(http.MethodPatch, "/v8/management/config", `{"home":{"enabled":true}}`, http.StatusBadRequest)
 	request(http.MethodPatch, "/v8/management/config", `{"unknown-setting":true}`, http.StatusBadRequest)
 	saved, err := os.ReadFile(path)
 	if err != nil || config.ComputeSourceHash(saved) != cfg.SourceHash {
@@ -156,7 +155,7 @@ func TestConfigV8CommentsUnknownLegacySectionsOnWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = config.ValidateV8Config(saved); err != nil {
+	if err = config.ValidateV8ConfigChange([]byte(raw), saved); err != nil {
 		t.Fatalf("saved file contains invalid legacy fields: %v", err)
 	}
 	var doc yaml.Node
@@ -164,8 +163,8 @@ func TestConfigV8CommentsUnknownLegacySectionsOnWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"home", "enable-gemini-cli-endpoint", "former-feature"} {
-		if configV8Node(doc.Content[0], []string{key}) != nil || !strings.Contains(string(saved), "# "+key+":") {
-			t.Fatalf("unknown legacy section %s was not commented on disk", key)
+		if configV8Node(doc.Content[0], []string{key}) == nil || strings.Contains(string(saved), "# "+key+":") {
+			t.Fatalf("unknown legacy section %s was dropped or commented out on disk", key)
 		}
 	}
 	if url := configV8Node(doc.Content[0], []string{"requests", "proxy-url"}); url == nil || url.Value != "direct" {
@@ -181,13 +180,13 @@ func TestConfigV8CommentsUnknownLegacySectionsOnWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"home", "enable-gemini-cli-endpoint", "former-feature"} {
-		if strings.Count(string(saved), "# "+key+":") != 1 {
-			t.Fatalf("subsequent write or deletion lost or duplicated %s comments", key)
+		if strings.Count("\n"+string(saved), "\n"+key+":") != 1 {
+			t.Fatalf("subsequent write or deletion lost or duplicated %s", key)
 		}
 	}
 }
 
-func TestConfigV8CommentsUnknownNestedFieldsOnWrite(t *testing.T) {
+func TestConfigV8KeepsUnknownNestedFieldsOnWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	raw := "server: {port: 8317}\noauth: {providers: {codex: {disable-codex-cloaking: true, retired-setting: false}}}\n"
@@ -221,11 +220,11 @@ func TestConfigV8CommentsUnknownNestedFieldsOnWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = config.ValidateV8Config(saved); err != nil {
+	if err = config.ValidateV8ConfigChange([]byte(raw), saved); err != nil {
 		t.Fatalf("saved config is invalid: %v\n%s", err, saved)
 	}
-	if strings.Count(string(saved), "# oauth.providers.codex.retired-setting: false") != 1 {
-		t.Fatalf("existing unknown field was not preserved as a comment: %s", saved)
+	if strings.Count(string(saved), "retired-setting: false") != 1 || strings.Contains(string(saved), "# oauth.providers.codex.retired-setting") {
+		t.Fatalf("existing unknown field was not kept verbatim: %s", saved)
 	}
 	loaded, err := config.LoadConfig(path)
 	if err != nil || loaded.Port != 8318 || !loaded.Codex.DisableCodexCloaking {
@@ -238,8 +237,8 @@ func TestConfigV8CommentsUnknownNestedFieldsOnWrite(t *testing.T) {
 	}
 	request(http.MethodDelete, "/v8/management/config/upstream/codex/disable-codex-cloaking", "", http.StatusOK)
 	saved, err = os.ReadFile(path)
-	if err != nil || strings.Count(string(saved), "# oauth.providers.codex.retired-setting: false") != 1 {
-		t.Fatalf("deleting the neighboring setting lost the archived comment: %v\n%s", err, saved)
+	if err != nil || strings.Count(string(saved), "retired-setting: false") != 1 {
+		t.Fatalf("deleting the neighboring setting lost the unknown field: %v\n%s", err, saved)
 	}
 }
 
@@ -547,8 +546,8 @@ func TestConfigV8EmptyExcludedModelsSurvivesSave(t *testing.T) {
 			if err = yaml.Unmarshal(saved, &doc); err != nil {
 				t.Fatal(err)
 			}
-			if configV8Node(doc.Content[0], []string{"oauth-excluded-models"}) != nil {
-				t.Error("load retained conflicting legacy rules")
+			if configV8Node(doc.Content[0], []string{"oauth-excluded-models"}) == nil {
+				t.Error("load deleted a manually added legacy key instead of only shadowing it")
 			}
 		})
 	}
@@ -1135,7 +1134,7 @@ codex:
 	migrationWarnings := func() []string {
 		var out []string
 		for _, entry := range hook.AllEntries() {
-			if entry.Level <= log.WarnLevel && strings.Contains(entry.Message, "commented out during v8 migration") {
+			if entry.Level <= log.WarnLevel && strings.Contains(entry.Message, "is ignored by the runtime and kept as-is") {
 				out = append(out, entry.Message)
 			}
 		}
@@ -1236,8 +1235,8 @@ codex:
 		t.Fatalf("round-trip PUT /v8/management/config.yaml: status=%d body=%s", rtPut.Code, rtPut.Body.String())
 	}
 	rtDisk, errRTDisk := os.ReadFile(roundTripPath)
-	if errRTDisk != nil || !strings.Contains(string(rtDisk), "# codex:") {
-		t.Fatalf("expected archived # codex: comment on disk after round-trip PUT, err=%v content=%s", errRTDisk, string(rtDisk))
+	if errRTDisk != nil || !strings.Contains("\n"+string(rtDisk), "\ncodex:") || strings.Contains(string(rtDisk), "# codex:") {
+		t.Fatalf("expected the codex section to stay verbatim on disk after round-trip PUT, err=%v content=%s", errRTDisk, string(rtDisk))
 	}
 	if warningsAfterRTPut := migrationWarnings(); len(warningsAfterRTPut) != 1 || !strings.Contains(warningsAfterRTPut[0], `"codex"`) {
 		t.Fatalf("expected one migration warning for \"codex\" on round-trip PUT, got %d: %v", len(warningsAfterRTPut), warningsAfterRTPut)
@@ -1513,8 +1512,8 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 
 		projRec := httptest.NewRecorder()
 		router.ServeHTTP(projRec, httptest.NewRequest(http.MethodGet, "/v8/management/config.yaml", nil))
-		if projRec.Code != http.StatusOK || bytes.Equal(projRec.Body.Bytes(), raw) {
-			t.Fatalf("expected projected GET to re-encode 4-space YAML: status=%d body=%q", projRec.Code, projRec.Body.Bytes())
+		if projRec.Code != http.StatusOK || !bytes.Equal(projRec.Body.Bytes(), raw) {
+			t.Fatalf("expected projected GET of a v8 file to keep its exact text: status=%d body=%q", projRec.Code, projRec.Body.Bytes())
 		}
 	})
 

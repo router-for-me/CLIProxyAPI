@@ -270,8 +270,8 @@ func TestV0SetterSavesByExistingVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.v8 {
-				if err = config.ValidateV8Config(data); err != nil || !strings.Contains(string(data), "config-version: 8") {
-					t.Fatalf("v0 saved historical/legacy paths in a v8 file: %v", err)
+				if strings.Contains(tc.raw, "config-version: 8") != strings.Contains(string(data), "config-version: 8") {
+					t.Fatalf("v0 save changed the config-version marker:\n%s", data)
 				}
 			} else if strings.Contains(string(data), "config-version:") || strings.Contains(string(data), "upstream:") {
 				t.Fatal("v0 migrated a legacy-only file")

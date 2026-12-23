@@ -167,7 +167,8 @@ func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([
 		}
 		hashed = parsed.cfg.RemoteManagement.SecretKey
 	}
-	prepared, errPrepare := renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, hashed, true)
+	// Only an upload may normalize conflicting keys; a plain startup adds just the identity and hash.
+	prepared, errPrepare := renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, hashed, forUpload)
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
@@ -205,7 +206,7 @@ func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clea
 	if !changed {
 		return data, nil
 	}
-	updated, errEncode := encodeConfigDocument(doc, data, docs)
+	updated, errEncode := renderConfigDocument(data, doc)
 	if errEncode != nil {
 		return nil, errEncode
 	}

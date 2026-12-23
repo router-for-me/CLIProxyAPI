@@ -2,11 +2,11 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
-	"unicode"
 
 	log "github.com/sirupsen/logrus"
 	"go.yaml.in/yaml/v4"
@@ -550,8 +550,18 @@ func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 			if entries == nil {
 				entries = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 			}
+			oldKey := findMapKeyIndex(group, "api-key-entries")
+			var comments [3]string
+			if oldKey >= 0 {
+				node := group.Content[oldKey]
+				comments = [3]string{node.HeadComment, node.LineComment, node.FootComment}
+			}
 			setYAMLPath(group, "keys", entries)
 			deleteYAMLPath(group, "api-key-entries")
+			if newKey := findMapKeyIndex(group, "keys"); newKey >= 0 && oldKey >= 0 {
+				node := group.Content[newKey]
+				node.HeadComment, node.LineComment, node.FootComment = comments[0], comments[1], comments[2]
+			}
 		} else {
 			group = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 			setYAMLPath(group, "name", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: fmt.Sprintf("%s-%d", provider, index+1)})
@@ -560,6 +570,8 @@ func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 				field := entry.Content[i].Value
 				if field == "base-url" || IsAllowedV8GroupField(provider, field) {
 					setYAMLPath(group, field, entry.Content[i+1])
+					moved := group.Content[findMapKeyIndex(group, field)]
+					moved.HeadComment, moved.LineComment, moved.FootComment = entry.Content[i].HeadComment, entry.Content[i].LineComment, entry.Content[i].FootComment
 					deleteYAMLPath(key, field)
 				}
 			}
@@ -570,32 +582,38 @@ func GroupLegacyKeys(keys *yaml.Node, provider string) *yaml.Node {
 	return out
 }
 
-// ArchivedV8Section records an unrecognized configuration section name
-// together with the exact commented YAML block produced for it.
-type ArchivedV8Section struct {
-	Section string
-	Comment string
-}
-
 // NormalizeConfigLayout removes conflicting legacy fields. migrate also moves
 // legacy-only fields; callers use it only for an explicit v8 configuration write.
+// Keys the v8 schema does not know are never removed or commented out; migrating
+// a file that is not v8 yet only warns that the runtime ignores them.
 func NormalizeConfigLayout(data []byte, migrate bool) ([]byte, bool, error) {
-	out, changed, commented, err := NormalizeConfigLayoutSilent(data, migrate)
+	out, changed, ignored, err := normalizeConfigLayout(data, migrate)
 	if err == nil {
-		WarnUnrecognizedV8Sections(commented)
+		for _, section := range ignored {
+			warnUnrecognizedV8Section(section)
+		}
 	}
 	return out, changed, err
 }
 
-// ProjectV8ConfigLayout returns a temporary v8 view and its archived sections.
-func ProjectV8ConfigLayout(data []byte) ([]byte, []ArchivedV8Section, error) {
-	out, _, sections, err := NormalizeConfigLayoutSilent(data, true)
-	return out, sections, err
+// ProjectV8ConfigView returns the first document migrated to the v8 layout in
+// memory. Nodes keep their source positions, so the view can be edited and
+// spliced back into data without rewriting untouched text.
+func ProjectV8ConfigView(data []byte) (*yaml.Node, error) {
+	docs, err := decodeConfigStream(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(docs) == 0 {
+		return nil, fmt.Errorf("empty config")
+	}
+	if _, _, err = migrateConfigDocument(docs[0], true); err != nil {
+		return nil, err
+	}
+	return docs[0], nil
 }
 
-// NormalizeConfigLayoutSilent normalizes a config for saving without emitting
-// migration warnings. Callers may report the archived sections once saved.
-func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []ArchivedV8Section, error) {
+func normalizeConfigLayout(data []byte, migrate bool) ([]byte, bool, []string, error) {
 	docs, err := decodeConfigStream(data)
 	if err != nil {
 		return nil, false, nil, err
@@ -607,25 +625,72 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 		return nil, false, nil, fmt.Errorf("empty config")
 	}
 	doc := docs[0]
-	root := doc.Content[0]
-	if _, err := flattenV8(root); err != nil {
+	wasV8 := IsV8ConfigLayout(expandConfigAliases(doc.Content[0]))
+	changed, ignored, err := migrateConfigDocument(doc, migrate)
+	if err != nil {
 		return nil, false, nil, err
 	}
+	if !changed {
+		return data, false, nil, nil
+	}
+	out, err := renderConfigDocument(data, doc)
+	if err == nil {
+		_, err = decodeConfigStream(out)
+	}
+	if wasV8 {
+		ignored = nil
+	}
+	return out, true, ignored, err
+}
+
+// IsV8ConfigBytes reports whether the first document of data already uses the v8 layout.
+func IsV8ConfigBytes(data []byte) bool { return isV8ConfigData(data) }
+
+// IgnoredV8Sections lists the keys of a v8 view that the runtime ignores.
+func IgnoredV8Sections(view *yaml.Node) []string {
+	if view == nil || len(view.Content) == 0 {
+		return nil
+	}
+	return unknownV8Sections(view.Content[0])
+}
+
+// PresentConfigSections keeps the dotted section paths that still exist in data.
+func PresentConfigSections(data []byte, sections []string) []string {
+	doc, err := DecodeFirstConfigDocument(data)
+	if err != nil || len(doc.Content) == 0 {
+		return nil
+	}
+	var out []string
+	for _, section := range sections {
+		if yamlPath(doc.Content[0], section) != nil {
+			out = append(out, section)
+		}
+	}
+	return out
+}
+
+// WarnIgnoredV8Sections reports keys that stay in the file but are ignored by the runtime.
+func WarnIgnoredV8Sections(sections []string) {
+	for _, section := range sections {
+		warnUnrecognizedV8Section(section)
+	}
+}
+
+// migrateConfigDocument applies the layout normalization to doc in place. When
+// migrate is false it only drops legacy paths a v8 path already overrides.
+func migrateConfigDocument(doc *yaml.Node, migrate bool) (bool, []string, error) {
+	root := doc.Content[0]
+	if _, err := flattenV8(root); err != nil {
+		return false, nil, err
+	}
 	if !migrate {
-		if !removeConflictingConfigPaths(root) {
-			return data, false, nil, nil
-		}
-		out, errEncode := encodeConfigDocument(doc, data, docs)
-		if errEncode == nil {
-			_, errEncode = decodeConfigStream(out)
-		}
-		return out, true, nil, errEncode
+		return removeConflictingConfigPaths(root), nil, nil
 	}
 	root = expandConfigAliases(root)
 	doc.Content[0] = root
-	changed, err := normalizeV8PrivateIPAlias(root, migrate)
+	_, err := normalizeV8PrivateIPAlias(root, migrate)
 	if err != nil {
-		return nil, false, nil, err
+		return false, nil, err
 	}
 	// Move leaf fields before checking empty containers so migrating a leaf into
 	// an existing empty container (e.g. claude.oauth-include-create-api-key into
@@ -637,21 +702,17 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 			continue
 		}
 		current := yamlPath(root, path.current)
-		if current == nil && !migrate {
-			continue
-		}
 		copy := copyYAMLPathValue(root, path.old)
 		deleteYAMLPath(root, path.old)
 		if current == nil {
 			setYAMLPathWithComments(root, path.current, copy)
 		}
-		changed = true
 	}
 	// Empty legacy structs have no leaf fields to move. Preserve them as empty v8
 	// mappings; null structs also mean defaults. User-owned maps are not included.
 	for _, path := range append(append([]configPath(nil), v8StructPaths...), v8SharedStructPaths...) {
 		old := yamlPath(root, path.old)
-		if old == nil || (!migrate && yamlPath(root, path.current) == nil) {
+		if old == nil {
 			continue
 		}
 		if old.Tag == "!!null" {
@@ -665,7 +726,6 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 		if current == nil {
 			setYAMLPathWithComments(root, path.current, copy)
 		}
-		changed = true
 	}
 	for _, family := range v8KeyFamilies {
 		old := yamlPath(root, family.old)
@@ -674,34 +734,24 @@ func NormalizeConfigLayoutSilent(data []byte, migrate bool) ([]byte, bool, []Arc
 		}
 		path := "api-keys." + family.current
 		if yamlPath(root, path) == nil {
-			if !migrate {
-				continue
-			}
 			setYAMLPath(root, path, GroupLegacyKeys(old, family.current))
+			// The comments above the legacy key go with the list to its new place.
+			legacyKey := root.Content[findMapKeyIndex(root, family.old)]
+			if index := findMapKeyIndex(yamlPath(root, "api-keys"), family.current); index >= 0 {
+				moved := yamlPath(root, "api-keys").Content[index]
+				moved.HeadComment, moved.LineComment, moved.FootComment = legacyKey.HeadComment, legacyKey.LineComment, legacyKey.FootComment
+			}
 		}
 		deleteYAMLPath(root, family.old)
-		changed = true
 	}
-	var commented []ArchivedV8Section
-	if migrate {
-		// Existing unknown fields are ignored by the runtime. Retain their
-		// contents as comments while keeping new v8 writes strictly validated.
-		var errComment error
-		commented, errComment = commentUnknownV8Sections(root)
-		if errComment != nil {
-			return nil, false, nil, errComment
-		}
+	ignored := unknownV8Sections(root)
+	if findMapKeyIndex(root, "config-version") < 0 {
+		// The marker leads the file, where readers expect it.
+		root.Content = append([]*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!str", Value: "config-version"}, {Kind: yaml.ScalarNode, Tag: "!!int", Value: "8"}}, root.Content...)
+	} else {
 		setYAMLPath(root, "config-version", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "8"})
-		changed = true
 	}
-	if !changed {
-		return data, false, commented, nil
-	}
-	out, err := encodeConfigDocument(doc, data, docs)
-	if err == nil {
-		_, err = decodeConfigStream(out)
-	}
-	return out, true, commented, err
+	return true, ignored, nil
 }
 
 // Select conflicts from the resolved view, but edit the actual graph without
@@ -795,84 +845,8 @@ func SetV8MigrationWarnFunc(fn func(section, msg string)) {
 	v8WarnFunc = fn
 }
 
-// WarnUnrecognizedV8Sections logs migration warnings for configuration sections
-// that were commented out during v8 migration.
-func WarnUnrecognizedV8Sections(sections []ArchivedV8Section) {
-	for _, section := range sections {
-		warnUnrecognizedV8Section(section.Section)
-	}
-}
-
-// FilterArchivedV8Sections returns the subset of sections whose exact root-level
-// archived comment block is preserved in data.
-func FilterArchivedV8Sections(data []byte, sections []ArchivedV8Section) []ArchivedV8Section {
-	if len(sections) == 0 || len(data) == 0 {
-		return nil
-	}
-	normalized := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-	dataLines := trimRightLines(strings.Split(string(normalized), "\n"))
-	var out []ArchivedV8Section
-	for _, archived := range sections {
-		commentLines := trimRightLines(strings.Split(archived.Comment, "\n"))
-		if containsLineSubsequence(dataLines, commentLines) {
-			out = append(out, archived)
-		}
-	}
-	return out
-}
-
-func trimRightLines(lines []string) []string {
-	out := make([]string, len(lines))
-	for i, line := range lines {
-		out[i] = strings.TrimRightFunc(line, unicode.IsSpace)
-	}
-	return out
-}
-
-func isIndentedCommentLine(line string) bool {
-	return strings.HasPrefix(line, "#  ") || strings.HasPrefix(line, "# \t") || strings.HasPrefix(line, "#\t")
-}
-
-func isBlankCommentLine(line string) bool {
-	return strings.HasPrefix(line, "#") && strings.TrimFunc(strings.TrimPrefix(line, "#"), unicode.IsSpace) == ""
-}
-
-func isCommentContinuationLine(line string) bool {
-	if isIndentedCommentLine(line) {
-		return true
-	}
-	return line == "# -" || strings.HasPrefix(line, "# - ") || strings.HasPrefix(line, "# -\t")
-}
-
-func containsLineSubsequence(haystack, needle []string) bool {
-	if len(needle) == 0 || len(needle) > len(haystack) {
-		return false
-	}
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		matched := true
-		for j := 0; j < len(needle); j++ {
-			if haystack[i+j] != needle[j] {
-				matched = false
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		k := i + len(needle)
-		for k < len(haystack) && isBlankCommentLine(haystack[k]) {
-			k++
-		}
-		if k < len(haystack) && isCommentContinuationLine(haystack[k]) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 func warnUnrecognizedV8Section(section string) {
-	msg := fmt.Sprintf("unrecognized configuration section %q commented out during v8 migration", section)
+	msg := fmt.Sprintf("unrecognized configuration section %q is ignored by the runtime and kept as-is", section)
 	v8WarnMu.RLock()
 	fn := v8WarnFunc
 	v8WarnMu.RUnlock()
@@ -883,11 +857,9 @@ func warnUnrecognizedV8Section(section string) {
 	log.Warn(msg)
 }
 
-func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
-	warned, err := commentUnknownV8Fields(root, root, v8AllowedRoots(), "")
-	if err != nil {
-		return nil, err
-	}
+// unknownV8Sections lists keys the v8 schema does not know, as dotted paths. It never edits root.
+func unknownV8Sections(root *yaml.Node) []string {
+	warned := unknownV8Fields(root, v8AllowedRoots(), "")
 
 	children := make(map[string]map[string]bool)
 	for _, path := range append(append([]configPath(nil), v8Paths...), v8StructPaths...) {
@@ -933,63 +905,36 @@ func commentUnknownV8Sections(root *yaml.Node) ([]ArchivedV8Section, error) {
 		}
 	}
 	includeNative(reflect.TypeOf(Config{}), "")
-	var walk func(*yaml.Node, string) error
-	walk = func(node *yaml.Node, path string) error {
+	var walk func(*yaml.Node, string)
+	walk = func(node *yaml.Node, path string) {
 		if node == nil || node.Kind != yaml.MappingNode || children[path] == nil {
-			return nil
+			return
 		}
-		nestedWarned, errFields := commentUnknownV8Fields(node, root, children[path], path)
-		if errFields != nil {
-			return errFields
-		}
-		warned = append(warned, nestedWarned...)
+		warned = append(warned, unknownV8Fields(node, children[path], path)...)
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			child := path + "." + node.Content[i].Value
-			if errWalk := walk(node.Content[i+1], child); errWalk != nil {
-				return errWalk
-			}
+			walk(node.Content[i+1], path+"."+node.Content[i].Value)
 		}
-		return nil
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		if errWalk := walk(root.Content[i+1], root.Content[i].Value); errWalk != nil {
-			return nil, errWalk
-		}
+		walk(root.Content[i+1], root.Content[i].Value)
 	}
-	return warned, nil
+	return warned
 }
 
-func commentUnknownV8Fields(node *yaml.Node, archive *yaml.Node, allowed map[string]bool, path string) ([]ArchivedV8Section, error) {
-	var comments []string
-	var warned []ArchivedV8Section
-	for i := 0; i+1 < len(node.Content); {
+func unknownV8Fields(node *yaml.Node, allowed map[string]bool, path string) []string {
+	var unknown []string
+	for i := 0; i+1 < len(node.Content); i += 2 {
 		key := node.Content[i].Value
 		if allowed[key] {
-			i += 2
 			continue
 		}
 		section := key
 		if path != "" {
 			section = path + "." + key
 		}
-		keyNode := *node.Content[i]
-		keyNode.Value = section
-		entry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{&keyNode, node.Content[i+1]}}
-		data, errMarshal := yaml.Marshal(entry)
-		if errMarshal != nil {
-			return nil, errMarshal
-		}
-		text := strings.TrimSuffix(string(data), "\n")
-		commentBlock := "# " + strings.ReplaceAll(text, "\n", "\n# ")
-		warned = append(warned, ArchivedV8Section{Section: section, Comment: commentBlock})
-		comments = append(comments, commentBlock)
-		node.Content = append(node.Content[:i], node.Content[i+2:]...)
+		unknown = append(unknown, section)
 	}
-	// Archive at the root so deleting a neighboring nested field cannot drop it.
-	if len(comments) > 0 {
-		archive.FootComment = strings.TrimSpace(archive.FootComment + "\n" + strings.Join(comments, "\n"))
-	}
-	return warned, nil
+	return unknown
 }
 
 // The deprecated allow flag is the inverse of disable-private-remote-ips.
@@ -1019,80 +964,6 @@ func normalizeV8PrivateIPAlias(root *yaml.Node, migrate bool) (bool, error) {
 	setYAMLPath(root, canonical, replacement)
 	deleteYAMLPath(root, old)
 	return true, nil
-}
-
-// restoreV8Layout lets v0 handlers update the effective runtime fields without
-// reintroducing their legacy spellings into an existing v8 document.
-func restoreV8Layout(root, layout *yaml.Node, original []byte, generated *yaml.Node) error {
-	for _, path := range v8Paths {
-		upstreams := yamlPath(layout, "api-keys")
-		clientKeyCollision := path.old == "api-keys" && upstreams != nil && upstreams.Kind == yaml.MappingNode
-		if yamlPath(layout, path.current) == nil && !clientKeyCollision {
-			continue
-		}
-		value := legacyPath(root, path.old)
-		if value == nil {
-			continue
-		}
-		copy := copyYAMLPathValue(root, path.old)
-		deleteYAMLPath(root, path.old)
-		setYAMLPathWithComments(root, path.current, copy)
-	}
-	var baseline *yaml.Node
-	for _, family := range v8KeyFamilies {
-		groups := yamlPath(layout, "api-keys."+family.current)
-		if groups == nil {
-			continue
-		}
-		if baseline == nil {
-			cfg, err := ParseConfigBytes(original)
-			if err != nil {
-				return err
-			}
-			baseline = new(yaml.Node)
-			if err = baseline.Encode((*legacyConfig)(cfg)); err != nil {
-				return err
-			}
-		}
-		var before, after any
-		if value := yamlPath(baseline, family.old); value != nil {
-			if err := value.Decode(&before); err != nil {
-				return err
-			}
-		}
-		if value := yamlPath(generated, family.old); value != nil {
-			if err := value.Decode(&after); err != nil {
-				return err
-			}
-		}
-		if !reflect.DeepEqual(before, after) {
-			keys := yamlPath(root, family.old)
-			if keys == nil {
-				keys = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-			}
-			groups = GroupLegacyKeys(keys, family.current)
-		}
-		deleteYAMLPath(root, family.old)
-		setYAMLPath(root, "api-keys."+family.current, groups)
-	}
-	preserveV8Comments(root, layout)
-	return nil
-}
-
-func preserveV8Comments(dst, src *yaml.Node) {
-	if dst == nil || src == nil {
-		return
-	}
-	dst.HeadComment, dst.LineComment, dst.FootComment = src.HeadComment, src.LineComment, src.FootComment
-	if dst.Kind != yaml.MappingNode || src.Kind != yaml.MappingNode {
-		return
-	}
-	for i := 0; i < len(src.Content); i += 2 {
-		if index := findMapKeyIndex(dst, src.Content[i].Value); index >= 0 {
-			preserveV8Comments(dst.Content[index], src.Content[i])
-			preserveV8Comments(dst.Content[index+1], src.Content[i+1])
-		}
-	}
 }
 
 // Expand aliases and YAML merge keys before moving paths. Keeping an alias to a
@@ -1150,8 +1021,92 @@ func expandConfigAliases(node *yaml.Node) *yaml.Node {
 
 // ValidateV8Config accepts only the v8 layout in management writes.
 // Plugin-owned configuration remains extensible through its existing decoder.
-func ValidateV8Config(data []byte) error {
-	docs, err := decodeConfigStream(data)
+func ValidateV8Config(data []byte) error { return ValidateV8ConfigChange(nil, data) }
+
+// v8Unknowns records keys the v8 schema does not know, so a write can be
+// checked against what the file already carried before the request.
+type v8Unknowns struct {
+	roots, providers, fields, sections map[string]bool
+}
+
+func collectV8Unknowns(root *yaml.Node) v8Unknowns {
+	found := v8Unknowns{roots: map[string]bool{}, providers: map[string]bool{}, fields: map[string]bool{}, sections: map[string]bool{}}
+	allowedRoots := v8AllowedRoots()
+	view := expandConfigAliases(root)
+	for i := 0; i+1 < len(view.Content); i += 2 {
+		if key := view.Content[i].Value; !allowedRoots[key] {
+			found.roots[key] = true
+		}
+	}
+	if groups := yamlPath(view, "api-keys"); groups != nil && groups.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(groups.Content); i += 2 {
+			known := false
+			for _, family := range v8KeyFamilies {
+				if groups.Content[i].Value == family.current {
+					known = true
+					break
+				}
+			}
+			if !known {
+				found.providers[groups.Content[i].Value] = true
+			}
+		}
+	}
+	for _, section := range unknownV8Sections(view) {
+		found.sections[section] = true
+	}
+	if flat, err := flattenV8(root); err == nil {
+		var cfg legacyConfig
+		if errDecode := strictDecodeV8(flat, &cfg); errDecode != nil {
+			for _, message := range unknownFieldMessages(errDecode) {
+				found.fields[message] = true
+			}
+		}
+	}
+	return found
+}
+
+func strictDecodeV8(flat *yaml.Node, cfg *legacyConfig) error {
+	encoded, err := yaml.Marshal(flat)
+	if err != nil {
+		return err
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(encoded))
+	decoder.KnownFields(true)
+	return decoder.Decode(cfg)
+}
+
+// unknownFieldMessages returns the "field X not found in type T" entries of a
+// decode error without their line numbers; other failures are not included.
+func unknownFieldMessages(err error) []string {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		return nil
+	}
+	var out []string
+	for _, message := range typeErr.Errors {
+		if strings.Contains(message, "not found in type") {
+			if _, rest, ok := strings.Cut(message, ": "); ok && strings.HasPrefix(message, "line ") {
+				message = rest
+			}
+			out = append(out, message)
+		}
+	}
+	return out
+}
+
+// ValidateV8ConfigChange validates the v8 document after a management write.
+// Unknown keys are rejected only when the write introduces them: keys that the
+// previous document (before, any layout; nil for none) already carried stay valid.
+func ValidateV8ConfigChange(before, after []byte) error {
+	var tolerated v8Unknowns
+	tolerated.roots, tolerated.providers, tolerated.fields, tolerated.sections = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	if len(before) > 0 {
+		if view, err := ProjectV8ConfigView(before); err == nil {
+			tolerated = collectV8Unknowns(view.Content[0])
+		}
+	}
+	docs, err := decodeConfigStream(after)
 	if err != nil {
 		return err
 	}
@@ -1167,7 +1122,6 @@ func ValidateV8Config(data []byte) error {
 		return err
 	}
 	root = expandConfigAliases(root)
-	allowedRoots := v8AllowedRoots()
 	for _, path := range append(append([]configPath(nil), v8Paths...), v8Aliases...) {
 		if legacyPath(root, path.old) != nil {
 			return fmt.Errorf("legacy field %s is not accepted by v8; use %s", path.old, path.current)
@@ -1178,23 +1132,20 @@ func ValidateV8Config(data []byte) error {
 			return fmt.Errorf("legacy field %s is not accepted by v8; use %s", path.old, path.current)
 		}
 	}
-	for i := 0; i < len(root.Content); i += 2 {
-		if key := root.Content[i].Value; !allowedRoots[key] {
+	introduced := collectV8Unknowns(docs[0].Content[0])
+	for key := range introduced.roots {
+		if !tolerated.roots[key] {
 			return fmt.Errorf("unknown v8 configuration section %s", key)
 		}
 	}
-	if groups := yamlPath(root, "api-keys"); groups != nil && groups.Kind == yaml.MappingNode {
-		for i := 0; i < len(groups.Content); i += 2 {
-			found := false
-			for _, family := range v8KeyFamilies {
-				if groups.Content[i].Value == family.current {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return fmt.Errorf("unknown API-key provider %s", groups.Content[i].Value)
-			}
+	for section := range introduced.sections {
+		if !tolerated.sections[section] {
+			return fmt.Errorf("unknown v8 configuration field %s", section)
+		}
+	}
+	for name := range introduced.providers {
+		if !tolerated.providers[name] {
+			return fmt.Errorf("unknown API-key provider %s", name)
 		}
 	}
 	deleteYAMLPath(flat, "server.server-id")
@@ -1210,15 +1161,26 @@ func ValidateV8Config(data []byte) error {
 			}
 		}
 	}
-	encoded, err := yaml.Marshal(flat)
-	if err != nil {
-		return err
-	}
-	decoder := yaml.NewDecoder(bytes.NewReader(encoded))
-	decoder.KnownFields(true)
 	var cfg legacyConfig
-	if errDecode := decoder.Decode(&cfg); errDecode != nil {
-		return errDecode
+	if errDecode := strictDecodeV8(flat, &cfg); errDecode != nil {
+		messages := unknownFieldMessages(errDecode)
+		var typeErr *yaml.TypeError
+		if !errors.As(errDecode, &typeErr) || len(messages) != len(typeErr.Errors) {
+			return errDecode
+		}
+		for _, message := range messages {
+			if !tolerated.fields[message] {
+				return errDecode
+			}
+		}
+		cfg = legacyConfig{}
+		encoded, errMarshal := yaml.Marshal(flat)
+		if errMarshal != nil {
+			return errMarshal
+		}
+		if errLenient := yaml.Unmarshal(encoded, &cfg); errLenient != nil {
+			return errLenient
+		}
 	}
 	if errModels := cfg.Models.Validate(); errModels != nil {
 		return errModels

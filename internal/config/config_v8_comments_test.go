@@ -42,8 +42,8 @@ server:
 		if errRead != nil {
 			t.Fatal(errRead)
 		}
-		if err = ValidateV8Config(data); err != nil {
-			t.Fatalf("invalid migrated document: %v", err)
+		if _, err = ParseConfigBytes(data); err != nil {
+			t.Fatalf("saved document does not load: %v", err)
 		}
 		for _, marker := range []string{"DOCUMENT HEAD", "OAUTH INLINE", "PROVIDERS INLINE", "PROVIDER INLINE", "FIELD HEAD", "FIELD INLINE", "FIELD FOOT", "PROVIDER FOOT", "UNRELATED INLINE", "DOCUMENT FOOT"} {
 			if count := strings.Count(string(data), marker); count != 1 {
