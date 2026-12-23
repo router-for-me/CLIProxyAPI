@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -1266,5 +1267,114 @@ func TestSidebandURLShapes(t *testing.T) {
 		if got := callIDFromLocation(location); got != want {
 			t.Errorf("callIDFromLocation(%q) = %q, want %q", location, got, want)
 		}
+	}
+}
+
+type metadataCaptureSelector struct {
+	called   bool
+	metadata map[string]any
+	err      error
+}
+
+func (s *metadataCaptureSelector) Pick(_ context.Context, _ string, _ string, opts coreexecutor.Options, auths []*auth.Auth) (*auth.Auth, error) {
+	s.called = true
+	s.metadata = make(map[string]any, len(opts.Metadata))
+	for k, v := range opts.Metadata {
+		s.metadata[k] = v
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	if len(auths) == 0 {
+		return nil, nil
+	}
+	return auths[0], nil
+}
+
+func TestHandlerForwardsCallerScopeToAuthSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	selector := &metadataCaptureSelector{}
+	manager := auth.NewManager(nil, selector, nil)
+	executor := &captureExecutor{responseBody: &trackedResponseBody{Reader: strings.NewReader("v=0\r\na=ice-lite\r\n")}}
+	manager.RegisterExecutor(executor)
+	registerCredential(t, manager, &auth.Auth{
+		ID:       "codex-oauth",
+		Provider: "codex",
+		Status:   auth.StatusActive,
+		Metadata: map[string]any{"access_token": "oauth-token"},
+	})
+
+	handler := NewHandler(manager, nil)
+	router := gin.New()
+	router.POST("/v1/live", func(c *gin.Context) {
+		c.Set("userApiKey", "live-caller-key")
+		c.Next()
+	}, handler.Handle)
+
+	const boundary = "codex-live-caller-scope"
+	body := multipartBody(boundary, "v=0\r\na=setup:actpass", `{"model":"gpt-live-1-codex"}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusCreated, recorder.Body.String())
+	}
+	if !selector.called {
+		t.Fatal("selector.Pick was not called")
+	}
+	wantScope := coresession.CallerScope("live-caller-key")
+	if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+		t.Fatalf("selection metadata caller_scope = %q, want %q", got, wantScope)
+	}
+}
+
+func TestSidebandForwardsCallerScopeToAuthSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stopErr := errors.New("stop after capture")
+	selector := &metadataCaptureSelector{err: stopErr}
+	manager := auth.NewManager(nil, selector, nil)
+	manager.RegisterExecutor(&captureExecutor{})
+	registerCredential(t, manager, &auth.Auth{
+		ID:       "codex-oauth",
+		Provider: "codex",
+		Status:   auth.StatusActive,
+		Metadata: map[string]any{"access_token": "oauth-token"},
+	})
+
+	handler := NewHandler(manager, nil)
+	handler.sessions.put("call-sideband-scope", liveSession{
+		authID:         "codex-oauth",
+		model:          defaultLiveModel,
+		ownerPrincipal: "sideband-owner-key",
+		ownerProvider:  "static",
+	})
+
+	router := gin.New()
+	router.GET("/v1/realtime/calls/:call_id", func(c *gin.Context) {
+		c.Set("userApiKey", "sideband-owner-key")
+		c.Set("accessProvider", "static")
+		c.Next()
+	}, handler.HandleSideband)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/realtime/calls/call-sideband-scope", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	if !selector.called {
+		t.Fatalf("selector.Pick was not called; status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	wantScope := coresession.CallerScope("sideband-owner-key")
+	if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+		t.Fatalf("sideband selection metadata caller_scope = %q, want %q", got, wantScope)
+	}
+	if got, _ := selector.metadata[coreexecutor.PinnedAuthMetadataKey].(string); got != "codex-oauth" {
+		t.Fatalf("sideband selection metadata pinned_auth_id = %q, want codex-oauth", got)
+	}
+	if got, _ := selector.metadata[coreexecutor.ExecutionSessionMetadataKey].(string); got != "call-sideband-scope" {
+		t.Fatalf("sideband selection metadata execution_session = %q, want call-sideband-scope", got)
 	}
 }

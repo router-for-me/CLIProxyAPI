@@ -14,6 +14,8 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 const (
@@ -385,6 +387,23 @@ func liveSelectionHeaders(c *gin.Context) http.Header {
 		headers.Del("Proxy-Authorization")
 	}
 	return headers
+}
+
+func liveSelectionMetadata(c *gin.Context, pinnedAuthID, callID string) map[string]any {
+	var meta map[string]any
+	setMeta := func(key, value string) {
+		if value == "" {
+			return
+		}
+		if meta == nil {
+			meta = make(map[string]any)
+		}
+		meta[key] = value
+	}
+	setMeta(coreexecutor.PinnedAuthMetadataKey, pinnedAuthID)
+	setMeta(coreexecutor.ExecutionSessionMetadataKey, callID)
+	setMeta(coreexecutor.CallerScopeMetadataKey, handlers.RequestCallerScope(c))
+	return meta
 }
 
 func requestOwner(c *gin.Context) (string, string) {

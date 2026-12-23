@@ -61,9 +61,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 	}
 
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, liveSelectionHeaders(c), nil, map[string]any{
-		coreexecutor.ExecutionSessionMetadataKey: callID,
-	})
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, liveSelectionHeaders(c), nil, liveSelectionMetadata(c, "", callID))
 	if session.sessionID != "" {
 		meta := logging.GetClientRequestMetadata(ctx)
 		meta.SessionID = session.sessionID
@@ -78,11 +76,8 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 		selected = activeSelection.CloneAuth()
 	} else {
 		selectionOpts := coreexecutor.Options{
-			Headers: liveSelectionHeaders(c),
-			Metadata: map[string]any{
-				coreexecutor.PinnedAuthMetadataKey:       session.authID,
-				coreexecutor.ExecutionSessionMetadataKey: callID,
-			},
+			Headers:  liveSelectionHeaders(c),
+			Metadata: liveSelectionMetadata(c, session.authID, callID),
 		}
 		selection, selectedAuth, errSelect := h.selectOAuth(ctx, session.model, selectionOpts)
 		if errSelect != nil {

@@ -40,6 +40,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -101,10 +102,15 @@ func (e *codexSearchCaptureExecutor) PrepareRequest(req *http.Request, a *auth.A
 
 type codexSearchGinContextSelector struct {
 	ginContext *gin.Context
+	metadata   map[string]any
 }
 
-func (s *codexSearchGinContextSelector) Pick(ctx context.Context, _ string, _ string, _ coreexecutor.Options, auths []*auth.Auth) (*auth.Auth, error) {
+func (s *codexSearchGinContextSelector) Pick(ctx context.Context, _ string, _ string, opts coreexecutor.Options, auths []*auth.Auth) (*auth.Auth, error) {
 	s.ginContext, _ = ctx.Value("gin").(*gin.Context)
+	s.metadata = make(map[string]any, len(opts.Metadata))
+	for k, v := range opts.Metadata {
+		s.metadata[k] = v
+	}
 	if len(auths) == 0 {
 		return nil, nil
 	}
@@ -1471,6 +1477,140 @@ func TestCodexAlphaSearchPassesGinContextToAuthSelection(t *testing.T) {
 	}
 	if got := selector.ginContext.Query("key"); got != "home-query-key" {
 		t.Fatalf("Gin query key = %q, want %q", got, "home-query-key")
+	}
+}
+
+func TestCodexAlphaSearchForwardsCallerScopeToSelectionAndModelRouter(t *testing.T) {
+	wantScope := coresession.CallerScope("test-key")
+	for _, path := range []string{"/v1/alpha/search", "/backend-api/codex/alpha/search"} {
+		t.Run(path, func(t *testing.T) {
+			server := newTestServer(t)
+			selector := &codexSearchGinContextSelector{}
+			server.handlers.AuthManager.SetSelector(selector)
+			executor := &codexSearchCaptureExecutor{}
+			server.handlers.AuthManager.RegisterExecutor(executor)
+			router := &codexSearchModelRouter{}
+			server.handlers.SetModelRouterHost(router)
+			credential := &auth.Auth{
+				ID:       "codex-auth",
+				Provider: "codex",
+				Status:   auth.StatusActive,
+				Metadata: map[string]any{"access_token": "codex-token"},
+			}
+			registry.GetGlobalRegistry().RegisterClient(credential.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.6-luna"}})
+			t.Cleanup(func() {
+				registry.GetGlobalRegistry().UnregisterClient(credential.ID)
+			})
+			if _, errRegister := server.handlers.AuthManager.Register(context.Background(), credential); errRegister != nil {
+				t.Fatalf("register Codex auth: %v", errRegister)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5.6-luna","query":"test"}`))
+			req.Header.Set("Authorization", "Bearer test-key")
+			rr := httptest.NewRecorder()
+			server.engine.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
+			}
+			if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+				t.Fatalf("selection metadata caller_scope = %q, want %q", got, wantScope)
+			}
+			if len(router.requests) != 1 {
+				t.Fatalf("model router call count = %d, want 1", len(router.requests))
+			}
+			if got, _ := router.requests[0].Metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+				t.Fatalf("model router metadata caller_scope = %q, want %q", got, wantScope)
+			}
+		})
+	}
+
+	t.Run("unauthenticated omits caller_scope", func(t *testing.T) {
+		server := newTestServerWithConfig(t, &proxyconfig.Config{})
+		selector := &codexSearchGinContextSelector{}
+		server.handlers.AuthManager.SetSelector(selector)
+		executor := &codexSearchCaptureExecutor{}
+		server.handlers.AuthManager.RegisterExecutor(executor)
+		router := &codexSearchModelRouter{}
+		server.handlers.SetModelRouterHost(router)
+		credential := &auth.Auth{
+			ID:       "codex-auth",
+			Provider: "codex",
+			Status:   auth.StatusActive,
+			Metadata: map[string]any{"access_token": "codex-token"},
+		}
+		registry.GetGlobalRegistry().RegisterClient(credential.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.6-luna"}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient(credential.ID)
+		})
+		if _, errRegister := server.handlers.AuthManager.Register(context.Background(), credential); errRegister != nil {
+			t.Fatalf("register Codex auth: %v", errRegister)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"model":"gpt-5.6-luna","query":"test"}`))
+		rr := httptest.NewRecorder()
+		server.engine.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
+		}
+		if _, exists := selector.metadata[coreexecutor.CallerScopeMetadataKey]; exists {
+			t.Fatalf("unauthenticated selection metadata unexpectedly contained caller_scope: %#v", selector.metadata)
+		}
+		if len(router.requests) != 1 {
+			t.Fatalf("model router call count = %d, want 1", len(router.requests))
+		}
+		if _, exists := router.requests[0].Metadata[coreexecutor.CallerScopeMetadataKey]; exists {
+			t.Fatalf("unauthenticated model router metadata unexpectedly contained caller_scope: %#v", router.requests[0].Metadata)
+		}
+	})
+}
+
+func TestCodexAlphaSearchIsolatesSessionAffinityByCallerScope(t *testing.T) {
+	cfg := &proxyconfig.Config{
+		SDKConfig: sdkconfig.SDKConfig{
+			APIKeys: []string{"caller-key-a", "caller-key-b"},
+		},
+	}
+	server := newTestServerWithConfig(t, cfg)
+	server.handlers.AuthManager.SetSelector(auth.NewSessionAffinitySelector(&auth.RoundRobinSelector{}))
+	executor := &codexSearchCaptureExecutor{}
+	server.handlers.AuthManager.RegisterExecutor(executor)
+	for _, id := range []string{"codex-auth-a", "codex-auth-b"} {
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: "gpt-5.6-luna"}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient(id)
+		})
+		credential := &auth.Auth{
+			ID:       id,
+			Provider: "codex",
+			Status:   auth.StatusActive,
+			Metadata: map[string]any{"access_token": id},
+		}
+		if _, errRegister := server.handlers.AuthManager.Register(context.Background(), credential); errRegister != nil {
+			t.Fatalf("register Codex auth: %v", errRegister)
+		}
+	}
+
+	const payload = `{"id":"shared-session-id","model":"gpt-5.6-luna"}`
+	for _, apiKey := range []string{"caller-key-a", "caller-key-b", "caller-key-a"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		rr := httptest.NewRecorder()
+		server.engine.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body=%s", rr.Code, http.StatusOK, rr.Body.String())
+		}
+	}
+
+	if got, want := len(executor.authIDs), 3; got != want {
+		t.Fatalf("selected auth count = %d, want %d", got, want)
+	}
+	if executor.authIDs[0] == executor.authIDs[1] {
+		t.Fatalf("distinct callers with identical session id reused the same auth %q", executor.authIDs[0])
+	}
+	if got, want := executor.authIDs[2], executor.authIDs[0]; got != want {
+		t.Fatalf("repeat caller selected auth = %q, want %q", got, want)
 	}
 }
 

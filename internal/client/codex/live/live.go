@@ -239,11 +239,13 @@ func (h *Handler) Handle(c *gin.Context) {
 	mediaRetained := false
 
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
+	selectionMetadata := liveSelectionMetadata(c, "", "")
 	selectionOpts := coreexecutor.Options{
 		Headers:         liveSelectionHeaders(c),
 		OriginalRequest: body,
+		Metadata:        selectionMetadata,
 	}
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, nil)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, selectionMetadata)
 	selection, selected, errSelect := h.selectOAuth(ctx, model, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)

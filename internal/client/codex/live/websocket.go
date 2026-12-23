@@ -56,8 +56,12 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	}
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
 	ctx = coreexecutor.WithDownstreamWebsocket(ctx)
-	selectionOpts := coreexecutor.Options{Headers: liveSelectionHeaders(c)}
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, nil, nil)
+	selectionMetadata := liveSelectionMetadata(c, "", "")
+	selectionOpts := coreexecutor.Options{
+		Headers:  liveSelectionHeaders(c),
+		Metadata: selectionMetadata,
+	}
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, nil, selectionMetadata)
 	selection, selected, errSelect := h.selectOAuth(ctx, selectionModel, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)

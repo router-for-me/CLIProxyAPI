@@ -19,6 +19,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 func newTestRouter(handler *Handler) *gin.Engine {
@@ -1235,6 +1237,80 @@ func TestRelayRequestScopedContinueAndCooldownFailover(t *testing.T) {
 		}
 		if calls.Load() != 2 {
 			t.Fatalf("calls = %d, want 2 (each credential tried once)", calls.Load())
+		}
+	})
+}
+
+type museMetadataCaptureSelector struct {
+	mu       sync.Mutex
+	metadata map[string]any
+}
+
+func (s *museMetadataCaptureSelector) Pick(_ context.Context, _ string, _ string, opts coreexecutor.Options, auths []*auth.Auth) (*auth.Auth, error) {
+	s.mu.Lock()
+	s.metadata = make(map[string]any, len(opts.Metadata))
+	for k, v := range opts.Metadata {
+		s.metadata[k] = v
+	}
+	s.mu.Unlock()
+	if len(auths) == 0 {
+		return nil, nil
+	}
+	return auths[0], nil
+}
+
+func TestRelayForwardsCallerScopeToAuthSelection(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{}
+	selector := &museMetadataCaptureSelector{}
+	manager := auth.NewManager(nil, selector, nil)
+	manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+	registerMetaTestCred(t, manager, &auth.Auth{
+		ID:       "meta-caller-scope",
+		Provider: "meta",
+		Status:   auth.StatusActive,
+		Attributes: map[string]string{
+			"api_key":  "meta-secret",
+			"base_url": upstream.URL + "/api/v1",
+		},
+	}, "muse-wonder-1.0")
+
+	handler := NewHandler(manager, cfg)
+
+	t.Run("authenticated request forwards caller_scope", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		engine := gin.New()
+		engine.Any("/muse-code/*path", func(c *gin.Context) {
+			c.Set("userApiKey", "muse-caller-key")
+			c.Next()
+		}, handler.Handle)
+
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/muse-code/config", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		wantScope := coresession.CallerScope("muse-caller-key")
+		if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+			t.Fatalf("selection metadata caller_scope = %q, want %q", got, wantScope)
+		}
+	})
+
+	t.Run("unauthenticated request omits caller_scope", func(t *testing.T) {
+		engine := newTestRouter(handler)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/muse-code/config", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if _, exists := selector.metadata[coreexecutor.CallerScopeMetadataKey]; exists {
+			t.Fatalf("unauthenticated selection metadata unexpectedly contained caller_scope: %#v", selector.metadata)
 		}
 	})
 }

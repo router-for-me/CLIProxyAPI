@@ -11,6 +11,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 func TestHandleHangupForwardsPinnedOAuthCall(t *testing.T) {
@@ -173,5 +175,56 @@ func TestUnsupportedRealtimeCapabilitiesUseStandardError(t *testing.T) {
 		if !strings.Contains(recorder.Body.String(), `"type":"not_supported_error"`) || !strings.Contains(recorder.Body.String(), `"code":"realtime_capability_not_supported"`) {
 			t.Errorf("%s body = %s", path, recorder.Body.String())
 		}
+	}
+}
+
+func TestHandleHangupForwardsCallerScopeToAuthSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	selector := &metadataCaptureSelector{}
+	manager := auth.NewManager(nil, selector, nil)
+	executor := &captureExecutor{
+		statusCode:   http.StatusOK,
+		responseBody: io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+	}
+	manager.RegisterExecutor(executor)
+	registerCredential(t, manager, &auth.Auth{
+		ID:       "codex-oauth",
+		Provider: "codex",
+		Status:   auth.StatusActive,
+		Metadata: map[string]any{"access_token": "oauth-token"},
+	})
+	handler := NewHandler(manager, nil)
+	handler.sessions.put("call-hangup-scope", liveSession{
+		authID:         "codex-oauth",
+		model:          defaultLiveModel,
+		ownerPrincipal: "hangup-owner-key",
+		ownerProvider:  "static",
+	})
+
+	router := gin.New()
+	router.POST("/v1/realtime/calls/:call_id/hangup", func(c *gin.Context) {
+		c.Set("userApiKey", "hangup-owner-key")
+		c.Set("accessProvider", "static")
+		c.Next()
+	}, handler.HandleHangup)
+	request := httptest.NewRequest(http.MethodPost, "/v1/realtime/calls/call-hangup-scope/hangup", nil)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	if !selector.called {
+		t.Fatal("selector.Pick was not called")
+	}
+	wantScope := coresession.CallerScope("hangup-owner-key")
+	if got, _ := selector.metadata[coreexecutor.CallerScopeMetadataKey].(string); got != wantScope {
+		t.Fatalf("hangup selection metadata caller_scope = %q, want %q", got, wantScope)
+	}
+	if got, _ := selector.metadata[coreexecutor.PinnedAuthMetadataKey].(string); got != "codex-oauth" {
+		t.Fatalf("hangup selection metadata pinned_auth_id = %q, want codex-oauth", got)
+	}
+	if got, _ := selector.metadata[coreexecutor.ExecutionSessionMetadataKey].(string); got != "call-hangup-scope" {
+		t.Fatalf("hangup selection metadata execution_session = %q, want call-hangup-scope", got)
 	}
 }
