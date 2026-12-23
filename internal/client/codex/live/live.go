@@ -242,8 +242,9 @@ func (h *Handler) Handle(c *gin.Context) {
 	selectionOpts := coreexecutor.Options{
 		Headers:         liveSelectionHeaders(c),
 		OriginalRequest: body,
+		Metadata:        liveSelectionMetadata(c, nil),
 	}
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, nil)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, selectionOpts.Metadata)
 	selection, selected, errSelect := h.selectOAuth(ctx, model, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)
@@ -508,6 +509,20 @@ func mediaCredentialName(selected *auth.Auth, authIndex string) string {
 		}
 	}
 	return strings.TrimSpace(authIndex)
+}
+
+func liveSelectionMetadata(c *gin.Context, base map[string]any) map[string]any {
+	callerScope := handlers.RequestCallerScope(c)
+	if callerScope == "" {
+		return base
+	}
+	if base == nil {
+		return map[string]any{
+			coreexecutor.CallerScopeMetadataKey: callerScope,
+		}
+	}
+	base[coreexecutor.CallerScopeMetadataKey] = callerScope
+	return base
 }
 
 func (h *Handler) selectOAuth(ctx context.Context, model string, opts coreexecutor.Options) (*auth.HomeDispatchSelection, *auth.Auth, error) {
