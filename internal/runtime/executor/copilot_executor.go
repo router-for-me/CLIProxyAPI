@@ -414,7 +414,7 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 			thinkingReq.Payload = thinking.StripThinkingConfig(req.Payload, from.String())
 		}
 	}
-	if errThinking := helps.ApplyCopilotThinking(requestTranslators, doc, route, thinkingReq, opts, stream, updatesChanged); errThinking != nil {
+	if errThinking := helps.ApplyCopilotThinkingContext(ctx, requestTranslators, doc, route, thinkingReq, opts, stream, updatesChanged); errThinking != nil {
 		return copilotPreparedRequest{}, errThinking
 	}
 	source := ojson.ParseBytes(working)

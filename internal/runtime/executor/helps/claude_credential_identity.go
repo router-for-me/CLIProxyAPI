@@ -52,7 +52,7 @@ func ClaudeAgentSessionUUIDForRequestWithCredential(headers http.Header, origina
 	if identity == "" {
 		return uuid.NewString()
 	}
-	credScope := claudeCredentialSessionScope(auth, apiKey)
+	credScope := ClaudeCredentialSessionScope(auth, apiKey)
 	if credScope != "" {
 		stableInput := "cli-proxy-api\x00claude\x00agent-conversation\x00cred\x00" + credScope + "\x00" + identity
 		return claudeDeterministicUUIDv4(stableInput)
@@ -230,7 +230,10 @@ func claudeDeterministicUUIDv4(seed string) string {
 	return id.String()
 }
 
-func claudeCredentialSessionScope(auth *cliproxyauth.Auth, apiKey string) string {
+// ClaudeCredentialSessionScope returns a stable identifier scoping derived
+// Claude session and prompt IDs to the selected credential without rotating on
+// OAuth access-token refresh or lazy device-pool initialization.
+func ClaudeCredentialSessionScope(auth *cliproxyauth.Auth, apiKey string) string {
 	if auth != nil {
 		if id := strings.TrimSpace(auth.ID); id != "" {
 			return "id:" + id

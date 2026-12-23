@@ -266,20 +266,32 @@ func geminiInteractionsSameByteSlice(a, b []byte) bool {
 
 // ApplyGeminiInteractionsThinking applies thinking/reasoning configuration to the interactions payload.
 func ApplyGeminiInteractionsThinking(body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
+	return ApplyGeminiInteractionsThinkingContext(context.Background(), body, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingContext applies thinking/reasoning configuration
+// while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingContext(ctx context.Context, body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinking(body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingContext(ctx, body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsThinkingDoc applies thinking/reasoning configuration to doc in place.
 func ApplyGeminiInteractionsThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
+	return ApplyGeminiInteractionsThinkingDocContext(context.Background(), doc, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingDocContext applies thinking/reasoning configuration
+// onto doc in place while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingDocContext(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinkingDoc(doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingDocContext(ctx, doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsRevisionHeader sets the default Api-Revision header on outgoing HTTP requests.

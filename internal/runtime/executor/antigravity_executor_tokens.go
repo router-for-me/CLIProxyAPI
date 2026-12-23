@@ -51,7 +51,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	selection := prepared.model
 	doc := ojson.NewDoc(prepared.translated)
 	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
-	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+	if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 		return cliproxyexecutor.Response{}, errThinking
 	}
 	e.obfuscateSensitiveWordsDoc(doc)
@@ -59,7 +59,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
 	antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(selection.ID, doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 	changedReplay, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 	if errReplay != nil {
 		return cliproxyexecutor.Response{}, errReplay

@@ -657,10 +657,14 @@ func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, a
 }
 
 func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) {
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(context.Background(), modelName, doc)
+}
+
+func sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx context.Context, modelName string, doc *ojson.Doc) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
 	}
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "request.contents")
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "request.contents")
 	normalizeAntigravityGeminiFunctionResponseRolesDoc(doc)
 }
 

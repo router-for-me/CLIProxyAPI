@@ -1,11 +1,12 @@
 package signature
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	log "github.com/sirupsen/logrus"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // geminiSanitizeOptions scopes Gemini replay policy to the upstream endpoint.
@@ -45,24 +46,48 @@ func geminiSanitizeDecision(rawSignature string, blockKind SignatureBlockKind, o
 // SanitizeGeminiRequestThoughtSignatures applies Gemini replay policy to a
 // Gemini-shaped request.
 func SanitizeGeminiRequestThoughtSignatures(payload []byte, contentsPath string) []byte {
-	return sanitizeGeminiRequestThoughtSignatures(payload, contentsPath, geminiSanitizeOptions{})
+	return SanitizeGeminiRequestThoughtSignaturesContext(context.Background(), payload, contentsPath)
+}
+
+// SanitizeGeminiRequestThoughtSignaturesContext applies Gemini replay policy to a
+// Gemini-shaped request while tagging debug logs with the request ID from ctx.
+func SanitizeGeminiRequestThoughtSignaturesContext(ctx context.Context, payload []byte, contentsPath string) []byte {
+	return sanitizeGeminiRequestThoughtSignatures(ctx, payload, contentsPath, geminiSanitizeOptions{})
 }
 
 // SanitizeGeminiRequestThoughtSignaturesDoc applies Gemini replay policy onto doc in place.
 func SanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath string) {
-	_ = sanitizeGeminiRequestThoughtSignaturesDoc(doc, contentsPath, geminiSanitizeOptions{})
+	SanitizeGeminiRequestThoughtSignaturesDocContext(context.Background(), doc, contentsPath)
+}
+
+// SanitizeGeminiRequestThoughtSignaturesDocContext applies Gemini replay policy onto
+// doc in place while tagging debug logs with the request ID from ctx.
+func SanitizeGeminiRequestThoughtSignaturesDocContext(ctx context.Context, doc *ojson.Doc, contentsPath string) {
+	_ = sanitizeGeminiRequestThoughtSignaturesDoc(ctx, doc, contentsPath, geminiSanitizeOptions{})
 }
 
 // SanitizeNonVertexGeminiRequestThoughtSignatures applies the same policy for
 // Gemini endpoints other than Vertex AI (Antigravity, AI Studio, Gemini API).
 func SanitizeNonVertexGeminiRequestThoughtSignatures(payload []byte, contentsPath string) []byte {
-	return sanitizeGeminiRequestThoughtSignatures(payload, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
+	return SanitizeNonVertexGeminiRequestThoughtSignaturesContext(context.Background(), payload, contentsPath)
+}
+
+// SanitizeNonVertexGeminiRequestThoughtSignaturesContext applies non-Vertex Gemini
+// signature sanitization while tagging debug logs with the request ID from ctx.
+func SanitizeNonVertexGeminiRequestThoughtSignaturesContext(ctx context.Context, payload []byte, contentsPath string) []byte {
+	return sanitizeGeminiRequestThoughtSignatures(ctx, payload, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
 }
 
 // SanitizeNonVertexGeminiRequestThoughtSignaturesDoc applies non-Vertex Gemini
 // signature sanitization onto doc in place.
 func SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath string) {
-	_ = sanitizeGeminiRequestThoughtSignaturesDoc(doc, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
+	SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(context.Background(), doc, contentsPath)
+}
+
+// SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext applies non-Vertex Gemini
+// signature sanitization onto doc in place while tagging debug logs with the request ID from ctx.
+func SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx context.Context, doc *ojson.Doc, contentsPath string) {
+	_ = sanitizeGeminiRequestThoughtSignaturesDoc(ctx, doc, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
 }
 
 // SanitizeGeminiSystemInstruction removes empty part objects ({}) from
@@ -145,18 +170,18 @@ func isEmptyGeminiPartObject(part ojson.Result) bool {
 	return !hasField
 }
 
-func sanitizeGeminiRequestThoughtSignatures(payload []byte, contentsPath string, opts geminiSanitizeOptions) []byte {
+func sanitizeGeminiRequestThoughtSignatures(ctx context.Context, payload []byte, contentsPath string, opts geminiSanitizeOptions) []byte {
 	if len(payload) == 0 {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
-	if !sanitizeGeminiRequestThoughtSignaturesDoc(doc, contentsPath, opts) {
+	if !sanitizeGeminiRequestThoughtSignaturesDoc(ctx, doc, contentsPath, opts) {
 		return payload
 	}
 	return doc.Bytes()
 }
 
-func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath string, opts geminiSanitizeOptions) bool {
+func sanitizeGeminiRequestThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, contentsPath string, opts geminiSanitizeOptions) bool {
 	if doc == nil {
 		return false
 	}
@@ -297,7 +322,7 @@ func sanitizeGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath stri
 		if count > 1 {
 			noun = "thoughtSignatures"
 		}
-		log.Debugf("gemini request: sanitized %d %s action=%s part=%s sig_type=%s path=%s reason=%q",
+		util.LogWithRequestID(ctx).Debugf("gemini request: sanitized %d %s action=%s part=%s sig_type=%s path=%s reason=%q",
 			count,
 			noun,
 			sanitizeActionName(key.action),

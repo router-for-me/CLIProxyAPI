@@ -314,6 +314,12 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		if payloadType != "" {
 			f.lastEvent = sanitizeResponsesStreamEventName(payloadType)
 		}
+		if payloadType == "response.incomplete" && (streamEvent == "" || streamEvent == payloadType) {
+			if refusal := sanitizeResponsesContentFilterRefusal(payload); refusal != nil {
+				f.terminalEvent = payloadType
+				return responsesSSEFrameWithData(frame, refusal)
+			}
+		}
 		return f.repairErrorPayload(payload)
 	}
 	eventType := payloadType
@@ -342,6 +348,26 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		}
 	}
 	return frame
+}
+
+// sanitizeResponsesContentFilterRefusal keeps the incomplete turn intact on SSE
+// and WebSocket. Only accept the code/message pair, never an explicit failure.
+func sanitizeResponsesContentFilterRefusal(payload []byte) []byte {
+	doc := ojson.NewDoc(payload)
+	response := doc.Get("response")
+	if response.Get("status").Str != "incomplete" || response.Get("incomplete_details.reason").Str != "content_filter" {
+		return nil
+	}
+	if doc.Get("error").Type != ojson.Null || doc.Get("body.error").Type != ojson.Null || (doc.Get("code").Exists() && doc.Get("message").Exists()) {
+		return nil
+	}
+	details := response.Get("error").Map()
+	if len(details) != 2 || details["code"].Str == "" || details["message"].Str == "" {
+		return nil
+	}
+	_ = doc.Set("response.error.code", sanitizeResponsesStreamErrorNode(details["code"].Str))
+	_ = doc.Set("response.error.message", sanitizeResponsesStreamErrorNode(details["message"].Str))
+	return doc.Bytes()
 }
 
 func responsesSSEPayloadErrorMessage(payload []byte) *interfaces.ErrorMessage {
@@ -1363,7 +1389,7 @@ const (
 )
 
 var (
-	responsesStreamSensitiveValuePattern = regexp.MustCompile(`(?i)((?:"?(?:api[_-]?key|access[_-]?token|token|authorization|secret)"?)\s*[=:]\s*"?)([^\s"&,;}]+)`)
+	responsesStreamSensitiveValuePattern = regexp.MustCompile(`(?i)((?:"?(?:api[_-]?key|access[_-]?token|token|authorization|secret)"?)\s*[=:]\s*"?(?:Bearer\s+)?)([^\s"&,;}]+)`)
 	responsesStreamBearerPattern         = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 )
 

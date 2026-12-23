@@ -1731,7 +1731,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	}
 	if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, statusCode, body); errClear != nil {
 		// Report the upstream failure rather than the cleanup failure.
-		logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+		logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 	}
 	var cfg *config.Config
 	if e != nil {
