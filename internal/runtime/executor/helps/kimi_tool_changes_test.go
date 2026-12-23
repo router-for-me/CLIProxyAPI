@@ -49,6 +49,24 @@ func TestNormalizeKimiToolChangesDoc(t *testing.T) {
 			want:     `{"messages":[{"role":"user","content":"hi","id":"m1"},{"role":"user","content":"go"}],"tools":[` + keep + `]}`,
 		},
 		{
+			name:     "merging an empty string adds no text block",
+			provider: "kimi",
+			in:       `{"messages":[{"role":"user","content":""},` + removeRun + `,{"role":"user","content":"go"}],"tools":[` + run + `,` + keep + `]}`,
+			want:     `{"messages":[{"role":"user","content":[{"type":"text","text":"go"}]}],"tools":[` + keep + `]}`,
+		},
+		{
+			name:     "merging an empty array keeps the other turn",
+			provider: "kimi",
+			in:       `{"messages":[{"role":"user","content":"go"},` + removeRun + `,{"role":"user","content":[]}],"tools":[` + run + `,` + keep + `]}`,
+			want:     `{"messages":[{"role":"user","content":[{"type":"text","text":"go"}]}],"tools":[` + keep + `]}`,
+		},
+		{
+			name:     "merging two empty turns keeps the first",
+			provider: "kimi",
+			in:       `{"messages":[{"role":"user","content":""},` + removeRun + `,{"role":"user","content":[]}],"tools":[` + run + `,` + keep + `]}`,
+			want:     `{"messages":[{"role":"user","content":""}],"tools":[` + keep + `]}`,
+		},
+		{
 			name:     "other providers are untouched",
 			provider: "claude",
 			in:       `{"messages":[` + turns + removeRun + `,{"role":"user","content":"go"}],"tools":[` + run + `],"tool_choice":{"type":"any"}}`,

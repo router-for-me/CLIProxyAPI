@@ -80,7 +80,9 @@ func NormalizeKimiToolChangesDoc(provider string, doc *ojson.Doc) error {
 					parts = kimiMessageParts(content)
 				}
 				if left != nil && parts != nil {
-					edits[previous] = append(left, parts...)
+					if merged := append(left, parts...); len(merged) > 0 {
+						edits[previous] = merged
+					}
 					edits[i] = nil
 					dropped = false
 					continue
@@ -119,16 +121,22 @@ type kimiToolChange struct {
 	remove     bool
 }
 
+// kimiMessageParts returns content as raw blocks: an empty slice for
+// empty content, and nil for content that cannot be merged.
 func kimiMessageParts(content ojson.Result) []string {
-	if content.Type == ojson.String {
-		return []string{`{"type":"text","text":` + content.Raw + `}`}
-	}
-	var parts []string
-	if content.IsArray() {
+	parts := []string{}
+	switch {
+	case content.Type == ojson.String:
+		if content.String() != "" {
+			parts = append(parts, `{"type":"text","text":`+content.Raw+`}`)
+		}
+	case content.IsArray():
 		content.ForEach(func(_, block ojson.Result) bool {
 			parts = append(parts, block.Raw)
 			return true
 		})
+	default:
+		return nil
 	}
 	return parts
 }
