@@ -77,9 +77,13 @@ func ClaudeMessagesJSONToSSE(rawJSON []byte) ([]byte, string) {
 	if len(usage) == 0 {
 		usage = json.RawMessage(`{}`)
 	}
-	emit(map[string]any{"type": "message_delta", "delta": map[string]any{
+	delta := map[string]any{
 		"stop_reason": root.Get("stop_reason").Value(), "stop_sequence": root.Get("stop_sequence").Value(),
-	}, "usage": usage})
+	}
+	if stopDetails := root.Get("stop_details"); stopDetails.Exists() && stopDetails.Raw != "null" {
+		delta["stop_details"] = json.RawMessage(stopDetails.Raw)
+	}
+	emit(map[string]any{"type": "message_delta", "delta": delta, "usage": usage})
 	emit(map[string]any{"type": "message_stop"})
 	return out.Bytes(), strings.Clone(root.Get("model").String())
 }
