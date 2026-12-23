@@ -195,21 +195,27 @@ func applyKimiToolChanges(doc *ojson.Doc, changes []kimiToolChange) error {
 	if !changed {
 		return nil
 	}
-	// Kimi must not receive a tool_choice its remaining tools cannot satisfy.
-	choice := doc.Get("tool_choice")
-	if len(entries) == 0 || (choice.Get("type").String() == "tool" && !slices.Contains(names, choice.Get("name").String())) {
-		if err := util.DeleteJSONDocIfExists(doc, "tool_choice"); err != nil {
-			return fmt.Errorf("remove Kimi tool choice: %w", err)
-		}
-	}
 	if len(entries) == 0 {
-		if err := util.DeleteJSONDocIfExists(doc, "tools"); err != nil {
-			return fmt.Errorf("remove Kimi tools: %w", err)
+		// Kimi rejects a forced tool_choice without tools.
+		for _, path := range []string{"tools", "tool_choice"} {
+			if err := util.DeleteJSONDocIfExists(doc, path); err != nil {
+				return fmt.Errorf("remove Kimi %s: %w", path, err)
+			}
 		}
 		return nil
 	}
 	if err := doc.SetRawBytes("tools", JoinRawJSONStrings(entries)); err != nil {
 		return fmt.Errorf("apply Kimi tool changes: %w", err)
+	}
+	// Downgrade a choice forcing a removed tool, keeping its other settings.
+	choice := doc.Get("tool_choice")
+	if choice.Get("type").String() == "tool" && !slices.Contains(names, choice.Get("name").String()) {
+		if err := doc.Set("tool_choice.type", "auto"); err != nil {
+			return fmt.Errorf("downgrade Kimi tool choice: %w", err)
+		}
+		if err := util.DeleteJSONDocIfExists(doc, "tool_choice.name"); err != nil {
+			return fmt.Errorf("remove Kimi tool choice name: %w", err)
+		}
 	}
 	return nil
 }

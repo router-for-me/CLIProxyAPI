@@ -25,10 +25,10 @@ func TestNormalizeKimiToolChangesDoc(t *testing.T) {
 			want:     `{"messages":[` + after + `]}`,
 		},
 		{
-			name:     "removing the forced tool drops tool_choice",
+			name:     "removing the forced tool downgrades tool_choice to auto",
 			provider: "kimi",
-			in:       `{"messages":[` + turns + removeRun + `,{"role":"user","content":"go"}],"tools":[` + run + `,` + keep + `],"tool_choice":{"type":"tool","name":"run"}}`,
-			want:     `{"messages":[` + after + `],"tools":[` + keep + `]}`,
+			in:       `{"messages":[` + turns + removeRun + `,{"role":"user","content":"go"}],"tools":[` + run + `,` + keep + `],"tool_choice":{"type":"tool","name":"run","disable_parallel_tool_use":true}}`,
+			want:     `{"messages":[` + after + `],"tools":[` + keep + `],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`,
 		},
 		{
 			name:     "tool_choice for a remaining tool is kept",
