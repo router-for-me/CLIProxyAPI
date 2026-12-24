@@ -720,15 +720,8 @@ func plausibleClaudeCodeUserAgent(userAgent string, cfg *config.Config) bool {
 }
 
 func plausibleClaudeCodeVersion(candidate claudeCLIVersion, cfg *config.Config) bool {
-	baseline, okBaseline := parseClaudeCLIVersion(defaultClaudeDeviceProfile(cfg).UserAgent)
-	if !okBaseline {
-		return false
-	}
-	if baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
-		baseline == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
-		baseline.patch = 321
-	}
-	return plausibleClaudeCLIVersion(candidate, baseline)
+	baseline := defaultClaudeDeviceProfile(cfg)
+	return baseline.hasVersion && plausibleClaudeCLIVersion(candidate, baseline.version, cfg)
 }
 
 func parseClaudeCodeUserAgentDetails(userAgent string) (entrypoint, agentSDKVersion string) {

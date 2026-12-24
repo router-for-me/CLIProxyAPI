@@ -125,6 +125,54 @@ func TestClaudeExecutor_DirectMessagesOfficialUpstreamPreservesCallerShape(t *te
 	}
 }
 
+func TestClaudeMinNativeVersionPreservesInteractiveRequests(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`upstream:
+  claude:
+    header-defaults:
+      user-agent: "claude-cli/2.1.352 (external, cli)"
+      min-native-version: "2.1.321"
+    cloak:
+      entrypoint: "sdk-cli"
+      system-prompt-prefix: "cloak only"
+      cache-ttl: "5m"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clientUA = "claude-cli/2.1.351 (external, cli)"
+	for _, method := range []string{"Execute", "ExecuteStream", "CountTokens"} {
+		t.Run(method, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"model":"claude-sonnet-4-6","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.abc; cc_entrypoint=cli;"},{"type":"text","text":"native instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello"}]}`)
+			if method != "CountTokens" {
+				if errSet := doc.Set("metadata.user_id", claudeNativeHelperUserID); errSet != nil {
+					t.Fatal(errSet)
+				}
+			}
+			req := cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: doc.Bytes()}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Headers: buildIssue8671NativeHeaders(clientUA)}
+			auth := directClaudeOAuthAuth()
+			auth.ID = "issue-9273-" + method
+			body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
+			if got := headers.Get("User-Agent"); got != clientUA {
+				t.Errorf("User-Agent = %q, want %q", got, clientUA)
+			}
+			system := ojson.GetBytes(body, "system").Array()
+			if method != "CountTokens" {
+				if len(system) != 2 || extractClaudeBillingTagValue(system[0].Get("text").String(), "cc_entrypoint") != "cli" {
+					t.Fatalf("expected native CLI billing and caller instructions, got %s", ojson.GetBytes(body, "system").Raw)
+				}
+				system = system[1:]
+			}
+			if len(system) != 1 || system[0].Get("text").String() != "native instructions" {
+				t.Fatalf("native system prompt was rewritten: %s", ojson.GetBytes(body, "system").Raw)
+			}
+			if countCacheControls(body) != 1 || system[0].Get("cache_control.ttl").String() != "1h" {
+				t.Errorf("expected only the caller's 1h cache marker, got %s", body)
+			}
+		})
+	}
+}
+
 func TestClaudeExecutor_AnthropicEmptyTextBlocks(t *testing.T) {
 	const model = "claude-haiku-5-5"
 	const history = `[{"role":"user","content":"Say hello."},{"role":"assistant","content":[{"type":"text","text":""}]},{"role":"user","content":"Try again."}]`
