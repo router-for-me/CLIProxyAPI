@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -62,6 +63,30 @@ func TestRoundRobinSelectorPick_CyclesDeterministic(t *testing.T) {
 		if got.ID != id {
 			t.Fatalf("Pick() #%d auth.ID = %q, want %q", i, got.ID, id)
 		}
+	}
+}
+
+func TestResetFirstSelectorPick_UsesLatestWindowResetAndFallsBackWithoutSnapshot(t *testing.T) {
+	now := time.Now().UTC()
+	quota := func(short, long time.Duration) []pluginapi.QuotaBucket {
+		return []pluginapi.QuotaBucket{
+			{RemainingFraction: 0.2, ResetTime: now.Add(short).Format(time.RFC3339)},
+			{RemainingFraction: 0.9, ResetTime: now.Add(long).Format(time.RFC3339)},
+		}
+	}
+	auths := []*Auth{
+		{ID: "a", QuotaBuckets: quota(30*time.Minute, 7*24*time.Hour), QuotaSnapshotAt: now},
+		{ID: "b", QuotaBuckets: quota(3*24*time.Hour, 3*24*time.Hour), QuotaSnapshotAt: now},
+	}
+	selector := &ResetFirstSelector{}
+	got, err := selector.Pick(context.Background(), "gemini", "", cliproxyexecutor.Options{}, auths)
+	if err != nil || got.ID != "b" {
+		t.Fatalf("Pick() = (%v, %v), want account b with the earlier latest window reset", got, err)
+	}
+	auths[0].QuotaBuckets = nil
+	got, err = selector.Pick(context.Background(), "gemini", "", cliproxyexecutor.Options{}, auths)
+	if err != nil || got == nil {
+		t.Fatalf("Pick() without complete snapshots = (%v, %v), want round-robin fallback", got, err)
 	}
 }
 

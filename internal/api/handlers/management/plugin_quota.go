@@ -108,6 +108,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 				c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 				return
 			}
+			h.recordQuotaSnapshot(c, auth, quotaResp.Groups)
 			c.JSON(http.StatusOK, quotaResp)
 			return
 		}
@@ -123,6 +124,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 						c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("quota probe failed: %v", errProbe)})
 						return
 					}
+					h.recordQuotaSnapshot(c, auth, quotaResp.Groups)
 					c.JSON(http.StatusOK, quotaResp)
 					return
 				}
@@ -131,6 +133,23 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusNotImplemented, gin.H{"error": "no quota provider available for credential"})
+}
+
+func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, groups []pluginapi.QuotaGroup) {
+	if h == nil || h.authManager == nil || auth == nil {
+		return
+	}
+	_, _, errUpdate := h.authManager.Modify(c.Request.Context(), auth.ID, auth.RegistrationEpoch, func(updated *coreauth.Auth) error {
+		updated.QuotaBuckets = nil
+		for _, group := range groups {
+			updated.QuotaBuckets = append(updated.QuotaBuckets, group.Buckets...)
+		}
+		updated.QuotaSnapshotAt = time.Now().UTC()
+		return nil
+	})
+	if errUpdate != nil {
+		log.WithError(errUpdate).Warnf("failed to retain quota snapshot for credential %s", auth.Index)
+	}
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.
