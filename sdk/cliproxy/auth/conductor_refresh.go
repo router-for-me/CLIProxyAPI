@@ -3062,7 +3062,7 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 			if retryAt.After(current.NextRefreshAfter) {
 				current.NextRefreshAfter = retryAt
 			}
-			if !current.refreshFailureRetryAfter.IsZero() && retryAt.After(current.refreshFailureRetryAfter) {
+			if retryAt.After(current.refreshFailureRetryAfter) {
 				current.refreshFailureRetryAfter = retryAt
 			}
 		}

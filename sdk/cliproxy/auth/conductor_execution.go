@@ -1921,7 +1921,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	if _, errBoundRefresh := m.refreshBoundExpiredClaudeAuthForRequest(ctx, providers, routeModel, pickOpts, tried, false); errBoundRefresh != nil {
 		return nil, nil, "", errBoundRefresh
 	}
-	expiredBeforePick := len(m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)) > 0
+	expiredBeforePick := m.claudeHasExpiredRequestRefreshCandidate(ctx, providers, routeModel, pickOpts, tried)
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && ctx != nil && ctx.Err() == nil {
@@ -2051,8 +2051,9 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
 	registryRef := registry.GetGlobalRegistry()
 	selector := m.Selector()
-	var candidates []*Auth
+	var ids []string
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for id, auth := range m.auths {
 		if auth == nil {
 			continue
@@ -2060,12 +2061,6 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 		if _, skipped := tried[id]; skipped {
 			continue
 		}
-		candidates = append(candidates, auth.Clone())
-	}
-	m.mu.RUnlock()
-
-	var ids []string
-	for _, auth := range candidates {
 		if pinned != "" && auth.ID != pinned {
 			continue
 		}
@@ -2108,6 +2103,10 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 		ids = append(ids, auth.ID)
 	}
 	return ids
+}
+
+func (m *Manager) claudeHasExpiredRequestRefreshCandidate(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	return len(m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)) > 0
 }
 
 func (m *Manager) claudeRequestRefreshHasSelectableAuth(ctx context.Context, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
@@ -2212,9 +2211,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			continue
 		}
 		priority := authPriority(current)
-		if stopAfterPreferredTier && haveActivePriority && priority != activePriority {
-			if m.claudeRequestRefreshHasAvailablePriority(ctx, routeModel, pickOpts, tried, &activePriority) {
-				break
+		if stopAfterPreferredTier && haveActivePriority && priority != activePriority && poolChanged {
+			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
+				return auth, executor, provider, picked, true, errPick
 			}
 		}
 		activePriority = priority

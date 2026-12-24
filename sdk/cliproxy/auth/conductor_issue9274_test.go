@@ -5503,3 +5503,110 @@ func TestClaudeSchedulerExcludeAllDoesNotRepickWithoutRenewal_Issue9274(t *testi
 		})
 	}
 }
+
+func TestClaudePluginExcludePrimaryDescendsToBackup_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-exclude-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-exclude-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			var backupCandidate string
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					backupCandidate = candidate.ID
+				}
+			}
+			if backupCandidate != "" {
+				return pluginapi.SchedulerPickResponse{
+					Handled:           true,
+					AuthID:            backupCandidate,
+					ExcludeCandidates: []string{primary.ID},
+				}, true, nil
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				ExcludeCandidates: []string{primary.ID},
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinRoundRobin,
+			}, true, nil
+		},
+	})
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() error = %v, want backup recovery after the plugin excluded the renewed primary", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want backup %s", served, backup.ID)
+	}
+	recoveredBackup, okBackup := manager.GetByID(backup.ID)
+	if !okBackup || recoveredBackup == nil || !recoveredBackup.HasValidAccessToken(time.Now()) {
+		t.Fatalf("backup credential %s stayed expired after the plugin excluded the primary", backup.ID)
+	}
+}
+
+func TestClaudePreExpiryRetryAfterSetsRefreshFailureDeadline_Issue9274(t *testing.T) {
+	now := time.Now()
+	auth := &Auth{
+		ID:       "claude-pre-expiry-retry-after",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       now.Add(time.Minute).Format(time.RFC3339),
+		},
+	}
+	ApplyCredentialRefreshFailure(auth, &issue9274RetryAfterError{retryAfter: 10 * time.Minute}, now, RefreshFailureOptions{})
+	if auth.refreshFailureRetryAfter.IsZero() {
+		t.Fatal("refreshFailureRetryAfter stayed zero after a pre-expiry Retry-After failure")
+	}
+	if auth.refreshFailureRetryAfter.Before(now.Add(9*time.Minute)) || auth.refreshFailureRetryAfter.After(now.Add(11*time.Minute)) {
+		t.Fatalf("refreshFailureRetryAfter = %s, want about 10 minutes after Retry-After", auth.refreshFailureRetryAfter)
+	}
+}
