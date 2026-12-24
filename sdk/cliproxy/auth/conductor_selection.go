@@ -1646,6 +1646,9 @@ func simulateClaudePostRefreshAuth(auth *Auth, now time.Time) *Auth {
 	if clone == nil || !strings.EqualFold(strings.TrimSpace(clone.Provider), "claude") {
 		return clone
 	}
+	if hasUnauthorizedAuthFailure(clone) || hasDisabledInvalidGrantFailure(clone) {
+		return clone
+	}
 	if !claudeAccessTokenExpired(clone, now) || !authHasRefreshCredential(clone) || claudeRefreshBackoffActive(clone, now) {
 		return clone
 	}
@@ -1710,6 +1713,9 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 			continue
 		}
 		if _, used := tried[auth.ID]; used {
+			continue
+		}
+		if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
 			continue
 		}
 		candidates = append(candidates, simulateClaudePostRefreshAuth(auth, now))

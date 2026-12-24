@@ -1962,20 +1962,44 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				}
 			}
 		} else if !neverBound || pluginOwnsPick {
-			// FillFirst, weighted, and plugin selection need the recovered pool
-			// before picking. Round-robin can still stop after the first usable
-			// credential.
-			skipPick := probeAuthID != "" || pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool()
-			pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick)
-			if errRefreshPick != nil {
-				return nil, nil, "", errRefreshPick
-			}
-			if picked {
-				auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
-			} else if probeAuthID != "" {
+			if probeAuthID != "" {
+				if current, ok := m.GetByID(probeAuthID); ok && current != nil && !current.HasValidAccessToken(time.Now()) {
+					if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), probeAuthID, authAccessToken(current)); errRefresh != nil && isRequestStopError(errRefresh) {
+						return nil, nil, "", errRefresh
+					}
+				}
 				if resolvedAuth, resolvedExecutor, resolvedProvider, ok := m.resolvedAvailableAuth(ctx, probeAuthID, routeModel, pickOpts); ok {
 					auth, executor, provider, errPick = resolvedAuth, resolvedExecutor, resolvedProvider, nil
-				} else if poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)) {
+				} else {
+					skipPick := true
+					pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick)
+					if errRefreshPick != nil {
+						return nil, nil, "", errRefreshPick
+					}
+					if picked {
+						auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
+					} else if poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)) {
+						pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
+						if errRefreshPick != nil {
+							return nil, nil, "", errRefreshPick
+						}
+						if picked {
+							auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
+						}
+					}
+				}
+			} else {
+				// FillFirst, weighted, and plugin selection need the recovered pool
+				// before picking. Round-robin can still stop after the first usable
+				// credential.
+				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool()
+				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick)
+				if errRefreshPick != nil {
+					return nil, nil, "", errRefreshPick
+				}
+				if picked {
+					auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
+				} else if skipPick && (poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried))) {
 					pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
 					if errRefreshPick != nil {
 						return nil, nil, "", errRefreshPick
@@ -1983,14 +2007,6 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 					if picked {
 						auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
 					}
-				}
-			} else if skipPick && (poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried))) {
-				pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
-				if errRefreshPick != nil {
-					return nil, nil, "", errRefreshPick
-				}
-				if picked {
-					auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
 				}
 			}
 		}
