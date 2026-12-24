@@ -270,6 +270,15 @@ func (h *Handler) GetPluginQuota(c *gin.Context) {
 
 // FetchPluginQuota handles POST /v0/management/plugins/:id/quota
 func (h *Handler) FetchPluginQuota(c *gin.Context) {
+	h.fetchPluginQuota(c, false)
+}
+
+// FetchPluginQuotaV8 handles POST /v8/management/plugins/:id/quota.
+func (h *Handler) FetchPluginQuotaV8(c *gin.Context) {
+	h.fetchPluginQuota(c, true)
+}
+
+func (h *Handler) fetchPluginQuota(c *gin.Context, recordSnapshot bool) {
 	pluginID := strings.TrimSpace(c.Param("id"))
 	var body credentialQuotaRequest
 	if errBind := c.ShouldBindJSON(&body); errBind != nil {
@@ -281,10 +290,10 @@ func (h *Handler) FetchPluginQuota(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "auth_index is required"})
 		return
 	}
-	h.fetchQuotaForPlugin(c, pluginID, authIndex)
+	h.fetchQuotaForPlugin(c, pluginID, authIndex, recordSnapshot)
 }
 
-func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string) {
+func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string, recordSnapshot ...bool) {
 	auth := h.authByIndex(authIndex)
 	if auth == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
@@ -314,6 +323,9 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 	if errFetch != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 		return
+	}
+	if len(recordSnapshot) > 0 && recordSnapshot[0] {
+		h.recordQuotaSnapshot(c, auth, quotaResp.Groups)
 	}
 	c.JSON(http.StatusOK, quotaResp)
 }

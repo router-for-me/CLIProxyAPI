@@ -11,7 +11,35 @@ import (
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
+
+func TestManager_UpdatePreservesQuotaSnapshotForSameAccount(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	observed := time.Now().UTC()
+	buckets := []pluginapi.QuotaBucket{{Window: "daily", ResetTime: observed.Add(time.Hour).Format(time.RFC3339)}}
+	if _, errRegister := m.Register(context.Background(), &Auth{
+		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_id": "same", "base_url": "https://example.test"},
+		QuotaBuckets: buckets, QuotaSnapshotAt: observed,
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	snapshotPath := filepath.Join(t.TempDir(), "quota-auth.json")
+	snapshotData := []byte(`{"provider":"claude"}`)
+	if errWrite := os.WriteFile(snapshotPath, snapshotData, 0o600); errWrite != nil {
+		t.Fatalf("write auth snapshot: %v", errWrite)
+	}
+	updated, errUpdate := m.Update(context.Background(), &Auth{
+		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_id": "same", "base_url": "https://example.test"},
+		fileSnapshotPath: snapshotPath, fileSnapshotDigest: canonicalAuthFileDigest(snapshotData),
+	})
+	if errUpdate != nil {
+		t.Fatalf("update auth: %v", errUpdate)
+	}
+	if !updated.QuotaSnapshotAt.Equal(observed) || len(updated.QuotaBuckets) != 1 || updated.QuotaBuckets[0].Window != "daily" {
+		t.Fatalf("updated quota snapshot = (%v, %+v), want original observation and bucket", updated.QuotaSnapshotAt, updated.QuotaBuckets)
+	}
+}
 
 func TestManager_RegisterCanonicalizesThinkingSuffixModelStates(t *testing.T) {
 	manager := NewManager(nil, nil, nil)

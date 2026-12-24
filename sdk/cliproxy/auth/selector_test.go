@@ -90,6 +90,18 @@ func TestResetFirstSelectorPick_UsesLatestWindowResetAndFallsBackWithoutSnapshot
 	}
 }
 
+func TestResetFirstSelectorIsBuiltInAndPrevalidatesAliasCandidates(t *testing.T) {
+	selector := &ResetFirstSelector{}
+	if !isBuiltInSelector(selector) {
+		t.Fatal("reset-first selector must use built-in prevalidated candidate handling")
+	}
+	ctx := selectorContextForAvailableAuths(context.Background(), selector, "alias-model")
+	validated, _ := ctx.Value(prevalidatedAuthCandidatesKey{}).(bool)
+	if !validated {
+		t.Fatal("reset-first alias candidates must be marked prevalidated")
+	}
+}
+
 func TestWeightedRoundRobinSelectorPick_DistributesAndSkipsNonPositiveWeights(t *testing.T) {
 	t.Parallel()
 

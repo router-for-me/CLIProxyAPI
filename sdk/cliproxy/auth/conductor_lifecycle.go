@@ -597,6 +597,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
+	if isFileSnapshot && auth.Provider == existing.Provider && authMetadataString(auth, "account_id") == authMetadataString(existing, "account_id") && authMetadataString(auth, "base_url") == authMetadataString(existing, "base_url") {
+		auth.QuotaBuckets = existing.Clone().QuotaBuckets
+		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
+	}
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration

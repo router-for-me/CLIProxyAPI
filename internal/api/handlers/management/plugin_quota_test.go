@@ -296,6 +296,23 @@ func TestPluginSpecificQuotaEndpoints(t *testing.T) {
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("expected POST status 200, got %d: %s", recPost.Code, recPost.Body.String())
 	}
+	if current, ok := manager.GetByID(auth.ID); !ok || !current.QuotaSnapshotAt.IsZero() {
+		t.Fatalf("v0 quota fetch unexpectedly recorded reset-first snapshot: %+v", current)
+	}
+
+	// POST /v8/management/plugins/:id/quota records the routing snapshot.
+	recV8 := httptest.NewRecorder()
+	ctxV8, _ := gin.CreateTestContext(recV8)
+	ctxV8.Params = gin.Params{{Key: "id", Value: "workbuddy-plugin"}}
+	ctxV8.Request = httptest.NewRequest(http.MethodPost, "/v8/management/plugins/workbuddy-plugin/quota", strings.NewReader(`{"auth_index":"`+authIndex+`"}`))
+	ctxV8.Request.Header.Set("Content-Type", "application/json")
+	h.FetchPluginQuotaV8(ctxV8)
+	if recV8.Code != http.StatusOK {
+		t.Fatalf("expected v8 POST status 200, got %d: %s", recV8.Code, recV8.Body.String())
+	}
+	if current, ok := manager.GetByID(auth.ID); !ok || current.QuotaSnapshotAt.IsZero() || len(current.QuotaBuckets) != 1 {
+		t.Fatalf("v8 quota fetch did not record reset-first snapshot: %+v", current)
+	}
 
 	// DELETE /v0/management/plugins/:id/quota
 	recDel := httptest.NewRecorder()
