@@ -3,6 +3,8 @@ package executor
 import (
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 )
 
 // claudeCode2321MainBetas is the Anthropic-Beta value native Claude Code 2.1.351
@@ -101,7 +103,7 @@ func TestClaudeIncludePerTurnTiming_2321CatalogModels(t *testing.T) {
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			body := []byte(`{"model":"` + tc.model + `","output_config":{"timing":{"type":"enabled"}}}`)
-			if got := claudeIncludePerTurnTiming(body, nil); got != tc.want {
+			if got := claudeIncludePerTurnTiming(helps.NewClaudeBodyFacts(body), nil); got != tc.want {
 				t.Fatalf("claudeIncludePerTurnTiming(%s) = %v, want %v", tc.model, got, tc.want)
 			}
 		})

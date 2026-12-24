@@ -894,12 +894,15 @@ func IsClaudeQuotaProbeRequest(body []byte) bool {
 // IsClaudeSubagentRequest reports whether the incoming request originates from
 // or represents a Claude Code subagent.
 func IsClaudeSubagentRequest(headers http.Header, body []byte) bool {
-	if val := HeaderValueCaseInsensitive(headers, "X-Claude-Code-Agent-Id"); val != "" {
-		return true
-	}
-	if val := HeaderValueCaseInsensitive(headers, "X-Claude-Code-Parent-Agent-Id"); val != "" {
-		return true
-	}
+	return hasClaudeSubagentHeader(headers) || isClaudeSubagentBody(body)
+}
+
+func hasClaudeSubagentHeader(headers http.Header) bool {
+	return HeaderValueCaseInsensitive(headers, "X-Claude-Code-Agent-Id") != "" ||
+		HeaderValueCaseInsensitive(headers, "X-Claude-Code-Parent-Agent-Id") != ""
+}
+
+func isClaudeSubagentBody(body []byte) bool {
 	if ojson.GetBytesNoCopy(body, "metadata.user_id.parent_session_id").Exists() {
 		return true
 	}
@@ -974,9 +977,10 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 // 1h cache TTL either via a cache_control block with ttl="1h" in the payload or via
 // extended-cache-ttl-2025-04-11 in incoming Anthropic-Beta headers.
 func ClaudeSubagentRequests1h(headers http.Header, body []byte) bool {
-	if ClaudePayloadHas1hTTL(body) {
-		return true
-	}
+	return ClaudePayloadHas1hTTL(body) || claudeHeadersRequest1hTTL(headers)
+}
+
+func claudeHeadersRequest1hTTL(headers http.Header) bool {
 	betas := strings.Join(HeaderValuesCaseInsensitive(headers, "Anthropic-Beta"), ",")
 	return strings.Contains(betas, "extended-cache-ttl-2025-04-11")
 }
