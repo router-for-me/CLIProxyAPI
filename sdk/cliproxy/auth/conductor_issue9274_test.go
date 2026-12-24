@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1658,8 +1659,6 @@ func TestClaudeSessionAffinityExpiredBoundAuthPicksOnce_Issue9274(t *testing.T) 
 		reg.UnregisterClient(authB.ID)
 	})
 
-	scheduler := &fakePluginScheduler{handled: false}
-	manager.SetPluginScheduler(scheduler)
 	opts := cliproxyexecutor.Options{
 		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-expired-bound"}},
 		Metadata: map[string]any{},
@@ -1681,12 +1680,21 @@ func TestClaudeSessionAffinityExpiredBoundAuthPicksOnce_Issue9274(t *testing.T) 
 		manager.scheduler.upsertAuth(snapshot)
 	}
 
-	before := scheduler.calls
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
 	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
 		t.Fatalf("Execute() after bound token expiry error = %v, want refresh and success", errExec)
 	}
-	if got := scheduler.calls - before; got != 1 {
-		t.Fatalf("scheduler picks after bound expiry = %d, want 1", got)
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the expired bound credential", refreshes)
+	}
+	if served != boundID {
+		t.Fatalf("served credential = %s, want bound %s", served, boundID)
 	}
 }
 
@@ -2320,5 +2328,2109 @@ func TestClaudeAffinityDoesNotRefreshBindingOutsideProviderSet_Issue9274(t *test
 	}
 	if served != codexAuth.ID {
 		t.Fatalf("served credential = %s, want Codex %s", served, codexAuth.ID)
+	}
+}
+
+func TestClaudePostRefreshSchedulerRejectIsPropagated_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-reject-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-reject-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	var picks int
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			picks++
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:                 true,
+				Reject:                  true,
+				RejectCode:              "usage_limit_reached",
+				RejectReason:            "Plan quota exhausted",
+				RejectHTTPStatus:        http.StatusTooManyRequests,
+				RejectRetryAfterSeconds: 3600,
+			}, true, nil
+		},
+	})
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want scheduler rejection after refresh")
+	}
+	if !IsExplicitSchedulerRejection(errExec) {
+		t.Fatalf("Execute() error = %v, want explicit scheduler rejection", errExec)
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusTooManyRequests {
+		t.Fatalf("statusCodeFromError() = %d, want 429", gotStatus)
+	}
+	if gotRetry := SafeResponseHeaders(errExec).Get("Retry-After"); gotRetry != "3600" {
+		t.Fatalf("Retry-After = %q, want 3600", gotRetry)
+	}
+	if picks != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 rejection after the recovered pool is ready", picks)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 2 {
+		t.Fatalf("refresh calls = %d, want 2 so the plugin can reject from the full post-refresh pool", refreshes)
+	}
+}
+
+func TestClaudePluginSchedulerDoesNotRefreshNativeAffinityBinding_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-bind-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-bind-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-plugin-bind"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := bound.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == siblingID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: siblingID}, true, nil
+				}
+			}
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin selection of the healthy sibling", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 when a full scheduler plugin owns selection", refreshes)
+	}
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want healthy sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudeDecliningPluginSchedulerRefreshesExpiredNeverBoundAuth_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-decline-bound-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-decline-bound-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-decline-bound"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := bound.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{handled: false})
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want native affinity recovery after the plugin declined", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the expired bound credential", refreshes)
+	}
+	if served != boundID {
+		t.Fatalf("served credential = %s, want bound %s", served, boundID)
+	}
+}
+
+func TestClaudeFullSchedulerNeverRebindRecoversExpiredPool_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-never-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-never-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-plugin-never"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{authA.ID, authB.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-access"
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		snapshot := current.Clone()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(snapshot)
+		}
+	}
+	manager.mu.Unlock()
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery after expired tokens", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if refreshes == 0 {
+		t.Fatal("refresh calls = 0, want recovery of an expired credential while the full scheduler owns selection")
+	}
+}
+
+func TestClaudeFullSchedulerNeverRebindRecoversExpiredSibling_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	cases := []struct {
+		name  string
+		setup func(*testing.T, *Manager, string)
+	}{
+		{
+			name: "bound quota cooldown",
+			setup: func(t *testing.T, manager *Manager, boundID string) {
+				t.Helper()
+				retryAfter := time.Hour
+				manager.MarkResult(context.Background(), Result{
+					AuthID:     boundID,
+					Provider:   "claude",
+					Model:      "claude-opus-5-5",
+					Success:    false,
+					RetryAfter: &retryAfter,
+					Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+				})
+			},
+		},
+		{
+			name: "bound expired without refresh token",
+			setup: func(t *testing.T, manager *Manager, boundID string) {
+				t.Helper()
+				manager.mu.Lock()
+				bound := manager.auths[boundID]
+				bound.Metadata["access_token"] = "expired-access"
+				bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+				delete(bound.Metadata, "refresh_token")
+				snapshot := bound.Clone()
+				manager.mu.Unlock()
+				if manager.scheduler != nil {
+					manager.scheduler.upsertAuth(snapshot)
+				}
+			},
+		},
+		{
+			name: "bound refresh backoff",
+			setup: func(t *testing.T, manager *Manager, boundID string) {
+				t.Helper()
+				manager.mu.Lock()
+				bound := manager.auths[boundID]
+				bound.Metadata["access_token"] = "expired-access"
+				bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+				bound.refreshFailureRetryAfter = time.Now().Add(5 * time.Minute)
+				snapshot := bound.Clone()
+				manager.mu.Unlock()
+				if manager.scheduler != nil {
+					manager.scheduler.upsertAuth(snapshot)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &RoundRobinSelector{},
+				RebindOn: SessionAffinityRebindOnNever,
+			})
+			t.Cleanup(selector.Stop)
+			manager := NewManager(nil, selector, nil)
+			exec := &issue9274Executor{}
+			manager.RegisterExecutor(exec)
+
+			authA, errA := manager.Register(ctx, &Auth{
+				ID:       "claude-standby-plugin-sibling-a-" + strings.ReplaceAll(tc.name, " ", "-"),
+				Provider: "claude",
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "valid-access-a",
+					"refresh_token": "claude-refresh-a",
+					"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+					"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+				},
+			})
+			if errA != nil {
+				t.Fatal(errA)
+			}
+			authB, errB := manager.Register(ctx, &Auth{
+				ID:       "claude-standby-plugin-sibling-b-" + strings.ReplaceAll(tc.name, " ", "-"),
+				Provider: "claude",
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "valid-access-b",
+					"refresh_token": "claude-refresh-b",
+					"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+					"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+				},
+			})
+			if errB != nil {
+				t.Fatal(errB)
+			}
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+			reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+			t.Cleanup(func() {
+				reg.UnregisterClient(authA.ID)
+				reg.UnregisterClient(authB.ID)
+			})
+
+			opts := cliproxyexecutor.Options{
+				Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-plugin-sibling-" + tc.name}},
+				Metadata: map[string]any{},
+			}
+			if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+				t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+			}
+			exec.mu.Lock()
+			boundID := exec.lastAuthID
+			exec.mu.Unlock()
+			siblingID := authB.ID
+			if boundID == authB.ID {
+				siblingID = authA.ID
+			}
+
+			tc.setup(t, manager, boundID)
+			manager.mu.Lock()
+			sibling := manager.auths[siblingID]
+			sibling.Metadata["access_token"] = "expired-access"
+			sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+			siblingSnapshot := sibling.Clone()
+			manager.mu.Unlock()
+			if manager.scheduler != nil {
+				manager.scheduler.upsertAuth(siblingSnapshot)
+			}
+
+			manager.SetPluginScheduler(&fakePluginScheduler{
+				pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					if len(req.Candidates) == 0 {
+						return pluginapi.SchedulerPickResponse{}, false, nil
+					}
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+				},
+			})
+
+			exec.mu.Lock()
+			beforeRefresh := exec.refreshes
+			exec.mu.Unlock()
+			if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+				t.Fatalf("Execute() error = %v, want plugin recovery of the expired sibling", errExec)
+			}
+			exec.mu.Lock()
+			refreshes := exec.refreshes - beforeRefresh
+			served := exec.lastAuthID
+			exec.mu.Unlock()
+			if refreshes == 0 {
+				t.Fatal("refresh calls = 0, want recovery of the expired sibling")
+			}
+			if served != siblingID {
+				t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+			}
+		})
+	}
+}
+
+func TestClaudeStatusAwarePluginSchedulerRecoversExpiredSibling_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-status-plugin-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-status-plugin-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-status-plugin"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+	manager.mu.Lock()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	siblingSnapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(siblingSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			for _, candidate := range req.Candidates {
+				if candidate.Status != string(StatusActive) {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want status-aware plugin recovery of the expired sibling", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes == 0 {
+		t.Fatal("refresh calls = 0, want recovery of the expired sibling")
+	}
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudeRejectingPluginSchedulerDoesNotRefreshBeforeReject_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-reject-plugin-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-reject-plugin-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-reject-plugin"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+	manager.mu.Lock()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	siblingSnapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(siblingSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:                 true,
+				Reject:                  true,
+				RejectCode:              "usage_limit_reached",
+				RejectReason:            "Plan quota exhausted",
+				RejectHTTPStatus:        http.StatusTooManyRequests,
+				RejectRetryAfterSeconds: 3600,
+			}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts)
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want scheduler rejection")
+	}
+	if !IsExplicitSchedulerRejection(errExec) {
+		t.Fatalf("Execute() error = %v, want explicit scheduler rejection", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 before propagating the scheduler rejection", refreshes)
+	}
+}
+
+func TestClaudeStatusAwarePluginSchedulerRecoversRefreshFailedSibling_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-status-refresh-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-status-refresh-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-status-refresh"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+	manager.mu.Lock()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	sibling.Status = StatusError
+	sibling.Unavailable = true
+	sibling.StatusMessage = "token expired"
+	sibling.refreshFailureRetryAfter = time.Now().Add(-time.Second)
+	siblingSnapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(siblingSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			for _, candidate := range req.Candidates {
+				if candidate.Status != string(StatusActive) {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want status-aware plugin recovery of the refresh-failed sibling", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes == 0 {
+		t.Fatal("refresh calls = 0, want recovery of the refresh-failed sibling")
+	}
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudePluginSchedulerProbeOmitsUnrefreshableExpiredAuth_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-omit-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-omit-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-omit"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	delete(bound.Metadata, "refresh_token")
+	boundSnapshot := bound.Clone()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	siblingSnapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(boundSnapshot)
+		manager.scheduler.upsertAuth(siblingSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) != 1 || req.Candidates[0].ID != siblingID {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: siblingID}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery of the refreshable sibling", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes == 0 {
+		t.Fatal("refresh calls = 0, want recovery of the refreshable sibling")
+	}
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudePluginSchedulerProbeMatchesPostRefreshPick_Issue9274(t *testing.T) {
+	handleExactSet := func(wantIDs ...string) *fakePluginScheduler {
+		want := make(map[string]struct{}, len(wantIDs))
+		for _, id := range wantIDs {
+			want[id] = struct{}{}
+		}
+		return &fakePluginScheduler{
+			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				if len(req.Candidates) != len(want) {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+				for _, candidate := range req.Candidates {
+					if _, ok := want[candidate.ID]; !ok {
+						return pluginapi.SchedulerPickResponse{}, false, nil
+					}
+				}
+				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+			},
+		}
+	}
+
+	t.Run("pin", func(t *testing.T) {
+		ctx := context.Background()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			RebindOn: SessionAffinityRebindOnNever,
+		})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		exec := &issue9274Executor{}
+		manager.RegisterExecutor(exec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-pin-a",
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-pin-b",
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			t.Fatal(errB)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+		})
+
+		opts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-pin"}},
+			Metadata: map[string]any{},
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+			t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+		}
+
+		manager.mu.Lock()
+		for _, id := range []string{authA.ID, authB.ID} {
+			current := manager.auths[id]
+			current.Metadata["access_token"] = "expired-access"
+			current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+			snapshot := current.Clone()
+			if manager.scheduler != nil {
+				manager.scheduler.upsertAuth(snapshot)
+			}
+		}
+		manager.mu.Unlock()
+
+		manager.SetPluginScheduler(handleExactSet(authB.ID))
+		pinOpts := cliproxyexecutor.Options{
+			Headers: http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-pin"}},
+			Metadata: map[string]any{
+				cliproxyexecutor.PinnedAuthMetadataKey: authB.ID,
+			},
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, pinOpts); errExec != nil {
+			t.Fatalf("pinned Execute() error = %v, want plugin recovery of the pinned credential", errExec)
+		}
+		exec.mu.Lock()
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		if served != authB.ID {
+			t.Fatalf("served credential = %s, want pinned %s", served, authB.ID)
+		}
+	})
+
+	t.Run("zero weight", func(t *testing.T) {
+		ctx := context.Background()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &WeightedRoundRobinSelector{},
+			RebindOn: SessionAffinityRebindOnNever,
+		})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		exec := &issue9274Executor{}
+		manager.RegisterExecutor(exec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-weight-a",
+			Provider: "claude",
+			Status:   StatusActive,
+			Attributes: map[string]string{
+				AttributeWeight: "1",
+			},
+			Metadata: map[string]any{
+				"access_token":  "valid-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-weight-b",
+			Provider: "claude",
+			Status:   StatusActive,
+			Attributes: map[string]string{
+				AttributeWeight: "1",
+			},
+			Metadata: map[string]any{
+				"access_token":  "valid-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			t.Fatal(errB)
+		}
+		authC, errC := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-weight-c",
+			Provider: "claude",
+			Status:   StatusActive,
+			Attributes: map[string]string{
+				AttributeWeight: "0",
+			},
+			Metadata: map[string]any{
+				"access_token":  "valid-access-c",
+				"refresh_token": "claude-refresh-c",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+			},
+		})
+		if errC != nil {
+			t.Fatal(errC)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authC.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			reg.UnregisterClient(authC.ID)
+		})
+
+		opts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-weight"}},
+			Metadata: map[string]any{},
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+			t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+		}
+		exec.mu.Lock()
+		boundID := exec.lastAuthID
+		exec.mu.Unlock()
+		if boundID == authC.ID {
+			t.Fatal("zero-weight credential should not receive the initial bind")
+		}
+		siblingID := authB.ID
+		if boundID == authB.ID {
+			siblingID = authA.ID
+		}
+
+		manager.mu.Lock()
+		bound := manager.auths[boundID]
+		bound.Metadata["access_token"] = "expired-access"
+		bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		delete(bound.Metadata, "refresh_token")
+		boundSnapshot := bound.Clone()
+		sibling := manager.auths[siblingID]
+		sibling.Metadata["access_token"] = "expired-access"
+		sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		siblingSnapshot := sibling.Clone()
+		zero := manager.auths[authC.ID]
+		zero.Metadata["access_token"] = "expired-access"
+		zero.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		zeroSnapshot := zero.Clone()
+		manager.mu.Unlock()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(boundSnapshot)
+			manager.scheduler.upsertAuth(siblingSnapshot)
+			manager.scheduler.upsertAuth(zeroSnapshot)
+		}
+
+		manager.SetPluginScheduler(handleExactSet(siblingID))
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+			t.Fatalf("Execute() error = %v, want plugin recovery of the positive-weight sibling", errExec)
+		}
+		exec.mu.Lock()
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		if served != siblingID {
+			t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+		}
+	})
+
+	t.Run("mixed providers", func(t *testing.T) {
+		ctx := context.Background()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			RebindOn: SessionAffinityRebindOnNever,
+		})
+		t.Cleanup(selector.Stop)
+		manager := NewManager(nil, selector, nil)
+		claudeExec := &issue9274Executor{}
+		codexExec := &issue9274CodexExecutor{}
+		manager.RegisterExecutor(claudeExec)
+		manager.RegisterExecutor(codexExec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-mixed-a",
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       "claude-standby-probe-mixed-b",
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			t.Fatal(errB)
+		}
+		codexAuth, errCodex := manager.Register(ctx, &Auth{
+			ID:       "codex-standby-probe-mixed",
+			Provider: "codex",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "expired-codex",
+				"refresh_token": "codex-refresh",
+				"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			},
+		})
+		if errCodex != nil {
+			t.Fatal(errCodex)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "shared-alias-9274-probe"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "shared-alias-9274-probe"}})
+		reg.RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "shared-alias-9274-probe"}})
+		t.Cleanup(func() {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			reg.UnregisterClient(codexAuth.ID)
+		})
+
+		opts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-mixed"}},
+			Metadata: map[string]any{},
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "shared-alias-9274-probe"}, opts); errExec != nil {
+			t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+		}
+		claudeExec.mu.Lock()
+		boundID := claudeExec.lastAuthID
+		claudeExec.mu.Unlock()
+		siblingID := authB.ID
+		if boundID == authB.ID {
+			siblingID = authA.ID
+		}
+
+		manager.mu.Lock()
+		bound := manager.auths[boundID]
+		bound.Metadata["access_token"] = "expired-access"
+		bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		delete(bound.Metadata, "refresh_token")
+		boundSnapshot := bound.Clone()
+		sibling := manager.auths[siblingID]
+		sibling.Metadata["access_token"] = "expired-access"
+		sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		siblingSnapshot := sibling.Clone()
+		manager.mu.Unlock()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(boundSnapshot)
+			manager.scheduler.upsertAuth(siblingSnapshot)
+		}
+
+		manager.SetPluginScheduler(handleExactSet(siblingID))
+		if _, errExec := manager.Execute(ctx, []string{"claude", "codex"}, cliproxyexecutor.Request{Model: "shared-alias-9274-probe"}, opts); errExec != nil {
+			t.Fatalf("Execute() error = %v, want plugin recovery of the Claude sibling", errExec)
+		}
+		claudeExec.mu.Lock()
+		served := claudeExec.lastAuthID
+		claudeExec.mu.Unlock()
+		if served != siblingID {
+			t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+		}
+	})
+}
+
+func TestClaudeNeverRebindPluginRecoveryUsesSingleSchedulerPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-never-single-pick",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-never-single-pick"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	current.Metadata["access_token"] = "expired-access"
+	current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want recovery of the expired bound credential", errExec)
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 successful selection after refresh", scheduler.calls)
+	}
+}
+
+func TestClaudePluginSchedulerProbeExcludesTriedAuth_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-tried-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-tried-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-tried"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{authA.ID, authB.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-access"
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		snapshot := current.Clone()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(snapshot)
+		}
+	}
+	manager.mu.Unlock()
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) != 1 || req.Candidates[0].ID != siblingID {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: siblingID}, true, nil
+		},
+	})
+
+	tried := map[string]struct{}{boundID: {}}
+	auth, _, _, errPick := manager.pickNextMixedWithLazyDiscovery(ctx, []string{"claude"}, "claude-opus-5-5", opts, tried)
+	if errPick != nil {
+		t.Fatalf("pickNextMixedWithLazyDiscovery() error = %v, want recovery of the untried sibling", errPick)
+	}
+	if auth == nil || auth.ID != siblingID {
+		t.Fatalf("picked credential = %v, want sibling %s", auth, siblingID)
+	}
+}
+
+func TestClaudePluginSchedulerProbeRequiresSelectionID_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-selection-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-selection-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-probe-selection"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authB.ID
+	if boundID == authB.ID {
+		siblingID = authA.ID
+	}
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	delete(bound.Metadata, "refresh_token")
+	boundSnapshot := bound.Clone()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	siblingSnapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(boundSnapshot)
+		manager.scheduler.upsertAuth(siblingSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			raw, _ := req.Options.Metadata[cliproxyexecutor.SelectionIDMetadataKey].(string)
+			if strings.TrimSpace(raw) == "" || len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: siblingID}, true, nil
+		},
+	})
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery that received a selection ID", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudeNeverRebindDelegateBuiltinUsesSingleSchedulerPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-never-delegate-pick",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-never-delegate-pick"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	current.Metadata["access_token"] = "expired-access"
+	current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want builtin recovery of the expired bound credential", errExec)
+	}
+	if scheduler.calls < 1 {
+		t.Fatalf("scheduler picks = %d, want builtin delegation after refresh", scheduler.calls)
+	}
+}
+
+func TestClaudeNeverRebindDelegateBuiltinHonorsExcludeCandidates_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-delegate-exclude-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-delegate-exclude-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-delegate-exclude"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{authA.ID, authB.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-access"
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		snapshot := current.Clone()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(snapshot)
+		}
+	}
+	manager.mu.Unlock()
+
+	excludedID := authA.ID
+	wantID := authB.ID
+	if authB.ID < authA.ID {
+		excludedID = authB.ID
+		wantID = authA.ID
+	}
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinFillFirst,
+				ExcludeCandidates: []string{excludedID},
+			}, true, nil
+		},
+	})
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want builtin recovery that honors ExcludeCandidates", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if served != wantID {
+		t.Fatalf("served credential = %s, want %s after excluding %s", served, wantID, excludedID)
+	}
+}
+
+func TestClaudeUnhandledHandledFlagDoesNotBlockBoundRecovery_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-unhandled-flag-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-unhandled-flag-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-unhandled-flag"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := bound.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: "missing-auth"}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want bound recovery after an unusable plugin response", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the expired bound credential", refreshes)
+	}
+	if served != boundID {
+		t.Fatalf("served credential = %s, want bound %s", served, boundID)
+	}
+}
+
+func TestClaudeNeverRebindDelegateBuiltinFillFirstUsesFullPostRefreshPool_Issue9274(t *testing.T) {
+	for attempt := 0; attempt < 40; attempt++ {
+		ctx := context.Background()
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &FillFirstSelector{},
+			RebindOn: SessionAffinityRebindOnNever,
+		})
+		manager := NewManager(nil, selector, nil)
+		exec := &issue9274Executor{}
+		manager.RegisterExecutor(exec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-delegate-fill-pool-a-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			selector.Stop()
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-delegate-fill-pool-b-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "valid-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			selector.Stop()
+			t.Fatal(errB)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+
+		opts := cliproxyexecutor.Options{
+			Headers:  http.Header{"X-Claude-Code-Session-Id": {fmt.Sprintf("sess-9274-delegate-fill-pool-%d", attempt)}},
+			Metadata: map[string]any{},
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			selector.Stop()
+			t.Fatalf("attempt %d: initial Execute() error = %v, want session bind", attempt, errExec)
+		}
+
+		manager.mu.Lock()
+		for _, id := range []string{authA.ID, authB.ID} {
+			current := manager.auths[id]
+			current.Metadata["access_token"] = "expired-access"
+			current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+			snapshot := current.Clone()
+			if manager.scheduler != nil {
+				manager.scheduler.upsertAuth(snapshot)
+			}
+		}
+		manager.mu.Unlock()
+
+		manager.SetPluginScheduler(&fakePluginScheduler{
+			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				if len(req.Candidates) == 0 {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+				return pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst}, true, nil
+			},
+		})
+
+		wantID := authA.ID
+		if authB.ID < authA.ID {
+			wantID = authB.ID
+		}
+		exec.mu.Lock()
+		beforeRefresh := exec.refreshes
+		exec.mu.Unlock()
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			selector.Stop()
+			t.Fatalf("attempt %d: Execute() error = %v, want FillFirst recovery from the full post-refresh pool", attempt, errExec)
+		}
+		exec.mu.Lock()
+		refreshes := exec.refreshes - beforeRefresh
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		refreshedA, okA := manager.GetByID(authA.ID)
+		refreshedB, okB := manager.GetByID(authB.ID)
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+		selector.Stop()
+		if refreshes != 2 {
+			t.Fatalf("attempt %d: refresh calls = %d, want 2 so FillFirst can see the full post-refresh pool", attempt, refreshes)
+		}
+		if !okA || refreshedA == nil || !refreshedA.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after builtin recovery", attempt, authA.ID)
+		}
+		if !okB || refreshedB == nil || !refreshedB.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after builtin recovery", attempt, authB.ID)
+		}
+		if served != wantID {
+			t.Fatalf("attempt %d: served credential = %s, want FillFirst winner %s", attempt, served, wantID)
+		}
+	}
+}
+
+func TestClaudeFillFirstRequestRefreshUsesFullPostRefreshPool_Issue9274(t *testing.T) {
+	for attempt := 0; attempt < 40; attempt++ {
+		ctx := context.Background()
+		manager := NewManager(nil, &FillFirstSelector{}, nil)
+		exec := &issue9274Executor{}
+		manager.RegisterExecutor(exec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-fill-pool-a-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "expired-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-fill-pool-b-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "expired-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			t.Fatal(errB)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+
+		wantID := authA.ID
+		if authB.ID < authA.ID {
+			wantID = authB.ID
+		}
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			t.Fatalf("attempt %d: Execute() error = %v, want FillFirst recovery from the full post-refresh pool", attempt, errExec)
+		}
+		exec.mu.Lock()
+		refreshes := exec.refreshes
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		refreshedA, okA := manager.GetByID(authA.ID)
+		refreshedB, okB := manager.GetByID(authB.ID)
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+		if refreshes != 2 {
+			t.Fatalf("attempt %d: refresh calls = %d, want 2 so FillFirst can see the full post-refresh pool", attempt, refreshes)
+		}
+		if !okA || refreshedA == nil || !refreshedA.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after FillFirst recovery", attempt, authA.ID)
+		}
+		if !okB || refreshedB == nil || !refreshedB.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after FillFirst recovery", attempt, authB.ID)
+		}
+		if served != wantID {
+			t.Fatalf("attempt %d: served credential = %s, want FillFirst winner %s", attempt, served, wantID)
+		}
+	}
+}
+
+func TestClaudePluginPreferenceRequestRefreshUsesFullPostRefreshPool_Issue9274(t *testing.T) {
+	for attempt := 0; attempt < 20; attempt++ {
+		ctx := context.Background()
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		exec := &issue9274Executor{}
+		manager.RegisterExecutor(exec)
+
+		authA, errA := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-plugin-pref-a-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "expired-access-a",
+				"refresh_token": "claude-refresh-a",
+				"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errA != nil {
+			t.Fatal(errA)
+		}
+		authB, errB := manager.Register(ctx, &Auth{
+			ID:       fmt.Sprintf("claude-standby-plugin-pref-b-%d", attempt),
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "expired-access-b",
+				"refresh_token": "claude-refresh-b",
+				"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+				"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			},
+		})
+		if errB != nil {
+			t.Fatal(errB)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+
+		preferID := authA.ID
+		if authB.ID > authA.ID {
+			preferID = authB.ID
+		}
+		manager.SetPluginScheduler(&fakePluginScheduler{
+			pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+				for _, candidate := range req.Candidates {
+					if candidate.ID == preferID {
+						return pluginapi.SchedulerPickResponse{Handled: true, AuthID: preferID}, true, nil
+					}
+				}
+				if len(req.Candidates) == 0 {
+					return pluginapi.SchedulerPickResponse{}, false, nil
+				}
+				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+			},
+		})
+
+		if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+			reg.UnregisterClient(authA.ID)
+			reg.UnregisterClient(authB.ID)
+			t.Fatalf("attempt %d: Execute() error = %v, want plugin recovery from the full post-refresh pool", attempt, errExec)
+		}
+		exec.mu.Lock()
+		refreshes := exec.refreshes
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		refreshedA, okA := manager.GetByID(authA.ID)
+		refreshedB, okB := manager.GetByID(authB.ID)
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+		if refreshes != 2 {
+			t.Fatalf("attempt %d: refresh calls = %d, want 2 so the plugin can see the full post-refresh pool", attempt, refreshes)
+		}
+		if !okA || refreshedA == nil || !refreshedA.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after plugin recovery", attempt, authA.ID)
+		}
+		if !okB || refreshedB == nil || !refreshedB.HasValidAccessToken(time.Now()) {
+			t.Fatalf("attempt %d: credential %s stayed expired after plugin recovery", attempt, authB.ID)
+		}
+		if served != preferID {
+			t.Fatalf("attempt %d: served credential = %s, want plugin preference %s", attempt, served, preferID)
+		}
 	}
 }
