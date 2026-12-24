@@ -2081,7 +2081,11 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
 		checkModel = resolved
 	}
-	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, checkModel, time.Now(), true)
+	now := time.Now()
+	if claudeRefreshBackoffActive(current, now) {
+		return false
+	}
+	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, checkModel, now, true)
 	if blocked {
 		return false
 	}
@@ -2250,17 +2254,15 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	if len(ids) == 0 {
 		// Another inbound request may already have renewed the expired token
 		// after this request's first pick failed. Retry selection only when a
-		// currently usable Claude credential is visible, so cooldown failures
-		// do not pick twice.
+		// credential was expired before that pick and a usable Claude credential
+		// is now visible, so cooldown or selector refusals do not pick twice.
 		selectable := m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)
-		if selectable && claudePickFailureMayRetryAfterRefresh(pickErr) {
-			if skipPick && expiredBeforePick {
+		if selectable && expiredBeforePick && claudePickFailureMayRetryAfterRefresh(pickErr) {
+			if skipPick {
 				return nil, nil, "", false, true, nil
 			}
-			if !skipPick {
-				if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
-					return auth, executor, provider, picked, true, errPick
-				}
+			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
+				return auth, executor, provider, picked, true, errPick
 			}
 		}
 		return nil, nil, "", false, false, nil
