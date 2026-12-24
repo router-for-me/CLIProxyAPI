@@ -1383,11 +1383,7 @@ func buildForwardedSystemBlock(text string, block forwardedClaudeSystemPromptBlo
 }
 
 func isValidClaudeCacheControl(cc ojson.Result) bool {
-	if !cc.Exists() || cc.Type == ojson.Null || !cc.IsObject() {
-		return false
-	}
-	typ := cc.Get("type")
-	return typ.Type == ojson.String && typ.String() == "ephemeral"
+	return helps.IsValidClaudeCacheControl(cc)
 }
 
 func collectForwardedClaudeSystemPromptBlocksWithCache(system ojson.Result) []forwardedClaudeSystemPromptBlock {
