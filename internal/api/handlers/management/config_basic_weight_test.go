@@ -10,3 +10,9 @@ func TestNormalizeRoutingStrategyWeightedRoundRobin(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeRoutingStrategyLeavesResetFirstToV8Config(t *testing.T) {
+	if got, ok := normalizeRoutingStrategy("reset-first"); ok || got != "" {
+		t.Fatalf("normalizeRoutingStrategy(reset-first) = %q, %v; want empty, false", got, ok)
+	}
+}

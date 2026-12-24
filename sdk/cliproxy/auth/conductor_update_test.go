@@ -19,7 +19,7 @@ func TestManager_UpdatePreservesQuotaSnapshotForSameAccount(t *testing.T) {
 	observed := time.Now().UTC()
 	buckets := []pluginapi.QuotaBucket{{Window: "daily", ResetTime: observed.Add(time.Hour).Format(time.RFC3339)}}
 	if _, errRegister := m.Register(context.Background(), &Auth{
-		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_id": "same", "base_url": "https://example.test"},
+		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_uuid": "same", "organization_uuid": "org", "base_url": "https://example.test"},
 		QuotaBuckets: buckets, QuotaSnapshotAt: observed,
 	}); errRegister != nil {
 		t.Fatalf("register auth: %v", errRegister)
@@ -30,7 +30,7 @@ func TestManager_UpdatePreservesQuotaSnapshotForSameAccount(t *testing.T) {
 		t.Fatalf("write auth snapshot: %v", errWrite)
 	}
 	updated, errUpdate := m.Update(context.Background(), &Auth{
-		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_id": "same", "base_url": "https://example.test"},
+		ID: "quota-auth", Provider: "claude", Metadata: map[string]any{"account_uuid": "same", "organization_uuid": "org", "base_url": "https://example.test"},
 		fileSnapshotPath: snapshotPath, fileSnapshotDigest: canonicalAuthFileDigest(snapshotData),
 	})
 	if errUpdate != nil {
@@ -38,6 +38,26 @@ func TestManager_UpdatePreservesQuotaSnapshotForSameAccount(t *testing.T) {
 	}
 	if !updated.QuotaSnapshotAt.Equal(observed) || len(updated.QuotaBuckets) != 1 || updated.QuotaBuckets[0].Window != "daily" {
 		t.Fatalf("updated quota snapshot = (%v, %+v), want original observation and bucket", updated.QuotaSnapshotAt, updated.QuotaBuckets)
+	}
+}
+
+func TestQuotaSnapshotIdentityRequiresClaudeAccountAndOrganization(t *testing.T) {
+	base := &Auth{Provider: "claude", Metadata: map[string]any{
+		"account_uuid": "account-a", "organization_uuid": "organization-a",
+	}}
+	if !quotaSnapshotIdentityMatches(base, base.Clone()) {
+		t.Fatal("matching Claude account and organization identity should preserve snapshots")
+	}
+	missing := &Auth{Provider: "claude", Metadata: map[string]any{
+		"account_id": "same", "base_url": "",
+	}}
+	if quotaSnapshotIdentityMatches(missing, missing.Clone()) {
+		t.Fatal("missing Claude native identity must not preserve snapshots")
+	}
+	changed := base.Clone()
+	changed.Metadata["organization_uuid"] = "organization-b"
+	if quotaSnapshotIdentityMatches(base, changed) {
+		t.Fatal("changed Claude organization must not preserve snapshots")
 	}
 }
 

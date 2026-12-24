@@ -102,6 +102,13 @@ func TestResetFirstSelectorIsBuiltInAndPrevalidatesAliasCandidates(t *testing.T)
 	}
 }
 
+func TestResetFirstSelectorDisablesSchedulerFastPath(t *testing.T) {
+	manager := NewManager(nil, &ResetFirstSelector{}, nil)
+	if manager.useSchedulerFastPath() {
+		t.Fatal("reset-first must use selector-based routing instead of scheduler fast path")
+	}
+}
+
 func TestWeightedRoundRobinSelectorPick_DistributesAndSkipsNonPositiveWeights(t *testing.T) {
 	t.Parallel()
 

@@ -597,7 +597,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
-	if isFileSnapshot && auth.Provider == existing.Provider && authMetadataString(auth, "account_id") == authMetadataString(existing, "account_id") && authMetadataString(auth, "base_url") == authMetadataString(existing, "base_url") {
+	if isFileSnapshot && quotaSnapshotIdentityMatches(existing, auth) {
 		auth.QuotaBuckets = existing.Clone().QuotaBuckets
 		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
 	}
@@ -1021,6 +1021,26 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
 	}
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
+}
+
+func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
+		return false
+	}
+	if authMetadataString(existing, "base_url") != authMetadataString(updated, "base_url") {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(existing.Provider))
+	if provider == "claude" || provider == "anthropic" {
+		existingAccount := authMetadataString(existing, "account_uuid")
+		updatedAccount := authMetadataString(updated, "account_uuid")
+		existingOrg := authMetadataString(existing, "organization_uuid")
+		updatedOrg := authMetadataString(updated, "organization_uuid")
+		return existingAccount != "" && existingAccount == updatedAccount && existingOrg != "" && existingOrg == updatedOrg
+	}
+	existingAccount := authMetadataString(existing, "account_id")
+	updatedAccount := authMetadataString(updated, "account_id")
+	return existingAccount != "" && existingAccount == updatedAccount
 }
 
 // reconcileReenabledAuthState reconciles availability and status when a
