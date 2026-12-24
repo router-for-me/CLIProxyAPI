@@ -322,11 +322,18 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		}
 		return f.repairErrorPayload(payload)
 	}
+	// The payload type wins over a differing stream event name so that a
+	// terminal event name cannot turn a non-terminal payload into a terminal one.
+	// An error stream event, or a terminal stream event paired with a terminal
+	// payload type, still wins, preserving existing terminal handling.
 	eventType := payloadType
-	if responsesSSETerminalEvent(streamEvent) {
+	if eventType == "" || responsesSSEErrorEvent(streamEvent) ||
+		(responsesSSETerminalEvent(streamEvent) && responsesSSETerminalEvent(payloadType)) {
 		eventType = streamEvent
-	} else if eventType == "" {
-		eventType = streamEvent
+	}
+	if responsesSSETerminalEvent(streamEvent) && payloadType != "" && payloadType != streamEvent &&
+		!responsesSSETerminalEvent(payloadType) && !responsesSSEErrorEvent(payloadType) {
+		frame = responsesSSEFrameWithEventName(frame, payloadType)
 	}
 	if eventType != "" {
 		f.lastEvent = sanitizeResponsesStreamEventName(eventType)
@@ -341,7 +348,7 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	switch eventType {
 	case "response.output_item.done":
 		f.recordOutputItem(payload)
-	case "response.completed":
+	case "response.completed", "response.done":
 		repaired := f.repairCompletedPayload(payload)
 		if !bytes.Equal(repaired, payload) {
 			return responsesSSEFrameWithData(frame, repaired)
@@ -644,6 +651,28 @@ func responsesSSEConsumeBreaks(syntheticBreaks []int, consumed int) []int {
 	return remaining
 }
 
+// responsesSSEFrameWithEventName replaces the name on every event line in place.
+// The frame is returned unchanged unless the name is a safe single-line token.
+func responsesSSEFrameWithEventName(frame []byte, name string) []byte {
+	name = sanitizeResponsesStreamEventName(name)
+	if name == "" {
+		return frame
+	}
+	for _, r := range name {
+		isSafe := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !isSafe {
+			return frame
+		}
+	}
+	lines := bytes.Split(frame, []byte("\n"))
+	for i, line := range lines {
+		if bytes.HasPrefix(bytes.TrimSpace(bytes.TrimRight(line, "\r")), []byte("event:")) {
+			lines[i] = []byte("event: " + name)
+		}
+	}
+	return bytes.Join(lines, []byte("\n"))
+}
+
 func responsesSSEFrameWithData(frame, payload []byte) []byte {
 	var out bytes.Buffer
 	for _, line := range bytes.Split(frame, []byte("\n")) {
@@ -688,6 +717,10 @@ func (f *responsesSSEFramer) recordOutputItem(payload []byte) {
 }
 
 func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
+	// Never graft output onto a typed payload that is not a completed/failed response.
+	if payloadType := ojson.GetBytesNoCopy(payload, "type").String(); payloadType != "" && !responsesSSETerminalEvent(payloadType) {
+		return payload
+	}
 	if len(f.outputOrder) == 0 && len(f.unindexedOutputItems) == 0 {
 		return payload
 	}
