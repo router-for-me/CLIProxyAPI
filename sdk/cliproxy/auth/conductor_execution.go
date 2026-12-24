@@ -2041,7 +2041,7 @@ func (m *Manager) claudeRequestRefreshNeedsFullPool() bool {
 	}
 }
 
-func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
+func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
 	if m == nil {
 		return false
 	}
@@ -2057,6 +2057,9 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	}
 	boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
 	if !bound {
+		return false
+	}
+	if _, skipped := tried[boundID]; skipped {
 		return false
 	}
 	current, ok := m.GetByID(boundID)
@@ -2249,7 +2252,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		return nil, nil, "", false, false, nil
 	}
 
-	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts)
+	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried)
 	poolChanged := false
 	activePriority := 0
 	haveActivePriority := false
