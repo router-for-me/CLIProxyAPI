@@ -237,13 +237,17 @@ func shouldUpgradeClaudeDeviceProfile(candidate, current ClaudeDeviceProfile) bo
 	return candidate.version.Compare(current.version) > 0
 }
 
-// plausibleClaudeCLIVersion treats the baseline as a floor for patch releases.
-// Claude Code auto-updates in the background; allow newer patch versions in the
-// same major/minor line to preserve native passthrough and prompt caching.
+// plausibleClaudeCLIVersion accepts compatible patches in the same release line.
+// Starting with the 2.1.351 baseline, 2.1.x keeps native support for 2.1.321+
+// even as the configured User-Agent advances.
 func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion) bool {
+	floor := baseline.patch
+	if baseline.major == 2 && baseline.minor == 1 && baseline.patch >= 351 {
+		floor = 321
+	}
 	return candidate.major == baseline.major &&
 		candidate.minor == baseline.minor &&
-		candidate.patch >= baseline.patch
+		candidate.patch >= floor
 }
 
 func parseClaudeSemver(raw string) (claudeCLIVersion, bool) {
@@ -308,16 +312,11 @@ func plausibleClaudeDeviceProfileBaseline(candidate, baseline ClaudeDeviceProfil
 	if candidate.UserAgent == "" || !candidate.hasVersion || baseline.UserAgent == "" || !baseline.hasVersion {
 		return false
 	}
-	floor := baseline.version
 	entrypoint, _ := parseClaudeCodeUserAgentDetails(candidate.UserAgent)
 	if entrypoint != "cli" && !meetsClaudeDeviceProfileBaseline(candidate, baseline) {
 		return false
 	}
-	if floor == (claudeCLIVersion{major: 2, minor: 1, patch: 354}) ||
-		floor == (claudeCLIVersion{major: 2, minor: 1, patch: 351}) {
-		floor.patch = 321
-	}
-	return plausibleClaudeCLIVersion(candidate.version, floor) &&
+	return plausibleClaudeCLIVersion(candidate.version, baseline.version) &&
 		candidate.PackageVersion == baseline.PackageVersion &&
 		candidate.RuntimeVersion == baseline.RuntimeVersion
 }
