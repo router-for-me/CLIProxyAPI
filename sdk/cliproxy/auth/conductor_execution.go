@@ -1915,7 +1915,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		}
 		providers = filtered
 	}
-	m.refreshBoundExpiredClaudeAuthForRequest(ctx, providers, routeModel, pickOpts, false)
+	m.refreshBoundExpiredClaudeAuthForRequest(ctx, providers, routeModel, pickOpts, tried, false)
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick != nil && !isSchedulerRejectError(errPick) && ctx != nil && ctx.Err() == nil {
@@ -1935,7 +1935,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			}
 		}
 		if neverBound && !pluginOwnsPick {
-			if m.hasPluginScheduler() && m.refreshBoundExpiredClaudeAuthForRequest(ctx, providers, routeModel, pickOpts, true) {
+			if m.hasPluginScheduler() && m.refreshBoundExpiredClaudeAuthForRequest(ctx, providers, routeModel, pickOpts, tried, true) {
 				pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
@@ -2089,6 +2089,15 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		}
 		ids = append(ids, auth.ID)
 	}
+	sort.SliceStable(ids, func(i, j int) bool {
+		left, _ := m.GetByID(ids[i])
+		right, _ := m.GetByID(ids[j])
+		leftPriority, rightPriority := authPriority(left), authPriority(right)
+		if leftPriority != rightPriority {
+			return leftPriority > rightPriority
+		}
+		return ids[i] < ids[j]
+	})
 	if len(ids) == 0 {
 		// Another inbound request may already have renewed the expired token
 		// after this request's first pick failed. Retry selection only when a
@@ -2182,7 +2191,7 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	return nil, nil, "", false, nil
 }
 
-func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, allowPluginScheduler bool) bool {
+func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, allowPluginScheduler bool) bool {
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
 		return false
 	}
@@ -2198,6 +2207,9 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 	}
 	boundID, okBound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
 	if !okBound || strings.TrimSpace(boundID) == "" {
+		return false
+	}
+	if _, skipped := tried[boundID]; skipped {
 		return false
 	}
 	if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != boundID {
