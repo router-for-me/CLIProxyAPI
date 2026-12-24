@@ -1638,7 +1638,7 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 	return filtered
 }
 
-func simulateClaudePostRefreshAuth(auth *Auth, now time.Time) *Auth {
+func simulateClaudePostRefreshAuth(auth *Auth, routeModel string, now time.Time) *Auth {
 	if auth == nil {
 		return nil
 	}
@@ -1652,8 +1652,9 @@ func simulateClaudePostRefreshAuth(auth *Auth, now time.Time) *Auth {
 	if !claudeAccessTokenExpired(clone, now) || !authHasRefreshCredential(clone) || claudeRefreshBackoffActive(clone, now) {
 		return clone
 	}
-	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, clone, "", now, true)
-	refreshRecoverable := claudeRefreshUnavailabilityRecoverableForRequest(clone, "", now)
+	checkModel := strings.TrimSpace(routeModel)
+	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, clone, checkModel, now, true)
+	refreshRecoverable := claudeRefreshUnavailabilityRecoverableForRequest(clone, checkModel, now)
 	if blocked && !refreshRecoverable {
 		return clone
 	}
@@ -1720,7 +1721,11 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 		if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || authHasUnchangedRejectedRefreshToken(auth) {
 			continue
 		}
-		candidates = append(candidates, simulateClaudePostRefreshAuth(auth, now))
+		checkModel := routeModel
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+			checkModel = resolved
+		}
+		candidates = append(candidates, simulateClaudePostRefreshAuth(auth, checkModel, now))
 	}
 	m.mu.RUnlock()
 	if len(candidates) == 0 {
