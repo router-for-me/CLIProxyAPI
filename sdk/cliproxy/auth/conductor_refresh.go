@@ -1923,6 +1923,25 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 
 type forceRefreshContextKey struct{}
 type bulkForceRefreshContextKey struct{}
+type expiredAccessTokenRefreshKey struct{}
+
+// withExpiredAccessTokenRefresh marks a request-path renewal of a naturally
+// expired access token. The old token is still passed so concurrent waiters can
+// share one refresh, but it is not recorded as an upstream 401 rejection.
+func withExpiredAccessTokenRefresh(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expiredAccessTokenRefreshKey{}, true)
+}
+
+func isExpiredAccessTokenRefreshContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, ok := ctx.Value(expiredAccessTokenRefreshKey{}).(bool)
+	return ok && v
+}
 
 var errBulkRefreshAntigravityPaused = errors.New("antigravity: bulk refresh skipped for a suspended or rejected credential")
 
@@ -2101,7 +2120,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if id == "" {
 		return nil, errors.New("auth id is empty")
 	}
-	if credentialVersion == 0 && failedAccessToken != "" {
+	if credentialVersion == 0 && failedAccessToken != "" && !isExpiredAccessTokenRefreshContext(ctx) {
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 
@@ -2160,7 +2179,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && auth.CredentialVersion != credentialVersion {
 		return nil, errVerifyCredentialSuperseded
 	}
-	if credentialVersion != 0 && failedAccessToken != "" {
+	if credentialVersion != 0 && failedAccessToken != "" && !isExpiredAccessTokenRefreshContext(ctx) {
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
@@ -2441,6 +2460,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	updated.LastRefreshedAt = now
 	updated.NextRefreshAfter = time.Time{}
+	updated.refreshFailureRetryAfter = time.Time{}
 	applyPreservedRenewalState(base, updated, updateModeRefresh, now)
 	if authHasUnchangedRejectedRefreshToken(updated) {
 		if exp, okExp := updated.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {
@@ -2651,8 +2671,12 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			delete(m.deferredRefreshLog, id)
 		}
 		generation := current.Generation
+		rejectedAccessToken := failedAccessToken
+		if isExpiredAccessTokenRefreshContext(ctx) {
+			rejectedAccessToken = ""
+		}
 		decision = ApplyCredentialRefreshFailure(current, err, now, RefreshFailureOptions{
-			RejectedAccessToken: failedAccessToken, Force: forceRefresh, SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
+			RejectedAccessToken: rejectedAccessToken, Force: forceRefresh, SkipAntigravityTOS: m.skipAntigravityTOSRefresh(),
 		})
 		if decision.notify {
 			m.notifyAuthChangeLocked(id)
@@ -2954,11 +2978,13 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 		} else if invalidGrant {
 			current.RefreshFailures++
 			current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
+			current.refreshFailureRetryAfter = current.NextRefreshAfter
 			current.StatusMessage = "invalid grant (retrying)"
 			decision.Reschedule = true
 		} else {
 			current.RefreshFailures = 0
 			current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+			current.refreshFailureRetryAfter = current.NextRefreshAfter
 			current.StatusMessage = "token expired"
 			decision.Reschedule = true
 		}
@@ -3008,8 +3034,12 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 	}
 	if decision.Reschedule && !decision.Terminal && !decision.tosViolation && !decision.accountOnHold {
 		if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
-			if retryAt := now.Add(*retryAfter); retryAt.After(current.NextRefreshAfter) {
+			retryAt := now.Add(*retryAfter)
+			if retryAt.After(current.NextRefreshAfter) {
 				current.NextRefreshAfter = retryAt
+			}
+			if !current.refreshFailureRetryAfter.IsZero() && retryAt.After(current.refreshFailureRetryAfter) {
+				current.refreshFailureRetryAfter = retryAt
 			}
 		}
 	}

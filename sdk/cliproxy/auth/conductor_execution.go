@@ -1917,8 +1917,8 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	if errPick != nil && !isSchedulerRejectError(errPick) && ctx != nil && ctx.Err() == nil {
-		if m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried) {
-			auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		if pickedAuth, pickedExecutor, pickedProvider, picked := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried); picked {
+			auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
 		}
 	}
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
@@ -1937,9 +1937,9 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 // request is the trigger. Renewal waits until expiry; a still-valid token keeps
 // serving, and background refresh stays on the existing standby activity gate.
 // Codex on-demand renewal is out of scope.
-func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, bool) {
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
-		return false
+		return nil, nil, "", false
 	}
 	wantsClaude := false
 	for _, provider := range providers {
@@ -1949,7 +1949,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		}
 	}
 	if !wantsClaude {
-		return false
+		return nil, nil, "", false
 	}
 
 	now := time.Now()
@@ -2000,8 +2000,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
 			checkModel = resolved
 		}
+		if claudeRefreshFailureBackoffActive(auth, now) || claudeInvalidGrantBackoffActive(auth, now) {
+			continue
+		}
 		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, true)
-		if blocked {
+		if blocked && !claudeRefreshUnavailabilityRecoverableForRequest(auth, checkModel, now) {
 			continue
 		}
 		ids = append(ids, auth.ID)
@@ -2018,19 +2021,113 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		}
 		if current.HasValidAccessToken(time.Now()) {
 			refreshed = true
-			if _, _, _, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
-				return true
+			if auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
+				return auth, executor, provider, true
 			}
 			continue
 		}
-		if _, errRefresh := m.refreshAuthForRequest(ctx, id, authAccessToken(current)); errRefresh == nil {
+		if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), id, authAccessToken(current)); errRefresh == nil {
 			refreshed = true
-			if _, _, _, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
-				return true
+			if auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
+				return auth, executor, provider, true
 			}
 		}
 	}
-	return refreshed
+	if refreshed {
+		if auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
+			return auth, executor, provider, true
+		}
+	}
+	return nil, nil, "", false
+}
+
+func claudeRefreshFailureMarked(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	// Only transient expired-token failures are inbound-recoverable. Retryable
+	// invalid_grant and other refresh errors keep their own scheduler backoff.
+	return strings.TrimSpace(auth.StatusMessage) == "token expired"
+}
+
+func claudeAccessTokenExpired(auth *Auth, now time.Time) bool {
+	exp, ok := auth.AccessTokenExpirationTime()
+	return ok && !exp.IsZero() && !exp.After(now)
+}
+
+// claudeRefreshFailureBackoffActive reports whether a previous transient refresh
+// failure is still inside its retry window. The deadline is independent of
+// NextRefreshAfter, which standby deferral and pending auto-refresh jobs rewrite.
+func claudeRefreshFailureBackoffActive(auth *Auth, now time.Time) bool {
+	if auth == nil || !auth.Unavailable || !claudeRefreshFailureMarked(auth) {
+		return false
+	}
+	if !claudeAccessTokenExpired(auth, now) {
+		return false
+	}
+	return !auth.refreshFailureRetryAfter.IsZero() && auth.refreshFailureRetryAfter.After(now)
+}
+
+// claudeInvalidGrantBackoffActive reports whether a retryable Claude invalid_grant
+// is still inside its refresh backoff. ModelStates can make ignore-expiry
+// selection look open, so this check has to run before candidate admission.
+func claudeInvalidGrantBackoffActive(auth *Auth, now time.Time) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	if strings.TrimSpace(auth.StatusMessage) != "invalid grant (retrying)" {
+		return false
+	}
+	return !auth.refreshFailureRetryAfter.IsZero() && auth.refreshFailureRetryAfter.After(now)
+}
+
+// claudeRefreshUnavailabilityRecoverableForRequest reports whether a Claude
+// credential is blocked only because a previous refresh failed after the access
+// token expired. Independent cooldowns, quota, and model restrictions stay blocked.
+func claudeRefreshUnavailabilityRecoverableForRequest(auth *Auth, model string, now time.Time) bool {
+	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	if auth.Disabled || auth.Status == StatusDisabled {
+		return false
+	}
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+		return false
+	}
+	if auth.Quota.Exceeded {
+		return false
+	}
+	if !auth.NextRetryAfter.IsZero() && auth.NextRetryAfter.After(now) {
+		return false
+	}
+	if !auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) {
+		return false
+	}
+	if claudeRefreshFailureBackoffActive(auth, now) || claudeInvalidGrantBackoffActive(auth, now) {
+		return false
+	}
+	if !auth.Unavailable || !claudeAccessTokenExpired(auth, now) {
+		return false
+	}
+	if !claudeRefreshFailureMarked(auth) && strings.TrimSpace(auth.StatusMessage) != "invalid grant (retrying)" {
+		return false
+	}
+	if model != "" && len(auth.ModelStates) > 0 {
+		modelKey := canonicalModelLookupKey(model)
+		for stateModel, state := range auth.ModelStates {
+			if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
+				continue
+			}
+			if state.Status == StatusDisabled {
+				return false
+			}
+			blocked, _, _ := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+			if blocked {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {

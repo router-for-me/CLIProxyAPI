@@ -647,6 +647,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
+				auth.refreshFailureRetryAfter = existing.refreshFailureRetryAfter
 			}
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
@@ -685,6 +686,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			applyPreservedRenewalState(existing, auth, mode, now)
 			if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
 				auth.RefreshFailures = 0
+				auth.refreshFailureRetryAfter = time.Time{}
 				if credChanged && mode != updateModeRefresh && auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
 					if authHasUnchangedRejectedRefreshToken(auth) {
 						if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
@@ -866,6 +868,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				auth.LastRefreshedAt = existing.LastRefreshedAt
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
+				auth.refreshFailureRetryAfter = existing.refreshFailureRetryAfter
 			} else if authHasUnchangedRejectedRefreshToken(auth) {
 				if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
 					auth.NextRefreshAfter = exp

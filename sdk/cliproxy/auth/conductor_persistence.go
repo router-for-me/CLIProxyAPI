@@ -299,6 +299,9 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if target == nil || before == nil || after == nil {
 		return
 	}
+	if !after.refreshFailureRetryAfter.Equal(before.refreshFailureRetryAfter) && (!preserveConcurrent || target.refreshFailureRetryAfter.Equal(before.refreshFailureRetryAfter)) {
+		target.refreshFailureRetryAfter = after.refreshFailureRetryAfter
+	}
 	if !after.forceCooldownUntil.Equal(before.forceCooldownUntil) && (!preserveConcurrent || target.forceCooldownUntil.Equal(before.forceCooldownUntil)) {
 		target.forceCooldownUntil = after.forceCooldownUntil
 	}

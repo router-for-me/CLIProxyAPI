@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type issue9274Executor struct {
@@ -271,4 +274,952 @@ func (e *issue9274BlockingExecutor) refreshCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.refreshes
+}
+
+func TestClaudeTransientRefreshFailureRecoversOnLaterRequest_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-backoff",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:              true,
+		NextRefreshAfter:         time.Now().Add(-time.Second),
+		refreshFailureRetryAfter: time.Now().Add(-time.Second),
+		StatusMessage:            "token expired",
+		RefreshError:             &Error{Message: "temporary oauth failure"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after transient refresh backoff error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery refresh", refreshes)
+	}
+	updated, ok := manager.GetByID(registered.ID)
+	if !ok || updated == nil {
+		t.Fatal("recovered credential missing")
+	}
+	manager.mu.Lock()
+	cleared := manager.auths[registered.ID].refreshFailureRetryAfter
+	manager.mu.Unlock()
+	if !cleared.IsZero() {
+		t.Fatalf("refreshFailureRetryAfter = %s, want cleared after successful refresh", cleared)
+	}
+}
+
+func TestClaudeRefreshFailureRetryAfterExtendsWithRetryAfter_Issue9274(t *testing.T) {
+	now := time.Now()
+	auth := &Auth{
+		ID:       "claude-retry-after",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       now.Add(-time.Minute).Format(time.RFC3339),
+		},
+	}
+	ApplyCredentialRefreshFailure(auth, &issue9274RetryAfterError{retryAfter: 10 * time.Minute}, now, RefreshFailureOptions{})
+	if auth.refreshFailureRetryAfter.Before(now.Add(9*time.Minute)) || auth.refreshFailureRetryAfter.After(now.Add(11*time.Minute)) {
+		t.Fatalf("refreshFailureRetryAfter = %s, want about 10 minutes after Retry-After", auth.refreshFailureRetryAfter)
+	}
+}
+
+type issue9274RetryAfterError struct {
+	retryAfter time.Duration
+}
+
+func (e *issue9274RetryAfterError) Error() string { return "temporary oauth failure" }
+
+func (e *issue9274RetryAfterError) RetryAfter() *time.Duration {
+	if e == nil {
+		return nil
+	}
+	d := e.retryAfter
+	return &d
+}
+
+func TestClaudeTransientRefreshFailureHonorsBackoff_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-backoff-active",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:              true,
+		NextRefreshAfter:         time.Now().Add(5 * time.Minute),
+		refreshFailureRetryAfter: time.Now().Add(5 * time.Minute),
+		StatusMessage:            "token expired",
+		RefreshError:             &Error{Message: "temporary oauth failure"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded during refresh backoff, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 while refresh backoff is active", refreshes)
+	}
+}
+
+func TestClaudeTransientRefreshFailureHonorsBackoffAfterModelStates_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-backoff-model-states",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("seed Execute() error = %v, want success so ModelStates is populated", errExec)
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	if current == nil || len(current.ModelStates) == 0 {
+		manager.mu.Unlock()
+		t.Fatal("successful request did not populate ModelStates")
+	}
+	current.Metadata["access_token"] = "expired-access"
+	current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	ApplyCredentialRefreshFailure(current, fmt.Errorf("temporary oauth failure"), time.Now(), RefreshFailureOptions{})
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded during refresh backoff after ModelStates existed, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 while refresh backoff is active after ModelStates exists", refreshes)
+	}
+
+	manager.mu.Lock()
+	current = manager.auths[registered.ID]
+	current.NextRefreshAfter = time.Now().Add(-time.Second)
+	current.refreshFailureRetryAfter = time.Now().Add(-time.Second)
+	manager.mu.Unlock()
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after ModelStates refresh backoff error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes = exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery refresh after ModelStates backoff", refreshes)
+	}
+}
+
+func TestClaudeFailedRequestRefreshHonorsBackoffAfterModelStates_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274FailOnceExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-live-refresh-failure",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("seed Execute() error = %v, want success so ModelStates is populated", errExec)
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	if current == nil || len(current.ModelStates) == 0 {
+		manager.mu.Unlock()
+		t.Fatal("successful request did not populate ModelStates")
+	}
+	current.Metadata["access_token"] = "expired-access"
+	current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded after the first request refresh failed, want failure")
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded during refresh backoff after a live refresh failure, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 failed refresh and no backoff retry", refreshes)
+	}
+
+	manager.mu.Lock()
+	current = manager.auths[registered.ID]
+	current.NextRefreshAfter = time.Now().Add(-time.Second)
+	current.refreshFailureRetryAfter = time.Now().Add(-time.Second)
+	snapshot = current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after live refresh backoff error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes = exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 2 {
+		t.Fatalf("refresh calls = %d, want failed refresh plus later recovery", refreshes)
+	}
+}
+
+type issue9274FailOnceExecutor struct {
+	issue9274Executor
+}
+
+func (e *issue9274FailOnceExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	e.mu.Lock()
+	e.refreshes++
+	count := e.refreshes
+	e.sawRequest = baseauth.HasRequestRefreshReadiness(ctx)
+	e.mu.Unlock()
+	if count == 1 {
+		return nil, fmt.Errorf("temporary oauth failure")
+	}
+	if !baseauth.HasRequestRefreshReadiness(ctx) {
+		return nil, fmt.Errorf("Claude renewal deferred until interactive Windows wake: Modern Standby display off: %w", baseauth.ErrRefreshDeferred)
+	}
+	cloned := auth.Clone()
+	if cloned.Metadata == nil {
+		cloned.Metadata = make(map[string]any)
+	}
+	cloned.Metadata["access_token"] = "refreshed-access"
+	cloned.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+	return cloned, nil
+}
+
+func TestClaudeRefreshRecoverySurvivesStandbyDeferralAfterBackoff_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-deferral-after-backoff",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:      true,
+		NextRefreshAfter: time.Now().Add(-time.Second),
+		StatusMessage:    "token expired",
+		RefreshError:     &Error{Message: "temporary oauth failure"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(ctx), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want standby deferral")
+	}
+	deferred, ok := manager.GetByID(registered.ID)
+	if !ok || deferred == nil {
+		t.Fatal("deferred credential missing")
+	}
+	if deferred.NextRefreshAfter.Before(time.Now()) {
+		t.Fatalf("standby deferral did not re-arm NextRefreshAfter: %s", deferred.NextRefreshAfter)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after expired failure backoff and standby deferral error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	sawRequest := exec.sawRequest
+	exec.mu.Unlock()
+	if refreshes < 2 {
+		t.Fatalf("refresh calls = %d, want background deferral plus request recovery", refreshes)
+	}
+	if !sawRequest {
+		t.Fatal("request recovery context missing HasRequestRefreshReadiness")
+	}
+}
+
+func TestClaudeRefreshFailureBackoffSurvivesFileSnapshotReload_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-backoff-snapshot",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:              true,
+		NextRefreshAfter:         time.Now().Add(5 * time.Minute),
+		refreshFailureRetryAfter: time.Now().Add(5 * time.Minute),
+		StatusMessage:            "token expired",
+		RefreshError:             &Error{Message: "temporary oauth failure"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	path := filepath.Join(t.TempDir(), registered.ID+".json")
+	data := []byte(`{"type":"claude"}`)
+	if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	snapshot := &Auth{
+		ID:       registered.ID,
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Attributes: map[string]string{AttributePath: path},
+	}
+	snapshot.BindFileSnapshot(path, data)
+	if _, errUpdate := manager.Update(WithSkipPersist(ctx), snapshot); errUpdate != nil {
+		t.Fatalf("file snapshot reload error = %v", errUpdate)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded after file-snapshot reload during refresh backoff, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 while refresh backoff remains active after snapshot reload", refreshes)
+	}
+}
+
+func TestClaudeInboundInvalidGrantStaysRetryable_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274InvalidGrantExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-inbound-invalid-grant",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded after inbound invalid_grant refresh, want failure")
+	}
+	manager.mu.Lock()
+	live := manager.auths[registered.ID]
+	statusMessage := live.StatusMessage
+	rejected := live.RejectedAccessToken
+	nextRefresh := live.NextRefreshAfter
+	retryAfter := live.refreshFailureRetryAfter
+	manager.mu.Unlock()
+	if statusMessage != "invalid grant (retrying)" {
+		t.Fatalf("StatusMessage = %q, want invalid grant (retrying)", statusMessage)
+	}
+	if rejected != "" {
+		t.Fatalf("RejectedAccessToken = %q, want empty for an expired unrejected access token", rejected)
+	}
+	if nextRefresh.Before(time.Now()) {
+		t.Fatalf("NextRefreshAfter = %s, want retryable invalid_grant backoff", nextRefresh)
+	}
+	if retryAfter.Before(time.Now()) {
+		t.Fatalf("refreshFailureRetryAfter = %s, want retryable invalid_grant backoff", retryAfter)
+	}
+}
+
+func TestClaudeInvalidGrantBackoffBlocksInboundRefreshAfterModelStates_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-invalid-grant-model-states",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("seed Execute() error = %v, want success so ModelStates is populated", errExec)
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	if current == nil || len(current.ModelStates) == 0 {
+		manager.mu.Unlock()
+		t.Fatal("successful request did not populate ModelStates")
+	}
+	current.Metadata["access_token"] = "expired-access"
+	current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	grantExec := &issue9274InvalidGrantExecutor{}
+	manager.RegisterExecutor(grantExec)
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(baseauth.WithRequestRefreshReadiness(ctx)), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want retryable invalid_grant")
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded during invalid_grant backoff after ModelStates existed, want failure")
+	}
+	grantExec.mu.Lock()
+	refreshes := grantExec.refreshes
+	grantExec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 invalid_grant refresh and no inbound retry during backoff", refreshes)
+	}
+	manager.mu.Lock()
+	statusMessage := manager.auths[registered.ID].StatusMessage
+	manager.mu.Unlock()
+	if statusMessage != "invalid grant (retrying)" {
+		t.Fatalf("StatusMessage = %q, want invalid grant (retrying)", statusMessage)
+	}
+}
+
+func TestClaudeInvalidGrantBackoffBlocksInboundRefresh_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274InvalidGrantExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-invalid-grant-backoff",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(baseauth.WithRequestRefreshReadiness(ctx)), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want retryable invalid_grant")
+	}
+	manager.mu.Lock()
+	live := manager.auths[registered.ID]
+	if live.StatusMessage != "invalid grant (retrying)" {
+		manager.mu.Unlock()
+		t.Fatalf("StatusMessage = %q, want invalid grant (retrying)", live.StatusMessage)
+	}
+	if live.refreshFailureRetryAfter.Before(time.Now()) {
+		manager.mu.Unlock()
+		t.Fatalf("refreshFailureRetryAfter = %s, want retryable invalid_grant backoff", live.refreshFailureRetryAfter)
+	}
+	manager.mu.Unlock()
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded during invalid_grant backoff, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 invalid_grant refresh and no inbound retry during backoff", refreshes)
+	}
+}
+
+func TestClaudeInvalidGrantBackoffExpiresThenInboundRetries_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274InvalidGrantThenSuccessExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-invalid-grant-retry",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded after inbound invalid_grant refresh, want failure")
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	if current.StatusMessage != "invalid grant (retrying)" {
+		manager.mu.Unlock()
+		t.Fatalf("StatusMessage = %q, want invalid grant (retrying)", current.StatusMessage)
+	}
+	current.NextRefreshAfter = time.Now().Add(-time.Second)
+	current.refreshFailureRetryAfter = time.Now().Add(-time.Second)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after invalid_grant backoff error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 2 {
+		t.Fatalf("refresh calls = %d, want failed invalid_grant plus later recovery", refreshes)
+	}
+}
+
+func TestClaudeInvalidGrantRecoverySurvivesStandbyDeferralAfterBackoff_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274InvalidGrantThenSuccessExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-invalid-grant-deferral",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(baseauth.WithRequestRefreshReadiness(ctx)), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want retryable invalid_grant")
+	}
+	manager.mu.Lock()
+	if manager.auths[registered.ID].refreshFailureRetryAfter.Before(time.Now()) {
+		manager.mu.Unlock()
+		t.Fatal("retryable invalid_grant did not write refreshFailureRetryAfter")
+	}
+	current := manager.auths[registered.ID]
+	current.NextRefreshAfter = time.Now().Add(-time.Second)
+	current.refreshFailureRetryAfter = time.Now().Add(-time.Second)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(ctx), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want standby deferral")
+	}
+	deferred, ok := manager.GetByID(registered.ID)
+	if !ok || deferred == nil {
+		t.Fatal("deferred credential missing")
+	}
+	if deferred.NextRefreshAfter.Before(time.Now()) {
+		t.Fatalf("standby deferral did not re-arm NextRefreshAfter: %s", deferred.NextRefreshAfter)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after invalid_grant backoff and standby deferral error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	sawRequest := exec.sawRequest
+	exec.mu.Unlock()
+	if refreshes < 3 {
+		t.Fatalf("refresh calls = %d, want invalid_grant, deferral, plus request recovery", refreshes)
+	}
+	if !sawRequest {
+		t.Fatal("request recovery context missing HasRequestRefreshReadiness")
+	}
+}
+
+func TestClaudeInvalidGrantRecoveryIgnoresRewrittenNextRefreshAfter_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274InvalidGrantThenSuccessExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-invalid-grant-next-refresh",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(baseauth.WithRequestRefreshReadiness(ctx)), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want retryable invalid_grant")
+	}
+
+	manager.mu.Lock()
+	current := manager.auths[registered.ID]
+	current.refreshFailureRetryAfter = time.Time{}
+	current.NextRefreshAfter = time.Now().Add(-time.Second)
+	snapshot := current.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	if _, errRefresh := manager.refreshAuthForRequestAtEpoch(withBackgroundRefresh(ctx), registered.ID, "", registered.RegistrationEpoch); errRefresh == nil {
+		t.Fatal("background refresh succeeded, want standby deferral")
+	}
+	deferred, ok := manager.GetByID(registered.ID)
+	if !ok || deferred == nil {
+		t.Fatal("deferred credential missing")
+	}
+	if deferred.NextRefreshAfter.Before(time.Now()) {
+		t.Fatalf("standby deferral did not re-arm NextRefreshAfter: %s", deferred.NextRefreshAfter)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after rewritten NextRefreshAfter error = %v, want request recovery", errExec)
+	}
+}
+
+type issue9274InvalidGrantExecutor struct {
+	issue9274Executor
+}
+
+func (e *issue9274InvalidGrantExecutor) Refresh(ctx context.Context, _ *Auth) (*Auth, error) {
+	e.mu.Lock()
+	e.refreshes++
+	e.sawRequest = baseauth.HasRequestRefreshReadiness(ctx)
+	e.mu.Unlock()
+	return nil, fmt.Errorf(`token refresh failed with status 400: {"error": "invalid_grant", "error_description": "Bad Request"}`)
+}
+
+type issue9274InvalidGrantThenSuccessExecutor struct {
+	issue9274Executor
+}
+
+func (e *issue9274InvalidGrantThenSuccessExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	e.mu.Lock()
+	e.refreshes++
+	count := e.refreshes
+	e.sawRequest = baseauth.HasRequestRefreshReadiness(ctx)
+	e.mu.Unlock()
+	if count == 1 {
+		return nil, fmt.Errorf(`token refresh failed with status 400: {"error": "invalid_grant", "error_description": "Bad Request"}`)
+	}
+	if !baseauth.HasRequestRefreshReadiness(ctx) {
+		return nil, fmt.Errorf("Claude renewal deferred until interactive Windows wake: Modern Standby display off: %w", baseauth.ErrRefreshDeferred)
+	}
+	cloned := auth.Clone()
+	if cloned.Metadata == nil {
+		cloned.Metadata = make(map[string]any)
+	}
+	cloned.Metadata["access_token"] = "refreshed-access"
+	cloned.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+	return cloned, nil
+}
+
+func TestClaudeRefreshFailureBackoffSurvivesPersistMerge_Issue9274(t *testing.T) {
+	saveStarted := make(chan struct{})
+	releaseSave := make(chan struct{})
+	var saveOnce sync.Once
+	store := &blockingTestAuthStore{
+		onSave: func() {
+			saveOnce.Do(func() {
+				close(saveStarted)
+				<-releaseSave
+			})
+		},
+	}
+	ctx := context.Background()
+	manager := NewManager(store, nil, nil)
+	exec := &issue9274FailOnceExecutor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(WithSkipPersist(ctx), &Auth{
+		ID:       "claude-standby-refresh-backoff-persist",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	path := filepath.Join(t.TempDir(), registered.ID+".json")
+	data := []byte(`{"type":"claude"}`)
+	if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	snapshot := &Auth{
+		ID:       registered.ID,
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Attributes: map[string]string{AttributePath: path},
+	}
+	snapshot.BindFileSnapshot(path, data)
+
+	done := make(chan error, 1)
+	go func() {
+		_, errUpdate := manager.Update(ctx, snapshot)
+		done <- errUpdate
+	}()
+	<-saveStarted
+	manager.mu.Lock()
+	live := manager.auths[registered.ID]
+	base := live.Clone()
+	manager.mu.Unlock()
+	if errRefresh := manager.recordRefreshFailure(ctx, registered.ID, base, "expired-access", 0, false, time.Now(), fmt.Errorf("temporary oauth failure")); errRefresh == nil {
+		close(releaseSave)
+		t.Fatal("recordRefreshFailure() = nil, want transient failure")
+	}
+	close(releaseSave)
+	if errUpdate := <-done; errUpdate != nil {
+		t.Fatalf("snapshot persist error = %v", errUpdate)
+	}
+
+	got, ok := manager.GetByID(registered.ID)
+	if !ok || got == nil {
+		t.Fatal("credential missing after persist merge")
+	}
+	manager.mu.Lock()
+	deadline := manager.auths[registered.ID].refreshFailureRetryAfter
+	manager.mu.Unlock()
+	if deadline.IsZero() || !deadline.After(time.Now()) {
+		t.Fatalf("refreshFailureRetryAfter = %s, want concurrent failure backoff preserved across persist", deadline)
+	}
+}
+
+func TestClaudeTransientRefreshFailureRecoversWithoutRefreshError_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-persisted",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:      true,
+		NextRefreshAfter: time.Now().Add(-time.Second),
+		StatusMessage:    "token expired",
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() after persisted refresh failure error = %v, want request recovery", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery refresh without in-memory RefreshError", refreshes)
+	}
+}
+
+func TestClaudeExpiredTokenRequestRefreshUsesSingleSchedulerPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-expired-scheduler",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	scheduler := &fakePluginScheduler{
+		handled: true,
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() error = %v, want success after on-demand refresh", errExec)
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 successful selection reused after refresh", scheduler.calls)
+	}
 }
