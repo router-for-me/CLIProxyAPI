@@ -1925,7 +1925,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	expiredBeforePick := len(expiredBeforeIDs) > 0
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && ctx != nil && ctx.Err() == nil {
+	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && !isRequestScopedError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
@@ -2016,7 +2016,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			}
 		}
 	}
-	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || isRequestScopedError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -2328,7 +2328,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	// Another request may have renewed a sibling after the first pick failed
 	// while other credentials remain expired. If those remaining renewals fail,
 	// still treat the pool as changed so the usable sibling can be selected.
-	if m.claudeConcurrentRenewalMadeSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
+	// Compare against the live expired set: a credential that was still expired
+	// in the recovery snapshot may have been renewed by another request while
+	// this recovery was in progress.
+	stillExpiredIDs := m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+	if m.claudeConcurrentRenewalMadeSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, stillExpiredIDs) && claudePickFailureMayRetryAfterRefresh(pickErr) {
 		if skipPick {
 			return nil, nil, "", false, true, nil
 		}
@@ -2397,7 +2401,7 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	if errPick == nil {
 		return auth, executor, provider, true, nil
 	}
-	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) {
+	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || isRequestScopedError(errPick) {
 		return nil, nil, "", false, errPick
 	}
 	return nil, nil, "", false, nil

@@ -8377,3 +8377,172 @@ func TestClaudeConcurrentRenewalDoesNotRepickAfterTierBoundaryPick_Issue9274(t *
 		t.Fatalf("scheduler picks = %d, want 2 picks after the first decision and the preferred-tier recovery", scheduler.calls)
 	}
 }
+
+type issue9274RequestScopedSelector struct {
+	mu          sync.Mutex
+	sawValidTok bool
+}
+
+func (s *issue9274RequestScopedSelector) Pick(_ context.Context, _, _ string, _ cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	now := time.Now()
+	for _, auth := range auths {
+		if auth != nil && auth.HasValidAccessToken(now) {
+			s.mu.Lock()
+			s.sawValidTok = true
+			s.mu.Unlock()
+			return nil, NewRequestScopedError("request validation failed", http.StatusBadRequest)
+		}
+	}
+	return nil, &Error{Code: "auth_unavailable", Message: "no auth available"}
+}
+
+func TestClaudePostRefreshSelectorRequestScopedErrorIsPropagated_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := &issue9274RequestScopedSelector{}
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	reg := registry.GetGlobalRegistry()
+	expired := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	for _, id := range []string{"claude-standby-pick-scoped-a", "claude-standby-pick-scoped-b"} {
+		registered, errRegister := manager.Register(ctx, &Auth{
+			ID:       id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  id + "-expired",
+				"refresh_token": id + "-refresh",
+				"expired":       expired,
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+	}
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want request-scoped error from post-refresh selection")
+	}
+	if !isRequestScopedError(errExec) {
+		t.Fatalf("Execute() error = %v, want request-scoped error from post-refresh selection", errExec)
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusBadRequest {
+		t.Fatalf("Execute() error = %v, status = %d, want request-scoped 400", errExec, gotStatus)
+	}
+	selector.mu.Lock()
+	sawValid := selector.sawValidTok
+	selector.mu.Unlock()
+	if !sawValid {
+		t.Fatal("selector never saw a renewed credential, want a post-refresh pick")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 before the request-scoped error ends recovery", refreshes)
+	}
+	if served != "" {
+		t.Fatalf("served credential = %s, want none after request-scoped selection failure", served)
+	}
+}
+
+type issue9274DeferredThenConcurrentRenewExecutor struct {
+	issue9274Executor
+	manager    *Manager
+	deferredID string
+	failID     string
+	renewID    string
+}
+
+func (e *issue9274DeferredThenConcurrentRenewExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	e.mu.Lock()
+	e.refreshes++
+	e.sawRequest = baseauth.HasRequestRefreshReadiness(ctx)
+	e.mu.Unlock()
+	if !baseauth.HasRequestRefreshReadiness(ctx) {
+		return nil, fmt.Errorf("Claude renewal deferred until interactive Windows wake: Modern Standby display off: %w", baseauth.ErrRefreshDeferred)
+	}
+	if auth != nil && auth.ID == e.deferredID {
+		return nil, fmt.Errorf("Claude renewal deferred until interactive Windows wake: Modern Standby display off: %w", baseauth.ErrRefreshDeferred)
+	}
+	if auth != nil && auth.ID == e.failID {
+		if e.manager != nil && e.renewID != "" {
+			if current, ok := e.manager.GetByID(e.renewID); ok && current != nil {
+				if current.Metadata == nil {
+					current.Metadata = make(map[string]any)
+				}
+				current.Metadata["access_token"] = "concurrent-renewed"
+				current.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+				if _, errUpdate := e.manager.Update(ctx, current); errUpdate != nil {
+					return nil, errUpdate
+				}
+			}
+		}
+		return nil, fmt.Errorf("forced refresh failure for %s", auth.ID)
+	}
+	return e.issue9274Executor.Refresh(ctx, auth)
+}
+
+func TestClaudeConcurrentRenewalUsesLiveExpiredSetAfterDeferredRefresh_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274DeferredThenConcurrentRenewExecutor{}
+	manager.RegisterExecutor(exec)
+	exec.manager = manager
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-live-expired-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-live-expired-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	exec.deferredID = authA.ID
+	exec.failID = authB.ID
+	exec.renewID = authA.ID
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() error = %v, want selection of the concurrently renewed credential", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if served != authA.ID {
+		t.Fatalf("served credential = %s, want concurrently renewed %s", served, authA.ID)
+	}
+}
