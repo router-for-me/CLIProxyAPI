@@ -1688,3 +1688,89 @@ func TestDevinModelLevelCooling_FreeModelSuccessDoesNotBlockRestorationAndClears
 		t.Fatalf("RecoveryStageAt() = %q, want non-quota_blocked after last model restores", stage)
 	}
 }
+
+func TestDevinRefresh_ACUQuotaRestoration(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m, auth, model, sibling := devinRefreshAuthFixture(t, "devin-refresh-acu-restore")
+	recoverAt := time.Now().Add(24 * time.Hour)
+	base := devinExhaustedAuth(t, m, auth.ID, model, sibling, recoverAt)
+
+	// Exhausted ACU balance must keep the cooldown active.
+	stillZero := base.Clone()
+	stillZero.Quota.Signals = map[string]string{
+		"acu_consumed":          "100",
+		"acu_limit":             "100",
+		"acu_remaining":         "0",
+		"acu_remaining_percent": "0%",
+	}
+	now := time.Now()
+	stillZero.Quota.ObservedAt = now.Add(-time.Minute)
+	stillZero.LastRefreshedAt = now.Add(-time.Minute)
+	if _, err := m.UpdateRefreshedAuth(context.Background(), base, stillZero); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (zero ACU): %v", err)
+	}
+	stored, _ := m.GetByID(auth.ID)
+	if !stored.Quota.Exceeded {
+		t.Fatal("exhausted ACU refresh must keep credential quota cooldown active")
+	}
+
+	// Positive remaining ACU on a newer observation must restore the credential early.
+	restored := stored.Clone()
+	restored.Quota.Signals = map[string]string{
+		"acu_consumed":          "20",
+		"acu_limit":             "100",
+		"acu_remaining":         "80",
+		"acu_remaining_percent": "80%",
+	}
+	restored.Quota.ObservedAt = now
+	restored.LastRefreshedAt = now
+	if _, err := m.UpdateRefreshedAuth(context.Background(), stored, restored); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (restored ACU): %v", err)
+	}
+	final, _ := m.GetByID(auth.ID)
+	if final.Quota.Exceeded || final.Unavailable {
+		t.Fatalf("positive ACU remaining refresh must release credential cooldown, got unavailable=%v quota=%+v", final.Unavailable, final.Quota)
+	}
+}
+
+func TestDevinRefresh_DollarsQuotaRestoration(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m, auth, model, sibling := devinRefreshAuthFixture(t, "devin-refresh-dollars-restore")
+	recoverAt := time.Now().Add(24 * time.Hour)
+	base := devinExhaustedAuth(t, m, auth.ID, model, sibling, recoverAt)
+
+	now := time.Now()
+	stillZero := base.Clone()
+	stillZero.Quota.Signals = map[string]string{
+		"dollars_consumed":          "10000",
+		"dollars_limit":             "10000",
+		"dollars_remaining":         "0",
+		"dollars_remaining_percent": "0%",
+	}
+	stillZero.Quota.ObservedAt = now.Add(-time.Minute)
+	stillZero.LastRefreshedAt = now.Add(-time.Minute)
+	if _, err := m.UpdateRefreshedAuth(context.Background(), base, stillZero); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (zero dollars): %v", err)
+	}
+	stored, _ := m.GetByID(auth.ID)
+	if !stored.Quota.Exceeded {
+		t.Fatal("exhausted dollar budget refresh must keep credential quota cooldown active")
+	}
+
+	restored := stored.Clone()
+	restored.Quota.Signals = map[string]string{
+		"dollars_consumed":          "250",
+		"dollars_limit":             "10000",
+		"dollars_remaining":         "9750",
+		"dollars_remaining_percent": "98%",
+	}
+	restored.Quota.ObservedAt = now
+	restored.LastRefreshedAt = now
+	if _, err := m.UpdateRefreshedAuth(context.Background(), stored, restored); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (restored dollars): %v", err)
+	}
+	final, _ := m.GetByID(auth.ID)
+	if final.Quota.Exceeded || final.Unavailable {
+		t.Fatalf("positive dollars remaining refresh must release credential cooldown, got unavailable=%v quota=%+v", final.Unavailable, final.Quota)
+	}
+}

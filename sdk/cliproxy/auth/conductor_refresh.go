@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1224,10 +1225,29 @@ func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	if !observedAt.After(existing.Quota.ObservedAt) {
 		return false
 	}
-	daily, okDaily := devinRemainingPercent(auth.Quota.Signals["daily_quota_remaining_percent"])
-	weekly, okWeekly := devinRemainingPercent(auth.Quota.Signals["weekly_quota_remaining_percent"])
-	if !okDaily || !okWeekly || daily <= 0 || weekly <= 0 {
+	dailyRaw, hasDailyKey := auth.Quota.Signals["daily_quota_remaining_percent"]
+	weeklyRaw, hasWeeklyKey := auth.Quota.Signals["weekly_quota_remaining_percent"]
+	acuRaw, hasACUKey := auth.Quota.Signals["acu_remaining"]
+	dollarsRaw, hasDollarsKey := auth.Quota.Signals["dollars_remaining"]
+	if !hasDailyKey && !hasWeeklyKey && !hasACUKey && !hasDollarsKey {
 		return false
+	}
+	if hasDailyKey || hasWeeklyKey {
+		daily, okDaily := devinRemainingPercent(dailyRaw)
+		weekly, okWeekly := devinRemainingPercent(weeklyRaw)
+		if !okDaily || !okWeekly || daily <= 0 || weekly <= 0 {
+			return false
+		}
+	}
+	if hasACUKey {
+		if acuRemaining, okACU := devinRemainingFloat(acuRaw); !okACU || acuRemaining <= 0 {
+			return false
+		}
+	}
+	if hasDollarsKey {
+		if dollarsRemaining, okDollars := devinRemainingFloat(dollarsRaw); !okDollars || dollarsRemaining <= 0 {
+			return false
+		}
 	}
 	if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
 		return existing.UpdatedAt.IsZero() || !observedAt.Before(existing.UpdatedAt)
@@ -1391,6 +1411,15 @@ func devinStateErrorText(state *ModelState) string {
 func devinRemainingPercent(raw string) (int64, bool) {
 	value, errParse := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "%")), 10, 64)
 	if errParse != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+// devinRemainingFloat parses a numeric Devin budget remaining signal such as "125.5".
+func devinRemainingFloat(raw string) (float64, bool) {
+	value, errParse := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if errParse != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return 0, false
 	}
 	return value, true

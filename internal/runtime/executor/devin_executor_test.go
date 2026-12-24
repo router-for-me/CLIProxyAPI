@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -761,6 +762,100 @@ func TestDevinExecutor_Refresh(t *testing.T) {
 	}
 	if updated.Quota.ObservedAt.IsZero() {
 		t.Error("expected non-zero Quota.ObservedAt")
+	}
+}
+
+func TestDevinExecutor_RefreshEnterpriseACU(t *testing.T) {
+	var nestedOrg []byte
+	nestedOrg = protowire.AppendTag(nestedOrg, 4, protowire.BytesType)
+	nestedOrg = protowire.AppendString(nestedOrg, "org-ent-42")
+	nestedOrg = protowire.AppendTag(nestedOrg, 8, protowire.BytesType)
+	nestedOrg = protowire.AppendString(nestedOrg, "Acme Corp")
+
+	var nestedPlanInfo []byte
+	nestedPlanInfo = protowire.AppendTag(nestedPlanInfo, 33, protowire.BytesType)
+	nestedPlanInfo = protowire.AppendBytes(nestedPlanInfo, nestedOrg)
+
+	var topPlanInfo []byte
+	topPlanInfo = protowire.AppendTag(topPlanInfo, 2, protowire.BytesType)
+	topPlanInfo = protowire.AppendString(topPlanInfo, "Enterprise")
+
+	var planStatus []byte
+	planStatus = protowire.AppendTag(planStatus, 1, protowire.BytesType)
+	planStatus = protowire.AppendBytes(planStatus, nestedPlanInfo)
+	planStatus = protowire.AppendTag(planStatus, 19, protowire.Fixed64Type)
+	planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(25))
+	planStatus = protowire.AppendTag(planStatus, 20, protowire.Fixed64Type)
+	planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(100))
+
+	var userStatus []byte
+	userStatus = protowire.AppendTag(userStatus, 3, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "entuser")
+	userStatus = protowire.AppendTag(userStatus, 7, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "entuser@example.com")
+	userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+	userStatus = protowire.AppendBytes(userStatus, planStatus)
+	userStatus = protowire.AppendTag(userStatus, 36, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "user-ent-42")
+
+	var mockResp []byte
+	mockResp = protowire.AppendTag(mockResp, 1, protowire.BytesType)
+	mockResp = protowire.AppendBytes(mockResp, userStatus)
+	mockResp = protowire.AppendTag(mockResp, 2, protowire.BytesType)
+	mockResp = protowire.AppendBytes(mockResp, topPlanInfo)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != devinauth.DevinGetUserStatusPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/proto")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(mockResp)
+	}))
+	defer server.Close()
+
+	exec := NewDevinExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{
+		ID:       "devin-ent-refresh.json",
+		Provider: "devin",
+		Attributes: map[string]string{
+			"api_key":  "devin-session-token$test",
+			"base_url": server.URL,
+		},
+		Metadata: map[string]any{
+			"api_key":  "devin-session-token$test",
+			"base_url": server.URL,
+		},
+		Quota: cliproxyauth.QuotaState{
+			Signals: map[string]string{
+				"daily_quota_remaining_percent":  "0%",
+				"weekly_quota_remaining_percent": "0%",
+			},
+		},
+	}
+
+	updated, err := exec.Refresh(context.Background(), auth)
+	if err != nil {
+		t.Fatalf("exec.Refresh failed: %v", err)
+	}
+	if updated.Metadata["plan"] != "Enterprise" {
+		t.Errorf("plan = %v, want Enterprise", updated.Metadata["plan"])
+	}
+	if updated.Metadata["org_id"] != "org-ent-42" || updated.Metadata["org_name"] != "Acme Corp" {
+		t.Errorf("org = (%v, %v), want (org-ent-42, Acme Corp)", updated.Metadata["org_id"], updated.Metadata["org_name"])
+	}
+	if _, exists := updated.Quota.Signals["daily_quota_remaining_percent"]; exists {
+		t.Errorf("stale daily_quota_remaining_percent must be cleared for ACU-only account")
+	}
+	if _, exists := updated.Quota.Signals["weekly_quota_remaining_percent"]; exists {
+		t.Errorf("stale weekly_quota_remaining_percent must be cleared for ACU-only account")
+	}
+	if updated.Quota.Signals["acu_consumed"] != "25" ||
+		updated.Quota.Signals["acu_limit"] != "100" ||
+		updated.Quota.Signals["acu_remaining"] != "75" ||
+		updated.Quota.Signals["acu_remaining_percent"] != "75%" {
+		t.Errorf("unexpected ACU quota signals: %v", updated.Quota.Signals)
 	}
 }
 
