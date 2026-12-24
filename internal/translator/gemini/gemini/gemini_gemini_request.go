@@ -40,11 +40,13 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 				}
 				return toolDoc
 			}
+			declarationsKey := "function_declarations"
 			declarations := toolResult.Get("function_declarations")
 			if camelDecls := toolResult.Get("functionDeclarations"); camelDecls.Exists() {
-				d := ensureToolDoc()
-				_ = d.SetRaw("function_declarations", camelDecls.Raw)
-				_ = d.Delete("functionDeclarations")
+				if declarations.Exists() {
+					_ = ensureToolDoc().Delete("function_declarations")
+				}
+				declarationsKey = "functionDeclarations"
 				declarations = camelDecls
 			}
 
@@ -79,7 +81,7 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 					return true
 				})
 				if declarationsChanged {
-					_ = ensureToolDoc().SetRawBytes("function_declarations", translatorcommon.JoinRawArray(declarationItems))
+					_ = ensureToolDoc().SetRawBytes(declarationsKey, translatorcommon.JoinRawArray(declarationItems))
 				}
 			}
 			if toolDoc != nil {

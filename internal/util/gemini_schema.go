@@ -1917,7 +1917,7 @@ var numericSchemaConstraintKeywords = []string{
 // types as integers, whereas standard JSON Schema carriers (such as parametersJsonSchema)
 // require numeric constraints and string type names.
 func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
-	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasNumericSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) && !strings.Contains(jsonStr, `\U`) {
 		return jsonStr
 	}
 	root := ojson.Parse(jsonStr)
@@ -1944,7 +1944,7 @@ func NormalizeJSONSchemaNumericConstraintsDoc(doc *ojson.Doc, basePath string) b
 		return false
 	}
 	raw := node.Raw
-	if !hasNumericSchemaConstraintKeyword(raw) && !hasNumericSchemaTypeCandidate(raw) && !strings.Contains(raw, `\u`) && !strings.Contains(raw, `\U`) {
+	if !hasNumericSchemaConstraintKeyword(raw) && !hasSchemaTypeCandidate(raw) && !strings.Contains(raw, `\u`) && !strings.Contains(raw, `\U`) {
 		return false
 	}
 	changed := false
@@ -1957,6 +1957,12 @@ func NormalizeJSONSchemaNumericConstraintsDoc(doc *ojson.Doc, basePath string) b
 						if doc.Set(path, typeName) == nil {
 							changed = true
 						}
+					}
+				}
+			} else if val.Type == ojson.String {
+				if typeName, okType := protoSchemaTypeNameFromString(val.String()); okType {
+					if doc.Set(path, typeName) == nil {
+						changed = true
 					}
 				}
 			}
@@ -1988,6 +1994,10 @@ func normalizeNumericSchemaNodeDoc(raw string, node ojson.Result, prefix string,
 					if typeName, okType := protoSchemaTypeName(n); okType {
 						_ = ensureDoc().Set(path, typeName)
 					}
+				}
+			} else if val.Type == ojson.String {
+				if typeName, okType := protoSchemaTypeNameFromString(val.String()); okType {
+					_ = ensureDoc().Set(path, typeName)
 				}
 			}
 		case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
@@ -2083,7 +2093,7 @@ func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
 	return false
 }
 
-func hasNumericSchemaTypeCandidate(jsonStr string) bool {
+func hasSchemaTypeCandidate(jsonStr string) bool {
 	const token = `"type"`
 	search := jsonStr
 	for {
@@ -2103,6 +2113,14 @@ func hasNumericSchemaTypeCandidate(jsonStr string) bool {
 			if i < len(search) && search[i] >= '1' && search[i] <= '7' {
 				return true
 			}
+			if i < len(search) && search[i] == '"' {
+				rest := search[i+1:]
+				for _, name := range []string{"OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY", "NULL"} {
+					if strings.HasPrefix(rest, name+`"`) {
+						return true
+					}
+				}
+			}
 		}
 		search = search[idx+len(token):]
 	}
@@ -2110,6 +2128,27 @@ func hasNumericSchemaTypeCandidate(jsonStr string) bool {
 
 func isJSONWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func protoSchemaTypeNameFromString(v string) (string, bool) {
+	switch v {
+	case "OBJECT":
+		return "object", true
+	case "STRING":
+		return "string", true
+	case "INTEGER":
+		return "integer", true
+	case "NUMBER":
+		return "number", true
+	case "BOOLEAN":
+		return "boolean", true
+	case "ARRAY":
+		return "array", true
+	case "NULL":
+		return "null", true
+	default:
+		return "", false
+	}
 }
 
 func protoSchemaTypeName(n int64) (string, bool) {

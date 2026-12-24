@@ -368,7 +368,7 @@ func TestConvertGeminiRequestToGemini_NormalizesParametersNumericConstraints_Iss
 		t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
 	}
 
-	decl := ojson.GetBytesNoCopy(out, "tools.0.function_declarations.0")
+	decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
 	if decl.Get("parameters").Exists() {
 		t.Fatalf("expected parameters to be converted to parametersJsonSchema, got: %s", decl.Raw)
 	}
@@ -480,7 +480,7 @@ func TestConvertGeminiRequestToGemini_NormalizesNumericProtoSchemaTypes_Issue803
 		t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
 	}
 
-	params := ojson.GetBytesNoCopy(out, "tools.0.function_declarations.0.parametersJsonSchema")
+	params := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0.parametersJsonSchema")
 	for _, tc := range []struct {
 		path string
 		want string
@@ -1694,5 +1694,72 @@ func TestBackfillEmptyFunctionResponseNames_CaseInsensitiveModelRole(t *testing.
 				t.Fatalf("non-array contents.1.parts.0.functionResponse.name (role=%q) = %q, want %q; out=%s", role, got, "Bash", out)
 			}
 		})
+	}
+}
+
+func TestConvertGeminiRequestToGemini_PreservesToolDeclarationKeyAndLowercasesTypes_Issue9293(t *testing.T) {
+	inputJSON := []byte(`{
+		"contents": [{"role": "user", "parts": [{"text": "test tools"}]}],
+		"tools": [{
+			"functionDeclarations": [{
+				"name": "send_message",
+				"description": "Send a message.",
+				"parameters": {
+					"type": "OBJECT",
+					"properties": {
+						"Message": {"type": "STRING"},
+						"channels": {"type": "ARRAY", "items": {"type": "STRING"}}
+					},
+					"required": ["Message"]
+				}
+			}]
+		}]
+	}`)
+	out, err := ConvertGeminiRequestToGemini("gemini-3-flash", inputJSON, false)
+	if err != nil {
+		t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+	}
+	if ojson.GetBytesNoCopy(out, "tools.0.function_declarations").Exists() {
+		t.Fatalf("camelCase functionDeclarations was renamed: %s", out)
+	}
+	decl := ojson.GetBytesNoCopy(out, "tools.0.functionDeclarations.0")
+	if !decl.Exists() {
+		t.Fatalf("functionDeclarations missing: %s", out)
+	}
+	schema := decl.Get("parametersJsonSchema")
+	for _, tc := range []struct{ path, want string }{
+		{"type", "object"},
+		{"properties.Message.type", "string"},
+		{"properties.channels.type", "array"},
+		{"properties.channels.items.type", "string"},
+	} {
+		got := schema.Get(tc.path)
+		if got.Type != ojson.String || got.String() != tc.want {
+			t.Errorf("parametersJsonSchema.%s = %s, want %q", tc.path, got.Raw, tc.want)
+		}
+	}
+
+	snakeInput := []byte(`{
+		"contents": [{"role": "user", "parts": [{"text": "test tools"}]}],
+		"tools": [{
+			"function_declarations": [{
+				"name": "send_message",
+				"parameters": {"type": "OBJECT", "properties": {"x": {"type": "NUMBER"}}}
+			}]
+		}]
+	}`)
+	snakeOut, err := ConvertGeminiRequestToGemini("gemini-3-flash", snakeInput, false)
+	if err != nil {
+		t.Fatalf("ConvertGeminiRequestToGemini returned error: %v", err)
+	}
+	if ojson.GetBytesNoCopy(snakeOut, "tools.0.functionDeclarations").Exists() {
+		t.Fatalf("snake_case function_declarations was renamed: %s", snakeOut)
+	}
+	snakeSchema := ojson.GetBytesNoCopy(snakeOut, "tools.0.function_declarations.0.parametersJsonSchema")
+	if got := snakeSchema.Get("type").String(); got != "object" {
+		t.Errorf("snake parametersJsonSchema.type = %q, want object", got)
+	}
+	if got := snakeSchema.Get("properties.x.type").String(); got != "number" {
+		t.Errorf("snake parametersJsonSchema.properties.x.type = %q, want number", got)
 	}
 }
