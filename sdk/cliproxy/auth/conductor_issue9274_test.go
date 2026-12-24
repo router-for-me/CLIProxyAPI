@@ -7282,3 +7282,111 @@ func TestClaudePostRefreshSelectorRequestStopIsPropagated_Issue9274(t *testing.T
 		t.Fatalf("served credential = %s, want none after request-stop", served)
 	}
 }
+
+func TestClaudeOutOfProviderAffinityBindingKeepsPreferredTierRecovery_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	claudeExec := &issue9274Executor{}
+	codexExec := &issue9274CodexExecutor{}
+	manager.RegisterExecutor(claudeExec)
+	manager.RegisterExecutor(codexExec)
+
+	codexAuth, errCodex := manager.Register(ctx, &Auth{
+		ID:       "codex-standby-provider-bind-tier",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token": "valid-access-codex",
+			"expired":      time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if errCodex != nil {
+		t.Fatal(errCodex)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "shared-alias-9274-tier"}})
+	t.Cleanup(func() { reg.UnregisterClient(codexAuth.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-provider-bind-tier"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: "shared-alias-9274-tier"}, opts); errExec != nil {
+		t.Fatalf("initial Codex Execute() error = %v, want session bind", errExec)
+	}
+	if boundID, okBound := selector.boundAuthForRequest([]string{"claude"}, "shared-alias-9274-tier", opts); !okBound || boundID != codexAuth.ID {
+		t.Fatalf("bound credential = %s, want Codex bind %s", boundID, codexAuth.ID)
+	}
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-provider-bind-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-provider-bind-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "shared-alias-9274-tier"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "shared-alias-9274-tier"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	if boundID, okBound := selector.boundAuthForRequest([]string{"claude"}, "shared-alias-9274-tier", opts); !okBound || boundID != codexAuth.ID {
+		t.Fatalf("bound credential before Claude recovery = %s, want Codex bind %s", boundID, codexAuth.ID)
+	}
+
+	claudeExec.mu.Lock()
+	claudeExec.lastAuthID = ""
+	beforeRefresh := claudeExec.refreshes
+	claudeExec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "shared-alias-9274-tier"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want recovery of the higher-priority Claude credential", errExec)
+	}
+	claudeExec.mu.Lock()
+	served := claudeExec.lastAuthID
+	refreshes := claudeExec.refreshes - beforeRefresh
+	claudeExec.mu.Unlock()
+	if served != primary.ID {
+		t.Fatalf("served credential = %s, want higher-priority %s", served, primary.ID)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the preferred priority tier", refreshes)
+	}
+	recoveredBackup, okBackup := manager.GetByID(backup.ID)
+	if okBackup && recoveredBackup != nil && recoveredBackup.HasValidAccessToken(time.Now()) {
+		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
+	}
+}

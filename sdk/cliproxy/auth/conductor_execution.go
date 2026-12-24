@@ -2066,6 +2066,17 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if !ok || current == nil {
 		return false
 	}
+	boundProvider := canonicalSchedulingProvider(executorKeyFromAuth(current))
+	inProviderSet := false
+	for _, provider := range providers {
+		if canonicalSchedulingProvider(provider) == boundProvider {
+			inProviderSet = true
+			break
+		}
+	}
+	if boundProvider == "" || !inProviderSet {
+		return false
+	}
 	checkModel := routeModel
 	if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
 		checkModel = resolved
