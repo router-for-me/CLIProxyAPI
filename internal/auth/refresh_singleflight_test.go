@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRefreshSingleFlight_StaggeredForcedWaitersShareSingleFollowUp(t *testing.T) {
@@ -189,5 +190,498 @@ func TestRefreshSingleFlight_CancelledForcedWaiterCleansUpUnstartedPromotion(t *
 	}
 	if got := group.InFlightCount(); got != 0 {
 		t.Fatalf("InFlightCount = %d, want 0", got)
+	}
+}
+
+func TestRefreshSingleFlight_RequestWaiterRetriesAfterBackgroundDeferral(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	requestJoined := make(chan struct{}, 1)
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if !skipReadiness {
+				select {
+				case requestJoined <- struct{}{}:
+				default:
+				}
+			}
+		},
+		nil,
+	)
+
+	var refreshCalls atomic.Int32
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			return nil
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		refreshCalls.Add(1)
+		return "rotated-token", nil
+	}
+
+	type outcome struct {
+		val string
+		err error
+	}
+	backgroundDone := make(chan outcome, 1)
+	requestDone := make(chan outcome, 1)
+
+	go func() {
+		v, err := group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+		backgroundDone <- outcome{val: v, err: err}
+	}()
+	<-probeEntered
+
+	go func() {
+		v, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		requestDone <- outcome{val: v, err: err}
+	}()
+	<-requestJoined
+	close(probeRelease)
+
+	backgroundOut := <-backgroundDone
+	if !errors.Is(backgroundOut.err, ErrRefreshDeferred) {
+		t.Fatalf("background outcome = %+v, want ErrRefreshDeferred", backgroundOut)
+	}
+	requestOut := <-requestDone
+	if requestOut.err != nil || requestOut.val != "rotated-token" {
+		t.Fatalf("request outcome = %+v, want rotated-token after background deferral", requestOut)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 request-ready follow-up", got)
+	}
+}
+
+func TestRefreshSingleFlight_CancelledForcedWaiterLetsRequestWaiterRetry(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	forcedJoined := make(chan struct{}, 1)
+	requestJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			select {
+			case requestJoined <- struct{}{}:
+			default:
+			}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+			}
+		},
+	)
+
+	var refreshCalls atomic.Int32
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			return nil
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		refreshCalls.Add(1)
+		return "rotated-token", nil
+	}
+
+	backgroundDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+		backgroundDone <- err
+	}()
+	<-probeEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	forcedDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+		forcedDone <- err
+	}()
+	<-forcedJoined
+
+	requestCtx, cancelRequest := context.WithTimeout(WithRequestRefreshReadiness(context.Background()), 2*time.Second)
+	defer cancelRequest()
+	requestDone := make(chan error, 1)
+	var requestVal string
+	go func() {
+		val, err := group.DoCancellable(requestCtx, "tok", false, checkReadiness, doRefresh)
+		requestVal = val
+		requestDone <- err
+	}()
+	<-requestJoined
+
+	close(probeRelease)
+	<-forcedWoke
+	cancelForced()
+	close(forcedRelease)
+	if err := <-forcedDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("forced err = %v, want context.Canceled", err)
+	}
+
+	if err := <-backgroundDone; !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("background err = %v, want ErrRefreshDeferred", err)
+	}
+	select {
+	case err := <-requestDone:
+		if err != nil || requestVal != "rotated-token" {
+			t.Fatalf("request outcome = (%q, %v), want rotated-token after forced waiter cancelled", requestVal, err)
+		}
+	case <-requestCtx.Done():
+		t.Fatal("request waiter hung after the forced waiter cancelled")
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 request-ready follow-up", got)
+	}
+}
+
+func TestRefreshSingleFlight_CancelledRequestWaiterDoesNotStrandFollowUp(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	forcedJoined := make(chan struct{}, 1)
+	requestJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	requestWoke := make(chan struct{})
+	requestRelease := make(chan struct{})
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			select {
+			case requestJoined <- struct{}{}:
+			default:
+			}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+				return
+			}
+			select {
+			case <-requestWoke:
+			default:
+				close(requestWoke)
+				<-requestRelease
+			}
+		},
+	)
+
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			return nil
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	go func() {
+		_, _ = group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+	}()
+	<-forcedJoined
+
+	requestCtx, cancelRequest := context.WithCancel(WithRequestRefreshReadiness(context.Background()))
+	requestDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(requestCtx, "tok", false, checkReadiness, doRefresh)
+		requestDone <- err
+	}()
+	<-requestJoined
+
+	close(probeRelease)
+	<-forcedWoke
+	<-requestWoke
+	close(requestRelease)
+	cancelRequest()
+	if err := <-requestDone; !errors.Is(err, context.Canceled) {
+		close(forcedRelease)
+		t.Fatalf("request err = %v, want context.Canceled", err)
+	}
+	cancelForced()
+	close(forcedRelease)
+
+	followCtx, cancelFollow := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelFollow()
+	_, errFollow := group.DoCancellable(followCtx, "tok", false, checkReadiness, doRefresh)
+	if errFollow == nil || errors.Is(errFollow, context.DeadlineExceeded) || errors.Is(errFollow, context.Canceled) {
+		t.Fatalf("follow-up background refresh err = %v, want deferred readiness without hanging", errFollow)
+	}
+	if !errors.Is(errFollow, ErrRefreshDeferred) {
+		t.Fatalf("follow-up background refresh err = %v, want ErrRefreshDeferred", errFollow)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after cancelled waiters", got)
+	}
+}
+
+func TestRefreshSingleFlight_RequestNewcomerRetriesAfterForcedCancel(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	forcedJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+			}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+			}
+		},
+	)
+
+	var refreshCalls atomic.Int32
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			return nil
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		refreshCalls.Add(1)
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	go func() {
+		_, _ = group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+	}()
+	<-forcedJoined
+	close(probeRelease)
+	<-forcedWoke
+
+	requestCtx, cancelRequest := context.WithTimeout(WithRequestRefreshReadiness(context.Background()), 2*time.Second)
+	defer cancelRequest()
+	requestDone := make(chan error, 1)
+	var requestVal string
+	go func() {
+		val, err := group.DoCancellable(requestCtx, "tok", false, checkReadiness, doRefresh)
+		requestVal = val
+		requestDone <- err
+	}()
+
+	cancelForced()
+	close(forcedRelease)
+
+	select {
+	case err := <-requestDone:
+		if err != nil || requestVal != "rotated-token" {
+			t.Fatalf("request newcomer outcome = (%q, %v), want rotated-token after forced cancel", requestVal, err)
+		}
+	case <-requestCtx.Done():
+		t.Fatal("request newcomer hung or expired after the forced waiter cancelled")
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 request-ready follow-up", got)
+	}
+}
+
+func TestRefreshSingleFlight_RequestFollowUpDeferralDoesNotStrandKey(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	requestJoined := make(chan struct{}, 1)
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if !skipReadiness {
+				select {
+				case requestJoined <- struct{}{}:
+				default:
+				}
+			}
+		},
+		nil,
+	)
+
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			return ErrRefreshDeferred
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	requestDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		requestDone <- err
+	}()
+	<-requestJoined
+	close(probeRelease)
+	if err := <-requestDone; !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("request follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+
+	followCtx, cancelFollow := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelFollow()
+	_, errFollow := group.DoCancellable(followCtx, "tok", false, checkReadiness, doRefresh)
+	if errFollow == nil || errors.Is(errFollow, context.DeadlineExceeded) || errors.Is(errFollow, context.Canceled) {
+		t.Fatalf("later background refresh err = %v, want deferred readiness without hanging", errFollow)
+	}
+	if !errors.Is(errFollow, ErrRefreshDeferred) {
+		t.Fatalf("later background refresh err = %v, want ErrRefreshDeferred", errFollow)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after deferred follow-up", got)
+	}
+}
+
+func TestRefreshSingleFlight_RequestNewcomerFollowUpDeferralDoesNotStrandKey(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	followEntered := make(chan struct{})
+	followRelease := make(chan struct{})
+	requestJoined := make(chan struct{}, 2)
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if !skipReadiness {
+				requestJoined <- struct{}{}
+			}
+		},
+		nil,
+	)
+
+	var requestChecks atomic.Int32
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			if requestChecks.Add(1) == 1 {
+				close(followEntered)
+				<-followRelease
+			}
+			return ErrRefreshDeferred
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		firstDone <- err
+	}()
+	<-requestJoined
+	close(probeRelease)
+	<-followEntered
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		secondDone <- err
+	}()
+	<-requestJoined
+	close(followRelease)
+
+	if err := <-firstDone; !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("first request follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+	if err := <-secondDone; !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("request newcomer err = %v, want ErrRefreshDeferred", err)
+	}
+
+	followCtx, cancelFollow := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelFollow()
+	_, errFollow := group.DoCancellable(followCtx, "tok", false, checkReadiness, doRefresh)
+	if errFollow == nil || errors.Is(errFollow, context.DeadlineExceeded) || errors.Is(errFollow, context.Canceled) {
+		t.Fatalf("later background refresh err = %v, want deferred readiness without hanging", errFollow)
+	}
+	if !errors.Is(errFollow, ErrRefreshDeferred) {
+		t.Fatalf("later background refresh err = %v, want ErrRefreshDeferred", errFollow)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after deferred newcomer follow-up", got)
 	}
 }

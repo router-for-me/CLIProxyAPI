@@ -6,14 +6,14 @@ import (
 )
 
 // RefreshSingleFlight deduplicates concurrent OAuth token refreshes by key while
-// coordinating normal (readiness-gated) and forced (skip-readiness) callers.
+// coordinating background, request-ready, and forced (skip-readiness) callers.
 //
-// When a normal leader defers before sending any HTTP request due to platform
-// standby readiness, all forced callers already waiting on that flight are
-// atomically handed off to a single shared follow-up flight installed under the
-// same key before the deferred flight releases. Exactly one forced waiter
-// executes that follow-up HTTP refresh and every other waiter shares its result
-// without resubmitting a single-use refresh token.
+// When a background leader defers before sending any HTTP request due to platform
+// standby readiness, forced and request-ready callers already waiting on that
+// flight are atomically handed off to a single shared follow-up flight installed
+// under the same key before the deferred flight releases. Forced follow-up skips
+// readiness. Request-ready follow-up rechecks readiness with the waiter context
+// so S0 display-off renewals can proceed without bypassing S3 or settle guards.
 type RefreshSingleFlight[T any] struct {
 	mu      sync.Mutex
 	flights map[string]*refreshFlight[T]
@@ -27,10 +27,25 @@ type refreshFlight[T any] struct {
 	val  T
 	err  error
 
-	finished      bool
-	forcedWaiters int
-	promoted      *refreshFlight[T]
-	started       bool
+	finished       bool
+	forcedWaiters  int
+	requestWaiters int
+	skipReadiness  bool
+	promoted       *refreshFlight[T]
+	started        bool
+	followUp       bool
+	takeover       chan struct{}
+}
+
+func closeFlightTakeover[T any](f *refreshFlight[T]) {
+	if f == nil || f.takeover == nil {
+		return
+	}
+	select {
+	case <-f.takeover:
+	default:
+		close(f.takeover)
+	}
 }
 
 // Clear removes all tracked in-flight entries and test hooks.
@@ -93,6 +108,8 @@ func (g *RefreshSingleFlight[T]) do(
 		ctx = context.Background()
 	}
 
+	requestReadiness := !skipReadiness && HasRequestRefreshReadiness(ctx)
+
 	g.mu.Lock()
 	if g.flights == nil {
 		g.flights = make(map[string]*refreshFlight[T])
@@ -100,23 +117,31 @@ func (g *RefreshSingleFlight[T]) do(
 	f, exists := g.flights[key]
 	if !exists {
 		f = &refreshFlight[T]{
-			done:    make(chan struct{}),
-			started: true,
+			done:          make(chan struct{}),
+			started:       true,
+			skipReadiness: skipReadiness,
 		}
 		g.flights[key] = f
 		g.mu.Unlock()
 		return g.runFlight(ctx, key, f, skipReadiness, checkReadiness, refresh)
 	}
-	// If a promoted forced follow-up flight is installed under key and has not started yet,
-	// any arriving forced caller immediately claims and runs it so no forced caller can be
-	// stranded waiting on an unstarted promoted flight.
-	if skipReadiness && !f.started && !f.finished {
-		f.started = true
+	if !f.started && !f.finished {
+		if skipReadiness {
+			f.forcedWaiters++
+		} else if requestReadiness {
+			f.requestWaiters++
+		}
+		onJoin := g.onJoin
 		g.mu.Unlock()
-		return g.runFlight(ctx, key, f, true, checkReadiness, refresh)
+		if onJoin != nil {
+			onJoin(key, skipReadiness)
+		}
+		return g.waitForFollowUp(ctx, key, f, f, skipReadiness, requestReadiness, cancellableWait, checkReadiness, refresh)
 	}
 	if skipReadiness {
 		f.forcedWaiters++
+	} else if requestReadiness {
+		f.requestWaiters++
 	}
 	onJoin := g.onJoin
 	onAfterWait := g.onAfterWait
@@ -129,11 +154,11 @@ func (g *RefreshSingleFlight[T]) do(
 	if cancellableWait {
 		select {
 		case <-ctx.Done():
-			g.releaseCancelledForcedWaiter(key, f, skipReadiness)
+			g.releaseCancelledFollowUpWaiter(key, f, skipReadiness, requestReadiness)
 			return zero, ctx.Err()
 		case <-f.done:
 			if errCtx := ctx.Err(); errCtx != nil {
-				g.releaseCancelledForcedWaiter(key, f, skipReadiness)
+				g.releaseCancelledFollowUpWaiter(key, f, skipReadiness, requestReadiness)
 				return zero, errCtx
 			}
 		}
@@ -145,65 +170,125 @@ func (g *RefreshSingleFlight[T]) do(
 		onAfterWait(key, skipReadiness)
 	}
 
-	if !skipReadiness || f.promoted == nil {
+	if f.promoted == nil || (!skipReadiness && !requestReadiness) {
 		return f.val, f.err
 	}
 
 	next := f.promoted
 	if cancellableWait {
 		if errCtx := ctx.Err(); errCtx != nil {
-			g.releaseCancelledForcedWaiter(key, f, true)
+			g.releaseCancelledFollowUpWaiter(key, f, skipReadiness, requestReadiness)
 			return zero, errCtx
 		}
 	}
-
-	g.mu.Lock()
-	runNext := !next.started && !next.finished
-	if runNext {
-		next.started = true
-	}
-	g.mu.Unlock()
-
-	if runNext {
-		return g.runFlight(ctx, key, next, true, checkReadiness, refresh)
-	}
-
-	if cancellableWait {
-		select {
-		case <-ctx.Done():
-			return zero, ctx.Err()
-		case <-next.done:
-			if errCtx := ctx.Err(); errCtx != nil {
-				return zero, errCtx
-			}
-			return next.val, next.err
-		}
-	}
-	<-next.done
-	return next.val, next.err
+	return g.waitForFollowUp(ctx, key, f, next, skipReadiness, requestReadiness, cancellableWait, checkReadiness, refresh)
 }
 
-func (g *RefreshSingleFlight[T]) releaseCancelledForcedWaiter(key string, f *refreshFlight[T], skipReadiness bool) {
-	if !skipReadiness {
+func (g *RefreshSingleFlight[T]) waitForFollowUp(
+	ctx context.Context,
+	key string,
+	owner *refreshFlight[T],
+	next *refreshFlight[T],
+	skipReadiness, requestReadiness, cancellableWait bool,
+	checkReadiness func(context.Context) error,
+	refresh func(context.Context) (T, error),
+) (T, error) {
+	var zero T
+	sawTakeover := false
+	for {
+		g.mu.Lock()
+		if next.finished {
+			val, err := next.val, next.err
+			g.mu.Unlock()
+			return val, err
+		}
+		if !next.started && (skipReadiness || (requestReadiness && !next.skipReadiness)) {
+			next.started = true
+			g.mu.Unlock()
+			return g.runFlight(ctx, key, next, skipReadiness, checkReadiness, refresh)
+		}
+		var takeover <-chan struct{}
+		if !sawTakeover {
+			takeover = next.takeover
+		}
+		g.mu.Unlock()
+
+		if cancellableWait {
+			select {
+			case <-ctx.Done():
+				g.releaseCancelledFollowUpWaiter(key, owner, skipReadiness, requestReadiness)
+				return zero, ctx.Err()
+			case <-next.done:
+				if errCtx := ctx.Err(); errCtx != nil {
+					g.releaseCancelledFollowUpWaiter(key, owner, skipReadiness, requestReadiness)
+					return zero, errCtx
+				}
+			case <-takeover:
+				sawTakeover = true
+			}
+		} else {
+			select {
+			case <-next.done:
+			case <-takeover:
+				sawTakeover = true
+			}
+		}
+	}
+}
+
+func followUpWaiterCounts[T any](owner, next *refreshFlight[T]) (int, int) {
+	forced := 0
+	request := 0
+	if owner != nil {
+		forced += owner.forcedWaiters
+		request += owner.requestWaiters
+	}
+	if next != nil && next != owner {
+		forced += next.forcedWaiters
+		request += next.requestWaiters
+	}
+	return forced, request
+}
+
+func (g *RefreshSingleFlight[T]) releaseCancelledFollowUpWaiter(key string, f *refreshFlight[T], skipReadiness, requestReadiness bool) {
+	if !skipReadiness && !requestReadiness {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if f.forcedWaiters > 0 {
+	if skipReadiness && f.forcedWaiters > 0 {
 		f.forcedWaiters--
 	}
-	if !f.finished || f.promoted == nil {
-		return
+	if requestReadiness && f.requestWaiters > 0 {
+		f.requestWaiters--
 	}
 	next := f.promoted
-	if !next.started && !next.finished && f.forcedWaiters == 0 {
+	if next == nil && !f.started {
+		next = f
+	}
+	if next == nil {
+		return
+	}
+	if f.promoted != nil && !f.finished {
+		return
+	}
+	forced, request := followUpWaiterCounts(f, next)
+	if !next.started && !next.finished && forced == 0 && request == 0 {
 		next.err = f.err
+		if next.err == nil {
+			next.err = ErrRefreshDeferred
+		}
 		next.finished = true
 		if g.flights[key] == next {
 			delete(g.flights, key)
 		}
 		close(next.done)
+		return
+	}
+	if !next.started && !next.finished && forced == 0 && request > 0 {
+		next.skipReadiness = false
+		closeFlightTakeover(next)
 	}
 }
 
@@ -241,9 +326,12 @@ func (g *RefreshSingleFlight[T]) runFlight(
 			g.mu.Lock()
 			f.err = errReady
 			f.finished = true
-			if f.forcedWaiters > 0 {
+			if !f.followUp && (f.forcedWaiters > 0 || f.requestWaiters > 0) {
 				next := &refreshFlight[T]{
-					done: make(chan struct{}),
+					done:          make(chan struct{}),
+					skipReadiness: f.forcedWaiters > 0,
+					followUp:      true,
+					takeover:      make(chan struct{}),
 				}
 				f.promoted = next
 				if g.flights == nil {
