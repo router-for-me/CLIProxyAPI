@@ -2097,6 +2097,9 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if claudeRefreshBackoffActive(current, now) {
 		return false
 	}
+	if !current.HasValidAccessToken(now) && !authHasRefreshCredential(current) {
+		return false
+	}
 	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, checkModel, now, true)
 	if blocked {
 		return false
@@ -2294,6 +2297,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 				return auth, executor, provider, picked, true, errPick
 			}
 			poolChanged = false
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		}
 		activePriority = priority
 		haveActivePriority = true
@@ -2305,6 +2309,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			continue
 		}
 		if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), id, authAccessToken(current)); errRefresh == nil {
@@ -2315,6 +2320,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		} else if isRequestStopError(errRefresh) {
 			return nil, nil, "", false, poolChanged, errRefresh
 		}
