@@ -343,6 +343,15 @@ func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
 	}
 }
 
+func TestQuotaSnapshotIdentityMatchesConfigBackedUpdate(t *testing.T) {
+	current := &coreauth.Auth{Provider: "workbuddy", Metadata: map[string]any{"account_id": "same"}}
+	updated := current.Clone()
+	updated.Attributes = map[string]string{"priority": "10"}
+	if !coreauth.QuotaSnapshotIdentityMatches(current, updated) {
+		t.Fatal("non-identity config changes must retain the same quota identity")
+	}
+}
+
 func TestAuthFilesList_IncludesQuotaSupport(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	authWithPlugin := &coreauth.Auth{

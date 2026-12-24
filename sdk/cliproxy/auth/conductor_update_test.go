@@ -45,19 +45,40 @@ func TestQuotaSnapshotIdentityRequiresClaudeAccountAndOrganization(t *testing.T)
 	base := &Auth{Provider: "claude", Metadata: map[string]any{
 		"account_uuid": "account-a", "organization_uuid": "organization-a",
 	}}
-	if !quotaSnapshotIdentityMatches(base, base.Clone()) {
+	if !QuotaSnapshotIdentityMatches(base, base.Clone()) {
 		t.Fatal("matching Claude account and organization identity should preserve snapshots")
 	}
 	missing := &Auth{Provider: "claude", Metadata: map[string]any{
 		"account_id": "same", "base_url": "",
 	}}
-	if quotaSnapshotIdentityMatches(missing, missing.Clone()) {
+	if QuotaSnapshotIdentityMatches(missing, missing.Clone()) {
 		t.Fatal("missing Claude native identity must not preserve snapshots")
 	}
 	changed := base.Clone()
 	changed.Metadata["organization_uuid"] = "organization-b"
-	if quotaSnapshotIdentityMatches(base, changed) {
+	if QuotaSnapshotIdentityMatches(base, changed) {
 		t.Fatal("changed Claude organization must not preserve snapshots")
+	}
+}
+
+func TestManager_UpdatePreservesQuotaSnapshotForConfigBackedIdentityChange(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	observed := time.Now().UTC()
+	if _, errRegister := m.Register(context.Background(), &Auth{
+		ID: "config-quota-auth", Provider: "workbuddy", Metadata: map[string]any{"account_id": "same"},
+		QuotaBuckets: []pluginapi.QuotaBucket{{Window: "daily"}}, QuotaSnapshotAt: observed,
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	updated, errUpdate := m.Update(context.Background(), &Auth{
+		ID: "config-quota-auth", Provider: "workbuddy", Metadata: map[string]any{"account_id": "same"},
+		Attributes: map[string]string{"priority": "10"},
+	})
+	if errUpdate != nil {
+		t.Fatalf("update auth: %v", errUpdate)
+	}
+	if !updated.QuotaSnapshotAt.Equal(observed) || len(updated.QuotaBuckets) != 1 {
+		t.Fatalf("config update lost quota snapshot: (%v, %+v)", updated.QuotaSnapshotAt, updated.QuotaBuckets)
 	}
 }
 

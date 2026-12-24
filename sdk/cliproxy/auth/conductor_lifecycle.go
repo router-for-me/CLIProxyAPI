@@ -597,7 +597,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
-	if isFileSnapshot && quotaSnapshotIdentityMatches(existing, auth) {
+	if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && quotaSnapshotIdentityMatches(existing, auth) {
 		auth.QuotaBuckets = existing.Clone().QuotaBuckets
 		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
 	}
@@ -1023,7 +1023,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
 }
 
-func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+// QuotaSnapshotIdentityMatches reports whether cached quota data can safely
+// move between two representations of the same credential identity.
+func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
 	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
 		return false
 	}
@@ -1041,6 +1043,10 @@ func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
 	existingAccount := authMetadataString(existing, "account_id")
 	updatedAccount := authMetadataString(updated, "account_id")
 	return existingAccount != "" && existingAccount == updatedAccount
+}
+
+func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	return QuotaSnapshotIdentityMatches(existing, updated)
 }
 
 // reconcileReenabledAuthState reconciles availability and status when a

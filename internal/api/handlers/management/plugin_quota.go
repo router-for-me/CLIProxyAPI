@@ -162,30 +162,7 @@ func quotaFetchAuthStillCurrent(fetched, current *coreauth.Auth) bool {
 	if fetched.CredentialVersion != 0 && current.CredentialVersion != 0 {
 		return fetched.CredentialVersion == current.CredentialVersion
 	}
-	provider := strings.ToLower(strings.TrimSpace(fetched.Provider))
-	if provider == "claude" || provider == "anthropic" {
-		return quotaFetchMetadataString(fetched, "account_uuid") != "" &&
-			quotaFetchMetadataString(fetched, "account_uuid") == quotaFetchMetadataString(current, "account_uuid") &&
-			quotaFetchMetadataString(fetched, "organization_uuid") != "" &&
-			quotaFetchMetadataString(fetched, "organization_uuid") == quotaFetchMetadataString(current, "organization_uuid")
-	}
-	accountID := quotaFetchMetadataString(fetched, "account_id")
-	return accountID != "" && accountID == quotaFetchMetadataString(current, "account_id")
-}
-
-func quotaFetchMetadataString(auth *coreauth.Auth, key string) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Metadata != nil {
-		if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	if auth.Attributes != nil {
-		return strings.TrimSpace(auth.Attributes[key])
-	}
-	return ""
+	return coreauth.QuotaSnapshotIdentityMatches(fetched, current)
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.
