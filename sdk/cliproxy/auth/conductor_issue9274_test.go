@@ -6591,3 +6591,223 @@ func TestClaudeCountTokensAffinityRecoverySkipsLowerPriorityBackup_Issue9274(t *
 		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
 	}
 }
+
+func TestClaudeBlockedAffinityBindingKeepsPreferredTierRecovery_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	bound, errBound := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-blocked-bind-tier",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-bound",
+			"refresh_token": "claude-refresh-bound",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		},
+	})
+	if errBound != nil {
+		t.Fatal(errBound)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(bound.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(bound.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-blocked-bind-tier"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     bound.ID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-blocked-bind-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-blocked-bind-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	exec.mu.Lock()
+	exec.lastAuthID = ""
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want recovery of the higher-priority replacement", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if served != primary.ID {
+		t.Fatalf("served credential = %s, want higher-priority %s", served, primary.ID)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the preferred priority tier", refreshes)
+	}
+	recoveredBackup, okBackup := manager.GetByID(backup.ID)
+	if okBackup && recoveredBackup != nil && recoveredBackup.HasValidAccessToken(time.Now()) {
+		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
+	}
+}
+
+func TestClaudeNeverRebindProbeReplacesExpiredJWTSibling_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	bound, errBound := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-jwt-bound",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-bound",
+			"refresh_token": "claude-refresh-bound",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		},
+	})
+	if errBound != nil {
+		t.Fatal(errBound)
+	}
+	sibling, errSibling := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-jwt-sibling",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.sig",
+			"refresh_token": "claude-refresh-sibling",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errSibling != nil {
+		t.Fatal(errSibling)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(bound.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(sibling.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(bound.ID)
+		reg.UnregisterClient(sibling.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-jwt-sibling"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	if boundID != bound.ID {
+		t.Fatalf("bound credential = %s, want %s", boundID, bound.ID)
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == sibling.ID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: sibling.ID}, true, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{}, false, nil
+		},
+	})
+
+	exec.mu.Lock()
+	exec.lastAuthID = ""
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery of the expired JWT sibling", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if served != sibling.ID {
+		t.Fatalf("served credential = %s, want sibling %s", served, sibling.ID)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the expired JWT sibling", refreshes)
+	}
+}

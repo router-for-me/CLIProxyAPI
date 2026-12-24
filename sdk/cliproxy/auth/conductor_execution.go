@@ -2055,8 +2055,20 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if !ok || affinity == nil {
 		return false
 	}
-	_, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
-	return bound
+	boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
+	if !bound {
+		return false
+	}
+	current, ok := m.GetByID(boundID)
+	if !ok || current == nil {
+		return false
+	}
+	checkModel := routeModel
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
+		checkModel = resolved
+	}
+	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, checkModel, time.Now(), true)
+	return !blocked
 }
 
 func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) []string {

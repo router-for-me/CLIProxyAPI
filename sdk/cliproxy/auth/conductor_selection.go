@@ -1655,10 +1655,7 @@ func simulateClaudePostRefreshAuth(auth *Auth, now time.Time) *Auth {
 	if clone.Metadata == nil {
 		clone.Metadata = make(map[string]any)
 	}
-	currentToken := authAccessToken(clone)
-	if currentToken == "" || clone.RejectedAccessToken == currentToken {
-		clone.Metadata["access_token"] = "post-refresh"
-	}
+	clone.Metadata["access_token"] = "post-refresh"
 	clone.RejectedAccessToken = ""
 	clone.RejectedSIWCAccessToken = ""
 	clone.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339)
