@@ -97,14 +97,22 @@ func (m *Manager) claimTransientProbe(ctx context.Context, selected *Auth, model
 	if state == nil || state.transientProbeDelay == 0 {
 		return nil
 	}
-	now := time.Now()
-	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, now, opts.Headers); blocked ||
-		(state.transientProbeOwner != nil && !state.transientProbeOwner.ended.Load()) {
+	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, time.Now(), opts.Headers); blocked {
 		return &Error{Code: "auth_unavailable", Message: "Codex recovery probe pending", HTTPStatus: http.StatusServiceUnavailable}
 	}
 	scope := inFlightScopeFromContext(ctx)
 	if scope == nil || scope.ended.Load() || ctx.Err() != nil {
 		return &Error{Code: "auth_unavailable", Message: "Codex recovery probe unavailable", HTTPStatus: http.StatusServiceUnavailable}
+	}
+	if owner := state.transientProbeOwner; owner != nil && !owner.ended.Load() {
+		// Nested model callbacks can finish the owner's preparation without
+		// taking ownership or changing the pending probe as a side effect.
+		for parent := scope.parent; parent != nil && !parent.ended.Load(); parent = parent.parent {
+			if parent == owner {
+				return nil
+			}
+		}
+		return &Error{Code: "auth_unavailable", Message: "Codex recovery probe pending", HTTPStatus: http.StatusServiceUnavailable}
 	}
 	state.transientProbeOwner = scope
 	return nil

@@ -325,3 +325,45 @@ func TestSingleCodexTransientProbeSurvivesCooldownRestore(t *testing.T) {
 		t.Fatal("restoring cooldowns discarded the live recovery probe")
 	}
 }
+
+func TestTransientProbeCompactionKeepsParentAdmissionUntilAttemptEnds(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	const model = "gpt-6.2"
+	state := &ModelState{transientProbeDelay: transientProbeInitialDelay}
+	credential := &Auth{ID: "codex", Provider: "codex", Status: StatusActive, ModelStates: map[string]*ModelState{model: state}}
+	m.auths[credential.ID] = credential
+
+	newRequest := func(parent context.Context) context.Context {
+		scope := m.beginInFlight("")
+		t.Cleanup(scope.end)
+		return contextWithInFlightScope(parent, scope)
+	}
+	parent := newRequest(context.Background())
+	child := newRequest(parent)
+	contender := newRequest(context.Background())
+	claim := func(ctx context.Context) error {
+		return m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{})
+	}
+	if err := claim(parent); err != nil {
+		t.Fatalf("parent could not claim probe: %v", err)
+	}
+	if err := claim(child); err != nil {
+		t.Fatalf("nested execution could not use parent admission: %v", err)
+	}
+	result := Result{AuthID: credential.ID, Provider: "codex", Model: model, RouteModel: model, ExecutionSeq: m.NextExecutionSeq(), Error: &Error{HTTPStatus: http.StatusBadGateway}}
+	m.recordAvailabilityNeutralResult(child, result)
+	if state.transientProbeOwner != inFlightScopeFromContext(parent) {
+		t.Fatal("nested attempt released the parent admission")
+	}
+	if err := claim(contender); err == nil {
+		t.Fatal("unrelated request reused the parent's admission")
+	}
+	m.recordAvailabilityNeutralResult(parent, result)
+	if state.transientProbeOwner != nil || state.transientProbeDelay != transientProbeInitialDelay {
+		t.Fatal("availability-neutral failure retained ownership or changed the probe delay")
+	}
+	if err := claim(parent); err != nil {
+		t.Fatalf("parent retry could not reclaim the probe: %v", err)
+	}
+}

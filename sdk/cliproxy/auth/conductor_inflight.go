@@ -36,6 +36,7 @@ func newInFlightTracker() *inFlightTracker {
 
 // inFlightScope represents one tracked execution until its end is called.
 type inFlightScope struct {
+	parent   *inFlightScope
 	tracker  *inFlightTracker
 	provider string
 	done     sync.Once
@@ -216,6 +217,8 @@ func contextWithInFlightScope(ctx context.Context, scope *inFlightScope) context
 	if ctx == nil || scope == nil {
 		return ctx
 	}
+	// Host model callbacks keep the parent execution context.
+	scope.parent = inFlightScopeFromContext(ctx)
 	return context.WithValue(ctx, inFlightScopeContextKey{}, scope)
 }
 

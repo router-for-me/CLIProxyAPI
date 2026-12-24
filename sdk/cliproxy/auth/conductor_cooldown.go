@@ -3834,6 +3834,17 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	defer releaseMutation()
 	m.mu.Lock()
 	if auth, ok := m.auths[result.AuthID]; ok && auth != nil {
+		if scope := inFlightScopeFromContext(ctx); scope != nil && auth.Provider == "codex" && !result.Success {
+			model := result.Model
+			if result.RouteModel != "" {
+				model = m.selectionModelForAuth(auth, result.RouteModel)
+			}
+			if state := existingModelState(auth, model); state != nil && state.transientProbeOwner == scope {
+				// Compact failures do not update availability, but the
+				// completed attempt must let the next retry claim the slot.
+				state.transientProbeOwner = nil
+			}
+		}
 		if isStaleExecutionResult(result, auth) {
 			m.mu.Unlock()
 			releaseMutation()
