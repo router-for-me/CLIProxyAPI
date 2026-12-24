@@ -1774,13 +1774,20 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 	return false, "", nil
 }
 
-func (m *Manager) resolvedAvailableAuth(authID string) (*Auth, ProviderExecutor, string, bool) {
+func (m *Manager) resolvedAvailableAuth(ctx context.Context, authID, routeModel string, opts cliproxyexecutor.Options) (*Auth, ProviderExecutor, string, bool) {
 	authID = strings.TrimSpace(authID)
 	if m == nil || authID == "" {
 		return nil, nil, "", false
 	}
 	auth, ok := m.GetByID(authID)
-	if !ok || auth == nil || !auth.HasValidAccessToken(time.Now()) {
+	if !ok || auth == nil || auth.Disabled || auth.Status == StatusDisabled || !auth.HasValidAccessToken(time.Now()) {
+		return nil, nil, "", false
+	}
+	checkModel := routeModel
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+		checkModel = resolved
+	}
+	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, checkModel, time.Now(), opts.Headers); blocked {
 		return nil, nil, "", false
 	}
 	provider := canonicalSchedulingProvider(executorKeyFromAuth(auth))

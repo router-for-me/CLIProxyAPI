@@ -5724,3 +5724,252 @@ func TestClaudeNeverRebindPluginProbeClearsRejectedSiblingToken_Issue9274(t *tes
 		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
 	}
 }
+
+type issue9274AntigravityExecutor struct {
+	mu         sync.Mutex
+	lastAuthID string
+}
+
+func (e *issue9274AntigravityExecutor) Identifier() string { return "antigravity" }
+
+func (e *issue9274AntigravityExecutor) Execute(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	if auth != nil {
+		e.mu.Lock()
+		e.lastAuthID = auth.ID
+		e.mu.Unlock()
+	}
+	return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+}
+
+func (e *issue9274AntigravityExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	_, err := e.Execute(ctx, auth, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan cliproxyexecutor.StreamChunk, 1)
+	ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"ok":true}`)}
+	close(ch)
+	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+}
+
+func (e *issue9274AntigravityExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	return auth.Clone(), nil
+}
+
+func (e *issue9274AntigravityExecutor) CountTokens(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return e.Execute(ctx, auth, req, opts)
+}
+
+func (e *issue9274AntigravityExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestAntigravityKeepaliveDoesNotProbePluginDuringRecovery_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274AntigravityExecutor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "ag-standby-keepalive-a",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token": "valid-access-a",
+			"expired":      time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "ag-standby-keepalive-b",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token": "valid-access-b",
+			"expired":      time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "antigravity", []*registry.ModelInfo{{ID: "gemini-4-carbon-high"}})
+	reg.RegisterClient(authB.ID, "antigravity", []*registry.ModelInfo{{ID: "gemini-4-carbon-high"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	bindPayload := []byte(`{"request":{"sessionId":"sess-9274-keepalive","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+	opts := cliproxyexecutor.Options{
+		OriginalRequest: bindPayload,
+		Metadata:        map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: bindPayload}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authA.ID
+	if boundID == authA.ID {
+		siblingID = authB.ID
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "antigravity",
+		Model:      "gemini-4-carbon-high",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == siblingID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: siblingID}, true, nil
+				}
+			}
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{Handled: true, AuthID: req.Candidates[0].ID}, true, nil
+		},
+	})
+
+	keepalivePayload := []byte(`{"request":{"sessionId":"sess-9274-keepalive","labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`)
+	_, errKeepalive := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: "gemini-4-carbon-high", Payload: keepalivePayload}, cliproxyexecutor.Options{
+		OriginalRequest: keepalivePayload,
+		Metadata:        map[string]any{},
+	})
+	if errKeepalive == nil {
+		exec.mu.Lock()
+		served := exec.lastAuthID
+		exec.mu.Unlock()
+		t.Fatalf("keepalive Execute() served %s, want bound-credential refusal", served)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if served != boundID {
+		t.Fatalf("keepalive served credential = %s, want bound %s only", served, boundID)
+	}
+}
+
+func TestClaudeProbeReuseRechecksLiveRestrictions_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-quota",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     registered.ID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+
+	if _, _, _, ok := manager.resolvedAvailableAuth(ctx, registered.ID, "claude-opus-5-5", cliproxyexecutor.Options{}); ok {
+		t.Fatal("resolvedAvailableAuth() reused a quota-blocked credential")
+	}
+
+	multi, errMulti := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-probe-quota-multi",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-multi",
+			"refresh_token": "claude-refresh-multi",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errMulti != nil {
+		t.Fatal(errMulti)
+	}
+	reg.RegisterClient(multi.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}, {ID: "claude-sonnet-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(multi.ID) })
+	manager.MarkResult(ctx, Result{
+		AuthID:     multi.ID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+	manager.mu.Lock()
+	currentMulti := manager.auths[multi.ID]
+	currentMulti.Unavailable = false
+	currentMulti.Quota = QuotaState{}
+	currentMulti.NextRetryAfter = time.Time{}
+	if currentMulti.ModelStates == nil {
+		currentMulti.ModelStates = make(map[string]*ModelState)
+	}
+	currentMulti.ModelStates["claude-opus-5-5"] = &ModelState{
+		Unavailable:    true,
+		NextRetryAfter: time.Now().Add(time.Hour),
+		Quota: QuotaState{
+			Exceeded:      true,
+			Reason:        "quota",
+			NextRecoverAt: time.Now().Add(time.Hour),
+		},
+	}
+	currentMulti.ModelStates["claude-sonnet-5-5"] = &ModelState{}
+	snapshotMulti := currentMulti.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshotMulti)
+	}
+	liveMulti, _ := manager.GetByID(multi.ID)
+	opusBlocked, _, _ := isAuthBlockedForModel(liveMulti, "claude-opus-5-5", time.Now())
+	emptyBlocked, _, _ := isAuthBlockedForModel(liveMulti, "", time.Now())
+	if !opusBlocked {
+		t.Fatal("opus model was not quota-blocked")
+	}
+	if emptyBlocked {
+		t.Fatal("credential-wide check treated a single-model quota as blocking")
+	}
+	if _, _, _, ok := manager.resolvedAvailableAuth(ctx, multi.ID, "claude-opus-5-5", cliproxyexecutor.Options{}); ok {
+		t.Fatal("resolvedAvailableAuth() reused a credential quota-blocked for the request model")
+	}
+}

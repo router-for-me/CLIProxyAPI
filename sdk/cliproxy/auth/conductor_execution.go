@@ -1928,7 +1928,9 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
-		if neverBound && m.hasPluginScheduler() {
+		keepalivePayload := pickOpts.OriginalRequest
+		isAntigravityKeepalive := !isCountTokensOperationMetadata(pickOpts.Metadata) && mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
+		if neverBound && m.hasPluginScheduler() && !isAntigravityKeepalive {
 			if pluginTrace != nil && pluginTrace.consulted {
 				pluginOwnsPick = pluginTrace.handled
 			} else {
@@ -1939,6 +1941,9 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				pluginOwnsPick = ownsPick
 				probeAuthID = selectedID
 			}
+		}
+		if isAntigravityKeepalive {
+			return auth, executor, provider, errPick
 		}
 		if neverBound && !pluginOwnsPick {
 			if m.hasPluginScheduler() {
@@ -1968,7 +1973,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			if picked {
 				auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
 			} else if probeAuthID != "" {
-				if resolvedAuth, resolvedExecutor, resolvedProvider, ok := m.resolvedAvailableAuth(probeAuthID); ok {
+				if resolvedAuth, resolvedExecutor, resolvedProvider, ok := m.resolvedAvailableAuth(ctx, probeAuthID, routeModel, pickOpts); ok {
 					auth, executor, provider, errPick = resolvedAuth, resolvedExecutor, resolvedProvider, nil
 				} else if poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)) {
 					pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)

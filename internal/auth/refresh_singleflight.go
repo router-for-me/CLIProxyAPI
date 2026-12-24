@@ -32,6 +32,7 @@ type refreshFlight[T any] struct {
 	requestWaiters int
 	skipReadiness  bool
 	promoted       *refreshFlight[T]
+	owner          *refreshFlight[T]
 	started        bool
 	followUp       bool
 	takeover       chan struct{}
@@ -198,8 +199,14 @@ func (g *RefreshSingleFlight[T]) waitForFollowUp(
 	for {
 		g.mu.Lock()
 		if next.finished {
+			promoted := next.promoted
 			val, err := next.val, next.err
 			g.mu.Unlock()
+			if promoted != nil && (skipReadiness || requestReadiness) {
+				next = promoted
+				sawTakeover = false
+				continue
+			}
 			return val, err
 		}
 		if !next.started && (skipReadiness || (requestReadiness && !next.skipReadiness)) {
@@ -246,6 +253,10 @@ func followUpWaiterCounts[T any](owner, next *refreshFlight[T]) (int, int) {
 	if next != nil && next != owner {
 		forced += next.forcedWaiters
 		request += next.requestWaiters
+	}
+	if next != nil && next.owner != nil && next.owner != owner && next.owner != next {
+		forced += next.owner.forcedWaiters
+		request += next.owner.requestWaiters
 	}
 	return forced, request
 }
@@ -326,11 +337,12 @@ func (g *RefreshSingleFlight[T]) runFlight(
 			g.mu.Lock()
 			f.err = errReady
 			f.finished = true
-			if !f.followUp && (f.forcedWaiters > 0 || f.requestWaiters > 0) {
+			if f.forcedWaiters > 0 || (!f.followUp && f.requestWaiters > 0) {
 				next := &refreshFlight[T]{
 					done:          make(chan struct{}),
 					skipReadiness: f.forcedWaiters > 0,
 					followUp:      true,
+					owner:         f,
 					takeover:      make(chan struct{}),
 				}
 				f.promoted = next
