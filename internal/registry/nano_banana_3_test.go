@@ -7,15 +7,15 @@ import (
 
 func TestNanoBanana3ModelDefinitions(t *testing.T) {
 	sections := []struct {
-		name               string
-		models             []*ModelInfo
-		wantName           string
-		wantContextLength  int
-		wantMaxCompletion  int
-		wantInputLimit       int
-		wantOutputLimit      int
-		wantSupportsSearch   bool
-		wantNativeWebSearch  bool
+		name                string
+		models              []*ModelInfo
+		wantName            string
+		wantContextLength   int
+		wantMaxCompletion   int
+		wantInputLimit      int
+		wantOutputLimit     int
+		wantSupportsSearch  bool
+		wantNativeWebSearch bool
 	}{
 		{name: "gemini", models: GetGeminiModels(), wantName: "models/gemini-nano-banana-3", wantInputLimit: 131072, wantOutputLimit: 65536, wantNativeWebSearch: true},
 		{name: "vertex", models: GetGeminiVertexModels(), wantName: "models/gemini-nano-banana-3", wantInputLimit: 131072, wantOutputLimit: 65536, wantNativeWebSearch: true},

@@ -443,9 +443,16 @@ func TestAntigravityImagesGenerationsNanoBanana3(t *testing.T) {
 	})
 
 	handler := NewOpenAIAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
-	for _, reqModel := range []string{modelID, "antigravity/" + modelID, "work/gemini-future-banana-9"} {
-		t.Run(reqModel, func(t *testing.T) {
-			body := strings.NewReader(`{"model":"` + reqModel + `","prompt":"A minimalist banana icon","size":"1920x1080"}`)
+	for _, tc := range []struct {
+		model           string
+		wantImageConfig bool
+	}{
+		{model: modelID, wantImageConfig: true},
+		{model: "antigravity/" + modelID, wantImageConfig: true},
+		{model: "work/gemini-future-banana-9", wantImageConfig: false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			body := strings.NewReader(`{"model":"` + tc.model + `","prompt":"A minimalist banana icon","size":"1920x1080"}`)
 			resp := performImagesEndpointRequest(t, imagesGenerationsPath, "application/json", body, handler.ImagesGenerations)
 			if resp.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
@@ -454,13 +461,20 @@ func TestAntigravityImagesGenerationsNanoBanana3(t *testing.T) {
 				t.Fatalf("data[0].b64_json = %q, want %q; body=%s", got, pngB64, resp.Body.String())
 			}
 			mu.Lock()
+			lastPath := capturedPaths[len(capturedPaths)-1]
 			lastBody := capturedBodies[len(capturedBodies)-1]
 			mu.Unlock()
+			if !strings.Contains(lastPath, "streamGenerateContent") {
+				t.Fatalf("upstream path = %q, want streamGenerateContent via executeClaudeNonStream", lastPath)
+			}
 			if got := ojson.GetBytesNoCopy(lastBody, "requestType").String(); got != "image_gen" {
 				t.Fatalf("requestType = %q, want image_gen; body=%s", got, lastBody)
 			}
-			if !ojson.GetBytesNoCopy(lastBody, "request.generationConfig.imageConfig").IsObject() {
-				t.Fatalf("missing request.generationConfig.imageConfig (ModelSupportsImageGeneration missed prefixed model); body=%s", lastBody)
+			if got := ojson.GetBytesNoCopy(lastBody, "requestId").String(); !strings.HasPrefix(got, "image_gen/") {
+				t.Fatalf("requestId = %q, want image_gen/ prefix; body=%s", got, lastBody)
+			}
+			if tc.wantImageConfig && !ojson.GetBytesNoCopy(lastBody, "request.generationConfig.imageConfig").IsObject() {
+				t.Fatalf("missing request.generationConfig.imageConfig; body=%s", lastBody)
 			}
 		})
 	}

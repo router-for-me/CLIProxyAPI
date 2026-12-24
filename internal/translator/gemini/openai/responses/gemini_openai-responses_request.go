@@ -10,7 +10,6 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
@@ -60,7 +59,7 @@ func convertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte
 	// supports Gemini image output and tool_choice permits image_generation.
 	var imageGenTool ojson.Result
 	var imageGenMaskPart []byte
-	if modelSupportsImageGenerationForRequest(modelName, strings.TrimSpace(root.Get("model").String())) && AllowsResponsesImageGenerationToolChoice(root) {
+	if ModelSupportsImageGeneration(modelName) && AllowsResponsesImageGenerationToolChoice(root) {
 		if toolsArr := root.Get("tools"); toolsArr.Exists() && toolsArr.IsArray() {
 			toolsArr.ForEach(func(_, tool ojson.Result) bool {
 				if strings.EqualFold(strings.TrimSpace(tool.Get("type").String()), "image_generation") {
@@ -684,94 +683,49 @@ func lookupGeminiImageStaticModel(modelID string) bool {
 	if parsed == "" {
 		parsed = modelID
 	}
-	lower := strings.ToLower(parsed)
 	for _, channel := range geminiImageStaticChannels {
 		if isGeminiImageCapableModelInfo(registry.LookupStaticModelInfoByChannel(parsed, channel)) {
 			return true
-		}
-		if lower != parsed && isGeminiImageCapableModelInfo(registry.LookupStaticModelInfoByChannel(lower, channel)) {
-			return true
-		}
-		if channel == "antigravity" {
-			if family, _, ok := antigravitycatalog.BareGeminiFamilyID(parsed); ok && family != "" {
-				if isGeminiImageCapableModelInfo(registry.LookupStaticModelInfoByChannel(family, channel)) {
-					return true
-				}
-			}
 		}
 	}
 	return false
 }
 
-func stripGeminiResponsesModelsPrefixFold(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) >= len("models/") && strings.EqualFold(trimmed[:len("models/")], "models/") {
-		return strings.TrimSpace(trimmed[len("models/"):])
-	}
-	return trimmed
-}
-
-func geminiResponsesImageModelLookupCandidates(models ...string) []string {
-	candidates := make([]string, 0, len(models)*8)
-	appendUnique := func(cand string) {
-		cand = strings.TrimSpace(cand)
-		if cand == "" {
-			return
-		}
-		for _, existing := range candidates {
-			if existing == cand {
-				return
-			}
-		}
-		candidates = append(candidates, cand)
-	}
-	appendWithLower := func(cand string) {
-		appendUnique(cand)
-		if lower := strings.ToLower(strings.TrimSpace(cand)); lower != "" {
-			appendUnique(lower)
-		}
-	}
-	for _, raw := range models {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		base := strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)
-		plain := base
-		if idx := strings.LastIndex(plain, "/"); idx >= 0 {
-			plain = plain[idx+1:]
-		}
-		plain = stripGeminiResponsesModelsPrefixFold(plain)
-		plainBase := strings.TrimSpace(thinking.ParseSuffix(plain).ModelName)
-		appendWithLower(trimmed)
-		appendWithLower(base)
-		appendWithLower(plain)
-		appendWithLower(plainBase)
-	}
-	return candidates
-}
-
 // ModelSupportsImageGeneration reports whether modelID supports native Gemini
 // generateContent image output according to Gemini-scoped registry entries or static catalog.
 func ModelSupportsImageGeneration(modelID string) bool {
-	return modelSupportsImageGenerationForRequest(modelID, "")
-}
-
-func modelSupportsImageGenerationForRequest(modelID, payloadModel string) bool {
-	candidates := geminiResponsesImageModelLookupCandidates(modelID, payloadModel)
-	if len(candidates) == 0 {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
 		return false
+	}
+	base := strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)
+	plain := base
+	if idx := strings.LastIndex(plain, "/"); idx >= 0 {
+		plain = plain[idx+1:]
+	}
+	plain = strings.TrimPrefix(strings.TrimSpace(plain), "models/")
+	plainBase := strings.TrimSpace(thinking.ParseSuffix(plain).ModelName)
+	rawCandidates := []string{trimmed, base, plain, plainBase}
+	candidates := make([]string, 0, len(rawCandidates))
+	for _, cand := range rawCandidates {
+		if cand == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range candidates {
+			if existing == cand {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidates = append(candidates, cand)
+		}
 	}
 
 	modelRegistry := registry.GetGlobalRegistry()
-	vetoedExactPrefixed := false
 	for _, cand := range candidates {
-		providers := modelRegistry.GetModelProviders(cand)
-		if len(providers) == 0 {
-			continue
-		}
-		allExplicitNonImage := true
-		for _, provider := range providers {
+		for _, provider := range modelRegistry.GetModelProviders(cand) {
 			info := modelRegistry.GetModelInfo(cand, provider)
 			if isGeminiImageCapableModelInfo(info) {
 				return true
@@ -784,18 +738,7 @@ func modelSupportsImageGenerationForRequest(modelID, payloadModel string) bool {
 					}
 				}
 			}
-			if info == nil || len(info.SupportedOutputModalities) == 0 {
-				allExplicitNonImage = false
-			}
 		}
-		if allExplicitNonImage && strings.Contains(cand, "/") {
-			vetoedExactPrefixed = true
-		}
-	}
-	if vetoedExactPrefixed {
-		return false
-	}
-	for _, cand := range candidates {
 		if lookupGeminiImageStaticModel(cand) {
 			return true
 		}

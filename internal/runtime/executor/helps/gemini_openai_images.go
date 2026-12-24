@@ -569,10 +569,7 @@ func prepareGeminiOpenAIImageRequest(req cliproxyexecutor.Request, opts cliproxy
 		streamPrefix = "image_edit"
 	}
 
-	imageModel := strings.TrimSpace(PayloadRequestedModel(opts, req.Model))
-	if imageModel == "" {
-		imageModel = strings.TrimSpace(req.Model)
-	}
+	imageModel := strings.TrimSpace(req.Model)
 	var (
 		prompt         string
 		images         []string
