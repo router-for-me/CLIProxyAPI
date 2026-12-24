@@ -4623,3 +4623,162 @@ func TestClaudeRoundRobinRecoveryPrefersHigherPriority_Issue9274(t *testing.T) {
 		}
 	}
 }
+
+type issue9274RequestStopError struct{}
+
+func (issue9274RequestStopError) Error() string { return "claude refresh request stopped" }
+func (issue9274RequestStopError) IsRequestStop() bool {
+	return true
+}
+
+type issue9274RequestStopRefreshExecutor struct {
+	issue9274Executor
+}
+
+func (e *issue9274RequestStopRefreshExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	e.mu.Lock()
+	e.refreshes++
+	e.sawRequest = baseauth.HasRequestRefreshReadiness(ctx)
+	e.mu.Unlock()
+	if !baseauth.HasRequestRefreshReadiness(ctx) {
+		return nil, fmt.Errorf("Claude renewal deferred until interactive Windows wake: Modern Standby display off: %w", baseauth.ErrRefreshDeferred)
+	}
+	return nil, issue9274RequestStopError{}
+}
+
+func TestClaudeExpiredTokenRecoveryPropagatesRequestStop_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274RequestStopRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	reg := registry.GetGlobalRegistry()
+	expired := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	for _, id := range []string{"claude-standby-stop-a", "claude-standby-stop-b"} {
+		registered, errRegister := manager.Register(ctx, &Auth{
+			ID:       id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  id + "-expired",
+				"refresh_token": id + "-refresh",
+				"expired":       expired,
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+	}
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want request-stop from expired-token renewal")
+	}
+	if !isRequestStopError(errExec) {
+		t.Fatalf("Execute() error = %v, want request-stop from expired-token renewal", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 before the request-stop ends recovery", refreshes)
+	}
+	if served != "" {
+		t.Fatalf("served credential = %s, want none after request-stop", served)
+	}
+}
+
+func TestClaudeBoundRefreshPropagatesRequestStop_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274RequestStopRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-bound-stop-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-bound-stop-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-bound-stop"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+
+	manager.mu.Lock()
+	bound := manager.auths[boundID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := bound.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.lastAuthID = ""
+	exec.mu.Unlock()
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts)
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want request-stop from bound expired-token renewal")
+	}
+	if !isRequestStopError(errExec) {
+		t.Fatalf("Execute() error = %v, want request-stop from bound expired-token renewal", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 bound renewal that returns request-stop", refreshes)
+	}
+	if served != "" {
+		t.Fatalf("served credential = %s, want none after bound request-stop", served)
+	}
+}
