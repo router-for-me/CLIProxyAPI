@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -7041,5 +7042,63 @@ func TestClaudeTriedAffinityBindingKeepsPreferredTierRecovery_Issue9274(t *testi
 	recoveredBackup, okBackup := manager.GetByID(backup.ID)
 	if okBackup && recoveredBackup != nil && recoveredBackup.HasValidAccessToken(time.Now()) {
 		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
+	}
+}
+
+func TestClaudePostRefreshSchedulerDeadlineIsPropagated_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	reg := registry.GetGlobalRegistry()
+	expired := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	for _, id := range []string{"claude-standby-sched-deadline-a", "claude-standby-sched-deadline-b"} {
+		registered, errRegister := manager.Register(ctx, &Auth{
+			ID:       id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  id + "-expired",
+				"refresh_token": id + "-refresh",
+				"expired":       expired,
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+	}
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{}, true, context.DeadlineExceeded
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want scheduler deadline after refresh")
+	}
+	if !errors.Is(errExec, context.DeadlineExceeded) {
+		t.Fatalf("Execute() error = %v, want scheduler context.DeadlineExceeded", errExec)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("request context error = %v, want live request context", ctx.Err())
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes == 0 {
+		t.Fatal("refresh calls = 0, want recovery before the post-refresh scheduler deadline")
+	}
+	if scheduler.calls == 0 {
+		t.Fatal("scheduler picks = 0, want a post-refresh scheduler consultation")
 	}
 }

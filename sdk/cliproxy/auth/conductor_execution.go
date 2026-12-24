@@ -1924,7 +1924,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	expiredBeforePick := m.claudeHasExpiredRequestRefreshCandidate(ctx, providers, routeModel, pickOpts, tried)
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && ctx != nil && ctx.Err() == nil {
+	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
@@ -2011,7 +2011,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			}
 		}
 	}
-	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -2303,7 +2303,7 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	if errPick == nil {
 		return auth, executor, provider, true, nil
 	}
-	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) {
+	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) {
 		return nil, nil, "", false, errPick
 	}
 	return nil, nil, "", false, nil
@@ -2336,6 +2336,10 @@ func isPluginSchedulerCallError(err error) bool {
 	}
 	var callErr pluginSchedulerCallError
 	return errors.As(err, &callErr)
+}
+
+func isSchedulerContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, allowPluginScheduler bool) (bool, error) {
