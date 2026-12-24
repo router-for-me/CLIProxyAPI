@@ -325,6 +325,24 @@ func TestPluginSpecificQuotaEndpoints(t *testing.T) {
 	}
 }
 
+func TestQuotaFetchAuthStillCurrentRejectsReplacement(t *testing.T) {
+	fetched := &coreauth.Auth{Provider: "workbuddy", CredentialVersion: 2, Metadata: map[string]any{"account_id": "old"}}
+	current := fetched.Clone()
+	current.CredentialVersion = 3
+	if quotaFetchAuthStillCurrent(fetched, current) {
+		t.Fatal("quota result from an older credential version must be rejected")
+	}
+
+	claude := &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"account_uuid": "account-a", "organization_uuid": "org-a",
+	}}
+	replacement := claude.Clone()
+	replacement.Metadata["organization_uuid"] = "org-b"
+	if quotaFetchAuthStillCurrent(claude, replacement) {
+		t.Fatal("quota result from another Claude organization must be rejected")
+	}
+}
+
 func TestAuthFilesList_IncludesQuotaSupport(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	authWithPlugin := &coreauth.Auth{

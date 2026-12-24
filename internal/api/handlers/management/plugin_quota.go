@@ -140,6 +140,9 @@ func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, group
 		return
 	}
 	_, _, errUpdate := h.authManager.Modify(c.Request.Context(), auth.ID, auth.RegistrationEpoch, func(updated *coreauth.Auth) error {
+		if !quotaFetchAuthStillCurrent(auth, updated) {
+			return fmt.Errorf("credential %s was replaced while quota fetch was running", auth.Index)
+		}
 		updated.QuotaBuckets = nil
 		for _, group := range groups {
 			updated.QuotaBuckets = append(updated.QuotaBuckets, group.Buckets...)
@@ -150,6 +153,39 @@ func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, group
 	if errUpdate != nil {
 		log.WithError(errUpdate).Warnf("failed to retain quota snapshot for credential %s", auth.Index)
 	}
+}
+
+func quotaFetchAuthStillCurrent(fetched, current *coreauth.Auth) bool {
+	if fetched == nil || current == nil || !strings.EqualFold(strings.TrimSpace(fetched.Provider), strings.TrimSpace(current.Provider)) {
+		return false
+	}
+	if fetched.CredentialVersion != 0 && current.CredentialVersion != 0 {
+		return fetched.CredentialVersion == current.CredentialVersion
+	}
+	provider := strings.ToLower(strings.TrimSpace(fetched.Provider))
+	if provider == "claude" || provider == "anthropic" {
+		return quotaFetchMetadataString(fetched, "account_uuid") != "" &&
+			quotaFetchMetadataString(fetched, "account_uuid") == quotaFetchMetadataString(current, "account_uuid") &&
+			quotaFetchMetadataString(fetched, "organization_uuid") != "" &&
+			quotaFetchMetadataString(fetched, "organization_uuid") == quotaFetchMetadataString(current, "organization_uuid")
+	}
+	accountID := quotaFetchMetadataString(fetched, "account_id")
+	return accountID != "" && accountID == quotaFetchMetadataString(current, "account_id")
+}
+
+func quotaFetchMetadataString(auth *coreauth.Auth, key string) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Metadata != nil {
+		if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	if auth.Attributes != nil {
+		return strings.TrimSpace(auth.Attributes[key])
+	}
+	return ""
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.
