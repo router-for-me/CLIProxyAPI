@@ -36,13 +36,30 @@ import (
 // Returns:
 //   - []byte: The transformed request data in Claude Code API format
 func ConvertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	return convertGeminiRequestToClaude(modelName, inputRawJSON, stream)
+	return convertGeminiRequestToClaude(modelName, inputRawJSON, stream, false)
+}
 
+// ConvertGeminiRequestToClaudeWithCompat preserves Gemini assistant thought parts
+// and thoughtSignature fields as Claude thinking blocks for compatibility-mode
+// endpoints.
+func ConvertGeminiRequestToClaudeWithCompat(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertGeminiRequestToClaude(modelName, inputRawJSON, stream, true)
+}
+
+func geminiPartCompatThoughtSignature(part ojson.Result) string {
+	for _, key := range []string{"thoughtSignature", "thought_signature"} {
+		if sig := part.Get(key); sig.Exists() && sig.Type == ojson.String {
+			if decoded := decodeClaudeGeminiCompatThoughtSignature(sig.String()); decoded != "" {
+				return decoded
+			}
+		}
+	}
+	return ""
 }
 
 // convertGeminiRequestToClaude also reports a user turn that was left empty
 // because its only attachment has no Claude equivalent.
-func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream, preserveCompatThinking bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
 	var toolOutputErr error
@@ -224,6 +241,7 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 	// Contents conversion to messages with proper role mapping
 	if contents := root.Get("contents"); contents.Exists() && contents.IsArray() {
 		previousRole := ""
+		emittedAssistantSigs := map[string]bool{}
 		contents.ForEach(func(_, content ojson.Result) bool {
 			parts := content.Get("parts")
 			role := translatorcommon.NormalizeGeminiTurnRole(content.Get("role").String(), parts, previousRole)
@@ -236,8 +254,78 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 			contentItems := make([][]byte, 0, 4)
 			// Counts what this turn sends; whitespace-only text is forwarded but never sendable.
 			sendable := 0
+			var pendingThoughtText strings.Builder
+			pendingThoughtSig := ""
+			hasPendingThought := false
+			appendThinkingBlock := func(thinkingText, signature string) {
+				if thinkingText == "" && signature == "" {
+					return
+				}
+				if signature != "" && emittedAssistantSigs[signature] && thinkingText == "" {
+					return
+				}
+				thinkingDoc := ojson.NewDoc([]byte(`{"type":"thinking","thinking":"","signature":""}`))
+				_ = thinkingDoc.Set("thinking", thinkingText)
+				_ = thinkingDoc.Set("signature", signature)
+				contentItems = append(contentItems, thinkingDoc.Bytes())
+				if signature != "" {
+					emittedAssistantSigs[signature] = true
+				}
+			}
+			flushPendingThought := func() {
+				if !hasPendingThought {
+					return
+				}
+				thinkingText := pendingThoughtText.String()
+				sig := pendingThoughtSig
+				pendingThoughtText.Reset()
+				pendingThoughtSig = ""
+				hasPendingThought = false
+				appendThinkingBlock(thinkingText, sig)
+			}
+			appendPendingThought := func(partText, partSig string) {
+				if partText == "" && partSig == "" {
+					return
+				}
+				if hasPendingThought && pendingThoughtSig != "" &&
+					((partSig != "" && partSig != pendingThoughtSig) || (partSig == "" && partText != "")) {
+					flushPendingThought()
+				}
+				if partText != "" {
+					pendingThoughtText.WriteString(partText)
+					hasPendingThought = true
+				}
+				if partSig != "" {
+					pendingThoughtSig = partSig
+					hasPendingThought = true
+				}
+			}
+			flushAssistantThoughtBeforePart := func(part ojson.Result) {
+				if !preserveCompatThinking || role != "assistant" {
+					return
+				}
+				partSig := geminiPartCompatThoughtSignature(part)
+				if partSig != "" {
+					if hasPendingThought && (pendingThoughtSig == "" || pendingThoughtSig == partSig) {
+						pendingThoughtSig = partSig
+						flushPendingThought()
+						return
+					}
+					flushPendingThought()
+					if !emittedAssistantSigs[partSig] {
+						appendThinkingBlock("", partSig)
+					}
+					return
+				}
+				flushPendingThought()
+			}
 			flushContent := func() {
-				if role != "assistant" {
+				if role == "assistant" {
+					flushPendingThought()
+				} else {
+					pendingThoughtText.Reset()
+					pendingThoughtSig = ""
+					hasPendingThought = false
 					drops.EndTurn(sendable)
 				}
 				if len(contentItems) > 0 {
@@ -245,6 +333,9 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					_ = msgDoc.Set("role", role)
 					_ = msgDoc.SetRawBytes("content", translatorcommon.JoinRawArray(contentItems))
 					messageAccumulator.Append(msgDoc.Bytes())
+					if role != "assistant" {
+						clear(emittedAssistantSigs)
+					}
 				}
 				contentItems = contentItems[:0]
 				sendable = 0
@@ -259,11 +350,19 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 			if parts.Exists() && parts.IsArray() {
 				parts.ForEach(func(_, part ojson.Result) bool {
 					if translatorcommon.IsGeminiThoughtPart(part) {
+						if preserveCompatThinking && role == "assistant" {
+							partText := ""
+							if text := part.Get("text"); text.Exists() && text.Type == ojson.String {
+								partText = text.String()
+							}
+							appendPendingThought(partText, geminiPartCompatThoughtSignature(part))
+						}
 						return true
 					}
 
 					// Text content conversion
 					if text := part.Get("text"); text.Exists() {
+						flushAssistantThoughtBeforePart(part)
 						textContent := []byte(`{"type":"text","text":""}`)
 						textContent, _ = ojson.SetBytes(textContent, "text", text.String())
 						contentItems = append(contentItems, textContent)
@@ -276,6 +375,7 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					// Function call (from model/assistant) conversion to tool use
 					if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() && (role == "assistant" || hasFunctionResponse) {
 						switchRole("assistant")
+						flushAssistantThoughtBeforePart(part)
 						toolUseDoc := ojson.NewDoc([]byte(`{"type":"tool_use","id":"","name":"","input":{}}`))
 
 						// Reuse gateway-provided IDs when present, otherwise generate one for pairing.
@@ -333,6 +433,7 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 					// keeps a placeholder for media Claude cannot read; a user attachment is
 					// never replaced by text, so it is recorded as dropped instead.
 					if inlineData := geminiClaudeInlineData(part); inlineData.Exists() {
+						flushAssistantThoughtBeforePart(part)
 						if contentPart, ok := claudeContentPartFromGeminiInlineData(inlineData, role == "assistant"); ok {
 							contentItems = append(contentItems, contentPart)
 							sendable++
@@ -344,6 +445,7 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 
 					// File data conversion to Claude Code content format
 					if fileData := geminiClaudeFileData(part); fileData.Exists() {
+						flushAssistantThoughtBeforePart(part)
 						if contentPart, ok := claudeContentPartFromGeminiFileData(fileData); ok {
 							contentItems = append(contentItems, contentPart)
 							sendable++
@@ -351,6 +453,12 @@ func convertGeminiRequestToClaude(modelName string, inputRawJSON []byte, stream 
 							drops.Drop("fileData")
 						}
 						return true
+					}
+
+					if preserveCompatThinking && role == "assistant" {
+						if partSig := geminiPartCompatThoughtSignature(part); partSig != "" {
+							appendPendingThought("", partSig)
+						}
 					}
 
 					return true
