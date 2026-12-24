@@ -652,6 +652,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
 		}
+		if !isFileSnapshot && !credChanged && mode != updateModeRefresh {
+			auth.refreshFailureRetryAfter = existing.refreshFailureRetryAfter
+		}
 		if isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now)) {
 			if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
 				auth.Status = existing.Status

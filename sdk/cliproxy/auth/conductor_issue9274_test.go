@@ -7390,3 +7390,180 @@ func TestClaudeOutOfProviderAffinityBindingKeepsPreferredTierRecovery_Issue9274(
 		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
 	}
 }
+
+func TestClaudeRefreshFailureBackoffSurvivesMetadataUpdate_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	deadline := time.Now().Add(5 * time.Minute)
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-refresh-backoff-metadata",
+		Provider: "claude",
+		Status:   StatusError,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		Unavailable:              true,
+		NextRefreshAfter:         deadline,
+		refreshFailureRetryAfter: deadline,
+		StatusMessage:            "token expired",
+		RefreshError:             &Error{Message: "temporary oauth failure"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	updated := registered.Clone()
+	if updated.Metadata == nil {
+		updated.Metadata = make(map[string]any)
+	}
+	updated.Metadata["note"] = "plugin-host-metadata"
+	updated.refreshFailureRetryAfter = time.Time{}
+	if _, errUpdate := manager.Update(WithSkipPersist(ctx), updated); errUpdate != nil {
+		t.Fatalf("metadata update error = %v", errUpdate)
+	}
+
+	manager.mu.Lock()
+	preserved := manager.auths[registered.ID].refreshFailureRetryAfter
+	manager.mu.Unlock()
+	if preserved.IsZero() || preserved.Before(time.Now()) {
+		t.Fatalf("refreshFailureRetryAfter = %s, want preserved future backoff after metadata update", preserved)
+	}
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec == nil {
+		t.Fatal("Execute() succeeded after metadata update during refresh backoff, want failure")
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 while refresh backoff remains active after metadata update", refreshes)
+	}
+}
+
+func TestClaudeNeverRebindProbePreservesIndependentCooldown_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-cooldown-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-cooldown-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-cooldown-primary"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	if boundID != primary.ID {
+		t.Fatalf("bound credential = %s, want high-priority primary %s", boundID, primary.ID)
+	}
+
+	manager.mu.Lock()
+	currentPrimary := manager.auths[primary.ID]
+	currentPrimary.Metadata["access_token"] = "expired-primary"
+	currentPrimary.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	currentPrimary.Unavailable = true
+	currentPrimary.NextRetryAfter = time.Now().Add(time.Hour)
+	currentPrimary.StatusMessage = "quota exhausted"
+	primarySnapshot := currentPrimary.Clone()
+	currentBackup := manager.auths[backup.ID]
+	currentBackup.Metadata["access_token"] = "expired-backup"
+	currentBackup.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	backupSnapshot := currentBackup.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(primarySnapshot)
+		manager.scheduler.upsertAuth(backupSnapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: backup.ID}, true, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{}, false, nil
+		},
+	})
+
+	exec.mu.Lock()
+	exec.lastAuthID = ""
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery of the renewable backup", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want backup %s", served, backup.ID)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the renewable backup", refreshes)
+	}
+}

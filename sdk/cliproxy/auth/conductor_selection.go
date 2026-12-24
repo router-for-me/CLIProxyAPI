@@ -1652,6 +1652,11 @@ func simulateClaudePostRefreshAuth(auth *Auth, now time.Time) *Auth {
 	if !claudeAccessTokenExpired(clone, now) || !authHasRefreshCredential(clone) || claudeRefreshBackoffActive(clone, now) {
 		return clone
 	}
+	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, clone, "", now, true)
+	refreshRecoverable := claudeRefreshUnavailabilityRecoverableForRequest(clone, "", now)
+	if blocked && !refreshRecoverable {
+		return clone
+	}
 	if clone.Metadata == nil {
 		clone.Metadata = make(map[string]any)
 	}
