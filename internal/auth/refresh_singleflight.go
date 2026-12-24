@@ -172,6 +172,7 @@ func (g *RefreshSingleFlight[T]) do(
 	}
 
 	if f.promoted == nil || (!skipReadiness && !requestReadiness) {
+		g.releaseFollowUpWaiter(f, skipReadiness, requestReadiness)
 		return f.val, f.err
 	}
 
@@ -207,10 +208,18 @@ func (g *RefreshSingleFlight[T]) waitForFollowUp(
 				sawTakeover = false
 				continue
 			}
+			g.mu.Lock()
+			g.releaseFollowUpWaiterLocked(owner, skipReadiness, requestReadiness)
+			g.mu.Unlock()
 			return val, err
 		}
 		if !next.started && (skipReadiness || (requestReadiness && !next.skipReadiness)) {
 			next.started = true
+			if owner == next {
+				g.releaseFollowUpWaiterLocked(next, skipReadiness, requestReadiness)
+			} else {
+				g.releaseFollowUpWaiterLocked(owner, skipReadiness, requestReadiness)
+			}
 			g.mu.Unlock()
 			return g.runFlight(ctx, key, next, skipReadiness, checkReadiness, refresh)
 		}
@@ -254,11 +263,44 @@ func followUpWaiterCounts[T any](owner, next *refreshFlight[T]) (int, int) {
 		forced += next.forcedWaiters
 		request += next.requestWaiters
 	}
-	if next != nil && next.owner != nil && next.owner != owner && next.owner != next {
-		forced += next.owner.forcedWaiters
-		request += next.owner.requestWaiters
+	for flight := next; flight != nil; flight = flight.owner {
+		if flight == owner || flight == next {
+			continue
+		}
+		forced += flight.forcedWaiters
+		request += flight.requestWaiters
+	}
+	if owner != nil {
+		for flight := owner.owner; flight != nil; flight = flight.owner {
+			if flight == owner || flight == next {
+				continue
+			}
+			forced += flight.forcedWaiters
+			request += flight.requestWaiters
+		}
 	}
 	return forced, request
+}
+
+func (g *RefreshSingleFlight[T]) releaseFollowUpWaiter(f *refreshFlight[T], skipReadiness, requestReadiness bool) {
+	if f == nil || (!skipReadiness && !requestReadiness) {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.releaseFollowUpWaiterLocked(f, skipReadiness, requestReadiness)
+}
+
+func (g *RefreshSingleFlight[T]) releaseFollowUpWaiterLocked(f *refreshFlight[T], skipReadiness, requestReadiness bool) {
+	if f == nil || (!skipReadiness && !requestReadiness) {
+		return
+	}
+	if skipReadiness && f.forcedWaiters > 0 {
+		f.forcedWaiters--
+	}
+	if requestReadiness && f.requestWaiters > 0 {
+		f.requestWaiters--
+	}
 }
 
 func (g *RefreshSingleFlight[T]) releaseCancelledFollowUpWaiter(key string, f *refreshFlight[T], skipReadiness, requestReadiness bool) {
@@ -278,10 +320,16 @@ func (g *RefreshSingleFlight[T]) releaseCancelledFollowUpWaiter(key string, f *r
 	if next == nil && !f.started {
 		next = f
 	}
+	for next != nil && next.promoted != nil {
+		next = next.promoted
+	}
+	if current := g.flights[key]; current != nil && !current.started && !current.finished {
+		next = current
+	}
 	if next == nil {
 		return
 	}
-	if f.promoted != nil && !f.finished {
+	if next.started || next.finished {
 		return
 	}
 	forced, request := followUpWaiterCounts(f, next)

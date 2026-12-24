@@ -951,3 +951,488 @@ func TestRefreshSingleFlight_CancelledNewcomerKeepsOriginalForcedWaiter(t *testi
 		t.Fatalf("refreshCalls = %d, want 1 forced refresh", got)
 	}
 }
+
+func TestRefreshSingleFlight_PromotedLeaderDoesNotStrandForcedPromotion(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	followEntered := make(chan struct{})
+	followRelease := make(chan struct{})
+	originalJoined := make(chan struct{}, 1)
+	originalWoke := make(chan struct{})
+	originalRelease := make(chan struct{})
+	newcomerJoined := make(chan struct{}, 1)
+	forcedJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	var requestJoins atomic.Int32
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			if requestJoins.Add(1) == 1 {
+				originalJoined <- struct{}{}
+				return
+			}
+			newcomerJoined <- struct{}{}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+				return
+			}
+			select {
+			case <-originalWoke:
+			default:
+				close(originalWoke)
+				<-originalRelease
+			}
+		},
+	)
+
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			close(followEntered)
+			<-followRelease
+			return ErrRefreshDeferred
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	originalCtx, cancelOriginal := context.WithCancel(WithRequestRefreshReadiness(context.Background()))
+	originalDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(originalCtx, "tok", false, checkReadiness, doRefresh)
+		originalDone <- err
+	}()
+	<-originalJoined
+	close(probeRelease)
+	<-originalWoke
+
+	newcomerDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		newcomerDone <- err
+	}()
+	<-newcomerJoined
+	<-followEntered
+	cancelOriginal()
+	close(originalRelease)
+	if err := <-originalDone; !errors.Is(err, context.Canceled) {
+		close(followRelease)
+		t.Fatalf("original waiter err = %v, want context.Canceled", err)
+	}
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	forcedDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+		forcedDone <- err
+	}()
+	<-forcedJoined
+	close(followRelease)
+	if err := <-newcomerDone; !errors.Is(err, ErrRefreshDeferred) {
+		cancelForced()
+		close(forcedRelease)
+		t.Fatalf("newcomer follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+	<-forcedWoke
+	cancelForced()
+	close(forcedRelease)
+	if err := <-forcedDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("forced waiter err = %v, want context.Canceled", err)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after promoted leader and forced waiter left", got)
+	}
+
+	backgroundDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(context.Background(), "tok", false, checkReadiness, doRefresh)
+		backgroundDone <- err
+	}()
+	select {
+	case err := <-backgroundDone:
+		if !errors.Is(err, ErrRefreshDeferred) {
+			t.Fatalf("later background refresh err = %v, want ErrRefreshDeferred", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("later background refresh hung on a stranded promotion")
+	}
+}
+
+func TestRefreshSingleFlight_LiveOriginalWaiterRetriesAfterForcedCancel(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	followEntered := make(chan struct{})
+	followRelease := make(chan struct{})
+	originalJoined := make(chan struct{}, 1)
+	originalWoke := make(chan struct{})
+	originalRelease := make(chan struct{})
+	newcomerJoined := make(chan struct{}, 1)
+	forcedJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	var requestJoins atomic.Int32
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			if requestJoins.Add(1) == 1 {
+				originalJoined <- struct{}{}
+				return
+			}
+			newcomerJoined <- struct{}{}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+				return
+			}
+			select {
+			case <-originalWoke:
+			default:
+				close(originalWoke)
+				<-originalRelease
+			}
+		},
+	)
+
+	var refreshCalls atomic.Int32
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			select {
+			case <-followEntered:
+			default:
+				close(followEntered)
+				<-followRelease
+				return ErrRefreshDeferred
+			}
+			return nil
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		refreshCalls.Add(1)
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	originalDone := make(chan error, 1)
+	var originalVal string
+	go func() {
+		val, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		originalVal = val
+		originalDone <- err
+	}()
+	<-originalJoined
+	close(probeRelease)
+	<-originalWoke
+
+	newcomerDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		newcomerDone <- err
+	}()
+	<-newcomerJoined
+	<-followEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	forcedDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+		forcedDone <- err
+	}()
+	<-forcedJoined
+	close(followRelease)
+	if err := <-newcomerDone; !errors.Is(err, ErrRefreshDeferred) {
+		cancelForced()
+		close(forcedRelease)
+		close(originalRelease)
+		t.Fatalf("newcomer follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+	<-forcedWoke
+	cancelForced()
+	close(forcedRelease)
+	if err := <-forcedDone; !errors.Is(err, context.Canceled) {
+		close(originalRelease)
+		t.Fatalf("forced waiter err = %v, want context.Canceled", err)
+	}
+	close(originalRelease)
+
+	if err := <-originalDone; err != nil || originalVal != "rotated-token" {
+		t.Fatalf("original waiter outcome = (%q, %v), want rotated-token after forced cancel", originalVal, err)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 request-ready retry", got)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after original waiter retry", got)
+	}
+}
+
+func TestRefreshSingleFlight_OriginalLeaderDoesNotStrandForcedPromotion(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	followEntered := make(chan struct{})
+	followRelease := make(chan struct{})
+	originalJoined := make(chan struct{}, 1)
+	forcedJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			select {
+			case originalJoined <- struct{}{}:
+			default:
+			}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+			}
+		},
+	)
+
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			close(followEntered)
+			<-followRelease
+			return ErrRefreshDeferred
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	originalDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		originalDone <- err
+	}()
+	<-originalJoined
+	close(probeRelease)
+	<-followEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	forcedDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+		forcedDone <- err
+	}()
+	<-forcedJoined
+	close(followRelease)
+	<-forcedWoke
+	cancelForced()
+	close(forcedRelease)
+	if err := <-forcedDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("forced waiter err = %v, want context.Canceled", err)
+	}
+	if err := <-originalDone; !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("original follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after original leader and forced waiter left", got)
+	}
+
+	backgroundDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(context.Background(), "tok", false, checkReadiness, doRefresh)
+		backgroundDone <- err
+	}()
+	select {
+	case err := <-backgroundDone:
+		if !errors.Is(err, ErrRefreshDeferred) {
+			t.Fatalf("later background refresh err = %v, want ErrRefreshDeferred", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("later background refresh hung on a stranded promotion")
+	}
+}
+
+func TestRefreshSingleFlight_LastAncestorCancelCleansDescendantPromotion(t *testing.T) {
+	var group RefreshSingleFlight[string]
+	t.Cleanup(group.Clear)
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	followEntered := make(chan struct{})
+	followRelease := make(chan struct{})
+	originalJoined := make(chan struct{}, 1)
+	originalWoke := make(chan struct{})
+	originalRelease := make(chan struct{})
+	newcomerJoined := make(chan struct{}, 1)
+	forcedJoined := make(chan struct{}, 1)
+	forcedWoke := make(chan struct{})
+	forcedRelease := make(chan struct{})
+	var requestJoins atomic.Int32
+	group.SetTestHooks(
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				forcedJoined <- struct{}{}
+				return
+			}
+			if requestJoins.Add(1) == 1 {
+				originalJoined <- struct{}{}
+				return
+			}
+			newcomerJoined <- struct{}{}
+		},
+		func(_ string, skipReadiness bool) {
+			if skipReadiness {
+				close(forcedWoke)
+				<-forcedRelease
+				return
+			}
+			select {
+			case <-originalWoke:
+			default:
+				close(originalWoke)
+				<-originalRelease
+			}
+		},
+	)
+
+	checkReadiness := func(ctx context.Context) error {
+		if HasRequestRefreshReadiness(ctx) {
+			close(followEntered)
+			<-followRelease
+			return ErrRefreshDeferred
+		}
+		select {
+		case <-probeEntered:
+		default:
+			close(probeEntered)
+			<-probeRelease
+		}
+		return ErrRefreshDeferred
+	}
+	doRefresh := func(context.Context) (string, error) {
+		return "rotated-token", nil
+	}
+
+	go func() {
+		_, _ = group.Do(context.Background(), "tok", false, checkReadiness, doRefresh)
+	}()
+	<-probeEntered
+
+	originalCtx, cancelOriginal := context.WithCancel(WithRequestRefreshReadiness(context.Background()))
+	originalDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(originalCtx, "tok", false, checkReadiness, doRefresh)
+		originalDone <- err
+	}()
+	<-originalJoined
+	close(probeRelease)
+	<-originalWoke
+
+	newcomerDone := make(chan error, 1)
+	go func() {
+		_, err := group.Do(WithRequestRefreshReadiness(context.Background()), "tok", false, checkReadiness, doRefresh)
+		newcomerDone <- err
+	}()
+	<-newcomerJoined
+	<-followEntered
+
+	forcedCtx, cancelForced := context.WithCancel(context.Background())
+	forcedDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(forcedCtx, "tok", true, checkReadiness, doRefresh)
+		forcedDone <- err
+	}()
+	<-forcedJoined
+	close(followRelease)
+	if err := <-newcomerDone; !errors.Is(err, ErrRefreshDeferred) {
+		cancelForced()
+		close(forcedRelease)
+		cancelOriginal()
+		close(originalRelease)
+		t.Fatalf("newcomer follow-up err = %v, want ErrRefreshDeferred", err)
+	}
+	<-forcedWoke
+	cancelForced()
+	close(forcedRelease)
+	if err := <-forcedDone; !errors.Is(err, context.Canceled) {
+		cancelOriginal()
+		close(originalRelease)
+		t.Fatalf("forced waiter err = %v, want context.Canceled", err)
+	}
+
+	cancelOriginal()
+	close(originalRelease)
+	if err := <-originalDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("original waiter err = %v, want context.Canceled", err)
+	}
+	if got := group.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount = %d, want 0 after last ancestor waiter cancelled", got)
+	}
+
+	backgroundDone := make(chan error, 1)
+	go func() {
+		_, err := group.DoCancellable(context.Background(), "tok", false, checkReadiness, doRefresh)
+		backgroundDone <- err
+	}()
+	select {
+	case err := <-backgroundDone:
+		if !errors.Is(err, ErrRefreshDeferred) {
+			t.Fatalf("later background refresh err = %v, want ErrRefreshDeferred", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("later background refresh hung on a stranded descendant promotion")
+	}
+}
