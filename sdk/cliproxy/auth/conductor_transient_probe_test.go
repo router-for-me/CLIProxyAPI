@@ -367,3 +367,39 @@ func TestTransientProbeCompactionKeepsParentAdmissionUntilAttemptEnds(t *testing
 		t.Fatalf("parent retry could not reclaim the probe: %v", err)
 	}
 }
+
+func TestTransientProbeReleasesAttemptAfterCredentialRefresh(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	const model = "gpt-6.2"
+	deadline := time.Now().Add(-time.Second)
+	previous := &Error{HTTPStatus: http.StatusServiceUnavailable}
+	state := &ModelState{NextRetryAfter: deadline, LastError: previous, transientProbeDelay: transientProbeInitialDelay}
+	credential := &Auth{ID: "codex", Provider: "codex", Status: StatusActive, CredentialVersion: 1, ModelStates: map[string]*ModelState{model: state}}
+	m.auths[credential.ID] = credential
+
+	scope := m.beginInFlight("")
+	t.Cleanup(scope.end)
+	ctx := contextWithInFlightScope(context.Background(), scope)
+	if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("claim probe: %v", err)
+	}
+
+	result := Result{
+		AuthID: credential.ID, Provider: "codex", Model: model, RouteModel: model,
+		CredentialVersion: credential.CredentialVersion, ExecutionSeq: m.NextExecutionSeq(),
+		Error: &Error{HTTPStatus: http.StatusBadGateway},
+	}
+	credential.CredentialVersion++
+	m.MarkResult(ctx, result)
+
+	if state.transientProbeOwner != nil {
+		t.Fatal("stale result retained probe ownership")
+	}
+	if state.transientProbeDelay != transientProbeInitialDelay || !state.NextRetryAfter.Equal(deadline) || state.LastError != previous {
+		t.Fatal("stale result changed availability state")
+	}
+	if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("retry could not claim a probe on the refreshed credential: %v", err)
+	}
+}

@@ -117,3 +117,22 @@ func (m *Manager) claimTransientProbe(ctx context.Context, selected *Auth, model
 	state.transientProbeOwner = scope
 	return nil
 }
+
+// releaseTransientProbeForResultLocked releases a completed attempt without
+// changing availability state when its result cannot update the credential.
+func (m *Manager) releaseTransientProbeForResultLocked(ctx context.Context, auth *Auth, result Result) {
+	scope := inFlightScopeFromContext(ctx)
+	if scope == nil || result.stateOnly || auth.Provider != "codex" {
+		return
+	}
+	if result.RouteModel != "" {
+		model := m.selectionModelForAuth(auth, result.RouteModel)
+		if state := existingModelState(auth, model); state != nil && state.transientProbeOwner == scope {
+			state.transientProbeOwner = nil
+			return
+		}
+	}
+	if state := existingModelState(auth, result.Model); state != nil && state.transientProbeOwner == scope {
+		state.transientProbeOwner = nil
+	}
+}
