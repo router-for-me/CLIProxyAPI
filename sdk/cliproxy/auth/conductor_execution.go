@@ -1930,16 +1930,20 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		probeAuthID := ""
 		keepalivePayload := pickOpts.OriginalRequest
 		isAntigravityKeepalive := !isCountTokensOperationMetadata(pickOpts.Metadata) && mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
-		if neverBound && m.hasPluginScheduler() && !isAntigravityKeepalive {
-			if pluginTrace != nil && pluginTrace.consulted {
-				pluginOwnsPick = pluginTrace.handled
-			} else {
-				ownsPick, selectedID, errProbe := m.pluginSchedulerWouldHandlePick(ctx, providers, routeModel, pickOpts, tried)
-				if errProbe != nil {
-					return nil, nil, "", errProbe
+		if m.hasPluginScheduler() && !isAntigravityKeepalive {
+			if neverBound {
+				if pluginTrace != nil && pluginTrace.consulted {
+					pluginOwnsPick = pluginTrace.handled
+				} else {
+					ownsPick, selectedID, errProbe := m.pluginSchedulerWouldHandlePick(ctx, providers, routeModel, pickOpts, tried)
+					if errProbe != nil {
+						return nil, nil, "", errProbe
+					}
+					pluginOwnsPick = ownsPick
+					probeAuthID = selectedID
 				}
-				pluginOwnsPick = ownsPick
-				probeAuthID = selectedID
+			} else if pluginTrace != nil && pluginTrace.consulted {
+				pluginOwnsPick = pluginTrace.handled
 			}
 		}
 		if isAntigravityKeepalive {
@@ -1972,7 +1976,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 					auth, executor, provider, errPick = resolvedAuth, resolvedExecutor, resolvedProvider, nil
 				} else {
 					skipPick := true
-					pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick)
+					pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick)
 					if errRefreshPick != nil {
 						return nil, nil, "", errRefreshPick
 					}
@@ -1993,7 +1997,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
 				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool()
-				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick)
+				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
 				}
@@ -2041,12 +2045,19 @@ func (m *Manager) claudeRequestRefreshNeedsFullPool() bool {
 	}
 }
 
-func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pluginOwnsPick bool) bool {
 	if m == nil {
 		return false
 	}
-	if pluginSchedulerNeedsAllPriorities(m.snapshotPluginSchedulerRef()) {
+	scheduler := m.snapshotPluginSchedulerRef()
+	if pluginSchedulerWantsAcrossPriorities(scheduler) {
 		return true
+	}
+	if pool, ok := scheduler.(pluginSchedulerPriorityPool); ok && pool != nil && pool.SchedulerWantsAllPriorityCandidates() {
+		return true
+	}
+	if pluginOwnsPick || isPluginSchedulerActive(scheduler) {
+		return false
 	}
 	if isCountTokensOperationMetadata(pickOpts.Metadata) {
 		return false
@@ -2237,7 +2248,7 @@ func (m *Manager) claudeRequestRefreshHasAvailablePriority(ctx context.Context, 
 // request is the trigger. Renewal waits until expiry; a still-valid token keeps
 // serving, and background refresh stays on the existing standby activity gate.
 // Codex on-demand renewal is out of scope.
-func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pickErr error, skipPick bool, expiredBeforePick bool) (*Auth, ProviderExecutor, string, bool, bool, error) {
+func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pickErr error, skipPick bool, expiredBeforePick bool, pluginOwnsPick bool) (*Auth, ProviderExecutor, string, bool, bool, error) {
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
 		return nil, nil, "", false, false, nil
 	}
@@ -2268,7 +2279,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		return nil, nil, "", false, false, nil
 	}
 
-	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried)
+	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick)
 	poolChanged := false
 	activePriority := 0
 	haveActivePriority := false
