@@ -352,6 +352,13 @@ func TestQuotaSnapshotIdentityMatchesConfigBackedUpdate(t *testing.T) {
 	}
 }
 
+func TestNormalizeQuotaResetTimeAppliesServerClockOffset(t *testing.T) {
+	got := normalizeQuotaResetTime("2026-09-13T12:00:00Z", 1500)
+	if got != "2026-09-13T11:59:58Z" {
+		t.Fatalf("normalized reset time = %q, want 2026-09-13T11:59:58Z", got)
+	}
+}
+
 func TestAuthFilesList_IncludesQuotaSupport(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	authWithPlugin := &coreauth.Auth{

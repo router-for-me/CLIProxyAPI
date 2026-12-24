@@ -904,7 +904,7 @@ func preferCodexWebsocketAuths(ctx context.Context, provider string, available [
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) {
 		return available
 	}
-	if !strings.EqualFold(strings.TrimSpace(provider), "codex") {
+	if !strings.EqualFold(strings.TrimSpace(provider), "codex") && !strings.EqualFold(strings.TrimSpace(provider), "xai") {
 		return available
 	}
 

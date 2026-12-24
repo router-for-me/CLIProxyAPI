@@ -110,20 +110,24 @@ func TestResetFirstSelectorDisablesSchedulerFastPath(t *testing.T) {
 }
 
 func TestResetFirstMixedSingleProviderPreservesCodexWebsocketPreference(t *testing.T) {
-	manager := NewManager(nil, &ResetFirstSelector{}, nil)
-	manager.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
-	now := time.Now().UTC()
-	for _, candidate := range []*Auth{
-		{ID: "codex-http", Provider: "codex", Attributes: map[string]string{"websockets": "false"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
-		{ID: "codex-ws", Provider: "codex", Attributes: map[string]string{"websockets": "true"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
-	} {
-		if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
-			t.Fatal(errRegister)
-		}
-	}
-	selected, _, provider, errPick := manager.pickNextMixedLegacy(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{"codex"}, "", cliproxyexecutor.Options{}, nil)
-	if errPick != nil || selected == nil || selected.ID != "codex-ws" || provider != "codex" {
-		t.Fatalf("mixed websocket selection = auth=%v provider=%q err=%v, want codex-ws/codex", selected, provider, errPick)
+	for _, provider := range []string{"codex", "xai"} {
+		t.Run(provider, func(t *testing.T) {
+			manager := NewManager(nil, &ResetFirstSelector{}, nil)
+			manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
+			now := time.Now().UTC()
+			for _, candidate := range []*Auth{
+				{ID: provider + "-http", Provider: provider, Attributes: map[string]string{"websockets": "false"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+				{ID: provider + "-ws", Provider: provider, Attributes: map[string]string{"websockets": "true"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+			} {
+				if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			selected, _, providerKey, errPick := manager.pickNextMixedLegacy(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{provider}, "", cliproxyexecutor.Options{}, nil)
+			if errPick != nil || selected == nil || selected.ID != provider+"-ws" || providerKey != provider {
+				t.Fatalf("mixed websocket selection = auth=%v provider=%q err=%v, want %s-ws/%s", selected, providerKey, errPick, provider, provider)
+			}
+		})
 	}
 }
 
