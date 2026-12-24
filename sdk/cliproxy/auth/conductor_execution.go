@@ -2112,6 +2112,17 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 	if !ok || current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "claude") {
 		return
 	}
+	boundProvider := canonicalSchedulingProvider(executorKeyFromAuth(current))
+	inProviderSet := false
+	for _, provider := range providers {
+		if canonicalSchedulingProvider(provider) == boundProvider {
+			inProviderSet = true
+			break
+		}
+	}
+	if boundProvider == "" || !inProviderSet {
+		return
+	}
 	if current.Disabled || current.Status == StatusDisabled {
 		return
 	}

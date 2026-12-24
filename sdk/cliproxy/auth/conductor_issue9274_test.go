@@ -2231,3 +2231,94 @@ func TestClaudeRefreshSelectorReloadDoesNotRace_Issue9274(t *testing.T) {
 	}
 	<-done
 }
+
+type issue9274CodexExecutor struct {
+	issue9274Executor
+}
+
+func (e *issue9274CodexExecutor) Identifier() string { return "codex" }
+
+func TestClaudeAffinityDoesNotRefreshBindingOutsideProviderSet_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	claudeExec := &issue9274Executor{}
+	codexExec := &issue9274CodexExecutor{}
+	manager.RegisterExecutor(claudeExec)
+	manager.RegisterExecutor(codexExec)
+
+	claudeAuth, errClaude := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-provider-bind",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-claude",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errClaude != nil {
+		t.Fatal(errClaude)
+	}
+	codexAuth, errCodex := manager.Register(ctx, &Auth{
+		ID:       "codex-standby-provider-bind",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token": "valid-access-codex",
+			"expired":      time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if errCodex != nil {
+		t.Fatal(errCodex)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(claudeAuth.ID, "claude", []*registry.ModelInfo{{ID: "shared-alias-9274"}})
+	reg.RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "shared-alias-9274"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(claudeAuth.ID)
+		reg.UnregisterClient(codexAuth.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-provider-bind"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "shared-alias-9274"}, opts); errExec != nil {
+		t.Fatalf("initial Claude Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	bound := manager.auths[claudeAuth.ID]
+	bound.Metadata["access_token"] = "expired-access"
+	bound.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := bound.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	claudeExec.mu.Lock()
+	beforeRefresh := claudeExec.refreshes
+	claudeExec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: "shared-alias-9274"}, opts); errExec != nil {
+		t.Fatalf("Codex Execute() error = %v, want success on the Codex credential", errExec)
+	}
+	claudeExec.mu.Lock()
+	refreshes := claudeExec.refreshes - beforeRefresh
+	claudeExec.mu.Unlock()
+	codexExec.mu.Lock()
+	served := codexExec.lastAuthID
+	codexExec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("Claude refresh calls = %d, want 0 when the request provider set excludes Claude", refreshes)
+	}
+	if served != codexAuth.ID {
+		t.Fatalf("served credential = %s, want Codex %s", served, codexAuth.ID)
+	}
+}
