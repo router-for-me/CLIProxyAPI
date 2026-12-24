@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -85,6 +86,9 @@ func TestClaudeStreamBootstrapBufferingFailsOverInStreamRateLimit(t *testing.T) 
 	}
 }
 
+// The OpenAI translator stamps chunks with the current second, which can differ between two runs.
+var claudeBootstrapTestCreated = regexp.MustCompile(`"created":\d+`)
+
 func TestClaudeStreamBootstrapBufferingKeepsStreamsIdentical(t *testing.T) {
 	for _, format := range []sdktranslator.Format{sdktranslator.FormatClaude, sdktranslator.FormatOpenAI} {
 		for name, upstream := range map[string]string{
@@ -101,6 +105,9 @@ func TestClaudeStreamBootstrapBufferingKeepsStreamsIdentical(t *testing.T) {
 						t.Fatalf("ExecuteStream(buffering=%t) error = %v", buffering, err)
 					}
 					outputs[i], errs[i] = drainClaudeBootstrapTestStream(result)
+					if format == sdktranslator.FormatOpenAI {
+						outputs[i] = claudeBootstrapTestCreated.ReplaceAll(outputs[i], []byte(`"created":0`))
+					}
 				}
 				if !bytes.Equal(outputs[0], outputs[1]) {
 					t.Fatalf("buffering changed the stream:\noff: %q\non:  %q", outputs[0], outputs[1])
