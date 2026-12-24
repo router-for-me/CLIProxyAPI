@@ -2093,12 +2093,18 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
 		return
 	}
+	if isCountTokensOperationMetadata(pickOpts.Metadata) {
+		return
+	}
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
 	if !ok || affinity == nil {
 		return
 	}
 	boundID, okBound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
 	if !okBound || strings.TrimSpace(boundID) == "" {
+		return
+	}
+	if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != boundID {
 		return
 	}
 	current, ok := m.GetByID(boundID)
@@ -2113,6 +2119,9 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 
 func (m *Manager) claudeSessionRebindNeverBound(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
 	if m == nil {
+		return false
+	}
+	if isCountTokensOperationMetadata(pickOpts.Metadata) {
 		return false
 	}
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
