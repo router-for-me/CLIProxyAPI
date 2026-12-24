@@ -1949,6 +1949,18 @@ func (m *Manager) shouldSkipAntigravityBulkRefresh(auth *Auth) bool {
 	return m.shouldSkipAntigravityTOSRefresh(auth) || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasUnchangedRejectedRefreshToken(auth))
 }
 
+// WithRequestRefreshReadiness marks ctx as an inbound client request that needs
+// credential renewal. Platform standby gates may treat that request as evidence
+// the host is awake even when no successful upstream round trip is possible.
+func WithRequestRefreshReadiness(ctx context.Context) context.Context {
+	return baseauth.WithRequestRefreshReadiness(ctx)
+}
+
+// HasRequestRefreshReadiness reports whether ctx carries an inbound request refresh marker.
+func HasRequestRefreshReadiness(ctx context.Context) bool {
+	return baseauth.HasRequestRefreshReadiness(ctx)
+}
+
 // WithForceRefresh marks ctx as an explicit forced credential refresh.
 func WithForceRefresh(ctx context.Context) context.Context {
 	if ctx == nil {
@@ -2214,6 +2226,18 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		if !authMatchesTokenPartition(auth, failedAccessToken) && (authAccessToken(auth) != "" || authOuterAccessToken(auth) != "") {
 			return auth.Clone(), nil
 		}
+	}
+
+	// Recheck Claude refresh backoff after the lock. Queued callers can pass the
+	// snapshot check before the first refresh records a new deadline.
+	if !forceRefresh && claudeRefreshBackoffActive(auth, time.Now()) {
+		if auth.RefreshError != nil {
+			return nil, auth.RefreshError
+		}
+		if auth.LastError != nil {
+			return nil, auth.LastError
+		}
+		return nil, errors.New("credential refresh deferred")
 	}
 
 	// Do not repeatedly submit an unchanged refresh grant already known to be terminally rejected.

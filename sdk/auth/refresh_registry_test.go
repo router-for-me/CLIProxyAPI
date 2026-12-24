@@ -1,8 +1,11 @@
 package auth
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 func TestProviderRefreshLeads(t *testing.T) {
@@ -39,5 +42,15 @@ func TestProviderRefreshLeads(t *testing.T) {
 				t.Fatalf("RefreshLead() = %v, want %v", lead, test.want)
 			}
 		})
+	}
+}
+
+func TestPublicRequestRefreshReadinessMarker_Issue9274(t *testing.T) {
+	ctx := WithRequestRefreshReadiness(context.Background())
+	if !HasRequestRefreshReadiness(ctx) {
+		t.Fatal("HasRequestRefreshReadiness() = false, want true for the public request marker")
+	}
+	if !baseauth.HasRequestRefreshReadiness(ctx) {
+		t.Fatal("public WithRequestRefreshReadiness did not set the platform readiness marker")
 	}
 }
