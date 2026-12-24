@@ -3062,6 +3062,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						state.NextRetryAfter = time.Time{}
 					} else if result.RetryAfter != nil && *result.RetryAfter > 0 {
 						state.NextRetryAfter = now.Add(*result.RetryAfter)
+					} else if !result.CredentialScope && isProxyCatalogMiss(result.Error) {
+						if !state.catalogMissUntil.After(now) {
+							state.catalogMissBackoff = min(max(time.Minute, 2*state.catalogMissBackoff), 12*time.Hour)
+							state.catalogMissUntil = now.Add(state.catalogMissBackoff)
+						}
+						state.NextRetryAfter = state.catalogMissUntil
 					} else {
 						next := now.Add(12 * time.Hour)
 						state.NextRetryAfter = next
@@ -4134,6 +4140,8 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.StatusMessage = ""
 	state.NextRetryAfter = time.Time{}
 	state.LastError = nil
+	state.catalogMissBackoff = 0
+	state.catalogMissUntil = time.Time{}
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
@@ -5540,6 +5548,24 @@ func isCreditBalanceTooLowResultError(err *Error) bool {
 		return clienterror.IsCreditBalanceTooLow(status, errors.New(err.Message))
 	}
 	return false
+}
+
+// A chained proxy may temporarily lack a route without the model being unsupported.
+func isProxyCatalogMiss(err *Error) bool {
+	if err == nil || err.HTTPStatus != http.StatusBadRequest {
+		return false
+	}
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(err.Message), &body) != nil || body.Error.Code != "model_not_found" {
+		return false
+	}
+	model, ok := strings.CutPrefix(body.Error.Message, "unknown provider for model ")
+	return ok && strings.TrimSpace(model) != ""
 }
 
 func isModelSupportResultError(err *Error) bool {
