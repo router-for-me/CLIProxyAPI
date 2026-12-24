@@ -1737,7 +1737,7 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 	}
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
 	if errPick != nil {
-		return false, "", errPick
+		return false, "", wrapPluginSchedulerCallError(errPick)
 	}
 	if !handled || !resp.Handled {
 		return false, "", nil
@@ -1829,7 +1829,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		}
 	}
 	if errPick != nil {
-		return nil, true, nil, errPick
+		return nil, true, nil, wrapPluginSchedulerCallError(errPick)
 	}
 	excluded := excludedCandidateIDSet(resp.ExcludeCandidates)
 	if !handled || !resp.Handled {
@@ -1864,12 +1864,12 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	if !okStrategy {
 		return nil, false, nil, nil
 	}
+	if trace := pluginSchedulerPickTraceFromContext(ctx); trace != nil {
+		trace.handled = true
+	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, effectiveTried)
 	if errBuiltin == nil && handledBuiltin && selected != nil {
-		if trace := pluginSchedulerPickTraceFromContext(ctx); trace != nil {
-			trace.handled = true
-		}
 		keepSelectionID = true
 	}
 	return selected, handledBuiltin, excluded, errBuiltin
@@ -2315,7 +2315,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if status == http.StatusOK {
 		return 0, false
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isCredentialTerminatedError(err) {
+	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isPluginSchedulerCallError(err) || isCredentialTerminatedError(err) {
 		return 0, false
 	}
 	if m.HomeEnabled() {

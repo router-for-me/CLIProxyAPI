@@ -4782,3 +4782,478 @@ func TestClaudeBoundRefreshPropagatesRequestStop_Issue9274(t *testing.T) {
 		t.Fatalf("served credential = %s, want none after bound request-stop", served)
 	}
 }
+
+func TestClaudeNeverRebindDelegateBuiltinRecoversExpiredSibling_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	authA, errA := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-delegate-fail-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errA != nil {
+		t.Fatal(errA)
+	}
+	authB, errB := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-delegate-fail-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errB != nil {
+		t.Fatal(errB)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authA.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(authB.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(authA.ID)
+		reg.UnregisterClient(authB.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-delegate-fail"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	siblingID := authA.ID
+	if boundID == authA.ID {
+		siblingID = authB.ID
+	}
+
+	manager.mu.Lock()
+	sibling := manager.auths[siblingID]
+	sibling.Metadata["access_token"] = "expired-access"
+	sibling.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	snapshot := sibling.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuth(snapshot)
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinFillFirst,
+				ExcludeCandidates: []string{boundID},
+			}, true, nil
+		},
+	})
+
+	exec.mu.Lock()
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want builtin recovery of the expired sibling", errExec)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	served := exec.lastAuthID
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the expired sibling", refreshes)
+	}
+	if served != siblingID {
+		t.Fatalf("served credential = %s, want sibling %s", served, siblingID)
+	}
+}
+
+func TestClaudePostRefreshSchedulerCallErrorIsPropagated_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	reg := registry.GetGlobalRegistry()
+	expired := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	for _, id := range []string{"claude-standby-sched-err-a", "claude-standby-sched-err-b"} {
+		registered, errRegister := manager.Register(ctx, &Auth{
+			ID:       id,
+			Provider: "claude",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  id + "-expired",
+				"refresh_token": id + "-refresh",
+				"expired":       expired,
+				"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+		t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{}, true, issue9274HostSchedulerError{
+				code:   "scheduler_denied",
+				msg:    "scheduler pick denied by plugin configuration",
+				status: http.StatusForbidden,
+			}
+		},
+	})
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want scheduler call error after refresh")
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusForbidden {
+		t.Fatalf("Execute() error = %v, status = %d, want scheduler_denied 403", errExec, gotStatus)
+	}
+	if !strings.Contains(errExec.Error(), "scheduler pick denied by plugin configuration") {
+		t.Fatalf("Execute() error = %v, want scheduler_denied message", errExec)
+	}
+}
+
+type issue9274HostSchedulerError struct {
+	code   string
+	msg    string
+	status int
+}
+
+func (e issue9274HostSchedulerError) Error() string     { return e.msg }
+func (e issue9274HostSchedulerError) ErrorCode() string { return e.code }
+func (e issue9274HostSchedulerError) StatusCode() int   { return e.status }
+
+func TestClaudeHostSchedulerDenyDoesNotRefreshExpiredSibling_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	ready, errReady := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-host-deny-ready",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh-ready",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errReady != nil {
+		t.Fatal(errReady)
+	}
+	expired, errExpired := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-host-deny-expired",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh-expired",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errExpired != nil {
+		t.Fatal(errExpired)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(ready.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(expired.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(ready.ID)
+		reg.UnregisterClient(expired.ID)
+	})
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{}, true, issue9274HostSchedulerError{
+				code:   "scheduler_denied",
+				msg:    "scheduler pick denied by plugin configuration",
+				status: http.StatusForbidden,
+			}
+		},
+	})
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want host scheduler deny")
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusForbidden {
+		t.Fatalf("Execute() error = %v, status = %d, want scheduler_denied 403", errExec, gotStatus)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes
+	exec.mu.Unlock()
+	if refreshes != 0 {
+		t.Fatalf("refresh calls = %d, want 0 after a host scheduler deny", refreshes)
+	}
+}
+
+func TestClaudeHostSchedulerDenyIsNotRetried_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(3, 0, 0)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-host-deny-retry",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{}, true, issue9274HostSchedulerError{
+				code:   "scheduler_denied",
+				msg:    "scheduler pick denied by plugin configuration",
+				status: http.StatusForbidden,
+			}
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want host scheduler deny")
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusForbidden {
+		t.Fatalf("Execute() error = %v, status = %d, want scheduler_denied 403", errExec, gotStatus)
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 deny without request-retry", scheduler.calls)
+	}
+}
+
+type issue9274CountingErrorExecutor struct {
+	issue9274Executor
+	err   error
+	calls int
+}
+
+func (e *issue9274CountingErrorExecutor) Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	return cliproxyexecutor.Response{}, e.err
+}
+
+func TestClaudeTransientTransportStillRequestRetries_Issue9274(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(true)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(3, 0, 0)
+	exec := &issue9274CountingErrorExecutor{
+		err: issue9274HostSchedulerError{
+			code:   ErrorCodeTransientTransport,
+			msg:    "upstream transport failed",
+			status: http.StatusBadGateway,
+		},
+	}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-transient-retry",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want transient transport failure")
+	}
+	exec.mu.Lock()
+	calls := exec.calls
+	exec.mu.Unlock()
+	if calls != 4 {
+		t.Fatalf("executor calls = %d, want 4 request-retry attempts for transient_transport", calls)
+	}
+}
+
+func TestClaudePluginExecutorHostErrorStillRequestRetries_Issue9274(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(true)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(3, 0, 0)
+	exec := &issue9274CountingErrorExecutor{
+		err: issue9274HostSchedulerError{
+			code:   "plugin_executor_failed",
+			msg:    "plugin executor failed",
+			status: http.StatusBadGateway,
+		},
+	}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-exec-retry",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want plugin executor failure")
+	}
+	exec.mu.Lock()
+	calls := exec.calls
+	exec.mu.Unlock()
+	if calls != 4 {
+		t.Fatalf("executor calls = %d, want 4 request-retry attempts for a plugin executor host error", calls)
+	}
+}
+
+func TestClaudeNeverRebindHostSchedulerDenyIsPreserved_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	registered, errRegister := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-never-host-deny",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(registered.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(registered.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-never-host-deny"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			if len(req.Candidates) == 0 {
+				return pluginapi.SchedulerPickResponse{}, false, nil
+			}
+			return pluginapi.SchedulerPickResponse{}, true, issue9274HostSchedulerError{
+				code: "scheduler_denied",
+				msg:  "scheduler pick denied by plugin configuration",
+			}
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts)
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want host scheduler deny")
+	}
+	if strings.Contains(errExec.Error(), "session_auth_retry") || strings.Contains(errExec.Error(), "bound session credential is transiently unavailable") {
+		t.Fatalf("Execute() error = %v, want preserved scheduler deny", errExec)
+	}
+	if !strings.Contains(errExec.Error(), "scheduler pick denied by plugin configuration") {
+		t.Fatalf("Execute() error = %v, want scheduler_denied message", errExec)
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 deny", scheduler.calls)
+	}
+
+	_, errCount := manager.ExecuteCount(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts)
+	if errCount == nil {
+		t.Fatal("ExecuteCount() succeeded, want host scheduler deny")
+	}
+	if !strings.Contains(errCount.Error(), "scheduler pick denied by plugin configuration") {
+		t.Fatalf("ExecuteCount() error = %v, want scheduler_denied message", errCount)
+	}
+
+	_, errStream := manager.ExecuteStream(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts)
+	if errStream == nil {
+		t.Fatal("ExecuteStream() succeeded, want host scheduler deny")
+	}
+	if !strings.Contains(errStream.Error(), "scheduler pick denied by plugin configuration") {
+		t.Fatalf("ExecuteStream() error = %v, want scheduler_denied message", errStream)
+	}
+}

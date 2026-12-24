@@ -253,6 +253,9 @@ func unwrapExecutionBoundaryErrorChanged(err error) (error, bool) {
 		case schedulerRejectError:
 			err = wrapped.error
 			changed = true
+		case pluginSchedulerCallError:
+			err = wrapped.error
+			changed = true
 		case *roundEndedBySchedulerRejectError:
 			if wrapped == nil || wrapped.cause == nil {
 				return err, changed
@@ -353,7 +356,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if isRequestTerminatedError(err) || isCredentialTerminatedError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isRequestInvalidError(err) || isSessionAffinityRetryError(err) {
+	if isRequestTerminatedError(err) || isCredentialTerminatedError(err) || isRequestStopError(err) || isSchedulerRejectError(err) || isPluginSchedulerCallError(err) || isRequestInvalidError(err) || isSessionAffinityRetryError(err) {
 		return err
 	}
 	var authErr *Error
@@ -575,7 +578,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 				}
 			}
 		}
-		if isSchedulerRejectError(errExec) {
+		if isSchedulerRejectError(errExec) || isPluginSchedulerCallError(errExec) {
 			if lastErr == nil && preferredUpstreamErr == nil {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 			}
@@ -730,7 +733,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 			}
 			break
 		}
-		if isSchedulerRejectError(errExec) {
+		if isSchedulerRejectError(errExec) || isPluginSchedulerCallError(errExec) {
 			if lastErr == nil && preferredUpstreamErr == nil {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 			}
@@ -931,7 +934,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				}
 			}
 		}
-		if isSchedulerRejectError(errStream) {
+		if isSchedulerRejectError(errStream) || isPluginSchedulerCallError(errStream) {
 			if lastErr == nil && preferredUpstreamErr == nil {
 				return nil, unwrapExecutionBoundaryError(errStream)
 			}
@@ -1920,7 +1923,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	}
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick != nil && !isSchedulerRejectError(errPick) && ctx != nil && ctx.Err() == nil {
+	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
@@ -1986,7 +1989,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			}
 		}
 	}
-	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -2195,10 +2198,39 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	if errPick == nil {
 		return auth, executor, provider, true, nil
 	}
-	if isSchedulerRejectError(errPick) {
+	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) {
 		return nil, nil, "", false, errPick
 	}
 	return nil, nil, "", false, nil
+}
+
+type pluginSchedulerCallError struct {
+	error
+}
+
+func (e pluginSchedulerCallError) Unwrap() error {
+	return e.error
+}
+
+func wrapPluginSchedulerCallError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isPluginSchedulerCallError(err) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return pluginSchedulerCallError{error: err}
+}
+
+func isPluginSchedulerCallError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var callErr pluginSchedulerCallError
+	return errors.As(err, &callErr)
 }
 
 func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, allowPluginScheduler bool) (bool, error) {
