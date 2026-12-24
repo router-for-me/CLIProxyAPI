@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"errors"
+	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -61,11 +62,8 @@ func inspectConfigSecrets(docs []*yaml.Node) (plaintext, malformed bool) {
 					node := derefConfigNode(raw)
 					if node.Kind != yaml.ScalarNode {
 						malformed = true
-					} else if !isConfigNullScalar(node) {
-						value := configScalarString(node)
-						if value != "" && !((node.ShortTag() == "!!str" || node.ShortTag() == "!!binary") && looksLikeBcrypt(value)) {
-							plaintext = true
-						}
+					} else if isPlaintextSecret(node) {
+						plaintext = true
 					}
 					return true
 				})
@@ -73,6 +71,26 @@ func inspectConfigSecrets(docs []*yaml.Node) (plaintext, malformed bool) {
 		}
 	}
 	return plaintext, malformed
+}
+
+func isPlaintextSecret(node *yaml.Node) bool {
+	if node.Kind != yaml.ScalarNode || isConfigNullScalar(node) {
+		return false
+	}
+	value := configScalarString(node)
+	return value != "" && !((node.ShortTag() == "!!str" || node.ShortTag() == "!!binary") && looksLikeBcrypt(value))
+}
+
+// removeShadowedPlaintextSecret deletes a plaintext remote-management.secret-key
+// that management.secret-key overrides.
+func removeShadowedPlaintextSecret(root *yaml.Node) bool {
+	view := expandConfigAliases(root)
+	active, legacy := strings.Join(managementSecretPaths[0], "."), strings.Join(managementSecretPaths[1], ".")
+	value := yamlPath(view, legacy)
+	if yamlPath(view, active) == nil || value == nil || !isPlaintextSecret(value) {
+		return false
+	}
+	return removeConfigPath(root, legacy, false)
 }
 
 func isConfigNullScalar(node *yaml.Node) bool {

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -225,6 +226,17 @@ func (p *configPatcher) put(path []string, value, previous *yaml.Node) error {
 	if handled, err := p.putCredentialFamily(path, value, previous); handled || err != nil {
 		return err
 	}
+	// A schema block has no location of its own in a v8 file, only its fields do.
+	if value.Kind == yaml.MappingNode && isV8Block(path) {
+		block := deepCopyNode(value)
+		pruneKnownDefaultsInNewNode(path, block)
+		for i := 0; i+1 < len(block.Content); i += 2 {
+			if err := p.put(appendPath(path, block.Content[i].Value), block.Content[i+1], nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	location := p.locate(path)
 	candidate := deepCopyNode(value)
 	if target := yamlPath(p.root, location); target != nil && !(location == "api-keys" && target.Kind == yaml.MappingNode) {
@@ -234,14 +246,25 @@ func (p *configPatcher) put(path []string, value, previous *yaml.Node) error {
 	// keys the file never carried stay out of it.
 	if candidate.Kind == yaml.MappingNode || candidate.Kind == yaml.SequenceNode {
 		pruneKnownDefaultsInNewNode(path, candidate)
-		if len(candidate.Content) == 0 {
+		if len(candidate.Content) == 0 && !isPointerField(path) {
 			return nil
 		}
 	} else if !isExplicitBool(candidate) && !changesNonZeroDefault(path, previous, candidate) && isKnownDefaultValue(path, candidate) {
 		return nil
 	}
 	setYAMLPath(p.root, location, candidate)
+	if strings.Join(path, ".") == disablePrivateRemoteIPsPath {
+		// The loader rejects both names together. The new one goes in first so
+		// removing the old one does not prune the block.
+		deleteYAMLPath(p.root, allowPrivateRemoteIPsPath)
+	}
 	return nil
+}
+
+// isV8Block reports a schema struct whose fields are remapped by the v8 layout.
+func isV8Block(path []string) bool {
+	joined := strings.Join(path, ".")
+	return slices.ContainsFunc(v8StructPaths, func(block configPath) bool { return block.old == joined })
 }
 
 // isExplicitBool reports booleans, which the diff only emits when the value
@@ -254,7 +277,8 @@ func isExplicitBool(node *yaml.Node) bool {
 // because it became false must be written as false instead: deleting it would
 // revive a true default on the next load.
 func (p *configPatcher) removeOrReset(path []string, previous *yaml.Node) {
-	if previous.Kind == yaml.MappingNode && len(previous.Content) > 0 && !isPluginConfigLeaf(path) {
+	// A map with dotted keys cannot be addressed field by field, so it goes whole.
+	if previous.Kind == yaml.MappingNode && len(previous.Content) > 0 && !isPluginConfigLeaf(path) && !hasDottedKey(previous) {
 		// Remove field by field so keys unknown to the schema survive.
 		for i := 0; i+1 < len(previous.Content); i += 2 {
 			p.removeOrReset(appendPath(path, previous.Content[i].Value), previous.Content[i+1])
@@ -281,6 +305,8 @@ func (p *configPatcher) remove(path []string) {
 	if p.removeCredentialFamily(path) {
 		return
 	}
+	setting := strings.Split(v8Setting(strings.Join(path, ".")), ".")
+	winner := p.locate(setting)
 	protected := make(map[string]bool)
 	for i := 1; i < len(path); i++ {
 		if path[0] != "plugins" && nodeAtPath(p.after, path[:i]) != nil {
@@ -291,6 +317,13 @@ func (p *configPatcher) remove(path []string) {
 		protected[p.locate(path[:1])] = true
 	}
 	deleteKeepingProtected(p.root, strings.Split(p.locate(path), "."), "", protected)
+	// Once the winning spelling is gone the loader reads the next one, so drop those too.
+	if legacyPath(p.root, winner) != nil {
+		return
+	}
+	for next := p.locate(setting); legacyPath(p.root, next) != nil; next = p.locate(setting) {
+		deleteYAMLPath(p.root, next)
+	}
 }
 
 // explicitEmptyMapRoots are maps where an empty value is a setting of its own:
@@ -419,23 +452,34 @@ var channelMaps = map[string]bool{
 
 func (p *configPatcher) locateExact(path []string) string {
 	legacy := strings.Join(path, ".")
+	// The loader picks a spelling per setting, and a map setting hides its other
+	// spellings whole, so sub-keys follow wherever the setting is read from.
+	setting := v8Setting(legacy)
+	rest := strings.TrimPrefix(legacy, setting)
 	// Same precedence the loader applies: the v8 spelling wins over aliases, which win over the legacy one.
-	mapped := p.v8Spelling(legacy)
-	if mapped != legacy && legacyPath(p.root, mapped) != nil {
-		return mapped
-	}
-	if legacyPath(p.root, legacy) != nil {
-		return legacy
+	mapped := p.v8Spelling(setting)
+	if legacyPath(p.root, mapped) != nil {
+		return mapped + rest
 	}
 	for _, alias := range v8Aliases {
-		if (alias.current == legacy || alias.current == mapped) && yamlPath(p.root, alias.old) != nil {
-			return alias.old
+		if alias.current == mapped && yamlPath(p.root, alias.old) != nil {
+			return alias.old + rest
 		}
 	}
-	if p.v8 {
-		return mapped
+	if !p.v8 || legacyPath(p.root, setting) != nil {
+		return legacy
 	}
-	return legacy
+	return mapped + rest
+}
+
+// v8Setting returns the schema leaf that covers a legacy path, or the path itself.
+func v8Setting(path string) string {
+	for _, candidate := range v8Paths {
+		if strings.HasPrefix(path, candidate.old+".") {
+			return candidate.old
+		}
+	}
+	return path
 }
 
 // v8Spelling maps a legacy flat path to the v8 location using the longest matching prefix.
@@ -1010,7 +1054,7 @@ var zeroMeansDisabled = map[string]bool{
 // value that the caller now sets to zero (for example error-logs-max-files: 0).
 func changesNonZeroDefault(path []string, previous, candidate *yaml.Node) bool {
 	return zeroMeansDisabled[strings.Join(path, ".")] && previous != nil && previous.Kind == yaml.ScalarNode && candidate.Kind == yaml.ScalarNode &&
-		!isZeroValueNode(previous) && isZeroValueNode(candidate)
+		!isZeroValueNode(path, previous) && isZeroValueNode(path, candidate)
 }
 
 // replaceKeepingComments swaps in the new value while the key's comments,
@@ -1033,6 +1077,12 @@ func (p *configPatcher) replaceKeepingComments(dst, src, previous *yaml.Node, pa
 			// The loader produced nothing from this mapping, so no key in the file is known to it.
 			previous = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		}
+		if len(path) == 1 && channelMaps[path[0]] {
+			previous = deepCopyNode(previous)
+			if err := adoptChannelCase(dst, src, previous); err != nil {
+				return err
+			}
+		}
 		return patchMappingKnown(dst, src, previous, path)
 	}
 	head, line, foot, style := dst.HeadComment, dst.LineComment, dst.FootComment, dst.Style
@@ -1043,6 +1093,33 @@ func (p *configPatcher) replaceKeepingComments(dst, src, previous *yaml.Node, pa
 	dst.HeadComment, dst.LineComment, dst.FootComment = head, line, foot
 	if src.Kind == yaml.ScalarNode && src.Tag == "!!str" && style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) != 0 {
 		dst.Style = style
+	}
+	return nil
+}
+
+// adoptChannelCase respells the channel keys of a whole-map edit the way the file
+// writes them, since the loader reads a channel in any letter case. A channel the
+// file spells several ways may stay as it is but cannot be changed.
+func adoptChannelCase(file, wanted, known *yaml.Node) error {
+	spellings := make(map[string][]string)
+	for i := 0; i+1 < len(file.Content); i += 2 {
+		name := file.Content[i].Value
+		spellings[strings.ToLower(name)] = append(spellings[strings.ToLower(name)], name)
+	}
+	for channel, names := range spellings {
+		want, had := findMapKeyIndex(wanted, channel), findMapKeyIndex(known, channel)
+		if len(names) == 1 {
+			if want >= 0 {
+				wanted.Content[want].Value = names[0]
+			}
+			if had >= 0 {
+				known.Content[had].Value = names[0]
+			}
+			continue
+		}
+		if (want < 0) != (had < 0) || (want >= 0 && !nodesEquivalent(wanted.Content[want+1], known.Content[had+1])) {
+			return fmt.Errorf("the file holds %q in several letter cases, which the server merges; keep one spelling before editing it", channel)
+		}
 	}
 	return nil
 }

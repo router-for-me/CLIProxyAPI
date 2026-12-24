@@ -125,10 +125,20 @@ instead of regenerating it from `Config`:
   v8 file is never migrated again by a v0 save, and startup only appends
   `server.server-id` (and hashes a plaintext management secret). Conflicting
   legacy keys are shadowed in memory, not deleted, except while preparing an
-  upload. A v8 *management* write (`/v8/management/config`) additionally
+  upload, with one exception: startup removes a plaintext
+  `remote-management.secret-key` that `management.secret-key` overrides. A
+  plaintext secret reached only through an alias or merge key cannot be removed
+  that way; startup then leaves every secret as written. A v8 *management* write (`/v8/management/config`) additionally
   normalizes the layout of the document it edits: stray legacy spellings of
   known keys move to their canonical path, and a legacy key already shadowed
   by its v8 counterpart is dropped. Unknown keys are untouched.
+- A setting may be written in several spellings (v8, historical alias, legacy).
+  An edit goes to the one the loader reads, in its order of precedence, and a
+  map setting is read from one spelling as a whole. Removing a setting removes
+  every spelling, so an older value cannot come back. Writing
+  `disable-private-remote-ips` removes its inverse `allow-private-remote-ips`.
+- Inside a payload rule's `params`, `match`, `not-match` and `headers`, `false`,
+  zero, empty and null are values the user set and are written as given.
 - Lists of mappings are edited entry by entry. A wanted entry is paired with
   the entry the file produced before the change (equal value, then identifying
   field, then position within the stretch between two matched neighbours). If
@@ -147,9 +157,10 @@ instead of regenerating it from `Config`:
   load, the save fails and the file is untouched. For every credential list the
   caller changed, the reloaded list must also equal the list that was saved
   (after the loader's own trimming and deduplication); otherwise the save is
-  refused, so a setting can never be silently dropped. A credential's
-  `connection-pool` block is always written as given, including an empty block,
-  `enabled: false` and `max-idle-conns-per-host: 0`, because each means something.
+  refused, so a setting can never be silently dropped.
+- An optional setting (a pointer in Go) is unset while nil, so any value it
+  holds is written as given, including zero, `false` and an empty block such as
+  `cloak: {}` or `connection-pool: {}`.
 - A hand-built `Config` (SDK embedders) is compared with what the file loads as,
   so a field left at its zero value is saved as zero, which for a setting the
   loader defaults to non-zero (for example `ws-auth`) switches it off. Start from

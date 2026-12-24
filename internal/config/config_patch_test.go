@@ -1,10 +1,14 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func saveAfterChange(t *testing.T, raw string, change func(*Config)) string {
@@ -720,5 +724,465 @@ func TestSaveWarnsAboutIgnoredKeysOnlyAfterTheWriteSucceeded(t *testing.T) {
 	}
 	if len(warned) != 1 || warned[0] != "my-legacy-extra" {
 		t.Fatalf("expected one warning for the kept key, got %v", warned)
+	}
+}
+
+// A setting written in more than one spelling must still reload as saved.
+func TestPatchedSaveWithShadowedSpellingsReloadsAsSaved(t *testing.T) {
+	cases := map[string]struct {
+		raw    string
+		change func(*Config)
+		saved  func(*Config) bool
+		keeps  []string
+		drops  []string
+	}{
+		"cleared v8 string with legacy shadow": {
+			raw:    "config-version: 8\ngoogle-ultra:\n  client-secret: old-value\noauth:\n  providers:\n    google-ultra:\n      client-secret: new-value\n",
+			change: func(c *Config) { c.GoogleUltra.ClientSecret = "" },
+			saved:  func(c *Config) bool { return c.GoogleUltra.ClientSecret == "" },
+			drops:  []string{"old-value", "new-value"},
+		},
+		"cleared pointer in three spellings": {
+			raw: "upstream:\n  claude:\n    header-defaults:\n      stabilize-device-profile: true\n" +
+				"oauth:\n  providers:\n    claude:\n      header-defaults:\n        stabilize-device-profile: true\n" +
+				"claude-header-defaults:\n  stabilize-device-profile: true\n",
+			change: func(c *Config) { c.ClaudeHeaderDefaults.StabilizeDeviceProfile = nil },
+			saved:  func(c *Config) bool { return c.ClaudeHeaderDefaults.StabilizeDeviceProfile == nil },
+			drops:  []string{"stabilize-device-profile"},
+		},
+		"cleared map with legacy shadow": {
+			raw:    "antigravity:\n  sensitive-words-replace:\n    shadowed-word: y\noauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        effective-word: x\n",
+			change: func(c *Config) { c.Antigravity.SensitiveWordsReplace = nil },
+			saved:  func(c *Config) bool { return len(c.Antigravity.SensitiveWordsReplace) == 0 },
+			drops:  []string{"shadowed-word", "effective-word"},
+		},
+		"cleared map whose keys contain dots": {
+			raw:    "antigravity:\n  sensitive-words-replace:\n    example.com: site\n",
+			change: func(c *Config) { c.Antigravity.SensitiveWordsReplace = nil },
+			saved:  func(c *Config) bool { return len(c.Antigravity.SensitiveWordsReplace) == 0 },
+			drops:  []string{"example.com"},
+		},
+		"cleared channel map with a dotted channel": {
+			raw:    "oauth-excluded-models:\n  my.channel: [blocked-model]\n",
+			change: func(c *Config) { c.OAuthExcludedModels = nil },
+			saved:  func(c *Config) bool { return len(c.OAuthExcludedModels) == 0 },
+			drops:  []string{"blocked-model"},
+		},
+		"omitted block over a v8 value": {
+			raw:    "config-version: 8\nupstream:\n  claude:\n    cloak:\n      caller-system-as-reminder: false\n",
+			change: func(c *Config) { c.Claude.Cloak.CallerSystemAsReminder = true },
+			saved:  func(c *Config) bool { return c.Claude.Cloak.CallerSystemAsReminder },
+			drops:  []string{"\nclaude:"},
+		},
+		"omitted block beside an empty legacy block": {
+			raw:    "upstream:\n  claude:\n    cloak:\n      caller-system-as-reminder: false\nclaude:\n  cloak: {}\n",
+			change: func(c *Config) { c.Claude.Cloak.CallerSystemAsReminder = true },
+			saved:  func(c *Config) bool { return c.Claude.Cloak.CallerSystemAsReminder },
+		},
+		"new block in a v8 file": {
+			raw: "config-version: 8\nserver:\n  port: 8317\n",
+			change: func(c *Config) {
+				enabled := true
+				c.Meta.ConnectionPool.Enabled = &enabled
+				c.Antigravity.ConnectionPool.ReuseWithinTurn = true
+			},
+			saved: func(c *Config) bool {
+				return c.Meta.ConnectionPool.Enabled != nil && *c.Meta.ConnectionPool.Enabled && c.Antigravity.ConnectionPool.ReuseWithinTurn
+			},
+			drops: []string{"\nmeta:", "\nantigravity:"},
+		},
+		"new block in a legacy file": {
+			raw:    "port: 8317\n",
+			change: func(c *Config) { c.Antigravity.ConnectionPool.ReuseWithinTurn = true },
+			saved:  func(c *Config) bool { return c.Antigravity.ConnectionPool.ReuseWithinTurn },
+			keeps:  []string{"\nantigravity:"},
+			drops:  []string{"oauth:", "share-with-probes"},
+		},
+		"removed channel in another case beside a dotted channel": {
+			raw:    "oauth-excluded-models:\n  Codex: [old-model]\n  my.channel: [b]\n",
+			change: func(c *Config) { delete(c.OAuthExcludedModels, "codex") },
+			saved: func(c *Config) bool {
+				return len(c.OAuthExcludedModels["codex"]) == 0 && len(c.OAuthExcludedModels["my.channel"]) == 1
+			},
+			drops: []string{"old-model"},
+		},
+		"changed channel in another case beside a dotted channel": {
+			raw:    "oauth-excluded-models:\n  Codex: [old-model]\n  my.channel: [b]\n",
+			change: func(c *Config) { c.OAuthExcludedModels["codex"] = []string{"new-model"} },
+			saved: func(c *Config) bool {
+				return len(c.OAuthExcludedModels["codex"]) == 1 && c.OAuthExcludedModels["codex"][0] == "new-model"
+			},
+			keeps: []string{"Codex:"},
+			drops: []string{"old-model", "codex:"},
+		},
+		"untouched channel in two cases beside an edited dotted channel": {
+			raw:    "oauth-excluded-models:\n  Codex: [one]\n  CODEX: [two]\n  my.channel: [b]\n",
+			change: func(c *Config) { c.OAuthExcludedModels["my.channel"] = []string{"changed"} },
+			saved: func(c *Config) bool {
+				return len(c.OAuthExcludedModels["codex"]) == 2 && c.OAuthExcludedModels["my.channel"][0] == "changed"
+			},
+			keeps: []string{"Codex: [one]", "CODEX: [two]"},
+			drops: []string{"codex:"},
+		},
+		"oauth alias beats legacy": {
+			raw:    "claude-header-defaults:\n  user-agent: shadowed\noauth:\n  providers:\n    claude:\n      header-defaults:\n        user-agent: effective # keep\n",
+			change: func(c *Config) { c.ClaudeHeaderDefaults.UserAgent = "changed" },
+			saved:  func(c *Config) bool { return c.ClaudeHeaderDefaults.UserAgent == "changed" },
+			keeps:  []string{"user-agent: changed # keep", "user-agent: shadowed"},
+		},
+		"new channel in a v8 map that hides the legacy map": {
+			raw:    "oauth:\n  excluded-models:\n    codex: [a]\noauth-excluded-models:\n  claude: [b]\n",
+			change: func(c *Config) { c.OAuthExcludedModels["claude"] = []string{"c"} },
+			saved: func(c *Config) bool {
+				return len(c.OAuthExcludedModels["claude"]) == 1 && c.OAuthExcludedModels["claude"][0] == "c" && len(c.OAuthExcludedModels["codex"]) == 1
+			},
+			keeps: []string{"claude: [b]"},
+		},
+		"allow flag replaced when disabling private ips": {
+			raw:    "codex:\n  live-media-relay:\n    allow-private-remote-ips: true\n",
+			change: func(c *Config) { c.Codex.LiveMediaRelay.DisablePrivateRemoteIPs = true },
+			saved:  func(c *Config) bool { return c.Codex.LiveMediaRelay.DisablePrivateRemoteIPs },
+			drops:  []string{"allow-private-remote-ips", "oauth:"},
+		},
+		"allow flag replaced when allowing private ips": {
+			raw:    "codex:\n  live-media-relay:\n    allow-private-remote-ips: false\n",
+			change: func(c *Config) { c.Codex.LiveMediaRelay.DisablePrivateRemoteIPs = false },
+			saved:  func(c *Config) bool { return !c.Codex.LiveMediaRelay.DisablePrivateRemoteIPs },
+			drops:  []string{"allow-private-remote-ips", "oauth:"},
+		},
+		"allow flag kept when unrelated settings change": {
+			raw:    "debug: false\ncodex:\n  live-media-relay:\n    allow-private-remote-ips: true\n",
+			change: func(c *Config) { c.Debug = true },
+			saved:  func(c *Config) bool { return c.Debug },
+			keeps:  []string{"allow-private-remote-ips: true"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out := saveAfterChange(t, tc.raw, tc.change)
+			reloaded, err := ParseConfigBytes([]byte(out))
+			if err != nil {
+				t.Fatalf("reload: %v\n%s", err, out)
+			}
+			if !tc.saved(reloaded) {
+				t.Fatalf("saved value did not survive a reload:\n%s", out)
+			}
+			for _, want := range tc.keeps {
+				if !strings.Contains(out, want) {
+					t.Fatalf("missing %q in:\n%s", want, out)
+				}
+			}
+			for _, unwanted := range tc.drops {
+				if strings.Contains(out, unwanted) {
+					t.Fatalf("unexpected %q in:\n%s", unwanted, out)
+				}
+			}
+		})
+	}
+}
+
+func TestPatchedSaveRefusesEditingAChannelSpelledTwiceBesideADottedChannel(t *testing.T) {
+	raw := []byte("oauth-excluded-models:\n  Codex: [one]\n  codex: [two]\n  my.channel: [b]\n")
+	cfg, err := ParseConfigBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(cfg.OAuthExcludedModels, "codex")
+	if _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "several letter cases") {
+		t.Fatalf("expected a refusal, got %v", err)
+	}
+}
+
+// A pointer setting is unset while nil, so zero, false and an empty block are choices.
+func TestPatchedSaveKeepsExplicitZeroOnOptionalSettings(t *testing.T) {
+	const (
+		legacyFile = "port: 8317\n"
+		v8File     = "config-version: 8\nserver:\n  port: 8317\n"
+		claudeKey  = "claude-api-key:\n  - api-key: k1\n"
+	)
+	zero, off := 0, false
+	isZero := func(value *int) bool { return value != nil && *value == 0 }
+	metaIdle := func(c *Config) { c.Meta.ConnectionPool.MaxIdleConnsPerHost = &zero }
+	hasMetaIdle := func(c *Config) bool { return isZero(c.Meta.ConnectionPool.MaxIdleConnsPerHost) }
+	antigravityIdle := func(c *Config) { c.Antigravity.ConnectionPool.MaxIdleConnsPerHost = &zero }
+	hasAntigravityIdle := func(c *Config) bool { return isZero(c.Antigravity.ConnectionPool.MaxIdleConnsPerHost) }
+	gzip := func(c *Config) { c.Antigravity.GzipRequestMinBytes = &zero }
+	hasGzip := func(c *Config) bool { return isZero(c.Antigravity.GzipRequestMinBytes) }
+	emptyCloak := func(c *Config) { c.ClaudeKey[0].Cloak = &CloakConfig{} }
+	hasCloak := func(c *Config) bool { return len(c.ClaudeKey) > 0 && c.ClaudeKey[0].Cloak != nil }
+	for name, tc := range map[string]struct {
+		raw    string
+		change func(*Config)
+		saved  func(*Config) bool
+		keeps  []string
+		drops  []string
+	}{
+		"meta pool in a legacy file":   {raw: legacyFile, change: metaIdle, saved: hasMetaIdle},
+		"meta pool in a v8 file":       {raw: v8File, change: metaIdle, saved: hasMetaIdle, drops: []string{"\nmeta:"}},
+		"added to an existing pool":    {raw: "meta:\n  connection-pool:\n    enabled: true\n", change: metaIdle, saved: hasMetaIdle, keeps: []string{"enabled: true"}},
+		"antigravity pool":             {raw: legacyFile, change: antigravityIdle, saved: hasAntigravityIdle},
+		"antigravity pool in v8":       {raw: v8File, change: antigravityIdle, saved: hasAntigravityIdle, drops: []string{"\nantigravity:"}},
+		"gzip threshold":               {raw: legacyFile, change: gzip, saved: hasGzip},
+		"gzip threshold in v8":         {raw: v8File, change: gzip, saved: hasGzip},
+		"pool switched off explicitly": {raw: legacyFile, change: func(c *Config) { c.Meta.ConnectionPool.Enabled = &off }, saved: func(c *Config) bool { return c.Meta.ConnectionPool.Enabled != nil }},
+		"empty cloak on a key":         {raw: claudeKey, change: emptyCloak, saved: hasCloak},
+		"empty cloak on a new key": {
+			raw: claudeKey,
+			change: func(c *Config) {
+				c.ClaudeKey = append(c.ClaudeKey, ClaudeKey{APIKey: "k2", Cloak: &CloakConfig{}})
+			},
+			saved: func(c *Config) bool { return len(c.ClaudeKey) == 2 && c.ClaudeKey[1].Cloak != nil },
+		},
+		"empty cloak in a new v8 family": {
+			raw:    v8File,
+			change: func(c *Config) { c.ClaudeKey = []ClaudeKey{{APIKey: "k1", Cloak: &CloakConfig{}}} },
+			saved:  hasCloak,
+		},
+		"empty cloak on one key of a shared group": {
+			raw:    sharedSettingsFile,
+			change: emptyCloak,
+			saved:  func(c *Config) bool { return hasCloak(c) && c.ClaudeKey[1].Cloak == nil },
+		},
+		"xai codex override": {
+			raw:    "xai-api-key:\n  - api-key: k1\n    base-url: https://example.test\n",
+			change: func(c *Config) { c.XAIKey[0].DisableCodexCloaking = &off },
+			saved:  func(c *Config) bool { return c.XAIKey[0].DisableCodexCloaking != nil },
+		},
+		"weights of grouped openai keys": {
+			raw: "config-version: 8\napi-keys:\n  openai-compatibility:\n    - name: o\n      base-url: https://example.test\n      keys:\n        - api-key: a1\n",
+			change: func(c *Config) {
+				entries := &c.OpenAICompatibility[0].APIKeyEntries
+				(*entries)[0].Weight = &zero
+				*entries = append(*entries, OpenAICompatibilityAPIKey{APIKey: "a2", Weight: &zero})
+			},
+			saved: func(c *Config) bool {
+				entries := c.OpenAICompatibility[0].APIKeyEntries
+				return len(entries) == 2 && isZero(entries[0].Weight) && isZero(entries[1].Weight)
+			},
+		},
+		"setting reset to unset": {
+			raw:    "meta:\n  connection-pool:\n    enabled: true\n    max-idle-conns-per-host: 0\n",
+			change: func(c *Config) { c.Meta.ConnectionPool.MaxIdleConnsPerHost = nil },
+			saved:  func(c *Config) bool { return c.Meta.ConnectionPool.MaxIdleConnsPerHost == nil },
+			drops:  []string{"max-idle", "null"},
+		},
+		"unrelated edit adds no optional settings": {
+			raw:    legacyFile,
+			change: func(c *Config) { c.Debug = true },
+			saved:  func(c *Config) bool { return c.Debug },
+			drops:  []string{"session-date-pin-days", "auth-required", "meta:", "antigravity:"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := saveAfterChange(t, tc.raw, tc.change)
+			reloaded, err := ParseConfigBytes([]byte(out))
+			if err != nil {
+				t.Fatalf("reload: %v\n%s", err, out)
+			}
+			if !tc.saved(reloaded) {
+				t.Fatalf("saved value did not survive a reload:\n%s", out)
+			}
+			for _, want := range tc.keeps {
+				if !strings.Contains(out, want) {
+					t.Fatalf("missing %q in:\n%s", want, out)
+				}
+			}
+			for _, unwanted := range tc.drops {
+				if strings.Contains(out, unwanted) {
+					t.Fatalf("unexpected %q in:\n%s", unwanted, out)
+				}
+			}
+		})
+	}
+}
+
+// The v8 layout has no image-generation override for xAI keys, so even an explicit
+// false is refused rather than dropped.
+func TestPatchedSaveRefusesAnOverrideTheLayoutCannotHold(t *testing.T) {
+	raw := "config-version: 8\napi-keys:\n  xai:\n    - name: g\n      base-url: https://example.test\n      keys:\n        - api-key: k1\n"
+	saveExpectingRefusal(t, raw, func(c *Config) {
+		off := DisableImageGenerationOff
+		c.XAIKey[0].DisableImageGeneration = &off
+	})
+}
+
+// Covers every pointer setting in the schema, including ones added later.
+func TestPatchedSaveKeepsEveryPointerSettingAtItsZeroValue(t *testing.T) {
+	const legacy = "gemini-api-key:\n  - api-key: g1\n    models: [{name: m, alias: a}]\n" +
+		"interactions-api-key:\n  - api-key: i1\n    models: [{name: m, alias: a}]\n" +
+		"vertex-api-key:\n  - api-key: v1\n    base-url: https://example.test\n    models: [{name: m, alias: a}]\n" +
+		"codex-api-key:\n  - api-key: c1\n    base-url: https://example.test\n    models: [{name: m, alias: a}]\n" +
+		"claude-api-key:\n  - api-key: cl1\n    models: [{name: m, alias: a}]\n" +
+		"xai-api-key:\n  - api-key: x1\n    base-url: https://example.test\n    models: [{name: m, alias: a}]\n" +
+		"meta-api-key:\n  - api-key: me1\n    models: [{name: m, alias: a}]\n" +
+		"openai-compatibility:\n  - name: o\n    base-url: https://example.test\n    api-key-entries: [{api-key: o1}]\n    models: [{name: m, alias: a}]\n" +
+		"oauth-model-alias:\n  codex: [{name: m, alias: a}]\n" +
+		"oauth-settings:\n  codex: [{name: m, alias: a}]\n"
+	migrated, _, _, err := normalizeConfigLayout([]byte(legacy), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for layout, raw := range map[string]string{"legacy": legacy, "v8": string(migrated)} {
+		t.Run(layout, func(t *testing.T) {
+			var want map[string]string
+			out := saveAfterChange(t, raw, func(c *Config) {
+				zeroPointers(reflect.ValueOf(c).Elem())
+				if layout == "v8" {
+					// The v8 layout has no such setting for these providers.
+					c.XAIKey[0].DisableImageGeneration, c.MetaKey[0].DisableImageGeneration = nil, nil
+				}
+				want = pointerSettings(t, c)
+			})
+			reloaded, err := ParseConfigBytes([]byte(out))
+			if err != nil {
+				t.Fatalf("reload: %v\n%s", err, out)
+			}
+			got := pointerSettings(t, reloaded)
+			for path, value := range want {
+				if got[path] != value {
+					t.Errorf("%s reloaded as %q, want %q", path, got[path], value)
+				}
+			}
+			if t.Failed() {
+				t.Log(out)
+			}
+		})
+	}
+}
+
+// visitPointerSettings calls visit for each settable pointer setting the file stores.
+func visitPointerSettings(value reflect.Value, path string, visit func(string, reflect.Value)) {
+	switch value.Kind() {
+	case reflect.Pointer:
+		visit(path, value)
+		if !value.IsNil() {
+			visitPointerSettings(value.Elem(), path, visit)
+		}
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+			if field.PkgPath == "" && name != "-" && name != "plugins" {
+				visitPointerSettings(value.Field(i), path+"."+name, visit)
+			}
+		}
+	case reflect.Slice:
+		for i := 0; i < value.Len(); i++ {
+			visitPointerSettings(value.Index(i), fmt.Sprintf("%s[%d]", path, i), visit)
+		}
+	case reflect.Map:
+		for _, key := range value.MapKeys() {
+			visitPointerSettings(value.MapIndex(key), path+"."+fmt.Sprint(key), visit)
+		}
+	}
+}
+
+func zeroPointers(config reflect.Value) {
+	visitPointerSettings(config, "", func(_ string, pointer reflect.Value) {
+		if pointer.CanSet() {
+			pointer.Set(reflect.New(pointer.Type().Elem()))
+		}
+	})
+}
+
+func pointerSettings(t *testing.T, cfg *Config) map[string]string {
+	t.Helper()
+	found := make(map[string]string)
+	visitPointerSettings(reflect.ValueOf(cfg).Elem(), "", func(path string, pointer reflect.Value) {
+		if pointer.IsNil() {
+			return
+		}
+		if pointer.Elem().Kind() == reflect.Struct {
+			found[path] = "block"
+			return
+		}
+		found[path] = fmt.Sprint(pointer.Elem().Interface())
+	})
+	if len(found) == 0 {
+		t.Fatal("no pointer settings found")
+	}
+	return found
+}
+
+func TestIsKnownDefaultValueFollowsPointerSettings(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		node string
+		want bool
+	}{
+		{"meta", "{connection-pool: {max-idle-conns-per-host: 0}}", false},
+		{"antigravity", "{connection-pool: {share-with-probes: false}}", true},
+		{"antigravity.gzip-request-min-bytes", "null", true},
+		{"openai-compatibility.keys.weight", "0", false},
+	} {
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(tc.node), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if got := isKnownDefaultValue(strings.Split(tc.path, "."), doc.Content[0]); got != tc.want {
+			t.Errorf("isKnownDefaultValue(%s, %s) = %v, want %v", tc.path, tc.node, got, tc.want)
+		}
+	}
+}
+
+// Payload rule values are user data: false, zero, empty and null are not defaults.
+func TestPatchedSaveKeepsZeroPayloadRuleValues(t *testing.T) {
+	const oneRule = "payload:\n  override:\n    - models:\n        - name: a\n      params:\n        store: true\n"
+	appendRule := func(c *Config) {
+		c.Payload.Override = append(c.Payload.Override, PayloadRule{
+			Models: []PayloadModelRule{{
+				Name:     "b",
+				Match:    []map[string]any{{"stream": false}},
+				NotMatch: []map[string]any{{"n": 0}},
+				Headers:  map[string]string{"x-empty": ""},
+			}},
+			Params: map[string]any{"store": false, "temperature": 0, "stop": nil, "user": ""},
+		})
+	}
+	wantAppended := "map[stop:<nil> store:false temperature:0 user:] [map[stream:false]] [map[n:0]] map[x-empty:]"
+	appended := func(c *Config) string {
+		rule := c.Payload.Override[len(c.Payload.Override)-1]
+		return fmt.Sprint(rule.Params, rule.Models[0].Match, rule.Models[0].NotMatch, rule.Models[0].Headers)
+	}
+	// %#v tells false, 0 and null apart from their quoted spellings.
+	params := func(c *Config) string { return fmt.Sprintf("%#v", c.Payload.Override[0].Params) }
+	setParam := func(key string, value any) func(*Config) {
+		return func(c *Config) { c.Payload.Override[0].Params[key] = value }
+	}
+	withParam := func(value string) string {
+		return "payload:\n  override:\n    - models:\n        - name: a\n      params:\n        store: " + value + "\n"
+	}
+	for name, tc := range map[string]struct {
+		raw    string
+		change func(*Config)
+		got    func(*Config) string
+		want   string
+	}{
+		"rule appended to a list":  {oneRule, appendRule, appended, wantAppended},
+		"first rule of the config": {"port: 8317\n", appendRule, appended, wantAppended},
+		"param added to a rule":    {oneRule, setParam("parallel", false), params, `map[string]interface {}{"parallel":false, "store":true}`},
+		"quoted value to false":    {withParam(`"auto"`), setParam("store", false), params, `map[string]interface {}{"store":false}`},
+		"quoted value to zero":     {withParam(`'auto'`), setParam("store", 0), params, `map[string]interface {}{"store":0}`},
+		"quoted value to null":     {withParam(`"auto"`), setParam("store", nil), params, `map[string]interface {}{"store":interface {}(nil)}`},
+		"null to an empty list":    {withParam("null"), setParam("store", []any{}), params, `map[string]interface {}{"store":[]interface {}{}}`},
+		"replacement named like a rule field": {
+			"payload:\n  replace:\n    - models:\n        - name: a\n      target:\n        role: user\n        all: true\n      replacements:\n        - foo: bar\n",
+			func(c *Config) {
+				c.Payload.Replace[0].Replacements = []PayloadReplacement{{"headers": "x"}}
+			},
+			func(c *Config) string { return fmt.Sprint(c.Payload.Replace[0].Replacements) },
+			"[map[headers:x]]",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := saveAfterChange(t, tc.raw, tc.change)
+			reloaded, err := ParseConfigBytes([]byte(out))
+			if err != nil {
+				t.Fatalf("reload: %v\n%s", err, out)
+			}
+			if got := tc.got(reloaded); got != tc.want {
+				t.Fatalf("reloaded %s, want %s:\n%s", got, tc.want, out)
+			}
+		})
 	}
 }

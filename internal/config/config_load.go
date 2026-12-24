@@ -145,7 +145,7 @@ func IsPreparedConfigFromSeed(seed, prepared []byte) bool {
 			return false
 		}
 	}
-	rendered, errRender := renderStartupConfig(seed, original.docs, id, hashed, true)
+	rendered, errRender := renderStartupConfig(seed, original.docs, id, hashed, removeConflictingConfigPaths)
 	return errRender == nil && bytes.Equal(rendered, prepared) && verifyConfigUpload(winner.docs) == nil
 }
 
@@ -167,8 +167,13 @@ func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([
 		}
 		hashed = parsed.cfg.RemoteManagement.SecretKey
 	}
-	// Only an upload may normalize conflicting keys; a plain startup adds just the identity and hash.
-	prepared, errPrepare := renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, hashed, forUpload)
+	// Only an upload may normalize conflicting keys. A plain startup also drops a
+	// shadowed plaintext secret, which would otherwise stay on disk unhashed.
+	clean := removeShadowedPlaintextSecret
+	if forUpload {
+		clean = removeConflictingConfigPaths
+	}
+	prepared, errPrepare := renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, hashed, clean)
 	if errPrepare != nil {
 		return nil, errPrepare
 	}
@@ -177,14 +182,14 @@ func prepareStartupConfig(data []byte, parsed *startupConfig, forUpload bool) ([
 			return nil, errSecret
 		}
 		// Preserve references when an override would hide a plaintext setting.
-		return renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, "", false)
+		return renderStartupConfig(data, parsed.docs, parsed.cfg.ServerID, "", nil)
 	}
 	return prepared, nil
 }
 
 var managementSecretPaths = [][]string{{"management", "secret-key"}, {"remote-management", "secret-key"}}
 
-func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clean bool) ([]byte, error) {
+func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clean func(*yaml.Node) bool) ([]byte, error) {
 	doc := deepCopyNode(docs[0])
 	root := doc.Content[0]
 	previous := effectiveConfigValue(root, serverIDPath...)
@@ -200,8 +205,8 @@ func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clea
 		setConfigScalar(root, path, hashed)
 		changed = true
 	}
-	if clean {
-		changed = removeConflictingConfigPaths(root) || changed
+	if clean != nil {
+		changed = clean(root) || changed
 	}
 	if !changed {
 		return data, nil

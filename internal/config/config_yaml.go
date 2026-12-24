@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -222,7 +223,8 @@ func mergeNodePreserve(dst, src *yaml.Node, path ...[]string) {
 		}
 	case yaml.SequenceNode:
 		// Preserve explicit null style if dst was null and src is empty sequence
-		if dst.Kind == yaml.ScalarNode && dst.Tag == "!!null" && len(src.Content) == 0 {
+		// Payload rule data tells null from an empty list.
+		if dst.Kind == yaml.ScalarNode && dst.Tag == "!!null" && len(src.Content) == 0 && payloadRuleDataDepth(currentPath) < 0 {
 			// Keep as null to preserve original style
 			return
 		}
@@ -261,7 +263,10 @@ func mergeNodePreserve(dst, src *yaml.Node, path ...[]string) {
 		dst.Kind = src.Kind
 		dst.Tag = src.Tag
 		dst.Value = src.Value
-		// Keep dst.Style as-is intentionally
+		// Keep dst.Style, except that quotes would turn a non-string into a string.
+		if src.Tag != "!!str" {
+			dst.Style &^= yaml.DoubleQuotedStyle | yaml.SingleQuotedStyle | yaml.LiteralStyle | yaml.FoldedStyle
+		}
 	case 0:
 		// Unknown/empty kind; do nothing
 	default:
@@ -348,109 +353,78 @@ func isPayloadReplacementsPath(path []string) bool {
 	return len(path) >= 3 && path[0] == "payload" && path[1] == "replace" && path[2] == "replacements"
 }
 
-// isPreservedPointerBoolPath reports whether path targets a pointer-backed *bool
-// field whose explicit false value must survive zero-value pruning on save.
-func isPreservedPointerBoolPath(path []string) bool {
-	if len(path) == 0 {
-		return false
-	}
-	switch path[len(path)-1] {
-	case "cache-user-id", "disable-cooling", "oauth-include-create-api-key":
-		return true
-	case "openapi":
-		switch len(path) {
-		case 2:
-			return path[0] == "vertex-api-key"
-		case 3:
-			return (path[0] == "vertex-api-key" && path[1] == "models") ||
-				path[0] == "oauth-model-alias" ||
-				path[0] == "oauth-settings"
-		default:
-			return false
-		}
-	case "interactions":
-		return len(path) == 2 && path[0] == "vertex-api-key"
-	case "disable-codex-cloaking":
-		// Only codex-api-key[].disable-codex-cloaking is pointer-backed (*bool);
-		// global codex.disable-codex-cloaking is a plain bool whose false is the default.
-		return len(path) == 2 && path[0] == "codex-api-key"
-	case "disable-image-generation":
-		// Only codex-api-key[].disable-image-generation is pointer-backed (*DisableImageGenerationMode);
-		// global disable-image-generation is a value field whose false is the default.
-		return len(path) == 2 && path[0] == "codex-api-key"
-	case "enabled":
-		// credential[].connection-pool.enabled is *bool: an explicit false opts the
-		// credential out of its group's pool.
-		index := credentialConnectionPoolIndex(path)
-		return index >= 0 && index == len(path)-2
-	case "caller-system-as-reminder":
-		// Only claude-api-key[].cloak.caller-system-as-reminder is pointer-backed (*bool);
-		// global claude.cloak.caller-system-as-reminder is a plain bool whose false is the default.
-		return len(path) == 3 && path[0] == "claude-api-key" && path[1] == "cloak"
-	default:
-		return false
-	}
-}
-
-// credentialConnectionPoolIndex is the position of the connection-pool key in the
-// path of a setting inside a credential's pool block, or -1.
-func credentialConnectionPoolIndex(path []string) int {
-	if len(path) < 2 {
-		return -1
-	}
-	isFamily := false
-	for _, family := range v8KeyFamilies {
-		if family.old == path[0] {
-			isFamily = true
-			break
-		}
-	}
-	if !isFamily {
-		return -1
-	}
-	for i := 1; i < len(path); i++ {
-		if path[i] == "connection-pool" {
-			return i
+// payloadRuleDataDepth reports how far path reaches into a payload rule's user
+// data, where false, zero, empty and null are meaningful: 0 at the params, match,
+// not-match or headers block itself, and -1 outside such a block.
+func payloadRuleDataDepth(path []string) int {
+	// Replacement operands are arbitrary strings, so one may be spelled like a rule field.
+	if len(path) > 2 && path[0] == "payload" && !isPayloadReplacementsPath(path) {
+		for i := 2; i < len(path); i++ {
+			switch path[i] {
+			case "params", "match", "not-match", "headers":
+				return len(path) - 1 - i
+			}
 		}
 	}
 	return -1
 }
 
-// isModelThinkingPath matches credential[].models[].thinking, where an empty block
-// still marks the model's thinking support as explicitly configured.
-func isModelThinkingPath(path []string) bool {
-	n := len(path)
-	if n < 3 || path[n-1] != "thinking" || path[n-2] != "models" {
-		return false
-	}
-	for _, family := range v8KeyFamilies {
-		if family.old == path[0] {
-			return true
+// isPointerField reports whether the setting at a legacy path is a Go pointer. Nil
+// means unset there, so any other value, a zero or an empty block included, was
+// set explicitly.
+func isPointerField(path []string) bool {
+	current := reflect.TypeFor[Config]()
+	for i, key := range path {
+		if i == 1 && key == "keys" && path[0] == "openai-compatibility" {
+			key = "api-key-entries" // grouped v8 providers call their entries "keys"
+		}
+		for current.Kind() == reflect.Pointer || current.Kind() == reflect.Slice {
+			current = current.Elem()
+		}
+		switch current.Kind() {
+		case reflect.Map:
+			current = current.Elem()
+		case reflect.Struct:
+			field, ok := yamlFieldType(current, key)
+			if !ok {
+				return false
+			}
+			current = field
+		default:
+			return false
 		}
 	}
-	return false
+	return current.Kind() == reflect.Pointer
 }
 
-// keepsEmptyBlock reports blocks that mean something while empty.
-func keepsEmptyBlock(path []string) bool {
-	return credentialConnectionPoolIndex(path) == len(path)-1 || isModelThinkingPath(path)
+// yamlFieldType returns the type of the field a struct reads from key.
+func yamlFieldType(structType reflect.Type, key string) (reflect.Type, bool) {
+	for i := 0; i < structType.NumField(); i++ {
+		field := structType.Field(i)
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if field.PkgPath != "" || name == "-" {
+			continue
+		}
+		if field.Anonymous && name == "" {
+			if found, ok := yamlFieldType(field.Type, key); ok {
+				return found, true
+			}
+		} else if name == key {
+			return field.Type, true
+		}
+	}
+	return nil, false
 }
 
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
 //
-// A credential's connection-pool block is written as given: an empty block is the
-// opt-in for the default pool, enabled: false opts a key out of its group's pool,
-// and max-idle-conns-per-host: 0 disables idle connections.
+// A pointer setting is written as given, including zero, false and an empty block.
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
-	if node != nil && node.Kind == yaml.MappingNode && keepsEmptyBlock(path) {
-		return false
-	}
-	if index := credentialConnectionPoolIndex(path); index >= 0 && node != nil {
-		if index == len(path)-2 && path[len(path)-1] == "max-idle-conns-per-host" && node.Kind == yaml.ScalarNode && node.Tag == "!!int" {
-			return false
-		}
+	if depth := payloadRuleDataDepth(path); depth >= 0 {
+		// A block the rule does not set is not written; everything inside one is.
+		return depth == 0 && node != nil && len(node.Content) == 0
 	}
 	if isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
 		return false
@@ -474,45 +448,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		}
 	}
 
-	// Credential weights and retry overrides are pointer-backed: zero is explicit.
-	if len(path) > 0 && (path[len(path)-1] == "weight" || path[len(path)-1] == "request-retry") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!int" {
-		return false
-	}
-
-	// session-date-pin-days is pointer-backed: only an explicit zero is
-	// preserved; the default value must not pollute saves.
-	if len(path) > 0 && path[len(path)-1] == "session-date-pin-days" && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!int" && node.Value == "0" {
-		return false
-	}
-
-	// Pointer-backed booleans (such as cache-user-id, disable-cooling,
-	// oauth-include-create-api-key, openapi, interactions, and
-	// codex-api-key[].disable-codex-cloaking): explicit values are meaningful
-	// and must be preserved.
-	if isPreservedPointerBoolPath(path) && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
-		return false
-	}
-
-	// A parent mapping carrying an explicit pointer-backed scalar override must
-	// survive the zero-value check below, or the new key is never written.
-	if node != nil && node.Kind == yaml.MappingNode {
-		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
-			return false
-		}
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			keyNode := node.Content[i]
-			valNode := node.Content[i+1]
-			if keyNode == nil || valNode == nil {
-				continue
-			}
-			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!bool" && isPreservedPointerBoolPath(appendPath(path, keyNode.Value)) {
-				return false
-			}
-		}
-	}
-
 	// First check if it's a zero value
-	if isZeroValueNode(node) {
+	if isZeroValueNode(path, node) {
 		return true
 	}
 
@@ -553,7 +490,7 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 // pruneKnownDefaultsInNewNode removes default-valued descendants from a new node
 // before it is appended into the destination YAML tree.
 func pruneKnownDefaultsInNewNode(path []string, node *yaml.Node) {
-	if node == nil || isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
+	if node == nil || isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) || payloadRuleDataDepth(path) >= 0 {
 		return
 	}
 	if len(path) > 0 && (path[len(path)-1] == "sensitive-words-replace" || path[len(path)-1] == "sensitive-patterns-replace") {
@@ -577,7 +514,7 @@ func pruneKnownDefaultsInNewNode(path []string, node *yaml.Node) {
 
 			pruneKnownDefaultsInNewNode(childPath, valueNode)
 			if (valueNode.Kind == yaml.MappingNode || valueNode.Kind == yaml.SequenceNode) &&
-				len(valueNode.Content) == 0 && !keepsEmptyBlock(childPath) {
+				len(valueNode.Content) == 0 && !isPointerField(childPath) {
 				continue
 			}
 
@@ -594,44 +531,39 @@ func pruneKnownDefaultsInNewNode(path []string, node *yaml.Node) {
 // isZeroValueNode returns true if the YAML node represents a zero/default value
 // that should not be written as a new key to preserve config cleanliness.
 // For mappings and sequences, recursively checks if all children are zero values.
-func isZeroValueNode(node *yaml.Node) bool {
+// Only null is zero for a pointer setting.
+func isZeroValueNode(path []string, node *yaml.Node) bool {
 	if node == nil {
 		return true
 	}
 	switch node.Kind {
 	case yaml.ScalarNode:
+		zero := false
 		switch node.Tag {
 		case "!!bool":
-			return node.Value == "false"
+			zero = node.Value == "false"
 		case "!!int", "!!float":
-			return node.Value == "0" || node.Value == "0.0"
+			zero = node.Value == "0" || node.Value == "0.0"
 		case "!!str":
-			return node.Value == ""
+			zero = node.Value == ""
 		case "!!null":
 			return true
 		}
+		return zero && !isPointerField(path)
 	case yaml.SequenceNode:
-		if len(node.Content) == 0 {
-			return true
-		}
-		// Check if all elements are zero values
 		for _, child := range node.Content {
-			if !isZeroValueNode(child) {
+			if !isZeroValueNode(path, child) {
 				return false
 			}
 		}
 		return true
 	case yaml.MappingNode:
-		if len(node.Content) == 0 {
-			return true
-		}
-		// Check if all values are zero values (values are at odd indices)
-		for i := 1; i < len(node.Content); i += 2 {
-			if !isZeroValueNode(node.Content[i]) {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if !isZeroValueNode(appendPath(path, node.Content[i].Value), node.Content[i+1]) {
 				return false
 			}
 		}
-		return true
+		return !isPointerField(path)
 	}
 	return false
 }

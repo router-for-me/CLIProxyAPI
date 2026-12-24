@@ -759,9 +759,8 @@ func migrateConfigDocument(doc *yaml.Node, migrate bool) (bool, []string, error)
 func removeConflictingConfigPaths(root *yaml.Node) bool {
 	view := expandConfigAliases(root)
 	changed := false
-	const oldPrivateIPs = "codex.live-media-relay.allow-private-remote-ips"
-	if yamlPath(view, "oauth.providers.codex.live-media-relay.disable-private-remote-ips") != nil {
-		changed = removeConfigPath(root, oldPrivateIPs, false)
+	if yamlPath(view, "oauth.providers."+disablePrivateRemoteIPsPath) != nil {
+		changed = removeConfigPath(root, allowPrivateRemoteIPsPath, false)
 	}
 	for _, path := range append(append([]configPath(nil), v8Aliases...), v8Paths...) {
 		if legacyPath(view, path.old) != nil && yamlPath(view, path.current) != nil {
@@ -937,32 +936,35 @@ func unknownV8Fields(node *yaml.Node, allowed map[string]bool, path string) []st
 	return unknown
 }
 
+const (
+	allowPrivateRemoteIPsPath   = "codex.live-media-relay.allow-private-remote-ips"
+	disablePrivateRemoteIPsPath = "codex.live-media-relay.disable-private-remote-ips"
+)
+
 // The deprecated allow flag is the inverse of disable-private-remote-ips.
 // Resolve it before applying v8 precedence so both names cannot reach the runtime
 // decoder together. Legacy-only files are left untouched until a migration/save.
 func normalizeV8PrivateIPAlias(root *yaml.Node, migrate bool) (bool, error) {
-	const old = "codex.live-media-relay.allow-private-remote-ips"
-	const canonical = "codex.live-media-relay.disable-private-remote-ips"
-	value := yamlPath(root, old)
+	value := yamlPath(root, allowPrivateRemoteIPsPath)
 	if value == nil {
 		return false, nil
 	}
-	if yamlPath(root, "oauth.providers."+canonical) != nil {
-		return deleteYAMLPath(root, old), nil
+	if yamlPath(root, "oauth.providers."+disablePrivateRemoteIPsPath) != nil {
+		return deleteYAMLPath(root, allowPrivateRemoteIPsPath), nil
 	}
-	if !migrate || yamlPath(root, canonical) != nil {
+	if !migrate || yamlPath(root, disablePrivateRemoteIPsPath) != nil {
 		return false, nil
 	}
 	var allow bool
 	if err := value.Decode(&allow); err != nil {
-		return false, fmt.Errorf("decode %s: %w", old, err)
+		return false, fmt.Errorf("decode %s: %w", allowPrivateRemoteIPsPath, err)
 	}
 	replacement := deepCopyNode(value)
 	if err := replacement.Encode(!allow); err != nil {
 		return false, err
 	}
-	setYAMLPath(root, canonical, replacement)
-	deleteYAMLPath(root, old)
+	setYAMLPath(root, disablePrivateRemoteIPsPath, replacement)
+	deleteYAMLPath(root, allowPrivateRemoteIPsPath)
 	return true, nil
 }
 

@@ -282,6 +282,54 @@ func TestPrepareConfigFileForUploadRefusesPlaintextKeptByReferences(t *testing.T
 	}
 }
 
+// Plain startup must not leave a plaintext secret on disk, and must not touch
+// anything else to get there.
+func TestStartupRemovesShadowedPlaintextSecret(t *testing.T) {
+	hashed, errHash := bcrypt.GenerateFromPassword([]byte("already-hashed"), bcrypt.MinCost)
+	if errHash != nil {
+		t.Fatal(errHash)
+	}
+	legacy := "remote-management:\n  secret-key: legacy-plaintext\n  allow-remote: true\nport: 8317\nserver:\n  port: 9000\n"
+	for name, tc := range map[string]struct {
+		active string
+		check  func(secret string) bool
+	}{
+		"active plaintext": {"active-plaintext", func(secret string) bool {
+			return bcrypt.CompareHashAndPassword([]byte(secret), []byte("active-plaintext")) == nil
+		}},
+		"active hashed": {"'" + string(hashed) + "'", func(secret string) bool { return secret == string(hashed) }},
+		"active null":   {"null", func(secret string) bool { return secret == "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeUploadTestConfig(t, "management:\n  secret-key: "+tc.active+"\n"+legacy)
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := readUploadTestConfig(t, path)
+			if strings.Contains(saved, "-plaintext") {
+				t.Fatalf("plaintext secret left on disk:\n%s", saved)
+			}
+			reloaded, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.check(reloaded.RemoteManagement.SecretKey) || reloaded.RemoteManagement.SecretKey != cfg.RemoteManagement.SecretKey {
+				t.Fatalf("unexpected effective secret:\n%s", saved)
+			}
+			// Shadowed keys that are not secrets stay where they are.
+			for _, want := range []string{"allow-remote: true", "port: 8317", "port: 9000"} {
+				if !strings.Contains(saved, want) {
+					t.Fatalf("missing %q in:\n%s", want, saved)
+				}
+			}
+			if readUploadTestConfig(t, path) != saved {
+				t.Fatal("second load changed the file")
+			}
+		})
+	}
+}
+
 func TestConfigUploadAllowsMatchingTextOutsideManagementAliases(t *testing.T) {
 	for name, content := range map[string]string{
 		"scalar anchor": "password: &password " + uploadTestPlaintextSecret + "\nmanagement:\n  secret-key: *password\n",

@@ -275,10 +275,10 @@ func TestIsKnownDefaultValue_PointerBoolMappingSurvivalAndScope(t *testing.T) {
 	if !isKnownDefaultValue([]string{"codex", "disable-codex-cloaking"}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}) {
 		t.Fatalf("global codex.disable-codex-cloaking: false should be treated as known default")
 	}
-	if !isKnownDefaultValue([]string{"payload", "override", "params", "openapi"}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}) {
-		t.Fatalf("dynamic payload.override.params.openapi: false should not match pointer-backed openapi exemption")
+	if isKnownDefaultValue([]string{"payload", "override", "params", "openapi"}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}) {
+		t.Fatalf("payload.override.params.openapi: false is a value the rule writes and must not be pruned")
 	}
-	if !isKnownDefaultValue([]string{"payload", "override", "params"}, makeFalseMap("openapi")) {
-		t.Fatalf("dynamic payload.override.params mapping with only openapi: false should not match pointer-backed openapi exemption")
+	if isKnownDefaultValue([]string{"payload", "override", "params"}, makeFalseMap("openapi")) {
+		t.Fatalf("payload.override.params with only openapi: false must not be pruned")
 	}
 }
