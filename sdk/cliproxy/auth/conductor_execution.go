@@ -1957,6 +1957,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
 	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
 	registryRef := registry.GetGlobalRegistry()
+	selector := m.Selector()
 	var candidates []*Auth
 	m.mu.RLock()
 	for id, auth := range m.auths {
@@ -1990,7 +1991,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		if !eligibility.allows(auth, routeModel) {
 			continue
 		}
-		if UnwrapWeightedRoundRobinSelector(m.selector) != nil && authWeight(auth) <= 0 {
+		if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(auth) <= 0 {
 			continue
 		}
 		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
@@ -2037,7 +2038,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if !eligibility.allows(auth, routeModel) {
 				continue
 			}
-			if UnwrapWeightedRoundRobinSelector(m.selector) != nil && authWeight(auth) <= 0 {
+			if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(auth) <= 0 {
 				continue
 			}
 			if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
@@ -2111,7 +2112,36 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 	if !ok || current == nil || !strings.EqualFold(strings.TrimSpace(current.Provider), "claude") {
 		return
 	}
+	if current.Disabled || current.Status == StatusDisabled {
+		return
+	}
+	if hasUnauthorizedAuthFailure(current) || hasDisabledInvalidGrantFailure(current) {
+		return
+	}
 	if current.HasValidAccessToken(time.Now()) || !authHasRefreshCredential(current) {
+		return
+	}
+	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
+	if !eligibility.allows(current, routeModel) {
+		return
+	}
+	selector := m.Selector()
+	if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(current) <= 0 {
+		return
+	}
+	if !m.authSupportsRouteModel(registry.GetGlobalRegistry(), current, routeModel) {
+		return
+	}
+	checkModel := routeModel
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
+		checkModel = resolved
+	}
+	now := time.Now()
+	if claudeRefreshBackoffActive(current, now) {
+		return
+	}
+	blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, current, checkModel, now, true)
+	if blocked && !claudeRefreshUnavailabilityRecoverableForRequest(current, checkModel, now) {
 		return
 	}
 	_, _ = m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), boundID, authAccessToken(current))
