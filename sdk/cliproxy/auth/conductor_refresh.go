@@ -2092,6 +2092,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	if forceRefresh {
 		ctx = withForceRefresh(ctx)
+	} else if !isBackgroundRefreshContext(ctx) {
+		// Request-path renewals, including 401 retry, may proceed during Windows
+		// S0 display-off. Background auto-refresh stays unmarked and deferred.
+		ctx = baseauth.WithRequestRefreshReadiness(ctx)
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {

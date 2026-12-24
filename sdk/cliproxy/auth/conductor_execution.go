@@ -1916,6 +1916,11 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		providers = filtered
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	if errPick != nil && !isSchedulerRejectError(errPick) && ctx != nil && ctx.Err() == nil {
+		if m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried) {
+			auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		}
+	}
 	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
@@ -1925,6 +1930,107 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
 	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
 	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+}
+
+// refreshExpiredClaudeAuthsForRequest renews Claude OAuth credentials whose
+// access tokens expired while background refresh was deferred. An inbound
+// request is the trigger. Renewal waits until expiry; a still-valid token keeps
+// serving, and background refresh stays on the existing standby activity gate.
+// Codex on-demand renewal is out of scope.
+func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	wantsClaude := false
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "claude") {
+			wantsClaude = true
+			break
+		}
+	}
+	if !wantsClaude {
+		return false
+	}
+
+	now := time.Now()
+	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
+	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
+	registryRef := registry.GetGlobalRegistry()
+	var candidates []*Auth
+	m.mu.RLock()
+	for id, auth := range m.auths {
+		if auth == nil {
+			continue
+		}
+		if _, skipped := tried[id]; skipped {
+			continue
+		}
+		candidates = append(candidates, auth.Clone())
+	}
+	m.mu.RUnlock()
+
+	var ids []string
+	for _, auth := range candidates {
+		if pinned != "" && auth.ID != pinned {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			continue
+		}
+		if auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
+		if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+			continue
+		}
+		if !authHasRefreshCredential(auth) {
+			continue
+		}
+		if !eligibility.allows(auth, routeModel) {
+			continue
+		}
+		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		exp, ok := auth.AccessTokenExpirationTime()
+		if !ok || exp.IsZero() || exp.After(now) {
+			continue
+		}
+		checkModel := routeModel
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+			checkModel = resolved
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, true)
+		if blocked {
+			continue
+		}
+		ids = append(ids, auth.ID)
+	}
+
+	refreshed := false
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		current, ok := m.GetByID(id)
+		if !ok || current == nil {
+			continue
+		}
+		if current.HasValidAccessToken(time.Now()) {
+			refreshed = true
+			if _, _, _, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
+				return true
+			}
+			continue
+		}
+		if _, errRefresh := m.refreshAuthForRequest(ctx, id, authAccessToken(current)); errRefresh == nil {
+			refreshed = true
+			if _, _, _, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried); errPick == nil {
+				return true
+			}
+		}
+	}
+	return refreshed
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {

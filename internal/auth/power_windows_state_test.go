@@ -427,6 +427,80 @@ func TestWindowsPowerState_InteractiveWakeSettleDelayStillAppliesAfterActivity(t
 	}
 }
 
+func TestWindowsPowerState_S0DisplayOffRequestRefreshAllowed_Issue9274(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	state.handleDisplayState(windowsDisplayStateOff)
+	if errDark := state.checkReadiness("Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without activity checkReadiness() = %v, want ErrRefreshDeferred", errDark)
+	}
+
+	// An inbound client request is evidence the host is awake even after the
+	// access token expired and no successful upstream round trip can be recorded.
+	if errRequest := state.checkRequestReadiness("Claude"); errRequest != nil {
+		t.Fatalf("S0 display off request refresh checkRequestReadiness() = %v, want nil", errRequest)
+	}
+
+	now = now.Add(1 * time.Minute)
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+	state.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+	if errMaint := state.checkReadiness("Claude"); !errors.Is(errMaint, ErrRefreshDeferred) {
+		t.Fatalf("maintenance wake checkReadiness() = %v, want ErrRefreshDeferred", errMaint)
+	}
+	if errSettle := state.checkRequestReadiness("Claude"); !errors.Is(errSettle, ErrRefreshDeferred) {
+		t.Fatalf("maintenance wake request refresh during settle checkRequestReadiness() = %v, want ErrRefreshDeferred", errSettle)
+	}
+
+	now = now.Add(15 * time.Second)
+	if errReady := state.checkRequestReadiness("Claude"); errReady != nil {
+		t.Fatalf("maintenance wake +15s request refresh checkRequestReadiness() = %v, want nil", errReady)
+	}
+	if errBackground := state.checkReadiness("Claude"); !errors.Is(errBackground, ErrRefreshDeferred) {
+		t.Fatalf("maintenance wake background checkReadiness() = %v, want ErrRefreshDeferred", errBackground)
+	}
+}
+
+func TestWindowsPowerState_RequestRefreshStandbyGuards_Issue9274(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+
+	s3 := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, false)
+	s3.handleDisplayState(windowsDisplayStateOff)
+	s3.handleSuspendResume(windowsPBTAPMSuspend)
+	if errS3 := s3.checkRequestReadiness("Claude"); !errors.Is(errS3, ErrRefreshDeferred) {
+		t.Fatalf("classic S3 suspend request refresh = %v, want ErrRefreshDeferred", errS3)
+	}
+
+	s0 := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+	s0.handleDisplayState(windowsDisplayStateOff)
+	s0.handleSuspendResume(windowsPBTAPMSuspend)
+	if errSettle := s0.checkRequestReadiness("Claude"); !errors.Is(errSettle, ErrRefreshDeferred) {
+		t.Fatalf("S0 suspend request refresh during settle = %v, want ErrRefreshDeferred", errSettle)
+	}
+	now = now.Add(15 * time.Second)
+	if errReady := s0.checkRequestReadiness("Claude"); errReady != nil {
+		t.Fatalf("S0 suspend request refresh after settle = %v, want nil", errReady)
+	}
+	if errBackground := s0.checkReadiness("Claude"); !errors.Is(errBackground, ErrRefreshDeferred) {
+		t.Fatalf("S0 suspend background refresh = %v, want ErrRefreshDeferred", errBackground)
+	}
+}
+
+func TestRequestRefreshReadinessContext(t *testing.T) {
+	if HasRequestRefreshReadiness(nil) {
+		t.Fatal("HasRequestRefreshReadiness(nil) = true, want false")
+	}
+	if HasRequestRefreshReadiness(context.Background()) {
+		t.Fatal("HasRequestRefreshReadiness(Background) = true, want false")
+	}
+	if !HasRequestRefreshReadiness(WithRequestRefreshReadiness(nil)) {
+		t.Fatal("HasRequestRefreshReadiness(WithRequestRefreshReadiness(nil)) = false, want true")
+	}
+	if !HasRequestRefreshReadiness(WithRequestRefreshReadiness(context.Background())) {
+		t.Fatal("HasRequestRefreshReadiness(WithRequestRefreshReadiness(Background)) = false, want true")
+	}
+}
+
 func TestSkipRefreshReadinessContext(t *testing.T) {
 	if ShouldSkipRefreshReadiness(nil) {
 		t.Fatal("ShouldSkipRefreshReadiness(nil) = true, want false")

@@ -386,6 +386,14 @@ func (s *windowsPowerState) checkResumeSettleLocked(label string, now time.Time)
 }
 
 func (s *windowsPowerState) checkReadiness(label string) error {
+	return s.checkReadinessMode(label, false)
+}
+
+func (s *windowsPowerState) checkRequestReadiness(label string) error {
+	return s.checkReadinessMode(label, true)
+}
+
+func (s *windowsPowerState) checkReadinessMode(label string, requestRefresh bool) error {
 	if label == "" {
 		label = "OAuth"
 	}
@@ -394,6 +402,26 @@ func (s *windowsPowerState) checkReadiness(label string) error {
 	now := s.now()
 	deferredErr, allowRemoteCheck, probe := s.checkStandbyGateLocked(label, now)
 	if deferredErr == nil {
+		errSettle := s.checkResumeSettleLocked(label, now)
+		s.mu.Unlock()
+		return errSettle
+	}
+	if requestRefresh {
+		// An inbound client request proves the host is serving traffic. Keep the
+		// post-resume settle window and classic S3 suspend deferral, but do not
+		// require a successful upstream round trip that an expired token cannot make.
+		if s.suspended && !s.aoAc {
+			s.mu.Unlock()
+			return deferredErr
+		}
+		if s.suspended && s.aoAc && s.settleDelay > 0 && !s.suspendedAt.IsZero() {
+			elapsed := now.Sub(s.suspendedAt)
+			if elapsed >= 0 && elapsed < s.settleDelay {
+				remaining := (s.settleDelay - elapsed).Round(time.Second)
+				s.mu.Unlock()
+				return fmt.Errorf("%s renewal deferred while Windows network settles after resume (%s remaining): %w", label, remaining, ErrRefreshDeferred)
+			}
+		}
 		errSettle := s.checkResumeSettleLocked(label, now)
 		s.mu.Unlock()
 		return errSettle

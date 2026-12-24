@@ -163,3 +163,32 @@ func TestWindowsPowerCallbacksRemoteSessionAndSkipReadiness(t *testing.T) {
 		t.Fatalf("S0 display off with active remote session = %v, want nil", errRemote)
 	}
 }
+
+func TestWindowsPowerCallbacksRequestRefreshReadiness_Issue9274(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	displayOff := testPowerBroadcastSetting{
+		Header: powerBroadcastSettingHeader{
+			PowerSetting: guidConsoleDisplayState,
+			DataLength:   4,
+		},
+	}
+	binary.LittleEndian.PutUint32(displayOff.Data[:], windowsDisplayStateOff)
+	dispatchWindowsPowerSetting(state, windowsPBTPowerSettingChange, unsafe.Pointer(&displayOff))
+
+	if errDark := checkWindowsRefreshReadinessWithState(context.Background(), state, "Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("background Claude refresh during display off = %v, want ErrRefreshDeferred", errDark)
+	}
+	if errCodex := checkWindowsRefreshReadinessWithState(context.Background(), state, "Codex"); !errors.Is(errCodex, ErrRefreshDeferred) {
+		t.Fatalf("background Codex refresh during display off = %v, want ErrRefreshDeferred", errCodex)
+	}
+	if errRequest := checkWindowsRefreshReadinessWithState(WithRequestRefreshReadiness(context.Background()), state, "Claude"); errRequest != nil {
+		t.Fatalf("request Claude refresh during display off = %v, want nil", errRequest)
+	}
+	canceledCtx, cancel := context.WithCancel(WithRequestRefreshReadiness(context.Background()))
+	cancel()
+	if errCanceled := checkWindowsRefreshReadinessWithState(canceledCtx, state, "Claude"); !errors.Is(errCanceled, context.Canceled) {
+		t.Fatalf("request refresh with canceled context = %v, want context.Canceled", errCanceled)
+	}
+}
