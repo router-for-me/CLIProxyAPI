@@ -6360,3 +6360,234 @@ func TestClaudePluginExcludePrimaryDoesNotRepickUnchangedPool_Issue9274(t *testi
 		t.Fatalf("scheduler picks = %d, want 1 after the unchanged recovered pool", scheduler.calls)
 	}
 }
+
+func TestClaudeNeverRebindProbeExcludesRetainedAccessRejectedGrant_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	bound, errBound := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-rejected-grant-bound",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "5",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-bound",
+			"refresh_token": "claude-refresh-bound",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		},
+	})
+	if errBound != nil {
+		t.Fatal(errBound)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(bound.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(bound.ID) })
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-rejected-grant"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+	exec.mu.Lock()
+	boundID := exec.lastAuthID
+	exec.mu.Unlock()
+	if boundID != bound.ID {
+		t.Fatalf("bound credential = %s, want %s", boundID, bound.ID)
+	}
+
+	retryAfter := time.Hour
+	manager.MarkResult(ctx, Result{
+		AuthID:     boundID,
+		Provider:   "claude",
+		Model:      "claude-opus-5-5",
+		Success:    false,
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+	})
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-rejected-grant-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+		RequiresSignIn:       true,
+		RejectedRefreshToken: "claude-refresh-primary",
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-rejected-grant-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+	primarySnapshot, _ := manager.GetByID(primary.ID)
+	if hasUnauthorizedAuthFailure(primarySnapshot) {
+		t.Fatal("retained-access rejected grant should not look terminally unauthorized")
+	}
+	if !authHasUnchangedRejectedRefreshToken(primarySnapshot) {
+		t.Fatal("primary refresh grant was not marked unchanged and rejected")
+	}
+
+	manager.SetPluginScheduler(&fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: backup.ID}, true, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{}, false, nil
+		},
+	})
+
+	exec.mu.Lock()
+	exec.lastAuthID = ""
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want plugin recovery of the renewable backup", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want backup %s", served, backup.ID)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the renewable backup", refreshes)
+	}
+}
+
+func TestClaudeCountTokensAffinityRecoverySkipsLowerPriorityBackup_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	exec := &issue9274Executor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-count-tier-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-count-tier-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"X-Claude-Code-Session-Id": {"sess-9274-count-tier"}},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("initial Execute() error = %v, want session bind", errExec)
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{primary.ID, backup.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-" + id
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+		snapshot := current.Clone()
+		if manager.scheduler != nil {
+			manager.scheduler.upsertAuth(snapshot)
+		}
+	}
+	manager.mu.Unlock()
+
+	exec.mu.Lock()
+	exec.lastAuthID = ""
+	beforeRefresh := exec.refreshes
+	exec.mu.Unlock()
+	if _, errCount := manager.ExecuteCount(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errCount != nil {
+		t.Fatalf("ExecuteCount() error = %v, want recovery of the higher-priority credential", errCount)
+	}
+	exec.mu.Lock()
+	refreshes := exec.refreshes - beforeRefresh
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery of the preferred priority tier", refreshes)
+	}
+	recoveredBackup, okBackup := manager.GetByID(backup.ID)
+	if okBackup && recoveredBackup != nil && recoveredBackup.HasValidAccessToken(time.Now()) {
+		t.Fatalf("lower-priority backup %s was renewed after the preferred tier recovered", backup.ID)
+	}
+}

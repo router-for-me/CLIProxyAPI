@@ -2048,6 +2048,9 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if pluginSchedulerNeedsAllPriorities(m.snapshotPluginSchedulerRef()) {
 		return true
 	}
+	if isCountTokensOperationMetadata(pickOpts.Metadata) {
+		return false
+	}
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
 	if !ok || affinity == nil {
 		return false
@@ -2095,7 +2098,7 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 		if auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+		if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || authHasUnchangedRejectedRefreshToken(auth) {
 			continue
 		}
 		if !authHasRefreshCredential(auth) {
