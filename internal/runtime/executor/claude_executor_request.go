@@ -40,6 +40,7 @@ const (
 	claudeMidConvToolChangesBeta     = "mid-conversation-tool-changes-2026-07-01"
 	claudeInlineToolsBeta            = "inline-tools-2026-09-15"
 	claudeMidConvSystemClearAtBeta   = "mid-conversation-system-clear-at-2026-08-21"
+	claudeDangerousToolUseBetaPrefix = "dangerous-tool-use-"
 	claudeDangerousToolUseBeta       = "dangerous-tool-use-2026-09-03"
 	claudeAdvisorToolBeta            = "advisor-tool-2026-03-01"
 	claudeAdvancedToolUseBeta        = "advanced-tool-use-2025-11-20"
@@ -253,9 +254,18 @@ func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oau
 	if claudeRequestSupportsEffort(body, requested) {
 		betas = append(betas, claudeEffortBeta)
 	}
-	if requested[claudeDangerousToolUseBeta] || ojson.GetBytesNoCopy(body, "safeguards").Exists() {
-		betas = append(betas, claudeDangerousToolUseBeta)
+	var safeguardBetas []string
+	for beta, enabled := range requested {
+		if enabled && strings.HasPrefix(beta, claudeDangerousToolUseBetaPrefix) {
+			safeguardBetas = append(safeguardBetas, beta)
+		}
 	}
+	if len(safeguardBetas) == 0 && ojson.GetBytesNoCopy(body, "safeguards").Exists() {
+		safeguardBetas = append(safeguardBetas, claudeDangerousToolUseBeta)
+	}
+	// The client's safeguards payload belongs to the beta it declared.
+	slices.Sort(safeguardBetas)
+	betas = append(betas, safeguardBetas...)
 	if !isProbeOrHelper && (requested[claudeServerSideFallbackBeta] || ojson.GetBytesNoCopy(body, "fallbacks").Exists()) {
 		betas = append(betas, claudeServerSideFallbackBeta)
 	}
