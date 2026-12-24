@@ -1972,13 +1972,13 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 					auth, executor, provider, errPick = resolvedAuth, resolvedExecutor, resolvedProvider, nil
 				} else {
 					skipPick := true
-					pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick)
+					pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick)
 					if errRefreshPick != nil {
 						return nil, nil, "", errRefreshPick
 					}
 					if picked {
 						auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
-					} else if poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)) {
+					} else if poolChanged {
 						pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
 						if errRefreshPick != nil {
 							return nil, nil, "", errRefreshPick
@@ -1993,13 +1993,13 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
 				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool()
-				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick)
+				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
 				}
 				if picked {
 					auth, executor, provider, errPick = pickedAuth, pickedExecutor, pickedProvider, nil
-				} else if skipPick && (poolChanged || (expiredBeforePick && m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried))) {
+				} else if skipPick && poolChanged {
 					pickedAuth, pickedExecutor, pickedProvider, picked, errRefreshPick = m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried)
 					if errRefreshPick != nil {
 						return nil, nil, "", errRefreshPick
@@ -2041,15 +2041,19 @@ func (m *Manager) claudeRequestRefreshNeedsFullPool() bool {
 	}
 }
 
-func (m *Manager) claudeRequestRefreshNeedsAllPriorities() bool {
+func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
 	if m == nil {
 		return false
 	}
 	if pluginSchedulerNeedsAllPriorities(m.snapshotPluginSchedulerRef()) {
 		return true
 	}
-	_, affinity := m.Selector().(*SessionAffinitySelector)
-	return affinity
+	affinity, ok := m.Selector().(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		return false
+	}
+	_, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
+	return bound
 }
 
 func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) []string {
@@ -2191,7 +2195,7 @@ func (m *Manager) claudeRequestRefreshHasAvailablePriority(ctx context.Context, 
 // request is the trigger. Renewal waits until expiry; a still-valid token keeps
 // serving, and background refresh stays on the existing standby activity gate.
 // Codex on-demand renewal is out of scope.
-func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pickErr error, skipPick bool) (*Auth, ProviderExecutor, string, bool, bool, error) {
+func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pickErr error, skipPick bool, expiredBeforePick bool) (*Auth, ProviderExecutor, string, bool, bool, error) {
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
 		return nil, nil, "", false, false, nil
 	}
@@ -2211,15 +2215,20 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		// currently usable Claude credential is visible, so cooldown failures
 		// do not pick twice.
 		selectable := m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)
-		if !skipPick && selectable && claudePickFailureMayRetryAfterRefresh(pickErr) {
-			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
-				return auth, executor, provider, picked, true, errPick
+		if selectable && claudePickFailureMayRetryAfterRefresh(pickErr) {
+			if skipPick && expiredBeforePick {
+				return nil, nil, "", false, true, nil
+			}
+			if !skipPick {
+				if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
+					return auth, executor, provider, picked, true, errPick
+				}
 			}
 		}
 		return nil, nil, "", false, false, nil
 	}
 
-	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities()
+	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts)
 	poolChanged := false
 	activePriority := 0
 	haveActivePriority := false
@@ -2236,6 +2245,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			poolChanged = false
 		}
 		activePriority = priority
 		haveActivePriority = true
