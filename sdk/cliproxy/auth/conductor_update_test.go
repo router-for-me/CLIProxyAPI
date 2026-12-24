@@ -82,6 +82,29 @@ func TestManager_UpdatePreservesQuotaSnapshotForConfigBackedIdentityChange(t *te
 	}
 }
 
+func TestManager_UpdateClearsCopiedQuotaSnapshotWhenIdentityChanges(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	observed := time.Now().UTC()
+	if _, errRegister := m.Register(context.Background(), &Auth{
+		ID: "replaced-quota-auth", Provider: "workbuddy", Metadata: map[string]any{"account_id": "old"},
+		QuotaBuckets: []pluginapi.QuotaBucket{{Window: "daily"}}, QuotaSnapshotAt: observed,
+	}); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	current, ok := m.GetByID("replaced-quota-auth")
+	if !ok {
+		t.Fatal("registered auth missing")
+	}
+	current.Metadata["account_id"] = "new"
+	updated, errUpdate := m.Update(context.Background(), current)
+	if errUpdate != nil {
+		t.Fatalf("update auth: %v", errUpdate)
+	}
+	if !updated.QuotaSnapshotAt.IsZero() || len(updated.QuotaBuckets) != 0 {
+		t.Fatalf("identity replacement retained quota snapshot: (%v, %+v)", updated.QuotaSnapshotAt, updated.QuotaBuckets)
+	}
+}
+
 func TestManager_RegisterCanonicalizesThinkingSuffixModelStates(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	now := time.Now()

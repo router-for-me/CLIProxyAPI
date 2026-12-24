@@ -597,7 +597,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
-	if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && quotaSnapshotIdentityMatches(existing, auth) {
+	if !quotaSnapshotIdentityMatches(existing, auth) && quotaSnapshotFieldsEqual(existing, auth) {
+		auth.QuotaBuckets = nil
+		auth.QuotaSnapshotAt = time.Time{}
+	} else if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && quotaSnapshotIdentityMatches(existing, auth) {
 		auth.QuotaBuckets = existing.Clone().QuotaBuckets
 		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
 	}
@@ -1047,6 +1050,13 @@ func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
 
 func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
 	return QuotaSnapshotIdentityMatches(existing, updated)
+}
+
+func quotaSnapshotFieldsEqual(existing, updated *Auth) bool {
+	if existing == nil || updated == nil {
+		return false
+	}
+	return existing.QuotaSnapshotAt.Equal(updated.QuotaSnapshotAt) && reflect.DeepEqual(existing.QuotaBuckets, updated.QuotaBuckets)
 }
 
 // reconcileReenabledAuthState reconciles availability and status when a
