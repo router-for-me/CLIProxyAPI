@@ -1924,7 +1924,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	expiredBeforePick := m.claudeHasExpiredRequestRefreshCandidate(ctx, providers, routeModel, pickOpts, tried)
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && ctx != nil && ctx.Err() == nil {
+	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
@@ -2011,7 +2011,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			}
 		}
 	}
-	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	if errPick == nil || isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -2075,6 +2075,9 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 		return false
 	}
 	if UnwrapWeightedRoundRobinSelector(affinity) != nil && authWeight(current) <= 0 {
+		return false
+	}
+	if !m.authSupportsRouteModel(registry.GetGlobalRegistry(), current, routeModel) {
 		return false
 	}
 	return true
@@ -2303,7 +2306,7 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	if errPick == nil {
 		return auth, executor, provider, true, nil
 	}
-	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) {
+	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) {
 		return nil, nil, "", false, errPick
 	}
 	return nil, nil, "", false, nil
