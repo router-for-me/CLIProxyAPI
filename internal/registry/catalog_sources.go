@@ -101,22 +101,40 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 	}
 	generation := u.generation
 	fetchCtx := refreshCtx
-	if isRemoteCatalogSource(source) {
+	remote := isRemoteCatalogSource(source)
+	if remote {
 		fetchCtx = withCatalogProxyURL(refreshCtx, proxyKey)
 	}
 	go func() {
-		u.refresh(fetchCtx, source, generation)
+		if fetchCtx.Err() != nil {
+			return
+		}
+		err := u.refresh(fetchCtx, source, generation)
 		if source == embeddedCatalogSource {
 			return
 		}
 		ticker := time.NewTicker(ModelsRefreshInterval)
 		defer ticker.Stop()
-		for {
+		retryDelays := [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+		retry := 0
+		for fetchCtx.Err() == nil {
+			if remote {
+				delay := ModelsRefreshInterval
+				if err != nil && retry < len(retryDelays) {
+					delay = retryDelays[retry]
+					retry++
+				} else {
+					retry = 0
+				}
+				ticker.Reset(delay)
+			}
 			select {
-			case <-refreshCtx.Done():
+			case <-fetchCtx.Done():
 				return
 			case <-ticker.C:
-				u.refresh(fetchCtx, source, generation)
+				if fetchCtx.Err() == nil {
+					err = u.refresh(fetchCtx, source, generation)
+				}
 			}
 		}
 	}()
@@ -141,7 +159,7 @@ type CatalogRefreshResult struct {
 	ChangedProviders []string                       `json:"changed_providers"`
 }
 
-func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) {
+func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) error {
 	u.mu.Lock()
 	u.requestSeq++
 	seq := u.requestSeq
@@ -152,12 +170,12 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 		if ctx.Err() == nil {
 			log.Warn("model catalog refresh failed; keeping last valid catalog")
 		}
-		return
+		return errFetch
 	}
 	u.mu.Lock()
 	if generation != u.generation || seq <= u.publishedSeq || ctx.Err() != nil {
 		u.mu.Unlock()
-		return
+		return nil
 	}
 	changed, errPublish := u.publish(data)
 	if errPublish == nil {
@@ -166,9 +184,10 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 	u.mu.Unlock()
 	if errPublish != nil {
 		log.Warn("model catalog rejected; keeping last valid catalog")
-		return
+		return errPublish
 	}
 	notifyModelRefresh(changed)
+	return nil
 }
 
 func (u *catalogUpdater) refreshOnDemand(ctx context.Context, fallbackSource string, defaultURLs []string) (CatalogSourceStatus, error) {
