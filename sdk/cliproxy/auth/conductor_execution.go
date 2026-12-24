@@ -2068,7 +2068,13 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 		checkModel = resolved
 	}
 	blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, checkModel, time.Now(), true)
-	return !blocked
+	if blocked {
+		return false
+	}
+	if UnwrapWeightedRoundRobinSelector(affinity) != nil && authWeight(current) <= 0 {
+		return false
+	}
+	return true
 }
 
 func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) []string {
