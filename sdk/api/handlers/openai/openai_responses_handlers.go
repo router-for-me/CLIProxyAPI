@@ -300,7 +300,7 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		f.dataFrames++
 		return frame
 	}
-	payloadType := ojson.GetBytesNoCopy(payload, "type").String()
+	payloadType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
 	if f.shouldFilterPrivateEvent(streamEvent, payloadType) {
 		return nil
 	}
@@ -323,9 +323,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		return f.repairErrorPayload(payload)
 	}
 	eventType := payloadType
-	if responsesSSETerminalEvent(streamEvent) {
+	if eventType == "" {
 		eventType = streamEvent
-	} else if eventType == "" {
+	} else if responsesSSEErrorEvent(streamEvent) && (responsesSSETypeDenotesError(payloadType) || responsesSSETerminalEvent(payloadType)) {
 		eventType = streamEvent
 	}
 	if eventType != "" {
@@ -346,6 +346,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		if !bytes.Equal(repaired, payload) {
 			return responsesSSEFrameWithData(frame, repaired)
 		}
+	}
+	if responsesSSETerminalEvent(streamEvent) && !responsesSSETerminalEvent(eventType) {
+		return responsesSSEFrameWithEvent(frame, eventType)
 	}
 	return frame
 }
@@ -657,6 +660,26 @@ func responsesSSEFrameWithData(frame, payload []byte) []byte {
 	}
 	for _, line := range bytes.Split(payload, []byte("\n")) {
 		out.WriteString("data: ")
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	out.WriteByte('\n')
+	return out.Bytes()
+}
+
+func responsesSSEFrameWithEvent(frame []byte, eventName string) []byte {
+	var out bytes.Buffer
+	if eventName != "" && !strings.ContainsAny(eventName, "\r\n") {
+		out.WriteString("event: ")
+		out.WriteString(eventName)
+		out.WriteByte('\n')
+	}
+	for _, line := range bytes.Split(frame, []byte("\n")) {
+		line = bytes.TrimRight(line, "\r")
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("event:")) {
+			continue
+		}
 		out.Write(line)
 		out.WriteByte('\n')
 	}
