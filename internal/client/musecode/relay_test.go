@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1282,4 +1284,306 @@ func TestRelayTerminalQuotaExhaustionReconcilesFirstAndSecondResponse(t *testing
 	if calls.Load() != 1 {
 		t.Fatalf("upstream calls = %d, want 1", calls.Load())
 	}
+}
+
+func TestRelayCachedCooldownReconcilesAcrossMetaModels(t *testing.T) {
+	t.Run("ordinary_cooldown_beats_terminal_exhaustion_on_later_model", func(t *testing.T) {
+		now := time.Now()
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-a-ordinary",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(30 * time.Second),
+			Quota: auth.QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(30 * time.Second),
+			},
+			LastError:  &auth.Error{Code: "rate_limit_error", Message: "temporary rate limit", HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-a", "base_url": "https://meta-a.invalid/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-z-terminal",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(2 * time.Hour),
+			Quota: auth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      now.Add(2 * time.Hour),
+				ExplicitExhaustion: true,
+			},
+			LastError:  &auth.Error{Code: "insufficient_quota", Message: `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`, HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-z", "base_url": "https://meta-z.invalid/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("X-Should-Retry"); got != "" {
+			t.Fatalf("X-Should-Retry = %q, want empty when another Meta model has an ordinary cooldown", got)
+		}
+		retryAfter, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
+		if errParse != nil || retryAfter <= 0 || retryAfter > 31 {
+			t.Fatalf("Retry-After = %q, want seconds in (0, 31]", rec.Header().Get("Retry-After"))
+		}
+		if strings.Contains(rec.Body.String(), `"usage_limit_reached"`) || strings.Contains(rec.Body.String(), `"retryable":false`) {
+			t.Fatalf("unexpected terminal quota payload for mixed-model relay: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("ordinary_cooldown_beats_terminal_exhaustion_on_earlier_model", func(t *testing.T) {
+		now := time.Now()
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-a-terminal",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(2 * time.Hour),
+			Quota: auth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      now.Add(2 * time.Hour),
+				ExplicitExhaustion: true,
+			},
+			LastError:  &auth.Error{Code: "insufficient_quota", Message: `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`, HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-a", "base_url": "https://meta-a.invalid/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-z-ordinary",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(30 * time.Second),
+			Quota: auth.QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(30 * time.Second),
+			},
+			LastError:  &auth.Error{Code: "rate_limit_error", Message: "temporary rate limit", HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-z", "base_url": "https://meta-z.invalid/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("X-Should-Retry"); got != "" {
+			t.Fatalf("X-Should-Retry = %q, want empty when another Meta model has an ordinary cooldown", got)
+		}
+		retryAfter, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
+		if errParse != nil || retryAfter <= 0 || retryAfter > 31 {
+			t.Fatalf("Retry-After = %q, want seconds in (0, 31]", rec.Header().Get("Retry-After"))
+		}
+	})
+
+	t.Run("all_models_explicitly_exhausted_uses_earliest_reset", func(t *testing.T) {
+		now := time.Now()
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		earlyReset := now.Add(1 * time.Hour)
+		lateReset := now.Add(6 * time.Hour)
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-a-late",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: lateReset,
+			Quota: auth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      lateReset,
+				ExplicitExhaustion: true,
+			},
+			LastError:  &auth.Error{Code: "insufficient_quota", Message: `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`, HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-a", "base_url": "https://meta-a.invalid/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-z-early",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: earlyReset,
+			Quota: auth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      earlyReset,
+				ExplicitExhaustion: true,
+			},
+			LastError:  &auth.Error{Code: "insufficient_quota", Message: `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`, HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-z", "base_url": "https://meta-z.invalid/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" {
+			t.Fatalf("expected terminal 429 with X-Should-Retry=false and no Retry-After, got %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+		}
+		errNode := ojson.Get(rec.Body.String(), "error")
+		resetsAt := errNode.Get("resets_at").Int()
+		if errNode.Get("type").String() != "usage_limit_reached" || errNode.Get("retryable").Raw != "false" ||
+			resetsAt < earlyReset.Add(-5*time.Second).Unix() || resetsAt > earlyReset.Add(5*time.Second).Unix() {
+			t.Fatalf("expected earliest resets_at near %d, got body=%s", earlyReset.Unix(), rec.Body.String())
+		}
+	})
+
+	t.Run("all_models_ordinary_cooldown_uses_earliest_retry_after", func(t *testing.T) {
+		now := time.Now()
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-a-slow",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(120 * time.Second),
+			Quota: auth.QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(120 * time.Second),
+			},
+			LastError:  &auth.Error{Code: "rate_limit_error", Message: "slow rate limit", HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-a", "base_url": "https://meta-a.invalid/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-z-fast",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(25 * time.Second),
+			Quota: auth.QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(25 * time.Second),
+			},
+			LastError:  &auth.Error{Code: "rate_limit_error", Message: "fast rate limit", HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-z", "base_url": "https://meta-z.invalid/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "" {
+			t.Fatalf("expected retryable 429, got %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+		}
+		retryAfter, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
+		if errParse != nil || retryAfter <= 0 || retryAfter > 26 {
+			t.Fatalf("Retry-After = %q, want earliest cooldown in (0, 26]", rec.Header().Get("Retry-After"))
+		}
+	})
+
+	t.Run("dead_terminal_auth_does_not_mask_terminal_exhaustion", func(t *testing.T) {
+		now := time.Now()
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		resetAt := now.Add(2 * time.Hour)
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:          "meta-model-a-dead-401",
+			Provider:    "meta",
+			Status:      auth.StatusError,
+			Unavailable: true,
+			LastError:   &auth.Error{Code: "invalid_api_key", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized},
+			Attributes:  map[string]string{"api_key": "k-dead", "base_url": "https://meta-a.invalid/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:             "meta-model-z-terminal",
+			Provider:       "meta",
+			Status:         auth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: resetAt,
+			Quota: auth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      resetAt,
+				ExplicitExhaustion: true,
+			},
+			LastError:  &auth.Error{Code: "insufficient_quota", Message: `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`, HTTPStatus: http.StatusTooManyRequests},
+			Attributes: map[string]string{"api_key": "k-z", "base_url": "https://meta-z.invalid/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" {
+			t.Fatalf("expected terminal 429 not masked by dead 401 credential, got %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+		}
+		errNode := ojson.Get(rec.Body.String(), "error")
+		gotReset := errNode.Get("resets_at").Int()
+		if errNode.Get("type").String() != "usage_limit_reached" || errNode.Get("retryable").Raw != "false" ||
+			gotReset < resetAt.Add(-5*time.Second).Unix() || gotReset > resetAt.Add(5*time.Second).Unix() {
+			t.Fatalf("expected resets_at near %d, got body=%s", resetAt.Unix(), rec.Body.String())
+		}
+	})
+
+	t.Run("dead_terminal_auth_does_not_mask_live_then_cached_terminal_exhaustion", func(t *testing.T) {
+		var calls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "7200")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`)
+		}))
+		defer upstream.Close()
+
+		cfg := &config.Config{}
+		manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+		manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:          "meta-live-model-a-dead-401",
+			Provider:    "meta",
+			Status:      auth.StatusError,
+			Unavailable: true,
+			LastError:   &auth.Error{Code: "invalid_api_key", Message: "unauthorized", HTTPStatus: http.StatusUnauthorized},
+			Attributes:  map[string]string{"api_key": "k-dead", "base_url": upstream.URL + "/v1"},
+		}, "model-a")
+		registerMetaTestCred(t, manager, &auth.Auth{
+			ID:         "meta-live-model-z-active",
+			Provider:   "meta",
+			Status:     auth.StatusActive,
+			Attributes: map[string]string{"api_key": "k-live", "base_url": upstream.URL + "/v1"},
+		}, "model-z")
+
+		router := newTestRouter(NewHandler(manager, cfg))
+		for _, label := range []string{"first", "second"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+			errNode := ojson.Get(rec.Body.String(), "error")
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" ||
+				errNode.Get("type").String() != "usage_limit_reached" || errNode.Get("retryable").Raw != "false" || errNode.Get("resets_at").Int() <= 0 {
+				t.Fatalf("%s response: expected terminal 429 despite dead 401 sibling model, got %d %v %s", label, rec.Code, rec.Header(), rec.Body.String())
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("upstream calls = %d, want 1", calls.Load())
+		}
+	})
 }

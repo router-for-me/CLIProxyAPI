@@ -517,9 +517,14 @@ func TestClaudeFastDirectAndCommittedSSETerminalQuota(t *testing.T) {
 			response: &coreexecutor.RequestTerminatedError{
 				HTTPStatus: http.StatusTooManyRequests,
 				Header: http.Header{
-					"Content-Type":                       {"application/json"},
-					"Retry-After":                        {"7200"},
-					"Anthropic-Ratelimit-Unified-Status": {"rejected"},
+					"Content-Type":                          {"text/plain"},
+					"Retry-After":                           {"7200"},
+					"Retry-After-Ms":                        {"7200000"},
+					"X-Should-Retry":                        {"true"},
+					"Request-Id":                            {"req_fast_terminal_123"},
+					"Anthropic-Ratelimit-Unified-Status":    {"rejected"},
+					"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
+					"Set-Cookie":                            {"secret=dropme"},
 				},
 				Body: []byte(fastBody),
 			},
@@ -549,9 +554,19 @@ func TestClaudeFastDirectAndCommittedSSETerminalQuota(t *testing.T) {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 			errNode := ojson.Get(rec.Body.String(), "error")
-			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" ||
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" ||
+				rec.Header().Get("Retry-After") != "" || rec.Header().Get("Retry-After-Ms") != "" ||
+				rec.Header().Get("Content-Type") != "application/json" ||
 				errNode.Get("type").String() != "rate_limit_error" || errNode.Get("retryable").Raw != "false" || errNode.Get("resets_at").Int() <= 0 {
 				t.Fatalf("%s request: expected terminal Claude 429, got %d %v %s", label, rec.Code, rec.Header(), rec.Body.String())
+			}
+			if label == "first" {
+				if rec.Header().Get("Anthropic-Ratelimit-Unified-Status") != "rejected" ||
+					rec.Header().Get("Anthropic-Ratelimit-Unified-5h-Status") != "rejected" ||
+					rec.Header().Get("Request-Id") != "req_fast_terminal_123" ||
+					rec.Header().Get("Set-Cookie") != "" {
+					t.Fatalf("first direct response must preserve filtered upstream headers even with passthrough-headers=false, got %v", rec.Header())
+				}
 			}
 		}
 	})
@@ -595,6 +610,173 @@ func TestClaudeFastDirectAndCommittedSSETerminalQuota(t *testing.T) {
 		}
 		if !strings.Contains(body, `"retryable":false`) || !strings.Contains(body, `"resets_at":`) {
 			t.Fatalf("committed SSE mid-stream quota error missing terminal metadata: %s", body)
+		}
+	})
+
+	t.Run("direct_terminal_quota_reconciles_unified_reset_headers_to_pool_resets_at", func(t *testing.T) {
+		const model = "claude-fast-pool-reset-header-sync"
+		now := time.Now()
+		earlyReset := now.Add(1 * time.Hour)
+		lateReset := now.Add(6 * time.Hour)
+		lateRetry := 6 * time.Hour
+		lateResetStr := strconv.FormatInt(lateReset.Unix(), 10)
+
+		fastErr := &issue6180FastDirectResponseError{
+			response: &coreexecutor.RequestTerminatedError{
+				HTTPStatus: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Type":                          {"application/json"},
+					"Retry-After":                           {"21600"},
+					"Request-Id":                            {"req_pool_reset_sync"},
+					"Anthropic-Ratelimit-Unified-Status":    {"rejected"},
+					"Anthropic-Ratelimit-Unified-Reset":     {lateResetStr},
+					"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
+					"Anthropic-Ratelimit-Unified-5h-Reset":  {lateResetStr},
+				},
+				Body: []byte(`{"type":"error","error":{"type":"quota_exhausted","message":"fast quota exhausted"}}`),
+			},
+			retryAfter:       &lateRetry,
+			credentialScoped: true,
+		}
+		m := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+		m.SetRetryConfig(0, 0, 0)
+		m.RegisterExecutor(&issue7521ClaudeExecutor{
+			executeFn: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+				return coreexecutor.Response{}, fastErr
+			},
+		})
+		if _, err := m.Register(t.Context(), &coreauth.Auth{
+			ID:             "claude-fast-early",
+			Provider:       "claude",
+			Status:         coreauth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: earlyReset,
+			Quota: coreauth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      earlyReset,
+				ExplicitExhaustion: true,
+			},
+			LastError: &coreauth.Error{Code: "quota_exhausted", HTTPStatus: http.StatusTooManyRequests},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Register(t.Context(), &coreauth.Auth{
+			ID:       "claude-fast-late",
+			Provider: "claude",
+			Status:   coreauth.StatusActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient("claude-fast-early", "claude", []*registry.ModelInfo{{ID: model}})
+		registry.GetGlobalRegistry().RegisterClient("claude-fast-late", "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient("claude-fast-early")
+			registry.GetGlobalRegistry().UnregisterClient("claude-fast-late")
+		})
+
+		router := gin.New()
+		h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m))
+		router.POST("/v1/messages", h.ClaudeMessages)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+model+`","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		errNode := ojson.Get(rec.Body.String(), "error")
+		bodyReset := errNode.Get("resets_at").Int()
+		bodyResetStr := strconv.FormatInt(bodyReset, 10)
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" ||
+			bodyReset < earlyReset.Add(-5*time.Second).Unix() || bodyReset > earlyReset.Add(5*time.Second).Unix() {
+			t.Fatalf("expected pool resets_at near %d, got %d %v %s", earlyReset.Unix(), rec.Code, rec.Header(), rec.Body.String())
+		}
+		if rec.Header().Get("Request-Id") != "req_pool_reset_sync" ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-Status") != "rejected" ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-5h-Status") != "rejected" ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-Reset") != bodyResetStr ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-5h-Reset") != bodyResetStr {
+			t.Fatalf("expected unified reset headers reconciled to %s, got %v", bodyResetStr, rec.Header())
+		}
+	})
+
+	t.Run("direct_terminal_quota_reconciles_multi_window_latest_reset_header", func(t *testing.T) {
+		const model = "claude-fast-pool-reset-multi-window"
+		now := time.Now()
+		earlyReset := now.Add(1 * time.Hour)
+		midResetStr := strconv.FormatInt(now.Add(2*time.Hour).Unix(), 10)
+		lateResetStr := strconv.FormatInt(now.Add(6*time.Hour).Unix(), 10)
+		lateRetry := 6 * time.Hour
+
+		fastErr := &issue6180FastDirectResponseError{
+			response: &coreexecutor.RequestTerminatedError{
+				HTTPStatus: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Type":                          {"application/json"},
+					"Retry-After":                           {"21600"},
+					"Anthropic-Ratelimit-Unified-Status":    {"rejected"},
+					"Anthropic-Ratelimit-Unified-Reset":     {lateResetStr},
+					"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
+					"Anthropic-Ratelimit-Unified-5h-Reset":  {midResetStr},
+					"Anthropic-Ratelimit-Unified-7d-Status": {"rejected"},
+					"Anthropic-Ratelimit-Unified-7d-Reset":  {lateResetStr},
+				},
+				Body: []byte(`{"type":"error","error":{"type":"quota_exhausted","message":"fast quota exhausted"}}`),
+			},
+			retryAfter:       &lateRetry,
+			credentialScoped: true,
+		}
+		m := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+		m.SetRetryConfig(0, 0, 0)
+		m.RegisterExecutor(&issue7521ClaudeExecutor{
+			executeFn: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+				return coreexecutor.Response{}, fastErr
+			},
+		})
+		if _, err := m.Register(t.Context(), &coreauth.Auth{
+			ID:             "claude-fast-mw-early",
+			Provider:       "claude",
+			Status:         coreauth.StatusActive,
+			Unavailable:    true,
+			NextRetryAfter: earlyReset,
+			Quota: coreauth.QuotaState{
+				Exceeded:           true,
+				Reason:             "credential_quota",
+				NextRecoverAt:      earlyReset,
+				ExplicitExhaustion: true,
+			},
+			LastError: &coreauth.Error{Code: "quota_exhausted", HTTPStatus: http.StatusTooManyRequests},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Register(t.Context(), &coreauth.Auth{
+			ID:       "claude-fast-mw-late",
+			Provider: "claude",
+			Status:   coreauth.StatusActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient("claude-fast-mw-early", "claude", []*registry.ModelInfo{{ID: model}})
+		registry.GetGlobalRegistry().RegisterClient("claude-fast-mw-late", "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient("claude-fast-mw-early")
+			registry.GetGlobalRegistry().UnregisterClient("claude-fast-mw-late")
+		})
+
+		router := gin.New()
+		h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m))
+		router.POST("/v1/messages", h.ClaudeMessages)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+model+`","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		bodyResetStr := strconv.FormatInt(ojson.Get(rec.Body.String(), "error.resets_at").Int(), 10)
+		if rec.Header().Get("Anthropic-Ratelimit-Unified-Reset") != bodyResetStr ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-7d-Reset") != bodyResetStr ||
+			rec.Header().Get("Anthropic-Ratelimit-Unified-5h-Reset") != midResetStr {
+			t.Fatalf("expected multi-window latest reset header (7d) and unified reset reconciled to %s while preserving 5h=%s, got %v", bodyResetStr, midResetStr, rec.Header())
 		}
 	})
 }

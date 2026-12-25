@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -99,6 +100,84 @@ type relayAttemptResponse struct {
 	body       []byte
 }
 
+func isRelayTerminalQuotaError(err error) bool {
+	return err != nil && auth.SafeResponseHeaders(err).Get("X-Should-Retry") == "false"
+}
+
+func relayTerminalQuotaResetAt(err error) int64 {
+	if !isRelayTerminalQuotaError(err) {
+		return 0
+	}
+	return ojson.Get(err.Error(), "error.resets_at").Int()
+}
+
+func isEarlierTerminalQuota(candidate, current error) bool {
+	if current == nil {
+		return candidate != nil
+	}
+	candReset := relayTerminalQuotaResetAt(candidate)
+	curReset := relayTerminalQuotaResetAt(current)
+	return candReset > 0 && (curReset <= 0 || candReset < curReset)
+}
+
+func relayRetryAfterSeconds(err error) (int64, bool) {
+	if err == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(auth.SafeResponseHeaders(err).Get("Retry-After"))
+	if raw == "" {
+		return 0, false
+	}
+	secs, errParse := strconv.ParseInt(raw, 10, 64)
+	if errParse != nil || secs <= 0 {
+		return 0, false
+	}
+	return secs, true
+}
+
+func isPreferredNonTerminalSelectionError(candidate, current error) bool {
+	if current == nil {
+		return candidate != nil
+	}
+	candRetry, candHasRetry := relayRetryAfterSeconds(candidate)
+	curRetry, curHasRetry := relayRetryAfterSeconds(current)
+	return candHasRetry && (!curHasRetry || candRetry < curRetry)
+}
+
+func metaModelHasOnlyTerminalAuthFailures(manager *auth.Manager, modelID string) bool {
+	if manager == nil || strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	reg := registry.GetGlobalRegistry()
+	if reg == nil {
+		return false
+	}
+	found := false
+	for _, candidate := range manager.List() {
+		if candidate == nil || candidate.Disabled || candidate.Status == auth.StatusDisabled {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(candidate.Provider), "meta") {
+			continue
+		}
+		hasModel := false
+		for _, info := range reg.GetModelsForClient(candidate.ID) {
+			if info != nil && strings.TrimSpace(info.ID) == modelID {
+				hasModel = true
+				break
+			}
+		}
+		if !hasModel {
+			continue
+		}
+		found = true
+		if !auth.HasUnauthorizedAuthFailure(candidate) {
+			return false
+		}
+	}
+	return found
+}
+
 func (h *Handler) reconcileRelayTerminalQuota(ctx context.Context, selectionOpts coreexecutor.Options, resp *relayAttemptResponse) (error, http.Header) {
 	if h == nil || h.authManager == nil || resp == nil {
 		return nil, nil
@@ -121,9 +200,12 @@ func (h *Handler) reconcileRelayTerminalQuota(ctx context.Context, selectionOpts
 		annotated := h.authManager.AnnotatePoolCooldownTerminalError(ctx, []string{"meta"}, modelID, callOpts, rawErr)
 		safeHeaders := auth.SafeResponseHeaders(annotated)
 		if safeHeaders.Get("X-Should-Retry") != "false" {
+			if metaModelHasOnlyTerminalAuthFailures(h.authManager, modelID) {
+				continue
+			}
 			return nil, nil
 		}
-		if bestErr == nil {
+		if isEarlierTerminalQuota(annotated, bestErr) {
 			bestErr = annotated
 			bestHeaders = safeHeaders
 		}
@@ -412,7 +494,12 @@ func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor
 		}
 	}
 
-	var firstErr error
+	var (
+		nonTerminalErr  error
+		terminalErr     error
+		terminalAuthErr error
+		notFoundErr     error
+	)
 	for _, modelID := range models {
 		callOpts := opts
 		if opts.Metadata != nil {
@@ -422,14 +509,42 @@ func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor
 		if errSelect == nil && selected != nil {
 			return selected, nil
 		}
-		if errSelect != nil {
-			if firstErr == nil || !isAuthNotFoundError(errSelect) {
-				firstErr = errSelect
+		if errSelect == nil {
+			continue
+		}
+		if isAuthNotFoundError(errSelect) {
+			if notFoundErr == nil {
+				notFoundErr = errSelect
 			}
+			continue
+		}
+		if isRelayTerminalQuotaError(errSelect) {
+			if isEarlierTerminalQuota(errSelect, terminalErr) {
+				terminalErr = errSelect
+			}
+			continue
+		}
+		if auth.IsTerminalAuthError(errSelect) {
+			if terminalAuthErr == nil {
+				terminalAuthErr = errSelect
+			}
+			continue
+		}
+		if isPreferredNonTerminalSelectionError(errSelect, nonTerminalErr) {
+			nonTerminalErr = errSelect
 		}
 	}
-	if firstErr != nil {
-		return nil, firstErr
+	if nonTerminalErr != nil {
+		return nil, nonTerminalErr
+	}
+	if terminalErr != nil {
+		return nil, terminalErr
+	}
+	if terminalAuthErr != nil {
+		return nil, terminalAuthErr
+	}
+	if notFoundErr != nil {
+		return nil, notFoundErr
 	}
 	return nil, &auth.Error{
 		Code:       "auth_not_found",
