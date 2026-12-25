@@ -1323,6 +1323,7 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 	}
 	independentForce := effectiveAuthForceUntil(existing)
 	auth.credQuotaForceUntil = time.Time{}
+	auth.credQuotaForceExplicit = false
 	auth.forceCooldownSeeded = true
 	if independentForce.After(now) {
 		auth.forceCooldownUntil = independentForce
@@ -1759,6 +1760,7 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 	if !preserveNonAuth {
 		auth.forceCooldownUntil = time.Time{}
 		auth.quotaForceCooldownUntil = time.Time{}
+		auth.quotaForceExplicit = false
 	}
 	auth.LastError = nil
 	auth.StatusMessage = ""

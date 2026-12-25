@@ -1238,3 +1238,48 @@ func TestRelayRequestScopedContinueAndCooldownFailover(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayTerminalQuotaExhaustionReconcilesFirstAndSecondResponse(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("ETag", `"upstream-raw-etag"`)
+		w.Header().Set("Retry-After", "7200")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"insufficient_quota","message":"quota depleted"}}`)
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{}
+	manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+	manager.RegisterExecutor(executor.NewMetaExecutor(cfg))
+	registerMetaTestCred(t, manager, &auth.Auth{
+		ID:         "meta-sole-quota",
+		Provider:   "meta",
+		Status:     auth.StatusActive,
+		Attributes: map[string]string{"api_key": "sole-key", "base_url": upstream.URL + "/v1"},
+	}, "muse-wonder-1.0")
+	// An excluded Meta credential with no registered models must not mask pool exhaustion.
+	registerMetaTestCred(t, manager, &auth.Auth{
+		ID:         "meta-excluded-all",
+		Provider:   "meta",
+		Status:     auth.StatusActive,
+		Attributes: map[string]string{"api_key": "excl-key", "base_url": upstream.URL + "/v1", "excluded_models": "*"},
+	})
+
+	router := newTestRouter(NewHandler(manager, cfg))
+	for _, label := range []string{"first", "second"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/muse-code/search", strings.NewReader(`{"q":"test"}`)))
+		body := rec.Body.String()
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" ||
+			!strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") || rec.Header().Get("ETag") != "" ||
+			!strings.Contains(body, `"type":"usage_limit_reached"`) || !strings.Contains(body, `"retryable":false`) || !strings.Contains(body, `"resets_at":`) {
+			t.Fatalf("%s response: expected reconciled JSON terminal 429 without Retry-After/ETag, got %d %v %s", label, rec.Code, rec.Header(), body)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls.Load())
+	}
+}

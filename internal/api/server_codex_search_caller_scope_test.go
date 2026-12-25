@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -187,5 +189,58 @@ func TestCodexAlphaSearchIsolatesSessionAffinityByCallerScope(t *testing.T) {
 	}
 	if executor.authIDs[3] != executor.authIDs[0] {
 		t.Fatalf("caller A second request got %q, want affinity %q", executor.authIDs[3], executor.authIDs[0])
+	}
+}
+
+func TestCodexAlphaSearchEmitsNonRetryableHeaderOnTerminalQuota(t *testing.T) {
+	cfg := &proxyconfig.Config{
+		SDKConfig: sdkconfig.SDKConfig{
+			APIKeys: []string{"caller-key-quota"},
+		},
+	}
+	server := newTestServerWithConfig(t, cfg)
+	server.handlers.AuthManager.RegisterExecutor(&codexSearchCaptureExecutor{})
+	const id = "codex-search-quota"
+	const model = "gpt-5.6-luna"
+	registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(id)
+	})
+	credential := &auth.Auth{
+		ID:       id,
+		Provider: "codex",
+		Status:   auth.StatusActive,
+		Metadata: map[string]any{"access_token": id},
+	}
+	if _, errRegister := server.handlers.AuthManager.Register(context.Background(), credential); errRegister != nil {
+		t.Fatalf("register Codex auth: %v", errRegister)
+	}
+	window := 2 * time.Hour
+	server.handlers.AuthManager.MarkResult(context.Background(), auth.Result{
+		AuthID:          id,
+		Provider:        "codex",
+		Model:           model,
+		CredentialScope: true,
+		RetryAfter:      &window,
+		Error:           &auth.Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"type":"usage_limit_reached","message":"plan exhausted"}}`},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/alpha/search", strings.NewReader(`{"model":"gpt-5.6-luna"}`))
+	req.Header.Set("Authorization", "Bearer caller-key-quota")
+	rr := httptest.NewRecorder()
+	server.engine.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429; body=%s", rr.Code, rr.Body.String())
+	}
+	if got := rr.Header().Get("X-Should-Retry"); got != "false" {
+		t.Fatalf("X-Should-Retry = %q, want false (headers=%v)", got, rr.Header())
+	}
+	if got := rr.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want empty (headers=%v)", got, rr.Header())
+	}
+	errObj := ojson.Parse(rr.Body.String()).Get("error")
+	if !errObj.IsObject() || errObj.Get("type").String() != "usage_limit_reached" || errObj.Get("retryable").Raw != "false" || errObj.Get("resets_at").Int() <= 0 {
+		t.Fatalf("body = %s, want structured terminal quota JSON object", rr.Body.String())
 	}
 }

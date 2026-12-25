@@ -1045,12 +1045,13 @@ func TestResponsesWebsocketTerminal429WhenAllCredentialsExhaustedOrCooling(t *te
 	if got := int(ojson.GetBytesNoCopy(frame2, "error.resets_in_seconds").Int()); got != 600 {
 		t.Fatalf("frame2 error.resets_in_seconds = %d, want 600: %s", got, frame2)
 	}
+	assertQuotaFrame(t, frame2)
 	if _, extraFrame, errAfter := conn1.ReadMessage(); errAfter == nil {
 		t.Fatalf("expected socket close after terminal 429 error frame, got frame: %s", extraFrame)
 	}
 
 	// 3. The single credential is now cooling down. A subsequent connection must receive
-	// a terminal 429 model_cooldown error frame with reset_seconds and Retry-After.
+	// a terminal 429 model_cooldown error frame with the pool reset and no retry hint.
 	conn2, resp2, errDial2 := websocket.DefaultDialer.Dial(wsURL, nil)
 	if resp2 != nil && resp2.Body != nil {
 		defer func() {
@@ -1092,9 +1093,7 @@ func TestResponsesWebsocketTerminal429WhenAllCredentialsExhaustedOrCooling(t *te
 	if got := int(ojson.GetBytesNoCopy(frame3, "error.reset_seconds").Int()); got <= 0 {
 		t.Fatalf("frame3 error.reset_seconds = %d, want > 0: %s", got, frame3)
 	}
-	if got := ojson.GetBytesNoCopy(frame3, "headers.Retry-After").String(); got == "" {
-		t.Fatalf("frame3 headers.Retry-After is empty: %s", frame3)
-	}
+	assertQuotaFrame(t, frame3)
 	if _, extraFrame, errAfter := conn2.ReadMessage(); errAfter == nil {
 		t.Fatalf("expected socket close after terminal 429 model_cooldown frame, got frame: %s", extraFrame)
 	}
@@ -1921,5 +1920,14 @@ func TestResponsesWebsocketSameSessionLaterCreate429DoesNotReplayAfterDownstream
 	}
 	if authBCreates.Load() != 0 {
 		t.Fatalf("authBCreates = %d, want 0 (must not silently replay after downstream commit)", authBCreates.Load())
+	}
+}
+
+func assertQuotaFrame(t *testing.T, frame []byte) {
+	t.Helper()
+	payload := ojson.Parse(string(frame))
+	if payload.Get("error.type").String() != "usage_limit_reached" || payload.Get("error.resets_at").Int() <= time.Now().Unix() ||
+		payload.Get("error.retryable").Raw != "false" || payload.Get("headers.X-Should-Retry").String() != "false" || payload.Get("headers.Retry-After").Exists() {
+		t.Fatalf("expected non-retryable quota frame, got %s", frame)
 	}
 }

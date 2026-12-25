@@ -99,8 +99,46 @@ type relayAttemptResponse struct {
 	body       []byte
 }
 
-func writeRelayAttemptResponse(c *gin.Context, resp *relayAttemptResponse) {
+func (h *Handler) reconcileRelayTerminalQuota(ctx context.Context, selectionOpts coreexecutor.Options, resp *relayAttemptResponse) (error, http.Header) {
+	if h == nil || h.authManager == nil || resp == nil {
+		return nil, nil
+	}
+	if resp.statusCode != http.StatusTooManyRequests && resp.statusCode != http.StatusBadGateway && resp.statusCode != http.StatusServiceUnavailable {
+		return nil, nil
+	}
+	rawErr := &auth.Error{HTTPStatus: resp.statusCode, Message: string(resp.body)}
+	models := metaCandidateModels(h.authManager)
+	if len(models) == 0 {
+		models = []string{""}
+	}
+	var bestErr error
+	var bestHeaders http.Header
+	for _, modelID := range models {
+		callOpts := selectionOpts
+		if selectionOpts.Metadata != nil {
+			callOpts.Metadata = maps.Clone(selectionOpts.Metadata)
+		}
+		annotated := h.authManager.AnnotatePoolCooldownTerminalError(ctx, []string{"meta"}, modelID, callOpts, rawErr)
+		safeHeaders := auth.SafeResponseHeaders(annotated)
+		if safeHeaders.Get("X-Should-Retry") != "false" {
+			return nil, nil
+		}
+		if bestErr == nil {
+			bestErr = annotated
+			bestHeaders = safeHeaders
+		}
+	}
+	return bestErr, bestHeaders
+}
+
+func (h *Handler) writeRelayAttemptResponse(ctx context.Context, c *gin.Context, selectionOpts coreexecutor.Options, resp *relayAttemptResponse) {
 	if c == nil || resp == nil {
+		return
+	}
+	if annotated, safeHeaders := h.reconcileRelayTerminalQuota(ctx, selectionOpts, resp); annotated != nil {
+		handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+		status := clienterror.HTTPStatusFromErrorOr(annotated, resp.statusCode)
+		c.Data(status, "application/json; charset=utf-8", handlers.BuildErrorResponseBodyWithError(status, annotated.Error(), annotated))
 		return
 	}
 	writeRelayResponseHeaders(c.Writer.Header(), resp.headers)
@@ -174,7 +212,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		selected, errSelect := h.selectMetaAuthExcluding(ctx, selectionOpts, tried)
 		if errSelect != nil {
 			if lastResp != nil {
-				writeRelayAttemptResponse(c, lastResp)
+				h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 				return
 			}
 			if lastErr != nil {
@@ -182,15 +220,21 @@ func (h *Handler) Handle(c *gin.Context) {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)
-			for _, value := range auth.SafeResponseHeaders(errSelect).Values("Retry-After") {
+			safeHeaders := auth.SafeResponseHeaders(errSelect)
+			for _, value := range safeHeaders.Values("Retry-After") {
 				c.Writer.Header().Add("Retry-After", value)
+			}
+			handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+			if safeHeaders.Get("X-Should-Retry") == "false" {
+				c.Data(status, "application/json; charset=utf-8", handlers.BuildErrorResponseBodyWithError(status, errSelect.Error(), errSelect))
+				return
 			}
 			c.JSON(status, gin.H{"error": errSelect.Error()})
 			return
 		}
 		if selected == nil {
 			if lastResp != nil {
-				writeRelayAttemptResponse(c, lastResp)
+				h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 				return
 			}
 			if lastErr != nil {
@@ -246,12 +290,12 @@ func (h *Handler) Handle(c *gin.Context) {
 			lastErr = nil
 			continue
 		}
-		writeRelayAttemptResponse(c, respAttempt)
+		h.writeRelayAttemptResponse(ctx, c, selectionOpts, respAttempt)
 		return
 	}
 
 	if lastResp != nil {
-		writeRelayAttemptResponse(c, lastResp)
+		h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 		return
 	}
 	if lastErr != nil {

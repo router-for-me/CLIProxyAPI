@@ -371,3 +371,230 @@ func TestClaudeCooldownPreservesUpstreamResetTextWhileAppendingRetryAfter(t *tes
 		t.Fatalf("error.message = %q, want %q", got, wantMessage)
 	}
 }
+
+func TestClaudeQuotaExhaustionKeepsUnifiedHeaders(t *testing.T) {
+	next := time.Now().Add(time.Hour)
+	a := &coreauth.Auth{ID: "quota", Provider: "claude", Unavailable: true, NextRetryAfter: next,
+		Quota: coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: next,
+			Signals: map[string]string{"Anthropic-Ratelimit-Unified-Status": "rejected", "Anthropic-Ratelimit-Unified-5h-Status": "rejected"}},
+		LastError: &coreauth.Error{Code: "quota_exhausted", HTTPStatus: 429}}
+	_, err := (&coreauth.RoundRobinSelector{}).Pick(t.Context(), "claude", "claude-test", coreexecutor.Options{}, []*coreauth.Auth{a})
+	if err == nil {
+		t.Fatal("expected cooldown")
+	}
+	msg := handlers.ExecutionErrorMessage(err)
+	msg.Addon.Set("Retry-After", "900")
+	msg.Addon.Set("Retry-After-Ms", "900000")
+	msg.Addon.Set("X-Should-Retry", "true")
+	h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	h.WriteErrorResponse(c, msg)
+	if w.Code != 429 || ojson.Get(w.Body.String(), "error.type").String() != "rate_limit_error" ||
+		ojson.Get(w.Body.String(), "error.retryable").Raw != "false" || ojson.Get(w.Body.String(), "error.resets_at").Int() <= 0 ||
+		w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" || w.Header().Get("Retry-After-Ms") != "" ||
+		w.Header().Get("Anthropic-Ratelimit-Unified-5h-Status") != "rejected" || w.Header().Get("Anthropic-Ratelimit-Unified-Reset") == "" {
+		t.Fatalf("unexpected Claude response: %d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+
+	// Committed SSE error must also preserve retryable:false and resets_at.
+	sseRec := httptest.NewRecorder()
+	sseCtx, _ := gin.CreateTestContext(sseRec)
+	sseCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	sseCtx.Header("Content-Type", "text/event-stream")
+	_, _ = sseCtx.Writer.Write([]byte(": keep-alive\n\n"))
+	sseCtx.Writer.Flush()
+	errs := make(chan *interfaces.ErrorMessage, 1)
+	errs <- msg
+	close(errs)
+	h.forwardClaudeStream(sseCtx, sseCtx.Writer, func(error) {}, nil, errs)
+	_, event, ok := strings.Cut(sseRec.Body.String(), "event: error\ndata: ")
+	if !ok {
+		t.Fatalf("expected SSE error event, got %q", sseRec.Body.String())
+	}
+	sseErr := ojson.Parse(strings.TrimSpace(event)).Get("error")
+	if sseErr.Get("type").String() != "rate_limit_error" || sseErr.Get("retryable").Raw != "false" || sseErr.Get("resets_at").Int() <= 0 {
+		t.Fatalf("unexpected Claude SSE terminal quota event: %s", event)
+	}
+}
+
+type directQuotaTestError struct {
+	body  string
+	retry time.Duration
+}
+
+func (e *directQuotaTestError) Error() string              { return e.body }
+func (e *directQuotaTestError) StatusCode() int            { return http.StatusTooManyRequests }
+func (e *directQuotaTestError) DirectResponse() bool       { return true }
+func (e *directQuotaTestError) ResponseBody() []byte       { return []byte(e.body) }
+func (e *directQuotaTestError) IsCredentialScoped() bool   { return true }
+func (e *directQuotaTestError) RetryAfter() *time.Duration { return &e.retry }
+
+type wrappedTerminatedQuotaTestError struct {
+	*directQuotaTestError
+	terminated *coreexecutor.RequestTerminatedError
+}
+
+func (e *wrappedTerminatedQuotaTestError) Unwrap() error { return e.terminated }
+
+func TestDirectAndTerminatedTerminalQuotaNormalization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const rawBody = `{"type":"error","error":{"type":"rate_limit_error","code":"quota_exhausted","message":"plan exhausted","resets_at":9999999999}}`
+
+	for _, kind := range []string{"direct", "terminated"} {
+		t.Run(kind, func(t *testing.T) {
+			retry := 2 * time.Hour
+			baseDirect := &directQuotaTestError{body: rawBody, retry: retry}
+			var upstream error = baseDirect
+			if kind == "terminated" {
+				upstream = &wrappedTerminatedQuotaTestError{
+					directQuotaTestError: baseDirect,
+					terminated: &coreexecutor.RequestTerminatedError{
+						HTTPStatus: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       []byte(rawBody),
+					},
+				}
+			}
+
+			m := coreauth.NewManager(nil, nil, nil)
+			m.SetRetryConfig(0, 0, 0)
+			m.RegisterExecutor(&issue7521ClaudeExecutor{
+				executeFn: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+					return coreexecutor.Response{}, upstream
+				},
+			})
+			id := "direct-term-" + kind
+			model := "claude-direct-term-" + kind
+			if _, err := m.Register(t.Context(), &coreauth.Auth{ID: id, Provider: "claude", Status: coreauth.StatusActive}); err != nil {
+				t.Fatal(err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+
+			_, err := m.Execute(t.Context(), []string{"claude"}, coreexecutor.Request{Model: model}, coreexecutor.Options{})
+			if err == nil {
+				t.Fatal("expected terminal quota error")
+			}
+			msg := handlers.ExecutionErrorMessage(err)
+
+			// Base handler must forward the normalized pool reset (not 9999999999) and retryable:false.
+			baseRec := httptest.NewRecorder()
+			baseCtx, _ := gin.CreateTestContext(baseRec)
+			baseCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			baseHandler := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m)
+			baseHandler.WriteErrorResponse(baseCtx, msg)
+			baseErr := ojson.Get(baseRec.Body.String(), "error")
+			maxReset := time.Now().Add(3 * time.Hour).Unix()
+			if baseRec.Code != http.StatusTooManyRequests || baseRec.Header().Get("X-Should-Retry") != "false" || baseRec.Header().Get("Retry-After") != "" ||
+				baseErr.Get("type").String() != "usage_limit_reached" || baseErr.Get("retryable").Raw != "false" || baseErr.Get("resets_at").Int() <= 0 || baseErr.Get("resets_at").Int() > maxReset {
+				t.Fatalf("base handler response bypassed normalization: %d %v %s", baseRec.Code, baseRec.Header(), baseRec.Body.String())
+			}
+
+			// Claude handler must convert to wire-compatible rate_limit_error while keeping retryable:false and normalized resets_at.
+			claudeRec := httptest.NewRecorder()
+			claudeCtx, _ := gin.CreateTestContext(claudeRec)
+			claudeCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			claudeHandler := NewClaudeCodeAPIHandler(baseHandler)
+			claudeHandler.WriteErrorResponse(claudeCtx, msg)
+			claudeErr := ojson.Get(claudeRec.Body.String(), "error")
+			if claudeRec.Code != http.StatusTooManyRequests || claudeRec.Header().Get("X-Should-Retry") != "false" || claudeRec.Header().Get("Retry-After") != "" ||
+				claudeErr.Get("type").String() != "rate_limit_error" || claudeErr.Get("retryable").Raw != "false" || claudeErr.Get("resets_at").Int() <= 0 || claudeErr.Get("resets_at").Int() > maxReset {
+				t.Fatalf("claude handler response lost compatibility type or normalized metadata: %d %v %s", claudeRec.Code, claudeRec.Header(), claudeRec.Body.String())
+			}
+		})
+	}
+}
+
+func TestClaudeFastDirectAndCommittedSSETerminalQuota(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("claude_fast_diagnostic_wrapper_both_requests_terminal", func(t *testing.T) {
+		const model = "claude-fast-quota-exhausted-test"
+		retry := 2 * time.Hour
+		fastBody := `{"type":"error","error":{"type":"quota_exhausted","message":"fast quota exhausted"}}`
+		fastErr := &issue6180FastDirectResponseError{
+			response: &coreexecutor.RequestTerminatedError{
+				HTTPStatus: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Type":                       {"application/json"},
+					"Retry-After":                        {"7200"},
+					"Anthropic-Ratelimit-Unified-Status": {"rejected"},
+				},
+				Body: []byte(fastBody),
+			},
+			retryAfter:       &retry,
+			credentialScoped: true,
+		}
+		m := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+		m.SetRetryConfig(0, 0, 0)
+		m.RegisterExecutor(&issue7521ClaudeExecutor{
+			executeFn: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+				return coreexecutor.Response{}, fastErr
+			},
+		})
+		if _, err := m.Register(t.Context(), &coreauth.Auth{ID: "claude-fast-1", Provider: "claude", Status: coreauth.StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient("claude-fast-1", "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("claude-fast-1") })
+
+		router := gin.New()
+		h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m))
+		router.POST("/v1/messages", h.ClaudeMessages)
+
+		for _, label := range []string{"first", "second"} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+model+`","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			errNode := ojson.Get(rec.Body.String(), "error")
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") != "" ||
+				errNode.Get("type").String() != "rate_limit_error" || errNode.Get("retryable").Raw != "false" || errNode.Get("resets_at").Int() <= 0 {
+				t.Fatalf("%s request: expected terminal Claude 429, got %d %v %s", label, rec.Code, rec.Header(), rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("committed_sse_midstream_quota_exhausted_includes_terminal_metadata", func(t *testing.T) {
+		const model = "claude-sse-midstream-quota-test"
+		retry := 2 * time.Hour
+		midStreamErr := &directQuotaTestError{
+			body:  `{"type":"error","error":{"type":"quota_exhausted","message":"mid-stream exhausted"}}`,
+			retry: retry,
+		}
+		m := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+		m.SetRetryConfig(0, 0, 0)
+		m.RegisterExecutor(&issue7521ClaudeExecutor{
+			streamFn: func(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+				ch := make(chan coreexecutor.StreamChunk, 3)
+				ch <- coreexecutor.StreamChunk{Payload: []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"" + model + "\"}}\n\n")}
+				ch <- coreexecutor.StreamChunk{Payload: []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")}
+				ch <- coreexecutor.StreamChunk{Err: midStreamErr}
+				close(ch)
+				return &coreexecutor.StreamResult{Chunks: ch}, nil
+			},
+		})
+		if _, err := m.Register(t.Context(), &coreauth.Auth{ID: "claude-sse-1", Provider: "claude", Status: coreauth.StatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient("claude-sse-1", "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("claude-sse-1") })
+
+		router := gin.New()
+		h := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, m))
+		router.POST("/v1/messages", h.ClaudeMessages)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+model+`","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if !strings.Contains(body, `"event: error"`) && !strings.Contains(body, "event: error") {
+			t.Fatalf("expected committed SSE error event, got %s", body)
+		}
+		if !strings.Contains(body, `"retryable":false`) || !strings.Contains(body, `"resets_at":`) {
+			t.Fatalf("committed SSE mid-stream quota error missing terminal metadata: %s", body)
+		}
+	})
+}
