@@ -1061,7 +1061,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		var updatedLastRequest []byte
 		var errMsg *interfaces.ErrorMessage
 		previousResponseID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
-		isPrewarm := !useUpstreamWebsocketPassthrough && shouldHandleResponsesWebsocketPrewarmLocally(payload, false)
+		isPrewarm := (!useUpstreamWebsocketPassthrough || isPluginExecutorRoute) && shouldHandleResponsesWebsocketPrewarmLocally(payload, false)
 		if pendingPrewarmID != "" && previousResponseID != "" {
 			if previousResponseID != pendingPrewarmID {
 				errMsg = responsesWebsocketPreviousResponseNotFoundError()
@@ -1141,6 +1141,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 
 		if isPrewarm {
+			if upstreamMode == responsesWebsocketUpstreamModeWS || upstreamWebsocketAuthID != "" {
+				// Close any stale upstream WS session before answering locally so the next
+				// turn cannot send a locally synthesized response ID to the old socket.
+				if h != nil && h.AuthManager != nil {
+					h.AuthManager.CloseExecutionSession(passthroughSessionID)
+				}
+				upstreamWebsocketAuthID = ""
+				upstreamMode = responsesWebsocketUpstreamModeUnknown
+			}
 			if updated, errDelete := ojson.DeleteBytes(updatedLastRequest, "generate"); errDelete == nil {
 				updatedLastRequest = updated
 			}
