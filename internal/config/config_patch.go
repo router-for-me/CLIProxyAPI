@@ -962,8 +962,9 @@ func patchMapping(node, wanted, known *yaml.Node, place configPlace) error {
 // adoptKeySpelling respells the keys of wanted and known the way the file writes them.
 // The loader decides which spelling of a name it keeps, so the file's entries are sorted
 // by the name each one loads as. A name the file keeps under several spellings cannot be
-// changed. A name it keeps under none takes the spelling of a dropped entry that loads
-// as the wanted value, so that entry is reused rather than duplicated.
+// changed, but deleting it removes every spelling. A name it keeps under none takes the
+// spelling of a dropped entry that loads as the wanted value, so that entry is reused
+// rather than duplicated.
 func adoptKeySpelling(file, wanted, known *yaml.Node, place configPlace) error {
 	kept := make(map[string][]string)
 	var dropped []*yaml.Node
@@ -982,6 +983,13 @@ func adoptKeySpelling(file, wanted, known *yaml.Node, place configPlace) error {
 		}
 		spellings := kept[name]
 		switch {
+		case len(spellings) > 1 && want < 0:
+			// Renaming known to the first spelling and adding the rest makes removeVanishedKnownKeys
+			// drop exactly the kept spellings; a dropped entry under the loader's name stays.
+			respellKey(known, name, spellings[0])
+			for _, spelling := range spellings[1:] {
+				known.Content = append(known.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: spelling}, known.Content[had+1])
+			}
 		case len(spellings) > 1:
 			return fmt.Errorf("the file holds %q in several spellings that differ by letter case or surrounding spaces, which the server merges; keep one spelling before editing it", name)
 		case len(spellings) == 1:

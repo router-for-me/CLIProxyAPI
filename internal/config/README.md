@@ -147,7 +147,8 @@ instead of regenerating it from `Config`:
 - Map keys the loader trims or lowercases (headers, channel names) keep the
   file's spelling: a save takes the spelling the loader keeps by loading each
   entry on its own, so no trim or case rule is restated, and a name the file
-  keeps under several spellings cannot be edited. Directories (`auth-dir`,
+  keeps under several spellings cannot be changed, but deleting that name removes
+  every spelling the loader keeps. Directories (`auth-dir`,
   `plugins.dir`) are compared after `~` and relative segments are resolved, so
   the resolved path in memory never replaces the file's text.
 - Inside a payload rule's `params`, `match`, `not-match` and `headers`, `false`,

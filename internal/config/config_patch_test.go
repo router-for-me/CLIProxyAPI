@@ -625,13 +625,20 @@ func TestPatchedSaveEditedAliasKeepsItsOwnNoteWhenAnEarlierEntryIsRemoved(t *tes
 	}
 }
 
-func TestPatchedSaveRefusesToDeleteAChannelKeptInTwoCases(t *testing.T) {
+func TestPatchedSaveDeletesAChannelKeptInTwoCases(t *testing.T) {
 	raw := "oauth-model-alias:\n  codex:\n    - name: a\n      alias: x\n  Codex:\n    - name: b\n      alias: y\n"
 	cfg, err := ParseConfigBytes([]byte(raw))
 	if err != nil || len(cfg.OAuthModelAlias["codex"]) == 0 {
 		t.Fatalf("fixture must make the loader merge the case variants: %v", err)
 	}
-	saveExpectingRefusal(t, raw, func(cfg *Config) { delete(cfg.OAuthModelAlias, "codex") })
+	out := saveAfterChange(t, raw, func(cfg *Config) { delete(cfg.OAuthModelAlias, "codex") })
+	reloaded, err := ParseConfigBytes([]byte(out))
+	if err != nil {
+		t.Fatalf("reload: %v\n%s", err, out)
+	}
+	if len(reloaded.OAuthModelAlias["codex"]) != 0 || strings.Contains(out, "name: a") || strings.Contains(out, "name: b") {
+		t.Fatalf("deleted channel survived:\n%s", out)
+	}
 }
 
 func TestPatchedSaveClearsAKeyOverrideInheritedFromAMultiKeyGroupWithoutRegrouping(t *testing.T) {
@@ -880,15 +887,78 @@ func TestPatchedSaveWithShadowedSpellingsReloadsAsSaved(t *testing.T) {
 	}
 }
 
-func TestPatchedSaveRefusesEditingAChannelSpelledTwiceBesideADottedChannel(t *testing.T) {
+func TestPatchedSaveDeletesAChannelSpelledTwiceBesideADottedChannel(t *testing.T) {
 	raw := []byte("oauth-excluded-models:\n  Codex: [one]\n  codex: [two]\n  my.channel: [b]\n")
 	cfg, err := ParseConfigBytes(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	delete(cfg.OAuthExcludedModels, "codex")
+	out, err := renderConfigSavePatched(raw, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "oauth-excluded-models:\n  my.channel: [b]\n"
+	if string(out) != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestPatchedSaveRefusesChangingAChannelSpelledTwice(t *testing.T) {
+	raw := []byte("oauth-excluded-models:\n  Codex: [one]\n  codex: [two]\n  my.channel: [b]\n")
+	cfg, err := ParseConfigBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.OAuthExcludedModels["codex"] = []string{"three"}
 	if _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "differ by letter case or surrounding spaces") {
 		t.Fatalf("expected a refusal, got %v", err)
+	}
+}
+
+func TestPatchedSaveDeletesEverySpellingTheLoaderKeeps(t *testing.T) {
+	cases := map[string]struct {
+		raw    string
+		change func(*Config)
+		want   string
+	}{
+		"headers spelled twice": {
+			raw:    "claude-api-key:\n  - api-key: k1\n    headers:\n      ' X-A': '1'\n      X-A: '2'\n      X-B: keep\n",
+			change: func(c *Config) { delete(c.ClaudeKey[0].Headers, "X-A") },
+			want:   "claude-api-key:\n  - api-key: k1\n    headers:\n      X-B: keep\n",
+		},
+		"comments on the removed lines": {
+			raw:    "oauth-excluded-models:\n  # first spelling\n  Codex: [one] # one\n  # second spelling\n  codex: [two] # two\n  # kept channel\n  my.channel: [b] # keep\n",
+			change: func(c *Config) { delete(c.OAuthExcludedModels, "codex") },
+			want:   "oauth-excluded-models:\n  # kept channel\n  my.channel: [b] # keep\n",
+		},
+		"loader-dropped entry under the same name survives": {
+			raw: "oauth-model-alias:\n  # todo: pick alias\n  codex:\n    - name: gpt # no alias, so the loader drops this entry\n" +
+				"  Codex: [{name: a, alias: b}]\n  CODEX: [{name: c, alias: d}]\n",
+			change: func(c *Config) { delete(c.OAuthModelAlias, "codex") },
+			want:   "oauth-model-alias:\n  # todo: pick alias\n  codex:\n    - name: gpt # no alias, so the loader drops this entry\n",
+		},
+		"loader-dropped header under the same name survives": {
+			raw:    "claude-api-key:\n  - api-key: k1\n    headers:\n      'x-a ': v0\n      '  x-a ': v3\n      x-a: ''\n      x-b: keep\n",
+			change: func(c *Config) { delete(c.ClaudeKey[0].Headers, "x-a") },
+			want:   "claude-api-key:\n  - api-key: k1\n    headers:\n      x-a: ''\n      x-b: keep\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := ParseConfigBytes([]byte(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(cfg)
+			out, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", out, tc.want)
+			}
+		})
 	}
 }
 
