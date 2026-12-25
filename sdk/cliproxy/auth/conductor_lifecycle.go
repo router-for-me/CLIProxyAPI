@@ -647,6 +647,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
+				auth.refreshFailureRetryAfter = existing.refreshFailureRetryAfter
 			}
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)

@@ -1973,7 +1973,11 @@ func (m *Manager) expiredClaudeAuthsForRequest(ctx context.Context, providers []
 
 	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
 	registryRef := registry.GetGlobalRegistry()
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	expired = slices.DeleteFunc(expired, func(auth *Auth) bool {
+		if excludeZeroWeight && authWeight(auth) <= 0 {
+			return true
+		}
 		if !eligibility.allows(auth, routeModel) || !m.authSupportsRouteModel(registryRef, auth, routeModel) {
 			return true
 		}

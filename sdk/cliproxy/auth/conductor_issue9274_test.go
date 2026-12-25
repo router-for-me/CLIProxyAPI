@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,8 +116,23 @@ func TestInboundRenewalHonorsFailureBackoffThenRecovers_Issue9274(t *testing.T) 
 		t.Fatalf("renewals during backoff = %d, want 1", got)
 	}
 
-	// Standby deferrals keep NextRefreshAfter in the future after the backoff ends.
 	exec.refreshErr = nil
+	// Reloading an auth file with the same tokens must not lose the backoff.
+	raw, path := []byte(`{"type":"claude"}`), filepath.Join(t.TempDir(), id+".json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	current, _ := manager.GetByID(id)
+	reloaded := &Auth{ID: id, Provider: "claude", Status: StatusActive, Metadata: current.Metadata}
+	reloaded.BindFileSnapshot(path, raw)
+	if _, err := manager.Update(context.Background(), reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if current, _ = manager.GetByID(id); current.refreshFailureRetryAfter.IsZero() {
+		t.Fatal("file reload dropped the renewal backoff")
+	}
+
+	// Standby deferrals keep NextRefreshAfter in the future after the backoff ends.
 	manager.mu.Lock()
 	manager.auths[id].refreshFailureRetryAfter = time.Now().Add(-time.Second)
 	manager.auths[id].NextRefreshAfter = time.Now().Add(time.Minute)
@@ -150,5 +167,19 @@ func TestInboundRequestDoesNotRenewCoolingClaudeAuth_Issue9274(t *testing.T) {
 	}
 	if got := exec.refreshes.Load(); got != 0 {
 		t.Fatalf("renewals = %d, want 0", got)
+	}
+}
+
+func TestInboundRequestSkipsZeroWeightClaudeAuth_Issue9274(t *testing.T) {
+	manager, exec := newIssue9274Manager(t,
+		&Auth{ID: "issue9274-weighted", Status: StatusActive},
+		&Auth{ID: "issue9274-zero-weight", Status: StatusActive, Attributes: map[string]string{"priority": "10", "weight": "0"}},
+	)
+	manager.SetSelector(&WeightedRoundRobinSelector{})
+	if err := executeIssue9274(manager); err != nil {
+		t.Fatalf("Execute() = %v, want success after renewal", err)
+	}
+	if got := exec.refreshes.Load(); got != 1 {
+		t.Fatalf("renewals = %d, want 1", got)
 	}
 }
