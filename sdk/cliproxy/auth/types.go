@@ -114,8 +114,8 @@ type Auth struct {
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
 	NextRefreshAfter time.Time `json:"next_refresh_after"`
 	// refreshFailureRetryAfter is the earliest inbound recovery time after a
-	// transient refresh failure. Standby deferral may rewrite NextRefreshAfter
-	// without changing this deadline.
+	// transient refresh failure or an ineffective refresh. Standby deferral may
+	// rewrite NextRefreshAfter without changing this deadline.
 	refreshFailureRetryAfter time.Time `json:"-"`
 	// RefreshFailures tracks consecutive refresh failures for exponential backoff (in-memory only).
 	RefreshFailures int `json:"-"`

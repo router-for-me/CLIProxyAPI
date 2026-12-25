@@ -327,6 +327,7 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		}
 		updated.LastRefreshedAt = now
 		updated.NextRefreshAfter = time.Time{}
+		updated.refreshFailureRetryAfter = time.Time{}
 		updated.UpdatedAt = now
 		applyPreservedRenewalState(base, updated, updateModeRefresh, now)
 		if authHasUnchangedRejectedRefreshToken(updated) {
@@ -354,6 +355,7 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		}
 		if m.shouldRefresh(updated, now) {
 			updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
+			updated.refreshFailureRetryAfter = updated.NextRefreshAfter
 		}
 
 		// A successful refresh may have rotated upstream tokens after caller cancellation.

@@ -2293,11 +2293,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		}
 		priority := authPriority(current)
 		if stopAfterPreferredTier && haveActivePriority && priority != activePriority && poolChanged {
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
 			poolChanged = false
-			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		}
 		activePriority = priority
 		haveActivePriority = true
@@ -2306,10 +2306,10 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if skipPick {
 				continue
 			}
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
-			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			continue
 		}
 		if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), id, authAccessToken(current)); errRefresh == nil {
@@ -2317,10 +2317,10 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if skipPick {
 				continue
 			}
+			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
-			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		} else if isRequestStopError(errRefresh) {
 			return nil, nil, "", false, poolChanged, errRefresh
 		}
@@ -2566,10 +2566,10 @@ func claudeAccessTokenExpired(auth *Auth, now time.Time) bool {
 	return ok && !exp.IsZero() && !exp.After(now)
 }
 
-// claudeRefreshBackoffActive reports whether a previous Claude refresh failure is
-// still inside its retry window. The deadline is independent of inference
-// availability summaries and of NextRefreshAfter, which standby deferral and
-// pending auto-refresh jobs rewrite.
+// claudeRefreshBackoffActive reports whether a previous Claude refresh failure
+// or ineffective refresh is still inside its retry window. The deadline is
+// independent of inference availability summaries and of NextRefreshAfter,
+// which standby deferral and pending auto-refresh jobs rewrite.
 func claudeRefreshBackoffActive(auth *Auth, now time.Time) bool {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
 		return false

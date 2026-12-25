@@ -689,7 +689,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			applyPreservedRenewalState(existing, auth, mode, now)
 			if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
 				auth.RefreshFailures = 0
-				auth.refreshFailureRetryAfter = time.Time{}
+				ineffectiveRetryAfter := time.Time{}
+				if mode == updateModeRefresh && !auth.refreshFailureRetryAfter.IsZero() && auth.refreshFailureRetryAfter.After(now) {
+					ineffectiveRetryAfter = auth.refreshFailureRetryAfter
+				}
+				auth.refreshFailureRetryAfter = ineffectiveRetryAfter
 				if credChanged && mode != updateModeRefresh && auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
 					if authHasUnchangedRejectedRefreshToken(auth) {
 						if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
