@@ -1237,6 +1237,9 @@ func antigravityRefreshSingleFlightKey(ctx context.Context, cfg *config.Config, 
 	baseKey := "refresh:" + sha256HexTokenFingerprint(refreshToken)
 	if auth != nil && antigravity.IsUnifiedOAuthMetadata(auth.Metadata) {
 		baseKey += "|client:unified"
+		if scope := antigravity.UnifiedRefreshScopeForMetadata(auth.Metadata); scope != "" {
+			baseKey += "|scope:" + sha256HexTokenFingerprint(scope)
+		}
 	}
 	if auth != nil && auth.RegistrationEpoch != 0 {
 		baseKey += fmt.Sprintf("|epoch:%d", auth.RegistrationEpoch)

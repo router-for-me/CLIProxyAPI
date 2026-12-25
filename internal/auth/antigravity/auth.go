@@ -1219,9 +1219,18 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 	token.OAuthClient = OAuthClientUnified
 	if refreshToken := strings.TrimSpace(token.RefreshToken); refreshToken != "" &&
 		!HasRequiredAntigravityScopes(token.Scope) {
-		refreshed, errRefresh := o.refreshUnifiedBroadToken(ctx, refreshToken)
+		requestedScope := strings.Join(Scopes, " ")
+		refreshed, errRefresh := o.refreshUnifiedTokenWithScope(ctx, refreshToken, requestedScope)
 		if errRefresh != nil {
-			return nil, errRefresh
+			var httpErr *HTTPStatusError
+			if errors.As(errRefresh, &httpErr) && IsUnifiedOAuthScopeRefusal(httpErr.StatusCodeValue, httpErr.Body) {
+				log.Warnf("antigravity unified token refresh: consumer scopes refused (status=%d), retrying with business scopes without auth/aicode", httpErr.StatusCodeValue)
+				requestedScope = strings.Join(UnifiedBusinessScopes, " ")
+				refreshed, errRefresh = o.refreshUnifiedTokenWithScope(ctx, refreshToken, requestedScope)
+			}
+			if errRefresh != nil {
+				return nil, errRefresh
+			}
 		}
 		if refreshed == nil || strings.TrimSpace(refreshed.AccessToken) == "" {
 			return nil, fmt.Errorf("antigravity unified token refresh: returned empty access token")
@@ -1236,8 +1245,16 @@ func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Conte
 		if strings.TrimSpace(refreshed.TokenType) != "" {
 			token.TokenType = refreshed.TokenType
 		}
-		if strings.TrimSpace(refreshed.Scope) != "" {
-			token.Scope = refreshed.Scope
+		// Per RFC 6749 section 5.1 and agy CLI refreshNamingScopes semantics:
+		// when an explicit scope list was requested and accepted with HTTP 200,
+		// an omitted response scope equals the requested scope set.
+		if grantedScope := strings.TrimSpace(refreshed.Scope); grantedScope != "" {
+			token.Scope = grantedScope
+		} else {
+			token.Scope = requestedScope
+		}
+		if !HasRequiredAntigravityScopes(token.Scope) {
+			log.Warnf("antigravity unified token refresh: response did not return full required scopes (scope=%q)", token.Scope)
 		}
 	}
 	o.SetAccountTrack(AccountTrackConsumer)
@@ -1257,12 +1274,15 @@ func (o *AntigravityAuth) exchangeCodeForTokensWithClient(ctx context.Context, c
 	return o.postOAuthTokenForm(ctx, data, "antigravity token exchange")
 }
 
-func (o *AntigravityAuth) refreshUnifiedBroadToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+func (o *AntigravityAuth) refreshUnifiedTokenWithScope(ctx context.Context, refreshToken, scope string) (*TokenResponse, error) {
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", refreshToken)
 	data.Set("client_id", UnifiedClientID)
 	data.Set("client_secret", UnifiedClientSecret)
+	if trimmedScope := strings.TrimSpace(scope); trimmedScope != "" {
+		data.Set("scope", trimmedScope)
+	}
 	return o.postOAuthTokenForm(ctx, data, "antigravity unified token refresh")
 }
 
@@ -1298,7 +1318,11 @@ func (o *AntigravityAuth) postOAuthTokenForm(ctx context.Context, data url.Value
 		if detail != "" {
 			msg = fmt.Sprintf("%s: request failed: status %d: %s", opName, resp.StatusCode, detail)
 		}
-		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg, RetryAfterValue: retryAfterFromHeaders(resp.Header)}
+		var errBody []byte
+		if len(bodyBytes) <= maxAntigravityAuthErrorMessageBytes {
+			errBody = append([]byte(nil), bodyBytes...)
+		}
+		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg, RetryAfterValue: retryAfterFromHeaders(resp.Header), Body: errBody}
 	}
 
 	body, errRead := readBoundedResponseBody(resp.Body, maxAntigravityAuthResponseBytes)

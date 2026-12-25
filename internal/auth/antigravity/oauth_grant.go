@@ -41,3 +41,30 @@ func ParseTerminalOAuthGrantError(status int, body []byte) TerminalOAuthGrantErr
 	}
 	return ""
 }
+
+// IsUnifiedOAuthScopeRefusal reports whether a Google OAuth /token response
+// indicates a scope or policy refusal (matching agy CLI's isScopeRefusal check)
+// where retrying with the narrower UnifiedBusinessScopes set may succeed.
+func IsUnifiedOAuthScopeRefusal(status int, body []byte) bool {
+	if (status != http.StatusBadRequest && status != http.StatusForbidden) || !ojson.ValidBytes(body) {
+		return false
+	}
+	top := ojson.ParseBytes(body)
+	code := top.Get("error")
+	if !top.IsObject() || code.Type != ojson.String {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(code.Str)) {
+	case "org_internal",
+		"access_denied",
+		"invalid_scope",
+		"policy_enforced",
+		"restricted_client",
+		"access_not_configured",
+		"admin_policy_enforced",
+		"insufficient_scope_authorize":
+		return true
+	default:
+		return false
+	}
+}
