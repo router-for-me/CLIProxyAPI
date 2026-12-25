@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	tls "github.com/refraction-networking/utls"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
@@ -157,6 +158,48 @@ func TestFetchCodeModelsUsesNative358TLSProfile(t *testing.T) {
 		if alpn, ok := extension.(*tls.ALPNExtension); ok && !slices.Equal(alpn.AlpnProtocols, []string{"http/1.1"}) {
 			t.Fatalf("ALPN = %v, want http/1.1", alpn.AlpnProtocols)
 		}
+	}
+}
+
+// stalledDialer dials until its context ends.
+type stalledDialer struct{ dialing, released chan struct{} }
+
+func (d stalledDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d stalledDialer) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	close(d.dialing)
+	<-ctx.Done()
+	close(d.released)
+	return nil, ctx.Err()
+}
+
+func TestFetchCodeModelsReleasesStalledDial(t *testing.T) {
+	dialer := stalledDialer{dialing: make(chan struct{}), released: make(chan struct{})}
+	auth := NewClaudeAuthWithProxyURL(nil, "")
+	auth.httpClient.Transport.(*utlsRoundTripper).dialer = dialer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, errFetch := auth.FetchCodeModels(ctx, "sk-ant-oat01-test", "org", "claude-cli/2.1.358 (external, cli)", nil)
+		done <- errFetch
+	}()
+
+	select {
+	case <-dialer.dialing:
+		cancel()
+	case errFetch := <-done:
+		t.Fatalf("FetchCodeModels() ended before it dialed: %v", errFetch)
+	}
+	if errFetch := <-done; !errors.Is(errFetch, context.Canceled) {
+		t.Fatalf("FetchCodeModels() error = %v, want context.Canceled", errFetch)
+	}
+	select {
+	case <-dialer.released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dial is still running after the request was cancelled")
 	}
 }
 

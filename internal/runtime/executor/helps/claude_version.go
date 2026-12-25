@@ -124,7 +124,11 @@ func runClaudeCodeVersionUpdater(ctx context.Context, ticks <-chan time.Time, re
 }
 
 func refreshClaudeCodeVersion(ctx context.Context, endpoint, proxyURL string) error {
-	client := NewProxyAwareHTTPClient(ctx, &config.Config{SDKConfig: config.SDKConfig{ProxyURL: proxyURL}}, nil, 0)
+	client, release, errClient := newClaudeCodeVersionClient(proxyURL)
+	if errClient != nil {
+		return errClient
+	}
+	defer release()
 	version, errFetch := fetchClaudeCodeVersion(ctx, client, endpoint)
 	if errFetch != nil {
 		return errFetch
@@ -137,13 +141,30 @@ func refreshClaudeCodeVersion(ctx context.Context, endpoint, proxyURL string) er
 	return nil
 }
 
+// newClaudeCodeVersionClient returns a client for one read and a function that ends
+// all its connections. A dial outlives its cancelled request until the transport is
+// told to close, so a stalled proxy would otherwise keep one connection per read. The
+// transport is not shared, because closing it would disturb other requests.
+func newClaudeCodeVersionClient(proxyURL string) (*http.Client, func(), error) {
+	if _, standard := http.DefaultTransport.(*http.Transport); !standard && strings.TrimSpace(proxyURL) == "" {
+		// An SDK embedder replaced the default transport, which cannot be cloned.
+		return &http.Client{}, func() {}, nil
+	}
+	transport, errBuild := buildPooledBaseTransport(proxyURL)
+	if errBuild != nil {
+		return nil, nil, fmt.Errorf("build Claude Code version transport: %w", errBuild)
+	}
+	return &http.Client{Transport: transport}, transport.CloseIdleConnections, nil
+}
+
 func fetchClaudeCodeVersion(ctx context.Context, client *http.Client, endpoint string) (string, error) {
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if errReq != nil {
 		return "", fmt.Errorf("create Claude Code version request: %w", errReq)
 	}
 	req.Header.Set("User-Agent", "CLIProxyAPI")
-	// One tiny read every few hours: do not leave an idle connection behind.
+	// Closing idle connections skips an HTTP/2 connection whose cancelled stream is not
+	// released yet, so it must not become idle in the first place.
 	req.Close = true
 
 	resp, errDo := client.Do(req)

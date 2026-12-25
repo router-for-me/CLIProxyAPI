@@ -2,8 +2,15 @@ package helps
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +90,140 @@ func TestRefreshClaudeCodeVersionUsesConfiguredProxy(t *testing.T) {
 		t.Fatalf("refreshClaudeCodeVersion() error = %v", errRefresh)
 	}
 	if got := DefaultClaudeVersion(context.Background(), nil); got != newerClaudeCodeVersion {
+		t.Fatalf("advertised version = %q, want %q", got, newerClaudeCodeVersion)
+	}
+}
+
+// stalledSOCKS5Proxy reads the greeting of one client and never answers it. closed is
+// closed once that client has given up the connection.
+func stalledSOCKS5Proxy(t *testing.T) (proxyURL string, greeted, closed <-chan struct{}) {
+	t.Helper()
+	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
+	if errListen != nil {
+		t.Fatal(errListen)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	greeting, end := make(chan struct{}), make(chan struct{})
+	go func() {
+		conn, errAccept := listener.Accept()
+		if errAccept != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.ReadFull(conn, make([]byte, 3))
+		close(greeting)
+		_, _ = conn.Read(make([]byte, 1))
+		close(end)
+	}()
+	return "socks5://" + listener.Addr().String(), greeting, end
+}
+
+// cancelStalledRefresh cancels a refresh once it has stalled. Its connection must close.
+func cancelStalledRefresh(t *testing.T, endpoint, proxyURL string, stalled, closed <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- refreshClaudeCodeVersion(ctx, endpoint, proxyURL) }()
+	select {
+	case <-stalled:
+		cancel()
+	case errRefresh := <-refreshed:
+		t.Fatalf("refreshClaudeCodeVersion() ended before it stalled: %v", errRefresh)
+	}
+	if errRefresh := <-refreshed; !errors.Is(errRefresh, context.Canceled) {
+		t.Fatalf("refreshClaudeCodeVersion() error = %v, want context.Canceled", errRefresh)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection is still open after the refresh ended")
+	}
+}
+
+func TestRefreshClaudeCodeVersionReleasesStalledProxy(t *testing.T) {
+	for _, inherited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inherited=%t", inherited), func(t *testing.T) {
+			proxyURL, greeted, closed := stalledSOCKS5Proxy(t)
+			if inherited {
+				// Stands for a proxy that net/http takes from the environment.
+				parsed, errParse := url.Parse(proxyURL)
+				if errParse != nil {
+					t.Fatal(errParse)
+				}
+				original := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = original })
+				http.DefaultTransport = &http.Transport{Proxy: http.ProxyURL(parsed)}
+				proxyURL = ""
+			}
+			cancelStalledRefresh(t, "http://releases.invalid/latest", proxyURL, greeted, closed)
+		})
+	}
+}
+
+func TestRefreshClaudeCodeVersionReleasesStalledHTTP2Connection(t *testing.T) {
+	entered, closed := make(chan struct{}), make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	}))
+	server.EnableHTTP2 = true
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = server.Client().Transport.(*http.Transport).Clone()
+
+	// Whether the connection is released depends on a race that is not always lost.
+	for range 5 {
+		cancelStalledRefresh(t, server.URL, "", entered, closed)
+	}
+}
+
+func TestRefreshClaudeCodeVersionKeepsSharedConnections(t *testing.T) {
+	useClaudeCodeVersionCache(t, claudeCodeFallbackVersion)
+	other := claudeCodeVersionServer(t, http.StatusOK, "")
+	getOther := func() (reused bool) {
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		req, errRequest := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, other, nil)
+		if errRequest != nil {
+			t.Fatal(errRequest)
+		}
+		resp, errDo := http.DefaultClient.Do(req)
+		if errDo != nil {
+			t.Fatal(errDo)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return reused
+	}
+
+	getOther()
+	if errRefresh := refreshClaudeCodeVersion(t.Context(), claudeCodeVersionServer(t, http.StatusOK, newerClaudeCodeVersion), ""); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	if !getOther() {
+		t.Fatal("the refresh closed an idle connection of http.DefaultTransport")
+	}
+}
+
+// An SDK embedder may replace http.DefaultTransport by any round tripper.
+func TestRefreshClaudeCodeVersionUsesReplacedDefaultTransport(t *testing.T) {
+	useClaudeCodeVersionCache(t, claudeCodeFallbackVersion)
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(newerClaudeCodeVersion))}, nil
+	})
+	if errRefresh := refreshClaudeCodeVersion(t.Context(), "http://releases.invalid/latest", ""); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	if got := DefaultClaudeVersion(t.Context(), nil); got != newerClaudeCodeVersion {
 		t.Fatalf("advertised version = %q, want %q", got, newerClaudeCodeVersion)
 	}
 }
