@@ -539,6 +539,43 @@ func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing
 	}
 }
 
+// The release channel moves and the client updates with it. Its own Agent SDK version
+// must then go with the new release.
+func TestResolveClaudeDeviceProfileFollowsClientUpdate(t *testing.T) {
+	const before, after = "claude-cli/2.1.88888 (external, claude-vscode, agent-sdk/0.3.88888)", "claude-cli/2.1.99999 (external, claude-vscode, agent-sdk/0.3.99999)"
+	for name, homeMode := range map[string]bool{"local": false, "home": true} {
+		t.Run(name, func(t *testing.T) {
+			ResetClaudeDeviceProfileCache()
+			t.Cleanup(ResetClaudeDeviceProfileCache)
+			client := newFakeClaudeDeviceProfileKVClient()
+			useFakeClaudeDeviceProfileKVClient(t, client, homeMode, nil)
+			auth := &cliproxyauth.Auth{ID: "auth-client-update-" + name}
+			resolve := func(userAgent string) string {
+				t.Helper()
+				headers := claudeDeviceHeaders(userAgent)
+				profile, errProfile := ResolveClaudeDeviceProfileRequired(t.Context(), auth, "api-key", headers, nil)
+				if errProfile != nil {
+					t.Fatal(errProfile)
+				}
+				// The write lock expires long before the next release.
+				scope, _ := extractClaudeDeviceProfile(headers, defaultClaudeDeviceProfile(nil))
+				delete(client.values, claudeDeviceProfileLockKVKey(auth, "api-key", scope, nil))
+				return profile.UserAgent
+			}
+
+			t.Cleanup(SetClaudeCodeVersionForTest("2.1.88888"))
+			resolve(before)
+			SetClaudeCodeVersionForTest("2.1.99999")
+			if got, want := resolve(before), "claude-cli/2.1.99999 (external, claude-vscode, agent-sdk/0.3.88888)"; got != want {
+				t.Fatalf("User-Agent before the client updated = %q, want %q", got, want)
+			}
+			if got := resolve(after); got != after {
+				t.Fatalf("User-Agent after the client updated = %q, want its own %q", got, after)
+			}
+		})
+	}
+}
+
 func TestClaudeMinNativeVersion(t *testing.T) {
 	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
 	for _, tc := range []struct {

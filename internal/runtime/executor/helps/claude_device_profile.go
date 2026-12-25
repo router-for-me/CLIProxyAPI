@@ -360,7 +360,7 @@ func normalizeClaudeDeviceProfile(profile, baseline ClaudeDeviceProfile) ClaudeD
 				userAgent = ClaudeUserAgentWithEntrypoint(userAgent, profileUA.entrypoint)
 			}
 			if profileUA.agentSDKVersion != "" && baselineUA.agentSDKVersion == "" {
-				userAgent = strings.TrimSuffix(userAgent, ")") + ",agent-sdk/" + profileUA.agentSDKVersion + ")"
+				userAgent = strings.TrimSuffix(userAgent, ")") + ", agent-sdk/" + profileUA.agentSDKVersion + ")"
 			}
 			profile.UserAgent = userAgent
 		} else {
@@ -527,14 +527,13 @@ func resolveClaudeDeviceProfileLocal(ctx context.Context, auth *cliproxyauth.Aut
 		claudeDeviceProfileCacheMu.Lock()
 		entry, hasCached = claudeDeviceProfileCache[cacheKey]
 		cachedValid = hasCached && entry.expire.After(now) && entry.profile.UserAgent != ""
-		if cachedValid {
-			entry.profile = normalizeClaudeDeviceProfile(entry.profile, baseline)
-		}
+		// Compare with the profile as it was stored: at the version of a newer baseline
+		// it would never look older than the client that has updated with the baseline.
 		if cachedValid && !shouldUpgradeClaudeDeviceProfile(candidate, entry.profile) {
 			entry.expire = now.Add(claudeDeviceProfileTTL)
 			claudeDeviceProfileCache[cacheKey] = entry
 			claudeDeviceProfileCacheMu.Unlock()
-			return entry.profile
+			return normalizeClaudeDeviceProfile(entry.profile, baseline)
 		}
 
 		claudeDeviceProfileCache[cacheKey] = claudeDeviceProfileCacheEntry{
@@ -549,11 +548,10 @@ func resolveClaudeDeviceProfileLocal(ctx context.Context, auth *cliproxyauth.Aut
 		claudeDeviceProfileCacheMu.Lock()
 		entry = claudeDeviceProfileCache[cacheKey]
 		if entry.expire.After(now) && entry.profile.UserAgent != "" {
-			entry.profile = normalizeClaudeDeviceProfile(entry.profile, baseline)
 			entry.expire = now.Add(claudeDeviceProfileTTL)
 			claudeDeviceProfileCache[cacheKey] = entry
 			claudeDeviceProfileCacheMu.Unlock()
-			return entry.profile
+			return normalizeClaudeDeviceProfile(entry.profile, baseline)
 		}
 		claudeDeviceProfileCacheMu.Unlock()
 	}
@@ -579,7 +577,7 @@ func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProf
 		ClaudeDeviceProfileBeforeCandidateStore(candidate)
 	}
 
-	cached, found, errRead := readClaudeDeviceProfileValueFromHome(ctx, client, valueKey, baseline)
+	cached, found, errRead := readClaudeDeviceProfileValueFromHome(ctx, client, valueKey)
 	if errRead != nil {
 		return ClaudeDeviceProfile{}, errRead
 	}
@@ -587,11 +585,11 @@ func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProf
 		if _, errExpire := client.KVExpire(ctx, valueKey, claudeDeviceProfileTTL); errExpire != nil {
 			return ClaudeDeviceProfile{}, errExpire
 		}
-		return cached, nil
+		return normalizeClaudeDeviceProfile(cached, baseline), nil
 	}
 	if !gotLock {
 		if found {
-			return cached, nil
+			return normalizeClaudeDeviceProfile(cached, baseline), nil
 		}
 		return ClaudeDeviceProfile{}, fmt.Errorf("home kv device profile lock not acquired and profile missing")
 	}
@@ -603,7 +601,7 @@ func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProf
 }
 
 func readClaudeDeviceProfileFromHome(ctx context.Context, client claudeDeviceProfileKVClient, key string, baseline ClaudeDeviceProfile) (ClaudeDeviceProfile, error) {
-	profile, found, errRead := readClaudeDeviceProfileValueFromHome(ctx, client, key, baseline)
+	profile, found, errRead := readClaudeDeviceProfileValueFromHome(ctx, client, key)
 	if errRead != nil {
 		return ClaudeDeviceProfile{}, errRead
 	}
@@ -613,10 +611,10 @@ func readClaudeDeviceProfileFromHome(ctx context.Context, client claudeDevicePro
 	if _, errExpire := client.KVExpire(ctx, key, claudeDeviceProfileTTL); errExpire != nil {
 		return ClaudeDeviceProfile{}, errExpire
 	}
-	return profile, nil
+	return normalizeClaudeDeviceProfile(profile, baseline), nil
 }
 
-func readClaudeDeviceProfileValueFromHome(ctx context.Context, client claudeDeviceProfileKVClient, key string, baseline ClaudeDeviceProfile) (ClaudeDeviceProfile, bool, error) {
+func readClaudeDeviceProfileValueFromHome(ctx context.Context, client claudeDeviceProfileKVClient, key string) (ClaudeDeviceProfile, bool, error) {
 	raw, found, errGet := client.KVGet(ctx, key)
 	if errGet != nil || !found {
 		return ClaudeDeviceProfile{}, false, errGet
@@ -629,7 +627,7 @@ func readClaudeDeviceProfileValueFromHome(ctx context.Context, client claudeDevi
 	if strings.TrimSpace(profile.UserAgent) == "" {
 		return ClaudeDeviceProfile{}, false, nil
 	}
-	return normalizeClaudeDeviceProfile(profile, baseline), true, nil
+	return profile, true, nil
 }
 
 func writeClaudeDeviceProfileToHome(ctx context.Context, client claudeDeviceProfileKVClient, key string, profile ClaudeDeviceProfile) error {

@@ -211,7 +211,7 @@ const (
 // It offers the hybrid post-quantum group X25519MLKEM768 first, sends key
 // shares for both X25519MLKEM768 and X25519, and prepends ML-DSA-65/87/44 to
 // signature_algorithms. Keep this spec in sync with a fresh native capture
-// whenever the advertised Claude Code version changes.
+// whenever claudeCodeFallbackVersion, the measured baseline, changes.
 func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		CipherSuites: []uint16{
