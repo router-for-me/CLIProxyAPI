@@ -897,6 +897,10 @@ func getAvailableAuths(auths []*Auth, provider, model string, now time.Time) ([]
 
 type prevalidatedAuthCandidatesKey struct{}
 
+// newBindingAuthFilterKey carries a func([]*Auth) []*Auth that narrows the candidates for a
+// new or replaced session binding without affecting sessions that keep their binding.
+type newBindingAuthFilterKey struct{}
+
 func getSelectorAvailableAuths(ctx context.Context, auths []*Auth, provider, model string, now time.Time) ([]*Auth, error) {
 	return getSelectorAvailableAuthsWithPriorityMode(ctx, auths, provider, model, now, false)
 }
@@ -2837,6 +2841,12 @@ func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
 	if ctx != nil {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return nil, false, nil, errCtx
+		}
+	}
+	if ctx != nil {
+		if filter, ok := ctx.Value(newBindingAuthFilterKey{}).(func([]*Auth) []*Auth); ok && filter != nil {
+			available = filter(available)
+			fallbackAuths = filter(fallbackAuths)
 		}
 	}
 	advised, calledAdvisor, reportOutcome, errAdvise := s.adviseBindingCandidate(ctx, opts, available)
