@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -39,14 +40,39 @@ type claudeModelRefresher struct {
 
 // claudeLoginModels is what one login's model list said last.
 type claudeLoginModels struct {
-	organization string
+	// request is the latest one. answered tells that it brought a list.
+	request  claudeModelsRequest
+	answered bool
 	// list outlives failed refreshes and is revalidated by the next one.
 	list *sdkAuth.ClaudeCodeModelList
-	// added holds the usable rows when publish last looked at them.
-	added []sdkAuth.ClaudeCodeModel
-	dueAt time.Time
+	// registered holds the listed models that the login's latest registration got.
+	registered []sdkAuth.ClaudeCodeModel
+	dueAt      time.Time
 	// cancel ends the open request. It is nil while there is none.
 	cancel context.CancelFunc
+}
+
+// claudeModelsRequest is what the answer to a list request may depend on.
+type claudeModelsRequest struct {
+	organization, token, proxyURL string
+}
+
+func claudeModelsRequestFor(cfg *config.Config, auth *coreauth.Auth) claudeModelsRequest {
+	proxyURL := strings.TrimSpace(auth.ProxyURL)
+	if proxyURL == "" {
+		proxyURL = strings.TrimSpace(cfg.ProxyURL)
+	}
+	return claudeModelsRequest{
+		organization: sdkAuth.ClaudeOrganizationUUID(auth),
+		token:        claudeauth.ReadMetadataString(&auth.Metadata, "access_token"),
+		proxyURL:     proxyURL,
+	}
+}
+
+// sameLogin reports whether next asks for the login that q asked for. An organization
+// that only became known does not make it another login.
+func (q claudeModelsRequest) sameLogin(next claudeModelsRequest) bool {
+	return q.organization == "" || q.organization == next.organization
 }
 
 // abort ends the open request, if there is one, and makes the login due again.
@@ -113,6 +139,7 @@ func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) f
 	}
 
 	// Clean up first: the loop below ends at the first login that is due.
+	var dropped []string
 	r.mu.Lock()
 	for id, login := range r.logins {
 		canAsk, present := usable[id]
@@ -121,9 +148,14 @@ func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) f
 		}
 		if !present {
 			delete(r.logins, id)
+			dropped = append(dropped, id)
 		}
 	}
 	r.mu.Unlock()
+	for _, id := range dropped {
+		// Withdraws the listed models if the login still exists or was added again.
+		r.register(ctx, id)
+	}
 
 	for _, auth := range askable {
 		if refresh := r.beginRefresh(ctx, auth, now); refresh != nil {
@@ -134,29 +166,33 @@ func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) f
 	return nil
 }
 
-// beginRefresh returns nil while the login's list is still fresh. A request that is
-// still open when the login is due again is replaced, so a stalled connection cannot
-// keep a list from refreshing and the request needs no timeout.
+// beginRefresh returns nil while the login need not be asked. A request that is still
+// open when the login is due again is replaced, so a stalled connection cannot keep a
+// list from refreshing and the request needs no timeout.
 func (r *claudeModelRefresher) beginRefresh(ctx context.Context, auth *coreauth.Auth, now time.Time) func() {
-	organization := sdkAuth.ClaudeOrganizationUUID(auth)
+	request := claudeModelsRequestFor(r.service.currentConfig(), auth)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	login := r.logins[auth.ID]
-	if login != nil && login.organization == organization && now.Before(login.dueAt) {
-		return nil
-	}
-	if login != nil {
-		login.abort()
-	}
-	if login == nil || login.organization != organization {
-		next := &claudeLoginModels{organization: organization}
-		if login != nil {
-			// Still registered for this login, so publish has to withdraw them.
-			next.added = login.added
-		}
-		login = next
+	if login == nil {
+		login = &claudeLoginModels{}
 		r.logins[auth.ID] = login
 	}
+	sameLogin := login.request.sameLogin(request)
+	// The list of an organization stays good whatever token and proxy it came through.
+	// A refused or open request only tells about its own, and without an organization
+	// another token may belong to another login.
+	unchanged := login.request == request || login.answered && request.organization != ""
+	if sameLogin && unchanged && now.Before(login.dueAt) {
+		login.request = request
+		return nil
+	}
+	login.abort()
+	if !sameLogin {
+		// publish withdraws the models of the previous organization.
+		login.list = nil
+	}
+	login.request, login.answered = request, false
 	requestCtx, cancel := context.WithCancel(ctx)
 	login.cancel = cancel
 	login.dueAt = now.Add(claudeModelsRefreshInterval + rand.N(claudeModelsRefreshInterval/10))
@@ -181,7 +217,7 @@ func (r *claudeModelRefresher) refresh(ctx context.Context, auth *coreauth.Auth,
 	}
 	login.cancel = nil
 	if errFetch == nil {
-		login.list = list
+		login.list, login.answered = list, true
 	} else if !rejected {
 		login.dueAt = startedAt.Add(claudeModelsRetryDelay)
 	}
@@ -202,9 +238,9 @@ func (r *claudeModelRefresher) refresh(ctx context.Context, auth *coreauth.Auth,
 	r.publish(ctx, auth.ID)
 }
 
-// publish registers a login's models again if the usable ones are not those it last
-// saw: the list changed, the proxy advertises another Claude Code version, or the
-// login moved to another organization.
+// publish registers a login again if the listed models it can use are not those of its
+// latest registration: the list changed, the proxy advertises another Claude Code
+// version, or the login moved to another organization.
 func (r *claudeModelRefresher) publish(ctx context.Context, id string) {
 	r.mu.Lock()
 	login := r.logins[id]
@@ -213,8 +249,8 @@ func (r *claudeModelRefresher) publish(ctx context.Context, id string) {
 		return
 	}
 	added := addedClaudeModels(r.service.currentConfig(), login.list)
-	changed := !reflect.DeepEqual(login.added, added)
-	login.added = added
+	changed := !reflect.DeepEqual(login.registered, added)
+	login.registered = added
 	r.mu.Unlock()
 	if !changed {
 		return
@@ -224,8 +260,12 @@ func (r *claudeModelRefresher) publish(ctx context.Context, id string) {
 		ids = append(ids, model.ID)
 	}
 	log.WithField("auth_id", id).Infof("models Claude Code lists beyond the catalog: %v", ids)
-	if current, found := r.service.coreManager.GetByID(id); found {
-		r.service.refreshModelRegistrationForAuthWithContext(ctx, current, nil)
+	r.register(ctx, id)
+}
+
+func (r *claudeModelRefresher) register(ctx context.Context, id string) {
+	if auth, found := r.service.coreManager.GetByID(id); found {
+		r.service.refreshModelRegistrationForAuthWithContext(ctx, auth, nil)
 	}
 }
 
@@ -258,15 +298,18 @@ func (s *Service) claudeCodeModels(cfg *config.Config, auth *coreauth.Auth) []*M
 	if r == nil || !cfg.Claude.FetchModelListEnabled() || !sdkAuth.IsClaudeCodeLogin(auth) {
 		return nil
 	}
-	var list *sdkAuth.ClaudeCodeModelList
 	r.mu.Lock()
-	if login := r.logins[auth.ID]; login != nil {
-		list = login.list
+	defer r.mu.Unlock()
+	login := r.logins[auth.ID]
+	if login == nil {
+		return nil
 	}
-	r.mu.Unlock()
-	added := addedClaudeModels(cfg, list)
-	models := make([]*ModelInfo, 0, len(added))
-	for _, model := range added {
+	login.registered = nil
+	if login.request.sameLogin(claudeModelsRequestFor(cfg, auth)) {
+		login.registered = addedClaudeModels(cfg, login.list)
+	}
+	models := make([]*ModelInfo, 0, len(login.registered))
+	for _, model := range login.registered {
 		models = append(models, claudeCodeModelInfo(model))
 	}
 	return models
@@ -295,6 +338,10 @@ func claudeCodeModelInfo(model sdkAuth.ClaudeCodeModel) *ModelInfo {
 		// The list leaves out rejects_disabled_thinking for some models that do
 		// reject it, so do not claim that thinking can be turned off.
 		info.Thinking = &registry.ThinkingSupport{DynamicAllowed: true, Levels: slices.Clone(model.Runtime.EffortLevels)}
+	} else {
+		// The model may still think, so pass the caller's settings on unchecked
+		// instead of removing them.
+		info.UserDefined = true
 	}
 	return info
 }

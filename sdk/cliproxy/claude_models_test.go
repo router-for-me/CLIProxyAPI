@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -66,6 +69,18 @@ func (f *claudeModelsFixture) refresh(after time.Duration) int {
 		count++
 	}
 	return count
+}
+
+// update changes a login and registers it again, like the service does.
+func (f *claudeModelsFixture) update(id string, edit func(auth *coreauth.Auth)) {
+	f.t.Helper()
+	auth, _ := f.service.coreManager.GetByID(id)
+	edit(auth)
+	updated, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(f.t.Context()), auth)
+	if errUpdate != nil {
+		f.t.Fatal(errUpdate)
+	}
+	f.service.registerModelsForAuth(f.t.Context(), updated)
 }
 
 // open sends the request due after the given delay and leaves it open. finish lets it
@@ -272,10 +287,9 @@ func TestClaudeModelRefreshFollowsOrganization(t *testing.T) {
 			f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-1"`, Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
 			f.refresh(0)
 
-			moved, _ := f.service.coreManager.GetByID(id)
-			moved.Metadata["organization_uuid"] = "org-2"
-			if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), moved); errUpdate != nil {
-				t.Fatal(errUpdate)
+			f.update(id, func(auth *coreauth.Auth) { auth.Metadata["organization_uuid"] = "org-2" })
+			if got := f.added(id); len(got) != 0 {
+				t.Fatalf("the moved login was registered with models of the previous organization: %v", got)
 			}
 			f.list, f.err = &sdkAuth.ClaudeCodeModelList{ETag: `"org-2"`}, errSecond
 			if got := f.refresh(time.Minute); got != 1 {
@@ -288,6 +302,122 @@ func TestClaudeModelRefreshFollowsOrganization(t *testing.T) {
 				t.Fatalf("models of the previous organization remain: %v", got)
 			}
 		})
+	}
+}
+
+// A refusal says nothing about another token or proxy. A list stays good with either.
+func TestClaudeModelRefreshAsksAgainAfterCredentialChange(t *testing.T) {
+	for name, change := range map[string]func(auth *coreauth.Auth){
+		"token": func(auth *coreauth.Auth) { auth.Metadata["access_token"] = "sk-ant-oat01-renewed" },
+		"proxy": func(auth *coreauth.Auth) { auth.ProxyURL = "http://127.0.0.1:1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := "claude-models-changed-" + name
+			f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+			f.err = sdkAuth.ClaudeCodeModelListStatusError(http.StatusUnauthorized)
+			f.refresh(0)
+			if got := f.refresh(time.Minute); got != 0 {
+				t.Fatalf("requests after a refusal = %d, want 0", got)
+			}
+
+			f.update(id, change)
+			f.list, f.err = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}, nil
+			if got := f.refresh(time.Minute); got != 1 {
+				t.Fatalf("requests after the change = %d, want 1", got)
+			}
+			f.update(id, func(auth *coreauth.Auth) {
+				auth.Metadata["access_token"], auth.ProxyURL = "sk-ant-oat01-again", "http://127.0.0.1:2"
+			})
+			if got := f.refresh(time.Minute); got != 0 {
+				t.Fatalf("requests although there is a list = %d, want 0", got)
+			}
+			if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+				t.Fatalf("added models = %v, want claude-opus-9", got)
+			}
+		})
+	}
+}
+
+func TestClaudeModelRefreshWithoutOrganization(t *testing.T) {
+	const id = "claude-models-no-organization"
+	login := claudeModelsLogin(id)
+	delete(login.Metadata, "organization_uuid")
+	f := newClaudeModelsFixture(t, login)
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+
+	// Another token may belong to another login.
+	f.update(id, func(auth *coreauth.Auth) { auth.Metadata["access_token"] = "sk-ant-oat01-other" })
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-other-9", nil)}}
+	if got := f.refresh(time.Minute); got != 1 {
+		t.Fatalf("requests with another token = %d, want 1", got)
+	}
+
+	// The first message or token renewal often tells the organization. The list stays.
+	f.update(id, func(auth *coreauth.Auth) { auth.Metadata["organization_uuid"] = "org-1" })
+	f.err = sdkAuth.ClaudeCodeModelListStatusError(http.StatusForbidden)
+	if got := f.refresh(time.Minute); got != 0 {
+		t.Fatalf("requests after the organization became known = %d, want 0", got)
+	}
+	if got := f.added(id); !slices.Equal(got, []string{"claude-other-9"}) {
+		t.Fatalf("added models = %v, want claude-other-9", got)
+	}
+
+	f.update(id, func(auth *coreauth.Auth) { auth.Metadata["organization_uuid"] = "org-2" })
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models of org-1 remain in org-2: %v", got)
+	}
+}
+
+// Reloads and login updates register a login without the refresher, which must still
+// notice when the next list lacks what they registered.
+func TestClaudeModelRefreshWithdrawsModelsRegisteredElsewhere(t *testing.T) {
+	const id = "claude-models-registered-elsewhere"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{
+		claudeModelRow("claude-future-9", func(m *sdkAuth.ClaudeCodeModel) { m.MinClaudeCodeVersion = "2.1.99999" }),
+	}}
+	f.refresh(0)
+	t.Cleanup(helps.SetClaudeCodeVersionForTest("2.1.99999"))
+	f.update(id, func(*coreauth.Auth) {})
+	if got := f.added(id); !slices.Equal(got, []string{"claude-future-9"}) {
+		t.Fatalf("added models at the newer version = %v, want claude-future-9", got)
+	}
+
+	f.list = &sdkAuth.ClaudeCodeModelList{}
+	f.refresh(4 * time.Hour)
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models still added after their withdrawal: %v", got)
+	}
+}
+
+// The refresher itself withdraws the models of a login it no longer follows, even if
+// nothing else registers the login again.
+func TestClaudeModelRefreshWithdrawsModelsOfDroppedLogin(t *testing.T) {
+	const id = "claude-models-dropped"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+	f.service.commitConfigUpdate(&config.Config{Claude: internalconfig.ClaudeConfig{FetchModelList: new(false)}})
+	f.refresh(time.Minute)
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models still added: %v", got)
+	}
+}
+
+func TestClaudeCodeModelWithoutEffortLevelsKeepsThinking(t *testing.T) {
+	f := newClaudeModelsFixture(t, claudeModelsLogin("claude-models-thinking"))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{
+		claudeModelRow("claude-haiku-9", func(m *sdkAuth.ClaudeCodeModel) { m.Runtime.EffortLevels = nil }),
+	}}
+	f.refresh(0)
+	body := []byte(`{"model":"claude-haiku-9","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":4096},"messages":[]}`)
+	out, errThinking := thinking.ApplyThinking(body, "claude-haiku-9", "claude", "claude", "claude")
+	if errThinking != nil {
+		t.Fatal(errThinking)
+	}
+	if got := ojson.GetBytes(out, "thinking.budget_tokens").Int(); got != 4096 {
+		t.Fatalf("budget_tokens = %d, want the caller's 4096: %s", got, out)
 	}
 }
 
@@ -340,13 +470,7 @@ func TestClaudeModelRefreshAbortsForUnusableLogin(t *testing.T) {
 			id := "claude-models-unusable-" + name
 			f := newClaudeModelsFixture(t, claudeModelsLogin(id))
 			f.list = &sdkAuth.ClaudeCodeModelList{}
-			update := func(usable bool) {
-				auth, _ := f.service.coreManager.GetByID(id)
-				setUsable(auth, usable)
-				if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), auth); errUpdate != nil {
-					t.Fatal(errUpdate)
-				}
-			}
+			update := func(usable bool) { f.update(id, func(auth *coreauth.Auth) { setUsable(auth, usable) }) }
 
 			request, finish := f.open(0)
 			update(false)
