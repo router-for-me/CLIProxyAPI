@@ -38,6 +38,7 @@ const attemptMaxIdleTime = 2 * time.Hour
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
 	cfg                     *config.Config
+	savedCfg                *config.Config // cfg as last loaded or saved; restores cfg after a refused save
 	configFilePath          string
 	mu                      sync.Mutex
 	authStatusMu            sync.Mutex
@@ -78,7 +79,6 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 	envSecret = strings.TrimSpace(envSecret)
 
 	h := &Handler{
-		cfg:                 cfg.CloneForRuntime(),
 		configFilePath:      configFilePath,
 		failedAttempts:      make(map[string]*attemptInfo),
 		authManager:         manager,
@@ -86,6 +86,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 		allowRemoteOverride: envSecret != "",
 		envSecret:           envSecret,
 	}
+	h.setConfigLocked(cfg.CloneForRuntime())
 	h.startAttemptCleanup()
 	return h
 }
@@ -143,7 +144,7 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 	if h.cfg != nil {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
-	h.cfg = cloned
+	h.setConfigLocked(cloned)
 	nextSecretHash := ""
 	if cloned != nil {
 		nextSecretHash = cloned.RemoteManagement.SecretKey
@@ -259,10 +260,32 @@ func (h *Handler) reloadSnapshotConfigLocked() configReloadSnapshot {
 	}
 }
 
+// setConfigLocked makes cfg the live config and records a copy as the state last
+// loaded or saved. Callers must hold h.mu, or be constructing the handler.
+func (h *Handler) setConfigLocked(cfg *config.Config) {
+	h.cfg = cfg
+	h.savedCfg = cfg.CloneForRuntime()
+}
+
+// saveConfigLocked writes h.cfg to disk. A refused save also restores h.cfg from the
+// last loaded or saved state, or every later save would try to write the refused change
+// and fail with it. Callers must hold h.mu.
+func (h *Handler) saveConfigLocked(c *gin.Context) error {
+	errSave := config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey))
+	if errSave != nil {
+		if h.savedCfg != nil {
+			h.cfg = h.savedCfg.CloneForRuntime()
+		}
+		return errSave
+	}
+	h.savedCfg = h.cfg.CloneForRuntime()
+	return nil
+}
+
 // saveConfigAndSnapshotLocked saves h.cfg and returns a full runtime config snapshot.
 // Callers must hold h.mu.
 func (h *Handler) saveConfigAndSnapshotLocked(c *gin.Context) (configReloadSnapshot, bool) {
-	if errSave := config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey)); errSave != nil {
+	if errSave := h.saveConfigLocked(c); errSave != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to save config: %v", errSave)})
 		return configReloadSnapshot{}, false
 	}
@@ -506,8 +529,7 @@ func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP s
 // persistLocked saves the current in-memory config to disk.
 // It expects the caller to hold h.mu.
 func (h *Handler) persistLocked(c *gin.Context) bool {
-	// Preserve comments when writing
-	if err := config.SaveConfigPreserveComments(h.configFilePath, h.cfg, c.GetBool(ConfigV8ContextKey)); err != nil {
+	if err := h.saveConfigLocked(c); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to save config: %v", err)})
 		return false
 	}

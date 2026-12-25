@@ -274,7 +274,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
 	next.SourceHash = saved.SourceHash()
-	h.cfg = next
+	h.setConfigLocked(next)
 	if prevSecretHash != next.RemoteManagement.SecretKey {
 		h.authCache.invalidate()
 	}
