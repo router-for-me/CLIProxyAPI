@@ -1969,7 +1969,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		} else if !neverBound || pluginOwnsPick {
 			if probeAuthID != "" {
 				if current, ok := m.GetByID(probeAuthID); ok && current != nil && !current.HasValidAccessToken(time.Now()) {
-					if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), probeAuthID, authAccessToken(current)); errRefresh != nil && isRequestStopError(errRefresh) {
+					if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), probeAuthID, authAccessToken(current)); errRefresh != nil && (isRequestStopError(errRefresh) || isRequestScopedError(errRefresh)) {
 						return nil, nil, "", errRefresh
 					}
 				}
@@ -1997,7 +1997,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// FillFirst, weighted, and plugin selection need the recovered pool
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
-				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) || m.claudeBindingRestorerNeedsAllPriorities(pickOpts)
+				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) || m.claudeBindingRestorerNeedsAllPriorities(providers, routeModel, pickOpts)
 				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick, expiredBeforeIDs)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
@@ -2064,7 +2064,7 @@ func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(pickOpts cliproxyexecut
 	return primaryID != ""
 }
 
-func (m *Manager) claudeBindingRestorerNeedsAllPriorities(pickOpts cliproxyexecutor.Options) bool {
+func (m *Manager) claudeBindingRestorerNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
 	if m == nil || isCountTokensOperationMetadata(pickOpts.Metadata) {
 		return false
 	}
@@ -2080,6 +2080,11 @@ func (m *Manager) claudeBindingRestorerNeedsAllPriorities(pickOpts cliproxyexecu
 	}
 	primaryID, _ := extractExplicitSessionIDs(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
 	if primaryID == "" {
+		return false
+	}
+	// A warm cache hit returns before restore lookup, so restoration cannot
+	// consult a recovered lower-priority credential for this request.
+	if _, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts); bound {
 		return false
 	}
 	// Native restore lookup only runs while host uptime is still inside the
@@ -2131,7 +2136,7 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	// available, and only while the post-restart restore window is open. A
 	// returning explicit session therefore needs every priority tier recovered
 	// before selection, including a lower-priority saved account.
-	if m.claudeBindingRestorerNeedsAllPriorities(pickOpts) {
+	if m.claudeBindingRestorerNeedsAllPriorities(providers, routeModel, pickOpts) {
 		return true
 	}
 	boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
@@ -2371,7 +2376,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 				return auth, executor, provider, picked, true, errPick
 			}
 			recoveryPicked = true
-		} else if isRequestStopError(errRefresh) {
+		} else if isRequestStopError(errRefresh) || isRequestScopedError(errRefresh) {
 			return nil, nil, "", false, poolChanged, errRefresh
 		}
 	}
@@ -2622,7 +2627,7 @@ func (m *Manager) refreshBoundExpiredClaudeAuthForRequest(ctx context.Context, p
 		return false, nil
 	}
 	if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), boundID, authAccessToken(current)); errRefresh != nil {
-		if isRequestStopError(errRefresh) {
+		if isRequestStopError(errRefresh) || isRequestScopedError(errRefresh) {
 			return false, errRefresh
 		}
 		return false, nil

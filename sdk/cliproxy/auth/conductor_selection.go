@@ -1665,9 +1665,16 @@ func simulateClaudePostRefreshAuth(auth *Auth, routeModel string, now time.Time)
 	clone.RejectedAccessToken = ""
 	clone.RejectedSIWCAccessToken = ""
 	clone.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339)
-	clone.Status = StatusActive
-	clone.Unavailable = false
-	clone.StatusMessage = ""
+	// Match refresh reconciliation: an independent cooldown keeps the live
+	// error status, so a scheduler that only accepts StatusActive still sees
+	// the credential the post-refresh pick would actually offer.
+	hasActiveCooldown := (clone.Unavailable && clone.NextRetryAfter.After(now)) || clone.credentialRetryAfter.After(now) || effectiveAuthForceUntil(clone).After(now)
+	hasActiveCredentialQuota := clone.Quota.Exceeded && clone.Quota.Reason == "credential_quota" && clone.Quota.NextRecoverAt.After(now)
+	if !hasActiveCooldown && !hasActiveCredentialQuota {
+		clone.Status = StatusActive
+		clone.Unavailable = false
+		clone.StatusMessage = ""
+	}
 	return clone
 }
 
