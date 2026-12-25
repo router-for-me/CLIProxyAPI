@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 const catalogMissBody = `{"error":{"code":"model_not_found","type":"invalid_request_error","param":"model","message":"unknown provider for model upstream/model"}}`
@@ -78,6 +80,30 @@ func TestCatalogMissSurvivesAliasMerge(t *testing.T) {
 		if got := a.ModelStates[r.Model].NextRetryAfter.Sub(now); got != 2*time.Minute {
 			t.Fatalf("incoming=%t: cooldown after merge = %v, want 2m", incoming, got)
 		}
+	}
+}
+
+func TestCatalogMissSurvivesExpiryReconciliation(t *testing.T) {
+	const id, model = "catalog-expiry-client", "catalog-expiry-model"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+	manager := NewManager(nil, nil, nil)
+	a := &Auth{ID: id, Provider: "codex", Status: StatusActive}
+	r := Result{AuthID: id, Model: model, Error: resultErrorFromError(&statusBearingError{status: http.StatusBadRequest, msg: catalogMissBody})}
+	ApplyCredentialResult(a, r, time.Now().Add(-2*time.Minute), CredentialResultPolicy{})
+	if _, err := manager.Register(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	manager.ReconcileRegistryModelStates(t.Context(), id)
+	current, ok := manager.GetByID(id)
+	if !ok || current.ModelStates[model] == nil || !modelStateIsClean(current.ModelStates[model]) {
+		t.Fatal("expected expired state to be cleared for a supported model")
+	}
+	now := time.Now()
+	ApplyCredentialResult(current, r, now, CredentialResultPolicy{})
+	if got := current.ModelStates[model].NextRetryAfter.Sub(now); got != 2*time.Minute {
+		t.Fatalf("after expiry reconciliation: cooldown %v, want 2m", got)
 	}
 }
 
