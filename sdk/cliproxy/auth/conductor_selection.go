@@ -1482,6 +1482,36 @@ func cloneAuthSlice(auths []*Auth) []*Auth {
 	return out
 }
 
+func schedulerAuthCandidateFromAuth(auth *Auth) pluginapi.SchedulerAuthCandidate {
+	if auth == nil {
+		return pluginapi.SchedulerAuthCandidate{}
+	}
+	candidates := schedulerAuthCandidates([]*Auth{auth})
+	if len(candidates) == 0 {
+		return pluginapi.SchedulerAuthCandidate{}
+	}
+	return candidates[0]
+}
+
+func schedulerAuthCandidateChanged(approved pluginapi.SchedulerAuthCandidate, live *Auth) bool {
+	if live == nil || approved.ID == "" {
+		return true
+	}
+	current := schedulerAuthCandidateFromAuth(live)
+	if current.ID != approved.ID || current.Provider != approved.Provider || current.Priority != approved.Priority || current.Status != approved.Status {
+		return true
+	}
+	if len(current.Attributes) != len(approved.Attributes) {
+		return true
+	}
+	for key, value := range approved.Attributes {
+		if current.Attributes[key] != value {
+			return true
+		}
+	}
+	return false
+}
+
 func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 	if len(auths) == 0 {
 		return nil

@@ -33,6 +33,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -1929,6 +1930,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
+		probeCandidate := pluginapi.SchedulerAuthCandidate{}
 		keepalivePayload := pickOpts.OriginalRequest
 		isAntigravityKeepalive := !isCountTokensOperationMetadata(pickOpts.Metadata) && mayRouteAntigravityKeepalive(providers) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload)
 		if m.hasPluginScheduler() && !isAntigravityKeepalive {
@@ -1942,6 +1944,15 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 					}
 					pluginOwnsPick = ownsPick
 					probeAuthID = selectedID
+					if probeAuthID != "" {
+						if current, ok := m.GetByID(probeAuthID); ok && current != nil {
+							checkModel := routeModel
+							if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
+								checkModel = resolved
+							}
+							probeCandidate = schedulerAuthCandidateFromAuth(simulateClaudePostRefreshAuth(current, checkModel, time.Now()))
+						}
+					}
 				}
 			} else if pluginTrace != nil && pluginTrace.consulted {
 				pluginOwnsPick = pluginTrace.handled
@@ -1973,7 +1984,8 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 						return nil, nil, "", errRefresh
 					}
 				}
-				if resolvedAuth, resolvedExecutor, resolvedProvider, ok := m.resolvedAvailableAuth(ctx, probeAuthID, routeModel, pickOpts); ok {
+				liveProbe, okLiveProbe := m.GetByID(probeAuthID)
+				if resolvedAuth, resolvedExecutor, resolvedProvider, ok := m.resolvedAvailableAuth(ctx, probeAuthID, routeModel, pickOpts); ok && okLiveProbe && !schedulerAuthCandidateChanged(probeCandidate, liveProbe) {
 					auth, executor, provider, errPick = resolvedAuth, resolvedExecutor, resolvedProvider, nil
 				} else {
 					skipPick := true
@@ -2322,13 +2334,20 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			continue
 		}
 		priority := authPriority(current)
-		if stopAfterPreferredTier && haveActivePriority && priority != activePriority && poolChanged {
-			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
-			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
-				return auth, executor, provider, picked, true, errPick
+		if stopAfterPreferredTier && haveActivePriority && priority != activePriority {
+			stillExpiredIDs := m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+			// Compare against the next tier about to be refreshed. A still-expired
+			// sibling in the preferred tier must not hide a concurrently renewed
+			// preferred credential from this boundary pick.
+			concurrentPreferred := m.claudeConcurrentRenewalMadeSelectableAbovePriority(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, stillExpiredIDs, priority)
+			if poolChanged || concurrentPreferred {
+				expiredBeforeIDs = stillExpiredIDs
+				if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
+					return auth, executor, provider, picked, true, errPick
+				}
+				recoveryPicked = true
+				poolChanged = false
 			}
-			recoveryPicked = true
-			poolChanged = false
 		}
 		activePriority = priority
 		haveActivePriority = true
@@ -2478,6 +2497,61 @@ func (m *Manager) claudeConcurrentRenewalMadePreferredSelectable(ctx context.Con
 			continue
 		}
 		if authPriority(auth) <= recoveryPriority {
+			continue
+		}
+		if _, skipped := tried[id]; skipped {
+			continue
+		}
+		if pinned != "" && auth.ID != pinned {
+			continue
+		}
+		if auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
+		if !eligibility.allows(auth, routeModel) {
+			continue
+		}
+		if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(auth) <= 0 {
+			continue
+		}
+		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		checkModel := routeModel
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+			checkModel = resolved
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, false)
+		if blocked {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (m *Manager) claudeConcurrentRenewalMadeSelectableAbovePriority(ctx context.Context, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, expiredBeforeIDs, stillExpiredIDs []string, nextPriority int) bool {
+	if m == nil || len(expiredBeforeIDs) == 0 {
+		return false
+	}
+	stillExpired := make(map[string]struct{}, len(stillExpiredIDs))
+	for _, id := range stillExpiredIDs {
+		stillExpired[id] = struct{}{}
+	}
+	now := time.Now()
+	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
+	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
+	registryRef := registry.GetGlobalRegistry()
+	selector := m.Selector()
+	for _, id := range expiredBeforeIDs {
+		if _, remainsExpired := stillExpired[id]; remainsExpired {
+			continue
+		}
+		auth, ok := m.GetByID(id)
+		if !ok || auth == nil || !auth.HasValidAccessToken(now) {
+			continue
+		}
+		if authPriority(auth) <= nextPriority {
 			continue
 		}
 		if _, skipped := tried[id]; skipped {
