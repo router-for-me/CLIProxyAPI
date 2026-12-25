@@ -1708,13 +1708,13 @@ func simulateClaudePostRefreshAuth(auth *Auth, routeModel string, now time.Time)
 	return clone
 }
 
-func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers []string, routeModel string, opts cliproxyexecutor.Options, tried map[string]struct{}) (bool, string, error) {
+func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers []string, routeModel string, opts cliproxyexecutor.Options, tried map[string]struct{}) (bool, string, pluginapi.SchedulerAuthCandidate, error) {
 	if m == nil || !m.hasPluginScheduler() {
-		return false, "", nil
+		return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
 	scheduler, schedulerAcross := m.snapshotPluginScheduler()
 	if !isPluginSchedulerActive(scheduler) {
-		return false, "", nil
+		return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
 	selector := m.Selector()
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -1766,11 +1766,11 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 	}
 	m.mu.RUnlock()
 	if len(candidates) == 0 {
-		return false, "", nil
+		return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
 	available, _, errAvailable := m.availableAuthsForSelector(ctx, selector, candidates, "mixed", routeModel, now, schedulerAcross, opts.Headers)
 	if errAvailable != nil || len(available) == 0 {
-		return false, "", nil
+		return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
 	opts.EnsureMetadata()
 	selectionID := uuid.NewString()
@@ -1790,10 +1790,10 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 	}
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
 	if errPick != nil {
-		return false, "", wrapPluginSchedulerCallError(errPick)
+		return false, "", pluginapi.SchedulerAuthCandidate{}, wrapPluginSchedulerCallError(errPick)
 	}
 	if !handled || !resp.Handled {
-		return false, "", nil
+		return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
 	if resp.Reject {
 		rejectCode := strings.TrimSpace(resp.RejectCode)
@@ -1804,7 +1804,7 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 		if rejectMessage == "" {
 			rejectMessage = "scheduler rejected candidate selection"
 		}
-		return false, "", wrapSchedulerRejectError(newSchedulerRejectionError(
+		return false, "", pluginapi.SchedulerAuthCandidate{}, wrapSchedulerRejectError(newSchedulerRejectionError(
 			rejectCode,
 			rejectMessage,
 			resp.RejectHTTPStatus,
@@ -1814,14 +1814,21 @@ func (m *Manager) pluginSchedulerWouldHandlePick(ctx context.Context, providers 
 	}
 	if selected := pickSchedulerAuthByID(available, resp.AuthID); selected != nil {
 		keepSelectionID = true
-		return true, selected.ID, nil
+		approved := pluginapi.SchedulerAuthCandidate{}
+		for _, candidate := range req.Candidates {
+			if candidate.ID == selected.ID {
+				approved = candidate
+				break
+			}
+		}
+		return true, selected.ID, approved, nil
 	}
 	if _, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin); okStrategy {
 		// Ownership is enough here. The real post-refresh pick applies ExcludeCandidates
 		// and the builtin strategy instead of reusing the first simulated candidate.
-		return true, "", nil
+		return true, "", pluginapi.SchedulerAuthCandidate{}, nil
 	}
-	return false, "", nil
+	return false, "", pluginapi.SchedulerAuthCandidate{}, nil
 }
 
 func (m *Manager) resolvedAvailableAuth(ctx context.Context, authID, routeModel string, opts cliproxyexecutor.Options) (*Auth, ProviderExecutor, string, bool) {

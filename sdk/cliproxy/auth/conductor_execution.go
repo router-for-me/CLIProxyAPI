@@ -1938,21 +1938,13 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				if pluginTrace != nil && pluginTrace.consulted {
 					pluginOwnsPick = pluginTrace.handled
 				} else {
-					ownsPick, selectedID, errProbe := m.pluginSchedulerWouldHandlePick(ctx, providers, routeModel, pickOpts, tried)
+					ownsPick, selectedID, approvedCandidate, errProbe := m.pluginSchedulerWouldHandlePick(ctx, providers, routeModel, pickOpts, tried)
 					if errProbe != nil {
 						return nil, nil, "", errProbe
 					}
 					pluginOwnsPick = ownsPick
 					probeAuthID = selectedID
-					if probeAuthID != "" {
-						if current, ok := m.GetByID(probeAuthID); ok && current != nil {
-							checkModel := routeModel
-							if resolved := strings.TrimSpace(m.selectionModelForAuth(current, routeModel)); resolved != "" {
-								checkModel = resolved
-							}
-							probeCandidate = schedulerAuthCandidateFromAuth(simulateClaudePostRefreshAuth(current, checkModel, time.Now()))
-						}
-					}
+					probeCandidate = approvedCandidate
 				}
 			} else if pluginTrace != nil && pluginTrace.consulted {
 				pluginOwnsPick = pluginTrace.handled
