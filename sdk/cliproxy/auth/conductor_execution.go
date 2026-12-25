@@ -1997,7 +1997,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// FillFirst, weighted, and plugin selection need the recovered pool
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
-				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts)
+				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) || m.claudeBindingRestorerNeedsAllPriorities(pickOpts)
 				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick, expiredBeforeIDs)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
@@ -2064,6 +2064,24 @@ func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(pickOpts cliproxyexecut
 	return primaryID != ""
 }
 
+func (m *Manager) claudeBindingRestorerNeedsAllPriorities(pickOpts cliproxyexecutor.Options) bool {
+	if m == nil || isCountTokensOperationMetadata(pickOpts.Metadata) {
+		return false
+	}
+	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" {
+		return false
+	}
+	if snapshotSessionBindingRestorer(m.snapshotPluginSchedulerRef()) == nil {
+		return false
+	}
+	affinity, ok := m.Selector().(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		return false
+	}
+	primaryID, _ := extractExplicitSessionIDs(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
+	return primaryID != ""
+}
+
 func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pluginOwnsPick bool) bool {
 	if m == nil {
 		return false
@@ -2096,6 +2114,12 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	// only the preferred tier can leave a lower-priority credential expired, so
 	// a new session with a single available candidate never consults the advisor.
 	if m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) {
+		return true
+	}
+	// Native restore lookup can only revive a saved credential that is already
+	// available. A returning explicit session therefore needs every priority
+	// tier recovered before selection, including a lower-priority saved account.
+	if m.claudeBindingRestorerNeedsAllPriorities(pickOpts) {
 		return true
 	}
 	boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
@@ -2291,16 +2315,18 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		}
 		activePriority = priority
 		haveActivePriority = true
+		alreadySeen := recoveryPicked && !slices.Contains(expiredBeforeIDs, id)
 		if current.HasValidAccessToken(time.Now()) {
+			// Before any recovery pick, an already-valid credential is a new
+			// pool change. After a completed recovery pick, only a credential
+			// that was still expired when that pick started is a later change.
+			// A renewal during Pick is not consumed here: the pick cloned
+			// candidates before the callback, so a later pick may still need it.
+			if alreadySeen {
+				continue
+			}
 			if skipPick {
-				// Before any recovery pick, an already-valid credential is a new
-				// pool change. After a completed recovery pick, only a credential
-				// that was still expired when that pick started is a later change.
-				// A renewal during PickAuth is not consumed here: the pick cloned
-				// candidates before the callback, so a later pick may still need it.
-				if !recoveryPicked || slices.Contains(expiredBeforeIDs, id) {
-					poolChanged = true
-				}
+				poolChanged = true
 				continue
 			}
 			poolChanged = true
@@ -2316,14 +2342,15 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if !okRefresh || refreshed == nil || !refreshed.HasValidAccessToken(time.Now()) {
 				continue
 			}
+			// A concurrent renewal can land after this loop cloned current and
+			// before the recovery pick. The refresh then succeeds without OAuth
+			// because the token was already replaced. Treat that as a pool change
+			// only when this credential was still expired in the pre-pick snapshot.
+			if alreadySeen {
+				continue
+			}
 			if skipPick {
-				// A concurrent renewal can land after this loop cloned current and
-				// before the recovery pick. The refresh then succeeds without OAuth
-				// because the token was already replaced. Mark the pool changed only
-				// when this credential was still expired in the pre-pick snapshot.
-				if !recoveryPicked || slices.Contains(expiredBeforeIDs, id) {
-					poolChanged = true
-				}
+				poolChanged = true
 				continue
 			}
 			poolChanged = true
