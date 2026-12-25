@@ -56,11 +56,13 @@ func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.
   return clipexec.Response{}, errors.New("count tokens not implemented")
 }
 
-// HttpRequest sends a raw HTTP request with the credentials injected
+// HttpRequest sends a raw HTTP request with the credentials injected, using the per‑auth transport if provided
 func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
   httpReq := req.WithContext(ctx)
   if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
-  return http.DefaultClient.Do(httpReq)
+  client := &http.Client{}
+  if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }
+  return client.Do(httpReq)
 }
 
 func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
@@ -69,7 +71,7 @@ func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, 
 }
 ```
 
-Register the executor with the core manager before starting the service:
+Register the executor with the core manager before starting the service (`sdkauth` is `sdk/auth`):
 
 ```go
 store := sdkauth.NewFileTokenStore()

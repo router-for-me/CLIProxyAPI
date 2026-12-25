@@ -152,7 +152,7 @@ svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath("config.yaml").Wi
 
 ## 关闭
 
-`Run` 内部会延迟调用 `Shutdown`，因此只需取消父上下文即可。若需手动停止：
+`Run` 内部会延迟调用 `Shutdown`，因此只需取消父上下文即可。若需手动停止（还需导入 `time`）：
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
