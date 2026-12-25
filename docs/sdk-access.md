@@ -1,16 +1,16 @@
 # @sdk/access SDK Reference
 
-The `github.com/router-for-me/CLIProxyAPI/v6/sdk/access` package centralizes inbound request authentication for the proxy. It offers a lightweight manager that chains credential providers, so servers can reuse the same access control logic inside or outside the CLI runtime.
+The `github.com/router-for-me/CLIProxyAPI/v8/sdk/access` package centralizes inbound request authentication for the proxy. It offers a lightweight manager that chains credential providers, so servers can reuse the same access control logic inside or outside the CLI runtime.
 
 ## Importing
 
 ```go
 import (
-    sdkaccess "github.com/router-for-me/CLIProxyAPI/v6/sdk/access"
+    sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
 ```
 
-Add the module with `go get github.com/router-for-me/CLIProxyAPI/v6/sdk/access`.
+Add the module with `go get github.com/router-for-me/CLIProxyAPI/v8/sdk/access`.
 
 ## Provider Registry
 
@@ -76,7 +76,7 @@ To consume a provider shipped in another Go module, import it for its registrati
 ```go
 import (
     _ "github.com/acme/xplatform/sdk/access/providers/partner" // registers partner-token
-    sdkaccess "github.com/router-for-me/CLIProxyAPI/v6/sdk/access"
+    sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
 ```
 
@@ -143,12 +143,11 @@ Register any custom providers (typically via blank imports) before calling `Buil
 
 ### Hot reloading
 
-When configuration changes, refresh any config-backed providers and then reset the manager's provider chain:
+The embedded service refreshes the built-in `config-api-key` provider and the manager's provider chain whenever the configuration changes. To swap one of your own providers at runtime, register the new instance and reset the chain:
 
 ```go
-// configaccess is github.com/router-for-me/CLIProxyAPI/v6/internal/access/config_access
-configaccess.Register(&newCfg.SDKConfig)
+sdkaccess.RegisterProvider("custom", &customProvider{})
 accessManager.SetProviders(sdkaccess.RegisteredProviders())
 ```
 
-This mirrors the behaviour in `internal/access.ApplyAccessProviders`, enabling runtime updates without restarting the process.
+This updates access control without restarting the process.
