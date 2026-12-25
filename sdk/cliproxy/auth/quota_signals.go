@@ -91,6 +91,21 @@ func applyCooldownFields(dst *QuotaState, cooldown QuotaState) {
 	dst.cooldownEvaluated = cooldown.Exceeded || cooldown.cooldownEvaluated
 }
 
+// copyCooldownFields copies scheduler cooldown fields from an existing
+// QuotaState verbatim without altering cooldownEvaluated or touching passive
+// observation fields (ObservedAt and Signals).
+func copyCooldownFields(dst *QuotaState, source QuotaState) {
+	if dst == nil {
+		return
+	}
+	dst.Exceeded = source.Exceeded
+	dst.Reason = source.Reason
+	dst.NextRecoverAt = source.NextRecoverAt
+	dst.BackoffLevel = source.BackoffLevel
+	dst.cooldownSignals = maps.Clone(source.cooldownSignals)
+	dst.cooldownEvaluated = source.cooldownEvaluated
+}
+
 func rejectedClaudeSignalsForCooldown(provider string, headers http.Header) map[string]string {
 	if !strings.EqualFold(strings.TrimSpace(provider), "claude") {
 		return nil
@@ -251,4 +266,80 @@ func mergeQuotaObservation(target, source QuotaState) QuotaState {
 	target.ObservedAt = source.ObservedAt
 	target.Signals = source.Clone().Signals
 	return target
+}
+
+var quotaObservationIdentityKeys = []string{
+	AttributeConfiguredAccountID,
+	"account_id",
+	"account_uuid",
+	"organization_uuid",
+	"org_id",
+	"team_id",
+	"user_id",
+	"user_name",
+	"sub",
+	"email",
+}
+
+func authQuotaIdentityField(auth *Auth, key string) string {
+	if auth == nil || key == "" {
+		return ""
+	}
+	if key == AttributeConfiguredAccountID {
+		return auth.ConfiguredAccountID()
+	}
+	if value := authMetadataString(auth, key); value != "" {
+		return value
+	}
+	return authAttribute(auth, key)
+}
+
+// sameQuotaObservationAccount reports whether existing and incoming still
+// belong to the same provider account so passive quota observations can be
+// carried across updates (including disable and re-enable transitions).
+func sameQuotaObservationAccount(existing, incoming *Auth) bool {
+	if existing == nil || incoming == nil {
+		return false
+	}
+	existingProvider := strings.ToLower(strings.TrimSpace(existing.Provider))
+	incomingProvider := strings.ToLower(strings.TrimSpace(incoming.Provider))
+	if existingProvider == "" || existingProvider != incomingProvider {
+		return false
+	}
+	if existing.AuthKind() != incoming.AuthKind() {
+		return false
+	}
+	if authQuotaIdentityField(existing, "base_url") != authQuotaIdentityField(incoming, "base_url") {
+		return false
+	}
+	secretsChanged := secretGrantChanged(existing, incoming) ||
+		authQuotaIdentityField(existing, "session_token") != authQuotaIdentityField(incoming, "session_token") ||
+		(existingProvider == "devin" && DevinSessionToken(existing) != DevinSessionToken(incoming))
+	matchedIdentity := false
+	for _, key := range quotaObservationIdentityKeys {
+		existingVal := authQuotaIdentityField(existing, key)
+		incomingVal := authQuotaIdentityField(incoming, key)
+		if existingVal == "" && incomingVal == "" {
+			continue
+		}
+		if existingVal != "" && incomingVal != "" {
+			equal := existingVal == incomingVal
+			if key == "email" {
+				equal = strings.EqualFold(existingVal, incomingVal)
+			}
+			if !equal {
+				return false
+			}
+			matchedIdentity = true
+			continue
+		}
+		if secretsChanged {
+			return false
+		}
+	}
+	if !secretsChanged || matchedIdentity {
+		return true
+	}
+	existingRT := authRefreshToken(existing)
+	return existingRT != "" && existingRT == authRefreshToken(incoming)
 }
