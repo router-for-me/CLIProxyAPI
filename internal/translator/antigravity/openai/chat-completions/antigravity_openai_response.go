@@ -23,20 +23,21 @@ import (
 
 // convertCliResponseToOpenAIChatParams holds parameters for response conversion.
 type convertCliResponseToOpenAIChatParams struct {
-	UnixTimestamp        int64
-	FunctionIndex        int
-	ImageIndex           int
-	SawResponse          bool   // Tracks whether any upstream response chunk was seen
-	SawToolCall          bool   // Tracks if any tool call was seen in the entire stream
-	SawFinishReason      bool   // Tracks whether finish_reason has been emitted
-	UpstreamFinishReason string // Caches the upstream finish reason for final chunk
-	ModelVersion         string
-	ResponseID           string
-	PendingUsageMetadata []byte
-	SanitizedNameMap     map[string]string
-	ActiveToolCall       *antigravityOpenAIToolCall
-	ToolCallsByID        map[string]*antigravityOpenAIToolCall
-	ToolCalls            []*antigravityOpenAIToolCall
+	UnixTimestamp            int64
+	FunctionIndex            int
+	ImageIndex               int
+	SawResponse              bool   // Tracks whether any upstream response chunk was seen
+	SawToolCall              bool   // Tracks if any tool call was seen in the entire stream
+	SawFinishReason          bool   // Tracks whether finish_reason has been emitted
+	UpstreamFinishReason     string // Caches the upstream finish reason for final chunk
+	ModelVersion             string
+	ResponseID               string
+	PendingUsageMetadata     []byte
+	SanitizedNameMap         map[string]string
+	SanitizedNameMapResolved bool // Tracks resolution even when SanitizedNameMap is nil (no tool renamed)
+	ActiveToolCall           *antigravityOpenAIToolCall
+	ToolCallsByID            map[string]*antigravityOpenAIToolCall
+	ToolCalls                []*antigravityOpenAIToolCall
 }
 
 type antigravityOpenAIToolCall struct {
@@ -76,8 +77,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		}
 		*param = params
 	}
-	if params.SanitizedNameMap == nil {
-		params.SanitizedNameMap = util.DisambiguatedToolNameMap(originalRequestRawJSON)
+	if !params.SanitizedNameMapResolved {
+		if params.SanitizedNameMap == nil {
+			params.SanitizedNameMap = util.DisambiguatedToolNameMap(originalRequestRawJSON)
+		}
+		params.SanitizedNameMapResolved = true
 	}
 
 	if bytes.Equal(rawJSON, []byte("[DONE]")) {
