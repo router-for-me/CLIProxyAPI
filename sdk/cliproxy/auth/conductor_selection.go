@@ -1221,8 +1221,8 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	}
 
 	// A session that must never move keeps its credential even while it draws extra usage, so
-	// the selector gets every credential and avoids extra usage only for new bindings (see
-	// withNewBindingClaudeOverageFilter).
+	// the selector gets every credential and avoids extra usage only for picks that no binding
+	// decides (see withUnboundClaudeOverageFilter).
 	selectorAuths = allAuths
 	if !sessionAffinity || !affinity.rebindNeverForModel(routeModel) {
 		selectorAuths = authsWithoutClaudeOverage(allAuths, func(candidate *Auth) string {
@@ -1235,15 +1235,15 @@ func (m *Manager) availableAuthsForSelector(ctx context.Context, selector Select
 	return priorityAuths, selectorAuths, nil
 }
 
-// withNewBindingClaudeOverageFilter lets a rebind-never session affinity selector leave out
-// credentials drawing Claude extra usage when it binds a new session, while sessions already
-// bound keep their credential.
-func (m *Manager) withNewBindingClaudeOverageFilter(ctx context.Context, selector Selector, routeModel string, now time.Time) context.Context {
+// withUnboundClaudeOverageFilter lets a rebind-never session affinity selector leave out
+// credentials drawing Claude extra usage for new sessions and requests without a session, while
+// sessions already bound keep their credential.
+func (m *Manager) withUnboundClaudeOverageFilter(ctx context.Context, selector Selector, routeModel string, now time.Time) context.Context {
 	affinity, ok := selector.(*SessionAffinitySelector)
 	if !ok || affinity == nil || !affinity.rebindNeverForModel(routeModel) {
 		return ctx
 	}
-	return context.WithValue(ctx, newBindingAuthFilterKey{}, func(auths []*Auth) []*Auth {
+	return context.WithValue(ctx, unboundAuthFilterKey{}, func(auths []*Auth) []*Auth {
 		return authsWithoutClaudeOverage(auths, func(candidate *Auth) string {
 			return m.selectionModelForAuth(candidate, routeModel)
 		}, now)
@@ -2894,7 +2894,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selectorCtx = m.withNewBindingClaudeOverageFilter(selectorCtx, selector, model, now)
+		selectorCtx = m.withUnboundClaudeOverageFilter(selectorCtx, selector, model, now)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
@@ -3466,7 +3466,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selectorCtx = m.withNewBindingClaudeOverageFilter(selectorCtx, selector, model, now)
+		selectorCtx = m.withUnboundClaudeOverageFilter(selectorCtx, selector, model, now)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
