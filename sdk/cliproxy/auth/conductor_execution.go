@@ -2226,8 +2226,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	// A preferred credential may already have been renewed after the first pick
 	// failed and before this recovery snapshot. Select that credential before
 	// spending the request deadline on lower-priority OAuth. Same-tier or
-	// still-expired preferred credentials still recover first.
-	if m.claudeConcurrentRenewalMadePreferredSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
+	// still-expired preferred credentials still recover first. Across-priority
+	// schedulers still recover the full pool before selection.
+	if !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick) && m.claudeConcurrentRenewalMadePreferredSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
 		expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 			return auth, executor, provider, picked, true, errPick
@@ -2268,6 +2269,10 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			continue
 		}
 		if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), id, authAccessToken(current)); errRefresh == nil {
+			refreshed, okRefresh := m.GetByID(id)
+			if !okRefresh || refreshed == nil || !refreshed.HasValidAccessToken(time.Now()) {
+				continue
+			}
 			poolChanged = true
 			if skipPick {
 				continue
