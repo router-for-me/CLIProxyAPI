@@ -1997,7 +1997,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// FillFirst, weighted, and plugin selection need the recovered pool
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
-				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool()
+				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts)
 				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick, expiredBeforeIDs)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
@@ -2046,6 +2046,24 @@ func (m *Manager) claudeRequestRefreshNeedsFullPool() bool {
 	}
 }
 
+func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(pickOpts cliproxyexecutor.Options) bool {
+	if m == nil || isCountTokensOperationMetadata(pickOpts.Metadata) {
+		return false
+	}
+	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" {
+		return false
+	}
+	if snapshotSessionBindingAdvisor(m.snapshotPluginSchedulerRef()) == nil {
+		return false
+	}
+	affinity, ok := m.Selector().(*SessionAffinitySelector)
+	if !ok || affinity == nil {
+		return false
+	}
+	primaryID, _ := extractSessionIDs(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
+	return primaryID != ""
+}
+
 func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pluginOwnsPick bool) bool {
 	if m == nil {
 		return false
@@ -2066,6 +2084,12 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
 	if !ok || affinity == nil {
 		return false
+	}
+	// Native binding advisors see candidates across priority tiers. Recovering
+	// only the preferred tier can leave a lower-priority credential expired, so
+	// a new session with a single available candidate never consults the advisor.
+	if m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) {
+		return true
 	}
 	boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts)
 	if !bound {
