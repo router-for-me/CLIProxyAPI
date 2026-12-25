@@ -1157,6 +1157,12 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	}
 
 	if len(availableByPriority) == 0 {
+		if cooldownCount > 0 {
+			auths = withoutDeadLogins(auths, func(candidate *Auth) bool {
+				_, reason, _ := isAuthBlockedForModelForRequest(ctx, candidate, m.selectionModelForAuth(candidate, routeModel), now, clientHeaders...)
+				return reason == blockReasonCooldown
+			})
+		}
 		lastCandidateErr := latestCandidateErrorForModel(auths, func(candidate *Auth) string {
 			return m.selectionModelForAuth(candidate, routeModel)
 		})
