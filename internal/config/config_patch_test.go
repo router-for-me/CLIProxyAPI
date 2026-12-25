@@ -7,8 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"go.yaml.in/yaml/v4"
 )
 
 func saveAfterChange(t *testing.T, raw string, change func(*Config)) string {
@@ -828,7 +826,8 @@ func TestPatchedSaveWithShadowedSpellingsReloadsAsSaved(t *testing.T) {
 			raw:    "claude-header-defaults:\n  user-agent: shadowed\noauth:\n  providers:\n    claude:\n      header-defaults:\n        user-agent: effective # keep\n",
 			change: func(c *Config) { c.ClaudeHeaderDefaults.UserAgent = "changed" },
 			saved:  func(c *Config) bool { return c.ClaudeHeaderDefaults.UserAgent == "changed" },
-			keeps:  []string{"user-agent: changed # keep", "user-agent: shadowed"},
+			keeps:  []string{"user-agent: changed # keep"},
+			drops:  []string{"shadowed"},
 		},
 		"new channel in a v8 map that hides the legacy map": {
 			raw:    "oauth:\n  excluded-models:\n    codex: [a]\noauth-excluded-models:\n  claude: [b]\n",
@@ -836,7 +835,7 @@ func TestPatchedSaveWithShadowedSpellingsReloadsAsSaved(t *testing.T) {
 			saved: func(c *Config) bool {
 				return len(c.OAuthExcludedModels["claude"]) == 1 && c.OAuthExcludedModels["claude"][0] == "c" && len(c.OAuthExcludedModels["codex"]) == 1
 			},
-			keeps: []string{"claude: [b]"},
+			drops: []string{"claude: [b]"},
 		},
 		"allow flag replaced when disabling private ips": {
 			raw:    "codex:\n  live-media-relay:\n    allow-private-remote-ips: true\n",
@@ -888,7 +887,7 @@ func TestPatchedSaveRefusesEditingAChannelSpelledTwiceBesideADottedChannel(t *te
 		t.Fatal(err)
 	}
 	delete(cfg.OAuthExcludedModels, "codex")
-	if _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "several letter cases") {
+	if _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "differ by letter case or surrounding spaces") {
 		t.Fatalf("expected a refusal, got %v", err)
 	}
 }
@@ -1104,27 +1103,6 @@ func pointerSettings(t *testing.T, cfg *Config) map[string]string {
 	return found
 }
 
-func TestIsKnownDefaultValueFollowsPointerSettings(t *testing.T) {
-	for _, tc := range []struct {
-		path string
-		node string
-		want bool
-	}{
-		{"meta", "{connection-pool: {max-idle-conns-per-host: 0}}", false},
-		{"antigravity", "{connection-pool: {share-with-probes: false}}", true},
-		{"antigravity.gzip-request-min-bytes", "null", true},
-		{"openai-compatibility.keys.weight", "0", false},
-	} {
-		var doc yaml.Node
-		if err := yaml.Unmarshal([]byte(tc.node), &doc); err != nil {
-			t.Fatal(err)
-		}
-		if got := isKnownDefaultValue(strings.Split(tc.path, "."), doc.Content[0]); got != tc.want {
-			t.Errorf("isKnownDefaultValue(%s, %s) = %v, want %v", tc.path, tc.node, got, tc.want)
-		}
-	}
-}
-
 // Payload rule values are user data: false, zero, empty and null are not defaults.
 func TestPatchedSaveKeepsZeroPayloadRuleValues(t *testing.T) {
 	const oneRule = "payload:\n  override:\n    - models:\n        - name: a\n      params:\n        store: true\n"
@@ -1185,4 +1163,44 @@ func TestPatchedSaveKeepsZeroPayloadRuleValues(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Rule: entries sharing an identity pair with the one sharing the most values, so each keeps its own unknown keys and comments.
+func TestPatchedSavePairsSharedIdentityByMostSharedValues(t *testing.T) {
+	raw := "claude-api-key:\n" +
+		"  - api-key: k\n    base-url: https://a.test\n    x-n: 1 # first\n" +
+		"  - api-key: k\n    base-url: https://b.test\n    x-n: 2 # second\n"
+	blockWith := func(out, marker string) string {
+		for _, block := range strings.Split(out, "\n  - ") {
+			if strings.Contains(block, marker) {
+				return block
+			}
+		}
+		return ""
+	}
+	t.Run("drop first and prefix second", func(t *testing.T) {
+		out := saveAfterChange(t, raw, func(cfg *Config) {
+			cfg.ClaudeKey = []ClaudeKey{{APIKey: "k", BaseURL: "https://b.test", Prefix: "p"}}
+		})
+		if strings.Contains(out, "a.test") || strings.Contains(out, "x-n: 1") || strings.Contains(out, "# first") {
+			t.Fatalf("the first entry's values or comment survived on the second:\n%s", out)
+		}
+		if block := blockWith(out, "b.test"); !strings.Contains(block, "x-n: 2 # second") || !strings.Contains(block, "prefix: p") {
+			t.Fatalf("second entry lost its unknown key or comment:\n%s", out)
+		}
+	})
+	t.Run("swap while editing both", func(t *testing.T) {
+		out := saveAfterChange(t, raw, func(cfg *Config) {
+			cfg.ClaudeKey = []ClaudeKey{
+				{APIKey: "k", BaseURL: "https://b.test", Prefix: "pb"},
+				{APIKey: "k", BaseURL: "https://a.test", Prefix: "pa"},
+			}
+		})
+		if block := blockWith(out, "b.test"); !strings.Contains(block, "x-n: 2 # second") {
+			t.Fatalf("b.test entry lost its own unknown key or comment:\n%s", out)
+		}
+		if block := blockWith(out, "a.test"); !strings.Contains(block, "x-n: 1 # first") {
+			t.Fatalf("a.test entry lost its own unknown key or comment:\n%s", out)
+		}
+	})
 }

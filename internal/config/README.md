@@ -122,42 +122,61 @@ instead of regenerating it from `Config`:
 - Unknown keys are never commented out or removed. Migrating a legacy file to
   v8 (`migrateV8`, or a v8 management write to a non-v8 file) moves known paths
   and only warns, once the write succeeded, that unknown keys are ignored. A
-  v8 file is never migrated again by a v0 save, and startup only appends
-  `server.server-id` (and hashes a plaintext management secret). Conflicting
-  legacy keys are shadowed in memory, not deleted, except while preparing an
-  upload, with one exception: startup removes a plaintext
-  `remote-management.secret-key` that `management.secret-key` overrides. A
-  plaintext secret reached only through an alias or merge key cannot be removed
-  that way; startup then leaves every secret as written. A v8 *management* write (`/v8/management/config`) additionally
+  v8 file is never migrated again by a v0 save. Startup appends
+  `server.server-id`, hashes a plaintext management secret, and removes the
+  spellings of a known setting that a newer spelling overrides. A plaintext
+  secret reached only through an alias or merge key cannot be hashed that way;
+  startup then leaves the settings as written. Startup also keeps any other
+  overridden spelling reached through an alias or merge key. The next save
+  removes it; with a merge key, that save re-encodes the file. A v8 *management* write (`/v8/management/config`) additionally
   normalizes the layout of the document it edits: stray legacy spellings of
   known keys move to their canonical path, and a legacy key already shadowed
   by its v8 counterpart is dropped. Unknown keys are untouched.
-- A setting may be written in several spellings (v8, historical alias, legacy).
-  An edit goes to the one the loader reads, in its order of precedence, and a
-  map setting is read from one spelling as a whole. Removing a setting removes
-  every spelling, so an older value cannot come back. Writing
-  `disable-private-remote-ips` removes its inverse `allow-private-remote-ips`.
+- A setting may be written in several spellings: v8, historical alias, legacy,
+  in this order of precedence. `configSettings` is the only place that knows
+  them; load, startup, migration and save all read it. A save first removes the
+  overridden spellings, so an edit cannot miss and a cleared value cannot come
+  back, then compares the file's config with the wanted one setting by setting.
+  The deprecated inverse `allow-private-remote-ips` is removed the same way when
+  `disable-private-remote-ips` is present.
+- The Go type of a setting decides what a new value may leave out: a struct field
+  at its zero value is omitted, a pointer only while nil, and the content of
+  maps and free-form values (plugin configs, payload rules) is always written.
+  Switching a plain bool off writes `false` in place. An emptied map is removed,
+  except at its v8 spelling, where `{}` keeps overriding a legacy map.
+- Map keys the loader trims or lowercases (headers, channel names) keep the
+  file's spelling: a save takes the spelling the loader keeps by loading each
+  entry on its own, so no trim or case rule is restated, and a name the file
+  keeps under several spellings cannot be edited. Directories (`auth-dir`,
+  `plugins.dir`) are compared after `~` and relative segments are resolved, so
+  the resolved path in memory never replaces the file's text.
 - Inside a payload rule's `params`, `match`, `not-match` and `headers`, `false`,
   zero, empty and null are values the user set and are written as given.
 - Lists of mappings are edited entry by entry. A wanted entry is paired with
   the entry the file produced before the change (equal value, then identifying
-  field, then position within the stretch between two matched neighbours). If
+  field (of several entries with the same one, the entry sharing the most values, then the first), then position within the stretch between two matched neighbours). If
   the file holds entries the server does not load, or lists them in another
   order, the edit is refused with an error and the file is untouched. When one
-  save both edits an entry's identifying field and removes another entry, the
+  save both edits an entry's identifying field and adds or removes another entry, the
   edited entry cannot be told apart from the removed one and is rewritten
-  without its own unknown keys; keys and comments never move to another entry.
+  without its own unknown keys; keys and comments never move to another entry, unless several entries share the identifying field and match equally well.
   Entries that load identically are paired in list order, so deleting one of
   several separated copies keeps the right one; of two adjacent identical
   entries nothing says which was deleted, and the first stays.
 - v8 management writes validate with `ValidateV8ConfigChange`: unknown keys the
   previous document already carried stay valid; keys the request introduces are
   rejected.
-- The edited text is re-parsed before it is returned; if it does not parse or
-  load, the save fails and the file is untouched. For every credential list the
-  caller changed, the reloaded list must also equal the list that was saved
-  (after the loader's own trimming and deduplication); otherwise the save is
-  refused, so a setting can never be silently dropped.
+- The edited text is loaded again before it is returned, and every setting must
+  equal the config that was saved (after the loader's own trimming, defaults and
+  deduplication). Otherwise the save fails, names the setting, and the file is
+  untouched. Values the loader discards, such as an invalid enum, are not
+  written. A loader normalization belongs in `normalizeStartupConfig` or
+  `sanitizeStartupConfig`; anywhere else, saves of that setting are refused.
+- After a failed save the management handlers restore the in-memory config from
+  a copy of the state last loaded or saved, never by reading the file: reading
+  the file fails exactly when the file is what broke the save. A hand edit the
+  watcher has not loaded yet is therefore not picked up by a failed save. SDK
+  callers own their `Config` and keep their own copy if they need to restore it.
 - An optional setting (a pointer in Go) is unset while nil, so any value it
   holds is written as given, including zero, `false` and an empty block such as
   `cloak: {}` or `connection-pool: {}`.
@@ -165,7 +184,8 @@ instead of regenerating it from `Config`:
   so a field left at its zero value is saved as zero, which for a setting the
   loader defaults to non-zero (for example `ws-auth`) switches it off. Start from
   `LoadConfig` and change fields. Credential lists are saved as the loader reads
-  them back: trimmed, deduplicated, without entries it drops.
+  them back: trimmed, deduplicated, without entries it drops. An all-zero
+  `credential-in-flight` means unset; a partly zero one is invalid and refused.
 
 Known limits of comment handling:
 
@@ -175,9 +195,15 @@ Known limits of comment handling:
   is deleted or moved; a split-off copy of a group carries no comments, the
   original group keeps them.
 - A comment on a rewritten line is kept only when it is the entry's first
-  line; an entry rewritten with comments on other lines is re-encoded.
+  line; an entry rewritten with comments on other lines is re-encoded. Emptying a
+  collection removes its entries together with their comments.
+- Removing or replacing the first key of a list item rewrites the whole item,
+  because that key shares its line with the dash. A comment on another line of
+  the item then re-encodes the document.
 - Moving a mapping key to another mapping (not a list item) re-encodes the
   document when the entry holds comments.
+- A section that loses its last key is removed, together with the comments inside it,
+  including commented-out settings.
 
 Existing files are updated in place through an `O_RDWR` descriptor without
 replacing the inode. Writers check path identity before and after the write,

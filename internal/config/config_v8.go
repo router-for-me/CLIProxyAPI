@@ -18,9 +18,50 @@ type legacyConfig Config
 
 type configPath struct{ old, current string }
 
-var v8FieldIndexes = make(map[string][]int)
-var v8StructPaths []configPath
-var v8Paths = buildV8Paths()
+// configSetting is one leaf of the schema and every location the loader accepts it at.
+type configSetting struct {
+	path      string       // the flat path Config's own yaml tags spell
+	spellings []string     // in order of precedence: v8, historical aliases, legacy
+	valueType reflect.Type // the Go type the value loads into
+	index     []int        // the field in Config, for reflect.Value.FieldByIndex
+}
+
+// configSettings is the single description of where settings live. Loading, removing
+// overridden spellings, migrating and saving all read it.
+var configSettings, v8StructPaths = buildConfigSettings()
+
+// v8Paths maps the settings that the v8 layout keeps somewhere else.
+var v8Paths = v8MovedPaths()
+
+// locate returns the spelling the loader reads in root, or "" when the setting is absent.
+func (s configSetting) locate(root *yaml.Node) string {
+	for _, spelling := range s.spellings {
+		if legacyPath(root, spelling) != nil {
+			return spelling
+		}
+	}
+	return ""
+}
+
+// move leaves only the spelling the loader reads, written at target.
+func (s configSetting) move(root *yaml.Node, target string) {
+	winner := s.locate(root)
+	if winner == "" {
+		return
+	}
+	var value *yaml.Node
+	if winner != target {
+		value = copyYAMLPathValue(root, winner)
+	}
+	for _, spelling := range s.spellings {
+		if (spelling != target || value != nil) && legacyPath(root, spelling) != nil {
+			deleteYAMLPath(root, spelling)
+		}
+	}
+	if value != nil {
+		setYAMLPathWithComments(root, target, value)
+	}
+}
 
 // Historical spellings are YAML-boundary aliases, not provider runtime fields.
 // The canonical client path wins by presence (including explicit false/null).
@@ -116,7 +157,7 @@ func CredentialConfigPaths() []CredentialConfigPath {
 	}
 }
 
-func buildV8Paths() []configPath {
+func buildConfigSettings() (settings []configSetting, structs []configPath) {
 	prefixes := []configPath{
 		{"host", "server.host"}, {"port", "server.port"}, {"max-request-body-bytes", "server.max-request-body-bytes"}, {"trusted-proxies", "server.trusted-proxies"},
 		{"github-token", "server.github-token"},
@@ -144,45 +185,62 @@ func buildV8Paths() []configPath {
 	for _, path := range CredentialConfigPaths() {
 		prefixes = append(prefixes, configPath{path.Legacy, path.Path})
 	}
-	var out []configPath
-	var walk func(reflect.Type, string, []int)
-	walk = func(t reflect.Type, path string, indexes []int) {
-		if t.Kind() == reflect.Struct {
-			for _, prefix := range prefixes {
-				if path == prefix.old || strings.HasPrefix(path, prefix.old+".") {
-					v8StructPaths = append(v8StructPaths, configPath{path, prefix.current + strings.TrimPrefix(path, prefix.old)})
-					break
-				}
-			}
-			for i := 0; i < t.NumField(); i++ {
-				field := t.Field(i)
-				tag := strings.Split(field.Tag.Get("yaml"), ",")[0]
-				if tag == "-" || field.PkgPath != "" {
-					continue
-				}
-				fieldIndexes := append(append([]int(nil), indexes...), i)
-				if field.Anonymous {
-					walk(field.Type, path, fieldIndexes)
-					continue
-				}
-				child := tag
-				if path != "" {
-					child = path + "." + tag
-				}
-				walk(field.Type, child, fieldIndexes)
-			}
-			return
-		}
+	// More specific prefixes come first in the list.
+	v8Location := func(path string) (string, bool) {
 		for _, prefix := range prefixes {
 			if path == prefix.old || strings.HasPrefix(path, prefix.old+".") {
-				out = append(out, configPath{path, prefix.current + strings.TrimPrefix(path, prefix.old)})
-				v8FieldIndexes[path] = indexes
-				return
+				return prefix.current + strings.TrimPrefix(path, prefix.old), true
 			}
 		}
+		return path, false
 	}
-	walk(reflect.TypeOf(Config{}), "", nil)
-	return out
+	var walk func(reflect.Type, string, []int)
+	walk = func(t reflect.Type, path string, index []int) {
+		location, moved := v8Location(path)
+		if t.Kind() != reflect.Struct {
+			spellings := []string{location}
+			for _, alias := range v8Aliases {
+				if alias.current == location {
+					spellings = append(spellings, alias.old)
+				}
+			}
+			if moved {
+				spellings = append(spellings, path)
+			}
+			settings = append(settings, configSetting{path, spellings, t, index})
+			return
+		}
+		if moved {
+			structs = append(structs, configPath{path, location})
+		}
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			tag := strings.Split(field.Tag.Get("yaml"), ",")[0]
+			if tag == "-" || field.PkgPath != "" {
+				continue
+			}
+			fieldIndex := append(append([]int(nil), index...), i)
+			child := tag
+			if field.Anonymous {
+				child = path
+			} else if path != "" {
+				child = path + "." + tag
+			}
+			walk(field.Type, child, fieldIndex)
+		}
+	}
+	walk(reflect.TypeFor[Config](), "", nil)
+	return settings, structs
+}
+
+func v8MovedPaths() []configPath {
+	var moved []configPath
+	for _, setting := range configSettings {
+		if setting.spellings[0] != setting.path {
+			moved = append(moved, configPath{setting.path, setting.spellings[0]})
+		}
+	}
+	return moved
 }
 
 func yamlPath(root *yaml.Node, path string) *yaml.Node {
@@ -364,14 +422,6 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 		}
 	}
 	root := deepCopyNode(node)
-	for _, path := range v8Aliases {
-		if yamlPath(root, path.old) != nil {
-			if yamlPath(root, path.current) == nil {
-				setYAMLPathWithComments(root, path.current, copyYAMLPathValue(root, path.old))
-			}
-			deleteYAMLPath(root, path.old)
-		}
-	}
 	for _, path := range v8SharedStructPaths {
 		value := yamlPath(root, path.old)
 		if value == nil {
@@ -397,12 +447,8 @@ func flattenV8(node *yaml.Node) (*yaml.Node, error) {
 	if keys := yamlPath(root, "api-keys"); keys != nil && keys.Kind == yaml.MappingNode {
 		deleteYAMLPath(root, "api-keys")
 	}
-	for _, path := range v8Paths {
-		if value := yamlPath(root, path.current); value != nil {
-			copy := copyYAMLPathValue(root, path.current)
-			deleteYAMLPath(root, path.current)
-			setYAMLPathWithComments(root, path.old, copy)
-		}
+	for _, setting := range configSettings {
+		setting.move(root, setting.path)
 	}
 	for _, family := range v8KeyFamilies {
 		if groups := yamlPath(node, "api-keys."+family.current); groups != nil {
@@ -695,18 +741,8 @@ func migrateConfigDocument(doc *yaml.Node, migrate bool) (bool, []string, error)
 	// Move leaf fields before checking empty containers so migrating a leaf into
 	// an existing empty container (e.g. claude.oauth-include-create-api-key into
 	// oauth.providers.claude: {}) populates it instead of moving it away.
-	paths := append(append([]configPath(nil), v8Aliases...), v8Paths...)
-	for _, path := range paths {
-		old := legacyPath(root, path.old)
-		if old == nil {
-			continue
-		}
-		current := yamlPath(root, path.current)
-		copy := copyYAMLPathValue(root, path.old)
-		deleteYAMLPath(root, path.old)
-		if current == nil {
-			setYAMLPathWithComments(root, path.current, copy)
-		}
+	for _, setting := range configSettings {
+		setting.move(root, setting.spellings[0])
 	}
 	// Empty legacy structs have no leaf fields to move. Preserve them as empty v8
 	// mappings; null structs also mean defaults. User-owned maps are not included.
@@ -759,12 +795,15 @@ func migrateConfigDocument(doc *yaml.Node, migrate bool) (bool, []string, error)
 func removeConflictingConfigPaths(root *yaml.Node) bool {
 	view := expandConfigAliases(root)
 	changed := false
-	if yamlPath(view, "oauth.providers."+disablePrivateRemoteIPsPath) != nil {
-		changed = removeConfigPath(root, allowPrivateRemoteIPsPath, false)
-	}
-	for _, path := range append(append([]configPath(nil), v8Aliases...), v8Paths...) {
-		if legacyPath(view, path.old) != nil && yamlPath(view, path.current) != nil {
-			changed = removeConfigPath(root, path.old, false) || changed
+	for _, setting := range configSettings {
+		winner := setting.locate(view)
+		if winner != "" && setting.path == disablePrivateRemoteIPsPath {
+			changed = removeConfigPath(root, allowPrivateRemoteIPsPath, false) || changed
+		}
+		for _, spelling := range setting.spellings {
+			if spelling != winner && legacyPath(view, spelling) != nil {
+				changed = removeConfigPath(root, spelling, false) || changed
+			}
 		}
 	}
 	for _, path := range append(append([]configPath(nil), v8StructPaths...), v8SharedStructPaths...) {

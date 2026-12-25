@@ -247,38 +247,3 @@ func TestSaveConfigPreserveComments_PointerBoolExplicitFalse_V8Layout(t *testing
 		t.Fatalf("v8 loaded CodexKey DisableCodexCloaking = %+v, want explicit false\nsaved YAML:\n%s", loaded.CodexKey, savedBytes)
 	}
 }
-
-func TestIsKnownDefaultValue_PointerBoolMappingSurvivalAndScope(t *testing.T) {
-	makeFalseMap := func(key string) *yaml.Node {
-		return &yaml.Node{
-			Kind: yaml.MappingNode,
-			Tag:  "!!map",
-			Content: []*yaml.Node{
-				{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
-				{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"},
-			},
-		}
-	}
-
-	if isKnownDefaultValue([]string{"vertex-api-key"}, makeFalseMap("openapi")) {
-		t.Fatalf("vertex-api-key mapping carrying only openapi: false should not be pruned")
-	}
-	if isKnownDefaultValue([]string{"vertex-api-key"}, makeFalseMap("interactions")) {
-		t.Fatalf("vertex-api-key mapping carrying only interactions: false should not be pruned")
-	}
-	if isKnownDefaultValue([]string{"codex-api-key"}, makeFalseMap("disable-codex-cloaking")) {
-		t.Fatalf("codex-api-key mapping carrying only disable-codex-cloaking: false should not be pruned")
-	}
-	if !isKnownDefaultValue([]string{"codex"}, makeFalseMap("disable-codex-cloaking")) {
-		t.Fatalf("global codex mapping carrying only non-pointer disable-codex-cloaking: false should be pruned as default")
-	}
-	if !isKnownDefaultValue([]string{"codex", "disable-codex-cloaking"}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}) {
-		t.Fatalf("global codex.disable-codex-cloaking: false should be treated as known default")
-	}
-	if isKnownDefaultValue([]string{"payload", "override", "params", "openapi"}, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}) {
-		t.Fatalf("payload.override.params.openapi: false is a value the rule writes and must not be pruned")
-	}
-	if isKnownDefaultValue([]string{"payload", "override", "params"}, makeFalseMap("openapi")) {
-		t.Fatalf("payload.override.params with only openapi: false must not be pruned")
-	}
-}

@@ -332,16 +332,6 @@ func TestSaveConfigPreserveComments_CodexDisableImageGenerationRoundTrip(t *test
 		}
 	})
 
-	t.Run("isKnownDefaultValue_scoping", func(t *testing.T) {
-		falseNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}
-		if isKnownDefaultValue([]string{"codex-api-key", "disable-image-generation"}, falseNode) {
-			t.Fatal("codex-api-key[].disable-image-generation: false should not be pruned")
-		}
-		if !isKnownDefaultValue([]string{"disable-image-generation"}, falseNode) {
-			t.Fatal("global disable-image-generation: false should be treated as known default")
-		}
-	})
-
 	t.Run("clone_for_runtime_deep_copies_pointer", func(t *testing.T) {
 		mode := DisableImageGenerationChat
 		cfg := &Config{

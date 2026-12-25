@@ -288,7 +288,7 @@ func TestPairGroupedEntriesKeepsIdenticalEntriesInListOrder(t *testing.T) {
 	}
 	before := parse("[{api-key: x}, {api-key: a}, {api-key: y}, {api-key: a}]")
 	after := parse("[{api-key: x}, {api-key: y}, {api-key: a}]")
-	pair, _ := pairGroupedEntries(before, after)
+	pair, _ := pairEntries(before, after)
 	if fmt.Sprint(pair) != "[0 2 3]" {
 		t.Fatalf("pair = %v, want [0 2 3]", pair)
 	}
@@ -433,27 +433,6 @@ func TestPatchedSaveWritesAnExplicitConnectionPoolOptOut(t *testing.T) {
 	cfg, err := ParseConfigBytes([]byte(out))
 	if err != nil || cfg.ClaudeKey[0].ConnectionPool == nil || cfg.ClaudeKey[0].ConnectionPool.Enabled == nil || *cfg.ClaudeKey[0].ConnectionPool.Enabled {
 		t.Fatalf("opt-out not saved: %v\n%s", err, out)
-	}
-}
-
-func TestVerifyEditedCredentialFamiliesRefusesAListThatWouldLoadBackDifferently(t *testing.T) {
-	encode := func(cfg *Config) *yaml.Node {
-		var node yaml.Node
-		if err := node.Encode((*legacyConfig)(cfg)); err != nil {
-			t.Fatal(err)
-		}
-		return &node
-	}
-	before := &Config{ClaudeKey: []ClaudeKey{{APIKey: "k1"}}}
-	wanted := &Config{ClaudeKey: []ClaudeKey{{APIKey: "k1", ProxyURL: "http://p"}}}
-	if err := verifyEditedCredentialFamilies(before, encode(before), encode(wanted), encode(wanted)); err == nil {
-		t.Fatal("a reloaded list that lost the edit must be refused")
-	}
-	if err := verifyEditedCredentialFamilies(wanted, encode(before), encode(wanted), encode(wanted)); err != nil {
-		t.Fatalf("a faithful reload was refused: %v", err)
-	}
-	if err := verifyEditedCredentialFamilies(before, encode(before), encode(before), encode(before)); err != nil {
-		t.Fatalf("an untouched list must not be checked: %v", err)
 	}
 }
 

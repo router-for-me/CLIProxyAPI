@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"errors"
-	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -79,18 +78,6 @@ func isPlaintextSecret(node *yaml.Node) bool {
 	}
 	value := configScalarString(node)
 	return value != "" && !((node.ShortTag() == "!!str" || node.ShortTag() == "!!binary") && looksLikeBcrypt(value))
-}
-
-// removeShadowedPlaintextSecret deletes a plaintext remote-management.secret-key
-// that management.secret-key overrides.
-func removeShadowedPlaintextSecret(root *yaml.Node) bool {
-	view := expandConfigAliases(root)
-	active, legacy := strings.Join(managementSecretPaths[0], "."), strings.Join(managementSecretPaths[1], ".")
-	value := yamlPath(view, legacy)
-	if yamlPath(view, active) == nil || value == nil || !isPlaintextSecret(value) {
-		return false
-	}
-	return removeConfigPath(root, legacy, false)
 }
 
 func isConfigNullScalar(node *yaml.Node) bool {

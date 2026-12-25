@@ -93,7 +93,7 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	if err = afterNode.Encode(reloaded); err != nil {
 		t.Fatal(err)
 	}
-	if !nodesStructurallyEqual(&beforeNode, &afterNode) {
+	if !nodesEquivalent(&beforeNode, &afterNode) {
 		t.Fatal("runtime values changed after saving v8 example")
 	}
 	saved, _ := os.ReadFile(path)
@@ -154,9 +154,15 @@ func TestV8PresencePrecedenceAndCleanup(t *testing.T) {
 				t.Fatalf("unexpected effective config: retry=%d cooling=%v keys=%d", cfg.RequestRetry, cfg.DisableCooling, len(cfg.APIKeys))
 			}
 			saved, _ := os.ReadFile(path)
-			// Startup shadows conflicting legacy keys in memory; it never deletes them from the file.
-			if !bytes.HasPrefix(saved, []byte(tc.raw)) {
-				t.Fatal("startup changed the settings instead of only adding identity")
+			if tc.unchanged && !bytes.HasPrefix(saved, []byte(tc.raw)) {
+				t.Fatal("startup changed legacy settings instead of only adding identity")
+			}
+			if !tc.unchanged {
+				var doc yaml.Node
+				_ = yaml.Unmarshal(saved, &doc)
+				if yamlPath(doc.Content[0], "request-retry") != nil || legacyPath(doc.Content[0], "api-keys") != nil || yamlPath(doc.Content[0], "disable-cooling") != nil {
+					t.Fatal("conflicting legacy fields remain")
+				}
 			}
 		})
 	}
@@ -626,7 +632,7 @@ func TestV8MigrationPreservesEmptyLegacyContainers(t *testing.T) {
 				if err = afterNode.Encode((*legacyConfig)(after)); err != nil {
 					t.Fatal(err)
 				}
-				if !nodesStructurallyEqual(&beforeNode, &afterNode) {
+				if !nodesEquivalent(&beforeNode, &afterNode) {
 					t.Fatal("migration changed effective defaults or plugin options")
 				}
 				if err = yaml.Unmarshal(migrated, &doc); err != nil {
@@ -708,7 +714,7 @@ func TestV8PrivateIPAliasPrecedenceAndMigration(t *testing.T) {
 				t.Fatal("migration inverted the policy")
 			}
 			data, err := os.ReadFile(path)
-			if err != nil || (!strings.Contains(tc.raw, "disable-private-remote-ips") && strings.Contains(string(data), "allow-private-remote-ips")) {
+			if err != nil || strings.Contains(string(data), "allow-private-remote-ips") {
 				t.Fatalf("legacy alias remained: %v", err)
 			}
 		})

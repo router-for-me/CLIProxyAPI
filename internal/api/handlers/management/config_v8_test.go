@@ -546,8 +546,8 @@ func TestConfigV8EmptyExcludedModelsSurvivesSave(t *testing.T) {
 			if err = yaml.Unmarshal(saved, &doc); err != nil {
 				t.Fatal(err)
 			}
-			if configV8Node(doc.Content[0], []string{"oauth-excluded-models"}) == nil {
-				t.Error("load deleted a manually added legacy key instead of only shadowing it")
+			if configV8Node(doc.Content[0], []string{"oauth-excluded-models"}) != nil {
+				t.Error("load retained conflicting legacy rules")
 			}
 		})
 	}

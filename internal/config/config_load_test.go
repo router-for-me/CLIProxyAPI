@@ -282,8 +282,8 @@ func TestPrepareConfigFileForUploadRefusesPlaintextKeptByReferences(t *testing.T
 	}
 }
 
-// Plain startup must not leave a plaintext secret on disk, and must not touch
-// anything else to get there.
+// Startup removes every overridden spelling, so a shadowed plaintext secret never
+// stays on disk unhashed. Settings with a single spelling are left alone.
 func TestStartupRemovesShadowedPlaintextSecret(t *testing.T) {
 	hashed, errHash := bcrypt.GenerateFromPassword([]byte("already-hashed"), bcrypt.MinCost)
 	if errHash != nil {
@@ -317,11 +317,8 @@ func TestStartupRemovesShadowedPlaintextSecret(t *testing.T) {
 			if !tc.check(reloaded.RemoteManagement.SecretKey) || reloaded.RemoteManagement.SecretKey != cfg.RemoteManagement.SecretKey {
 				t.Fatalf("unexpected effective secret:\n%s", saved)
 			}
-			// Shadowed keys that are not secrets stay where they are.
-			for _, want := range []string{"allow-remote: true", "port: 8317", "port: 9000"} {
-				if !strings.Contains(saved, want) {
-					t.Fatalf("missing %q in:\n%s", want, saved)
-				}
+			if !strings.Contains(saved, "allow-remote: true") || !strings.Contains(saved, "port: 9000") || strings.Contains(saved, "port: 8317") {
+				t.Fatalf("expected only the overridden port to be removed:\n%s", saved)
 			}
 			if readUploadTestConfig(t, path) != saved {
 				t.Fatal("second load changed the file")
@@ -350,6 +347,46 @@ func TestConfigUploadAllowsMatchingTextOutsideManagementAliases(t *testing.T) {
 			}
 			if readUploadTestConfig(t, path) != saved {
 				t.Fatal("repeated preparation changed the file")
+			}
+		})
+	}
+}
+
+// config.example.yaml documents that the preferred spelling wins and the others are
+// removed on load. Unknown keys stay.
+func TestStartupKeepsOnlyThePreferredSpelling(t *testing.T) {
+	const aliasAndLegacy = "oauth:\n  providers:\n    claude:\n      header-defaults:\n        user-agent: alias\nclaude-header-defaults:\n  user-agent: legacy\n  os: MacOS\n"
+	for name, tc := range map[string]struct {
+		raw         string
+		keeps, gone []string
+	}{
+		"v8 over legacy":    {"server:\n  port: 9000\nport: 8317 # old\nunknown: 1 # keep\n", []string{"port: 9000", "unknown: 1 # keep"}, []string{"8317"}},
+		"alias over legacy": {aliasAndLegacy, []string{"user-agent: alias", "os: MacOS"}, []string{"legacy"}},
+		"v8 over alias and legacy": {
+			"upstream:\n  claude:\n    header-defaults:\n      user-agent: v8\n" + aliasAndLegacy,
+			[]string{"user-agent: v8", "os: MacOS"}, []string{"alias", "legacy"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeUploadTestConfig(t, tc.raw)
+			if _, err := LoadConfig(path); err != nil {
+				t.Fatal(err)
+			}
+			uploaded, err := PrepareConfigBytesForUploadWithOptional([]byte(tc.raw), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for way, text := range map[string]string{"load": readUploadTestConfig(t, path), "upload": string(uploaded)} {
+				for _, want := range tc.keeps {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s lost %q:\n%s", way, want, text)
+					}
+				}
+				for _, unwanted := range tc.gone {
+					if strings.Contains(text, unwanted) {
+						t.Errorf("%s kept %q:\n%s", way, unwanted, text)
+					}
+				}
 			}
 		})
 	}
