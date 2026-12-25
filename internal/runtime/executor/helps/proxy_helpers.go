@@ -117,14 +117,6 @@ const (
 	// sockets per upstream host than the standard library default.
 	proxyPoolDefaultMaxIdleConnsPerHost = 2
 
-	// proxyPoolKeepAlivePeriod is the TCP keepalive interval stamped on every
-	// dialed upstream connection. Keepalive is what turns a silently dead peer
-	// (NAT timeout, killed proxy, dropped mobile link) into an error in tens of
-	// seconds instead of a request that blocks on TCP retransmits. It matches
-	// net/http's DefaultTransport dialer and only probes idle sockets, so it
-	// never truncates a long stream that is still flowing.
-	proxyPoolKeepAlivePeriod = 30 * time.Second
-
 	// proxyPoolCapacity bounds how many credential-scoped pools stay alive.
 	//
 	// The pool scales by eviction, not by sizing for the largest deployment:
@@ -561,10 +553,14 @@ func stampProxyKeepAlive(conn net.Conn) net.Conn {
 	if !ok {
 		return conn
 	}
-	if err := tcp.SetKeepAlive(true); err != nil {
-		return conn
-	}
-	if err := tcp.SetKeepAlivePeriod(proxyPoolKeepAlivePeriod); err != nil {
+	// Keep the existing idle period, but bound the probe sequence too.
+	// A silent peer that still ACKs probes can stream indefinitely.
+	if err := tcp.SetKeepAliveConfig(net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     30 * time.Second,
+		Interval: 5 * time.Second,
+		Count:    4,
+	}); err != nil {
 		return conn
 	}
 	return conn
