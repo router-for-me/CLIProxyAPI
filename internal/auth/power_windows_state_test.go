@@ -427,6 +427,42 @@ func TestWindowsPowerState_InteractiveWakeSettleDelayStillAppliesAfterActivity(t
 	}
 }
 
+func TestWindowsPowerState_InboundRequestRefresh_Issue9274(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	const settle = 15 * time.Second
+
+	s0 := newWindowsPowerState(func() time.Time { return now }, settle, true)
+	s0.handleDisplayState(windowsDisplayStateOff)
+	if err := s0.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("background, display off = %v, want ErrRefreshDeferred", err)
+	}
+	if err := s0.checkInboundRequestReadiness("Claude"); err != nil {
+		t.Fatalf("inbound, display off = %v, want nil", err)
+	}
+
+	s0.handleSuspendResume(windowsPBTAPMSuspend)
+	if err := s0.checkInboundRequestReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("inbound, suspended = %v, want ErrRefreshDeferred", err)
+	}
+	s0.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+	if err := s0.checkInboundRequestReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("inbound, settling = %v, want ErrRefreshDeferred", err)
+	}
+	now = now.Add(settle)
+	if err := s0.checkInboundRequestReadiness("Claude"); err != nil {
+		t.Fatalf("inbound, settled = %v, want nil", err)
+	}
+	if err := s0.checkReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("background, settled = %v, want ErrRefreshDeferred", err)
+	}
+
+	s3 := newWindowsPowerState(func() time.Time { return now }, settle, false)
+	s3.handleSuspendResume(windowsPBTAPMSuspend)
+	if err := s3.checkInboundRequestReadiness("Claude"); !errors.Is(err, ErrRefreshDeferred) {
+		t.Fatalf("inbound, S3 suspended = %v, want ErrRefreshDeferred", err)
+	}
+}
+
 func TestSkipRefreshReadinessContext(t *testing.T) {
 	if ShouldSkipRefreshReadiness(nil) {
 		t.Fatal("ShouldSkipRefreshReadiness(nil) = true, want false")

@@ -385,6 +385,19 @@ func (s *windowsPowerState) checkResumeSettleLocked(label string, now time.Time)
 	return nil
 }
 
+// checkInboundRequestReadiness lets a waiting client request renew while the
+// display is off in Modern Standby. A suspended host stays deferred, and the
+// post-resume settle window still applies.
+func (s *windowsPowerState) checkInboundRequestReadiness(label string) error {
+	s.mu.Lock()
+	if s.aoAc && !s.suspended {
+		defer s.mu.Unlock()
+		return s.checkResumeSettleLocked(label, s.now())
+	}
+	s.mu.Unlock()
+	return s.checkReadiness(label)
+}
+
 func (s *windowsPowerState) checkReadiness(label string) error {
 	if label == "" {
 		label = "OAuth"

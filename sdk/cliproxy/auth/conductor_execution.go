@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -1916,7 +1918,22 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		providers = filtered
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil {
+		return auth, executor, provider, errPick
+	}
+	for _, id := range m.expiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried) {
+		if _, errRefresh := m.refreshAuthForRequest(baseauth.WithInboundRequestRefresh(ctx), id, ""); errRefresh != nil {
+			if ctx.Err() != nil {
+				return nil, nil, "", errPick
+			}
+			continue
+		}
+		auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		if errPick == nil || isSchedulerRejectError(errPick) {
+			return auth, executor, provider, errPick
+		}
+	}
+	if !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -1925,6 +1942,64 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
 	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
 	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+}
+
+// expiredClaudeAuthsForRequest returns the Claude credentials that could serve
+// this request if their expired access token were renewed, highest priority first.
+// Call it after a pick fails, when background renewal may be deferred by standby.
+// It includes credentials renewed in the last minute, because another request may
+// have finished that renewal after this request's pick failed.
+func (m *Manager) expiredClaudeAuthsForRequest(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) []string {
+	if m.HomeEnabled() || !slices.Contains(providers, "claude") {
+		return nil
+	}
+	now := time.Now()
+	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
+	var expired []*Auth
+	m.mu.RLock()
+	for id, auth := range m.auths {
+		if _, skip := tried[id]; skip || auth == nil || (pinned != "" && id != pinned) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || !authHasRefreshCredential(auth) {
+			continue
+		}
+		exp, ok := auth.AccessTokenExpirationTime()
+		if ok && !exp.IsZero() && (!exp.After(now) || now.Sub(auth.LastRefreshedAt) < time.Minute) {
+			expired = append(expired, auth.Clone())
+		}
+	}
+	m.mu.RUnlock()
+
+	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
+	registryRef := registry.GetGlobalRegistry()
+	expired = slices.DeleteFunc(expired, func(auth *Auth) bool {
+		if !eligibility.allows(auth, routeModel) || !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			return true
+		}
+		// A failed renewal leaves the credential unavailable with no retry time.
+		// Only that state is ignored here. Cooldowns and quota blocks still count.
+		if !auth.refreshFailureRetryAfter.IsZero() && auth.NextRetryAfter.IsZero() {
+			auth.Unavailable = false
+		}
+		model := routeModel
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+			model = resolved
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, model, now, true)
+		return blocked
+	})
+	slices.SortFunc(expired, func(a, b *Auth) int {
+		if byPriority := cmp.Compare(authPriority(b), authPriority(a)); byPriority != 0 {
+			return byPriority
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	ids := make([]string, len(expired))
+	for i, auth := range expired {
+		ids[i] = auth.ID
+	}
+	return ids
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
