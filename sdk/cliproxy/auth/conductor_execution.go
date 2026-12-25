@@ -2685,7 +2685,7 @@ func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers [
 	if errPick == nil {
 		return auth, executor, provider, true, nil
 	}
-	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || isRequestScopedError(errPick) {
+	if isSchedulerRejectError(errPick) || isPluginSchedulerCallError(errPick) || isSchedulerContextError(errPick) || isRequestStopError(errPick) || isRequestScopedError(errPick) || isRequestInvalidError(errPick) {
 		return nil, nil, "", false, errPick
 	}
 	return nil, nil, "", false, nil

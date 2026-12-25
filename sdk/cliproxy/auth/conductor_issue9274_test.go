@@ -12338,3 +12338,141 @@ func TestClaudeFullSchedulerConsumesRenewalFromPickSnapshot_Issue9274(t *testing
 		t.Fatalf("scheduler picks = %d, want 1 pick after the scheduler already saw the concurrent renewal", scheduler.calls)
 	}
 }
+
+type issue9274RefuseValidCustomSelector struct{}
+
+func (s *issue9274RefuseValidCustomSelector) Pick(_ context.Context, _, _ string, _ cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	now := time.Now()
+	for _, auth := range auths {
+		if auth != nil && auth.HasValidAccessToken(now) {
+			return nil, &Error{Code: "auth_unavailable", Message: "custom selector refused the remaining candidate"}
+		}
+	}
+	return nil, &Error{Code: "auth_unavailable", Message: "no valid candidate"}
+}
+
+func TestClaudeDecliningSchedulerKeepsPluginPickSnapshot_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &issue9274RefuseValidCustomSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	expired, errExpired := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-native-snapshot-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errExpired != nil {
+		t.Fatal(errExpired)
+	}
+	valid, errValid := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-plugin-native-snapshot-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errValid != nil {
+		t.Fatal(errValid)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(expired.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(valid.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(expired.ID)
+		reg.UnregisterClient(valid.ID)
+	})
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			excluded := make([]string, 0, 1)
+			for _, candidate := range req.Candidates {
+				if candidate.ID == expired.ID {
+					excluded = append(excluded, candidate.ID)
+				}
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: excluded,
+			}, false, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	previousHook := claudePickCandidateCloneHook
+	claudePickCandidateCloneHook = func() {
+		manager.mu.Lock()
+		current := manager.auths[expired.ID]
+		if current != nil && current.Metadata != nil && current.Metadata["access_token"] == "expired-access-a" {
+			current.Metadata["access_token"] = "concurrent-renewed-a"
+			current.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+		}
+		manager.mu.Unlock()
+	}
+	t.Cleanup(func() { claudePickCandidateCloneHook = previousHook })
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded after the native selector refused the remaining candidate, want selection failure")
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 pick after the plugin already saw the concurrent renewal", scheduler.calls)
+	}
+}
+
+type issue9274InvalidPickSelector struct{}
+
+func (s *issue9274InvalidPickSelector) Pick(_ context.Context, _, _ string, _ cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	now := time.Now()
+	for _, auth := range auths {
+		if auth != nil && auth.HasValidAccessToken(now) {
+			return nil, &Error{Code: "invalid_request", Message: "selector rejected the request", HTTPStatus: http.StatusBadRequest}
+		}
+	}
+	return nil, &Error{Code: "auth_unavailable", Message: "no valid candidate"}
+}
+
+func TestClaudePostRefreshSelectorInvalidRequestIsPropagated_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &issue9274InvalidPickSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	auth, errAuth := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-post-refresh-invalid",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "claude-refresh",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errAuth != nil {
+		t.Fatal(errAuth)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded, want the selector invalid_request error after renewal")
+	}
+	if gotStatus := statusCodeFromError(errExec); gotStatus != http.StatusBadRequest {
+		t.Fatalf("Execute() error = %v, status = %d, want selector 400 rather than auth_unavailable", errExec, gotStatus)
+	}
+}

@@ -86,16 +86,22 @@ func recordClaudePickCandidateSnapshot(ctx context.Context, auths []*Auth) {
 	if trace == nil {
 		return
 	}
-	seen := make([]string, 0, len(auths))
 	now := time.Now()
+	seen := make(map[string]struct{}, len(trace.seenIDs)+len(auths))
+	for _, id := range trace.seenIDs {
+		seen[id] = struct{}{}
+	}
 	for _, auth := range auths {
 		if auth == nil || auth.ID == "" || !auth.HasValidAccessToken(now) {
 			continue
 		}
-		seen = append(seen, auth.ID)
+		if _, ok := seen[auth.ID]; ok {
+			continue
+		}
+		seen[auth.ID] = struct{}{}
+		trace.seenIDs = append(trace.seenIDs, auth.ID)
 	}
 	trace.recorded = true
-	trace.seenIDs = seen
 }
 
 func resetClaudePickCandidateTrace(ctx context.Context) {
