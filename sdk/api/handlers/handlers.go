@@ -839,6 +839,13 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		}()
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
+	// Detached handlers recover the key and provider from Gin, but only the
+	// request context carries the host's explicit native-key verification.
+	if _, set := coreusage.IsNativeKeyFromContext(newCtx); !set && !coreusage.HasCapturedIdentity(newCtx) {
+		if native, ok := coreusage.IsNativeKeyFromContext(requestCtx); ok {
+			newCtx = coreusage.WithIsNativeKey(newCtx, native)
+		}
+	}
 	newCtx = coreusage.CaptureIdentity(newCtx)
 	if cfg := h.CurrentConfig(); cfg != nil {
 		newCtx = coreauth.WithCodexExtraUserAgents(newCtx, cfg.Client.Codex.ExtraUserAgents)

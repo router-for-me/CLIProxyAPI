@@ -28,6 +28,16 @@ func Register(cfg *sdkconfig.SDKConfig) {
 	)
 }
 
+// MatchesPrincipal checks which key the built-in provider would select for the request.
+func MatchesPrincipal(ctx context.Context, r *http.Request, principal string) bool {
+	p, ok := sdkaccess.ConfigAPIKeyProvider().(*provider)
+	if !ok || principal == "" {
+		return false
+	}
+	result, errAuth := p.Authenticate(ctx, r)
+	return errAuth == nil && result != nil && result.Principal == principal
+}
+
 type provider struct {
 	name string
 	keys map[string]struct{}

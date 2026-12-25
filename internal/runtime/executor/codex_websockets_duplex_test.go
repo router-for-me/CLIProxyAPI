@@ -245,6 +245,15 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
 			ctx = coreusage.WithRequestedModelAlias(ctx, t.Name())
 			ctx = coreusage.WithHomeSelection(ctx, coreusage.HomeSelection{Model: "home-route"})
+			initialNative := boundary == "response.completed"
+			ctx = coreusage.WithCapturedIdentity(ctx, "client", "plugin:test:policy", initialNative)
+			ctx = core.WithWebsocketTurnUsageAuthorizer(ctx, func(payload []byte) (*bool, []byte, error) {
+				native := initialNative
+				if ojson.GetBytes(payload, "type").String() == "response.steer" {
+					native = !initialNative
+				}
+				return &native, nil, nil
+			})
 			capture := &codexResponseModelUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 8)}
 			coreusage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{}) })
@@ -253,6 +262,18 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			auth := &cliproxyauth.Auth{ID: "A", Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL, "websockets": "true"}}
 			req := core.Request{Model: "gpt-6-astra", Payload: []byte(`{"model":"gpt-6-astra","input":[],"instructions":"Initial settings"}`)}
 			opts := core.Options{SourceFormat: sdktranslator.FromString("codex"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: "duplex-test"}}
+			observed := 0
+			opts.WebSocketResponseObserver = func(eventCtx context.Context, event core.WebSocketResponseEvent) {
+				observed++
+				id := ojson.GetBytes(event.Payload, "response.id").String()
+				want := initialNative
+				if id == "r2" || ojson.GetBytes(event.Payload, "steer.id").Exists() {
+					want = !initialNative
+				}
+				if got, ok := coreusage.IsNativeKeyFromContext(eventCtx); !ok || got != want {
+					t.Errorf("observer %s %s native key = %v (set=%v), want %v", event.EventType, id, got, ok, want)
+				}
+			}
 			result, err := exec.ExecuteStream(ctx, auth, req, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -269,6 +290,11 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 					}
 					event := ojson.GetBytes(chunk.Payload, "type").String()
 					id := ojson.GetBytes(chunk.Payload, "response.id").String()
+					if id == "r2" || ojson.GetBytes(chunk.Payload, "steer.id").Exists() {
+						if chunk.NativeKeyUsage == nil || *chunk.NativeKeyUsage == initialNative {
+							t.Errorf("chunk %s %s did not carry refreshed usage", event, id)
+						}
+					}
 					switch {
 					case event == "response.created" && id == "r1":
 						input <- core.WebsocketInput{Payload: steer}
@@ -311,12 +337,18 @@ func TestCodexDuplexSteeringLifecycle(t *testing.T) {
 			}
 			for range result.Chunks {
 			}
+			if observed != 11 {
+				t.Errorf("observed %d upstream events, want 11", observed)
+			}
 			if connections.Load() != 1 {
 				t.Fatalf("connections=%d", connections.Load())
 			}
 			ids := make(map[string]bool)
 			for turn := range 3 {
 				record := capture.await(t)
+				if want := initialNative != (turn == 1); record.IsNativeKey != want {
+					t.Errorf("turn %d native key = %v, want %v", turn, record.IsNativeKey, want)
+				}
 				if record.HomeSelection == nil || record.HomeSelection.Reused != (turn > 0) || record.HomeSelection.Model != "home-route" {
 					t.Fatalf("turn %d accounting=%+v", turn, record.HomeSelection)
 				}

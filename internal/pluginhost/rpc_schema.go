@@ -25,6 +25,7 @@ type rpcCapabilities struct {
 	AuthProvider                             bool                         `json:"auth_provider"`
 	FrontendAuthProvider                     bool                         `json:"frontend_auth_provider"`
 	FrontendAuthProviderExclusive            bool                         `json:"frontend_auth_provider_exclusive"`
+	FrontendAuthProviderNativeKeyUsage       bool                         `json:"frontend_auth_provider_native_key_usage,omitempty"`
 	FrontendAuthProviderOmitBody             bool                         `json:"frontend_auth_provider_omit_body,omitempty"`
 	FrontendAuthOmitBody                     bool                         `json:"frontend_auth_omit_body,omitempty"`
 	Scheduler                                bool                         `json:"scheduler"`
@@ -310,6 +311,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		AuthProvider:                             hasAuthProviderCap(caps),
 		FrontendAuthProvider:                     caps.FrontendAuthProvider != nil,
 		FrontendAuthProviderExclusive:            caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderExclusive,
+		FrontendAuthProviderNativeKeyUsage:       caps.FrontendAuthProvider != nil && caps.FrontendAuthProviderNativeKeyUsage,
 		FrontendAuthProviderOmitBody:             frontendAuthProviderWantsOmitBody(caps),
 		FrontendAuthOmitBody:                     frontendAuthProviderWantsOmitBody(caps),
 		Scheduler:                                caps.Scheduler != nil,

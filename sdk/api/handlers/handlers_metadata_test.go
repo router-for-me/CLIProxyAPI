@@ -433,6 +433,25 @@ func TestGetContextWithCancelIsolatesUsagePublishFromReusedGinContext(t *testing
 	}
 }
 
+func TestGetContextWithCancelPreservesVerifiedPluginUsage(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("userApiKey", "test-key")
+	c.Set("accessProvider", "plugin:guard:policy")
+	c.Request = httptest.NewRequestWithContext(coreusage.WithIsNativeKey(t.Context(), true), http.MethodPost, "/v1/responses", nil)
+	h := &BaseAPIHandler{Cfg: &config.SDKConfig{}}
+	ctx, cancel := h.GetContextWithCancel(nil, c, context.Background())
+	defer cancel()
+	if native, ok := coreusage.IsNativeKeyFromContext(ctx); !ok || !native || coreusage.AccessProviderFromContext(ctx) != "plugin:guard:policy" {
+		t.Fatal("detached handler lost the verified plugin identity")
+	}
+	parent := coreusage.WithIsNativeKey(context.Background(), false)
+	ctx, cancelParent := h.GetContextWithCancel(nil, c, parent)
+	defer cancelParent()
+	if native, ok := coreusage.IsNativeKeyFromContext(ctx); !ok || native {
+		t.Fatal("request overrode the parent's explicit usage attribution")
+	}
+}
+
 func TestGetContextWithCancelNilGinContextDoesNotPanic(t *testing.T) {
 	handler := &BaseAPIHandler{Cfg: &config.SDKConfig{}}
 	cliCtx, cliCancel := handler.GetContextWithCancel(nil, nil, context.Background())
