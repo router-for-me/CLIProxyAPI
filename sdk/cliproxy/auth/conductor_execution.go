@@ -1926,6 +1926,9 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 			if ctx.Err() != nil {
 				return nil, nil, "", errPick
 			}
+			if isRequestStopError(errRefresh) {
+				return nil, nil, "", wrapRequestStopError(errRefresh)
+			}
 			continue
 		}
 		auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)

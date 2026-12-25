@@ -183,3 +183,28 @@ func TestInboundRequestSkipsZeroWeightClaudeAuth_Issue9274(t *testing.T) {
 		t.Fatalf("renewals = %d, want 1", got)
 	}
 }
+
+func TestInboundRenewalRequestStopEndsRequest_Issue9274(t *testing.T) {
+	manager, exec := newIssue9274Manager(t,
+		&Auth{ID: "issue9274-stop-a", Status: StatusActive},
+		&Auth{ID: "issue9274-stop-b", Status: StatusActive},
+	)
+	exec.refreshErr = issue9274StopError{}
+	err := executeIssue9274(manager)
+	if !errors.Is(err, issue9274StopError{}) || isWrappedRequestStop(err) {
+		t.Fatalf("Execute() = %T %v, want the executor's stop error", err, err)
+	}
+	if got := exec.refreshes.Load(); got != 1 {
+		t.Fatalf("renewals = %d, want 1", got)
+	}
+}
+
+type issue9274StopError struct{}
+
+func (issue9274StopError) Error() string       { return "request refused" }
+func (issue9274StopError) IsRequestStop() bool { return true }
+
+func isWrappedRequestStop(err error) bool {
+	_, wrapped := err.(requestStopError)
+	return wrapped
+}
