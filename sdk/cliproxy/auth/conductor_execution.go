@@ -2228,11 +2228,13 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	// spending the request deadline on lower-priority OAuth. Same-tier or
 	// still-expired preferred credentials still recover first. Across-priority
 	// schedulers still recover the full pool before selection.
+	recoveryPicked := false
 	if !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick) && m.claudeConcurrentRenewalMadePreferredSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
 		expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 		if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 			return auth, executor, provider, picked, true, errPick
 		}
+		recoveryPicked = true
 	}
 
 	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick)
@@ -2253,19 +2255,29 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			recoveryPicked = true
 			poolChanged = false
 		}
 		activePriority = priority
 		haveActivePriority = true
 		if current.HasValidAccessToken(time.Now()) {
-			poolChanged = true
 			if skipPick {
+				// Before any recovery pick, an already-valid credential is a new
+				// pool change. After a completed recovery pick, only a credential
+				// that was still expired at that pick is a later change. Reasserting
+				// poolChanged for a credential the pick already saw would consult
+				// the scheduler again on the same candidates.
+				if !recoveryPicked || slices.Contains(expiredBeforeIDs, id) {
+					poolChanged = true
+				}
 				continue
 			}
+			poolChanged = true
 			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			recoveryPicked = true
 			continue
 		}
 		if _, errRefresh := m.refreshAuthForRequest(withExpiredAccessTokenRefresh(ctx), id, authAccessToken(current)); errRefresh == nil {
@@ -2281,6 +2293,7 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			recoveryPicked = true
 		} else if isRequestStopError(errRefresh) {
 			return nil, nil, "", false, poolChanged, errRefresh
 		}

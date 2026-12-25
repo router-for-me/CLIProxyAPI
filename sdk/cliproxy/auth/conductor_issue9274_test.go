@@ -9248,3 +9248,132 @@ func TestClaudeIneffectiveRefreshDoesNotRepickUnchangedPool_Issue9274(t *testing
 		t.Fatalf("refresh calls = %d, want 1 ineffective recovery refresh", refreshes)
 	}
 }
+
+type issue9274ConcurrentBackupRenewExecutor struct {
+	issue9274CountingRefreshExecutor
+	manager  *Manager
+	primary  string
+	backupID string
+}
+
+func (e *issue9274ConcurrentBackupRenewExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	if auth != nil && auth.ID == e.primary && e.manager != nil && e.backupID != "" {
+		if current, ok := e.manager.GetByID(e.backupID); ok && current != nil {
+			if current.Metadata == nil {
+				current.Metadata = make(map[string]any)
+			}
+			current.Metadata["access_token"] = "concurrent-renewed-backup"
+			current.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+			if _, errUpdate := e.manager.Update(ctx, current); errUpdate != nil {
+				return nil, errUpdate
+			}
+		}
+	}
+	return e.issue9274CountingRefreshExecutor.Refresh(ctx, auth)
+}
+
+func TestClaudeConcurrentBackupRenewalDoesNotRepickAfterTierBoundaryPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274ConcurrentBackupRenewExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-concurrent-backup-tier-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-concurrent-backup-tier-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	decoy, errDecoy := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-concurrent-backup-tier-d",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-access-decoy",
+			"refresh_token": "claude-refresh-decoy",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+		},
+	})
+	if errDecoy != nil {
+		t.Fatal(errDecoy)
+	}
+	exec.manager = manager
+	exec.primary = primary.ID
+	exec.backupID = backup.ID
+
+	reg := registry.GetGlobalRegistry()
+	for _, id := range []string{primary.ID, backup.ID, decoy.ID} {
+		reg.RegisterClient(id, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	}
+	t.Cleanup(func() {
+		for _, id := range []string{primary.ID, backup.ID, decoy.ID} {
+			reg.UnregisterClient(id)
+		}
+	})
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			exclude := []string{primary.ID, backup.ID, decoy.ID}
+			for _, candidate := range req.Candidates {
+				exclude = append(exclude, candidate.ID)
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				ExcludeCandidates: exclude,
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinFillFirst,
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded after the plugin excluded every recovered candidate, want selection failure")
+	}
+	exec.mu.Lock()
+	primaryRefreshes := exec.byID[primary.ID]
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if primaryRefreshes != 1 {
+		t.Fatalf("primary refresh calls = %d, want 1", primaryRefreshes)
+	}
+	if backupRefreshes != 0 {
+		t.Fatalf("backup refresh calls = %d, want 0 after the concurrent backup renewal", backupRefreshes)
+	}
+	if scheduler.calls != 2 {
+		t.Fatalf("scheduler picks = %d, want 2 picks after the first decision and the tier-boundary recovery", scheduler.calls)
+	}
+}
