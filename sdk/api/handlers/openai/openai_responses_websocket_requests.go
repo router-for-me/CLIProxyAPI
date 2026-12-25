@@ -77,8 +77,17 @@ func normalizeResponseCreateRequest(rawJSON []byte) ([]byte, []byte, *interfaces
 }
 
 func normalizeResponseCreateTranscriptReplacement(rawJSON []byte, lastRequest []byte) ([]byte, []byte, *interfaces.ErrorMessage) {
+	return normalizeResponseCreateTranscriptReplacementWithModel(rawJSON, lastRequest, "")
+}
+
+func normalizeResponseCreateTranscriptReplacementWithModel(rawJSON []byte, lastRequest []byte, fallbackModel string) ([]byte, []byte, *interfaces.ErrorMessage) {
 	doc := ojson.NewDoc(rawJSON)
 	normalizeResponseTranscriptReplacementDoc(doc, lastRequest)
+	if strings.TrimSpace(doc.Get("model").String()) == "" {
+		if modelName := strings.TrimSpace(fallbackModel); modelName != "" {
+			_ = doc.Set("model", modelName)
+		}
+	}
 	return normalizeResponseCreateRequestDoc(doc)
 }
 
