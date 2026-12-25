@@ -536,6 +536,35 @@ func homeDispatchHeaders(ctx context.Context, headers http.Header) http.Header {
 	return headers
 }
 
+// homeDispatchHeadersForSession extends homeDispatchHeaders by aligning a
+// superseded generic X-Session-ID header when CPA resolved a higher-priority
+// harness body session (such as Claude Code metadata.user_id or an official
+// Antigravity systemInstruction triplet), so Home does not route by the stale
+// generic X-Session-ID header.
+func homeDispatchHeadersForSession(ctx context.Context, headers http.Header, sessionID string) http.Header {
+	out := homeDispatchHeaders(ctx, headers)
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || out == nil {
+		return out
+	}
+	if headerValueFromHTTPHeader(out, "X-Session-ID") == "" {
+		return out
+	}
+	shouldOverride := (strings.HasPrefix(sessionID, "agy:") && headerValueFromHTTPHeader(out, "X-Http-Session-Id") == "") ||
+		(strings.HasPrefix(sessionID, "claude:") && headerValueFromHTTPHeader(out, "X-Claude-Code-Session-Id") == "")
+	if !shouldOverride {
+		return out
+	}
+	cloned := out.Clone()
+	for k := range cloned {
+		if strings.EqualFold(k, "X-Session-ID") {
+			delete(cloned, k)
+		}
+	}
+	cloned.Set("X-Session-ID", sessionID)
+	return cloned
+}
+
 // Keep the derived identity on the Copilot lookup or attempt's own metadata.
 func setHomeCopilotCallerScope(ctx context.Context, opts *cliproxyexecutor.Options) {
 	const key = cliproxyexecutor.CallerScopeMetadataKey
@@ -1354,7 +1383,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			delete(opts.Metadata, homeDispatchedCanonicalSessionIDMetadataKey)
 		}
 	}
-	dispatchHeaders := homeDispatchHeaders(ctx, opts.Headers)
+	dispatchHeaders := homeDispatchHeadersForSession(ctx, opts.Headers, sessionID)
 	if opts.Metadata != nil {
 		nodeKind, _ := opts.Metadata[cliproxyexecutor.NodeKindMetadataKey].(string)
 		if isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); isFork {
