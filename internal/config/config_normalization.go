@@ -84,6 +84,14 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
 }
 
+// SanitizeClientCodex trims and deduplicates configured client.codex string lists.
+func (cfg *Config) SanitizeClientCodex() {
+	if cfg == nil {
+		return
+	}
+	cfg.Client.Codex.ExtraUserAgents = NormalizeCodexExtraUserAgents(cfg.Client.Codex.ExtraUserAgents)
+}
+
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
 // configured Claude fingerprint baseline values, normalizes the native
 // entrypoint and beta override lists, and resets an unknown client-request-id
@@ -104,6 +112,7 @@ func (cfg *Config) SanitizeClaudeHeaderDefaults() {
 	}
 	cfg.ClaudeHeaderDefaults.ClientRequestID = mode
 	cfg.ClaudeHeaderDefaults.UserAgent = strings.TrimSpace(cfg.ClaudeHeaderDefaults.UserAgent)
+	cfg.ClaudeHeaderDefaults.MinNativeVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.MinNativeVersion)
 	cfg.ClaudeHeaderDefaults.PackageVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.PackageVersion)
 	cfg.ClaudeHeaderDefaults.RuntimeVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.RuntimeVersion)
 	cfg.ClaudeHeaderDefaults.OS = strings.TrimSpace(cfg.ClaudeHeaderDefaults.OS)
@@ -363,9 +372,13 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 	for i := range cfg.OpenAICompatibility {
 		e := cfg.OpenAICompatibility[i]
 		e.Name = strings.TrimSpace(e.Name)
+		e.AccountID = strings.TrimSpace(e.AccountID)
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.Headers = NormalizeHeaders(e.Headers)
+		for j := range e.APIKeyEntries {
+			e.APIKeyEntries[j].AccountID = strings.TrimSpace(e.APIKeyEntries[j].AccountID)
+		}
 		if e.BaseURL == "" {
 			// Skip providers with no base-url; treated as removed
 			continue
@@ -413,6 +426,7 @@ func DefaultCredentialBaseURL(provider string) string {
 // NormalizeProviderFields applies provider defaults independently of file-only
 // filtering. Stored option trees may omit their credential and endpoint fields.
 func (e *CodexKey) NormalizeProviderFields(provider string) {
+	e.AccountID = strings.TrimSpace(e.AccountID)
 	e.Prefix = normalizeModelPrefix(e.Prefix)
 	e.BaseURL = strings.TrimSpace(e.BaseURL)
 	e.Headers = NormalizeHeaders(e.Headers)
@@ -659,6 +673,7 @@ func (cfg *Config) SanitizeClaudeKeys() {
 
 // NormalizeProviderFields also applies to persisted Claude execution options.
 func (entry *ClaudeKey) NormalizeProviderFields() {
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
 	entry.Prefix = normalizeModelPrefix(entry.Prefix)
 	entry.Headers = NormalizeHeaders(entry.Headers)
 	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
@@ -683,6 +698,7 @@ func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
 		if entry.APIKey == "" && entry.BaseURL == "" {
 			continue
 		}
+		entry.AccountID = strings.TrimSpace(entry.AccountID)
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.Headers = NormalizeHeaders(entry.Headers)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -729,12 +730,20 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					body = `{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
 				}
 				upstreamErr := pluginabi.NewError("upstream_error", body, status)
-				fail := func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+				}))
+				t.Cleanup(upstream.Close)
+				fail := func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+					if _, errDo := request.HTTPClient.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodPost, URL: upstream.URL + "/" + operation}); errDo != nil {
+						return pluginapi.ExecutorResponse{}, errDo
+					}
 					return pluginapi.ExecutorResponse{}, upstreamErr
 				}
 				plugin := &fakeExecutor{identifier: "plugin-native-provider", execute: fail, countTokens: fail,
-					executeStream: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
-						return pluginapi.ExecutorStreamResponse{}, upstreamErr
+					executeStream: func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+						_, errExecute := fail(ctx, request)
+						return pluginapi.ExecutorStreamResponse{}, errExecute
 					}}
 				host := newHostWithRecords(homeExecutorRecord(plugin, "antigravity"))
 				manager := coreauth.NewManager(nil, nil, nil)
@@ -762,6 +771,9 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					t.Fatalf("error = %v, want upstream status %d", errExecution, status)
 				}
 				record := capture.waitRecord(t, 5*time.Second)
+				if record.UpstreamEndpoint != "POST /"+operation || record.UpstreamOrigin != upstream.URL || record.UpstreamTransport != "http" {
+					t.Errorf("Home failure destination = %+v", record.UpstreamTarget)
+				}
 				if !record.Failed || record.Fail.StatusCode != status || record.Fail.Body != body || record.ExecutorType != "plugin:"+homePluginID ||
 					record.Provider != "antigravity" || record.Model != homePluginModel || record.Alias != homePluginAlias || record.AuthID != homePluginAuth ||
 					record.AuthIndex != homePluginIndex || record.AccessTokenSHA256 != coreauth.AccessTokenSHA256(&auth) || record.Generate == nil || *record.Generate != (operation != "count") {

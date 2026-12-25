@@ -173,7 +173,9 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		TokenBreakdown:        usageDetail.TokenBreakdown,
 		Provider:              provider,
 		BaseURL:               record.BaseURL,
+		UpstreamTarget:        record.UpstreamTarget,
 		AuthID:                record.AuthID,
+		AccountID:             strings.TrimSpace(record.AccountID),
 		ExecutorType:          executorType,
 		Model:                 modelName,
 		Alias:                 aliasName,
@@ -223,11 +225,13 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 
 type queuedUsageDetail struct {
 	requestDetail
+	coreusage.UpstreamTarget
 	AccountingVersion     int                         `json:"accounting_version"`
 	TokenBreakdown        coreusage.TokenBreakdown    `json:"token_breakdown"`
 	Provider              string                      `json:"provider"`
 	BaseURL               string                      `json:"base_url,omitempty"`
 	AuthID                string                      `json:"auth_id,omitempty"`
+	AccountID             string                      `json:"account_id,omitempty"`
 	ExecutorType          string                      `json:"executor_type"`
 	Model                 string                      `json:"model"`
 	Alias                 string                      `json:"alias"`

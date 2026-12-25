@@ -493,7 +493,7 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 		}
 	}
 
-	chatModelUID := helps.ResolveDevinChatModelUID(req.Model, thinkingLevel, budgetTokens)
+	chatModelUID := helps.ResolveDevinChatModelUIDContext(ctx, req.Model, thinkingLevel, budgetTokens)
 	// Only OpenAI requests use Fast and Priority as aliases. Read the original
 	// field because Responses translation to Interactions can omit it.
 	if opts.SourceFormat == sdktranslator.FormatOpenAI || opts.SourceFormat == sdktranslator.FormatOpenAIResponse {

@@ -626,6 +626,18 @@ func TestAntigravityRefreshTokenSingleFlightValidationAndProxyScoping(t *testing
 		if keyRotatedEpoch := antigravityRefreshSingleFlightKey(context.Background(), cfg, authRotatedEpoch, "shared-rt-proxy-test"); keyRotatedEpoch == keyA {
 			t.Fatalf("antigravityRefreshSingleFlightKey() matched across rotated RegistrationEpoch: %q", keyRotatedEpoch)
 		}
+		authUnifiedConsumer := authA.Clone()
+		authUnifiedConsumer.Metadata["oauth_client"] = "unified"
+		authUnifiedBusiness := authUnifiedConsumer.Clone()
+		authUnifiedBusiness.Metadata["account_track"] = "business"
+		keyUnifiedConsumer := antigravityRefreshSingleFlightKey(context.Background(), cfg, authUnifiedConsumer, "shared-rt-proxy-test")
+		keyUnifiedBusiness := antigravityRefreshSingleFlightKey(context.Background(), cfg, authUnifiedBusiness, "shared-rt-proxy-test")
+		if keyUnifiedConsumer == keyA {
+			t.Fatalf("antigravityRefreshSingleFlightKey() matched across legacy and unified clients: %q", keyUnifiedConsumer)
+		}
+		if keyUnifiedConsumer == keyUnifiedBusiness {
+			t.Fatalf("antigravityRefreshSingleFlightKey() matched across distinct unified refresh scopes: %q", keyUnifiedConsumer)
+		}
 
 		exec := NewAntigravityExecutor(cfg)
 		var wg sync.WaitGroup

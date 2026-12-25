@@ -851,6 +851,7 @@ func (h *BaseAPIHandler) webSocketResponseObserver(requestID, skipPluginID strin
 			AuthID:         ev.AuthID,
 			AuthLabel:      ev.AuthLabel,
 			AuthType:       ev.AuthType,
+			AccountID:      ev.AccountID,
 			EventType:      ev.EventType,
 			Payload:        ev.Payload,
 			Metadata:       ev.Metadata,
@@ -1113,7 +1114,7 @@ func modelListInterceptorMetadata(c *gin.Context) map[string]any {
 		}
 		meta[key] = value
 	}
-	if callerScope := requestCallerScope(c); callerScope != "" {
+	if callerScope := RequestCallerScope(c); callerScope != "" {
 		setMeta(coreexecutor.CallerScopeMetadataKey, callerScope)
 	}
 	if provider, ok := c.Get("accessProvider"); ok {

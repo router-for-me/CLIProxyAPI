@@ -1731,7 +1731,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	}
 	if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, statusCode, body); errClear != nil {
 		// Report the upstream failure rather than the cleanup failure.
-		logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+		logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 	}
 	var cfg *config.Config
 	if e != nil {
@@ -2561,6 +2561,9 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
+	if auth != nil {
+		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 	if host := resolveHost(baseURL); host != "" {
 		httpReq.Host = host
 	}

@@ -100,9 +100,9 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	_, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
-	if isAccountQuota {
+	if isUsageLimit || isAccountQuota || isCodexModelCooldownError(out) {
 		errCode = http.StatusTooManyRequests
 	}
 	statusError := statusErr{

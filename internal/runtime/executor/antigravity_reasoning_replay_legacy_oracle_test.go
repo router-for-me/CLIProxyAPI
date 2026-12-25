@@ -90,7 +90,7 @@ func legacyAntigravityFunctionCallPartLocation(payload []byte, callID string) (c
 	return -1, -1, false
 }
 
-func legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(payload []byte, itemResult ojson.Result, toolSchemas map[string]any) (contentIndex int, partIndex int, ok bool) {
+func legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(payload []byte, itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) (contentIndex int, partIndex int, ok bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
 	if name == "" || !args.Exists() {
@@ -174,7 +174,7 @@ func legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(payload []byt
 	return -1, -1, false
 }
 
-func legacyAntigravityFunctionCallProvenanceLocation(payload []byte, itemResult ojson.Result, toolSchemas map[string]any) (contentIndex int, partIndex int, ok bool) {
+func legacyAntigravityFunctionCallProvenanceLocation(payload []byte, itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) (contentIndex int, partIndex int, ok bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
 	callID := strings.TrimSpace(itemResult.Get("call_id").String())
@@ -336,7 +336,7 @@ func legacyAntigravitySetReplayItemContextHash(item []byte, payload []byte, cont
 	return item
 }
 
-func legacyInsertAntigravityReasoningReplayItemsWithSchemas(payload []byte, items [][]byte, toolSchemas map[string]any) ([]byte, bool) {
+func legacyInsertAntigravityReasoningReplayItemsWithSchemas(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	out := payload
 	changed := false
 	for _, item := range items {
@@ -374,7 +374,7 @@ func legacyInsertAntigravityReasoningReplayItemsWithSchemas(payload []byte, item
 	return out, changed
 }
 
-func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(payload []byte, itemResult ojson.Result, toolSchemas map[string]any) ([]byte, bool) {
+func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(payload []byte, itemResult ojson.Result, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
 	name := strings.TrimSpace(itemResult.Get("name").String())
 	args := itemResult.Get("args")
 	callID := strings.TrimSpace(itemResult.Get("call_id").String())
@@ -383,15 +383,14 @@ func legacyMergeAntigravityFunctionCallPartReplayWithSchemas(payload []byte, ite
 		return payload, false
 	}
 	if ci, pi, exists := legacyAntigravityFunctionCallPartLocationForReplayWithSchemas(payload, itemResult, toolSchemas); exists {
-		_, allowLegacyIDRestore := toolSchemas[name]
-		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, allowLegacyIDRestore, true)
+		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, toolSchemas[name].clientName, true)
 	}
 	// The context drifted, but an exact opaque ID match still proves this call's
 	// identity. Gemini validates a thought signature's own integrity and nothing
 	// about the history around it, so the drift costs the signature nothing: restore
 	// the native call and its signature rather than making the model re-reason.
 	if ci, pi, exists := legacyAntigravityFunctionCallProvenanceLocation(payload, itemResult, toolSchemas); exists {
-		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, false, true)
+		return restoreAntigravityNativeFunctionCallReplay(payload, ci, pi, itemResult, "", true)
 	}
 	if callID != "" {
 		stableID := util.GeminiClaudeToolUseID(callID, name, args.Raw)

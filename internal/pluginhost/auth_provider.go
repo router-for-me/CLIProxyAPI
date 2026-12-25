@@ -662,7 +662,7 @@ func (h *Host) callSingleProviderParseAuths(ctx context.Context, record capabili
 	if req.Provider == "" {
 		req.Provider = portalIdentifier
 	}
-	req.RawJSON = bytes.Clone(req.RawJSON)
+	req.RawJSON = adapterBody(req.RawJSON, provider)
 	resp, errParse := provider.ParseAuth(ctx, req)
 	if errParse != nil {
 		return nil, false, errParse

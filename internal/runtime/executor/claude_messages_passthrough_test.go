@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -122,6 +123,120 @@ func TestClaudeExecutor_DirectMessagesOfficialUpstreamPreservesCallerShape(t *te
 	if ojson.GetBytes(seenBody, "messages.0.content.0.cache_control").Exists() {
 		t.Fatal("direct Messages request gained a synthetic cache breakpoint")
 	}
+}
+
+func TestClaudeMinNativeVersionPreservesInteractiveRequests(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`upstream:
+  claude:
+    header-defaults:
+      user-agent: "claude-cli/2.1.352 (external, cli)"
+      min-native-version: "2.1.321"
+    cloak:
+      entrypoint: "sdk-cli"
+      system-prompt-prefix: "cloak only"
+      cache-ttl: "5m"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clientUA = "claude-cli/2.1.351 (external, cli)"
+	for _, method := range []string{"Execute", "ExecuteStream", "CountTokens"} {
+		t.Run(method, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"model":"claude-sonnet-4-6","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.abc; cc_entrypoint=cli;"},{"type":"text","text":"native instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hello"}]}`)
+			if method != "CountTokens" {
+				if errSet := doc.Set("metadata.user_id", claudeNativeHelperUserID); errSet != nil {
+					t.Fatal(errSet)
+				}
+			}
+			req := cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: doc.Bytes()}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Headers: buildIssue8671NativeHeaders(clientUA)}
+			auth := directClaudeOAuthAuth()
+			auth.ID = "issue-9273-" + method
+			body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
+			if got := headers.Get("User-Agent"); got != clientUA {
+				t.Errorf("User-Agent = %q, want %q", got, clientUA)
+			}
+			system := ojson.GetBytes(body, "system").Array()
+			if method != "CountTokens" {
+				if len(system) != 2 || extractClaudeBillingTagValue(system[0].Get("text").String(), "cc_entrypoint") != "cli" {
+					t.Fatalf("expected native CLI billing and caller instructions, got %s", ojson.GetBytes(body, "system").Raw)
+				}
+				system = system[1:]
+			}
+			if len(system) != 1 || system[0].Get("text").String() != "native instructions" {
+				t.Fatalf("native system prompt was rewritten: %s", ojson.GetBytes(body, "system").Raw)
+			}
+			if countCacheControls(body) != 1 || system[0].Get("cache_control.ttl").String() != "1h" {
+				t.Errorf("expected only the caller's 1h cache marker, got %s", body)
+			}
+		})
+	}
+}
+
+func TestClaudeExecutor_AnthropicEmptyTextBlocks(t *testing.T) {
+	const model = "claude-haiku-5-5"
+	const history = `[{"role":"user","content":"Say hello."},{"role":"assistant","content":[{"type":"text","text":""}]},{"role":"user","content":"Try again."}]`
+	const payload = `{"model":"claude-haiku-5-5","max_tokens":8,"messages":` + history + `}`
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+	for _, method := range []string{"Execute", "ExecuteStream", "CountTokens"} {
+		t.Run(method, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
+			body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), directClaudeAPIKeyAuth(), req, opts, method)
+			messages := ojson.GetBytes(body, "messages")
+			last := messages.Get("1.content")
+			if last.IsArray() { // Automatic cache control can wrap the last user string.
+				last = last.Get("0.text")
+			}
+			if messages.Get("#").Int() != 2 || messages.Get("0.content").String() != "Say hello." || messages.Get("1.role").String() != "user" || last.String() != "Try again." {
+				t.Fatalf("want only the two user turns, got %s", messages.Raw)
+			}
+		})
+		t.Run(method+"/payload override stays final", func(t *testing.T) {
+			cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: model, Match: []map[string]any{{"messages.1.role": "user"}}}},
+				Params: map[string]any{"messages.1.content": []any{map[string]any{"type": "text", "text": ""}}},
+			}}}}
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
+			body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), directClaudeAPIKeyAuth(), req, opts, method)
+			if ojson.GetBytes(body, "messages.#").Int() != 2 || ojson.GetBytes(body, "messages.1.content.0.text").Raw != `""` {
+				t.Fatalf("payload rule did not apply to cleaned history or was overwritten: %s", body)
+			}
+		})
+	}
+
+	t.Run("mixed content", func(t *testing.T) {
+		const keep = `{"type":"thinking","thinking":"plan","signature":"` + preservedThinkingTestSignature + `"},{"type":"text","text":"  "},{"type":"tool_use","id":"call_1","name":"lookup","input":{"text":""}}`
+		const mixed = `{"model":"claude-haiku-5-5","max_tokens":8,"messages":[
+			{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]},
+			{"role":"assistant","content":[{"type":"text","text":""},` + keep + `,{"type":"text","text":""}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]}`
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(mixed)}
+		body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), directClaudeAPIKeyAuth(), req, opts, "Execute")
+		want := ojson.Parse(`[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]},
+			{"role":"assistant","content":[` + keep + `]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}]`)
+		if got := ojson.GetBytes(body, "messages"); !reflect.DeepEqual(got.Value(), want.Value()) {
+			t.Fatalf("mixed content = %s, want %s", got.Raw, want.Raw)
+		}
+	})
+
+	t.Run("translated content", func(t *testing.T) {
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":""},{"text":"hello"}]}]}`)}
+		body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), directClaudeAPIKeyAuth(), req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}, "Execute")
+		if ojson.GetBytes(body, "messages.0.content.#").Int() != 1 || ojson.GetBytes(body, "messages.0.content.0.text").String() != "hello" {
+			t.Fatalf("translated content = %s", ojson.GetBytes(body, "messages").Raw)
+		}
+	})
+
+	t.Run("third-party gateway", func(t *testing.T) {
+		auth := directClaudeAPIKeyAuth()
+		auth.Attributes["base_url"] = "https://gateway.example.com"
+		req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
+		body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), auth, req, opts, "Execute")
+		if got := ojson.GetBytes(body, "messages"); got.Get("#").Int() != 3 || got.Get("1.content.0.text").Raw != `""` {
+			t.Fatalf("gateway history changed: %s", got.Raw)
+		}
+	})
 }
 
 func directClaudeAPIKeyAuth() *cliproxyauth.Auth {

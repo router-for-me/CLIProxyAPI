@@ -96,6 +96,174 @@ func TestResponsesSSEFramerUsesErrorEventOverPayloadType(t *testing.T) {
 	}
 }
 
+func TestResponsesSSEFramerDoesNotPromoteNonTerminalPayloadOnTerminalEvent(t *testing.T) {
+	t.Run("reproduction keeps output_item.done intact and delivers real response.completed", func(t *testing.T) {
+		var output bytes.Buffer
+		framer := &responsesSSEFramer{}
+		chunks := []string{
+			"event: response.output_item.done",
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}`,
+			`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}`,
+			"event: response.completed",
+		}
+		for _, chunk := range chunks {
+			framer.WriteChunk(&output, []byte(chunk))
+		}
+		if framer.terminalEvent != "" {
+			t.Fatalf("mismatched terminal event promoted non-terminal payload: terminal=%q output=%q", framer.terminalEvent, output.String())
+		}
+
+		framer.WriteChunk(&output, []byte(`data: {"type":"response.completed","response":{"id":"resp-1","status":"completed","output":[{"type":"message","id":"msg_9"}]}}`))
+		framer.Flush(&output)
+
+		if framer.terminalEvent != "response.completed" {
+			t.Fatalf("terminal event = %q, want response.completed", framer.terminalEvent)
+		}
+
+		frames := strings.Split(strings.TrimSpace(output.String()), "\n\n")
+		if len(frames) != 3 {
+			t.Fatalf("expected 3 SSE frames, got %d: %q", len(frames), output.String())
+		}
+
+		if gotEvent := responsesSSEEventName([]byte(frames[1])); gotEvent != "response.output_item.done" {
+			t.Fatalf("second frame event = %q, want response.output_item.done; frame=%q", gotEvent, frames[1])
+		}
+		secondPayload, ok := responsesSSEDataPayload([]byte(frames[1]))
+		if !ok {
+			t.Fatalf("second frame missing data payload: %q", frames[1])
+		}
+		if ojson.GetBytesNoCopy(secondPayload, "type").String() != "response.output_item.done" ||
+			ojson.GetBytesNoCopy(secondPayload, "item.id").String() != "fc_1" {
+			t.Fatalf("second frame payload altered: %s", secondPayload)
+		}
+		if ojson.GetBytesNoCopy(secondPayload, "response").Exists() {
+			t.Fatalf("response.output was grafted onto non-terminal payload: %s", secondPayload)
+		}
+
+		completedPayload, ok := responsesSSEDataPayload([]byte(frames[2]))
+		if !ok {
+			t.Fatalf("third frame missing data payload: %q", frames[2])
+		}
+		if ojson.GetBytesNoCopy(completedPayload, "type").String() != "response.completed" ||
+			ojson.GetBytesNoCopy(completedPayload, "response.id").String() != "resp-1" ||
+			ojson.GetBytesNoCopy(completedPayload, "response.output.0.id").String() != "msg_9" {
+			t.Fatalf("real response.completed lost or altered: %s", completedPayload)
+		}
+	})
+
+	t.Run("records mispaired output_item.done for empty completion repair", func(t *testing.T) {
+		var output bytes.Buffer
+		framer := &responsesSSEFramer{}
+		for _, chunk := range []string{
+			"event: response.output_item.done",
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}`,
+			`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1"}}`,
+			"event: response.completed",
+			`data: {"type":"response.completed","response":{"id":"resp-2","status":"completed","output":[]}}`,
+		} {
+			framer.WriteChunk(&output, []byte(chunk))
+		}
+		framer.Flush(&output)
+
+		frames := strings.Split(strings.TrimSpace(output.String()), "\n\n")
+		if len(frames) != 3 {
+			t.Fatalf("expected 3 SSE frames, got %d: %q", len(frames), output.String())
+		}
+		completedPayload, ok := responsesSSEDataPayload([]byte(frames[2]))
+		if !ok {
+			t.Fatalf("missing completed payload: %q", frames[2])
+		}
+		if got := ojson.GetBytesNoCopy(completedPayload, "response.output.#").Int(); got != 2 {
+			t.Fatalf("repaired response.output count = %d, want 2; payload=%s", got, completedPayload)
+		}
+		if ojson.GetBytesNoCopy(completedPayload, "response.output.0.id").String() != "rs_1" ||
+			ojson.GetBytesNoCopy(completedPayload, "response.output.1.id").String() != "fc_1" {
+			t.Fatalf("repaired response.output missing recorded items: %s", completedPayload)
+		}
+	})
+
+	t.Run("terminal event names do not terminate non-terminal payloads", func(t *testing.T) {
+		for _, streamEvent := range []string{"response.completed", "response.incomplete", "response.done", "response.failed", "response.error", "error"} {
+			t.Run(streamEvent, func(t *testing.T) {
+				h, recorder, c, flusher := newResponsesStreamTestHandler(t)
+				data := make(chan []byte, 4)
+				errs := make(chan *interfaces.ErrorMessage)
+				data <- []byte("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n")
+				data <- []byte("event: " + streamEvent + "\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+				data <- []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-real\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\"}]}}\n\n")
+				close(data)
+				close(errs)
+
+				h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, &responsesSSEFramer{canComplete: func() bool { return true }})
+
+				got := recorder.Body.String()
+				frames := strings.Split(strings.TrimSpace(got), "\n\n")
+				if len(frames) != 3 {
+					t.Fatalf("expected 3 SSE frames, got %d: %q", len(frames), got)
+				}
+				if gotEvent := responsesSSEEventName([]byte(frames[1])); gotEvent != "response.output_text.delta" {
+					t.Fatalf("second frame event = %q, want response.output_text.delta; frame=%q", gotEvent, frames[1])
+				}
+				deltaPayload, ok := responsesSSEDataPayload([]byte(frames[1]))
+				if !ok || ojson.GetBytesNoCopy(deltaPayload, "response").Exists() {
+					t.Fatalf("non-terminal delta frame corrupted: %q", frames[1])
+				}
+				if !strings.Contains(frames[2], "resp-real") {
+					t.Fatalf("real completion dropped: %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("error event names still terminate error-typed and untyped payloads", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			frame string
+		}{
+			{name: "error with provider.error", frame: "event: error\ndata: {\"type\":\"provider.error\",\"message\":\"failed\"}\n\n"},
+			{name: "response.failed with rate_limit_error", frame: "event: response.failed\ndata: {\"type\":\"rate_limit_error\",\"message\":\"limited\"}\n\n"},
+			{name: "response.error with untyped message", frame: "event: response.error\ndata: {\"message\":\"upstream failed\"}\n\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var output bytes.Buffer
+				framer := &responsesSSEFramer{}
+				framer.WriteChunk(&output, []byte(tc.frame))
+				if framer.terminalEvent != "error" || framer.terminalError == nil {
+					t.Fatalf("expected error termination, got terminal=%q err=%v output=%q", framer.terminalEvent, framer.terminalError, output.String())
+				}
+			})
+		}
+	})
+
+	t.Run("newline in non-terminal payload type strips terminal event without header injection", func(t *testing.T) {
+		var output bytes.Buffer
+		framer := &responsesSSEFramer{}
+		framer.WriteChunk(&output, []byte("event: response.completed\ndata: {\"type\":\"custom\\nevent: injected\"}\n\n"))
+		if framer.terminalEvent != "" {
+			t.Fatalf("terminal event = %q, want empty", framer.terminalEvent)
+		}
+		got := output.String()
+		if gotEvent := responsesSSEEventName(output.Bytes()); gotEvent != "" {
+			t.Fatalf("unsafe event header emitted: event=%q output=%q", gotEvent, got)
+		}
+		if strings.HasPrefix(got, "event:") || strings.Contains(got, "\nevent:") {
+			t.Fatalf("unexpected event line emitted: %q", got)
+		}
+		if !strings.Contains(got, `data: {"type":"custom\nevent: injected"}`) {
+			t.Fatalf("payload was lost: %q", got)
+		}
+	})
+
+	t.Run("whitespace-only payload type still falls back to terminal event", func(t *testing.T) {
+		var output bytes.Buffer
+		framer := &responsesSSEFramer{}
+		framer.WriteChunk(&output, []byte("event: response.completed\ndata: {\"type\":\"   \",\"response\":{\"id\":\"resp-ws\",\"status\":\"completed\"}}\n\n"))
+		if framer.terminalEvent != "response.completed" {
+			t.Fatalf("terminal event = %q, want response.completed", framer.terminalEvent)
+		}
+	})
+}
+
 func TestForwardResponsesStreamPreservesResponseFailedEventAndEnvelopeForAllClients(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

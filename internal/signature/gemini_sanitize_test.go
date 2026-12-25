@@ -1,11 +1,13 @@
 package signature
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 )
@@ -1105,4 +1107,23 @@ func TestSanitizeGeminiRequestThoughtSignatures_IgnoresNullServerSideToolFields(
 			t.Fatalf("non-object toolCall skipped bypass injection: got %q, want %q; out=%s", got, GeminiSkipThoughtSignatureValidator, out)
 		}
 	})
+}
+
+func TestSanitizeGeminiRequestThoughtSignaturesDocContextCarriesRequestID(t *testing.T) {
+	hook := newSignatureDebugHook(t)
+	const reqID = "019b9281-sig-0001"
+	ctx := util.WithRequestID(context.Background(), reqID)
+
+	doc := ojson.NewDocString(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"a","args":{}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"name":"b","args":{}},"thoughtSignature":"skip_thought_signature_validator"}]}]}`)
+	SanitizeGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+
+	entries := hook.AllEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected sanitized debug log entry")
+	}
+	for _, entry := range entries {
+		if got := entry.Data["request_id"]; got != reqID {
+			t.Fatalf("request_id = %v, want %q (msg=%q)", got, reqID, entry.Message)
+		}
+	}
 }

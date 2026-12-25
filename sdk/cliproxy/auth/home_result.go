@@ -49,20 +49,24 @@ func (m *Manager) ReportHomeUnauthorized(ctx context.Context, auth *Auth, provid
 	if len(upstreamBody) > 0 {
 		failureBody = string(upstreamBody[0])
 	}
-	m.reportHomeUnauthorized(ctx, auth, provider, model, AccessTokenSHA256(auth), failureBody)
+	m.reportHomeUnauthorized(ctx, auth, provider, model, AccessTokenSHA256(auth), failureBody, coreusage.UpstreamObserverFromContext(ctx).Snapshot())
 }
 
-func (m *Manager) reportHomeUnauthorized(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256, failureBody string) {
+func (m *Manager) reportHomeUnauthorized(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256, failureBody string, target coreusage.UpstreamTarget) {
 	if m == nil {
 		return
 	}
 	if failureBody == "" {
 		failureBody = "upstream unauthorized"
 	}
-	publishHomeCredentialFailure(ctx, auth, provider, model, accessTokenSHA256, coreusage.Failure{StatusCode: http.StatusUnauthorized, Body: failureBody})
+	publishHomeCredentialFailureWithTarget(ctx, auth, provider, model, accessTokenSHA256, coreusage.Failure{StatusCode: http.StatusUnauthorized, Body: failureBody}, target)
 }
 
 func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256 string, failure coreusage.Failure) {
+	publishHomeCredentialFailureWithTarget(ctx, auth, provider, model, accessTokenSHA256, failure, coreusage.UpstreamTarget{})
+}
+
+func publishHomeCredentialFailureWithTarget(ctx context.Context, auth *Auth, provider, model, accessTokenSHA256 string, failure coreusage.Failure, target coreusage.UpstreamTarget) {
 	if auth == nil {
 		return
 	}
@@ -94,6 +98,7 @@ func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, mod
 	coreusage.PublishRecord(ctx, coreusage.Record{
 		Provider:          provider,
 		ExecutorType:      homeResultExecutorType,
+		UpstreamTarget:    target,
 		Model:             model,
 		Alias:             alias,
 		APIKey:            coreusage.APIKeyFromContext(ctx),
@@ -103,6 +108,7 @@ func publishHomeCredentialFailure(ctx context.Context, auth *Auth, provider, mod
 		ParentSessionID:   clientMeta.ParentSessionID,
 		AuthID:            auth.ID,
 		AuthIndex:         authIndex,
+		AccountID:         auth.ConfiguredAccountID(),
 		AccessTokenSHA256: accessTokenSHA256,
 		AuthType:          auth.AuthKind(),
 		Source:            auth.AuthSourceKind(),

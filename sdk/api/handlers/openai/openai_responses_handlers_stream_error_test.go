@@ -719,6 +719,88 @@ func TestForwardResponsesStreamUsesResponseFailedForCodexHeadersWithCustomOrigin
 	}
 }
 
+func TestForwardResponsesStreamUsesResponseFailedForConfiguredExtraUserAgents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	parsed, errParse := sdkconfig.ParseConfigBytes([]byte("client:\n  codex:\n    extra-user-agents:\n      - orca_desktop\n"))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes error: %v", errParse)
+	}
+	sdkCfg := parsed.SDKConfig
+
+	cases := []struct {
+		name          string
+		headers       map[string]string
+		wantFailedEvt bool
+	}{
+		{
+			name: "configured orca_desktop UA without codex headers",
+			headers: map[string]string{
+				"Originator": "orca_desktop",
+				"User-Agent": "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)",
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "configured orca_desktop originator only",
+			headers: map[string]string{
+				"Originator": "orca_desktop",
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "built-in Codex Desktop always supported",
+			headers: map[string]string{
+				"User-Agent": "Codex Desktop/26.803.41515",
+			},
+			wantFailedEvt: true,
+		},
+		{
+			name: "unconfigured desktop app stays non-codex",
+			headers: map[string]string{
+				"Originator": "other_desktop",
+				"User-Agent": "other_desktop/1.0.0",
+			},
+			wantFailedEvt: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := handlers.NewBaseAPIHandlers(&sdkCfg, nil)
+			h := NewOpenAIResponsesAPIHandler(base)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			for k, v := range tc.headers {
+				c.Request.Header.Set(k, v)
+			}
+
+			flusher, ok := c.Writer.(http.Flusher)
+			if !ok {
+				t.Fatal("expected gin writer to implement http.Flusher")
+			}
+
+			data := make(chan []byte, 3)
+			data <- []byte("event: response.created\ndata: " + `{"type":"response.created","sequence_number":0,"response":{"id":"resp_test","object":"response","status":"in_progress","model":"gpt-6.2-sol","output":[]}}` + "\n\n")
+			data <- []byte("event: error\ndata: " + `{"type":"error","sequence_number":1,"error":{"message":"blocked","type":"invalid_request","param":null,"code":"cyber_policy"}}` + "\n\n")
+			close(data)
+			errs := make(chan *interfaces.ErrorMessage)
+			close(errs)
+
+			h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+			body := recorder.Body.String()
+			if tc.wantFailedEvt && !strings.Contains(body, "event: response.failed") {
+				t.Fatalf("missing response.failed event: %q", body)
+			}
+			if !tc.wantFailedEvt && !strings.Contains(body, "event: error") {
+				t.Fatalf("missing error event: %q", body)
+			}
+		})
+	}
+}
+
 func TestForwardResponsesStreamExposesTransportErrorAfterOutputForCodex(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -902,6 +984,18 @@ func TestForwardResponsesStreamSanitizesPayloadErrorsAndStopsAtFailure(t *testin
 		{
 			name:  "top level error fields",
 			frame: "data: {\"code\":\"failed\",\"message\":\"token=payload-secret\"}\n\n",
+		},
+		{
+			name:  "non-filter incomplete with nested error",
+			frame: `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"error":{"code":"failed","message":"token=payload-secret"}}}` + "\n\n",
+		},
+		{
+			name:  "explicit error event overrides content filter details",
+			frame: "event: error\n" + `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"error":{"code":"cyber","message":"token=payload-secret"}}}` + "\n\n",
+		},
+		{
+			name:  "top-level error overrides content filter details",
+			frame: `data: {"type":"response.incomplete","error":{"code":"failed","message":"token=payload-secret"},"response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"error":{"code":"cyber","message":"blocked"}}}` + "\n\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -309,18 +310,61 @@ func isNonBypassAntigravitySignatureValue(value ojson.Result) bool {
 	return s != "" && !internalsignature.IsGeminiThoughtSignatureBypass(internalsignature.SignaturePayloadWithoutProviderPrefix(s))
 }
 
-func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) context.Context {
+// withRequestCredentialTrackingForProviders initializes request attempted-auth
+// tracking and skips Antigravity payload classification when the request cannot
+// route to Antigravity (standalone routes without "antigravity" in normalized
+// providers). Home-mode requests still classify eagerly because the control
+// plane resolves target providers at dispatch time. If a reused context had
+// previously skipped Antigravity classification and later enters a route that
+// can reach Antigravity, withAntigravityRequestCredentialTracking upgrades it
+// in place without dropping prior attempt state.
+func (m *Manager) withRequestCredentialTrackingForProviders(ctx context.Context, normalized []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) context.Context {
+	if (m != nil && m.HomeEnabled()) || hasAntigravityProvider(normalized) {
+		return withAntigravityRequestCredentialTracking(ctx, req, opts)
+	}
 	if requestAttemptedAuthsFromContext(ctx) != nil {
 		return ctx
 	}
 	ctx = withRequestAttemptedAuths(ctx)
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	attempts.allowOrdinaryFailover = true
+	attempts.skipAntigravityMaterial = true
+	return ctx
+}
+
+func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) context.Context {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	upgrading := false
+	if attempts != nil {
+		attempts.mu.Lock()
+		upgrading = attempts.skipAntigravityMaterial
+		attempts.mu.Unlock()
+		if !upgrading {
+			return ctx
+		}
+	} else {
+		ctx = withRequestAttemptedAuths(ctx)
+		attempts = requestAttemptedAuthsFromContext(ctx)
+	}
 	bound, signed := classifyAntigravityRequestMaterialForFormat(opts.SourceFormat, req.Payload)
 	if len(opts.OriginalRequest) > 0 && !bytes.Equal(opts.OriginalRequest, req.Payload) {
 		origBound, origSigned := classifyAntigravityRequestMaterialForFormat(opts.SourceFormat, opts.OriginalRequest)
 		bound = bound || origBound
 		signed = signed || origSigned
 	}
-	attempts := requestAttemptedAuthsFromContext(ctx)
+	if upgrading {
+		attempts.mu.Lock()
+		attempts.skipAntigravityMaterial = false
+		if bound {
+			attempts.boundRequestMaterial = true
+			attempts.allowOrdinaryFailover = false
+		}
+		if signed {
+			attempts.signedRequestMaterial = true
+		}
+		attempts.mu.Unlock()
+		return ctx
+	}
 	attempts.boundRequestMaterial = bound
 	attempts.signedRequestMaterial = signed
 	attempts.allowOrdinaryFailover = !bound
@@ -333,6 +377,12 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 func tightenAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktranslator.Format, payload []byte) {
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	if attempts == nil || len(payload) == 0 {
+		return
+	}
+	attempts.mu.Lock()
+	skip := attempts.skipAntigravityMaterial
+	attempts.mu.Unlock()
+	if skip {
 		return
 	}
 	bound, signed := classifyAntigravityRequestMaterialForFormat(sourceFormat, payload)
@@ -362,7 +412,9 @@ func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Form
 	if cliproxysession.IsAntigravityPromptCacheKeepalivePayload(payload) {
 		bound = true
 	}
-	root := ojson.ParseBytes(payload)
+	// Read-only traversal: root and its child results never escape this function
+	// and payload is never mutated, so zero-copy parsing avoids cloning the body.
+	root := util.ParseGJSONBytesNoCopy(payload)
 	if !root.IsObject() && !root.IsArray() {
 		return bound, signed
 	}

@@ -191,6 +191,12 @@ func CodexResponsesLiteRequestForAuthDoc(doc *ojson.Doc, modelName string, auth 
 // reasoning effort is present on Responses-Lite models (#7270), whereas
 // standard Responses requests without reasoning effort succeed (#7384).
 func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) bool {
+	return CodexRequestHasReasoningForHostedImageDocWithItems(doc, nil, model)
+}
+
+// CodexRequestHasReasoningForHostedImageDocWithItems behaves like
+// CodexRequestHasReasoningForHostedImageDoc while reusing inputItems.
+func CodexRequestHasReasoningForHostedImageDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, model string) bool {
 	if thinking.HasThinkingSuffix(model) {
 		return true
 	}
@@ -209,14 +215,18 @@ func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) boo
 			return true
 		}
 	}
-	if input := doc.Get("input"); input.IsArray() {
-		for _, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
-				continue
-			}
-			if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
-				return true
-			}
+	items := inputItems
+	if items == nil {
+		if input := doc.Get("input"); input.IsArray() {
+			items = input.Array()
+		}
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.Get("type").String()) != "configuration_update" {
+			continue
+		}
+		if effort := item.Get("reasoning.effort"); effort.Exists() && effort.Type != ojson.Null && strings.TrimSpace(effort.String()) != "" {
+			return true
 		}
 	}
 	return false
@@ -227,6 +237,13 @@ func CodexRequestHasReasoningForHostedImageDoc(doc *ojson.Doc, model string) boo
 // Native Codex Responses Lite cannot serve forced hosted images, while API-key, SIWC,
 // explicit passthrough, and standalone Images API requests retain their own contracts.
 func ValidateCodexHostedImageGenerationDoc(doc *ojson.Doc, upstreamHeaders http.Header, cfg *config.Config, nativeCodex bool) error {
+	return ValidateCodexHostedImageGenerationDocWithItems(doc, nil, upstreamHeaders, cfg, nativeCodex)
+}
+
+// ValidateCodexHostedImageGenerationDocWithItems validates forced hosted image_generation
+// using pre-parsed inputItems when available, or streaming scan fallback when nil, so
+// mutated large input arrays are never materialized.
+func ValidateCodexHostedImageGenerationDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, upstreamHeaders http.Header, cfg *config.Config, nativeCodex bool) error {
 	if !nativeCodex || doc == nil || (cfg != nil && cfg.DisableImageGeneration == config.DisableImageGenerationPassthrough) {
 		return nil
 	}
@@ -234,40 +251,42 @@ func ValidateCodexHostedImageGenerationDoc(doc *ojson.Doc, upstreamHeaders http.
 	if !CodexModelUsesResponsesLite(model) && !CodexResponsesLiteRequestDoc(doc, upstreamHeaders) {
 		return nil
 	}
-	if !codexRequestForcesImageGenerationDoc(doc) {
+	if !codexRequestForcesImageGenerationDocWithItems(doc, inputItems) {
 		return nil
 	}
 	return cliproxyauth.NewRequestScopedError("Hosted image_generation cannot be forced on this Codex Responses-Lite route. Use /v1/images/generations or /v1/images/edits instead.", http.StatusBadRequest)
 }
 
-func codexCollectDeclaredToolsDoc(doc *ojson.Doc) []ojson.Result {
-	var tools []ojson.Result
-	if declared := doc.Get("tools"); declared.IsArray() {
-		tools = append(tools, declared.Array()...)
-	}
-	if input := doc.Get("input"); input.IsArray() {
-		for _, item := range input.Array() {
-			if strings.TrimSpace(item.Get("type").String()) == "additional_tools" {
-				if declared := item.Get("tools"); declared.IsArray() {
-					tools = append(tools, declared.Array()...)
-				}
+func codexDeclaredToolKindsDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) (hasImageGen, hasOther bool) {
+	classify := func(tools []ojson.Result) {
+		for _, tool := range tools {
+			if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
+				hasImageGen = true
+			} else {
+				hasOther = true
 			}
 		}
 	}
-	return tools
+	if declared := doc.Get("tools"); declared.IsArray() {
+		classify(declared.Array())
+	}
+	if inputItems != nil {
+		for _, item := range inputItems {
+			if strings.TrimSpace(item.Get("type").String()) == "additional_tools" {
+				if declared := item.Get("tools"); declared.IsArray() {
+					classify(declared.Array())
+				}
+			}
+		}
+		return hasImageGen, hasOther
+	}
+	addImageGen, addOther := docScanAdditionalToolKinds(doc)
+	return hasImageGen || addImageGen, hasOther || addOther
 }
 
-func codexRequestForcesImageGenerationDoc(doc *ojson.Doc) bool {
-	tools := codexCollectDeclaredToolsDoc(doc)
-	hasImageGen := false
-	allImageGen := len(tools) > 0
-	for _, tool := range tools {
-		if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
-			hasImageGen = true
-		} else {
-			allImageGen = false
-		}
-	}
+func codexRequestForcesImageGenerationDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) bool {
+	hasImageGen, hasOther := codexDeclaredToolKindsDocWithItems(doc, inputItems)
+	allImageGen := hasImageGen && !hasOther
 	if !hasImageGen {
 		return false
 	}

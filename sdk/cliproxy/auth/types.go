@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -166,7 +168,21 @@ type Auth struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq          uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when auth-level availability recovered (re-enable, cooldown
+	// clear, grant/auth recovery, or recovery success). Late failures stamped
+	// at or below it predated recovery and must not re-disable the credential.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when auth-level quota was reset or restored (ResetQuota, operator
+	// verify release, Devin early restoration, or expired credential_quota).
+	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
 	quotaForceCooldownUntil      time.Time `json:"-"`
 	credQuotaForceUntil          time.Time `json:"-"`
@@ -424,7 +440,23 @@ type ModelState struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq             uint64    `json:"-"`
+	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when this model's availability recovered. Late failures stamped
+	// at or below it predated recovery and must not re-cool this model.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when this model's quota was reset or restored. Late quota/rate-limit
+	// failures stamped at or below it must not re-cool this model.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when this model's non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
+	// QuotaResetFenceAt retains the latest model-level quota reset timestamp
+	// even after a subsequent post-reset result clears QuotaResetAt, so late
+	// feedback started before that reset remains fenced across serialization.
+	QuotaResetFenceAt               time.Time `json:"quota_reset_fence_at,omitzero"`
 	forceCooldownUntil              time.Time `json:"-"`
 	quotaForceCooldownUntil         time.Time `json:"-"`
 	nonQuotaCooldownUntil           time.Time `json:"-"`
@@ -988,7 +1020,9 @@ func (a *Auth) AccountInfo() (string, string) {
 	if a == nil {
 		return "", ""
 	}
-	switch a.AuthKind() {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	switch a.authKindLocked() {
 	case AuthKindOAuth:
 		if a.Metadata != nil {
 			if v, ok := a.Metadata["email"].(string); ok {
@@ -1008,7 +1042,7 @@ func (a *Auth) AccountInfo() (string, string) {
 		}
 		return "oauth", ""
 	case AuthKindAPIKey:
-		if apiKey := authAttribute(a, AttributeAPIKey); apiKey != "" {
+		if apiKey := authAttributeLocked(a, AttributeAPIKey); apiKey != "" {
 			return "api_key", apiKey
 		}
 		return "api_key", ""
@@ -1019,6 +1053,12 @@ func (a *Auth) AccountInfo() (string, string) {
 
 // IsCodexUseSIWC reports whether a Codex auth record is configured to use its nested "siwc" section.
 func IsCodexUseSIWC(a *Auth) bool {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return isCodexUseSIWCLocked(a)
+}
+
+func isCodexUseSIWCLocked(a *Auth) bool {
 	if a == nil {
 		return false
 	}
@@ -1046,20 +1086,24 @@ func IsCodexUseSIWC(a *Auth) bool {
 	return false
 }
 
-// IsCodexClientUserAgent reports whether userAgent identifies a Codex client.
-func IsCodexClientUserAgent(userAgent string) bool {
+// IsCodexClientUserAgent reports whether userAgent identifies a Codex client,
+// matching both the built-in Codex client User-Agents and any configured extra User-Agents.
+func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	ua := strings.ToLower(strings.TrimSpace(userAgent))
 	if ua == "" {
 		return false
 	}
-	return strings.Contains(ua, "codex-desktop") ||
+	if strings.Contains(ua, "codex-desktop") ||
 		strings.Contains(ua, "codex desktop") ||
 		strings.Contains(ua, "codex-rs") ||
 		strings.Contains(ua, "codex_cli_rs") ||
 		strings.Contains(ua, "codex-tui") ||
 		strings.Contains(ua, "codex_exec") ||
 		strings.Contains(ua, "codex-acp") ||
-		strings.Contains(ua, "codex_acp")
+		strings.Contains(ua, "codex_acp") {
+		return true
+	}
+	return internalconfig.MatchCodexExtraUserAgent(userAgent, extraUserAgents)
 }
 
 func headerValueFromHTTPHeader(headers http.Header, name string) string {
@@ -1083,6 +1127,54 @@ func headerValueFromHTTPHeader(headers http.Header, name string) string {
 }
 
 type codexClientRequestContextKey struct{}
+type codexExtraUserAgentsContextKey struct{}
+
+type codexExtraUserAgentsSnapshot struct {
+	values []string
+}
+
+// WithCodexExtraUserAgents stores configured extra Codex client User-Agent identifiers in ctx.
+// Even an empty list is stored as an explicit snapshot so later asynchronous stages do not
+// re-read a hot-reloaded configuration for an in-flight request.
+func WithCodexExtraUserAgents(ctx context.Context, extraUserAgents []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := internalconfig.NormalizeCodexExtraUserAgents(extraUserAgents)
+	return context.WithValue(ctx, codexExtraUserAgentsContextKey{}, codexExtraUserAgentsSnapshot{
+		values: slices.Clone(normalized),
+	})
+}
+
+// WithCodexExtraUserAgentsIfUnset stores configured extra Codex client User-Agent identifiers
+// in ctx only when ctx does not already carry an explicit snapshot (including an empty snapshot).
+func WithCodexExtraUserAgentsIfUnset(ctx context.Context, extraUserAgents []string) context.Context {
+	if _, hasSnapshot := codexExtraUserAgentsSnapshotFromContext(ctx); hasSnapshot {
+		return ctx
+	}
+	return WithCodexExtraUserAgents(ctx, extraUserAgents)
+}
+
+func codexExtraUserAgentsSnapshotFromContext(ctx context.Context) ([]string, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	snapshot, ok := ctx.Value(codexExtraUserAgentsContextKey{}).(codexExtraUserAgentsSnapshot)
+	if !ok {
+		return nil, false
+	}
+	return snapshot.values, true
+}
+
+// CodexExtraUserAgentsFromContext returns a copy of any configured extra Codex client
+// User-Agent identifiers attached to ctx.
+func CodexExtraUserAgentsFromContext(ctx context.Context) []string {
+	extra, ok := codexExtraUserAgentsSnapshotFromContext(ctx)
+	if !ok || len(extra) == 0 {
+		return nil
+	}
+	return slices.Clone(extra)
+}
 
 // WithCodexClientRequest stores the resolved Codex client detection flag in ctx
 // so asynchronous post-request paths do not read a reused gin.Context.
@@ -1095,18 +1187,32 @@ func WithCodexClientRequest(ctx context.Context, isCodexClient bool) context.Con
 
 // IsCodexClientRequest reports whether the request originates from a Codex client.
 func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) bool {
+	extra, _ := codexExtraUserAgentsSnapshotFromContext(ctx)
+	return isCodexClientRequestWithExtra(ctx, extra, false, clientHeaders...)
+}
+
+func isCodexClientRequestWithExtra(ctx context.Context, extra []string, checkGinBeforeSnapshot bool, clientHeaders ...http.Header) bool {
 	for _, headers := range clientHeaders {
-		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent")) {
+		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent"), extra...) {
 			return true
 		}
 	}
 	if ctx != nil {
+		if checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
+			}
+		}
 		if isCodex, ok := ctx.Value(codexClientRequestContextKey{}).(bool); ok {
 			return isCodex
 		}
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent")) {
-				return true
+		if !checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
 			}
 		}
 	}
@@ -1123,6 +1229,16 @@ func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...htt
 		return false
 	}
 	return true
+}
+
+// SupportsCodexVideo checks static routing eligibility. Actual app entitlement
+// is determined by the upstream service, not the subscription name.
+func SupportsCodexVideo(ctx context.Context, a *Auth, headers http.Header) bool {
+	if a == nil || a.Provider != "codex" || a.AuthKind() != AuthKindOAuth || a.Attributes["base_url"] != "" || a.Attributes["api_key"] != "" || IsCodexUseSIWCForRequest(ctx, a, headers) {
+		return false
+	}
+	account, _ := a.Metadata["account_id"].(string)
+	return strings.TrimSpace(account) != ""
 }
 
 // OuterExpirationTime extracts the outer credential expiration timestamp, ignoring the nested "siwc" section.

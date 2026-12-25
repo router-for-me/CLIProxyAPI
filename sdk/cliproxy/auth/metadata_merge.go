@@ -47,7 +47,7 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 		}
 		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "scope", "aicode_scope_granted":
+			case "scope", "aicode_scope_granted", "oauth_client", "unified", "client_id", "account_track":
 				// These describe the current OAuth grant, not operator policy.
 				continue
 			case "antigravity_capability_hints":
@@ -247,7 +247,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState.Clone()
+				cloned := updState.Clone()
+				preserveModelStateRecoveryWatermarks(cloned, currentState)
+				merged.ModelStates[model] = cloned
 			}
 		}
 		if baseModels != nil {
