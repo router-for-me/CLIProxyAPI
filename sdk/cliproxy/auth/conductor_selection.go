@@ -58,6 +58,71 @@ type pluginSchedulerPickTrace struct {
 	handled   bool
 }
 
+type claudePickCandidateTrace struct {
+	recorded bool
+	seenIDs  []string
+}
+
+type claudePickCandidateTraceKey struct{}
+
+func withClaudePickCandidateTrace(ctx context.Context) (context.Context, *claudePickCandidateTrace) {
+	trace := &claudePickCandidateTrace{}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, claudePickCandidateTraceKey{}, trace), trace
+}
+
+func claudePickCandidateTraceFromContext(ctx context.Context) *claudePickCandidateTrace {
+	if ctx == nil {
+		return nil
+	}
+	trace, _ := ctx.Value(claudePickCandidateTraceKey{}).(*claudePickCandidateTrace)
+	return trace
+}
+
+func recordClaudePickCandidateSnapshot(ctx context.Context, auths []*Auth) {
+	trace := claudePickCandidateTraceFromContext(ctx)
+	if trace == nil {
+		return
+	}
+	seen := make([]string, 0, len(auths))
+	now := time.Now()
+	for _, auth := range auths {
+		if auth == nil || auth.ID == "" || !auth.HasValidAccessToken(now) {
+			continue
+		}
+		seen = append(seen, auth.ID)
+	}
+	trace.recorded = true
+	trace.seenIDs = seen
+}
+
+func resetClaudePickCandidateTrace(ctx context.Context) {
+	if trace := claudePickCandidateTraceFromContext(ctx); trace != nil {
+		trace.recorded = false
+		trace.seenIDs = nil
+	}
+}
+
+func consumeClaudePickSnapshotRenewals(expiredBeforeIDs []string, trace *claudePickCandidateTrace) []string {
+	if trace == nil || !trace.recorded || len(expiredBeforeIDs) == 0 || len(trace.seenIDs) == 0 {
+		return expiredBeforeIDs
+	}
+	seen := make(map[string]struct{}, len(trace.seenIDs))
+	for _, id := range trace.seenIDs {
+		seen[id] = struct{}{}
+	}
+	kept := make([]string, 0, len(expiredBeforeIDs))
+	for _, id := range expiredBeforeIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		kept = append(kept, id)
+	}
+	return kept
+}
+
 type pluginSchedulerPickTraceKey struct{}
 
 func withPluginSchedulerPickTrace(ctx context.Context) (context.Context, *pluginSchedulerPickTrace) {
@@ -3517,7 +3582,14 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	return errAvailable == nil && len(available) > 0
 }
 
+// claudePickCandidateCloneHook runs immediately before a mixed pick clones its
+// selector candidates. Tests use it to renew a credential in that window.
+var claudePickCandidateCloneHook func()
+
 func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if claudePickCandidateCloneHook != nil {
+		claudePickCandidateCloneHook()
+	}
 	if m.HomeEnabled() {
 		clearSchedulerSelectionID(opts.Metadata)
 		return m.pickNextViaHome(ctx, model, opts, tried)
@@ -3769,6 +3841,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
 		}
+		recordClaudePickCandidateSnapshot(ctx, selectorAuths)
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {

@@ -1925,7 +1925,9 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	expiredBeforeIDs := m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 	expiredBeforePick := len(expiredBeforeIDs) > 0
 	ctx, pluginTrace := withPluginSchedulerPickTrace(ctx)
+	ctx, pickTrace := withClaudePickCandidateTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, pickTrace)
 	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && !isRequestScopedError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
@@ -2001,7 +2003,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 				// FillFirst, weighted, and plugin selection need the recovered pool
 				// before picking. Round-robin can still stop after the first usable
 				// credential.
-				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) || m.claudeBindingRestorerNeedsAllPriorities(providers, routeModel, pickOpts)
+				skipPick := pluginOwnsPick || m.claudeRequestRefreshNeedsFullPool() || m.claudeBindingAdvisorNeedsAllPriorities(providers, routeModel, pickOpts) || m.claudeBindingRestorerNeedsAllPriorities(providers, routeModel, pickOpts)
 				pickedAuth, pickedExecutor, pickedProvider, picked, poolChanged, errRefreshPick := m.refreshExpiredClaudeAuthsForRequest(ctx, providers, routeModel, pickOpts, tried, errPick, skipPick, expiredBeforePick, pluginOwnsPick, expiredBeforeIDs)
 				if errRefreshPick != nil {
 					return nil, nil, "", errRefreshPick
@@ -2050,7 +2052,7 @@ func (m *Manager) claudeRequestRefreshNeedsFullPool() bool {
 	}
 }
 
-func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(pickOpts cliproxyexecutor.Options) bool {
+func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
 	if m == nil || isCountTokensOperationMetadata(pickOpts.Metadata) {
 		return false
 	}
@@ -2065,7 +2067,19 @@ func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(pickOpts cliproxyexecut
 		return false
 	}
 	primaryID, _ := extractSessionIDs(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
-	return primaryID != ""
+	if primaryID == "" {
+		return false
+	}
+	// Transient preserve-binding failover skips advisors and uses the preferred
+	// fallback tier, so lower-priority recovery cannot affect this request.
+	if boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts); bound {
+		if auth, okAuth := m.GetByID(boundID); okAuth && auth != nil {
+			if affinity.shouldPreserveBindingWhenUnavailable(context.Background(), []*Auth{auth}, routeModel, pickOpts, boundID, affinity.now()) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) claudeBindingRestorerNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options) bool {
@@ -2162,7 +2176,7 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	// consult a binding advisor across priority tiers. Scheduler activity alone
 	// should not hide that advisor, but without an advisor the plugin path keeps
 	// preferred-tier recovery.
-	if isPluginSchedulerActive(scheduler) && !m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) {
+	if isPluginSchedulerActive(scheduler) && !m.claudeBindingAdvisorNeedsAllPriorities(providers, routeModel, pickOpts) {
 		return false
 	}
 	if isCountTokensOperationMetadata(pickOpts.Metadata) {
@@ -2175,7 +2189,7 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	// Native binding advisors see candidates across priority tiers. Recovering
 	// only the preferred tier can leave a lower-priority credential expired, so
 	// a new session with a single available candidate never consults the advisor.
-	if m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) {
+	if m.claudeBindingAdvisorNeedsAllPriorities(providers, routeModel, pickOpts) {
 		return true
 	}
 	// Native restore lookup can only revive a saved credential that is already
@@ -2314,6 +2328,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	if m == nil || m.HomeEnabled() || ctx == nil || ctx.Err() != nil {
 		return nil, nil, "", false, false, nil
 	}
+	if claudePickCandidateTraceFromContext(ctx) == nil {
+		ctx, _ = withClaudePickCandidateTrace(ctx)
+	}
 	ids := m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 	sort.SliceStable(ids, func(i, j int) bool {
 		left, _ := m.GetByID(ids[i])
@@ -2349,9 +2366,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	recoveryPicked := false
 	if !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick) && m.claudeConcurrentRenewalMadePreferredSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
 		expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+		resetClaudePickCandidateTrace(ctx)
 		if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 			return auth, executor, provider, picked, true, errPick
 		}
+		expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, claudePickCandidateTraceFromContext(ctx))
 		recoveryPicked = true
 	}
 
@@ -2376,9 +2395,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			concurrentPreferred := m.claudeConcurrentRenewalMadeSelectableAbovePriority(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, stillExpiredIDs, priority)
 			if poolChanged || concurrentPreferred {
 				expiredBeforeIDs = stillExpiredIDs
+				resetClaudePickCandidateTrace(ctx)
 				if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 					return auth, executor, provider, picked, true, errPick
 				}
+				expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, claudePickCandidateTraceFromContext(ctx))
 				recoveryPicked = true
 				poolChanged = false
 			}
@@ -2404,9 +2425,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			}
 			poolChanged = true
 			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+			resetClaudePickCandidateTrace(ctx)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, claudePickCandidateTraceFromContext(ctx))
 			recoveryPicked = true
 			continue
 		}
@@ -2431,9 +2454,11 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			}
 			poolChanged = true
 			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+			resetClaudePickCandidateTrace(ctx)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
 			}
+			expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, claudePickCandidateTraceFromContext(ctx))
 			recoveryPicked = true
 		} else if isRequestStopError(errRefresh) || isRequestScopedError(errRefresh) {
 			return nil, nil, "", false, poolChanged, errRefresh
