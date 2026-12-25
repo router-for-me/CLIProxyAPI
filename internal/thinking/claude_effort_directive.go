@@ -1,6 +1,7 @@
 package thinking
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -54,4 +55,62 @@ func extractClaudeEffortDirectiveConfig(body []byte) ThinkingConfig {
 	default:
 		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(effort)}
 	}
+}
+
+// clearClaudeEffortDirectivesDoc removes mid-conversation output_config.effort
+// directives from role=system messages so an explicit top-level override becomes
+// the single source of truth.
+//
+// Clients switch effort mid-conversation with a bare role=system message whose
+// content is empty and whose output_config holds only effort. Deleting just
+// output_config.effort leaves an empty system message that Anthropic rejects
+// with "system content must contain at least one block", so bare directives are
+// deleted whole. Messages with content or additional output_config keys are
+// preserved with only output_config.effort removed (and output_config deleted
+// if empty).
+func clearClaudeEffortDirectivesDoc(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	messages := doc.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	// Capture items before deleting elements opens the messages container.
+	items := messages.Array()
+	modified := false
+	for idx := len(items) - 1; idx >= 0; idx-- {
+		message := items[idx]
+		if !strings.EqualFold(strings.TrimSpace(message.Get("role").String()), "system") {
+			continue
+		}
+		if !message.Get("output_config.effort").Exists() {
+			continue
+		}
+		prefix := "messages." + strconv.Itoa(idx)
+		oc := message.Get("output_config")
+		if isEmptyClaudeMessageContent(message.Get("content")) && oc.IsObject() && len(oc.Map()) == 1 {
+			if errDelete := doc.Delete(prefix); errDelete == nil {
+				modified = true
+			}
+			continue
+		}
+		if errDelete := doc.Delete(prefix + ".output_config.effort"); errDelete == nil {
+			modified = true
+		}
+		if remaining := doc.Get(prefix + ".output_config"); remaining.Exists() && remaining.IsObject() && len(remaining.Map()) == 0 {
+			_ = doc.Delete(prefix + ".output_config")
+		}
+	}
+	return modified
+}
+
+func isEmptyClaudeMessageContent(content ojson.Result) bool {
+	if !content.Exists() || content.Type == ojson.Null {
+		return true
+	}
+	if content.IsArray() {
+		return len(content.Array()) == 0
+	}
+	return content.Type == ojson.String && content.String() == ""
 }
