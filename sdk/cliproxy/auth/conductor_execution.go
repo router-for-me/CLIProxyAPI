@@ -1928,7 +1928,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	ctx, pickTrace := withClaudePickCandidateTrace(ctx)
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 	expiredBeforeIDs = consumeClaudePickSnapshotRenewals(expiredBeforeIDs, pickTrace)
-	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && !isRequestScopedError(errPick) && ctx != nil && ctx.Err() == nil {
+	if errPick != nil && !isSchedulerRejectError(errPick) && !isPluginSchedulerCallError(errPick) && !isSchedulerContextError(errPick) && !isRequestStopError(errPick) && !isRequestScopedError(errPick) && !isRequestInvalidError(errPick) && ctx != nil && ctx.Err() == nil {
 		neverBound := m.claudeSessionRebindNeverBound(providers, routeModel, pickOpts)
 		pluginOwnsPick := false
 		probeAuthID := ""
@@ -2074,7 +2074,10 @@ func (m *Manager) claudeBindingAdvisorNeedsAllPriorities(providers []string, rou
 	// fallback tier, so lower-priority recovery cannot affect this request.
 	if boundID, bound := affinity.boundAuthForRequest(providers, routeModel, pickOpts); bound {
 		if auth, okAuth := m.GetByID(boundID); okAuth && auth != nil {
-			if affinity.shouldPreserveBindingWhenUnavailable(context.Background(), []*Auth{auth}, routeModel, pickOpts, boundID, affinity.now()) {
+			// Native pick computes transient IDs from request-eligible affinity
+			// candidates. A warm binding that no longer supports the route model
+			// is replaced and can still consult the advisor.
+			if m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, routeModel) && affinity.shouldPreserveBindingWhenUnavailable(context.Background(), []*Auth{auth}, routeModel, pickOpts, boundID, affinity.now()) {
 				return false
 			}
 		}
@@ -2319,6 +2322,65 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 	return ids
 }
 
+func (m *Manager) claudeRequestRefreshCandidateEligible(ctx context.Context, auth *Auth, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	if m == nil || auth == nil {
+		return false
+	}
+	if _, skipped := tried[auth.ID]; skipped {
+		return false
+	}
+	if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && auth.ID != pinned {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return false
+	}
+	providerOK := false
+	authProvider := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+	for _, provider := range providers {
+		if canonicalSchedulingProvider(provider) == authProvider {
+			providerOK = true
+			break
+		}
+	}
+	if !providerOK {
+		return false
+	}
+	if auth.Disabled || auth.Status == StatusDisabled {
+		return false
+	}
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || authHasUnchangedRejectedRefreshToken(auth) {
+		return false
+	}
+	if !authHasRefreshCredential(auth) && !auth.HasValidAccessToken(time.Now()) {
+		return false
+	}
+	if !authSelectionEligibilityForRequest(ctx, pickOpts).allows(auth, routeModel) {
+		return false
+	}
+	if UnwrapWeightedRoundRobinSelector(m.Selector()) != nil && authWeight(auth) <= 0 {
+		return false
+	}
+	if !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, routeModel) {
+		return false
+	}
+	checkModel := routeModel
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+		checkModel = resolved
+	}
+	now := time.Now()
+	if !auth.HasValidAccessToken(now) {
+		if claudeRefreshBackoffActive(auth, now) {
+			return false
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, true)
+		if blocked && !claudeRefreshUnavailabilityRecoverableForRequest(auth, checkModel, now) {
+			return false
+		}
+	}
+	return true
+}
+
 // refreshExpiredClaudeAuthsForRequest renews Claude OAuth credentials whose
 // access tokens expired while background refresh was deferred. An inbound
 // request is the trigger. Renewal waits until expiry; a still-valid token keeps
@@ -2407,6 +2469,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 		activePriority = priority
 		haveActivePriority = true
 		alreadySeen := recoveryPicked && !slices.Contains(expiredBeforeIDs, id)
+		if !m.claudeRequestRefreshCandidateEligible(ctx, current, providers, routeModel, pickOpts, tried) {
+			continue
+		}
 		if current.HasValidAccessToken(time.Now()) {
 			// Before any recovery pick, an already-valid credential is a new
 			// pool change. After a completed recovery pick, only a credential
