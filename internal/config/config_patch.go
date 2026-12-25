@@ -14,22 +14,23 @@ import (
 // renderConfigSavePatched saves persistCfg by comparing it, setting by setting,
 // with the config the file describes and applying only the differences to the
 // file's own node tree. Everything else is left exactly as it is. The result
-// must load back as the config that was saved before it can reach disk.
-func renderConfigSavePatched(data []byte, persistCfg *Config) ([]byte, error) {
+// must load back as the config that was saved before it can reach disk. The
+// returned config is the one loaded from the rendered bytes.
+func renderConfigSavePatched(data []byte, persistCfg *Config) ([]byte, *Config, error) {
 	if persistCfg == nil {
-		return nil, errors.New("no config to save")
+		return nil, nil, errors.New("no config to save")
 	}
 	current, err := validateStartupConfig(data, false)
 	if err != nil {
-		return nil, fmt.Errorf("parse current config: %w", err)
+		return nil, nil, fmt.Errorf("parse current config: %w", err)
 	}
 	before, err := encodeSettings(current.cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	after, err := encodeSettings(persistCfg.CloneForRuntime())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	doc := current.docs[0]
@@ -45,7 +46,7 @@ func renderConfigSavePatched(data []byte, persistCfg *Config) ([]byte, error) {
 			continue
 		}
 		if err = patcher.apply(setting, value, previous); err != nil {
-			return nil, fmt.Errorf("cannot save %s safely: %w", setting.path, err)
+			return nil, nil, fmt.Errorf("cannot save %s safely: %w", setting.path, err)
 		}
 	}
 	// A setting written just now can override its deprecated inverse.
@@ -53,12 +54,13 @@ func renderConfigSavePatched(data []byte, persistCfg *Config) ([]byte, error) {
 
 	updated, err := renderConfigDocument(data, doc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, err = verifySavedConfig(updated, len(current.docs), after); err != nil {
-		return nil, err
+	saved, err := verifySavedConfig(updated, len(current.docs), after)
+	if err != nil {
+		return nil, nil, err
 	}
-	return updated, nil
+	return updated, saved, nil
 }
 
 // encodeSettings encodes cfg the way the loader would hold it: trimmed, deduplicated
@@ -715,23 +717,17 @@ func patchGroupedEntry(owners []groupedOwner, alive []bool, j int, provider stri
 }
 
 // patchOverriddenConnectionPool makes group block merged with the key's override
-// equal wanted. The group belongs to this key alone, so a sub-field that wanted no
-// longer has is deleted from both blocks and a changed one is written to the override.
+// equal wanted. The group belongs to this key alone, so a sub-field the loader knew
+// that wanted no longer has is deleted from both blocks and a changed one is written
+// to the override. Keys the schema does not know stay in both blocks.
 func patchOverriddenConnectionPool(group, keyNode, previous, wanted *yaml.Node, entry configPlace) error {
 	override := yamlPath(keyNode, "connection-pool")
 	if override == nil || override.Kind != yaml.MappingNode || wanted.Kind != yaml.MappingNode {
 		return fmt.Errorf("cannot edit connection-pool safely: unexpected layout")
 	}
 	for _, block := range []*yaml.Node{yamlPath(group, "connection-pool"), override} {
-		if block == nil || block.Kind != yaml.MappingNode {
-			continue
-		}
-		for k := 0; k+1 < len(block.Content); {
-			if findMapKeyIndex(wanted, block.Content[k].Value) < 0 {
-				block.Content = append(block.Content[:k], block.Content[k+2:]...)
-				continue
-			}
-			k += 2
+		if block != nil && block.Kind == yaml.MappingNode {
+			removeVanishedKnownKeys(block, wanted, previous)
 		}
 	}
 	pool, _ := entry.child("connection-pool")

@@ -219,6 +219,54 @@ func TestPatchedSaveIsolatesAKeyWhoseOverriddenConnectionPoolLosesASubField(t *t
 	}
 }
 
+func TestPatchedSaveKeepsUnknownKeysInAnOverriddenConnectionPool(t *testing.T) {
+	for name, tc := range map[string]struct {
+		raw     string
+		keys    []string
+		unknown []string
+	}{
+		"key-level pool only": {
+			raw:     "config-version: 8\napi-keys:\n  claude:\n    - name: g\n      base-url: https://api.anthropic.com\n      keys:\n        - api-key: k1\n          x-note: n1\n          connection-pool:\n            idle-conn-timeout: 50s\n            x-pool-note: p1\n        - api-key: k2\n          x-note: n2\n",
+			keys:    []string{"k1@" + anthropic, "k2@" + anthropic},
+			unknown: []string{"x-pool-note: p1"},
+		},
+		"group and key both have a pool, group of one": {
+			raw:     "config-version: 8\napi-keys:\n  claude:\n    - name: g\n      base-url: https://api.anthropic.com\n      connection-pool:\n        idle-conn-timeout: 100s\n        x-group-pool: g1\n      keys:\n        - api-key: k1\n          x-note: n1\n          connection-pool:\n            idle-conn-timeout: 50s\n            x-key-pool: p1\n",
+			keys:    []string{"k1@" + anthropic},
+			unknown: []string{"x-group-pool: g1", "x-key-pool: p1"},
+		},
+		"key sits in a shared group": {
+			raw:     "config-version: 8\napi-keys:\n  claude:\n    - name: g\n      base-url: https://api.anthropic.com\n      connection-pool:\n        idle-conn-timeout: 100s\n        x-group-pool: g1\n      keys:\n        - api-key: k1\n          x-note: n1\n          connection-pool:\n            idle-conn-timeout: 50s\n            x-key-pool: p1\n        - api-key: k2\n          x-note: n2\n",
+			keys:    []string{"k1@" + anthropic, "k2@" + anthropic},
+			unknown: []string{"x-group-pool: g1", "x-key-pool: p1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := saveWithoutFallback(t, tc.raw, func(cfg *Config) {
+				cfg.ClaudeKey[0].ConnectionPool.IdleConnTimeout = "60s"
+			})
+			requireClaudeKeys(t, out, tc.keys...)
+			for _, line := range tc.unknown {
+				if !strings.Contains(out, line) {
+					t.Fatalf("unknown key %q lost:\n%s", line, out)
+				}
+			}
+		})
+	}
+}
+
+func TestPatchedSaveClearingAnInheritedMaxIdleConnsStillLoadsAsCleared(t *testing.T) {
+	raw := "config-version: 8\napi-keys:\n  claude:\n    - name: g\n      base-url: https://api.anthropic.com\n      connection-pool:\n        idle-conn-timeout: 100s\n        max-idle-conns-per-host: 4\n        x-group-pool: g1\n      keys:\n        - api-key: k1\n          x-note: n1\n          connection-pool:\n            idle-conn-timeout: 50s\n        - api-key: k2\n          x-note: n2\n"
+	out := saveWithoutFallback(t, raw, func(cfg *Config) {
+		cfg.ClaudeKey[0].ConnectionPool = &ProxyConnectionPoolConfig{IdleConnTimeout: "60s"}
+	})
+	cfg := requireClaudeKeys(t, out, "k1@"+anthropic, "k2@"+anthropic)
+	first := cfg.ClaudeKey[0].ConnectionPool
+	if first == nil || first.IdleConnTimeout != "60s" || first.MaxIdleConnsPerHost != nil {
+		t.Fatalf("cleared max-idle-conns-per-host did not load as cleared: %+v\n%s", first, out)
+	}
+}
+
 func TestPatchedSaveRemovingAnInheritedListFromOneKeyIsolatesThatKey(t *testing.T) {
 	raw := "config-version: 8\napi-keys:\n  claude:\n    - name: g\n      base-url: https://api.anthropic.com\n      excluded-models: [m1]\n      keys:\n        - api-key: k1\n          x-note: n1\n        - api-key: k2\n          x-note: n2\n"
 	out := saveWithoutFallback(t, raw, func(cfg *Config) { cfg.ClaudeKey[0].ExcludedModels = nil })

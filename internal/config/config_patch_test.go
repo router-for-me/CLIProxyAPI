@@ -204,7 +204,7 @@ func TestRenderPatchedNoOpIsByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := renderConfigSavePatched([]byte(raw), cfg)
+	out, _, err := renderConfigSavePatched([]byte(raw), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestPatchedSaveChangesExactlyOneLine(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.Debug = true
-			out, err := renderConfigSavePatched([]byte(raw), cfg)
+			out, _, err := renderConfigSavePatched([]byte(raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -894,7 +894,7 @@ func TestPatchedSaveDeletesAChannelSpelledTwiceBesideADottedChannel(t *testing.T
 		t.Fatal(err)
 	}
 	delete(cfg.OAuthExcludedModels, "codex")
-	out, err := renderConfigSavePatched(raw, cfg)
+	out, _, err := renderConfigSavePatched(raw, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -911,7 +911,7 @@ func TestPatchedSaveRefusesChangingAChannelSpelledTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.OAuthExcludedModels["codex"] = []string{"three"}
-	if _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "differ by letter case or surrounding spaces") {
+	if _, _, err = renderConfigSavePatched(raw, cfg); err == nil || !strings.Contains(err.Error(), "differ by letter case or surrounding spaces") {
 		t.Fatalf("expected a refusal, got %v", err)
 	}
 }
@@ -951,7 +951,7 @@ func TestPatchedSaveDeletesEverySpellingTheLoaderKeeps(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			out, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			out, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}

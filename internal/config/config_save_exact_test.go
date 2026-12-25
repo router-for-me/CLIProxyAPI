@@ -114,7 +114,7 @@ func TestSaveChangesOnlyTheEditedLines(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +142,7 @@ func TestSaveKeepsARewrittenLinesCommentOnce(t *testing.T) {
 				*value = token
 			}
 		}
-		got, err := renderConfigSavePatched([]byte(raw), cfg)
+		got, _, err := renderConfigSavePatched([]byte(raw), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,7 +201,7 @@ func TestSaveAddsEntriesToEmptyCollectionInBlockStyle(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -235,7 +235,7 @@ func TestSaveKeepsEmptyGroupsAtTheirPlace(t *testing.T) {
 		{APIKey: "k3b", BaseURL: "https://g3.test"},
 		{APIKey: "k5", BaseURL: "https://g3.test"},
 	}
-	got, err := renderConfigSavePatched([]byte(raw), cfg)
+	got, _, err := renderConfigSavePatched([]byte(raw), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestSaveEditsFileWithoutFinalLineBreak(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +318,7 @@ func TestSaveRefusesWhatWouldNotLoadBack(t *testing.T) {
 			}
 		})
 	}
-	if _, err := renderConfigSavePatched([]byte("debug: false\n"), nil); err == nil {
+	if _, _, err := renderConfigSavePatched([]byte("debug: false\n"), nil); err == nil {
 		t.Fatal("a nil config was saved")
 	}
 }
@@ -367,7 +367,7 @@ func TestSaveKeepsLinesAroundAnEntryReplacedAfterAChildEdit(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -488,7 +488,7 @@ func TestSaveEditsTheSpellingTheLoaderKeeps(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched(raw, cfg)
+			got, _, err := renderConfigSavePatched(raw, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -507,7 +507,7 @@ func TestSaveClearsAntigravityWordMapWithSpacedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Antigravity.SensitiveWordsReplace = nil
-	got, err := renderConfigSavePatched(raw, cfg)
+	got, _, err := renderConfigSavePatched(raw, cfg)
 	if err != nil {
 		t.Fatalf("clearing the map was refused: %v", err)
 	}
@@ -597,7 +597,7 @@ func TestSaveRandomWordMapEditsStayExact(t *testing.T) {
 					t.Fatalf("iteration %d: fixture does not load: %v\n%s", iter, err, raw.String())
 				}
 				m.set(cfg, wanted)
-				got, err := renderConfigSavePatched([]byte(raw.String()), cfg)
+				got, _, err := renderConfigSavePatched([]byte(raw.String()), cfg)
 				if err != nil {
 					t.Fatalf("iteration %d: save refused: %v\n%s", iter, err, raw.String())
 				}
@@ -645,7 +645,7 @@ func TestSaveKeepsAnExactHeaderNameOverACaseFoldedOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.GeminiKey[0].Headers = map[string]string{"X-A": "1", "x-a": "2"}
-	got, err := renderConfigSavePatched([]byte(raw), cfg)
+	got, _, err := renderConfigSavePatched([]byte(raw), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +696,7 @@ func TestHeaderNamesDifferingOnlyBySpacesLoadDeterministically(t *testing.T) {
 			t.Fatalf("X-A loaded as %q, want the exact name's value \"1\"", got)
 		}
 		cfg.Debug = true
-		if _, err = renderConfigSavePatched([]byte(raw), cfg); err != nil {
+		if _, _, err = renderConfigSavePatched([]byte(raw), cfg); err != nil {
 			t.Fatalf("a save of an unrelated setting was refused: %v", err)
 		}
 	}
@@ -736,7 +736,7 @@ func TestSaveRewrittenItemKeepsCommentOnceAndBlankLines(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -771,7 +771,7 @@ func TestSaveKeepsCommentAndBlankLinesWithoutFinalBreak(t *testing.T) {
 				t.Fatal(err)
 			}
 			tc.change(cfg)
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -814,7 +814,7 @@ func TestSaveHeaderEditIgnoresKeysTheLoaderDrops(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg.GeminiKey[0].Headers = tc.headers
-			got, err := renderConfigSavePatched([]byte(tc.raw), cfg)
+			got, _, err := renderConfigSavePatched([]byte(tc.raw), cfg)
 			if err != nil {
 				t.Fatalf("valid header edit refused: %v", err)
 			}

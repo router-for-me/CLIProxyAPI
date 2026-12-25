@@ -177,7 +177,7 @@ func TestEverySettingSavesInEveryLayout(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s does not load: %v\n%s", layout, err, raw)
 				}
-				same, err := renderConfigSavePatched([]byte(raw), loaded)
+				same, _, err := renderConfigSavePatched([]byte(raw), loaded)
 				if err != nil || (string(same) != raw && layout != "at every spelling" && !strings.HasPrefix(layout, "from ")) {
 					t.Errorf("%s: a save without changes gave %v\n%s\n---\n%s", layout, err, raw, same)
 					continue
@@ -186,7 +186,7 @@ func TestEverySettingSavesInEveryLayout(t *testing.T) {
 					name := layout + ", " + edit
 					wanted := loaded.CloneForRuntime()
 					reflect.ValueOf(wanted).Elem().FieldByIndex(setting.index).Set(value)
-					out, err := renderConfigSavePatched([]byte(raw), wanted.CloneForRuntime())
+					out, _, err := renderConfigSavePatched([]byte(raw), wanted.CloneForRuntime())
 					if err != nil {
 						if !refusable(setting.path) || edit != "zero" {
 							t.Errorf("%s: refused: %v\n%s", name, err, raw)
@@ -218,7 +218,7 @@ func TestEverySettingSavesInEveryLayout(t *testing.T) {
 					if len(present) > 1 {
 						t.Errorf("%s: left several spellings %v:\n%s", name, present, out)
 					}
-					if again, errAgain := renderConfigSavePatched(out, wanted); errAgain != nil || string(again) != string(out) {
+					if again, _, errAgain := renderConfigSavePatched(out, wanted); errAgain != nil || string(again) != string(out) {
 						t.Errorf("%s: a second save gave %v\n%s\n---\n%s", name, errAgain, out, again)
 					}
 				}

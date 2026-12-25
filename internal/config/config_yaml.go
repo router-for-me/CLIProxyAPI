@@ -15,10 +15,10 @@ import (
 // blank lines, unknown keys and absent defaults are left exactly as they were.
 //
 // migrateV8 migrates a file that is not v8 yet to the v8 layout; a v8 file is never
-// migrated again. A successful migration also synchronizes cfg's OAuth scope for
-// runtime snapshots.
+// migrated again. A successful save also synchronizes cfg's OAuth scope with the
+// file it wrote, so runtime snapshots match what a reload of that file gives.
 func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...bool) error {
-	var migrated *Config
+	var saved *Config
 	var ignored []string
 	err := withConfigFile(configFile, configWrite, func(file *lockedConfigFile) error {
 		data, cfgAfter, sections, errRender := renderConfigSave(file.snapshot.data, cfg, len(migrateV8) > 0 && migrateV8[0])
@@ -28,27 +28,26 @@ func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...boo
 		if _, errWrite := file.replace(data); errWrite != nil {
 			return errWrite
 		}
-		migrated, ignored = cfgAfter, sections
+		saved, ignored = cfgAfter, sections
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	WarnIgnoredV8Sections(ignored)
-	if migrated != nil {
-		// Keep runtime-only values intact and publish scope only after the write succeeds.
-		cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
-	}
+	// Keep runtime-only values intact and publish scope only after the write succeeds.
+	cfg.OAuthOnlyFields = saved.OAuthOnlyFields
 	return nil
 }
 
 // renderConfigSave patches only what changed. The layout migration runs solely
-// for a file that is not v8 yet and only when the caller asks for it.
+// for a file that is not v8 yet and only when the caller asks for it. The returned
+// config is the one loaded from the bytes to write.
 // The returned sections are keys the runtime ignores; the caller reports them once the write succeeded.
 func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, *Config, []string, error) {
-	patched, err := renderConfigSavePatched(data, persistCfg)
+	patched, saved, err := renderConfigSavePatched(data, persistCfg)
 	if err != nil || !migrating || isV8ConfigData(data) {
-		return patched, nil, nil, err
+		return patched, saved, nil, err
 	}
 	normalized, _, ignored, err := normalizeConfigLayout(patched, true)
 	if err != nil {

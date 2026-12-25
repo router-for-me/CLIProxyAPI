@@ -106,6 +106,42 @@ func TestFailedSaveRestoresMemoryWhenFileIsBroken(t *testing.T) {
 	}
 }
 
+// Rule: an uploaded config is the last saved state, so a refused save reverts to it rather than to the config before the upload.
+func TestUploadedConfigSurvivesALaterRefusedSave(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("debug: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(cfg, path, nil)
+	request := func(handle gin.HandlerFunc, body string) int {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
+		handle(c)
+		return recorder.Code
+	}
+	// The placeholder makes the gemini list ambiguous, so editing it is refused and leaves the file as uploaded.
+	uploaded := "debug: false\nproxy-url: http://uploaded.example\ngemini-api-key:\n  - api-key: k1\n  - x-note: placeholder\n  - api-key: k2\n"
+	if code := request(h.PutConfigYAML, uploaded); code != http.StatusOK {
+		t.Fatalf("upload returned %d", code)
+	}
+	if code := request(h.PatchGeminiKey, `{"index":0,"value":{"prefix":"team"}}`); code != http.StatusInternalServerError {
+		t.Fatalf("editing the ambiguous list returned %d", code)
+	}
+	if code := request(h.PutDebug, `{"value":true}`); code != http.StatusOK {
+		t.Fatalf("a normal save after the refused one returned %d", code)
+	}
+	got := readFile(t, path)
+	if !strings.Contains(got, "debug: true") || !strings.Contains(got, "proxy-url: http://uploaded.example") {
+		t.Fatalf("uploaded values lost after a refused save:\n%s", got)
+	}
+}
+
 // Rule: a v8 PATCH that rewrites a commented value keeps its trailing comment exactly once.
 func TestV8PatchRewritesCommentedValueOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
