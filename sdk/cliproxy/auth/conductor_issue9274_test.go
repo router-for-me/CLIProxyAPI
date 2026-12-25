@@ -9639,3 +9639,334 @@ func TestClaudeSessionlessBindingAdvisorKeepsPreferredTierRecovery_Issue9274(t *
 		t.Fatalf("advisor calls = %d, want 0 for a session-less request", advisorCalls)
 	}
 }
+
+func TestClaudeDecliningSchedulerBindingAdvisorRecoveryRenewsLowerPriorityBackup_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-advisor-decline-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-advisor-decline-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	advisor := &testBindingAdvisorScheduler{
+		fullActive:    true,
+		advisorActive: true,
+		fullPick: func(_ context.Context, _ pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			return pluginapi.SchedulerPickResponse{Handled: false}, false, nil
+		},
+		advise: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: backup.ID}, true, nil
+				}
+			}
+			return pluginapi.SchedulerPickResponse{}, false, nil
+		},
+	}
+	manager.SetPluginScheduler(advisor)
+
+	opts := cliproxyexecutor.Options{
+		Headers: http.Header{"X-Claude-Code-Session-Id": {"sess-9274-advisor-decline"}},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want advisor selection after the full scheduler declined", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 1 {
+		t.Fatalf("backup refresh calls = %d, want 1 so the native advisor can see the lower-priority credential", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want advisor-selected backup %s", served, backup.ID)
+	}
+	advisor.mu.Lock()
+	advisorCalls := advisor.advisorCalls
+	fullCalls := advisor.fullCalls
+	advisor.mu.Unlock()
+	if fullCalls == 0 {
+		t.Fatal("full scheduler was not consulted")
+	}
+	if advisorCalls == 0 {
+		t.Fatal("binding advisor was not consulted after the full scheduler declined")
+	}
+}
+
+func TestClaudeDeduplicatedBackupRenewalDoesNotRepickAfterTierBoundaryPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-dedup-tier-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-dedup-tier-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	decoy, errDecoy := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-dedup-tier-decoy",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-access-decoy",
+			"refresh_token": "claude-refresh-decoy",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+		},
+	})
+	if errDecoy != nil {
+		t.Fatal(errDecoy)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(decoy.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+		reg.UnregisterClient(decoy.ID)
+	})
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			backupOffered := false
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					backupOffered = true
+					break
+				}
+			}
+			if current, ok := manager.GetByID(primary.ID); ok && current != nil && current.HasValidAccessToken(time.Now()) && !backupOffered {
+				if backupAuth, okBackup := manager.GetByID(backup.ID); okBackup && backupAuth != nil && !backupAuth.HasValidAccessToken(time.Now()) {
+					if backupAuth.Metadata == nil {
+						backupAuth.Metadata = make(map[string]any)
+					}
+					backupAuth.Metadata["access_token"] = "concurrent-renewed-backup"
+					backupAuth.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+					if _, errUpdate := manager.Update(context.Background(), backupAuth); errUpdate != nil {
+						return pluginapi.SchedulerPickResponse{}, true, errUpdate
+					}
+				}
+			}
+			exclude := []string{decoy.ID}
+			for _, candidate := range req.Candidates {
+				exclude = append(exclude, candidate.ID)
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				ExcludeCandidates: exclude,
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinFillFirst,
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() error = %v, want selection of the backup renewed during the recovery pick", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 0 {
+		t.Fatalf("backup refresh calls = %d, want 0 after the concurrent backup renewal", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want concurrently renewed backup %s", served, backup.ID)
+	}
+}
+
+func TestClaudeDecliningSchedulerServesBackupRenewedDuringPick_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-decline-race-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-decline-race-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	decoy, errDecoy := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-decline-race-decoy",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-access-decoy",
+			"refresh_token": "claude-refresh-decoy",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+		},
+	})
+	if errDecoy != nil {
+		t.Fatal(errDecoy)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(decoy.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+		reg.UnregisterClient(decoy.ID)
+	})
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			backupOffered := false
+			for _, candidate := range req.Candidates {
+				if candidate.ID == backup.ID {
+					backupOffered = true
+					break
+				}
+			}
+			if current, ok := manager.GetByID(primary.ID); ok && current != nil && current.HasValidAccessToken(time.Now()) && !backupOffered {
+				if backupAuth, okBackup := manager.GetByID(backup.ID); okBackup && backupAuth != nil && !backupAuth.HasValidAccessToken(time.Now()) {
+					if backupAuth.Metadata == nil {
+						backupAuth.Metadata = make(map[string]any)
+					}
+					backupAuth.Metadata["access_token"] = "concurrent-renewed-backup"
+					backupAuth.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+					if _, errUpdate := manager.Update(context.Background(), backupAuth); errUpdate != nil {
+						return pluginapi.SchedulerPickResponse{}, false, errUpdate
+					}
+				}
+			}
+			exclude := []string{decoy.ID}
+			for _, candidate := range req.Candidates {
+				exclude = append(exclude, candidate.ID)
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           false,
+				ExcludeCandidates: exclude,
+			}, false, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{}); errExec != nil {
+		t.Fatalf("Execute() error = %v, want selection of the backup renewed during the declining scheduler pick", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 0 {
+		t.Fatalf("backup refresh calls = %d, want 0 after the concurrent backup renewal", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want concurrently renewed backup %s", served, backup.ID)
+	}
+}

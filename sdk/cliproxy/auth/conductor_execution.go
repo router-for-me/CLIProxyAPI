@@ -2075,7 +2075,14 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 	if pool, ok := scheduler.(pluginSchedulerPriorityPool); ok && pool != nil && pool.SchedulerWantsAllPriorityCandidates() {
 		return true
 	}
-	if pluginOwnsPick || isPluginSchedulerActive(scheduler) {
+	if pluginOwnsPick {
+		return false
+	}
+	// A declining full scheduler falls back to native affinity, which can still
+	// consult a binding advisor across priority tiers. Scheduler activity alone
+	// should not hide that advisor, but without an advisor the plugin path keeps
+	// preferred-tier recovery.
+	if isPluginSchedulerActive(scheduler) && !m.claudeBindingAdvisorNeedsAllPriorities(pickOpts) {
 		return false
 	}
 	if isCountTokensOperationMetadata(pickOpts.Metadata) {
@@ -2288,9 +2295,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if skipPick {
 				// Before any recovery pick, an already-valid credential is a new
 				// pool change. After a completed recovery pick, only a credential
-				// that was still expired at that pick is a later change. Reasserting
-				// poolChanged for a credential the pick already saw would consult
-				// the scheduler again on the same candidates.
+				// that was still expired when that pick started is a later change.
+				// A renewal during PickAuth is not consumed here: the pick cloned
+				// candidates before the callback, so a later pick may still need it.
 				if !recoveryPicked || slices.Contains(expiredBeforeIDs, id) {
 					poolChanged = true
 				}
@@ -2309,10 +2316,17 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if !okRefresh || refreshed == nil || !refreshed.HasValidAccessToken(time.Now()) {
 				continue
 			}
-			poolChanged = true
 			if skipPick {
+				// A concurrent renewal can land after this loop cloned current and
+				// before the recovery pick. The refresh then succeeds without OAuth
+				// because the token was already replaced. Mark the pool changed only
+				// when this credential was still expired in the pre-pick snapshot.
+				if !recoveryPicked || slices.Contains(expiredBeforeIDs, id) {
+					poolChanged = true
+				}
 				continue
 			}
+			poolChanged = true
 			expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
 			if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
 				return auth, executor, provider, picked, true, errPick
