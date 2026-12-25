@@ -425,6 +425,24 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 	return c.MinBytes
 }
 
+// ResponsesWebSocketConfig configures opt-in resource budgets for downstream
+// /v1/responses WebSocket connections, execution sessions, and retained transcripts.
+// All fields default to 0 (unlimited).
+type ResponsesWebSocketConfig struct {
+	// MaxConnections limits global active downstream /v1/responses WebSocket connections.
+	// 0 disables the limit (default).
+	MaxConnections int `yaml:"max-connections" json:"max-connections"`
+	// MaxConnectionsPerToken limits active downstream /v1/responses WebSocket connections
+	// per caller API key / token scope. 0 disables the limit (default).
+	MaxConnectionsPerToken int `yaml:"max-connections-per-token" json:"max-connections-per-token"`
+	// MaxSessions limits global active /v1/responses WebSocket execution sessions.
+	// 0 disables the limit (default).
+	MaxSessions int `yaml:"max-sessions" json:"max-sessions"`
+	// MaxTranscriptBytes limits process-wide retained WebSocket transcript bytes.
+	// 0 disables the limit (default).
+	MaxTranscriptBytes int64 `yaml:"max-transcript-bytes" json:"max-transcript-bytes"`
+}
+
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.

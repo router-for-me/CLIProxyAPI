@@ -558,10 +558,33 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 // response events back as JSON websocket text messages. `response.interrupt`
 // is forwarded to the current Codex upstream socket without starting a new turn.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+	budget := defaultResponsesWebSocketBudget
+	if h != nil {
+		if cfg := h.CurrentConfig(); cfg != nil {
+			budget.SetLimits(cfg.ResponsesWebSocket)
+		}
+	}
+	upgradeScope := ""
+	if c != nil {
+		if principal, ok := c.Get("userApiKey"); ok && principal != nil {
+			upgradeScope = session.CallerScope(fmt.Sprint(principal))
+		}
+	}
+	if errConn := budget.AcquireConnection(upgradeScope); errConn != nil {
+		writeResponsesWebsocketBudgetHTTPRejection(c, errConn)
+		return
+	}
+	if errSession := budget.AcquireSession(); errSession != nil {
+		budget.ReleaseConnection(upgradeScope)
+		writeResponsesWebsocketBudgetHTTPRejection(c, errSession)
+		return
+	}
 	upgrader := responsesWebsocketUpgrader
 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
 	if err != nil {
+		budget.ReleaseSession()
+		budget.ReleaseConnection(upgradeScope)
 		return
 	}
 	writer := newResponsesWebsocketWriter(conn)
@@ -572,10 +595,6 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	defer cancelSocket(nil)
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
-	upgradeScope := ""
-	if principal, ok := c.Get("userApiKey"); ok && principal != nil {
-		upgradeScope = session.CallerScope(fmt.Sprint(principal))
-	}
 	// Start Ping at upgrade, before opening an upstream stream can block.
 	var keepAliveMu sync.Mutex
 	var keepAliveIntervals chan time.Duration
@@ -742,7 +761,28 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 
 	var wsTerminateErr error
+	var trackedTranscriptBytes int64
+	updateTranscriptBytes := func(nextBytes int64) error {
+		if nextBytes < 0 {
+			nextBytes = 0
+		}
+		delta := nextBytes - trackedTranscriptBytes
+		if delta == 0 {
+			return nil
+		}
+		if errBudget := budget.UpdateTranscriptBytes(delta); errBudget != nil {
+			return errBudget
+		}
+		trackedTranscriptBytes = nextBytes
+		return nil
+	}
 	defer func() {
+		if trackedTranscriptBytes > 0 {
+			_ = budget.UpdateTranscriptBytes(-trackedTranscriptBytes)
+			trackedTranscriptBytes = 0
+		}
+		budget.ReleaseSession()
+		budget.ReleaseConnection(upgradeScope)
 		releaseResponsesWebsocketToolCaches(downstreamSessionKey)
 		if wsTerminateErr != nil {
 			appendWebsocketTimelineDisconnect(wsTimelineLog, wsTerminateErr, time.Now())
@@ -1144,6 +1184,16 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			if updated, errDelete := ojson.DeleteBytes(updatedLastRequest, "generate"); errDelete == nil {
 				updatedLastRequest = updated
 			}
+			if errBudget := updateTranscriptBytes(int64(len(updatedLastRequest) + len("[]"))); errBudget != nil {
+				errMsgBudget := responsesWebSocketBudgetErrorMessage(errBudget)
+				h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsgBudget)
+				markAPIResponseTimestamp(c)
+				if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, errMsgBudget); errWrite != nil {
+					wsTerminateErr = errWrite
+					return
+				}
+				continue
+			}
 			lastRequest = updatedLastRequest
 			lastResponseOutput = []byte("[]")
 			observedCompaction.clear()
@@ -1521,11 +1571,28 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			passthroughModelName = modelName
 			lastRequest = nil
 			lastResponseOutput = []byte("[]")
+			_ = updateTranscriptBytes(int64(len(lastResponseOutput)))
 			observedCompaction.clear()
 			lastResponseID = ""
 			lastResponsePendingToolCallIDs = nil
 		} else {
 			upstreamWebsocketAuthID = ""
+			if errBudget := updateTranscriptBytes(int64(len(nextLastRequest) + len(completedOutput))); errBudget != nil {
+				errMsgBudget := responsesWebSocketBudgetErrorMessage(errBudget)
+				h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsgBudget)
+				markAPIResponseTimestamp(c)
+				if _, errWrite := writeResponsesWebsocketError(writer, wsTimelineLog, errMsgBudget); errWrite != nil {
+					wsTerminateErr = errWrite
+					return
+				}
+				lastRequest = nil
+				lastResponseOutput = []byte("[]")
+				_ = updateTranscriptBytes(int64(len(lastResponseOutput)))
+				observedCompaction.clear()
+				lastResponseID = ""
+				lastResponsePendingToolCallIDs = nil
+				continue
+			}
 			lastRequest = nextLastRequest
 			lastResponseOutput = completedOutput
 			if inputContainsFullTranscript(util.ParseGJSONBytesNoCopy(completedOutput)) {
