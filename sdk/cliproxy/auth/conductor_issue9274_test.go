@@ -12169,3 +12169,172 @@ func TestClaudeQuotaAffinityTransientFailoverKeepsPreferredTierRecovery_Issue927
 		t.Fatalf("backup refresh calls = %d, want 0 when transient failover skips the binding advisor", backupRefreshes)
 	}
 }
+
+type issue9274DecliningRestorerPlugin struct {
+	*fakeAdvisorAndRestorerPlugin
+}
+
+func (p *issue9274DecliningRestorerPlugin) HasScheduler() bool { return true }
+
+func (p *issue9274DecliningRestorerPlugin) HasSessionBindingRestorer() bool {
+	return p != nil && p.fakeAdvisorAndRestorerPlugin != nil && p.restorerEnabled
+}
+
+func (p *issue9274DecliningRestorerPlugin) PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	return pluginapi.SchedulerPickResponse{Handled: false}, false, nil
+}
+
+func TestClaudeDecliningSchedulerRestorerRecoveryRenewsLowerPrioritySavedCredential_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-decline-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-decline-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "expired-access-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	plugin := &issue9274DecliningRestorerPlugin{
+		fakeAdvisorAndRestorerPlugin: &fakeAdvisorAndRestorerPlugin{
+			store:           newFakePersistedBindingStore(),
+			restorerEnabled: true,
+			lookupHook: func(_ context.Context, _ pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+				return pluginapi.SessionBindingRestoreLookupResponse{
+					Handled:      true,
+					AuthID:       backup.ID,
+					LastActiveAt: time.Now().Add(-2 * time.Minute),
+					ExpiresAt:    time.Now().Add(time.Hour),
+				}, true, nil
+			},
+		},
+	}
+	manager.SetPluginScheduler(plugin)
+
+	opts := cliproxyexecutor.Options{
+		Headers: http.Header{"X-Claude-Code-Session-Id": {"sess-9274-restorer-decline"}},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want restoration after the full scheduler declined", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 1 {
+		t.Fatalf("backup refresh calls = %d, want 1 so restore lookup can see the saved lower-priority credential", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want restored backup %s", served, backup.ID)
+	}
+	_, _, lookups, _, restored, _ := plugin.stats()
+	if lookups == 0 {
+		t.Fatal("restore lookup was not consulted after the full scheduler declined")
+	}
+	if restored == 0 {
+		t.Fatal("saved credential was not restored after declining-scheduler recovery")
+	}
+}
+
+func TestClaudeFullSchedulerConsumesRenewalFromPickSnapshot_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	auth, errAuth := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-scheduler-snapshot-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errAuth != nil {
+		t.Fatal(errAuth)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			excluded := make([]string, 0, len(req.Candidates))
+			for _, candidate := range req.Candidates {
+				excluded = append(excluded, candidate.ID)
+			}
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				ExcludeCandidates: excluded,
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinRoundRobin,
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	previousHook := claudePickCandidateCloneHook
+	claudePickCandidateCloneHook = func() {
+		manager.mu.Lock()
+		current := manager.auths[auth.ID]
+		if current != nil && current.Metadata != nil {
+			current.Metadata["access_token"] = "concurrent-renewed-a"
+			current.Metadata["expired"] = time.Now().Add(8 * time.Hour).Format(time.RFC3339)
+		}
+		manager.mu.Unlock()
+	}
+	t.Cleanup(func() { claudePickCandidateCloneHook = previousHook })
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded after the scheduler excluded every recovered candidate, want selection failure")
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 pick after the scheduler already saw the concurrent renewal", scheduler.calls)
+	}
+}

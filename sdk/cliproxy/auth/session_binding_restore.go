@@ -130,7 +130,7 @@ func writeFramedHashField(hasher interface{ Write([]byte) (int, error) }, value 
 }
 
 func snapshotSessionBindingRestorer(scheduler PluginScheduler) PluginSessionBindingRestorer {
-	if scheduler == nil || isPluginSchedulerActive(scheduler) {
+	if scheduler == nil {
 		return nil
 	}
 	restorer, ok := scheduler.(PluginSessionBindingRestorer)

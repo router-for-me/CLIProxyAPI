@@ -2173,10 +2173,10 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 		return false
 	}
 	// A declining full scheduler falls back to native affinity, which can still
-	// consult a binding advisor across priority tiers. Scheduler activity alone
-	// should not hide that advisor, but without an advisor the plugin path keeps
-	// preferred-tier recovery.
-	if isPluginSchedulerActive(scheduler) && !m.claudeBindingAdvisorNeedsAllPriorities(providers, routeModel, pickOpts) {
+	// consult a binding advisor or restorer across priority tiers. Scheduler
+	// activity alone should not hide those native lookups, but without them the
+	// plugin path keeps preferred-tier recovery.
+	if isPluginSchedulerActive(scheduler) && !m.claudeBindingAdvisorNeedsAllPriorities(providers, routeModel, pickOpts) && !m.claudeBindingRestorerNeedsAllPriorities(providers, routeModel, pickOpts) {
 		return false
 	}
 	if isCountTokensOperationMetadata(pickOpts.Metadata) {

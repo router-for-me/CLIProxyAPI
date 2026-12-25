@@ -1954,6 +1954,7 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		Options:    schedulerOptions(opts),
 		Candidates: schedulerAuthCandidates(candidates),
 	}
+	recordClaudePickCandidateSnapshot(ctx, candidates)
 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
 	if ctx != nil {
 		if errCtx := ctx.Err(); errCtx != nil {
