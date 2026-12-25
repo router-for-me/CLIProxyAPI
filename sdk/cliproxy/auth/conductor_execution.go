@@ -2107,7 +2107,49 @@ func (m *Manager) claudeBindingRestorerNeedsAllPriorities(providers []string, ro
 	ttl := affinity.cache.TTL()
 	hostStart := affinity.hostStartedAt()
 	now := affinity.now()
-	return ttl > 0 && !hostStart.IsZero() && now.Sub(hostStart) < ttl
+	if ttl <= 0 || hostStart.IsZero() || now.Sub(hostStart) >= ttl {
+		return false
+	}
+	sessionIDs := claudeRestoreGuardedSessionIDs(pickOpts)
+	callerScope := sessionMetadataString(pickOpts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	modelKey := canonicalModelKey(routeModel)
+	// An explicit release suppresses restore lookup for the rest of the window.
+	return !affinity.cache.isReleasedAfterForModel("", sessionIDs, 0, modelKey, canonicalSchedulingProvider("mixed"), callerScope)
+}
+
+func claudeRestoreGuardedSessionIDs(pickOpts cliproxyexecutor.Options) []string {
+	primaryID, fallbackID, aliasIDs := extractExplicitSessionIDsWithAliases(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
+	if primaryID == "" {
+		return nil
+	}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	if fallbackID != "" {
+		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	}
+	canonicalID := primaryID
+	isFork := false
+	if pickOpts.Metadata != nil {
+		if forkFlag, ok := pickOpts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); ok && forkFlag {
+			isFork = true
+		}
+	}
+	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
+	sessionIDs := make([]string, 0, 3+len(aliasIDs))
+	sessionIDs = append(sessionIDs, canonicalID)
+	if primaryID != canonicalID {
+		sessionIDs = append(sessionIDs, primaryID)
+	}
+	if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
+		sessionIDs = append(sessionIDs, fallbackID)
+	}
+	for _, rawAlias := range aliasIDs {
+		bounded := cliproxysession.BoundSessionIdentity(rawAlias)
+		if bounded == "" || bounded == primaryID || bounded == fallbackID {
+			continue
+		}
+		sessionIDs = append(sessionIDs, bounded)
+	}
+	return sessionIDs
 }
 
 func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pluginOwnsPick bool) bool {
@@ -2361,6 +2403,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			if alreadySeen {
 				continue
 			}
+			if !m.claudeRecoveredAuthSelectable(ctx, current, routeModel, pickOpts, tried) {
+				continue
+			}
 			if skipPick {
 				poolChanged = true
 				continue
@@ -2383,6 +2428,9 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			// because the token was already replaced. Treat that as a pool change
 			// only when this credential was still expired in the pre-pick snapshot.
 			if alreadySeen {
+				continue
+			}
+			if !m.claudeRecoveredAuthSelectable(ctx, refreshed, routeModel, pickOpts, tried) {
 				continue
 			}
 			if skipPick {
@@ -2583,6 +2631,36 @@ func (m *Manager) claudeConcurrentRenewalMadeSelectableAbovePriority(ctx context
 		return true
 	}
 	return false
+}
+
+func (m *Manager) claudeRecoveredAuthSelectable(ctx context.Context, auth *Auth, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
+	if m == nil || auth == nil || !auth.HasValidAccessToken(time.Now()) {
+		return false
+	}
+	if _, skipped := tried[auth.ID]; skipped {
+		return false
+	}
+	if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && auth.ID != pinned {
+		return false
+	}
+	if auth.Disabled || auth.Status == StatusDisabled {
+		return false
+	}
+	if !authSelectionEligibilityForRequest(ctx, pickOpts).allows(auth, routeModel) {
+		return false
+	}
+	if UnwrapWeightedRoundRobinSelector(m.Selector()) != nil && authWeight(auth) <= 0 {
+		return false
+	}
+	if !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, routeModel) {
+		return false
+	}
+	checkModel := routeModel
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+		checkModel = resolved
+	}
+	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, checkModel, time.Now(), pickOpts.Headers)
+	return !blocked
 }
 
 func (m *Manager) pickClaudeAfterRequestRefresh(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, bool, error) {

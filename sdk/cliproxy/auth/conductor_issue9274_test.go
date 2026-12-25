@@ -11335,3 +11335,421 @@ func TestClaudeConcurrentPreferredRenewalSkipsBackupWithExpiredSibling_Issue9274
 		t.Fatalf("backup refresh calls = %d, want 0 when a preferred credential is already selectable", backupRefreshes)
 	}
 }
+
+type issue9274CooldownDuringRefreshExecutor struct {
+	issue9274CountingRefreshExecutor
+	manager *Manager
+	model   string
+}
+
+func (e *issue9274CooldownDuringRefreshExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	if auth != nil && e.manager != nil {
+		retryAfter := time.Hour
+		e.manager.MarkResult(context.Background(), Result{
+			AuthID:     auth.ID,
+			Provider:   "claude",
+			Model:      e.model,
+			Success:    false,
+			RetryAfter: &retryAfter,
+			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage_limit_reached: quota exhausted"},
+		})
+	}
+	return e.issue9274CountingRefreshExecutor.Refresh(ctx, auth)
+}
+
+func TestClaudeCooldownDuringRefreshDoesNotRepickUnchangedPool_Issue9274(t *testing.T) {
+	previousCooldown := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previousCooldown) })
+
+	ctx := context.Background()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CooldownDuringRefreshExecutor{model: "claude-opus-5-5"}
+	manager.RegisterExecutor(exec)
+	exec.manager = manager
+
+	expired, errExpired := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-cooldown-refresh-a",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "expired-access-a",
+			"refresh_token": "claude-refresh-a",
+			"expired":       time.Now().Add(-time.Minute).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errExpired != nil {
+		t.Fatal(errExpired)
+	}
+	valid, errValid := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-cooldown-refresh-b",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "valid-access-b",
+			"refresh_token": "claude-refresh-b",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errValid != nil {
+		t.Fatal(errValid)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(expired.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(valid.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(expired.ID)
+		reg.UnregisterClient(valid.ID)
+	})
+
+	scheduler := &fakePluginScheduler{
+		pick: func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+			return pluginapi.SchedulerPickResponse{
+				Handled:           true,
+				ExcludeCandidates: []string{valid.ID},
+				DelegateBuiltin:   pluginapi.SchedulerBuiltinRoundRobin,
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(scheduler)
+
+	_, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("Execute() succeeded after refresh left the renewed credential cooling, want the original selection failure")
+	}
+	if scheduler.calls != 1 {
+		t.Fatalf("scheduler picks = %d, want 1 pick when the refreshed credential is not selectable", scheduler.calls)
+	}
+	exec.mu.Lock()
+	refreshes := exec.byID[expired.ID]
+	exec.mu.Unlock()
+	if refreshes != 1 {
+		t.Fatalf("refresh calls = %d, want 1 recovery refresh", refreshes)
+	}
+}
+
+func TestClaudeReleasedSessionRestorerKeepsPreferredTierRecovery_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-released-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-released-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	plugin := &fakeAdvisorAndRestorerPlugin{
+		store:           newFakePersistedBindingStore(),
+		restorerEnabled: true,
+		lookupHook: func(_ context.Context, _ pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+			return pluginapi.SessionBindingRestoreLookupResponse{
+				Handled:      true,
+				AuthID:       backup.ID,
+				LastActiveAt: time.Now().Add(-2 * time.Minute),
+				ExpiresAt:    time.Now().Add(time.Hour),
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(plugin)
+
+	opts := cliproxyexecutor.Options{
+		Headers: http.Header{"X-Session-Id": {"sess-9274-restorer-released"}},
+	}
+	if released := manager.InvalidateSessionAffinity("sess-9274-restorer-released"); !released.Active {
+		t.Fatal("InvalidateSessionAffinity() did not release the explicit session")
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{primary.ID, backup.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-" + id
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	}
+	manager.mu.Unlock()
+
+	exec.mu.Lock()
+	exec.byID = make(map[string]int)
+	exec.lastAuthID = ""
+	exec.mu.Unlock()
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want preferred-tier recovery after the session release", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if served != primary.ID {
+		t.Fatalf("served credential = %s, want higher-priority %s", served, primary.ID)
+	}
+	if backupRefreshes != 0 {
+		t.Fatalf("backup refresh calls = %d, want 0 when the released session cannot restore", backupRefreshes)
+	}
+	_, _, lookups, _, _, _ := plugin.stats()
+	if lookups != 0 {
+		t.Fatalf("restore lookup calls = %d, want 0 for an explicitly released session", lookups)
+	}
+}
+
+func TestClaudeReleasedParentSubagentRestorerStillRenewsBackup_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-subagent-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-subagent-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	plugin := &fakeAdvisorAndRestorerPlugin{
+		store:           newFakePersistedBindingStore(),
+		restorerEnabled: true,
+		lookupHook: func(_ context.Context, _ pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+			return pluginapi.SessionBindingRestoreLookupResponse{
+				Handled:      true,
+				AuthID:       backup.ID,
+				LastActiveAt: time.Now().Add(-2 * time.Minute),
+				ExpiresAt:    time.Now().Add(time.Hour),
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(plugin)
+
+	if released := manager.InvalidateSessionAffinity("sess-9274-restorer-subagent"); !released.Active {
+		t.Fatal("InvalidateSessionAffinity() did not release the parent session")
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{primary.ID, backup.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-" + id
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	}
+	manager.mu.Unlock()
+
+	opts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-Claude-Code-Session-Id": {"sess-9274-restorer-subagent"},
+			"X-Claude-Code-Agent-Id":   {"worker-1"},
+		},
+		Metadata: map[string]any{},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want subagent restore after the parent release", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 1 {
+		t.Fatalf("backup refresh calls = %d, want 1 because subagent restore still runs after a parent release", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want restored backup %s", served, backup.ID)
+	}
+	_, _, lookups, _, restored, _ := plugin.stats()
+	if lookups == 0 {
+		t.Fatal("restore lookup was not consulted for the subagent session")
+	}
+	if restored == 0 {
+		t.Fatal("saved credential was not restored for the subagent session")
+	}
+}
+
+func TestClaudeReleasedParentForkRestorerStillRenewsBackup_Issue9274(t *testing.T) {
+	ctx := context.Background()
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{},
+	})
+	t.Cleanup(selector.Stop)
+	manager := NewManager(nil, selector, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	exec := &issue9274CountingRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+
+	primary, errPrimary := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-fork-primary",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "10",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-primary",
+			"refresh_token": "claude-refresh-primary",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		},
+	})
+	if errPrimary != nil {
+		t.Fatal(errPrimary)
+	}
+	backup, errBackup := manager.Register(ctx, &Auth{
+		ID:       "claude-standby-restorer-fork-backup",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"priority": "1",
+		},
+		Metadata: map[string]any{
+			"access_token":  "valid-backup",
+			"refresh_token": "claude-refresh-backup",
+			"expired":       time.Now().Add(4 * time.Hour).Format(time.RFC3339),
+			"account_uuid":  "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		},
+	})
+	if errBackup != nil {
+		t.Fatal(errBackup)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(primary.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	reg.RegisterClient(backup.ID, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(primary.ID)
+		reg.UnregisterClient(backup.ID)
+	})
+
+	plugin := &fakeAdvisorAndRestorerPlugin{
+		store:           newFakePersistedBindingStore(),
+		restorerEnabled: true,
+		lookupHook: func(_ context.Context, _ pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, error) {
+			return pluginapi.SessionBindingRestoreLookupResponse{
+				Handled:      true,
+				AuthID:       backup.ID,
+				LastActiveAt: time.Now().Add(-2 * time.Minute),
+				ExpiresAt:    time.Now().Add(time.Hour),
+			}, true, nil
+		},
+	}
+	manager.SetPluginScheduler(plugin)
+
+	if released := manager.InvalidateSessionAffinity("sess-9274-restorer-fork-parent"); !released.Active {
+		t.Fatal("InvalidateSessionAffinity() did not release the parent session")
+	}
+
+	manager.mu.Lock()
+	for _, id := range []string{primary.ID, backup.ID} {
+		current := manager.auths[id]
+		current.Metadata["access_token"] = "expired-" + id
+		current.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	}
+	manager.mu.Unlock()
+
+	opts := cliproxyexecutor.Options{
+		Headers: http.Header{
+			"X-Session-Id":        {"sess-9274-restorer-fork-child"},
+			"X-Parent-Session-ID": {"sess-9274-restorer-fork-parent"},
+		},
+		Metadata: map[string]any{
+			cliproxyexecutor.IsForkMetadataKey: true,
+		},
+	}
+	if _, errExec := manager.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v, want fork restore after the parent release", errExec)
+	}
+	exec.mu.Lock()
+	served := exec.lastAuthID
+	backupRefreshes := exec.byID[backup.ID]
+	exec.mu.Unlock()
+	if backupRefreshes != 1 {
+		t.Fatalf("backup refresh calls = %d, want 1 because fork restore still runs after a parent release", backupRefreshes)
+	}
+	if served != backup.ID {
+		t.Fatalf("served credential = %s, want restored backup %s", served, backup.ID)
+	}
+	_, _, lookups, _, restored, _ := plugin.stats()
+	if lookups == 0 {
+		t.Fatal("restore lookup was not consulted for the fork session")
+	}
+	if restored == 0 {
+		t.Fatal("saved credential was not restored for the fork session")
+	}
+}
