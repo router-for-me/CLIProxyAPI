@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -199,6 +200,13 @@ func spliceConfigDocument(base []byte, docs []*yaml.Node, desired *yaml.Node) ([
 	suffix := documentSuffixUTF8(full, docs)
 	s := &splicer{src: string(view), docEnd: len(view) - len(suffix)}
 	s.indexLines()
+	finalBreak := ""
+	if len(suffix) == 0 && len(view) > 0 && view[len(view)-1] != '\n' {
+		finalBreak = s.newline()
+		s.src += finalBreak
+		s.docEnd = len(s.src)
+		s.indexLines()
+	}
 	s.state = newSpliceState(s, docs[0])
 	if err := s.diffNode(docs[0].Content[0], desired.Content[0], true); err != nil {
 		return nil, err
@@ -207,6 +215,7 @@ func spliceConfigDocument(base []byte, docs []*yaml.Node, desired *yaml.Node) ([
 	if err != nil {
 		return nil, errSpliceFallback{err.Error()}
 	}
+	out = strings.TrimSuffix(out, finalBreak)
 	if err = s.verifyComments(out); err != nil {
 		return nil, err
 	}
@@ -273,6 +282,7 @@ func (s *splicer) child(firstLine, endLine int) *splicer {
 }
 
 func (s *splicer) indexLines() {
+	s.lines = nil
 	pos := 0
 	for pos < len(s.src) {
 		i := strings.IndexByte(s.src[pos:], '\n')
@@ -377,6 +387,23 @@ func (s *splicer) diffNode(pristine, desired *yaml.Node, root bool) error {
 		return s.diffSequence(pristine, desired, root)
 	}
 	return s.escalate(root, "unsupported node kind")
+}
+
+// splicerMark is the splicer state a child diff can change before it escalates.
+type splicerMark struct {
+	edits int
+	kept  map[int]bool
+}
+
+func (s *splicer) mark() splicerMark {
+	return splicerMark{edits: len(s.edits), kept: maps.Clone(s.state.keptComment)}
+}
+
+// rollback drops what a child diff queued since mark, so the entry that replaces the
+// child is the only edit over its lines.
+func (s *splicer) rollback(m splicerMark) {
+	s.edits = s.edits[:m.edits]
+	s.state.keptComment = m.kept
 }
 
 func (s *splicer) escalate(root bool, reason string) error {
@@ -550,10 +577,12 @@ func (s *splicer) diffMapping(pristine, desired *yaml.Node, root bool) error {
 			continue
 		}
 		matched[index] = true
+		before := s.mark()
 		if err := s.diffNode(pristine.Content[index+1], desired.Content[i+1], false); err != nil {
 			if _, escalate := err.(errSpliceEscalate); !escalate {
 				return err
 			}
+			s.rollback(before)
 			if err = s.replacePair(pristine, index, desired.Content[i], desired.Content[i+1]); err != nil {
 				return s.escalateOr(root, err)
 			}
@@ -606,6 +635,14 @@ func (s *splicer) hasComment(first, last int) bool {
 	return false
 }
 
+// withoutSource copies a node as new text, without its position and comments in the file.
+func withoutSource(node *yaml.Node) *yaml.Node {
+	fresh := *node
+	fresh.Line, fresh.Column = 0, 0
+	fresh.HeadComment, fresh.LineComment, fresh.FootComment = "", "", ""
+	return &fresh
+}
+
 func (s *splicer) replacePair(mapping *yaml.Node, index int, key, value *yaml.Node) error {
 	_, last, indent, err := s.pairRange(mapping, index)
 	if err != nil {
@@ -613,7 +650,10 @@ func (s *splicer) replacePair(mapping *yaml.Node, index int, key, value *yaml.No
 	}
 	// Head comments stay in the file; only the key line onward is rewritten.
 	keyLine := mapping.Content[index].Line - 1
-	if s.hasComment(keyLine+1, last) {
+	// The comments inside an emptied collection go with the entries that owned them.
+	if value.Kind != yaml.ScalarNode && len(value.Content) == 0 {
+		key = withoutSource(key)
+	} else if s.hasComment(keyLine+1, last) {
 		return errSpliceEscalate{"a rewritten entry holds comments"}
 	}
 	keepFlow := mapping.Content[index+1].Style&yaml.FlowStyle != 0
@@ -629,7 +669,8 @@ func (s *splicer) replacePair(mapping *yaml.Node, index int, key, value *yaml.No
 }
 
 // keepLineComment puts the trailing comment of a rewritten source line back on the
-// first line of its replacement.
+// first line of its replacement, once: a first line that already carries it, because
+// the value node was copied with its comment, is trimmed and written again here.
 func (s *splicer) keepLineComment(rendered string, line int) string {
 	comment := s.state.comments[line]
 	if comment == "" {
@@ -642,8 +683,13 @@ func (s *splicer) keepLineComment(rendered string, line int) string {
 	if end < 0 {
 		end = len(rendered)
 	}
-	s.state.written[comment]++
-	return rendered[:end] + gap + comment + rendered[end:]
+	first := rendered[:end]
+	if trailingComment(first) == comment {
+		first = strings.TrimRight(first[:strings.LastIndex(first, comment)], " \t")
+	} else {
+		s.state.written[comment]++
+	}
+	return first + gap + comment + rendered[end:]
 }
 
 func (s *splicer) lineEndWithBreak(line int) int { return s.lines[line].next }
@@ -693,19 +739,8 @@ func (s *splicer) insertPairs(pristine, desired *yaml.Node, added []int, root bo
 		return s.escalateOr(root, err)
 	}
 	at := s.lineEndWithBreak(last)
-	noBreak := s.lines[last].next == s.lines[last].end
-	if noBreak {
-		at = s.lines[last].end
-	}
 	s.edits = append(s.edits, spliceEdit{start: at, end: at, render: func() (string, error) {
-		insert, err := s.renderPairs(desired, added, indent)
-		if err != nil {
-			return "", err
-		}
-		if noBreak {
-			insert = strings.TrimSuffix(s.newline()+insert, s.newline())
-		}
-		return insert, nil
+		return s.renderPairs(desired, added, indent)
 	}})
 	return nil
 }
@@ -818,10 +853,12 @@ func (s *splicer) diffSequence(pristine, desired *yaml.Node, root bool) error {
 		if j < 0 {
 			continue
 		}
+		before := s.mark()
 		if err := s.diffNode(pristine.Content[j], desired.Content[i], false); err != nil {
 			if _, escalate := err.(errSpliceEscalate); !escalate {
 				return err
 			}
+			s.rollback(before)
 			if err = s.replaceItem(pristine.Content[j], desired.Content[i]); err != nil {
 				return s.escalateOr(root, err)
 			}
@@ -919,8 +956,10 @@ func (s *splicer) replaceItem(old, desired *yaml.Node) error {
 		return errSpliceEscalate{"a rewritten entry holds comments"}
 	}
 	s.state.keptComment[place.first] = true
+	// Written as new text: with its source position it would count as an item moved onto itself.
+	item := withoutSource(desired)
 	s.edits = append(s.edits, spliceEdit{start: s.lines[place.first].start, end: s.lines[last].next, wholeLines: true, render: func() (string, error) {
-		text, err := s.renderItem(desired, place.dashColumn)
+		text, err := s.renderItem(item, place.dashColumn)
 		if err != nil {
 			return "", err
 		}
@@ -946,7 +985,6 @@ func (s *splicer) insertItems(pristine, desired *yaml.Node, pair []int, root boo
 			continue
 		}
 		var at, dashColumn int
-		noBreak := false
 		if anchorOld < 0 {
 			place, err := s.itemPlace(pristine.Content[0])
 			if err != nil {
@@ -963,20 +1001,10 @@ func (s *splicer) insertItems(pristine, desired *yaml.Node, pair []int, root boo
 			dashColumn = place.dashColumn
 			_, last := s.itemLines(place)
 			at = s.lineEndWithBreak(last)
-			if s.lines[last].next == s.lines[last].end {
-				at, noBreak = s.lines[last].end, true
-			}
 		}
 		element := element
 		s.edits = append(s.edits, spliceEdit{start: at, end: at, render: func() (string, error) {
-			rendered, err := s.renderItem(element, dashColumn)
-			if err != nil {
-				return "", err
-			}
-			if noBreak {
-				rendered = s.newline() + strings.TrimSuffix(rendered, s.newline())
-			}
-			return rendered, nil
+			return s.renderItem(element, dashColumn)
 		}})
 	}
 	return nil
@@ -1147,9 +1175,6 @@ func (s *splicer) carryItem(move pendingMove, dash int) (string, error) {
 	text, err := sub.applyWithin(lo, hi)
 	if err != nil {
 		return "", errSpliceFallback{err.Error()}
-	}
-	if !strings.HasSuffix(text, "\n") {
-		text += s.newline()
 	}
 	text, ok := reindentBlock(text, dash-place.dashColumn)
 	if !ok {

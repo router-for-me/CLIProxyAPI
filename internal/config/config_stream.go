@@ -52,7 +52,21 @@ func decodeConfigStream(data []byte) ([]*yaml.Node, error) {
 		if err != nil {
 			return docs, fmt.Errorf("parse config document %d: %w", len(docs)+1, err)
 		}
+		clearEmptyFlowStyle(&doc)
 		docs = append(docs, &doc)
+	}
+}
+
+// clearEmptyFlowStyle drops the flow style of every node without content, so an
+// entry added to a `[]` or `{}` is written in block style. The encoder still writes
+// an empty collection as `[]` or `{}`.
+func clearEmptyFlowStyle(node *yaml.Node) {
+	if len(node.Content) == 0 {
+		node.Style &^= yaml.FlowStyle
+		return
+	}
+	for _, child := range node.Content {
+		clearEmptyFlowStyle(child)
 	}
 }
 
