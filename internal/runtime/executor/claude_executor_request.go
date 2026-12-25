@@ -1227,7 +1227,7 @@ func claudeRequestedBetas(incomingBetas string, extraBetas []string) map[string]
 // gateways set their own host, yet both delegate to ClaudeExecutor and are
 // therefore cloaked; a cloak-keyed rule silently rewrites their traffic too.
 func isAnthropicUpstreamURL(u *url.URL) bool {
-	return helps.IsAnthropicUpstreamURL(u)
+	return claudeauth.IsAnthropicUpstreamURL(u)
 }
 
 // isAnthropicUpstreamBase reports whether a configured base URL targets Anthropic's

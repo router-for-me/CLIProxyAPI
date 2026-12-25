@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tls "github.com/refraction-networking/utls"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
@@ -489,7 +490,7 @@ func (f *fallbackRoundTripper) fallbackRoundTripper() http.RoundTripper {
 }
 
 func (f *fallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if IsAnthropicUpstreamURL(req.URL) {
+	if claudeauth.IsAnthropicUpstreamURL(req.URL) {
 		return f.anthropicRoundTripper().RoundTrip(req)
 	}
 	if req.URL.Scheme == "https" && strings.EqualFold(req.URL.Hostname(), "chatgpt.com") {

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
@@ -25,9 +26,11 @@ func IsClaudeCodeLogin(auth *coreauth.Auth) bool {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || auth.AuthKind() != coreauth.AuthKindOAuth {
 		return false
 	}
-	base := strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
-	if base != "" && !strings.EqualFold(base, "https://api.anthropic.com") {
-		return false
+	if base := strings.TrimSpace(auth.Attributes["base_url"]); base != "" {
+		parsed, errParse := url.Parse(base)
+		if errParse != nil || !claude.IsAnthropicUpstreamURL(parsed) {
+			return false
+		}
 	}
 	return strings.Contains(claude.ReadMetadataString(&auth.Metadata, "access_token"), "sk-ant-oat")
 }

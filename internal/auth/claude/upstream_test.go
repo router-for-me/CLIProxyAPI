@@ -1,4 +1,4 @@
-package helps
+package claude
 
 import (
 	"net/url"
