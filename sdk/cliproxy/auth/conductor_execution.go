@@ -2187,62 +2187,6 @@ func (m *Manager) claudeExpiredRequestRefreshIDs(ctx context.Context, providers 
 	return ids
 }
 
-func (m *Manager) claudeRequestRefreshHasSelectableAuth(ctx context.Context, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) bool {
-	return m.claudeRequestRefreshHasAvailablePriority(ctx, routeModel, pickOpts, tried, nil)
-}
-
-func (m *Manager) claudeRequestRefreshHasAvailablePriority(ctx context.Context, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, priority *int) bool {
-	if m == nil {
-		return false
-	}
-	now := time.Now()
-	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
-	registryRef := registry.GetGlobalRegistry()
-	selector := m.Selector()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, auth := range m.auths {
-		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
-			continue
-		}
-		if _, skipped := tried[auth.ID]; skipped {
-			continue
-		}
-		if pinned != "" && auth.ID != pinned {
-			continue
-		}
-		if auth.Disabled || auth.Status == StatusDisabled {
-			continue
-		}
-		if !eligibility.allows(auth, routeModel) {
-			continue
-		}
-		if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(auth) <= 0 {
-			continue
-		}
-		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
-			continue
-		}
-		if !auth.HasValidAccessToken(now) {
-			continue
-		}
-		if priority != nil && authPriority(auth) != *priority {
-			continue
-		}
-		checkModel := routeModel
-		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
-			checkModel = resolved
-		}
-		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, false)
-		if blocked {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // refreshExpiredClaudeAuthsForRequest renews Claude OAuth credentials whose
 // access tokens expired while background refresh was deferred. An inbound
 // request is the trigger. Renewal waits until expiry; a still-valid token keeps
@@ -2265,10 +2209,10 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 	if len(ids) == 0 {
 		// Another inbound request may already have renewed the expired token
 		// after this request's first pick failed. Retry selection only when a
-		// credential was expired before that pick and a usable Claude credential
-		// is now visible, so cooldown or selector refusals do not pick twice.
-		selectable := m.claudeRequestRefreshHasSelectableAuth(ctx, routeModel, pickOpts, tried)
-		if selectable && expiredBeforePick && claudePickFailureMayRetryAfterRefresh(pickErr) {
+		// credential that was expired before that pick is now selectable, so a
+		// backoff exclusion or selector refusal does not pick twice.
+		stillExpiredIDs := ids
+		if m.claudeConcurrentRenewalMadeSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, stillExpiredIDs) && claudePickFailureMayRetryAfterRefresh(pickErr) {
 			if skipPick {
 				return nil, nil, "", false, true, nil
 			}
@@ -2277,6 +2221,17 @@ func (m *Manager) refreshExpiredClaudeAuthsForRequest(ctx context.Context, provi
 			}
 		}
 		return nil, nil, "", false, false, nil
+	}
+
+	// A preferred credential may already have been renewed after the first pick
+	// failed and before this recovery snapshot. Select that credential before
+	// spending the request deadline on lower-priority OAuth. Same-tier or
+	// still-expired preferred credentials still recover first.
+	if m.claudeConcurrentRenewalMadePreferredSelectable(ctx, routeModel, pickOpts, tried, expiredBeforeIDs, ids) && claudePickFailureMayRetryAfterRefresh(pickErr) {
+		expiredBeforeIDs = m.claudeExpiredRequestRefreshIDs(ctx, providers, routeModel, pickOpts, tried)
+		if auth, executor, provider, picked, errPick := m.pickClaudeAfterRequestRefresh(ctx, providers, routeModel, pickOpts, tried); errPick != nil || picked {
+			return auth, executor, provider, picked, true, errPick
+		}
 	}
 
 	stopAfterPreferredTier := skipPick && !m.claudeRequestRefreshNeedsAllPriorities(providers, routeModel, pickOpts, tried, pluginOwnsPick)
@@ -2363,6 +2318,66 @@ func (m *Manager) claudeConcurrentRenewalMadeSelectable(ctx context.Context, rou
 		}
 		auth, ok := m.GetByID(id)
 		if !ok || auth == nil || !auth.HasValidAccessToken(now) {
+			continue
+		}
+		if _, skipped := tried[id]; skipped {
+			continue
+		}
+		if pinned != "" && auth.ID != pinned {
+			continue
+		}
+		if auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
+		if !eligibility.allows(auth, routeModel) {
+			continue
+		}
+		if UnwrapWeightedRoundRobinSelector(selector) != nil && authWeight(auth) <= 0 {
+			continue
+		}
+		if !m.authSupportsRouteModel(registryRef, auth, routeModel) {
+			continue
+		}
+		checkModel := routeModel
+		if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, routeModel)); resolved != "" {
+			checkModel = resolved
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(ctx, auth, checkModel, now, false)
+		if blocked {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (m *Manager) claudeConcurrentRenewalMadePreferredSelectable(ctx context.Context, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, expiredBeforeIDs, recoveryIDs []string) bool {
+	if m == nil || len(recoveryIDs) == 0 {
+		return false
+	}
+	highestRecovery, ok := m.GetByID(recoveryIDs[0])
+	if !ok || highestRecovery == nil {
+		return false
+	}
+	recoveryPriority := authPriority(highestRecovery)
+	stillExpired := make(map[string]struct{}, len(recoveryIDs))
+	for _, id := range recoveryIDs {
+		stillExpired[id] = struct{}{}
+	}
+	now := time.Now()
+	pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata)
+	eligibility := authSelectionEligibilityForRequest(ctx, pickOpts)
+	registryRef := registry.GetGlobalRegistry()
+	selector := m.Selector()
+	for _, id := range expiredBeforeIDs {
+		if _, remainsExpired := stillExpired[id]; remainsExpired {
+			continue
+		}
+		auth, ok := m.GetByID(id)
+		if !ok || auth == nil || !auth.HasValidAccessToken(now) {
+			continue
+		}
+		if authPriority(auth) <= recoveryPriority {
 			continue
 		}
 		if _, skipped := tried[id]; skipped {
