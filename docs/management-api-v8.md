@@ -108,6 +108,10 @@ cannot be changed through these endpoints.
 
 Set `routing.strategy` to `weighted-round-robin` to use per-credential integer
 `weight` values (default `1`, maximum `1000000`; non-positive values are excluded).
+Set `routing.detect-http-200-soft-errors` to `true` (default `false`) to enable
+pre-commit HTTP 200 structured soft-error and empty/role-only/usage-only SSE frame
+detection in the OpenAI-compatible executor so routing can fail over before
+committing downstream output.
 With `routing.session-affinity` enabled, sticky requests, parent inheritance,
 Guardian selections, and LCP matches also consume weighted credits without moving
 existing bindings. New or reselected sessions favor under-served credentials

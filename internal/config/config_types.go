@@ -914,6 +914,12 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+
+	// DetectHTTP200SoftErrors enables opt-in detection of structured error payloads
+	// returned with HTTP 200 status and pre-commit buffering of empty/role-only/usage-only
+	// SSE frames in the OpenAI-compatible executor so conductor can fail over before
+	// committing downstream output. Default: false.
+	DetectHTTP200SoftErrors bool `yaml:"detect-http-200-soft-errors,omitempty" json:"detect-http-200-soft-errors,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
