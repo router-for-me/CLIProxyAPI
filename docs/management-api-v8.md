@@ -203,6 +203,21 @@ retain the corresponding business operation's fields.
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
+## Routing cooldown bounds and fallback
+
+Under `routing.cooldown`, two opt-in fields control cooldown ceilings and
+all-cooled selection behavior (defaults preserve existing behavior):
+
+- `routing.cooldown.max-seconds` (int, default `0`): caps computed exponential
+  quota and transient error cooldown durations in seconds when `> 0`. Explicit
+  positive upstream `Retry-After` hints are not clamped.
+- `routing.cooldown.fallback-earliest-recovery` (bool, default `false`): when
+  `true` and all eligible (non-disabled, non-unauthorized) candidates for a
+  model are currently in cooldown, selects the single eligible candidate with
+  the earliest `NextRetryAfter` instead of immediately returning
+  `model_cooldown`. Permanently disabled or unauthorized credentials are never
+  selected by this fallback.
+
 ## Credential model aliases
 
 `POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an

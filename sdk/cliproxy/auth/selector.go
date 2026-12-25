@@ -929,6 +929,37 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 	return getAvailableAuthsWithPriorityModeForRequest(nil, auths, provider, model, now, allPriorities)
 }
 
+func pickEarliestCooldownCandidate(ctx context.Context, auths []*Auth, modelForAuth func(*Auth) string, now time.Time, clientHeaders ...http.Header) *Auth {
+	if !cooldownFallbackEarliestRecovery.Load() || len(auths) == 0 {
+		return nil
+	}
+	var best *Auth
+	var bestNext time.Time
+	eligibleCount := 0
+	for _, candidate := range auths {
+		if candidate == nil || candidate.Disabled || candidate.Status == StatusDisabled || hasUnauthorizedAuthFailure(candidate) {
+			continue
+		}
+		eligibleCount++
+		checkModel := ""
+		if modelForAuth != nil {
+			checkModel = modelForAuth(candidate)
+		}
+		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
+		if !blocked || reason != blockReasonCooldown || next.IsZero() {
+			return nil
+		}
+		if best == nil || next.Before(bestNext) || (next.Equal(bestNext) && candidate.ID < best.ID) {
+			best = candidate
+			bestNext = next
+		}
+	}
+	if eligibleCount == 0 {
+		return nil
+	}
+	return best
+}
+
 func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*Auth, provider, model string, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
@@ -936,6 +967,9 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
+		if fallback := pickEarliestCooldownCandidate(ctx, auths, func(*Auth) string { return model }, now, clientHeaders...); fallback != nil {
+			return []*Auth{fallback}, nil
+		}
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {

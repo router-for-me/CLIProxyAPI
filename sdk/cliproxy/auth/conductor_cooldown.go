@@ -92,6 +92,8 @@ func recordRemoteUpstreamSuccess(ctx context.Context, auth *Auth, provider strin
 }
 
 var transientErrorCooldownSeconds atomic.Int64
+var quotaCooldownCeilingSeconds atomic.Int64
+var cooldownFallbackEarliestRecovery atomic.Bool
 
 // SetQuotaCooldownDisabled toggles auth/model cooldown scheduling globally.
 func SetQuotaCooldownDisabled(disable bool) {
@@ -102,6 +104,47 @@ func SetQuotaCooldownDisabled(disable bool) {
 // 0 keeps the legacy default; negative values disable transient error cooldowns.
 func SetTransientErrorCooldownSeconds(seconds int) {
 	transientErrorCooldownSeconds.Store(int64(seconds))
+}
+
+// SetQuotaCooldownCeilingSeconds caps computed exponential quota and transient
+// error cooldown durations in seconds. Values <= 0 disable the cap (default).
+// Explicit positive upstream Retry-After hints are not clamped by this ceiling.
+func SetQuotaCooldownCeilingSeconds(seconds int) {
+	if seconds <= 0 {
+		quotaCooldownCeilingSeconds.Store(0)
+		return
+	}
+	quotaCooldownCeilingSeconds.Store(int64(seconds))
+}
+
+func quotaCooldownCeilingDuration() time.Duration {
+	seconds := quotaCooldownCeilingSeconds.Load()
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func clampComputedCooldown(d time.Duration) time.Duration {
+	if ceiling := quotaCooldownCeilingDuration(); ceiling > 0 && d > ceiling {
+		return ceiling
+	}
+	return d
+}
+
+// SetCooldownFallbackEarliestRecovery toggles selecting the single eligible
+// cooled-down candidate with the earliest NextRetryAfter when all eligible
+// candidates for a model are currently in cooldown. Permanently disabled,
+// unauthorized, or otherwise non-cooldown blocked candidates are never
+// selected by this fallback. Default false preserves existing behavior.
+func SetCooldownFallbackEarliestRecovery(enable bool) {
+	cooldownFallbackEarliestRecovery.Store(enable)
+}
+
+// CooldownFallbackEarliestRecoveryEnabled reports whether earliest-recovery
+// fallback selection is enabled.
+func CooldownFallbackEarliestRecoveryEnabled() bool {
+	return cooldownFallbackEarliestRecovery.Load()
 }
 
 // QuotaCooldownDisabledForAuth returns whether cooling is disabled for the auth under global settings.
@@ -199,10 +242,13 @@ func transientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCoo
 	if retryAfter != nil && *retryAfter > 0 {
 		return now.Add(*retryAfter)
 	}
+	var cooldown time.Duration
 	if seconds == 0 {
-		return now.Add(transientErrorCooldown)
+		cooldown = transientErrorCooldown
+	} else {
+		cooldown = time.Duration(seconds) * time.Second
 	}
-	return now.Add(time.Duration(seconds) * time.Second)
+	return now.Add(clampComputedCooldown(cooldown))
 }
 
 // SetConfig updates the runtime config snapshot used by request-time helpers.
@@ -1880,9 +1926,17 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		if resetSeq > auth.quotaResetSeq {
 			auth.quotaResetSeq = resetSeq
 		}
+		if resetSeq > auth.availabilityRecoveredSeq {
+			auth.availabilityRecoveredSeq = resetSeq
+		}
 		for _, state := range auth.ModelStates {
-			if state != nil && resetSeq > state.quotaResetSeq {
-				state.quotaResetSeq = resetSeq
+			if state != nil {
+				if resetSeq > state.quotaResetSeq {
+					state.quotaResetSeq = resetSeq
+				}
+				if resetSeq > state.availabilityRecoveredSeq {
+					state.availabilityRecoveredSeq = resetSeq
+				}
 			}
 		}
 	}
@@ -3313,7 +3367,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					state.Quota.Exceeded = false
 				}
 				if isForceResult && state.NextRetryAfter.IsZero() {
-					state.NextRetryAfter = now.Add(transientErrorCooldown)
+					state.NextRetryAfter = now.Add(clampComputedCooldown(transientErrorCooldown))
 					state.Unavailable = true
 				}
 				if isForceResult && !isQuotaCooldownResultError(result.Error) && state.NextRetryAfter.After(ownModelNonQuotaDeadline) {
@@ -5887,6 +5941,7 @@ func nextCloudflareCooldown(backoffLevel int, disableCooling bool, now time.Time
 		if cooldown < 10*time.Second {
 			cooldown = 10 * time.Second
 		}
+		cooldown = clampComputedCooldown(cooldown)
 		if cooldown > 0 {
 			next = now.Add(cooldown)
 		}
@@ -6410,7 +6465,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		}
 	}
 	if isForceAuth && auth.NextRetryAfter.IsZero() {
-		auth.NextRetryAfter = now.Add(transientErrorCooldown)
+		auth.NextRetryAfter = now.Add(clampComputedCooldown(transientErrorCooldown))
 		auth.Unavailable = true
 	}
 	ownAuthRetryDeadline := auth.NextRetryAfter
@@ -6521,7 +6576,10 @@ func nextQuotaCooldown(prevLevel int, disableCooling bool) (time.Duration, int) 
 		cooldown = quotaBackoffBase
 	}
 	if cooldown >= quotaBackoffMax {
-		return quotaBackoffMax, prevLevel
+		return clampComputedCooldown(quotaBackoffMax), prevLevel
+	}
+	if ceiling := quotaCooldownCeilingDuration(); ceiling > 0 && cooldown >= ceiling {
+		return ceiling, prevLevel
 	}
 	return cooldown, prevLevel + 1
 }
