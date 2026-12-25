@@ -194,17 +194,41 @@ func TestRefreshAntigravityOAuthAccessTokenV0VsV8Isolation(t *testing.T) {
 	if errV0 != nil || tokV0 != "new-at" {
 		t.Fatalf("v0 refreshAntigravityOAuthAccessToken() = (%q, %v), want (new-at, nil)", tokV0, errV0)
 	}
-	if gotForm.Get("client_id") != antigravity.ClientID || gotForm.Get("client_secret") != antigravity.ClientSecret {
-		t.Fatalf("v0 refresh used client (%q, %q), want legacy consumer", gotForm.Get("client_id"), gotForm.Get("client_secret"))
+	if gotForm.Get("client_id") != antigravity.ClientID || gotForm.Get("client_secret") != antigravity.ClientSecret || gotForm.Get("scope") != "" {
+		t.Fatalf("v0 refresh used (%q, %q, scope=%q), want legacy consumer without scope", gotForm.Get("client_id"), gotForm.Get("client_secret"), gotForm.Get("scope"))
 	}
 
-	// V8 path (allowUnified=true) selects Unified client for unified credentials.
+	// V8 path (allowUnified=true) selects Unified client and explicit consumer scopes for unified credentials.
 	tokV8, errV8 := h.refreshAntigravityOAuthAccessTokenWithOptions(context.Background(), auth, "", true)
 	if errV8 != nil || tokV8 != "new-at" {
 		t.Fatalf("v8 refreshAntigravityOAuthAccessTokenWithOptions() = (%q, %v), want (new-at, nil)", tokV8, errV8)
 	}
-	if gotForm.Get("client_id") != antigravity.UnifiedClientID || gotForm.Get("client_secret") != antigravity.UnifiedClientSecret {
-		t.Fatalf("v8 refresh used client (%q, %q), want unified", gotForm.Get("client_id"), gotForm.Get("client_secret"))
+	if gotForm.Get("client_id") != antigravity.UnifiedClientID || gotForm.Get("client_secret") != antigravity.UnifiedClientSecret || gotForm.Get("scope") != strings.Join(antigravity.Scopes, " ") {
+		t.Fatalf("v8 refresh used (%q, %q, scope=%q), want unified with explicit scopes", gotForm.Get("client_id"), gotForm.Get("client_secret"), gotForm.Get("scope"))
+	}
+
+	// V8 unified refresh falls back to UnifiedBusinessScopes on scope refusal.
+	var refusalScopes []string
+	refusalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		f, _ := url.ParseQuery(string(body))
+		refusalScopes = append(refusalScopes, f.Get("scope"))
+		w.Header().Set("Content-Type", "application/json")
+		if len(refusalScopes) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_scope"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"biz-at","expires_in":3600,"token_type":"Bearer"}`))
+	}))
+	defer refusalSrv.Close()
+	antigravityOAuthTokenURL = refusalSrv.URL
+	tokFallback, errFallback := h.refreshAntigravityOAuthAccessTokenWithOptions(context.Background(), auth, "", true)
+	if errFallback != nil || tokFallback != "biz-at" || len(refusalScopes) != 2 {
+		t.Fatalf("v8 scope-refusal fallback = (%q, %v, scopes=%v), want (biz-at, nil, 2 attempts)", tokFallback, errFallback, refusalScopes)
+	}
+	if refusalScopes[0] != strings.Join(antigravity.Scopes, " ") || refusalScopes[1] != strings.Join(antigravity.UnifiedBusinessScopes, " ") {
+		t.Fatalf("v8 fallback scopes = %v", refusalScopes)
 	}
 
 	// Verify trusted Cloud Code APICall target gating.

@@ -253,7 +253,8 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	if forms[1].Get("grant_type") != "refresh_token" ||
 		forms[1].Get("client_id") != UnifiedClientID ||
 		forms[1].Get("client_secret") != UnifiedClientSecret ||
-		forms[1].Get("refresh_token") != "unified-rt" {
+		forms[1].Get("refresh_token") != "unified-rt" ||
+		forms[1].Get("scope") != strings.Join(Scopes, " ") {
 		t.Fatalf("unexpected broad refresh form: %v", forms[1])
 	}
 	if tok.AccessToken != "broad-at" || tok.RefreshToken != "unified-rt" || tok.OAuthClient != OAuthClientUnified || !HasAICodeScope(tok.Scope) {
@@ -274,6 +275,82 @@ func TestAntigravityUnifiedAuthURLAndExchangePKCES256(t *testing.T) {
 	tok2, errEx2 := NewAntigravityAuth(nil, emptyScopeClient).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-empty-scope", "", pkce.CodeVerifier)
 	if errEx2 != nil || emptyScopeCalls != 2 || tok2.AccessToken != "broad-at-2" || !HasAICodeScope(tok2.Scope) {
 		t.Fatalf("empty-scope unified exchange = (%+v, %v, calls=%d), want broad refresh", tok2, errEx2, emptyScopeCalls)
+	}
+
+	// When explicit refreshNamingScopes succeeds with HTTP 200 and omits scope (RFC 6749 §5.1),
+	// the granted scope equals the explicitly requested consumer scope set.
+	broadEmptyScopeCalls := 0
+	broadEmptyScopeClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			broadEmptyScopeCalls++
+			if broadEmptyScopeCalls == 1 {
+				return jsonResponse(`{"access_token":"narrow-at-3","refresh_token":"unified-rt-3","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/flexible-api"}`), nil
+			}
+			return jsonResponse(`{"access_token":"broad-at-3","expires_in":3600,"token_type":"Bearer"}`), nil
+		}),
+	}
+	tok3, errEx3 := NewAntigravityAuth(nil, broadEmptyScopeClient).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-broad-empty", "", pkce.CodeVerifier)
+	if errEx3 != nil || broadEmptyScopeCalls != 2 || tok3.AccessToken != "broad-at-3" || tok3.Scope != strings.Join(Scopes, " ") || !HasAICodeScope(tok3.Scope) {
+		t.Fatalf("broad-empty-scope unified exchange = (%+v, %v, calls=%d), want requested consumer scopes", tok3, errEx3, broadEmptyScopeCalls)
+	}
+
+	// When the token endpoint refuses auth/aicode with invalid_scope, fallback to the
+	// 5-scope UnifiedBusinessScopes set (matching agy CLI's isScopeRefusal + business ScopeSet).
+	var refusalForms []url.Values
+	refusalClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			form, _ := url.ParseQuery(string(body))
+			refusalForms = append(refusalForms, form)
+			switch len(refusalForms) {
+			case 1:
+				return jsonResponse(`{"access_token":"narrow-at-4","refresh_token":"unified-rt-4","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/flexible-api"}`), nil
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_scope","error_description":"aicode blocked by org policy"}`)),
+				}, nil
+			default:
+				return jsonResponse(`{"access_token":"biz-at-4","expires_in":3600,"token_type":"Bearer"}`), nil
+			}
+		}),
+	}
+	tok4, errEx4 := NewAntigravityAuth(nil, refusalClient).ExchangeUnifiedCodeForTokensWithPKCE(context.Background(), "4/0A-refusal", "", pkce.CodeVerifier)
+	if errEx4 != nil || len(refusalForms) != 3 || tok4.AccessToken != "biz-at-4" {
+		t.Fatalf("scope-refusal fallback exchange = (%+v, %v, calls=%d)", tok4, errEx4, len(refusalForms))
+	}
+	if refusalForms[1].Get("scope") != strings.Join(Scopes, " ") || refusalForms[2].Get("scope") != strings.Join(UnifiedBusinessScopes, " ") {
+		t.Fatalf("unexpected scope progression: attempt1=%q attempt2=%q", refusalForms[1].Get("scope"), refusalForms[2].Get("scope"))
+	}
+	if !HasRequiredAntigravityScopes(tok4.Scope) || HasAICodeScope(tok4.Scope) {
+		t.Fatalf("fallback scope = %q, want cloud-platform+email without aicode", tok4.Scope)
+	}
+
+	// Verify all 8 agy CLI isScopeRefusal error codes and AccountTrack/UnifiedRefreshScope helpers.
+	for _, code := range []string{
+		"org_internal",
+		"access_denied",
+		"invalid_scope",
+		"policy_enforced",
+		"restricted_client",
+		"access_not_configured",
+		"admin_policy_enforced",
+		"insufficient_scope_authorize",
+	} {
+		if !IsUnifiedOAuthScopeRefusal(http.StatusBadRequest, []byte(`{"error":"`+code+`"}`)) {
+			t.Fatalf("IsUnifiedOAuthScopeRefusal(400, %q) = false, want true", code)
+		}
+	}
+	if IsUnifiedOAuthScopeRefusal(http.StatusBadRequest, []byte(`{"error":"invalid_grant"}`)) ||
+		IsUnifiedOAuthScopeRefusal(http.StatusInternalServerError, []byte(`{"error":"invalid_scope"}`)) {
+		t.Fatal("IsUnifiedOAuthScopeRefusal misclassified non-refusal error")
+	}
+	if got := AccountTrackForMetadata(map[string]any{"oauth_client": "unified", "account_track": "business"}); got != AccountTrackBusiness {
+		t.Fatalf("AccountTrackForMetadata(business) = %q, want %q", got, AccountTrackBusiness)
+	}
+	if got := UnifiedRefreshScopeForMetadata(map[string]any{"oauth_client": "unified", "aicode_scope_granted": false}); got != strings.Join(UnifiedBusinessScopes, " ") {
+		t.Fatalf("UnifiedRefreshScopeForMetadata(no aicode) = %q, want business scopes", got)
 	}
 
 	// Verify dual-client metadata resolution.

@@ -1839,8 +1839,15 @@ func withAntigravityUserProjectRedirectGuard(client *http.Client, auth *cliproxy
 	copied := *client
 	previous := copied.CheckRedirect
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req != nil && req.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
-			req.Header.Del("X-Goog-User-Project")
+		if req != nil && req.URL != nil {
+			if antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
+				req.Header.Del("X-Goog-User-Project")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") ||
+				!antigravity.IsCloudCodeV1InternalHost(req.URL.Hostname()) ||
+				!strings.HasPrefix(req.URL.Path, "/v1internal") {
+				req.Header.Del(antigravity.AccountTrackHeader)
+			}
 		}
 		if previous != nil {
 			return previous(req, via)
