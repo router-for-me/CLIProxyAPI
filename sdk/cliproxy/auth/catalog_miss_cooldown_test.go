@@ -58,6 +58,29 @@ func TestProxyCatalogMissRequiresStructured400(t *testing.T) {
 	}
 }
 
+func TestCatalogMissSurvivesAliasMerge(t *testing.T) {
+	for _, incoming := range []bool{false, true} {
+		now := time.Unix(100000, 0)
+		a := &Auth{ID: "proxy"}
+		r := Result{Model: "alias", Error: resultErrorFromError(&statusBearingError{status: http.StatusBadRequest, msg: catalogMissBody})}
+		ApplyCredentialResult(a, r, now, CredentialResultPolicy{})
+		other := &ModelState{UpdatedAt: now.Add(time.Second)}
+		if incoming {
+			a.ModelStates[r.Model], other = other, a.ModelStates[r.Model]
+		}
+		mergeOrSetModelState(a, r.Model, other)
+		ApplyCredentialResult(a, r, now.Add(2*time.Second), CredentialResultPolicy{})
+		if got := a.ModelStates[r.Model].NextRetryAfter.Sub(now); got != time.Minute {
+			t.Fatalf("incoming=%t: duplicate after merge moved deadline to %v", incoming, got)
+		}
+		now = now.Add(time.Minute + time.Second)
+		ApplyCredentialResult(a, r, now, CredentialResultPolicy{})
+		if got := a.ModelStates[r.Model].NextRetryAfter.Sub(now); got != 2*time.Minute {
+			t.Fatalf("incoming=%t: cooldown after merge = %v, want 2m", incoming, got)
+		}
+	}
+}
+
 func TestCatalogMissCooldown(t *testing.T) {
 	now := time.Unix(100000, 0)
 	a := &Auth{ID: "proxy"}

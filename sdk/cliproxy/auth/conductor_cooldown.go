@@ -3999,6 +3999,9 @@ func mergeModelState(target, source *ModelState) *ModelState {
 		QuotaResetAt:   laterTime(target.QuotaResetAt, source.QuotaResetAt),
 		NonQuota:       newestFailure(target.NonQuota, source.NonQuota),
 	}
+	// Keep the strongest backoff and the latest active window across alias merges.
+	merged.catalogMissBackoff = max(target.catalogMissBackoff, source.catalogMissBackoff)
+	merged.catalogMissUntil = laterTime(target.catalogMissUntil, source.catalogMissUntil)
 	merged.Quota = mergeQuotaObservation(merged.Quota, fallback.Quota)
 	merged.Quota = mergeQuotaObservation(merged.Quota, preferred.Quota)
 	if source.Quota.NextRecoverAt.After(target.Quota.NextRecoverAt) {
