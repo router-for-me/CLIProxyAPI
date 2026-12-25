@@ -647,14 +647,14 @@ upstream:
     # Unconfirmed clients use this CLI baseline. Verified native Claude Code CLI, sdk-cli,
     # sdk-ts, and VSCode requests preserve their measured entrypoint for patches in the baseline's
     # major/minor line at or above min-native-version. The default minimum is the baseline itself,
-    # except that 2.1.351 and 2.1.354 retain the 2.1.321 minimum for compatibility. Older clients
+    # except that 2.1.351, 2.1.354, and 2.1.357 retain the 2.1.321 minimum for compatibility. Older clients
     # and other release lines fall back to the baseline. In legacy mode, timeout is a fallback
     # and verified native OS/arch values remain client-supplied. When stabilize-device-profile is
     # enabled, OS/arch are pinned to the values below and cached profiles remain constrained to
     # the same exact software baseline rather than learning newer client versions (unless the
     # credential resolves to cloak_mode: never, which preserves the confirmed caller's headers).
     # header-defaults:
-    #   user-agent: "claude-cli/2.1.354 (external, cli)"
+    #   user-agent: "claude-cli/2.1.357 (external, cli)"
     #   # Optional inclusive native client minimum, independent of the outbound fingerprint.
     #   # Use X.Y.Z in the user-agent's major/minor line. Invalid or mismatched values use the default.
     #   min-native-version: "2.1.321"

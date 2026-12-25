@@ -181,21 +181,21 @@ func TestClaude56ThinkingNormalizesBeforeBlockBinding(t *testing.T) {
 }
 
 func TestClaude56DefaultFingerprintBaselineMeets21354(t *testing.T) {
-	if got := helps.DefaultClaudeVersion(nil); got != "2.1.354" {
-		t.Fatalf("DefaultClaudeVersion(nil) = %q, want 2.1.354", got)
+	if got := helps.DefaultClaudeVersion(nil); got != "2.1.357" {
+		t.Fatalf("DefaultClaudeVersion(nil) = %q, want 2.1.357", got)
 	}
 
 	const userText = "hello 5.6"
-	wantFP := computeFingerprint(userText, "2.1.354")
-	wantBillingPrefix := "x-anthropic-billing-header: cc_version=2.1.354." + wantFP + "; cc_entrypoint=cli;"
+	wantFP := computeFingerprint(userText, "2.1.357")
+	wantBillingPrefix := "x-anthropic-billing-header: cc_version=2.1.357." + wantFP + "; cc_entrypoint=cli;"
 
 	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) {
 			payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"` + userText + `"}]}`)
 			body, headers := runClaudeExecutorCapture(t, nil, "always", false, model, payload)
 
-			if got := headers.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
-				t.Fatalf("User-Agent = %q, want claude-cli/2.1.354 (external, cli)", got)
+			if got := headers.Get("User-Agent"); got != "claude-cli/2.1.357 (external, cli)" {
+				t.Fatalf("User-Agent = %q, want claude-cli/2.1.357 (external, cli)", got)
 			}
 			gotBilling := ojson.GetBytes(body, "system.0.text").String()
 			if !strings.HasPrefix(gotBilling, wantBillingPrefix) {
@@ -204,7 +204,7 @@ func TestClaude56DefaultFingerprintBaselineMeets21354(t *testing.T) {
 		})
 	}
 
-	// Ensure existing native Claude Code 2.1.351 clients remain accepted under the 2.1.354 baseline.
+	// Ensure existing native Claude Code 2.1.351 clients remain accepted under the 2.1.357 baseline.
 	nativeHeaders := http.Header{
 		"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 		"X-App":          {"cli"},
