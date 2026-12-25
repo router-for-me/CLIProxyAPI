@@ -57,6 +57,31 @@ func (p RefreshPolicy) AntigravityRequestTokenReady(a *Auth, now time.Time) bool
 	return ok && expiry.After(now.Add(p.AntigravityRequestWindow()))
 }
 
+// expiryRefreshDue returns the proactive refresh time for a token expiring at expiry
+// with the requested lead window. When the previous refresh at last already left an
+// unexpired token inside the lead window (for example, an upstream session cap that
+// prevents exp from advancing), it backs off proportionally to the remaining lifetime
+// at last instead of treating the token as immediately due again.
+func expiryRefreshDue(last, expiry time.Time, lead time.Duration) time.Time {
+	due := expiry.Add(-lead)
+	if lead <= 0 || last.IsZero() || !expiry.After(last) || due.After(last) {
+		return due
+	}
+	remaining := expiry.Sub(last)
+	step := remaining / 2
+	minStep := refreshIneffectiveBackoff
+	if lead < minStep {
+		minStep = lead
+	}
+	if step < minStep {
+		step = minStep
+	}
+	if step > remaining {
+		step = remaining
+	}
+	return last.Add(step)
+}
+
 // NextTokenRefresh returns the next check based on the observed token lifetime.
 func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) (time.Time, bool) {
 	var next time.Time
@@ -66,13 +91,15 @@ func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead
 			return now, true
 		}
 		next = last.Add(preferred)
-		if !expiry.IsZero() && expiry.Add(-preferred).Before(next) {
-			next = expiry.Add(-preferred)
+		if !expiry.IsZero() {
+			if due := expiryRefreshDue(last, expiry, preferred); due.Before(next) {
+				next = due
+			}
 		}
 	case lead == nil:
 		return time.Time{}, false
 	case !expiry.IsZero():
-		next = expiry.Add(-*lead)
+		next = expiryRefreshDue(last, expiry, *lead)
 	case !last.IsZero():
 		next = last.Add(*lead)
 	default:
@@ -161,12 +188,12 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 		}
 		return CredentialRefreshCheck{Next: laterTime(siwc, now)}
 	}
-	if caps.AcquireMissingToken {
+	if caps.AcquireMissingToken || codexOuterMissingAccessToken(a) {
 		return CredentialRefreshCheck{Next: now}
 	}
 	last := a.LastRefreshedAt
-	if last.IsZero() {
-		last, _ = authLastRefreshTimestamp(a)
+	if metaLast, ok := authLastRefreshTimestamp(a); ok && metaLast.After(last) {
+		last = metaLast
 	}
 	expiry, _ := a.ExpirationTime()
 	preferred := authPreferredInterval(a)
@@ -179,6 +206,17 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 	}
 	next, _ := NextTokenRefresh(now, last, expiry, preferred, lead)
 	return CredentialRefreshCheck{Next: next}
+}
+
+func codexOuterMissingAccessToken(a *Auth) bool {
+	if a == nil {
+		return false
+	}
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" {
+		provider = authMetadataString(a, "type")
+	}
+	return strings.EqualFold(provider, "codex") && authRefreshToken(a) != "" && authOuterAccessToken(a) == ""
 }
 
 func standaloneRefreshCapabilities(a *Auth) RefreshCapabilities {
@@ -220,7 +258,8 @@ func CodexGrantRefreshPlan(a *Auth, now time.Time, opts CodexGrantRefreshOptions
 	if opts.ManagedByHome && !hasOuter {
 		hasOuter = true
 		if exp, ok := a.OuterExpirationTime(); ok && !exp.IsZero() {
-			outer = !exp.After(now.Add(CodexOuterRefreshLead))
+			due := expiryRefreshDue(codexOuterLastRefresh(a), exp, CodexOuterRefreshLead)
+			outer = !due.After(now)
 		}
 	}
 	_, hasSIWC, siwc := codexSIWCNeedsRefresh(a, now, opts.ManagedByHome)
