@@ -181,7 +181,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 	if errResponse != nil {
 		helps.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 		if activeSelection != nil && response.StatusCode == http.StatusUnauthorized {
-			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, responseBody)
+			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, response, ""), selected, "codex", session.model, responseBody)
 		}
 		helps.RecordAPIResponseError(ctx, runtimeConfig, errResponse)
 		writeRealtimeError(c, http.StatusBadGateway, "Failed to read Realtime hangup response", "api_error", "realtime_upstream_unavailable")
@@ -189,7 +189,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 	}
 	helps.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 	if activeSelection != nil && response.StatusCode == http.StatusUnauthorized {
-		h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, responseBody)
+		h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, response, ""), selected, "codex", session.model, responseBody)
 		log.WithField("status", response.StatusCode).Warnf("codex realtime hangup upstream request failed: %s", logging.SafeDiagnosticForLog(string(responseBody)))
 	}
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"testing"
 	"time"
@@ -1306,6 +1307,8 @@ func TestHandlerDirectPluginExecutorPropagatesUsageMeasurementsNonStreamAndStrea
 	zero := 0.0
 	mockHost := &mockPluginUsageHost{
 		execFunc: func(ctx context.Context, _ string, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+			upstream := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://provider.example/messages?key=hidden", nil)
+			usage.UpstreamObserverFromContext(ctx).ObserveHTTP(upstream)
 			helps.ObservePluginUsageMeasurements(ctx, targetPluginID, []pluginapi.UsageMeasurement{
 				{Name: "workbuddy.credits", Value: &credit, Unit: "credits"},
 				{Name: "zero_check", Value: &zero},
@@ -1318,6 +1321,8 @@ func TestHandlerDirectPluginExecutorPropagatesUsageMeasurementsNonStreamAndStrea
 			chunks := make(chan coreexecutor.StreamChunk, 3)
 			go func() {
 				defer close(chunks)
+				upstream := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://provider.example/stream", nil)
+				usage.UpstreamObserverFromContext(ctx).ObserveHTTP(upstream)
 				chunks <- coreexecutor.StreamChunk{
 					Payload: []byte("data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
 				}
@@ -1372,6 +1377,9 @@ func TestHandlerDirectPluginExecutorPropagatesUsageMeasurementsNonStreamAndStrea
 	streamRec := plugin.waitRecord(t)
 	if streamRec.Detail.InputTokens != 7 || streamRec.Detail.OutputTokens != 3 || streamRec.Detail.TotalTokens != 10 {
 		t.Fatalf("stream tokens = %+v, want 7/3/10", streamRec.Detail)
+	}
+	if nonStreamRec.UpstreamEndpoint != "POST /messages" || streamRec.UpstreamEndpoint != "POST /stream" {
+		t.Errorf("plugin targets = %+v, %+v", nonStreamRec.UpstreamTarget, streamRec.UpstreamTarget)
 	}
 	streamMeasurements := streamRec.Detail.MeasurementSlice()
 	if len(streamMeasurements) != 1 || streamMeasurements[0].Name != "workbuddy-direct:workbuddy.credits" || *streamMeasurements[0].Value != 0.01 {

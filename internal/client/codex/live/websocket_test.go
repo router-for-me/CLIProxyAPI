@@ -67,7 +67,8 @@ func TestHandleDirectWebsocketForwardsUnauthorizedHomeHandshakeWithoutRefresh(t 
 			}
 			manager := auth.NewManager(nil, nil, nil)
 			manager.SetConfig(runtimeConfig)
-			manager.PublishHomeDispatch(&homeDispatcher{}, executionregistry.New(), 1)
+			usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), t.Name())
+			manager.PublishHomeDispatch(&homeDispatcher{authID: t.Name()}, executionregistry.New(), 1)
 			executor := &captureExecutor{}
 			manager.RegisterExecutor(executor)
 			handler := NewHandler(manager, runtimeConfig)
@@ -106,6 +107,10 @@ func TestHandleDirectWebsocketForwardsUnauthorizedHomeHandshakeWithoutRefresh(t 
 			}
 			if got := <-upstreamAuthorization; got != "Bearer home-live-token" {
 				t.Fatalf("upstream Authorization = %q, want original Home token", got)
+			}
+			record := usageCapture.wait(t)
+			if record.UpstreamOrigin != "ws"+strings.TrimPrefix(upstreamServer.URL, "http") || record.UpstreamEndpoint != "/v1/realtime" || record.UpstreamTransport != "websocket" {
+				t.Errorf("rejected handshake destination = %+v", record.UpstreamTarget)
 			}
 			if tc.truncatedResponse {
 				select {

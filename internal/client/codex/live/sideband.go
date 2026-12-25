@@ -461,7 +461,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 			if len(diagnosticBody) == 0 {
 				diagnosticBody = []byte(errDial.Error())
 			}
-			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, diagnosticBody)
+			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, handshakeResponse, upstreamURL), selected, "codex", session.model, diagnosticBody)
 			log.WithField("status", handshakeStatus).Warnf("codex live sideband upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
 		}
 		return

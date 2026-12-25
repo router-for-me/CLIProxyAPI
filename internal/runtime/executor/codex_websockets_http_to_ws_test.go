@@ -491,6 +491,7 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 		http.StatusServiceUnavailable,
 	} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
+			ctx, capture := captureUpstreamUsage(t)
 			srv, wsHits, httpHits := newMockCodexHTTPToWSServer(t, nil, status, nil)
 			exec := NewCodexAutoExecutor(&config.Config{})
 			auth := &cliproxyauth.Auth{
@@ -508,7 +509,7 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 			}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
 
-			resp, err := exec.Execute(context.Background(), auth, req, opts)
+			resp, err := exec.Execute(ctx, auth, req, opts)
 			if err != nil {
 				t.Fatalf("Execute fallback failed for %d: %v", status, err)
 			}
@@ -519,7 +520,7 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 				t.Fatalf("expected HTTP fallback payload, got: %s", resp.Payload)
 			}
 
-			streamRes, err := exec.ExecuteStream(context.Background(), auth, req, cliproxyexecutor.Options{
+			streamRes, err := exec.ExecuteStream(ctx, auth, req, cliproxyexecutor.Options{
 				SourceFormat: sdktranslator.FormatOpenAIResponse,
 				Stream:       true,
 			})
@@ -539,12 +540,19 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 			if !strings.Contains(buf.String(), "from-http") {
 				t.Fatalf("expected HTTP fallback stream payload, got: %s", buf.String())
 			}
+			for range 2 {
+				record := capture.await(t)
+				if record.Failed || record.UpstreamOrigin != srv.URL || record.UpstreamTransport != "http" || record.UpstreamEndpoint != "POST /responses" {
+					t.Errorf("fallback destination = %+v, failed = %t", record.UpstreamTarget, record.Failed)
+				}
+			}
 		})
 	}
 
 	// Auth/rate-limit errors must NOT silently fall back to HTTP (both Execute and ExecuteStream).
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests} {
 		t.Run("no_fallback_"+http.StatusText(status), func(t *testing.T) {
+			ctx, capture := captureUpstreamUsage(t)
 			srv, wsHits, httpHits := newMockCodexHTTPToWSServer(t, nil, status, nil)
 			exec := NewCodexAutoExecutor(&config.Config{})
 			auth := &cliproxyauth.Auth{
@@ -560,14 +568,14 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 				Model:   "gpt-6.3-astra",
 				Payload: []byte(`{"model":"gpt-6.3-astra","store":false,"input":[{"role":"user","content":"hi"}]}`),
 			}
-			_, err := exec.Execute(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse})
+			_, err := exec.Execute(ctx, auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse})
 			if err == nil {
 				t.Fatalf("expected error for status %d, got nil", status)
 			}
 			if wsHits.Load() != 1 || httpHits.Load() != 0 {
 				t.Fatalf("Execute hits = (ws:%d, http:%d), want (1, 0)", wsHits.Load(), httpHits.Load())
 			}
-			_, errStream := exec.ExecuteStream(context.Background(), auth, req, cliproxyexecutor.Options{
+			_, errStream := exec.ExecuteStream(ctx, auth, req, cliproxyexecutor.Options{
 				SourceFormat: sdktranslator.FormatOpenAIResponse,
 				Stream:       true,
 			})
@@ -576,6 +584,12 @@ func TestCodexAutoExecutorHTTPToWebsocketsDialFallback(t *testing.T) {
 			}
 			if wsHits.Load() != 2 || httpHits.Load() != 0 {
 				t.Fatalf("ExecuteStream hits = (ws:%d, http:%d), want (2, 0)", wsHits.Load(), httpHits.Load())
+			}
+			for range 2 {
+				record := capture.await(t)
+				if !record.Failed || record.UpstreamOrigin != "ws"+strings.TrimPrefix(srv.URL, "http") || record.UpstreamTransport != "websocket" || record.UpstreamEndpoint != "/responses" {
+					t.Errorf("rejected handshake destination = %+v, failed = %t", record.UpstreamTarget, record.Failed)
+				}
 			}
 		})
 	}

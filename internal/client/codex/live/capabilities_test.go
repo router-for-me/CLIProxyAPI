@@ -95,15 +95,15 @@ func TestHandleHangupReportsUnauthorizedWhenResponseReadFails(t *testing.T) {
 	}
 	manager := auth.NewManager(nil, nil, nil)
 	manager.SetConfig(runtimeConfig)
-	manager.PublishHomeDispatch(&homeDispatcher{}, executionregistry.New(), 1)
+	manager.PublishHomeDispatch(&homeDispatcher{authID: t.Name()}, executionregistry.New(), 1)
 	executor := &captureExecutor{
 		statusCode:   http.StatusUnauthorized,
 		responseBody: &errorResponseBody{payload: []byte(upstreamError)},
 	}
 	manager.RegisterExecutor(executor)
-	usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), "home-codex-live")
+	usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), t.Name())
 	handler := NewHandler(manager, runtimeConfig)
-	handler.sessions.put("call-123", liveSession{authID: "home-codex-live", model: defaultLiveModel})
+	handler.sessions.put("call-123", liveSession{authID: t.Name(), model: defaultLiveModel})
 
 	router := gin.New()
 	var apiResponse []byte
@@ -122,6 +122,9 @@ func TestHandleHangupReportsUnauthorizedWhenResponseReadFails(t *testing.T) {
 		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusBadGateway, recorder.Body.String())
 	}
 	record := usageCapture.wait(t)
+	if record.UpstreamOrigin != "https://api.openai.com" || record.UpstreamEndpoint != "POST /v1/realtime/calls/call-123/hangup" || record.UpstreamTransport != "http" {
+		t.Errorf("rejected hangup destination = %+v", record.UpstreamTarget)
+	}
 	if record.Fail.StatusCode != http.StatusUnauthorized || record.Fail.Body != upstreamError {
 		t.Fatalf("Home unauthorized failure = status %d body %q, want status 401 body %q", record.Fail.StatusCode, record.Fail.Body, upstreamError)
 	}

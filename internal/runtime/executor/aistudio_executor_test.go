@@ -222,13 +222,19 @@ func TestAIStudioExecutorWithoutRelaySessionDoesNotMarkUpstreamAttempt(t *testin
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := cliproxyexecutor.WithUpstreamAttemptTracker(context.Background())
+			ctx, capture := captureUpstreamUsage(t)
+			ctx = cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 			errRun := test.run(ctx)
 			if errRun == nil || !strings.Contains(errRun.Error(), "not connected") {
 				t.Fatalf("request error = %v, want provider not connected", errRun)
 			}
 			if cliproxyexecutor.UpstreamAttempted(ctx) {
 				t.Fatal("missing relay session was marked as an upstream attempt")
+			}
+			if test.name == "execute" || test.name == "stream" {
+				if record := capture.await(t); record.UpstreamTarget != (usage.UpstreamTarget{}) {
+					t.Errorf("missing session reported destination %+v", record.UpstreamTarget)
+				}
 			}
 		})
 	}
@@ -322,6 +328,9 @@ func TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait(t *testing.T) {
 	}
 
 	record := waitForAIStudioUsageRecord(t, plugin.records, "gemini-3.1-pro-preview")
+	if record.UpstreamEndpoint != "POST /v1beta/models/gemini-3.1-pro-preview:generateContent" || record.UpstreamTransport != "websocket_relay" {
+		t.Errorf("relay destination = %+v", record.UpstreamTarget)
+	}
 	if record.TTFT < delay {
 		t.Fatalf("ttft = %v, want >= %v", record.TTFT, delay)
 	}
@@ -998,7 +1007,15 @@ func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, sta
 		cancelWG.Wait()
 		t.Fatal("timed out waiting for relay client goroutine")
 	}
-	return errExecute, waitForAIStudioUsageRecord(t, plugin.records, model)
+	record := waitForAIStudioUsageRecord(t, plugin.records, model)
+	action := "generateContent"
+	if stream {
+		action = "streamGenerateContent"
+	}
+	if record.UpstreamOrigin != "https://generativelanguage.googleapis.com" || record.UpstreamEndpoint != "POST /v1beta/models/"+model+":"+action || record.UpstreamTransport != "websocket_relay" {
+		t.Errorf("relay destination = %+v", record.UpstreamTarget)
+	}
+	return errExecute, record
 }
 
 func TestAIStudioExecutorExecuteKeepsReceivedUsageWhenRelayFails(t *testing.T) {

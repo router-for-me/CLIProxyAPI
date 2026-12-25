@@ -134,7 +134,7 @@ func TestPluginExecutorAndModelProjectionsExcludeConfiguredAccountID(t *testing.
 	}
 
 	host := New()
-	execReq := buildExecutorRequestForCall(host, "claude", configAuth, coreexecutor.Request{Model: "claude-sonnet-4"}, coreexecutor.Options{}, false)
+	execReq := buildExecutorRequestForCall(t.Context(), host, "claude", configAuth, coreexecutor.Request{Model: "claude-sonnet-4"}, coreexecutor.Options{}, false)
 	if _, leaked := execReq.AuthAttributes[coreauth.AttributeConfiguredAccountID]; leaked {
 		t.Fatalf("ExecutorRequest.AuthAttributes leaked %s: %#v", coreauth.AttributeConfiguredAccountID, execReq.AuthAttributes)
 	}
