@@ -667,6 +667,8 @@ upstream:
     #   stabilize-device-profile: false  # optional, default false; set true to enable per-auth fingerprint pinning
     #   # Additional Claude Code entrypoint labels (beyond built-in cli, sdk-cli, sdk-ts, claude-vscode)
     #   # treated as native Claude Code for passthrough when strong signals match (e.g. T3 Code's "t3-code").
+    #   # Passthrough forwards the client's own cache_control markers instead of cloaking's 1h OAuth upgrade
+    #   # (set CLAUDE_CODE_PROMPT_CACHE_TTL=1h or ENABLE_PROMPT_CACHING_1H=1 in Claude Code for 1h caching).
     #   native-entrypoints: ["t3-code"]
     #   # Advanced operator overrides for exact-parity or gateway lanes. They apply to every Claude
     #   # request, after the per-request derivation above, and can produce a beta set real Claude Code
