@@ -13,6 +13,7 @@ import (
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -97,6 +98,14 @@ func (p *claudeOveragePool) observe(index int, model string, ago time.Duration, 
 		p.t.Fatalf("model state %q not found for auth %q", model, p.ids[index])
 	}
 	state.Quota.ObservedAt = observedAt
+	p.manager.mu.Unlock()
+	p.manager.RefreshSchedulerEntry(p.ids[index])
+}
+
+func (p *claudeOveragePool) setPriority(index, priority int) {
+	p.t.Helper()
+	p.manager.mu.Lock()
+	p.manager.auths[p.ids[index]].Attributes = map[string]string{"priority": strconv.Itoa(priority)}
 	p.manager.mu.Unlock()
 	p.manager.RefreshSchedulerEntry(p.ids[index])
 }
@@ -414,35 +423,66 @@ func TestManagerReadsClaudeOverageFromResponseHeaders(t *testing.T) {
 	}
 }
 
-func TestManagerSessionAffinityNewSessionAvoidsClaudeOverage(t *testing.T) {
-	cases := []struct {
-		name     string
-		rebindOn string
+func TestManagerSessionAffinityUnboundRequestAvoidsClaudeOverage(t *testing.T) {
+	requests := []struct {
+		name string
+		opts func(i int) cliproxyexecutor.Options
 	}{
-		{name: "rebind-on any", rebindOn: SessionAffinityRebindOnAny},
-		{name: "rebind-on quota", rebindOn: SessionAffinityRebindOnQuota},
-		{name: "rebind-on never", rebindOn: SessionAffinityRebindOnNever},
+		{name: "new session", opts: func(i int) cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: fmt.Sprintf("new-session-%d", i)}}
+		}},
+		{name: "new session matched by content", opts: func(i int) cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatClaude,
+				OriginalRequest: fmt.Appendf(nil, `{"system":"prompt %d","messages":[{"role":"user","content":"question %d"}]}`, i, i),
+				Metadata:        map[string]any{},
+			}
+		}},
+		{name: "no session", opts: func(int) cliproxyexecutor.Options { return cliproxyexecutor.Options{} }},
+		{name: "count tokens", opts: func(int) cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{Metadata: map[string]any{countTokensOperationMetadataKey: true}}
+		}},
 	}
-	for _, mixed := range []bool{false, true} {
-		entry := "single"
-		if mixed {
-			entry = "mixed"
-		}
-		for _, tc := range cases {
-			t.Run(entry+"/"+tc.name, func(t *testing.T) {
-				affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, TTL: time.Hour, RebindOn: tc.rebindOn})
-				defer affinity.Stop()
-				pool := newClaudeOveragePool(t, affinity)
-				pool.observe(0, claudeOverageTestModel, 0, func(at time.Time) http.Header {
-					return claudeOverageHeaders(at.Add(24 * time.Hour))
-				}, cliproxyexecutor.Options{})
-				for i := range 6 {
-					opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: fmt.Sprintf("new-session-%d", i)}}
-					if got := pool.pick(mixed, claudeOverageTestModel, opts); got == 0 {
-						t.Fatalf("new session %d bound to auth 0, which is drawing extra usage", i)
-					}
+	pools := []struct {
+		name string
+		// preferred lists the auths in the higher priority tier.
+		preferred []int
+		overage   []int
+		want      []int
+	}{
+		{name: "same priority", overage: []int{0}, want: []int{1, 2}},
+		{name: "only a lower priority is without overage", preferred: []int{0, 1}, overage: []int{0, 1}, want: []int{2}},
+		{name: "every auth is in overage", preferred: []int{0, 1}, overage: []int{0, 1, 2}, want: []int{0, 1}},
+	}
+	for _, rebindOn := range []string{SessionAffinityRebindOnAny, SessionAffinityRebindOnQuota, SessionAffinityRebindOnNever} {
+		for _, entry := range []string{"single", "mixed"} {
+			for _, request := range requests {
+				for _, tc := range pools {
+					t.Run(strings.Join([]string{rebindOn, entry, request.name, tc.name}, "/"), func(t *testing.T) {
+						affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, TTL: time.Hour, RebindOn: rebindOn})
+						defer affinity.Stop()
+						pool := newClaudeOveragePool(t, affinity)
+						for _, index := range tc.preferred {
+							pool.setPriority(index, 10)
+						}
+						for _, index := range tc.overage {
+							pool.observe(index, claudeOverageTestModel, 0, func(at time.Time) http.Header {
+								return claudeOverageHeaders(at.Add(24 * time.Hour))
+							}, cliproxyexecutor.Options{})
+						}
+						var got []int
+						for i := range 6 {
+							if index := pool.pick(entry == "mixed", claudeOverageTestModel, request.opts(i)); !slices.Contains(got, index) {
+								got = append(got, index)
+							}
+						}
+						slices.Sort(got)
+						if !slices.Equal(got, tc.want) {
+							t.Fatalf("picked auths = %v, want %v", got, tc.want)
+						}
+					})
 				}
-			})
+			}
 		}
 	}
 }
