@@ -858,6 +858,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			cooldownStateChanged = true
 		}
 	} else {
+		// Preserve passive observations across disable and re-enable, but
+		// never assume a reused file name identifies the same account.
+		if !existing.Quota.ObservedAt.IsZero() && existing.Provider == auth.Provider && !credChanged {
+			oldEmail, oldID := extractAuthIdentity(existing)
+			email, id := extractAuthIdentity(auth)
+			if oldID == id && strings.EqualFold(oldEmail, email) {
+				auth.Quota = mergeQuotaObservation(auth.Quota, existing.Quota)
+			}
+		}
 		applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
 		applyPreservedRenewalState(existing, auth, mode, now)
 		// Refresh updates must retain their outcome rather than the pending job marker.
