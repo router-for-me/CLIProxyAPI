@@ -89,7 +89,8 @@ func assertClaudeFingerprint(t *testing.T, headers http.Header, userAgent, pkgVe
 }
 
 func TestApplyClaudeHeaders_FastModeBetaIsConditional(t *testing.T) {
-	baseline := claudeCodeCLIBetas([]byte(`{"model":"claude-opus-5"}`), nil, false)
+	// The request goes to api.anthropic.com with an API key.
+	baseline := withClaudeBetaInCanonicalOrder(claudeCodeCLIBetas([]byte(`{"model":"claude-opus-5"}`), nil, false), claudeCyberVerificationBeta)
 	betasWithoutFastMode := baseline
 	betasWithFastMode := baseline + "," + claudeFastModeBeta
 

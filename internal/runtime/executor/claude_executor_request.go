@@ -40,6 +40,7 @@ const (
 	claudeMidConvToolChangesBeta     = "mid-conversation-tool-changes-2026-07-01"
 	claudeInlineToolsBeta            = "inline-tools-2026-09-15"
 	claudeMidConvSystemClearAtBeta   = "mid-conversation-system-clear-at-2026-08-21"
+	claudeCyberVerificationBeta      = "cyber-verification-status-2026-10-26"
 	claudeDangerousToolUseBeta       = "dangerous-tool-use-2026-09-03"
 	claudeAdvisorToolBeta            = "advisor-tool-2026-03-01"
 	claudeAdvancedToolUseBeta        = "advanced-tool-use-2025-11-20"
@@ -100,6 +101,7 @@ var claudeManagedBetaSet = func() map[string]bool {
 		claudeMidConvToolChangesBeta,
 		claudeInlineToolsBeta,
 		claudeMidConvSystemClearAtBeta,
+		claudeCyberVerificationBeta,
 		claudeDangerousToolUseBeta,
 		claudeAdvisorToolBeta,
 		claudeAdvancedToolUseBeta,
@@ -163,6 +165,7 @@ func isManagedClaudeBeta(beta string) bool {
 //	14 thinking-token-count-2026-05-13    every request except quota probes
 //	15 advanced-tool-use-2025-11-20       requests using tool search or another advanced tool-use feature
 //	16 mid-conversation-system-clear-at-2026-08-21  progress-display models, messages with clear_at, or requested
+//	16b cyber-verification-status-2026-10-26  API keys on api.anthropic.com only, see applyClaudeHeadersWithDeviceProfile
 //	17 effort-2025-11-24                  effort-supporting models with active thinking
 //	18 dangerous-tool-use-2026-09-03      safeguards body, or requested
 //	19 server-side-fallback-2026-06-01    requests with fallbacks or requested
@@ -838,6 +841,7 @@ var claudeFirstPartyBetaCanonicalOrder = []string{
 	claudeThinkingTokenCountBeta,
 	claudeAdvancedToolUseBeta,
 	claudeMidConvSystemClearAtBeta,
+	claudeCyberVerificationBeta,
 	claudeEffortBeta,
 	claudeDangerousToolUseBeta,
 	claudeServerSideFallbackBeta,
@@ -1593,6 +1597,13 @@ func applyClaudeHeadersWithDeviceProfile(
 				cloakEntrypoint = cloakSettings.entrypoint
 			}
 			baseBetas = claudeCodeCLIBetasForEntrypointFromSummary(&summary, requestedMap, useOAuthBetas, cloakEntrypoint)
+			if isAnthropicBase && !useOAuthBetas && !summary.IsQuotaProbe() {
+				// Claude Code 2.1.351 through 2.1.358 asks for the account's Cyber
+				// Verification Program status, returned in the stop_details of a
+				// refusal, only when an API key talks to api.anthropic.com. It never
+				// does so for a claude.ai login or through a gateway.
+				baseBetas = withClaudeBetaInCanonicalOrder(baseBetas, claudeCyberVerificationBeta)
+			}
 		}
 	}
 	passthroughMergedFirstParty := false
