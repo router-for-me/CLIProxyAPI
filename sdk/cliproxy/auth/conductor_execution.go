@@ -2079,7 +2079,18 @@ func (m *Manager) claudeBindingRestorerNeedsAllPriorities(pickOpts cliproxyexecu
 		return false
 	}
 	primaryID, _ := extractExplicitSessionIDs(pickOpts.Headers, pickOpts.OriginalRequest, pickOpts.Metadata)
-	return primaryID != ""
+	if primaryID == "" {
+		return false
+	}
+	// Native restore lookup only runs while host uptime is still inside the
+	// affinity TTL. After that window, preferred-tier recovery is enough.
+	if affinity.cache == nil {
+		return false
+	}
+	ttl := affinity.cache.TTL()
+	hostStart := affinity.hostStartedAt()
+	now := affinity.now()
+	return ttl > 0 && !hostStart.IsZero() && now.Sub(hostStart) < ttl
 }
 
 func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}, pluginOwnsPick bool) bool {
@@ -2117,8 +2128,9 @@ func (m *Manager) claudeRequestRefreshNeedsAllPriorities(providers []string, rou
 		return true
 	}
 	// Native restore lookup can only revive a saved credential that is already
-	// available. A returning explicit session therefore needs every priority
-	// tier recovered before selection, including a lower-priority saved account.
+	// available, and only while the post-restart restore window is open. A
+	// returning explicit session therefore needs every priority tier recovered
+	// before selection, including a lower-priority saved account.
 	if m.claudeBindingRestorerNeedsAllPriorities(pickOpts) {
 		return true
 	}
