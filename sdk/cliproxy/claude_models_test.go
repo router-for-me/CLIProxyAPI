@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,6 +66,37 @@ func (f *claudeModelsFixture) refresh(after time.Duration) int {
 		count++
 	}
 	return count
+}
+
+// open sends the request due after the given delay and leaves it open. finish lets it
+// answer with the current list, even if it was cancelled, and waits until it is handled.
+func (f *claudeModelsFixture) open(after time.Duration) (request context.Context, finish func()) {
+	f.t.Helper()
+	fetch, list := f.refresher.fetch, f.list
+	started, answer := make(chan context.Context), make(chan struct{})
+	f.refresher.fetch = func(ctx context.Context, _ *coreauth.Auth, _ *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
+		started <- ctx
+		<-answer
+		return list, nil
+	}
+	f.now = f.now.Add(after)
+	refresh := f.refresher.nextRefresh(f.t.Context(), f.now)
+	if refresh == nil {
+		f.t.Fatal("no request is due")
+	}
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		refresh()
+	}()
+	request = <-started
+	f.refresher.fetch = fetch
+	finish = sync.OnceFunc(func() {
+		close(answer)
+		<-handled
+	})
+	f.t.Cleanup(finish)
+	return request, finish
 }
 
 // added returns the registered model IDs that the static catalog lacks, and fails
@@ -269,23 +301,7 @@ func TestClaudeModelRefreshSwitch(t *testing.T) {
 		t.Fatalf("added models by default = %v, want claude-opus-9", got)
 	}
 
-	// Leave a request open while the switch is turned off.
-	fetch := f.refresher.fetch
-	started := make(chan context.Context)
-	f.refresher.fetch = func(ctx context.Context, _ *coreauth.Auth, _ *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
-		started <- ctx
-		<-ctx.Done()
-		return f.list, nil
-	}
-	open := f.refresher.nextRefresh(t.Context(), f.now.Add(4*time.Hour))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		open()
-	}()
-	openCtx := <-started
-	f.refresher.fetch = fetch
-
+	request, finish := f.open(4 * time.Hour)
 	f.service.applyConfigUpdate(&config.Config{Claude: internalconfig.ClaudeConfig{FetchModelList: new(false)}})
 	if got := f.added(id); len(got) != 0 {
 		t.Fatalf("models still added after the reload that turned the switch off: %v", got)
@@ -293,10 +309,10 @@ func TestClaudeModelRefreshSwitch(t *testing.T) {
 	if got := f.refresh(24 * time.Hour); got != 0 {
 		t.Fatalf("refreshes while switched off = %d, want 0", got)
 	}
-	if openCtx.Err() == nil {
+	if request.Err() == nil {
 		t.Fatal("the open request was not cancelled")
 	}
-	<-done
+	finish()
 	if got := f.added(id); len(got) != 0 {
 		t.Fatalf("the open request added models %v after the switch was turned off", got)
 	}
@@ -310,20 +326,83 @@ func TestClaudeModelRefreshSwitch(t *testing.T) {
 	}
 }
 
+func TestClaudeModelRefreshAbortsForUnusableLogin(t *testing.T) {
+	for name, setUsable := range map[string]func(auth *coreauth.Auth, usable bool){
+		"disabled": func(auth *coreauth.Auth, usable bool) { auth.Disabled = !usable },
+		"expired": func(auth *coreauth.Auth, usable bool) {
+			auth.Metadata["expired"] = "2000-01-01T00:00:00Z"
+			if usable {
+				auth.Metadata["expired"] = "2999-01-01T00:00:00Z"
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := "claude-models-unusable-" + name
+			f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+			f.list = &sdkAuth.ClaudeCodeModelList{}
+			update := func(usable bool) {
+				auth, _ := f.service.coreManager.GetByID(id)
+				setUsable(auth, usable)
+				if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), auth); errUpdate != nil {
+					t.Fatal(errUpdate)
+				}
+			}
+
+			request, finish := f.open(0)
+			update(false)
+
+			// Another login that is due must not delay the cancellation.
+			other, errRegister := f.service.coreManager.Register(coreauth.WithSkipPersist(t.Context()), claudeModelsLogin(id+"-other"))
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(other.ID) })
+			refreshOther := f.refresher.nextRefresh(t.Context(), f.now)
+			if refreshOther == nil {
+				t.Fatal("the other login was not due")
+			}
+			if request.Err() == nil {
+				t.Fatal("the open request was not cancelled")
+			}
+			refreshOther()
+			if want := []string{other.ID}; !slices.Equal(f.requested, want) {
+				t.Fatalf("requested lists of %v, want %v", f.requested, want)
+			}
+			finish()
+			update(true)
+			if got := f.refresh(time.Minute); got != 1 {
+				t.Fatalf("requests once the login is usable again = %d, want 1", got)
+			}
+
+			// Nothing was open this time, so the list is still fresh.
+			update(false)
+			f.refresh(time.Minute)
+			update(true)
+			if got := f.refresh(time.Minute); got != 0 {
+				t.Fatalf("requests for a login with a fresh list = %d, want 0", got)
+			}
+		})
+	}
+}
+
 func TestClaudeModelRefreshReplacesStalledRequest(t *testing.T) {
-	f := newClaudeModelsFixture(t, claudeModelsLogin("claude-models-stalled"))
-	f.refresher.fetch = func(ctx context.Context, _ *coreauth.Auth, _ *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
+	const id = "claude-models-stalled"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-old-9", nil)}}
+	stalled, finish := f.open(0)
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-new-9", nil)}}
+	if got := f.refresh(4 * time.Hour); got != 1 {
+		t.Fatalf("refreshes while a request is stalled = %d, want 1", got)
 	}
-	stalled := f.refresher.nextRefresh(t.Context(), f.now)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		stalled()
-	}()
-	if replacement := f.refresher.nextRefresh(t.Context(), f.now.Add(4*time.Hour)); replacement == nil {
-		t.Fatal("a stalled request kept the login from refreshing")
+	if stalled.Err() == nil {
+		t.Fatal("the stalled request was not cancelled")
 	}
-	<-done
+
+	// Its late answer must not replace the newer list.
+	finish()
+	auth, _ := f.service.coreManager.GetByID(id)
+	f.service.registerModelsForAuth(t.Context(), auth)
+	if got := f.added(id); !slices.Equal(got, []string{"claude-new-9"}) {
+		t.Fatalf("added models = %v, want claude-new-9", got)
+	}
 }

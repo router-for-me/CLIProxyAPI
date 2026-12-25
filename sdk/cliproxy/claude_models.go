@@ -45,8 +45,18 @@ type claudeLoginModels struct {
 	// added holds the usable rows when publish last looked at them.
 	added []sdkAuth.ClaudeCodeModel
 	dueAt time.Time
-	// cancel ends the latest request.
+	// cancel ends the open request. It is nil while there is none.
 	cancel context.CancelFunc
+}
+
+// abort ends the open request, if there is one, and makes the login due again.
+func (l *claudeLoginModels) abort() {
+	if l.cancel == nil {
+		return
+	}
+	l.cancel()
+	l.cancel = nil
+	l.dueAt = time.Time{}
 }
 
 func (s *Service) startClaudeModelRefresh(ctx context.Context) {
@@ -89,29 +99,37 @@ func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) f
 	if r.service.currentConfig().Claude.FetchModelListEnabled() {
 		ids = r.service.coreManager.IDsByProvider("claude")
 	}
-	present := make(map[string]bool)
+	usable := make(map[string]bool) // has every login, and whether it can be asked now
+	var askable []*coreauth.Auth
 	for _, id := range ids {
 		auth, found := r.service.coreManager.GetByID(id)
 		if !found || !sdkAuth.IsClaudeCodeLogin(auth) {
 			continue
 		}
-		present[id] = true
-		if auth.Disabled || auth.Status == coreauth.StatusDisabled || !auth.HasValidAccessToken(now) {
-			continue
+		usable[id] = !auth.Disabled && auth.Status != coreauth.StatusDisabled && auth.HasValidAccessToken(now)
+		if usable[id] {
+			askable = append(askable, auth)
 		}
+	}
+
+	// Clean up first: the loop below ends at the first login that is due.
+	r.mu.Lock()
+	for id, login := range r.logins {
+		canAsk, present := usable[id]
+		if !canAsk {
+			login.abort()
+		}
+		if !present {
+			delete(r.logins, id)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, auth := range askable {
 		if refresh := r.beginRefresh(ctx, auth, now); refresh != nil {
 			return refresh
 		}
-		r.publish(ctx, id)
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for id, login := range r.logins {
-		if !present[id] {
-			login.cancel()
-			delete(r.logins, id)
-		}
+		r.publish(ctx, auth.ID)
 	}
 	return nil
 }
@@ -128,7 +146,7 @@ func (r *claudeModelRefresher) beginRefresh(ctx context.Context, auth *coreauth.
 		return nil
 	}
 	if login != nil {
-		login.cancel()
+		login.abort()
 	}
 	if login == nil || login.organization != organization {
 		next := &claudeLoginModels{organization: organization}
@@ -143,24 +161,34 @@ func (r *claudeModelRefresher) beginRefresh(ctx context.Context, auth *coreauth.
 	login.cancel = cancel
 	login.dueAt = now.Add(claudeModelsRefreshInterval + rand.N(claudeModelsRefreshInterval/10))
 	previous := login.list
-	return func() { r.refresh(requestCtx, auth, login, previous, now) }
+	return func() {
+		defer cancel()
+		r.refresh(requestCtx, auth, login, previous, now)
+	}
 }
 
 func (r *claudeModelRefresher) refresh(ctx context.Context, auth *coreauth.Auth, login *claudeLoginModels, previous *sdkAuth.ClaudeCodeModelList, startedAt time.Time) {
 	list, errFetch := r.fetch(ctx, auth, previous)
+	// A client error repeats until the account changes. Anything else may pass.
+	var status sdkAuth.ClaudeCodeModelListStatusError
+	rejected := errors.As(errFetch, &status) && status >= 400 && status < 500 && status != http.StatusTooManyRequests
+
+	r.mu.Lock()
 	if ctx.Err() != nil {
+		// Aborted, so login may already have another request.
+		r.mu.Unlock()
 		return
 	}
+	login.cancel = nil
+	if errFetch == nil {
+		login.list = list
+	} else if !rejected {
+		login.dueAt = startedAt.Add(claudeModelsRetryDelay)
+	}
+	r.mu.Unlock()
+
 	entry := log.WithField("auth_id", auth.ID)
 	if errFetch != nil {
-		// A client error repeats until the account changes. Anything else may pass.
-		var status sdkAuth.ClaudeCodeModelListStatusError
-		rejected := errors.As(errFetch, &status) && status >= 400 && status < 500 && status != http.StatusTooManyRequests
-		if !rejected {
-			r.mu.Lock()
-			login.dueAt = startedAt.Add(claudeModelsRetryDelay)
-			r.mu.Unlock()
-		}
 		if previous == nil {
 			entry.WithError(errFetch).Warn("failed to load the Claude Code model list, using the static catalog")
 		} else {
@@ -168,13 +196,9 @@ func (r *claudeModelRefresher) refresh(ctx context.Context, auth *coreauth.Auth,
 		}
 		return
 	}
-
 	if previous == nil {
 		entry.Infof("loaded the Claude Code model list: %d models", len(list.Models))
 	}
-	r.mu.Lock()
-	login.list = list
-	r.mu.Unlock()
 	r.publish(ctx, auth.ID)
 }
 
