@@ -54,17 +54,19 @@ func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.
     return clipexec.Response{}, errors.New("count tokens not implemented")
 }
 
-// HttpRequest 注入凭据后发送原始 HTTP 请求
+// HttpRequest 注入凭据后发送原始 HTTP 请求，并优先使用按账户的 transport
 func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
     httpReq := req.WithContext(ctx)
     if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
-    return http.DefaultClient.Do(httpReq)
+    client := &http.Client{}
+    if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }
+    return client.Do(httpReq)
 }
 
 func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) { return a, nil }
 ```
 
-在启动服务前将执行器注册到核心管理器：
+在启动服务前将执行器注册到核心管理器（`sdkauth` 为 `sdk/auth`）：
 
 ```go
 store := sdkauth.NewFileTokenStore()

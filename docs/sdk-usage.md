@@ -152,7 +152,7 @@ svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath("config.yaml").Wi
 
 ## Shutdown
 
-`Run` defers `Shutdown`, so cancelling the parent context is enough. To stop manually:
+`Run` defers `Shutdown`, so cancelling the parent context is enough. To stop manually (this also needs the `time` import):
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
