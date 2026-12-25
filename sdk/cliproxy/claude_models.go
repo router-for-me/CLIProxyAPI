@@ -42,8 +42,7 @@ type claudeLoginModels struct {
 	organization string
 	// list outlives failed refreshes and is revalidated by the next one.
 	list *sdkAuth.ClaudeCodeModelList
-	// added holds the usable rows the static catalog lacks. It is replaced as a
-	// whole, so a slice taken under the lock can be read without it.
+	// added holds the usable rows when publish last looked at them.
 	added []sdkAuth.ClaudeCodeModel
 	dueAt time.Time
 	// cancel ends the latest request.
@@ -83,7 +82,8 @@ func (r *claudeModelRefresher) run(ctx context.Context) {
 	}
 }
 
-// nextRefresh returns the refresh of one login that is due, or nil if none is.
+// nextRefresh returns the refresh of one login that is due, or nil if none is. Logins
+// that are not due only have their known list published again if that changed.
 func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) func() {
 	var ids []string
 	if r.service.currentConfig().Claude.FetchModelListEnabled() {
@@ -102,6 +102,7 @@ func (r *claudeModelRefresher) nextRefresh(ctx context.Context, now time.Time) f
 		if refresh := r.beginRefresh(ctx, auth, now); refresh != nil {
 			return refresh
 		}
+		r.publish(ctx, id)
 	}
 
 	r.mu.Lock()
@@ -132,7 +133,7 @@ func (r *claudeModelRefresher) beginRefresh(ctx context.Context, auth *coreauth.
 	if login == nil || login.organization != organization {
 		next := &claudeLoginModels{organization: organization}
 		if login != nil {
-			// Still registered for this login, so still the baseline for changes.
+			// Still registered for this login, so publish has to withdraw them.
 			next.added = login.added
 		}
 		login = next
@@ -168,28 +169,48 @@ func (r *claudeModelRefresher) refresh(ctx context.Context, auth *coreauth.Auth,
 		return
 	}
 
-	added := r.addedModels(list)
-	r.mu.Lock()
-	changed := !reflect.DeepEqual(login.added, added)
-	login.list, login.added = list, added
-	r.mu.Unlock()
-	if changed {
-		if current, found := r.service.coreManager.GetByID(auth.ID); found {
-			r.service.refreshModelRegistrationForAuthWithContext(ctx, current, nil)
-		}
+	if previous == nil {
+		entry.Infof("loaded the Claude Code model list: %d models", len(list.Models))
 	}
-	if changed || previous == nil {
-		ids := make([]string, 0, len(added))
-		for _, model := range added {
-			ids = append(ids, model.ID)
-		}
-		entry.Infof("loaded the Claude Code model list: %d models, added to the catalog: %v", len(list.Models), ids)
+	r.mu.Lock()
+	login.list = list
+	r.mu.Unlock()
+	r.publish(ctx, auth.ID)
+}
+
+// publish registers a login's models again if the usable ones are not those it last
+// saw: the list changed, the proxy advertises another Claude Code version, or the
+// login moved to another organization.
+func (r *claudeModelRefresher) publish(ctx context.Context, id string) {
+	r.mu.Lock()
+	login := r.logins[id]
+	if login == nil {
+		r.mu.Unlock()
+		return
+	}
+	added := addedClaudeModels(r.service.currentConfig(), login.list)
+	changed := !reflect.DeepEqual(login.added, added)
+	login.added = added
+	r.mu.Unlock()
+	if !changed {
+		return
+	}
+	ids := make([]string, 0, len(added))
+	for _, model := range added {
+		ids = append(ids, model.ID)
+	}
+	log.WithField("auth_id", id).Infof("models Claude Code lists beyond the catalog: %v", ids)
+	if current, found := r.service.coreManager.GetByID(id); found {
+		r.service.refreshModelRegistrationForAuthWithContext(ctx, current, nil)
 	}
 }
 
-// addedModels returns the rows this proxy can use that the static catalog lacks.
-func (r *claudeModelRefresher) addedModels(list *sdkAuth.ClaudeCodeModelList) []sdkAuth.ClaudeCodeModel {
-	cfg := r.service.currentConfig()
+// addedClaudeModels returns the rows that the static catalog lacks and that the Claude
+// Code version advertised under cfg may use.
+func addedClaudeModels(cfg *config.Config, list *sdkAuth.ClaudeCodeModelList) []sdkAuth.ClaudeCodeModel {
+	if list == nil {
+		return nil
+	}
 	known := make(map[string]bool)
 	for _, model := range registry.GetClaudeModels() {
 		known[model.ID] = true
@@ -206,18 +227,20 @@ func (r *claudeModelRefresher) addedModels(list *sdkAuth.ClaudeCodeModelList) []
 
 // claudeCodeModels returns the models Claude Code lists for auth in addition to the
 // static catalog. The list is a picker rather than a list of entitlements, so a
-// catalog model it does not mention stays available.
+// catalog model it does not mention stays available. The list is judged under cfg, so
+// a reload that changes the advertised version applies to the models at once.
 func (s *Service) claudeCodeModels(cfg *config.Config, auth *coreauth.Auth) []*ModelInfo {
 	r := s.claudeModels.Load()
 	if r == nil || !cfg.Claude.FetchModelListEnabled() || !sdkAuth.IsClaudeCodeLogin(auth) {
 		return nil
 	}
+	var list *sdkAuth.ClaudeCodeModelList
 	r.mu.Lock()
-	var added []sdkAuth.ClaudeCodeModel
 	if login := r.logins[auth.ID]; login != nil {
-		added = login.added
+		list = login.list
 	}
 	r.mu.Unlock()
+	added := addedClaudeModels(cfg, list)
 	models := make([]*ModelInfo, 0, len(added))
 	for _, model := range added {
 		models = append(models, claudeCodeModelInfo(model))

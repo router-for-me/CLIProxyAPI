@@ -133,12 +133,7 @@ func TestClaudeModelRefreshAddsUsableModels(t *testing.T) {
 		t.Fatalf("catalog model info = %+v, want the catalog's own metadata", known)
 	}
 
-	// An unchanged list is judged again once the proxy advertises a newer release.
-	t.Cleanup(helps.SetClaudeCodeVersionForTest("2.1.99999"))
 	f.refresh(4 * time.Hour)
-	if got, want := f.added(id), []string{"claude-everywhere-9", "claude-future-9", "claude-opus-9"}; !slices.Equal(got, want) {
-		t.Fatalf("added models after version update = %v, want %v", got, want)
-	}
 	if got := f.revalidate[1]; got != f.list {
 		t.Fatalf("second request revalidated %p, want the first list %p", got, f.list)
 	}
@@ -147,6 +142,39 @@ func TestClaudeModelRefreshAddsUsableModels(t *testing.T) {
 	f.refresh(4 * time.Hour)
 	if got := f.added(id); len(got) != 0 {
 		t.Fatalf("models still added after their withdrawal: %v", got)
+	}
+}
+
+// A model must be offered exactly while the advertised Claude Code version may use it,
+// without waiting for the next list.
+func TestClaudeModelsFollowAdvertisedVersion(t *testing.T) {
+	const id = "claude-models-version"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.service.pluginHost = pluginhost.New()
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{
+		claudeModelRow("claude-opus-9", func(m *sdkAuth.ClaudeCodeModel) { m.MinClaudeCodeVersion = "2.1.350" }),
+		claudeModelRow("claude-future-9", func(m *sdkAuth.ClaudeCodeModel) { m.MinClaudeCodeVersion = "2.1.99999" }),
+	}}
+	f.refresh(0)
+	if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+		t.Fatalf("added models = %v, want claude-opus-9", got)
+	}
+
+	f.service.applyConfigUpdate(&config.Config{ClaudeHeaderDefaults: internalconfig.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.340 (external, cli)"}})
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models still added after a reload that pinned an older version: %v", got)
+	}
+	f.service.applyConfigUpdate(&config.Config{})
+	if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+		t.Fatalf("added models after unpinning = %v, want claude-opus-9", got)
+	}
+
+	t.Cleanup(helps.SetClaudeCodeVersionForTest("2.1.99999"))
+	if got := f.refresh(time.Minute); got != 0 {
+		t.Fatalf("requests after the release channel moved = %d, want 0", got)
+	}
+	if got, want := f.added(id), []string{"claude-future-9", "claude-opus-9"}; !slices.Equal(got, want) {
+		t.Fatalf("added models after the release channel moved = %v, want %v", got, want)
 	}
 }
 
@@ -202,25 +230,32 @@ func TestClaudeModelRefreshIgnoresOtherCredentials(t *testing.T) {
 }
 
 func TestClaudeModelRefreshFollowsOrganization(t *testing.T) {
-	const id = "claude-models-organization"
-	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
-	f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-1"`, Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
-	f.refresh(0)
+	for name, errSecond := range map[string]error{
+		"listed":  nil,
+		"refused": sdkAuth.ClaudeCodeModelListStatusError(http.StatusForbidden),
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := "claude-models-organization-" + name
+			f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+			f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-1"`, Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+			f.refresh(0)
 
-	moved, _ := f.service.coreManager.GetByID(id)
-	moved.Metadata["organization_uuid"] = "org-2"
-	if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), moved); errUpdate != nil {
-		t.Fatal(errUpdate)
-	}
-	f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-2"`}
-	if got := f.refresh(time.Minute); got != 1 {
-		t.Fatalf("refreshes after the organization changed = %d, want 1", got)
-	}
-	if got := f.revalidate[1]; got != nil {
-		t.Fatalf("list of another organization was revalidated: %+v", got)
-	}
-	if got := f.added(id); len(got) != 0 {
-		t.Fatalf("models of the previous organization remain: %v", got)
+			moved, _ := f.service.coreManager.GetByID(id)
+			moved.Metadata["organization_uuid"] = "org-2"
+			if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), moved); errUpdate != nil {
+				t.Fatal(errUpdate)
+			}
+			f.list, f.err = &sdkAuth.ClaudeCodeModelList{ETag: `"org-2"`}, errSecond
+			if got := f.refresh(time.Minute); got != 1 {
+				t.Fatalf("refreshes after the organization changed = %d, want 1", got)
+			}
+			if got := f.revalidate[1]; got != nil {
+				t.Fatalf("list of another organization was revalidated: %+v", got)
+			}
+			if got := f.added(id); len(got) != 0 {
+				t.Fatalf("models of the previous organization remain: %v", got)
+			}
+		})
 	}
 }
 
