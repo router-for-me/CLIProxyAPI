@@ -1,0 +1,294 @@
+package cliproxy
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+type claudeModelsFixture struct {
+	t         *testing.T
+	service   *Service
+	refresher *claudeModelRefresher
+	now       time.Time
+
+	// The next response.
+	list *sdkAuth.ClaudeCodeModelList
+	err  error
+	// The requests so far, by auth ID, and the list each of them revalidated.
+	requested  []string
+	revalidate []*sdkAuth.ClaudeCodeModelList
+}
+
+func newClaudeModelsFixture(t *testing.T, auths ...*coreauth.Auth) *claudeModelsFixture {
+	t.Helper()
+	f := &claudeModelsFixture{t: t, now: time.Now(), service: &Service{cfg: &config.Config{}, coreManager: coreauth.NewManager(nil, nil, nil)}}
+	f.refresher = &claudeModelRefresher{
+		service: f.service,
+		logins:  make(map[string]*claudeLoginModels),
+		fetch: func(_ context.Context, auth *coreauth.Auth, previous *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
+			f.requested = append(f.requested, auth.ID)
+			f.revalidate = append(f.revalidate, previous)
+			return f.list, f.err
+		},
+	}
+	f.service.claudeModels.Store(f.refresher)
+	for _, auth := range auths {
+		registered, errRegister := f.service.coreManager.Register(coreauth.WithSkipPersist(t.Context()), auth)
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
+		f.service.registerModelsForAuth(t.Context(), registered)
+	}
+	return f
+}
+
+// refresh runs every refresh due after the given delay and returns how many there were.
+func (f *claudeModelsFixture) refresh(after time.Duration) int {
+	f.t.Helper()
+	f.now = f.now.Add(after)
+	count := 0
+	for refresh := f.refresher.nextRefresh(f.t.Context(), f.now); refresh != nil; refresh = f.refresher.nextRefresh(f.t.Context(), f.now) {
+		refresh()
+		count++
+	}
+	return count
+}
+
+// added returns the registered model IDs that the static catalog lacks, and fails
+// if a catalog model is missing.
+func (f *claudeModelsFixture) added(authID string) []string {
+	f.t.Helper()
+	registered := make(map[string]bool)
+	for _, model := range registry.GetGlobalRegistry().GetModelsForClient(authID) {
+		registered[model.ID] = true
+	}
+	for _, model := range registry.GetClaudeModels() {
+		if !registered[model.ID] {
+			f.t.Fatalf("catalog model %s is no longer registered for %s", model.ID, authID)
+		}
+		delete(registered, model.ID)
+	}
+	var added []string
+	for id := range registered {
+		added = append(added, id)
+	}
+	slices.Sort(added)
+	return added
+}
+
+func claudeModelsLogin(id string) *coreauth.Auth {
+	return &coreauth.Auth{ID: id, Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat01-" + id, "organization_uuid": "org-1"}}
+}
+
+func claudeModelRow(id string, edit func(*sdkAuth.ClaudeCodeModel)) sdkAuth.ClaudeCodeModel {
+	row := sdkAuth.ClaudeCodeModel{ID: id, Name: "Opus 9", OfferedOn: []string{"first_party", "bedrock"}}
+	row.Runtime.MaxInputTokens, row.Runtime.MaxOutputTokens = 2000000, 256000
+	row.Runtime.EffortLevels = []string{"low", "high"}
+	row.Runtime.Capabilities = []string{"mm_images"}
+	if edit != nil {
+		edit(&row)
+	}
+	return row
+}
+
+func TestClaudeModelRefreshAddsUsableModels(t *testing.T) {
+	const id = "claude-models-usable"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{
+		claudeModelRow("claude-opus-9", nil),
+		claudeModelRow("claude-everywhere-9", func(m *sdkAuth.ClaudeCodeModel) { m.OfferedOn = nil }),
+		claudeModelRow("claude-disabled-9", func(m *sdkAuth.ClaudeCodeModel) { m.Disabled = true }),
+		claudeModelRow("claude-bedrock-9", func(m *sdkAuth.ClaudeCodeModel) { m.OfferedOn = []string{"bedrock"} }),
+		claudeModelRow("claude-future-9", func(m *sdkAuth.ClaudeCodeModel) { m.MinClaudeCodeVersion = "2.1.99999" }),
+		claudeModelRow("claude-opus-5-6", func(m *sdkAuth.ClaudeCodeModel) { m.Name = "Renamed" }),
+	}}
+	if got := f.refresh(0); got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+	if got, want := f.added(id), []string{"claude-everywhere-9", "claude-opus-9"}; !slices.Equal(got, want) {
+		t.Fatalf("added models = %v, want %v", got, want)
+	}
+
+	info := registry.GetGlobalRegistry().GetModelInfo("claude-opus-9", "claude")
+	if info == nil || info.DisplayName != "Claude Opus 9" || info.ContextLength != 2000000 || info.MaxCompletionTokens != 256000 || !slices.Equal(info.SupportedInputModalities, []string{"text", "image"}) {
+		t.Fatalf("model info = %+v", info)
+	}
+	if info.Thinking == nil || !slices.Equal(info.Thinking.Levels, []string{"low", "high"}) || info.Thinking.ZeroAllowed {
+		t.Fatalf("thinking = %+v, want the listed levels without a way to disable thinking", info.Thinking)
+	}
+	if known := registry.GetGlobalRegistry().GetModelInfo("claude-opus-5-6", "claude"); known == nil || known.DisplayName != "Claude Opus 5.6" {
+		t.Fatalf("catalog model info = %+v, want the catalog's own metadata", known)
+	}
+
+	// An unchanged list is judged again once the proxy advertises a newer release.
+	t.Cleanup(helps.SetClaudeCodeVersionForTest("2.1.99999"))
+	f.refresh(4 * time.Hour)
+	if got, want := f.added(id), []string{"claude-everywhere-9", "claude-future-9", "claude-opus-9"}; !slices.Equal(got, want) {
+		t.Fatalf("added models after version update = %v, want %v", got, want)
+	}
+	if got := f.revalidate[1]; got != f.list {
+		t.Fatalf("second request revalidated %p, want the first list %p", got, f.list)
+	}
+
+	f.list = &sdkAuth.ClaudeCodeModelList{}
+	f.refresh(4 * time.Hour)
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models still added after their withdrawal: %v", got)
+	}
+}
+
+func TestClaudeModelRefreshFailuresKeepModels(t *testing.T) {
+	const id = "claude-models-failure"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+	if got := f.refresh(2 * time.Hour); got != 0 {
+		t.Fatalf("refreshes while the list is fresh = %d, want 0", got)
+	}
+
+	for _, testCase := range []struct {
+		err       error
+		wantRetry bool
+	}{
+		{err: errors.New("connection reset"), wantRetry: true},
+		{err: sdkAuth.ClaudeCodeModelListStatusError(http.StatusServiceUnavailable), wantRetry: true},
+		{err: sdkAuth.ClaudeCodeModelListStatusError(http.StatusTooManyRequests), wantRetry: true},
+		{err: sdkAuth.ClaudeCodeModelListStatusError(http.StatusForbidden)},
+	} {
+		f.err = testCase.err
+		if got := f.refresh(4 * time.Hour); got != 1 {
+			t.Fatalf("%v: due refreshes = %d, want 1", testCase.err, got)
+		}
+		if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+			t.Fatalf("%v: added models = %v, want them kept", testCase.err, got)
+		}
+		if retried := f.refresh(6*time.Minute) == 1; retried != testCase.wantRetry {
+			t.Fatalf("%v: retried = %v, want %v", testCase.err, retried, testCase.wantRetry)
+		}
+	}
+}
+
+func TestClaudeModelRefreshIgnoresOtherCredentials(t *testing.T) {
+	gateway := claudeModelsLogin("claude-models-gateway")
+	gateway.Attributes = map[string]string{"base_url": "https://gateway.example.com"}
+	disabled := claudeModelsLogin("claude-models-disabled")
+	disabled.Disabled = true
+	f := newClaudeModelsFixture(t,
+		&coreauth.Auth{ID: "claude-models-api-key", Provider: "claude", Attributes: map[string]string{"api_key": "sk-ant-api03-test"}},
+		&coreauth.Auth{ID: "claude-models-codex", Provider: "codex", Metadata: map[string]any{"access_token": "sk-ant-oat01-test"}},
+		gateway, disabled,
+	)
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+	if len(f.requested) != 0 {
+		t.Fatalf("requested model lists for %v, want none", f.requested)
+	}
+	if got := f.added("claude-models-api-key"); len(got) != 0 {
+		t.Fatalf("API key gained models %v", got)
+	}
+}
+
+func TestClaudeModelRefreshFollowsOrganization(t *testing.T) {
+	const id = "claude-models-organization"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-1"`, Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+
+	moved, _ := f.service.coreManager.GetByID(id)
+	moved.Metadata["organization_uuid"] = "org-2"
+	if _, errUpdate := f.service.coreManager.Update(coreauth.WithSkipPersist(t.Context()), moved); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	f.list = &sdkAuth.ClaudeCodeModelList{ETag: `"org-2"`}
+	if got := f.refresh(time.Minute); got != 1 {
+		t.Fatalf("refreshes after the organization changed = %d, want 1", got)
+	}
+	if got := f.revalidate[1]; got != nil {
+		t.Fatalf("list of another organization was revalidated: %+v", got)
+	}
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models of the previous organization remain: %v", got)
+	}
+}
+
+func TestClaudeModelRefreshSwitch(t *testing.T) {
+	const id = "claude-models-switch"
+	f := newClaudeModelsFixture(t, claudeModelsLogin(id))
+	f.service.pluginHost = pluginhost.New()
+	f.list = &sdkAuth.ClaudeCodeModelList{Models: []sdkAuth.ClaudeCodeModel{claudeModelRow("claude-opus-9", nil)}}
+	f.refresh(0)
+	if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+		t.Fatalf("added models by default = %v, want claude-opus-9", got)
+	}
+
+	// Leave a request open while the switch is turned off.
+	fetch := f.refresher.fetch
+	started := make(chan context.Context)
+	f.refresher.fetch = func(ctx context.Context, _ *coreauth.Auth, _ *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
+		started <- ctx
+		<-ctx.Done()
+		return f.list, nil
+	}
+	open := f.refresher.nextRefresh(t.Context(), f.now.Add(4*time.Hour))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		open()
+	}()
+	openCtx := <-started
+	f.refresher.fetch = fetch
+
+	f.service.applyConfigUpdate(&config.Config{Claude: internalconfig.ClaudeConfig{FetchModelList: new(false)}})
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("models still added after the reload that turned the switch off: %v", got)
+	}
+	if got := f.refresh(24 * time.Hour); got != 0 {
+		t.Fatalf("refreshes while switched off = %d, want 0", got)
+	}
+	if openCtx.Err() == nil {
+		t.Fatal("the open request was not cancelled")
+	}
+	<-done
+	if got := f.added(id); len(got) != 0 {
+		t.Fatalf("the open request added models %v after the switch was turned off", got)
+	}
+
+	f.service.applyConfigUpdate(&config.Config{})
+	if got := f.refresh(time.Minute); got != 1 {
+		t.Fatalf("refreshes after switching on again = %d, want 1", got)
+	}
+	if got := f.added(id); !slices.Equal(got, []string{"claude-opus-9"}) {
+		t.Fatalf("added models after switching on again = %v, want claude-opus-9", got)
+	}
+}
+
+func TestClaudeModelRefreshReplacesStalledRequest(t *testing.T) {
+	f := newClaudeModelsFixture(t, claudeModelsLogin("claude-models-stalled"))
+	f.refresher.fetch = func(ctx context.Context, _ *coreauth.Auth, _ *sdkAuth.ClaudeCodeModelList) (*sdkAuth.ClaudeCodeModelList, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	stalled := f.refresher.nextRefresh(t.Context(), f.now)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stalled()
+	}()
+	if replacement := f.refresher.nextRefresh(t.Context(), f.now.Add(4*time.Hour)); replacement == nil {
+		t.Fatal("a stalled request kept the login from refreshing")
+	}
+	<-done
+}

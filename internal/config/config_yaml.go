@@ -93,6 +93,9 @@ func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, 
 	if persistCfg != nil && persistCfg.Claude.OAuthIncludeCreateAPIKey == nil {
 		deleteYAMLPath(original.Content[0], "claude.oauth-include-create-api-key")
 	}
+	if persistCfg != nil && persistCfg.Claude.FetchModelList == nil {
+		deleteYAMLPath(original.Content[0], "claude.fetch-model-list")
+	}
 	if persistCfg != nil && !persistCfg.Claude.Cloak.CallerSystemAsReminder {
 		if node := yamlPath(original.Content[0], "claude.cloak.caller-system-as-reminder"); node != nil {
 			node.Kind = yaml.ScalarNode
@@ -457,7 +460,7 @@ func isPreservedPointerBoolPath(path []string) bool {
 		return false
 	}
 	switch path[len(path)-1] {
-	case "cache-user-id", "disable-cooling", "oauth-include-create-api-key":
+	case "cache-user-id", "disable-cooling", "oauth-include-create-api-key", "fetch-model-list":
 		return true
 	case "openapi":
 		switch len(path) {
@@ -524,7 +527,7 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	}
 
 	// Pointer-backed booleans (such as cache-user-id, disable-cooling,
-	// oauth-include-create-api-key, openapi, interactions, and
+	// oauth-include-create-api-key, fetch-model-list, openapi, interactions, and
 	// codex-api-key[].disable-codex-cloaking): explicit values are meaningful
 	// and must be preserved.
 	if isPreservedPointerBoolPath(path) && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {

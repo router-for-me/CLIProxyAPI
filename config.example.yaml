@@ -1340,11 +1340,17 @@ oauth:
       # When true, enable authentication for the WebSocket API (/v1/ws).
       ws-auth: true
 
-    # Claude OAuth login behavior.
+    # Claude OAuth login and model discovery behavior.
     # claude:
     #   # Include the org:create_api_key scope during new Claude OAuth logins (default: true).
     #   # Set to false to request only the five user:* scopes (note: claude.ai may require org:create_api_key).
     #   oauth-include-create-api-key: true
+    #   # Ask Anthropic for the models Claude Code lists for each login, at startup and about every
+    #   # 3 hours, and offer those the catalog lacks (default: true). Catalog models always stay
+    #   # available; hide a model with oauth.excluded-models.claude. Claude Code itself asks only for
+    #   # accounts in Anthropic's rollout of this list; CPA does not check the rollout. Set to false to
+    #   # send no such request and offer only the catalog. Home mode never sends it.
+    #   fetch-model-list: true
 
     # Codex provider behavior.
     # Per-account transport flags belong in the OAuth JSON file, not in this section:

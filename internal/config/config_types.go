@@ -143,6 +143,9 @@ type ClaudeConfig struct {
 	// URLs request the org:create_api_key scope in addition to ClaudeOAuthScope.
 	// Nil defaults to true to match native Claude Code.
 	OAuthIncludeCreateAPIKey *bool `yaml:"oauth-include-create-api-key,omitempty" json:"oauth-include-create-api-key,omitempty"`
+	// FetchModelList controls whether Claude OAuth logins ask Anthropic for the models
+	// Claude Code lists for them, to offer those the catalog lacks. Nil defaults to true.
+	FetchModelList *bool `yaml:"fetch-model-list,omitempty" json:"fetch-model-list,omitempty"`
 	// Cloak configures provider-wide defaults for cloaked Claude requests
 	// (such as entrypoint flavor and optional top-level system-prompt prefix).
 	// Per-credential auth attributes and per-key cloak blocks override these values.
@@ -174,6 +177,12 @@ type ClaudeCloakDefaults struct {
 // requests should include the org:create_api_key scope.
 func (c *ClaudeConfig) OAuthIncludeCreateAPIKeyEnabled() bool {
 	return c == nil || c.OAuthIncludeCreateAPIKey == nil || *c.OAuthIncludeCreateAPIKey
+}
+
+// FetchModelListEnabled reports whether Claude OAuth logins ask Anthropic for their
+// model list.
+func (c *ClaudeConfig) FetchModelListEnabled() bool {
+	return c == nil || c.FetchModelList == nil || *c.FetchModelList
 }
 
 // DefaultClaudeSessionDatePinDays is the session date pin retention applied

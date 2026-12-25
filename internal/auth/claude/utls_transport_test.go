@@ -241,6 +241,8 @@ func claudeOAuthExtensionTypes(t *testing.T, extensions []tls.TLSExtension) []ui
 			result = append(result, 11)
 		case *tls.SessionTicketExtension:
 			result = append(result, 35)
+		case *tls.ALPNExtension:
+			result = append(result, 16)
 		case *tls.SignatureAlgorithmsExtension:
 			result = append(result, 13)
 		case *tls.KeyShareExtension:
@@ -339,17 +341,7 @@ func captureClaudeOAuthClientHello(t *testing.T) []byte {
 	}
 	handshakeDone := make(chan error, 1)
 	go func() { handshakeDone <- tlsConn.Handshake() }()
-	if errDeadline := serverConn.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
-		t.Fatal(errDeadline)
-	}
-	header := make([]byte, 5)
-	if _, errRead := io.ReadFull(serverConn, header); errRead != nil {
-		t.Fatal(errRead)
-	}
-	payload := make([]byte, int(binary.BigEndian.Uint16(header[3:5])))
-	if _, errRead := io.ReadFull(serverConn, payload); errRead != nil {
-		t.Fatal(errRead)
-	}
+	record := readClaudeClientHelloRecord(t, serverConn)
 	if errClose := serverConn.Close(); errClose != nil {
 		t.Fatal(errClose)
 	}
@@ -357,6 +349,22 @@ func captureClaudeOAuthClientHello(t *testing.T) []byte {
 	case <-handshakeDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("OAuth uTLS handshake did not exit")
+	}
+	return record
+}
+
+func readClaudeClientHelloRecord(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	if errDeadline := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+		t.Fatal(errDeadline)
+	}
+	header := make([]byte, 5)
+	if _, errRead := io.ReadFull(conn, header); errRead != nil {
+		t.Fatal(errRead)
+	}
+	payload := make([]byte, int(binary.BigEndian.Uint16(header[3:5])))
+	if _, errRead := io.ReadFull(conn, payload); errRead != nil {
+		t.Fatal(errRead)
 	}
 	return append(header, payload...)
 }

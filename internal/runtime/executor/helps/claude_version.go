@@ -69,6 +69,23 @@ func claudeCodeReleaseFromContext(ctx context.Context) *claudeCodeRelease {
 	return currentClaudeCodeRelease()
 }
 
+// DefaultClaudeUserAgent returns the User-Agent the baseline device profile
+// advertises at the current release.
+func DefaultClaudeUserAgent(cfg *config.Config) string {
+	return defaultClaudeDeviceProfile(cfg).UserAgent
+}
+
+// DefaultClaudeVersionAtLeast reports whether the advertised release satisfies
+// minimum. A minimum that is empty or not a version sets no requirement.
+func DefaultClaudeVersionAtLeast(cfg *config.Config, minimum string) bool {
+	required, ok := parseClaudeSemver(minimum)
+	if !ok {
+		return true
+	}
+	advertised, _ := parseClaudeSemver(DefaultClaudeVersion(context.Background(), cfg))
+	return advertised.Compare(required) >= 0
+}
+
 // StartClaudeCodeVersionUpdater reads the release channel now and then every
 // claudeCodeVersionRefreshInterval until ctx is done. proxyURL is resolved for
 // each read, so a reloaded proxy setting applies without a restart. Requests only
