@@ -72,6 +72,9 @@ type Server struct {
 	// accessManager handles request authentication providers.
 	accessManager *sdkaccess.Manager
 
+	// bodyMemoryBudget enforces the optional global in-flight request body memory budget.
+	bodyMemoryBudget *middleware.BodyMemoryBudget
+
 	// requestLogger is the request logger instance for dynamic configuration updates.
 	requestLogger logging.RequestLogger
 	loggerToggle  func(bool)
@@ -175,6 +178,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		tunnelHub:                    wstunnel.NewHub(wstunnel.Options{}),
 		cfg:                          cfg,
 		accessManager:                accessManager,
+		bodyMemoryBudget:             middleware.NewBodyMemoryBudget(cfg.MaxInFlightRequestBodyBytes),
 		configFilePath:               configFilePath,
 		currentPath:                  wd,
 		envManagementSecret:          envManagementSecret,
@@ -203,6 +207,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	engine.Use(logging.GinLogrusLogger())
 	engine.Use(logging.CPATraceIDMiddleware())
 	engine.Use(s.maxRequestBodyBytesMiddleware())
+	engine.Use(middleware.BodyMemoryBudgetMiddleware(s.bodyMemoryBudget, s.maxInFlightRequestBodyBytes))
 
 	// Add request logging middleware before recovery and extra middleware so that
 	// any panic response written by GinLogrusRecovery or custom extraMiddleware is

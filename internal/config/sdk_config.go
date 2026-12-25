@@ -26,6 +26,12 @@ type SDKConfig struct {
 	// Values <= 0 disable the limit (default).
 	MaxRequestBodyBytes int64 `yaml:"max-request-body-bytes" json:"max-request-body-bytes"`
 
+	// MaxInFlightRequestBodyBytes limits the total in-flight HTTP request body
+	// memory budget (in bytes) shared across concurrent requests, including
+	// decompression workspace reserves for Content-Encoding bodies.
+	// Values <= 0 disable the budget (default).
+	MaxInFlightRequestBodyBytes int64 `yaml:"max-in-flight-request-body-bytes,omitempty" json:"max-in-flight-request-body-bytes,omitempty"`
+
 	// ResponseCompression controls negotiated compression of downstream HTTP responses.
 	// It is configured under server.response-compression. Config.ServerResponseCompression
 	// mirrors it for JSON and programmatic access; read the effective value via

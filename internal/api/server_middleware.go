@@ -75,6 +75,17 @@ func (s *Server) maxRequestBodyBytes() int64 {
 	return cfg.MaxRequestBodyBytes
 }
 
+func (s *Server) maxInFlightRequestBodyBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	cfg := s.getConfig()
+	if cfg == nil || cfg.MaxInFlightRequestBodyBytes <= 0 {
+		return 0
+	}
+	return cfg.MaxInFlightRequestBodyBytes
+}
+
 type requestBodyTracker struct {
 	io.ReadCloser
 	contentLength int64
