@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -410,6 +411,39 @@ func TestManagerReadsClaudeOverageFromResponseHeaders(t *testing.T) {
 				t.Fatalf("picked auths = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestManagerSessionAffinityNewSessionAvoidsClaudeOverage(t *testing.T) {
+	cases := []struct {
+		name     string
+		rebindOn string
+	}{
+		{name: "rebind-on any", rebindOn: SessionAffinityRebindOnAny},
+		{name: "rebind-on quota", rebindOn: SessionAffinityRebindOnQuota},
+		{name: "rebind-on never", rebindOn: SessionAffinityRebindOnNever},
+	}
+	for _, mixed := range []bool{false, true} {
+		entry := "single"
+		if mixed {
+			entry = "mixed"
+		}
+		for _, tc := range cases {
+			t.Run(entry+"/"+tc.name, func(t *testing.T) {
+				affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RoundRobinSelector{}, TTL: time.Hour, RebindOn: tc.rebindOn})
+				defer affinity.Stop()
+				pool := newClaudeOveragePool(t, affinity)
+				pool.observe(0, claudeOverageTestModel, 0, func(at time.Time) http.Header {
+					return claudeOverageHeaders(at.Add(24 * time.Hour))
+				}, cliproxyexecutor.Options{})
+				for i := range 6 {
+					opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.DerivedSessionIDMetadataKey: fmt.Sprintf("new-session-%d", i)}}
+					if got := pool.pick(mixed, claudeOverageTestModel, opts); got == 0 {
+						t.Fatalf("new session %d bound to auth 0, which is drawing extra usage", i)
+					}
+				}
+			})
+		}
 	}
 }
 
