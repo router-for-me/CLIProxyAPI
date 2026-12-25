@@ -55,16 +55,41 @@ func currentClaudeCodeRelease() *claudeCodeRelease {
 	return fallbackClaudeCodeRelease
 }
 
+// claudeCodeReleasePin holds the release of one request. Only the goroutine that builds
+// the request uses it.
+type claudeCodeReleasePin struct{ release *claudeCodeRelease }
+
 // PinClaudeCodeVersion fixes the advertised Claude Code version for one request.
 // The version is written into both the billing header and the User-Agent, so a
 // refresh landing between the two would otherwise send a mismatched pair.
 func PinClaudeCodeVersion(ctx context.Context) context.Context {
-	return context.WithValue(ctx, claudeCodeReleaseContextKey, currentClaudeCodeRelease())
+	return context.WithValue(ctx, claudeCodeReleaseContextKey, &claudeCodeReleasePin{release: currentClaudeCodeRelease()})
+}
+
+// KeepClaudeConversationVersion makes the request pinned in ctx advertise the version
+// that its conversation started with. continuityKey is the key of the conversation's
+// continuity state, which also bounds how long the version is kept.
+func KeepClaudeConversationVersion(ctx context.Context, continuityKey string) {
+	pin, ok := ctx.Value(claudeCodeReleaseContextKey).(*claudeCodeReleasePin)
+	if !ok {
+		return
+	}
+	claudeDiagnosticsState.Lock()
+	defer claudeDiagnosticsState.Unlock()
+	entry, found := claudeDiagnosticsState.entries[continuityKey]
+	if !found {
+		return
+	}
+	if entry.release == nil {
+		entry.release = pin.release
+		claudeDiagnosticsState.entries[continuityKey] = entry
+	}
+	pin.release = entry.release
 }
 
 func claudeCodeReleaseFromContext(ctx context.Context) *claudeCodeRelease {
-	if release, ok := ctx.Value(claudeCodeReleaseContextKey).(*claudeCodeRelease); ok {
-		return release
+	if pin, ok := ctx.Value(claudeCodeReleaseContextKey).(*claudeCodeReleasePin); ok {
+		return pin.release
 	}
 	return currentClaudeCodeRelease()
 }

@@ -1022,7 +1022,8 @@ upstream:
 #           # CCH: the billing block may carry a per-request cch hash. CPA emits it exactly where
 #           # Claude Code does, which is api.anthropic.com (first-party) and Vertex only. An opt-in
 #           # on any other gateway (including Kimi) still sends the billing block, but without cch,
-#           # so a per-request hash cannot bust that gateway's prompt cache. api.anthropic.com
+#           # so a per-request hash cannot bust that gateway's prompt cache. For the same reason a
+#           # running conversation there keeps the version it started with. api.anthropic.com
 #           # strips the block itself (0 tokens, no cache impact). Kimi drops the whole block by
 #           # default and keeps it, unsigned, after an explicit fingerprint opt-in.
 #           # A real Claude OAuth credential always signs, on every upstream: a downstream Claude

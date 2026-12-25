@@ -3730,7 +3730,6 @@ func applyCloakingInternalDoc(
 		}
 	}
 
-	billingVersion := helps.DefaultClaudeVersion(ctx, cfg)
 	workload := getWorkloadFromContext(ctx)
 
 	isProbeOrHelper := isClaudeProbeOrHelperRequestDoc(doc)
@@ -3756,8 +3755,14 @@ func applyCloakingInternalDoc(
 			if continuityCtx := helps.ClaudeContinuityContextFromContext(ctx); continuityCtx != nil {
 				*continuityCtx = cCtx
 			}
+			if !cchSigning {
+				// A gateway caches the billing header as part of the prompt, which is why it
+				// is unsigned there. A new version must not change it between turns either.
+				helps.KeepClaudeConversationVersion(ctx, cCtx.Key)
+			}
 		}
 	}
+	billingVersion := helps.DefaultClaudeVersion(ctx, cfg)
 	// Without continuity state (probe/helper traffic, or no session identity)
 	// fall back to the per-request date, which is the pre-pinning behaviour.
 	if pinnedDate == "" {
