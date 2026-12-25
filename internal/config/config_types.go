@@ -200,6 +200,8 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 }
 
 // ClaudeHeaderDefaults configures the measured Claude Code software baseline.
+// An empty UserAgent advertises the version published on Claude Code's release
+// channel; a configured one pins it.
 // MinNativeVersion overrides the native client floor within the UserAgent's major/minor
 // line without changing the outbound baseline. Stabilized profiles pin software, OS,
 // and Arch to the configured values. Timeout remains a fallback.

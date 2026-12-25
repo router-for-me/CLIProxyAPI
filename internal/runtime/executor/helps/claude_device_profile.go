@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 )
 
 const (
-	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.354 (external, cli)"
+	defaultClaudeFingerprintUserAgent      = "claude-cli/" + claudeCodeFallbackVersion + " (external, cli)"
 	defaultClaudeFingerprintPackageVersion = "0.128.0"
 	defaultClaudeFingerprintRuntimeVersion = "v26.12.1"
 	defaultClaudeFingerprintOS             = "MacOS"
@@ -150,7 +151,15 @@ func MapStainlessArch() string {
 	return mapStainlessArch()
 }
 
+// defaultClaudeDeviceProfile returns the baseline profile at the current release.
+// Code that writes the version into a request uses requestClaudeDeviceProfile.
 func defaultClaudeDeviceProfile(cfg *config.Config) ClaudeDeviceProfile {
+	return requestClaudeDeviceProfile(context.Background(), cfg)
+}
+
+// requestClaudeDeviceProfile returns the baseline profile at the release pinned
+// to ctx. A configured User-Agent takes precedence over the release channel.
+func requestClaudeDeviceProfile(ctx context.Context, cfg *config.Config) ClaudeDeviceProfile {
 	hdrDefault := func(cfgVal, fallback string) string {
 		if strings.TrimSpace(cfgVal) != "" {
 			return strings.TrimSpace(cfgVal)
@@ -164,7 +173,7 @@ func defaultClaudeDeviceProfile(cfg *config.Config) ClaudeDeviceProfile {
 	}
 
 	profile := ClaudeDeviceProfile{
-		UserAgent:      hdrDefault(hd.UserAgent, defaultClaudeFingerprintUserAgent),
+		UserAgent:      hdrDefault(hd.UserAgent, claudeCodeReleaseFromContext(ctx).userAgent),
 		PackageVersion: hdrDefault(hd.PackageVersion, defaultClaudeFingerprintPackageVersion),
 		RuntimeVersion: hdrDefault(hd.RuntimeVersion, defaultClaudeFingerprintRuntimeVersion),
 		OS:             hdrDefault(hd.OS, defaultClaudeFingerprintOS),
@@ -244,8 +253,11 @@ func plausibleClaudeCLIVersion(candidate, baseline claudeCLIVersion, cfg *config
 		return false
 	}
 	floor := baseline.patch
-	// Preserve compatibility with clients accepted before these baseline upgrades.
-	if baseline.major == 2 && baseline.minor == 1 && (baseline.patch == 351 || baseline.patch == 354) {
+	// Installed clients update after the release channel moves, so a baseline that follows
+	// the channel accepts 2.1.321 and newer however far the channel is ahead. The listed
+	// patches shipped as built-in baselines; configuring one of them keeps that floor.
+	configured := cfg != nil && strings.TrimSpace(cfg.ClaudeHeaderDefaults.UserAgent) != ""
+	if baseline.major == 2 && baseline.minor == 1 && (!configured || slices.Contains([]int{351, 354, 358}, baseline.patch)) {
 		floor = 321
 	}
 	if cfg != nil && cfg.ClaudeHeaderDefaults.MinNativeVersion != "" {
@@ -490,14 +502,14 @@ func ResolveClaudeDeviceProfileRequired(ctx context.Context, auth *cliproxyauth.
 		}
 		return resolveClaudeDeviceProfileHome(ctx, client, auth, apiKey, headers, cfg)
 	}
-	return resolveClaudeDeviceProfileLocal(auth, apiKey, headers, cfg), nil
+	return resolveClaudeDeviceProfileLocal(ctx, auth, apiKey, headers, cfg), nil
 }
 
-func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) ClaudeDeviceProfile {
+func resolveClaudeDeviceProfileLocal(ctx context.Context, auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) ClaudeDeviceProfile {
 	claudeDeviceProfileCacheCleanupOnce.Do(startClaudeDeviceProfileCacheCleanup)
 
 	now := time.Now()
-	baseline := defaultClaudeDeviceProfile(cfg)
+	baseline := requestClaudeDeviceProfile(ctx, cfg)
 	scopeProfile, hasCandidate := extractClaudeDeviceProfile(headers, baseline)
 	cacheKey := claudeDeviceProfileCacheKey(auth, apiKey, scopeProfile, cfg)
 
@@ -550,7 +562,7 @@ func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, hea
 }
 
 func resolveClaudeDeviceProfileHome(ctx context.Context, client claudeDeviceProfileKVClient, auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, error) {
-	baseline := defaultClaudeDeviceProfile(cfg)
+	baseline := requestClaudeDeviceProfile(ctx, cfg)
 	scopeProfile, hasCandidate := extractClaudeDeviceProfile(headers, baseline)
 	valueKey := claudeDeviceProfileKVKey(auth, apiKey, scopeProfile, cfg)
 	if !hasCandidate || !plausibleClaudeDeviceProfileBaseline(scopeProfile, baseline, cfg) {
@@ -697,18 +709,18 @@ func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfil
 	r.Header.Set("X-Stainless-Arch", profile.Arch)
 }
 
-// DefaultClaudeVersion returns the version string (e.g. "2.1.354") from the
-// current baseline device profile. It extracts the version from the User-Agent.
-func DefaultClaudeVersion(cfg *config.Config) string {
-	profile := defaultClaudeDeviceProfile(cfg)
-	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
-		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
+// DefaultClaudeVersion returns the version the baseline device profile advertises
+// for the request behind ctx. A configured User-Agent without a parsable version
+// yields the tracked release.
+func DefaultClaudeVersion(ctx context.Context, cfg *config.Config) string {
+	if version := requestClaudeDeviceProfile(ctx, cfg).Version(); version != "" {
+		return version
 	}
-	return "2.1.354"
+	return claudeCodeReleaseFromContext(ctx).version
 }
 
 func ApplyClaudeDefaultDeviceProfileHeaders(r *http.Request, cfg *config.Config) {
-	ApplyClaudeDeviceProfileHeaders(r, defaultClaudeDeviceProfile(cfg))
+	ApplyClaudeDeviceProfileHeaders(r, requestClaudeDeviceProfile(r.Context(), cfg))
 }
 
 func ApplyClaudeLegacyDeviceHeaders(r *http.Request, ginHeaders http.Header, cfg *config.Config, confirmedClaudeCode bool, keepNewerVersions ...bool) {
@@ -716,7 +728,7 @@ func ApplyClaudeLegacyDeviceHeaders(r *http.Request, ginHeaders http.Header, cfg
 		return
 	}
 	allowNewer := len(keepNewerVersions) > 0 && keepNewerVersions[0]
-	profile := defaultClaudeDeviceProfile(cfg)
+	profile := requestClaudeDeviceProfile(r.Context(), cfg)
 	miscEnsure := func(name, fallback string, valid func(string) bool) {
 		if current := strings.TrimSpace(r.Header.Get(name)); current != "" && (valid == nil || valid(current)) {
 			return

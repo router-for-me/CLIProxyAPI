@@ -423,6 +423,13 @@ func stripTranslatedDefaultMaxTokens(from sdktranslator.Format, originalPayload,
 	return stripped
 }
 
+// StartClaudeCodeVersionUpdater keeps the Claude Code version advertised upstream
+// in step with Anthropic's release channel until ctx is done. proxyURL supplies the
+// global outbound proxy; an empty value inherits the process environment.
+func StartClaudeCodeVersionUpdater(ctx context.Context, proxyURL func() string) {
+	helps.StartClaudeCodeVersionUpdater(ctx, proxyURL)
+}
+
 func NewClaudeExecutor(cfg *config.Config) *ClaudeExecutor {
 	return &ClaudeExecutor{
 		cfg:              cfg,
