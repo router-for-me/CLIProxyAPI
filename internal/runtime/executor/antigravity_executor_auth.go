@@ -1504,6 +1504,7 @@ func newAntigravityProjectDiscoveryHTTPClient(ctx context.Context, cfg *config.C
 	if client == nil {
 		return &http.Client{}, cleanup
 	}
+	helps.InstallSameOriginRedirectPolicy(client)
 	transport, ok := client.Transport.(*http.Transport)
 	if !ok || transport == nil {
 		return client, cleanup

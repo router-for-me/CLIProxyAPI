@@ -563,6 +563,10 @@ func newAntigravityHTTPClient(ctx context.Context, cfg *config.Config, auth *cli
 	}
 
 	client := helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), cfg, auth, timeout)
+	// Antigravity callers install dedicated credential-stripping redirect policies
+	// (installAntigravityHTTPRequestRedirectPolicy / withAntigravityUserProjectRedirectGuard)
+	// that intentionally allow cross-origin redirects. Keep proxied and direct clients consistent.
+	client.CheckRedirect = nil
 	// Direct requests share an HTTP/1.1 pool only within the selected credential.
 	if client.Transport == nil {
 		client.Transport = antigravityHTTP11Transport(auth, antigravityBaseTransport, cfg)
