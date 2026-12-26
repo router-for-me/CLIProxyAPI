@@ -75,12 +75,13 @@ func TestGoogleUltraExecutor_ExecuteStreamHeadersPayloadAndBarrier(t *testing.T)
 		ID:       "google-ultra-test.json",
 		Provider: constant.GoogleUltra,
 		Attributes: map[string]string{
-			"base_url":              srv.URL,
-			"header:X-Goog-Api-Key": "must-be-stripped",
-			"header:DPoP":           "must-be-stripped",
-			"header:Api-Revision":   "1999-01-01",
-			"header:User-Agent":     "custom-ua/1.0",
-			"header:X-Trace":        "keep-me",
+			"base_url":                 srv.URL,
+			"header:X-Goog-Api-Key":    "must-be-stripped",
+			"header:X-Goog-Api-Client": "must-be-stripped",
+			"header:DPoP":              "must-be-stripped",
+			"header:Api-Revision":      "1999-01-01",
+			"header:User-Agent":        "custom-ua/1.0",
+			"header:X-Trace":           "keep-me",
 		},
 		Metadata: map[string]any{
 			"access_token": "ultra-access-token",
@@ -126,8 +127,8 @@ func TestGoogleUltraExecutor_ExecuteStreamHeadersPayloadAndBarrier(t *testing.T)
 	if gotHeaders.Get("User-Agent") != "custom-ultra/9.9.9" {
 		t.Fatalf("User-Agent = %q, want custom-ultra/9.9.9", gotHeaders.Get("User-Agent"))
 	}
-	if gotHeaders.Get("x-goog-api-client") != "custom-ultra/9.9.9" {
-		t.Fatalf("x-goog-api-client = %q, want custom-ultra/9.9.9", gotHeaders.Get("x-goog-api-client"))
+	if got := gotHeaders.Get("x-goog-api-client"); got != "" {
+		t.Fatalf("x-goog-api-client = %q, want empty", got)
 	}
 	if gotHeaders.Get("X-Goog-Api-Key") != "" || gotHeaders.Get("X-Goog-User-Project") != "" || gotHeaders.Get("DPoP") != "" {
 		t.Fatalf("forbidden headers leaked: api-key=%q user-project=%q dpop=%q", gotHeaders.Get("X-Goog-Api-Key"), gotHeaders.Get("X-Goog-User-Project"), gotHeaders.Get("DPoP"))
@@ -333,6 +334,18 @@ func TestGoogleUltraExecutor_DisabledWhenUnconfigured(t *testing.T) {
 	httpReq, _ := http.NewRequest(http.MethodPost, "https://example.test", nil)
 	if err := exec.PrepareRequest(httpReq, auth); err == nil || statusCodeFromTestErr(err) != http.StatusServiceUnavailable {
 		t.Fatalf("PrepareRequest unconfigured err = %v (status=%d), want 503", err, statusCodeFromTestErr(err))
+	}
+}
+
+func TestGoogleUltraExecutor_PrepareRequestRequiresAccessToken(t *testing.T) {
+	exec := NewGoogleUltraExecutor(testGoogleUltraExecutorConfig())
+	auth := &cliproxyauth.Auth{ID: "gu-no-token", Provider: constant.GoogleUltra}
+	httpReq, _ := http.NewRequest(http.MethodPost, "https://example.test", nil)
+	if err := exec.PrepareRequest(httpReq, auth); err == nil || statusCodeFromTestErr(err) != http.StatusUnauthorized {
+		t.Fatalf("PrepareRequest without token err = %v (status=%d), want 401", err, statusCodeFromTestErr(err))
+	}
+	if got := httpReq.Header.Get("Authorization"); got != "" {
+		t.Fatalf("Authorization = %q, want empty", got)
 	}
 }
 
