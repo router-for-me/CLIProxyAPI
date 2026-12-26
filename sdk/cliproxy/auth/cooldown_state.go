@@ -60,6 +60,15 @@ type CooldownStateRecord struct {
 	// ForceCooldownEvaluated marks records produced by provenance-aware versions so
 	// a zero ForceCooldownUntil means "explicitly ordinary" rather than legacy unknown.
 	ForceCooldownEvaluated bool `json:"force_cooldown_evaluated,omitempty"`
+	// ExplicitExhaustionEvaluated marks records produced by builds that track
+	// QuotaState.ExplicitExhaustion so restore only backfills legacy records from LastError.
+	ExplicitExhaustionEvaluated bool `json:"explicit_exhaustion_evaluated,omitempty"`
+	// QuotaForceExplicit, CredQuotaForceExplicit, and IndependentQuotaForceExplicit
+	// preserve the explicit quota exhaustion provenance of active forced quota cooldowns
+	// so disable-cooling clamping restores the forced window's classification.
+	QuotaForceExplicit            bool `json:"quota_force_explicit,omitempty"`
+	CredQuotaForceExplicit        bool `json:"cred_quota_force_explicit,omitempty"`
+	IndependentQuotaForceExplicit bool `json:"independent_quota_force_explicit,omitempty"`
 	// CredentialRetryAfter persists a non-429 credential-wide retry deadline so
 	// restart recovery blocks all models even when ModelStates also exist.
 	CredentialRetryAfter time.Time `json:"credential_retry_after,omitempty"`

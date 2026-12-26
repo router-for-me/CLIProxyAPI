@@ -726,6 +726,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthErr error
 
 	allClaude := true
+	var evidence poolQuotaEvidence
 	var earliestClaudeTime time.Time
 	var earliestClaudeID string
 	var earliestClaudeSignals map[string]string
@@ -749,6 +750,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			earliest = localEarliest
 		}
 		if localTotal > 0 {
+			shard.recordQuotaEvidenceLocked(&evidence, model, now, predicate)
 			localClaude, localClaudeEarliest, localClaudeID, localSignals := shard.claudeCooldownSummaryLocked(providerKey, model, now, predicate)
 			if !localClaude {
 				allClaude = false
@@ -787,16 +789,12 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	if total == 0 {
 		return WithCause(&Error{Code: "auth_not_found", Message: "no auth available"}, lastCandidateErr)
 	}
-	if cooldownCount == total && !earliest.IsZero() {
-		resetIn := earliest.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
+	if evidence.isCooldown(total, cooldownCount) && !earliest.IsZero() {
 		var claudeSignals map[string]string
 		if allClaude {
 			claudeSignals = earliestClaudeSignals
 		}
-		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
+		return newPoolCooldownError(model, "", earliest, now, lastCandidateErr, allClaude, claudeSignals, evidence.exhausted == total)
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1610,17 +1608,16 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 	if total == 0 {
 		return WithCause(&Error{Code: "auth_not_found", Message: "no auth available"}, lastCandidateErr)
 	}
-	if cooldownCount == total && !earliest.IsZero() {
+	var evidence poolQuotaEvidence
+	m.recordQuotaEvidenceLocked(&evidence, model, now, predicate)
+	if evidence.isCooldown(total, cooldownCount) && !earliest.IsZero() {
 		providerForError := provider
 		if providerForError == "mixed" {
 			providerForError = ""
 		}
-		resetIn := earliest.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
+
 		claudeCooldown, _, _, claudeSignals := m.claudeCooldownSummaryLocked(provider, model, now, predicate)
-		return newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+		return newPoolCooldownError(model, providerForError, earliest, now, lastCandidateErr, claudeCooldown, claudeSignals, evidence.exhausted == total)
 	}
 	if unauthorizedCount == total {
 		terminalCause := authErr
@@ -1761,6 +1758,22 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 	}
 	return total, cooldownCount, unauthorizedCount, earliest
+}
+
+func (m *modelScheduler) recordQuotaEvidenceLocked(evidence *poolQuotaEvidence, model string, now time.Time, predicate func(*scheduledAuth) bool) {
+	for _, entry := range m.entries {
+		if entry == nil || entry.auth == nil || (predicate != nil && !predicate(entry)) {
+			continue
+		}
+		if entry.state != scheduledStateCooldown && entry.state != scheduledStateBlocked {
+			continue
+		}
+		checkModel := model
+		if existingModelState(entry.auth, checkModel) == nil && m.modelKey != "" {
+			checkModel = m.modelKey
+		}
+		evidence.record(entry.auth, checkModel, now, entry.state == scheduledStateCooldown, entry.nextRetryAt)
+	}
 }
 
 func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model string, now time.Time, predicate func(*scheduledAuth) bool) (bool, time.Time, string, map[string]string) {

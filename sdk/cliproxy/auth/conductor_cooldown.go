@@ -490,6 +490,7 @@ func RescopeDevinCredentialQuotaForModelCooling(auth *Auth, now time.Time) bool 
 	}
 	independentForce := effectiveAuthForceUntil(existing)
 	auth.credQuotaForceUntil = time.Time{}
+	auth.credQuotaForceExplicit = false
 	auth.forceCooldownSeeded = true
 	if independentForce.After(now) {
 		auth.forceCooldownUntil = independentForce
@@ -794,6 +795,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if quota.Exceeded && quota.NextRecoverAt.IsZero() {
 		quota.NextRecoverAt = record.NextRetryAfter
 	}
+	if !record.ExplicitExhaustionEvaluated && quota.Exceeded && !quota.ExplicitExhaustion {
+		quota.ExplicitExhaustion = legacyExplicitQuotaExhaustion(auth, record, quota, now)
+	}
 	quota.cooldownEvaluated = quota.Exceeded
 	if executorKeyFromAuth(auth) == "claude" || strings.EqualFold(strings.TrimSpace(record.Provider), "claude") {
 		quota.cooldownSignals = sanitizePersistedClaudeCooldownSignals(record.CooldownSignals)
@@ -879,6 +883,14 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			if prevCredQuota && (!recCredQuota || prevQuota.NextRecoverAt.After(quota.NextRecoverAt) || len(mergedQuota.cooldownSignals) == 0) {
 				mergedQuota.cooldownSignals = prevQuota.cooldownSignals
 			}
+			switch {
+			case prevCredQuota && (!recCredQuota || prevQuota.NextRecoverAt.After(quota.NextRecoverAt)):
+				mergedQuota.ExplicitExhaustion = prevQuota.ExplicitExhaustion
+			case recCredQuota && (!prevCredQuota || quota.NextRecoverAt.After(prevQuota.NextRecoverAt)):
+				mergedQuota.ExplicitExhaustion = quota.ExplicitExhaustion
+			default:
+				mergedQuota.ExplicitExhaustion = prevQuota.ExplicitExhaustion || quota.ExplicitExhaustion
+			}
 		} else if prevQuota.Exceeded && prevQuota.NextRecoverAt.After(now) {
 			mergedQuota.Exceeded = true
 			if prevQuota.NextRecoverAt.After(mergedQuota.NextRecoverAt) {
@@ -895,6 +907,14 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			if prevQuota.NextRecoverAt.After(quota.NextRecoverAt) || len(mergedQuota.cooldownSignals) == 0 {
 				mergedQuota.cooldownSignals = prevQuota.cooldownSignals
 			}
+			switch {
+			case !quota.Exceeded || prevQuota.NextRecoverAt.After(quota.NextRecoverAt):
+				mergedQuota.ExplicitExhaustion = prevQuota.ExplicitExhaustion
+			case quota.NextRecoverAt.After(prevQuota.NextRecoverAt):
+				mergedQuota.ExplicitExhaustion = quota.ExplicitExhaustion
+			default:
+				mergedQuota.ExplicitExhaustion = prevQuota.ExplicitExhaustion || quota.ExplicitExhaustion
+			}
 		}
 		if mergedQuota.Exceeded && !mergedQuota.NextRecoverAt.IsZero() && !mergedQuota.NextRecoverAt.After(now) {
 			mergedQuota = QuotaState{}
@@ -902,14 +922,32 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		applyCooldownFields(&auth.Quota, mergedQuota)
 		auth.Quota = mergeQuotaObservation(auth.Quota, prevQuota)
 		auth.Quota = mergeQuotaObservation(auth.Quota, quota)
-		if credForce.After(now) && credForce.After(auth.credQuotaForceUntil) {
-			auth.credQuotaForceUntil = credForce
+		if credForce.After(now) {
+			recCredForceExplicit := record.CredQuotaForceExplicit
+			if !record.ExplicitExhaustionEvaluated && quota.Exceeded && credForce.Equal(quota.NextRecoverAt) {
+				recCredForceExplicit = quota.ExplicitExhaustion
+			}
+			if credForce.After(auth.credQuotaForceUntil) {
+				auth.credQuotaForceUntil = credForce
+				auth.credQuotaForceExplicit = recCredForceExplicit
+			} else if credForce.Equal(auth.credQuotaForceUntil) {
+				auth.credQuotaForceExplicit = auth.credQuotaForceExplicit || recCredForceExplicit
+			}
 		}
 		if authForce.After(now) && authForce.After(auth.forceCooldownUntil) {
 			auth.forceCooldownUntil = authForce
 		}
-		if record.QuotaForceCooldownUntil.After(now) && record.QuotaForceCooldownUntil.After(auth.quotaForceCooldownUntil) {
-			auth.quotaForceCooldownUntil = record.QuotaForceCooldownUntil
+		if record.QuotaForceCooldownUntil.After(now) {
+			recQuotaForceExplicit := record.QuotaForceExplicit
+			if !record.ExplicitExhaustionEvaluated && quota.Exceeded && record.QuotaForceCooldownUntil.Equal(quota.NextRecoverAt) {
+				recQuotaForceExplicit = quota.ExplicitExhaustion
+			}
+			if record.QuotaForceCooldownUntil.After(auth.quotaForceCooldownUntil) {
+				auth.quotaForceCooldownUntil = record.QuotaForceCooldownUntil
+				auth.quotaForceExplicit = recQuotaForceExplicit
+			} else if record.QuotaForceCooldownUntil.Equal(auth.quotaForceCooldownUntil) {
+				auth.quotaForceExplicit = auth.quotaForceExplicit || recQuotaForceExplicit
+			}
 		}
 		recordCredRetry := record.CredentialRetryAfter
 		if skipRefreshClearableAuthLayer {
@@ -1065,6 +1103,10 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			strippedRefreshClearableShadow = true
 		} else {
 			restoredShadow = record.IndependentState.cloneShallow()
+			if !record.ExplicitExhaustionEvaluated && restoredShadow.Quota.Exceeded && !restoredShadow.Quota.ExplicitExhaustion {
+				restoredShadow.Quota.ExplicitExhaustion = legacyIndependentExplicitQuotaExhaustion(record, restoredShadow, now)
+			}
+			restoredShadow.Quota.cooldownEvaluated = restoredShadow.Quota.Exceeded
 			if skipRefreshClearableAuthLayer && isRefreshClearableCredentialError(restoredShadow.LastError) {
 				// IndependentState carries a surviving quota, force, or non-401
 				// non-quota layer alongside a refresh-cleared 401; strip the 401
@@ -1185,8 +1227,17 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			}
 		}
 	}
-	if isWrappedRecord && outerForceUntil.After(now) && outerForceUntil.After(auth.credQuotaForceUntil) {
-		auth.credQuotaForceUntil = outerForceUntil
+	if isWrappedRecord && outerForceUntil.After(now) {
+		recCredForceExplicit := record.CredQuotaForceExplicit
+		if !record.ExplicitExhaustionEvaluated && quota.Exceeded && outerForceUntil.Equal(quota.NextRecoverAt) {
+			recCredForceExplicit = quota.ExplicitExhaustion
+		}
+		if outerForceUntil.After(auth.credQuotaForceUntil) {
+			auth.credQuotaForceUntil = outerForceUntil
+			auth.credQuotaForceExplicit = recCredForceExplicit
+		} else if outerForceUntil.Equal(auth.credQuotaForceUntil) {
+			auth.credQuotaForceExplicit = auth.credQuotaForceExplicit || recCredForceExplicit
+		}
 	}
 	var state *ModelState
 	if projected {
@@ -1220,6 +1271,10 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if executedAt.IsZero() && record.AccountEventAt.IsZero() {
 		executedAt = updatedAt
 	}
+	recordQuotaForceExplicit := record.QuotaForceExplicit
+	if !record.ExplicitExhaustionEvaluated && !isWrappedRecord && quota.Exceeded && recordQuotaForceUntil.After(now) && recordQuotaForceUntil.Equal(quota.NextRecoverAt) {
+		recordQuotaForceExplicit = quota.ExplicitExhaustion
+	}
 	mergeModelState(state, &ModelState{
 		Unavailable:                     true,
 		Status:                          StatusError,
@@ -1234,6 +1289,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		NonQuota:                        record.NonQuota.clone(),
 		forceCooldownUntil:              recordModelForceUntil,
 		quotaForceCooldownUntil:         recordQuotaForceUntil,
+		quotaForceExplicit:              recordQuotaForceExplicit,
 		nonQuotaCooldownUntil:           recordNonQuotaUntil,
 		nonCapacityCooldownUntil:        recordNonCapacityUntil,
 		nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
@@ -1265,6 +1321,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 				NonQuota:                        record.NonQuota.clone(),
 				forceCooldownUntil:              recordModelForceUntil,
 				quotaForceCooldownUntil:         recordQuotaForceUntil,
+				quotaForceExplicit:              recordQuotaForceExplicit,
 				nonQuotaCooldownUntil:           recordNonQuotaUntil,
 				nonCapacityCooldownUntil:        recordNonCapacityUntil,
 				nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
@@ -1280,11 +1337,12 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		}
 		state.credentialQuotaPropagated = true
 		applyCooldownFields(&state.Quota, QuotaState{
-			Exceeded:        true,
-			Reason:          "credential_quota",
-			NextRecoverAt:   auth.Quota.NextRecoverAt,
-			BackoffLevel:    auth.Quota.BackoffLevel,
-			cooldownSignals: auth.Quota.cooldownSignals,
+			Exceeded:           true,
+			Reason:             "credential_quota",
+			NextRecoverAt:      auth.Quota.NextRecoverAt,
+			BackoffLevel:       auth.Quota.BackoffLevel,
+			ExplicitExhaustion: auth.Quota.ExplicitExhaustion,
+			cooldownSignals:    auth.Quota.cooldownSignals,
 		})
 		if state.NextRetryAfter.Before(auth.Quota.NextRecoverAt) {
 			state.NextRetryAfter = auth.Quota.NextRecoverAt
@@ -1301,8 +1359,17 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			if indepForceUntil.After(restoredShadow.forceCooldownUntil) {
 				restoredShadow.forceCooldownUntil = indepForceUntil
 			}
-			if record.IndependentQuotaForceCooldownUntil.After(now) && record.IndependentQuotaForceCooldownUntil.After(restoredShadow.quotaForceCooldownUntil) {
-				restoredShadow.quotaForceCooldownUntil = record.IndependentQuotaForceCooldownUntil
+			if record.IndependentQuotaForceCooldownUntil.After(now) {
+				indepForceExplicit := record.IndependentQuotaForceExplicit
+				if !record.ExplicitExhaustionEvaluated && restoredShadow.Quota.Exceeded && record.IndependentQuotaForceCooldownUntil.Equal(restoredShadow.Quota.NextRecoverAt) {
+					indepForceExplicit = restoredShadow.Quota.ExplicitExhaustion
+				}
+				if record.IndependentQuotaForceCooldownUntil.After(restoredShadow.quotaForceCooldownUntil) {
+					restoredShadow.quotaForceCooldownUntil = record.IndependentQuotaForceCooldownUntil
+					restoredShadow.quotaForceExplicit = indepForceExplicit
+				} else if record.IndependentQuotaForceCooldownUntil.Equal(restoredShadow.quotaForceCooldownUntil) {
+					restoredShadow.quotaForceExplicit = restoredShadow.quotaForceExplicit || indepForceExplicit
+				}
 			}
 			if indepNonAuthNonQuotaUntil.After(now) && indepNonAuthNonQuotaUntil.After(restoredShadow.nonAuthNonQuotaCooldownUntil) {
 				restoredShadow.nonAuthNonQuotaCooldownUntil = indepNonAuthNonQuotaUntil
@@ -1489,6 +1556,7 @@ func seedModelForceCooldownDeadline(state *ModelState) {
 		state.forceCooldownUntil = state.NextRetryAfter
 		if isQuotaCooldownResultError(state.LastError) {
 			state.quotaForceCooldownUntil = state.NextRetryAfter
+			state.quotaForceExplicit = quotaExplicitlyExhausted(state.Quota, state.LastError)
 		}
 	}
 }
@@ -1511,8 +1579,13 @@ func seedInitialForceCooldownDeadlines(auth *Auth) {
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && !auth.Quota.NextRecoverAt.IsZero() {
 		auth.credQuotaForceUntil = auth.Quota.NextRecoverAt
+		auth.credQuotaForceExplicit = quotaExplicitlyExhausted(auth.Quota, auth.LastError)
 	} else if len(auth.ModelStates) == 0 && !auth.NextRetryAfter.IsZero() {
 		auth.forceCooldownUntil = auth.NextRetryAfter
+		if isQuotaCooldownResultError(auth.LastError) {
+			auth.quotaForceCooldownUntil = auth.NextRetryAfter
+			auth.quotaForceExplicit = quotaExplicitlyExhausted(auth.Quota, auth.LastError)
+		}
 	}
 }
 
@@ -1530,7 +1603,16 @@ func clampStateToForceDeadline(state *ModelState, now time.Time) (kept bool, mut
 	}
 	if state.Quota.Exceeded && state.Quota.NextRecoverAt.After(state.forceCooldownUntil) {
 		state.Quota.NextRecoverAt = state.forceCooldownUntil
+		wantExplicit := state.quotaForceCooldownUntil.After(now) && !state.forceCooldownUntil.After(state.quotaForceCooldownUntil) && state.quotaForceExplicit
+		if state.Quota.ExplicitExhaustion != wantExplicit {
+			state.Quota.ExplicitExhaustion = wantExplicit
+		}
 		mutated = true
+	} else if state.Quota.Exceeded && state.quotaForceCooldownUntil.After(now) && state.Quota.NextRecoverAt.Equal(state.forceCooldownUntil) && !state.forceCooldownUntil.After(state.quotaForceCooldownUntil) {
+		if state.Quota.ExplicitExhaustion != state.quotaForceExplicit {
+			state.Quota.ExplicitExhaustion = state.quotaForceExplicit
+			mutated = true
+		}
 	}
 	return true, mutated
 }
@@ -1561,12 +1643,15 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	if len(auth.ModelStates) == 0 {
 		if keepCredQuotaForce || keepAuthLevelForce {
 			changed := false
-			if !keepCredQuotaForce && !auth.credQuotaForceUntil.IsZero() {
+			if !keepCredQuotaForce && (!auth.credQuotaForceUntil.IsZero() || auth.credQuotaForceExplicit) {
 				auth.credQuotaForceUntil = time.Time{}
+				auth.credQuotaForceExplicit = false
 				changed = true
 			}
-			if !keepAuthLevelForce && !auth.forceCooldownUntil.IsZero() {
+			if !keepAuthLevelForce && (!auth.forceCooldownUntil.IsZero() || !auth.quotaForceCooldownUntil.IsZero() || auth.quotaForceExplicit) {
 				auth.forceCooldownUntil = time.Time{}
+				auth.quotaForceCooldownUntil = time.Time{}
+				auth.quotaForceExplicit = false
 				changed = true
 			}
 			if !auth.credentialRetryAfter.IsZero() || !auth.authCredentialRebindUntil.IsZero() || !auth.nonAuthCredentialRetryAfter.IsZero() || !auth.nonAuthCredentialRebindUntil.IsZero() {
@@ -1582,12 +1667,23 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 					auth.Quota.NextRecoverAt = auth.credQuotaForceUntil
 					changed = true
 				}
+				if auth.Quota.ExplicitExhaustion != auth.credQuotaForceExplicit {
+					auth.Quota.ExplicitExhaustion = auth.credQuotaForceExplicit
+					changed = true
+				}
 			} else if auth.Quota.Reason == "credential_quota" {
 				applyCooldownFields(&auth.Quota, QuotaState{})
 				changed = true
-			} else if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(combinedAuthForceUntil) {
-				auth.Quota.NextRecoverAt = combinedAuthForceUntil
-				changed = true
+			} else if auth.Quota.Exceeded && !auth.Quota.NextRecoverAt.Before(combinedAuthForceUntil) {
+				wantExplicit := auth.quotaForceCooldownUntil.After(now) && !combinedAuthForceUntil.After(auth.quotaForceCooldownUntil) && auth.quotaForceExplicit
+				if auth.Quota.NextRecoverAt.After(combinedAuthForceUntil) {
+					auth.Quota.NextRecoverAt = combinedAuthForceUntil
+					changed = true
+				}
+				if auth.Quota.ExplicitExhaustion != wantExplicit {
+					auth.Quota.ExplicitExhaustion = wantExplicit
+					changed = true
+				}
 			}
 			if !auth.NextRetryAfter.Equal(combinedAuthForceUntil) {
 				auth.NextRetryAfter = combinedAuthForceUntil
@@ -1604,11 +1700,17 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 
 	savedAuthNextRetry := combinedAuthForceUntil
 	savedAuthQuota := cooldownFieldsOf(auth.Quota)
-	if !keepCredQuotaForce {
+	if keepCredQuotaForce {
+		savedAuthQuota.NextRecoverAt = auth.credQuotaForceUntil
+		savedAuthQuota.ExplicitExhaustion = auth.credQuotaForceExplicit
+	} else {
 		if savedAuthQuota.Reason == "credential_quota" {
 			savedAuthQuota = QuotaState{}
-		} else if keepAuthLevelForce && savedAuthQuota.Exceeded && savedAuthQuota.NextRecoverAt.After(auth.forceCooldownUntil) {
-			savedAuthQuota.NextRecoverAt = auth.forceCooldownUntil
+		} else if keepAuthLevelForce && savedAuthQuota.Exceeded && !savedAuthQuota.NextRecoverAt.Before(auth.forceCooldownUntil) {
+			if savedAuthQuota.NextRecoverAt.After(auth.forceCooldownUntil) {
+				savedAuthQuota.NextRecoverAt = auth.forceCooldownUntil
+			}
+			savedAuthQuota.ExplicitExhaustion = auth.quotaForceCooldownUntil.After(now) && !auth.forceCooldownUntil.After(auth.quotaForceCooldownUntil) && auth.quotaForceExplicit
 		}
 	}
 
@@ -1616,6 +1718,10 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	if keepCredQuotaForce {
 		if !auth.Quota.NextRecoverAt.Equal(auth.credQuotaForceUntil) {
 			auth.Quota.NextRecoverAt = auth.credQuotaForceUntil
+			changed = true
+		}
+		if auth.Quota.ExplicitExhaustion != auth.credQuotaForceExplicit {
+			auth.Quota.ExplicitExhaustion = auth.credQuotaForceExplicit
 			changed = true
 		}
 		if !auth.NextRetryAfter.Equal(combinedAuthForceUntil) {
@@ -1655,6 +1761,11 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 					state.UpdatedAt = now
 					changed = true
 				}
+				if state.Quota.ExplicitExhaustion != auth.credQuotaForceExplicit {
+					state.Quota.ExplicitExhaustion = auth.credQuotaForceExplicit
+					state.UpdatedAt = now
+					changed = true
+				}
 				if state.NextRetryAfter.After(effectiveOuter) {
 					state.NextRetryAfter = effectiveOuter
 					state.UpdatedAt = now
@@ -1690,6 +1801,7 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 			state.cooldownRecordedSeq = 0
 			state.forceCooldownUntil = time.Time{}
 			state.quotaForceCooldownUntil = time.Time{}
+			state.quotaForceExplicit = false
 			state.nonQuotaCooldownUntil = time.Time{}
 			state.nonCapacityCooldownUntil = time.Time{}
 			state.nonAuthNonQuotaCooldownUntil = time.Time{}
@@ -1703,10 +1815,12 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 
 	if !keepCredQuotaForce {
 		auth.credQuotaForceUntil = time.Time{}
+		auth.credQuotaForceExplicit = false
 	}
 	if !keepAuthLevelForce {
 		auth.forceCooldownUntil = time.Time{}
 		auth.quotaForceCooldownUntil = time.Time{}
+		auth.quotaForceExplicit = false
 	}
 	if !auth.credentialRetryAfter.IsZero() || !auth.authCredentialRebindUntil.IsZero() || !auth.nonAuthCredentialRetryAfter.IsZero() || !auth.nonAuthCredentialRebindUntil.IsZero() {
 		auth.credentialRetryAfter = time.Time{}
@@ -1762,7 +1876,9 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	changed := false
 	auth.forceCooldownUntil = time.Time{}
 	auth.quotaForceCooldownUntil = time.Time{}
+	auth.quotaForceExplicit = false
 	auth.credQuotaForceUntil = time.Time{}
+	auth.credQuotaForceExplicit = false
 	auth.credentialRetryAfter = time.Time{}
 	auth.authCredentialRebindUntil = time.Time{}
 	auth.nonAuthCredentialRetryAfter = time.Time{}
@@ -1790,6 +1906,7 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 		}
 		state.forceCooldownUntil = time.Time{}
 		state.quotaForceCooldownUntil = time.Time{}
+		state.quotaForceExplicit = false
 		state.nonQuotaCooldownUntil = time.Time{}
 		state.nonCapacityCooldownUntil = time.Time{}
 		state.nonAuthNonQuotaCooldownUntil = time.Time{}
@@ -2044,6 +2161,10 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		return false
 	}
 	if a.ForceCooldownEvaluated != b.ForceCooldownEvaluated ||
+		a.ExplicitExhaustionEvaluated != b.ExplicitExhaustionEvaluated ||
+		a.QuotaForceExplicit != b.QuotaForceExplicit ||
+		a.CredQuotaForceExplicit != b.CredQuotaForceExplicit ||
+		a.IndependentQuotaForceExplicit != b.IndependentQuotaForceExplicit ||
 		!a.ForceCooldownUntil.Equal(b.ForceCooldownUntil) ||
 		!a.CredQuotaForceCooldownUntil.Equal(b.CredQuotaForceCooldownUntil) ||
 		!a.IndependentForceCooldownUntil.Equal(b.IndependentForceCooldownUntil) ||
@@ -2078,6 +2199,7 @@ func cooldownQuotaEqual(a, b QuotaState) bool {
 	return a.Exceeded == b.Exceeded &&
 		a.Reason == b.Reason &&
 		a.BackoffLevel == b.BackoffLevel &&
+		a.ExplicitExhaustion == b.ExplicitExhaustion &&
 		a.NextRecoverAt.Equal(b.NextRecoverAt)
 }
 
@@ -2164,6 +2286,9 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		QuotaForceCooldownUntil:         authQuotaForceUntil,
 		CredQuotaForceCooldownUntil:     credQuotaForceUntil,
 		ForceCooldownEvaluated:          true,
+		ExplicitExhaustionEvaluated:     true,
+		QuotaForceExplicit:              !authQuotaForceUntil.IsZero() && auth.quotaForceExplicit,
+		CredQuotaForceExplicit:          !credQuotaForceUntil.IsZero() && auth.credQuotaForceExplicit,
 		CredentialRetryAfter:            credentialRetryAfter,
 		AuthCredentialRebindUntil:       authCredentialRebindUntil,
 		NonAuthCredentialRetryAfter:     nonAuthCredentialRetryAfter,
@@ -2234,6 +2359,9 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		ForceCooldownUntil:              outerForceUntil,
 		QuotaForceCooldownUntil:         modelQuotaForceUntil,
 		ForceCooldownEvaluated:          true,
+		ExplicitExhaustionEvaluated:     true,
+		QuotaForceExplicit:              !modelQuotaForceUntil.IsZero() && state.quotaForceExplicit,
+		CredQuotaForceExplicit:          liveCredentialWrap && !outerForceUntil.IsZero() && auth.credQuotaForceExplicit,
 		NonQuotaCooldownUntil:           modelNonQuotaUntil,
 		NonCapacityCooldownUntil:        modelNonCapacityUntil,
 		NonAuthNonQuotaCooldownUntil:    modelNonAuthNonQuotaUntil,
@@ -2246,6 +2374,7 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		}
 		if state.credentialQuotaShadow.quotaForceCooldownUntil.After(now) {
 			record.IndependentQuotaForceCooldownUntil = state.credentialQuotaShadow.quotaForceCooldownUntil
+			record.IndependentQuotaForceExplicit = state.credentialQuotaShadow.quotaForceExplicit
 		}
 		if state.credentialQuotaShadow.nonQuotaCooldownUntil.After(now) {
 			record.IndependentNonQuotaCooldownUntil = state.credentialQuotaShadow.nonQuotaCooldownUntil
@@ -3044,6 +3173,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
 				var ownModelForceDeadline time.Time
 				var ownModelNonQuotaDeadline time.Time
+				var preservedChallenge QuotaState
 				isForceResult := isForceCooldownError(result.Error)
 				appliedCredQuotaWrap := false
 				if result.Error != nil {
@@ -3075,12 +3205,17 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					if auth.LastError != nil && !wasTerminalUnauthorized {
 						auth.StatusMessage = "cloudflare challenge"
 					}
-					applyCooldownFields(&state.Quota, QuotaState{
+					challengeQuota := QuotaState{
 						Exceeded:      true,
 						Reason:        "cloudflare challenge",
 						NextRecoverAt: next,
 						BackoffLevel:  backoffLevel,
-					})
+					}
+					if prevModelQuota.Exceeded && prevModelQuota.Reason != "cloudflare challenge" && prevModelQuota.NextRecoverAt.After(now) && prevModelQuota.NextRecoverAt.After(next) {
+						preservedChallenge = challengeQuota
+					} else {
+						applyCooldownFields(&state.Quota, challengeQuota)
+					}
 				} else if isInvalidGrantResultError(result.Error) || isCreditBalanceTooLowResultError(result.Error) {
 					if disableCooling {
 						state.NextRetryAfter = time.Time{}
@@ -3137,7 +3272,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					case 429:
 						prevStateQuotaActive := state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now)
 						prevStateRecoverAt := state.Quota.NextRecoverAt
+						prevStateExplicit := state.Quota.ExplicitExhaustion
 						prevStateCooldownSignals := maps.Clone(state.Quota.cooldownSignals)
+						errExplicit := explicitQuotaExhaustion(result.Error)
 						var next time.Time
 						var credentialNext time.Time
 						keptPriorStateQuota := false
@@ -3192,23 +3329,31 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							}
 						}
 						var cooldownSignals map[string]string
+						var stateExplicit bool
 						if !disableCooling {
 							if keptPriorStateQuota {
 								cooldownSignals = prevStateCooldownSignals
+								stateExplicit = prevStateExplicit
 							} else {
 								cooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
 								if len(cooldownSignals) == 0 && prevStateQuotaActive && prevStateRecoverAt.Equal(next) {
 									cooldownSignals = prevStateCooldownSignals
 								}
+								if prevStateQuotaActive && prevStateRecoverAt.Equal(next) {
+									stateExplicit = prevStateExplicit || errExplicit
+								} else {
+									stateExplicit = errExplicit
+								}
 							}
 						}
 						state.NextRetryAfter = next
 						applyCooldownFields(&state.Quota, QuotaState{
-							Exceeded:        true,
-							Reason:          "quota",
-							NextRecoverAt:   next,
-							BackoffLevel:    backoffLevel,
-							cooldownSignals: cooldownSignals,
+							Exceeded:           true,
+							Reason:             "quota",
+							NextRecoverAt:      next,
+							BackoffLevel:       backoffLevel,
+							ExplicitExhaustion: stateExplicit,
+							cooldownSignals:    cooldownSignals,
 						})
 						// Non-credential own failures re-derive their independent layer
 						// below, so a stale shadow is dropped. A credential-scoped
@@ -3254,17 +3399,25 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							appliedCredQuotaWrap = true
 							prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 							prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
+							prevAuthCredExplicit := auth.Quota.ExplicitExhaustion
 							prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
 							var credCooldownSignals map[string]string
+							var credExplicit bool
 							if prevAuthCredActive && (prevAuthCredRecoverAt.After(credentialNext) || result.RetryAfter == nil) {
 								credCooldownSignals = prevAuthCredSignals
+								credExplicit = prevAuthCredExplicit
 							} else {
 								credCooldownSignals = rejectedClaudeSignalsForCooldown(result.Provider, responseHeaders)
 								if len(credCooldownSignals) == 0 && prevAuthCredActive && prevAuthCredRecoverAt.Equal(credentialNext) {
 									credCooldownSignals = prevAuthCredSignals
 								}
+								if prevAuthCredActive && prevAuthCredRecoverAt.Equal(credentialNext) {
+									credExplicit = prevAuthCredExplicit || errExplicit
+								} else {
+									credExplicit = errExplicit
+								}
 							}
-							propagateCredentialQuotaToModelStatesLocked(auth, state, credentialNext, backoffLevel, credCooldownSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
+							propagateCredentialQuotaToModelStatesLocked(auth, state, credentialNext, backoffLevel, credCooldownSignals, credExplicit, prevAuthCredActive, prevAuthCredRecoverAt, now)
 							if !wasTerminalUnauthorized {
 								auth.Unavailable = true
 								authNext := credentialNext
@@ -3275,18 +3428,27 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								auth.Quota.Reason = "credential_quota"
 								auth.Quota.NextRecoverAt = authNext
 								auth.Quota.BackoffLevel = backoffLevel
+								auth.Quota.ExplicitExhaustion = credExplicit
 								auth.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
 								auth.Quota.cooldownEvaluated = true
 								auth.NextRetryAfter = authNext
 								if authNext.After(state.Quota.NextRecoverAt) || (prevAuthCredActive && result.RetryAfter == nil) {
 									state.Quota.NextRecoverAt = authNext
+									state.Quota.ExplicitExhaustion = credExplicit
 									state.Quota.cooldownSignals = maps.Clone(credCooldownSignals)
 									if state.NextRetryAfter.Before(authNext) {
 										state.NextRetryAfter = authNext
 									}
+								} else if authNext.Equal(state.Quota.NextRecoverAt) {
+									state.Quota.ExplicitExhaustion = state.Quota.ExplicitExhaustion || credExplicit
 								}
-								if isForceResult && ownModelForceDeadline.After(auth.credQuotaForceUntil) {
-									auth.credQuotaForceUntil = ownModelForceDeadline
+								if isForceResult {
+									if ownModelForceDeadline.After(auth.credQuotaForceUntil) {
+										auth.credQuotaForceUntil = ownModelForceDeadline
+										auth.credQuotaForceExplicit = errExplicit
+									} else if ownModelForceDeadline.Equal(auth.credQuotaForceUntil) && auth.credQuotaForceUntil.After(now) {
+										auth.credQuotaForceExplicit = auth.credQuotaForceExplicit || errExplicit
+									}
 								}
 								auth.forceCooldownSeeded = true
 								// The reporting model is now part of the wrap too: mark it
@@ -3323,6 +3485,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				isNonAuthNonQuota := !isRefreshClearableCredentialError(result.Error)
 				if !result.CredentialScope && ownModelNonQuotaDeadline.After(now) {
 					state.recordNonQuotaFailure(now, isForceResult, ownModelNonQuotaDeadline)
+					if preservedChallenge.Reason == "cloudflare challenge" && state.NonQuota != nil {
+						state.NonQuota.Challenge = cooldownFieldsOf(preservedChallenge)
+					}
 				}
 				if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
 					state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
@@ -3381,8 +3546,14 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 							state.forceCooldownUntil = prevModelForceUntil
 						}
 						state.forceCooldownSeeded = true
-						if isForceResult && isQuotaCooldownResultError(result.Error) && ownModelForceDeadline.After(state.quotaForceCooldownUntil) {
-							state.quotaForceCooldownUntil = ownModelForceDeadline
+						if isForceResult && isQuotaCooldownResultError(result.Error) {
+							forceExplicit := explicitQuotaExhaustion(result.Error)
+							if ownModelForceDeadline.After(state.quotaForceCooldownUntil) {
+								state.quotaForceCooldownUntil = ownModelForceDeadline
+								state.quotaForceExplicit = forceExplicit
+							} else if ownModelForceDeadline.Equal(state.quotaForceCooldownUntil) && state.quotaForceCooldownUntil.After(now) {
+								state.quotaForceExplicit = state.quotaForceExplicit || forceExplicit
+							}
 						}
 						if state.forceCooldownUntil.After(now) {
 							if state.NextRetryAfter.Before(state.forceCooldownUntil) {
@@ -3394,6 +3565,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								restored := prevModelQuota
 								if disableCooling && restored.NextRecoverAt.After(state.forceCooldownUntil) {
 									restored.NextRecoverAt = state.forceCooldownUntil
+									restored.ExplicitExhaustion = state.quotaForceCooldownUntil.After(now) && !state.forceCooldownUntil.After(state.quotaForceCooldownUntil) && state.quotaForceExplicit
 								}
 								restored.cooldownSignals = prevModelQuotaSignals
 								applyCooldownFields(&state.Quota, restored)
@@ -3440,11 +3612,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					if !(outer.Quota.Exceeded && outer.Quota.Reason == "credential_quota") {
 						applyCooldownFields(&outer.Quota, QuotaState{
-							Exceeded:        true,
-							Reason:          "credential_quota",
-							NextRecoverAt:   auth.Quota.NextRecoverAt,
-							BackoffLevel:    auth.Quota.BackoffLevel,
-							cooldownSignals: auth.Quota.cooldownSignals,
+							Exceeded:           true,
+							Reason:             "credential_quota",
+							NextRecoverAt:      auth.Quota.NextRecoverAt,
+							BackoffLevel:       auth.Quota.BackoffLevel,
+							ExplicitExhaustion: auth.Quota.ExplicitExhaustion,
+							cooldownSignals:    auth.Quota.cooldownSignals,
 						})
 					}
 					*outerState = *outer
@@ -3514,6 +3687,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				promoteExpiredAuthCooldownWatermarks(auth, now)
 				prevAuthCredActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
 				prevAuthCredRecoverAt := auth.Quota.NextRecoverAt
+				prevAuthCredExplicit := auth.Quota.ExplicitExhaustion
 				prevAuthCredSignals := maps.Clone(auth.Quota.cooldownSignals)
 				isolatedModelAgg := result.CredentialScope && len(auth.ModelStates) > 0 && auth.Quota.Reason != "credential_quota"
 				var savedModelAggQuota QuotaState
@@ -3568,15 +3742,27 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
 						auth.Quota.Reason = "credential_quota"
-						if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
-							auth.credQuotaForceUntil = ownAuthForceDeadline
+						if isForceCooldownError(result.Error) {
+							errExplicit := explicitQuotaExhaustion(result.Error)
+							if ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
+								auth.credQuotaForceUntil = ownAuthForceDeadline
+								auth.credQuotaForceExplicit = errExplicit
+							} else if ownAuthForceDeadline.Equal(auth.credQuotaForceUntil) && auth.credQuotaForceUntil.After(now) {
+								auth.credQuotaForceExplicit = auth.credQuotaForceExplicit || errExplicit
+							}
 							auth.forceCooldownSeeded = true
 						}
 						credSignals := auth.Quota.cooldownSignals
+						credExplicit := auth.Quota.ExplicitExhaustion
 						if prevAuthCredActive && (prevAuthCredRecoverAt.After(auth.Quota.NextRecoverAt) || result.RetryAfter == nil) {
 							credSignals = prevAuthCredSignals
+							credExplicit = prevAuthCredExplicit
+							auth.Quota.ExplicitExhaustion = credExplicit
+						} else if prevAuthCredActive && prevAuthCredRecoverAt.Equal(auth.Quota.NextRecoverAt) {
+							credExplicit = prevAuthCredExplicit || credExplicit
+							auth.Quota.ExplicitExhaustion = credExplicit
 						}
-						propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
+						propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, credExplicit, prevAuthCredActive, prevAuthCredRecoverAt, now)
 						for _, otherState := range auth.ModelStates {
 							if otherState != nil {
 								otherState.cooldownRecordedSeq = cooldownSeq
@@ -3997,12 +4183,17 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	merged.Quota = mergeQuotaObservation(merged.Quota, preferred.Quota)
 	if source.Quota.NextRecoverAt.After(target.Quota.NextRecoverAt) {
 		merged.Quota.cooldownSignals = maps.Clone(source.Quota.cooldownSignals)
+		merged.Quota.ExplicitExhaustion = source.Quota.ExplicitExhaustion
 	} else if target.Quota.NextRecoverAt.After(source.Quota.NextRecoverAt) {
 		merged.Quota.cooldownSignals = maps.Clone(target.Quota.cooldownSignals)
-	} else if len(preferred.Quota.cooldownSignals) > 0 {
-		merged.Quota.cooldownSignals = maps.Clone(preferred.Quota.cooldownSignals)
-	} else if len(fallback.Quota.cooldownSignals) > 0 {
-		merged.Quota.cooldownSignals = maps.Clone(fallback.Quota.cooldownSignals)
+		merged.Quota.ExplicitExhaustion = target.Quota.ExplicitExhaustion
+	} else {
+		if len(preferred.Quota.cooldownSignals) > 0 {
+			merged.Quota.cooldownSignals = maps.Clone(preferred.Quota.cooldownSignals)
+		} else if len(fallback.Quota.cooldownSignals) > 0 {
+			merged.Quota.cooldownSignals = maps.Clone(fallback.Quota.cooldownSignals)
+		}
+		merged.Quota.ExplicitExhaustion = target.Quota.ExplicitExhaustion || source.Quota.ExplicitExhaustion
 	}
 	if source.NextRetryAfter.After(merged.NextRetryAfter) {
 		merged.NextRetryAfter = source.NextRetryAfter
@@ -4031,8 +4222,12 @@ func mergeModelState(target, source *ModelState) *ModelState {
 		merged.forceCooldownUntil = source.forceCooldownUntil
 	}
 	merged.quotaForceCooldownUntil = target.quotaForceCooldownUntil
+	merged.quotaForceExplicit = target.quotaForceExplicit
 	if source.quotaForceCooldownUntil.After(merged.quotaForceCooldownUntil) {
 		merged.quotaForceCooldownUntil = source.quotaForceCooldownUntil
+		merged.quotaForceExplicit = source.quotaForceExplicit
+	} else if source.quotaForceCooldownUntil.Equal(merged.quotaForceCooldownUntil) && !merged.quotaForceCooldownUntil.IsZero() {
+		merged.quotaForceExplicit = merged.quotaForceExplicit || source.quotaForceExplicit
 	}
 	merged.nonQuotaCooldownUntil = target.nonQuotaCooldownUntil
 	if source.nonQuotaCooldownUntil.After(merged.nonQuotaCooldownUntil) {
@@ -4328,6 +4523,9 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		}
 	}
 	if models.Quota.Exceeded {
+		if !auth.Quota.NextRecoverAt.After(now) {
+			auth.Quota.ExplicitExhaustion = false
+		}
 		auth.Quota.Exceeded = true
 		auth.Quota.Reason = models.Quota.Reason
 		quotaRecover := models.Quota.NextRecoverAt
@@ -4372,7 +4570,7 @@ func hasModelError(auth *Auth, now time.Time) bool {
 	return false
 }
 
-func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState, credentialNext time.Time, backoffLevel int, credCooldownSignals map[string]string, prevAuthCredActive bool, prevAuthCredRecoverAt time.Time, now time.Time) {
+func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState, credentialNext time.Time, backoffLevel int, credCooldownSignals map[string]string, credExplicit bool, prevAuthCredActive bool, prevAuthCredRecoverAt time.Time, now time.Time) {
 	if auth == nil {
 		return
 	}
@@ -4406,12 +4604,16 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 		otherState.Status = StatusError
 		otherQuotaNext := credentialNext
 		otherSignals := credCooldownSignals
+		otherExplicit := credExplicit
 		if prevAuthCredActive && prevAuthCredRecoverAt.After(otherQuotaNext) {
 			otherQuotaNext = prevAuthCredRecoverAt
 		}
 		if otherState.Quota.Exceeded && otherState.Quota.NextRecoverAt.After(otherQuotaNext) {
 			otherQuotaNext = otherState.Quota.NextRecoverAt
 			otherSignals = maps.Clone(otherState.Quota.cooldownSignals)
+			otherExplicit = otherState.Quota.ExplicitExhaustion
+		} else if otherState.Quota.Exceeded && otherState.Quota.NextRecoverAt.Equal(otherQuotaNext) {
+			otherExplicit = otherExplicit || otherState.Quota.ExplicitExhaustion
 		}
 		otherRetryAfter := otherQuotaNext
 		// Propagation only extends a sibling's still-live
@@ -4421,11 +4623,12 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 		}
 		otherState.NextRetryAfter = otherRetryAfter
 		applyCooldownFields(&otherState.Quota, QuotaState{
-			Exceeded:        true,
-			Reason:          "credential_quota",
-			NextRecoverAt:   otherQuotaNext,
-			BackoffLevel:    backoffLevel,
-			cooldownSignals: otherSignals,
+			Exceeded:           true,
+			Reason:             "credential_quota",
+			NextRecoverAt:      otherQuotaNext,
+			BackoffLevel:       backoffLevel,
+			ExplicitExhaustion: otherExplicit,
+			cooldownSignals:    otherSignals,
 		})
 	}
 }
@@ -4461,7 +4664,9 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.cooldownRecordedSeq = 0
 	auth.forceCooldownUntil = time.Time{}
 	auth.quotaForceCooldownUntil = time.Time{}
+	auth.quotaForceExplicit = false
 	auth.credQuotaForceUntil = time.Time{}
+	auth.credQuotaForceExplicit = false
 	auth.credentialRetryAfter = time.Time{}
 	auth.authCredentialRebindUntil = time.Time{}
 	auth.nonAuthCredentialRetryAfter = time.Time{}
@@ -4598,7 +4803,7 @@ func resultErrorFromError(err error) *Error {
 	if errors.As(err, &sourceErr) && sourceErr != nil {
 		resultErr = cloneError(sourceErr)
 	} else {
-		resultErr = &Error{Message: err.Error()}
+		resultErr = &Error{Message: structuredResponseBodyOrError(err)}
 	}
 	if resultErr.Code == "" {
 		resultErr.Code = errorCodeFromError(err)
@@ -6316,12 +6521,16 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		auth.StatusMessage = "cloudflare challenge"
 		next, backoffLevel := nextCloudflareCooldown(auth.Quota.BackoffLevel, disableCooling, now)
 		ownAuthNonQuotaDeadline = next
-		applyCooldownFields(&auth.Quota, QuotaState{
-			Exceeded:      true,
-			Reason:        "cloudflare challenge",
-			NextRecoverAt: next,
-			BackoffLevel:  backoffLevel,
-		})
+		if prevAuthQuota.Exceeded && prevAuthQuota.Reason != "cloudflare challenge" && prevAuthQuota.NextRecoverAt.After(now) && prevAuthQuota.NextRecoverAt.After(next) {
+			next = prevAuthQuota.NextRecoverAt
+		} else {
+			applyCooldownFields(&auth.Quota, QuotaState{
+				Exceeded:      true,
+				Reason:        "cloudflare challenge",
+				NextRecoverAt: next,
+				BackoffLevel:  backoffLevel,
+			})
+		}
 		auth.NextRetryAfter = next
 	} else if isInvalidGrantResultError(resultErr) {
 		auth.StatusMessage = "invalid_grant"
@@ -6363,10 +6572,14 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 				auth.NextRetryAfter = now.Add(12 * time.Hour)
 			}
 		case 429:
+			prevQuotaActive := prevAuthQuota.Exceeded && prevAuthQuota.NextRecoverAt.After(now)
+			errExplicit := explicitQuotaExhaustion(resultErr)
 			auth.StatusMessage = "quota exhausted"
 			auth.Quota.Exceeded = true
 			auth.Quota.Reason = "quota"
+			auth.Quota.cooldownEvaluated = true
 			var next time.Time
+			var authExplicit bool
 			if !disableCooling {
 				if retryAfter != nil {
 					cooldown := *retryAfter
@@ -6391,10 +6604,16 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 						}
 					}
 				}
-				if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(next) {
-					next = auth.Quota.NextRecoverAt
+				if prevQuotaActive && (prevAuthQuota.NextRecoverAt.After(next) || (retryAfter == nil && prevAuthQuota.NextRecoverAt.Equal(next))) {
+					next = prevAuthQuota.NextRecoverAt
+					authExplicit = prevAuthQuota.ExplicitExhaustion
+				} else if prevQuotaActive && prevAuthQuota.NextRecoverAt.Equal(next) {
+					authExplicit = prevAuthQuota.ExplicitExhaustion || errExplicit
+				} else {
+					authExplicit = errExplicit
 				}
 			}
+			auth.Quota.ExplicitExhaustion = authExplicit
 			auth.Quota.NextRecoverAt = next
 			auth.NextRetryAfter = next
 		default:
@@ -6444,8 +6663,14 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		auth.forceCooldownUntil = prevAuthForceUntil
 	}
 	auth.forceCooldownSeeded = true
-	if isForceAuth && isQuotaCooldownResultError(resultErr) && ownAuthForceDeadline.After(auth.quotaForceCooldownUntil) {
-		auth.quotaForceCooldownUntil = ownAuthForceDeadline
+	if isForceAuth && isQuotaCooldownResultError(resultErr) {
+		forceExplicit := explicitQuotaExhaustion(resultErr)
+		if ownAuthForceDeadline.After(auth.quotaForceCooldownUntil) {
+			auth.quotaForceCooldownUntil = ownAuthForceDeadline
+			auth.quotaForceExplicit = forceExplicit
+		} else if ownAuthForceDeadline.Equal(auth.quotaForceCooldownUntil) && auth.quotaForceCooldownUntil.After(now) {
+			auth.quotaForceExplicit = auth.quotaForceExplicit || forceExplicit
+		}
 	}
 	if prevCredQuotaForceUntil.After(now) {
 		if prevCredQuotaForceUntil.After(auth.credQuotaForceUntil) {
@@ -6455,8 +6680,12 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			restored := prevAuthQuota
 			if disableCooling && restored.NextRecoverAt.After(prevCredQuotaForceUntil) {
 				restored.NextRecoverAt = prevCredQuotaForceUntil
+				restored.ExplicitExhaustion = auth.credQuotaForceExplicit
 			} else if !disableCooling && auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(restored.NextRecoverAt) {
 				restored.NextRecoverAt = auth.Quota.NextRecoverAt
+				restored.ExplicitExhaustion = auth.Quota.ExplicitExhaustion
+			} else if !disableCooling && auth.Quota.Exceeded && auth.Quota.NextRecoverAt.Equal(restored.NextRecoverAt) {
+				restored.ExplicitExhaustion = restored.ExplicitExhaustion || auth.Quota.ExplicitExhaustion
 			}
 			restored.cooldownSignals = prevAuthQuotaSignals
 			applyCooldownFields(&auth.Quota, restored)
@@ -6475,6 +6704,11 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			restored := prevAuthQuota
 			if disableCooling && restored.NextRecoverAt.After(activeAuthForce) {
 				restored.NextRecoverAt = activeAuthForce
+				if restored.Reason == "credential_quota" && auth.credQuotaForceUntil.After(now) && !activeAuthForce.After(auth.credQuotaForceUntil) {
+					restored.ExplicitExhaustion = auth.credQuotaForceExplicit
+				} else {
+					restored.ExplicitExhaustion = auth.quotaForceCooldownUntil.After(now) && !activeAuthForce.After(auth.quotaForceCooldownUntil) && auth.quotaForceExplicit
+				}
 			}
 			restored.cooldownSignals = prevAuthQuotaSignals
 			applyCooldownFields(&auth.Quota, restored)

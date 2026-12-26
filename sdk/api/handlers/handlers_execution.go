@@ -488,11 +488,22 @@ func executionErrorMessage(err error) *interfaces.ErrorMessage {
 	var terminated *coreexecutor.RequestTerminatedError
 	if errors.As(err, &terminated) && terminated != nil {
 		termHeaders := terminated.ResponseHeaders()
+		status := normalizedTerminationStatus(terminated.StatusCode())
+		body := terminated.ResponseBody()
+		if coreauth.SafeResponseHeaders(err).Get("X-Should-Retry") == "false" {
+			if code := clienterror.HTTPStatusFromError(err); code > 0 {
+				status = code
+			}
+			var bodyProvider interface{ ResponseBody() []byte }
+			if errors.As(err, &bodyProvider) && bodyProvider != nil && len(bodyProvider.ResponseBody()) > 0 {
+				body = bodyProvider.ResponseBody()
+			}
+		}
 		return &interfaces.ErrorMessage{
-			StatusCode:     normalizedTerminationStatus(terminated.StatusCode()),
+			StatusCode:     status,
 			Error:          err,
 			DirectResponse: true,
-			Body:           terminated.ResponseBody(),
+			Body:           body,
 			Headers:        termHeaders,
 			Addon:          stripOverlappingHeaders(addon, termHeaders),
 		}
