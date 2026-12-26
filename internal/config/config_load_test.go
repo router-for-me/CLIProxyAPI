@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 const uploadTestPlaintextSecret = "upload-plaintext-secret"
@@ -282,6 +282,51 @@ func TestPrepareConfigFileForUploadRefusesPlaintextKeptByReferences(t *testing.T
 	}
 }
 
+// Startup removes every overridden spelling, so a shadowed plaintext secret never
+// stays on disk unhashed. Settings with a single spelling are left alone.
+func TestStartupRemovesShadowedPlaintextSecret(t *testing.T) {
+	hashed, errHash := bcrypt.GenerateFromPassword([]byte("already-hashed"), bcrypt.MinCost)
+	if errHash != nil {
+		t.Fatal(errHash)
+	}
+	legacy := "remote-management:\n  secret-key: legacy-plaintext\n  allow-remote: true\nport: 8317\nserver:\n  port: 9000\n"
+	for name, tc := range map[string]struct {
+		active string
+		check  func(secret string) bool
+	}{
+		"active plaintext": {"active-plaintext", func(secret string) bool {
+			return bcrypt.CompareHashAndPassword([]byte(secret), []byte("active-plaintext")) == nil
+		}},
+		"active hashed": {"'" + string(hashed) + "'", func(secret string) bool { return secret == string(hashed) }},
+		"active null":   {"null", func(secret string) bool { return secret == "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeUploadTestConfig(t, "management:\n  secret-key: "+tc.active+"\n"+legacy)
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := readUploadTestConfig(t, path)
+			if strings.Contains(saved, "-plaintext") {
+				t.Fatalf("plaintext secret left on disk:\n%s", saved)
+			}
+			reloaded, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.check(reloaded.RemoteManagement.SecretKey) || reloaded.RemoteManagement.SecretKey != cfg.RemoteManagement.SecretKey {
+				t.Fatalf("unexpected effective secret:\n%s", saved)
+			}
+			if !strings.Contains(saved, "allow-remote: true") || !strings.Contains(saved, "port: 9000") || strings.Contains(saved, "port: 8317") {
+				t.Fatalf("expected only the overridden port to be removed:\n%s", saved)
+			}
+			if readUploadTestConfig(t, path) != saved {
+				t.Fatal("second load changed the file")
+			}
+		})
+	}
+}
+
 func TestConfigUploadAllowsMatchingTextOutsideManagementAliases(t *testing.T) {
 	for name, content := range map[string]string{
 		"scalar anchor": "password: &password " + uploadTestPlaintextSecret + "\nmanagement:\n  secret-key: *password\n",
@@ -302,6 +347,46 @@ func TestConfigUploadAllowsMatchingTextOutsideManagementAliases(t *testing.T) {
 			}
 			if readUploadTestConfig(t, path) != saved {
 				t.Fatal("repeated preparation changed the file")
+			}
+		})
+	}
+}
+
+// config.example.yaml documents that the preferred spelling wins and the others are
+// removed on load. Unknown keys stay.
+func TestStartupKeepsOnlyThePreferredSpelling(t *testing.T) {
+	const aliasAndLegacy = "oauth:\n  providers:\n    claude:\n      header-defaults:\n        user-agent: alias\nclaude-header-defaults:\n  user-agent: legacy\n  os: MacOS\n"
+	for name, tc := range map[string]struct {
+		raw         string
+		keeps, gone []string
+	}{
+		"v8 over legacy":    {"server:\n  port: 9000\nport: 8317 # old\nunknown: 1 # keep\n", []string{"port: 9000", "unknown: 1 # keep"}, []string{"8317"}},
+		"alias over legacy": {aliasAndLegacy, []string{"user-agent: alias", "os: MacOS"}, []string{"legacy"}},
+		"v8 over alias and legacy": {
+			"upstream:\n  claude:\n    header-defaults:\n      user-agent: v8\n" + aliasAndLegacy,
+			[]string{"user-agent: v8", "os: MacOS"}, []string{"alias", "legacy"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeUploadTestConfig(t, tc.raw)
+			if _, err := LoadConfig(path); err != nil {
+				t.Fatal(err)
+			}
+			uploaded, err := PrepareConfigBytesForUploadWithOptional([]byte(tc.raw), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for way, text := range map[string]string{"load": readUploadTestConfig(t, path), "upload": string(uploaded)} {
+				for _, want := range tc.keeps {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s lost %q:\n%s", way, want, text)
+					}
+				}
+				for _, unwanted := range tc.gone {
+					if strings.Contains(text, unwanted) {
+						t.Errorf("%s kept %q:\n%s", way, unwanted, text)
+					}
+				}
 			}
 		})
 	}

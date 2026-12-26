@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	log "github.com/sirupsen/logrus"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 // ParseConfigBytes parses a YAML configuration payload into Config and applies the same
@@ -97,7 +97,7 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 		return nil, errValidate
 	}
 
-	cfg.CredentialConcurrency = cfg.CredentialConcurrency.WithDefaults()
+	cfg.normalizeStartupConfig()
 	if errValidate := cfg.CredentialInFlight.Validate(); errValidate != nil {
 		return nil, errValidate
 	}
@@ -113,21 +113,35 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errMeta := cfg.Meta.Validate(); errMeta != nil {
 		return nil, errMeta
 	}
-	cfg.KVStore.ThoughtSignatureTTL = strings.TrimSpace(cfg.KVStore.ThoughtSignatureTTL)
-	cfg.KVStore.SyncMode = strings.ToLower(strings.TrimSpace(cfg.KVStore.SyncMode))
-	cfg.KVStore.SyncInterval = strings.TrimSpace(cfg.KVStore.SyncInterval)
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return nil, errKVStore
 	}
+	if secret := cfg.RemoteManagement.SecretKey; len(secret) > 72 && !looksLikeBcrypt(secret) {
+		return nil, fmt.Errorf("hash remote management key: %w", bcrypt.ErrPasswordTooLong)
+	}
+
+	if errResolvePluginsDir := cfg.ResolvePluginsDir(); errResolvePluginsDir != nil && cfg.Plugins.Enabled {
+		return nil, errResolvePluginsDir
+	}
+
+	return &startupConfig{cfg: &cfg, docs: docs}, nil
+}
+
+// normalizeStartupConfig fills in defaults and trims and clamps values the loader
+// validates. Every normalization belongs here or in sanitizeStartupConfig: a save
+// applies both to the config it is given, and refuses what does not load back the same.
+func (cfg *Config) normalizeStartupConfig() {
+	cfg.CredentialConcurrency = cfg.CredentialConcurrency.WithDefaults()
+	cfg.KVStore.ThoughtSignatureTTL = strings.TrimSpace(cfg.KVStore.ThoughtSignatureTTL)
+	cfg.KVStore.SyncMode = strings.ToLower(strings.TrimSpace(cfg.KVStore.SyncMode))
+	cfg.KVStore.SyncInterval = strings.TrimSpace(cfg.KVStore.SyncInterval)
+	cfg.KVStore.Path = strings.TrimSpace(cfg.KVStore.Path)
+
 	if cfg.Discovery.ServiceType == "" {
 		cfg.Discovery.ServiceType = DefaultDiscoveryServiceType
 	}
 	if len(cfg.Discovery.Subtypes) == 0 {
 		cfg.Discovery.Subtypes = []string{"_chat-completions", "_responses", "_messages", "_generate-content", "_interactions"}
-	}
-
-	if secret := cfg.RemoteManagement.SecretKey; len(secret) > 72 && !looksLikeBcrypt(secret) {
-		return nil, fmt.Errorf("hash remote management key: %w", bcrypt.ErrPasswordTooLong)
 	}
 
 	cfg.RemoteManagement.PanelGitHubRepository = strings.TrimSpace(cfg.RemoteManagement.PanelGitHubRepository)
@@ -139,8 +153,6 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if cfg.Pprof.Addr == "" {
 		cfg.Pprof.Addr = DefaultPprofAddr
 	}
-
-	cfg.KVStore.Path = strings.TrimSpace(cfg.KVStore.Path)
 
 	if cfg.LogsMaxTotalSizeMB < 0 {
 		cfg.LogsMaxTotalSizeMB = 0
@@ -163,15 +175,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 
 	cfg.NormalizePluginsConfig()
 	cfg.NormalizeClaudeConfig()
-	if errResolvePluginsDir := cfg.ResolvePluginsDir(); errResolvePluginsDir != nil && cfg.Plugins.Enabled {
-		return nil, errResolvePluginsDir
-	}
-
-	return &startupConfig{cfg: &cfg, docs: docs}, nil
 }
 
 func (cfg *Config) sanitizeStartupConfig() {
-	// Apply the same sanitization pipeline.
 	cfg.SanitizeGeminiKeys()
 	cfg.SanitizeInteractionsKeys()
 	cfg.SanitizeVertexCompatKeys()
@@ -192,7 +198,6 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeOAuthSettings()
 	cfg.SanitizeOAuthRequestScopedErrors()
 	cfg.SanitizePayloadRules()
-
 }
 
 func (p *startupConfig) hashManagementSecret() error {

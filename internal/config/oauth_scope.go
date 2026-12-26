@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // ForAPIKey returns a request-local configuration view without v8 OAuth-only
@@ -16,11 +16,11 @@ func (cfg *Config) ForAPIKey() *Config {
 	}
 	filtered := *cfg
 	value := reflect.ValueOf(&filtered).Elem()
-	for _, path := range v8Paths {
-		if !strings.HasPrefix(path.current, "oauth.providers.") || !cfg.OAuthOnlyFields[path.old] {
+	for _, setting := range configSettings {
+		if !strings.HasPrefix(setting.spellings[0], "oauth.providers.") || !cfg.OAuthOnlyFields[setting.path] {
 			continue
 		}
-		value.FieldByIndex(v8FieldIndexes[path.old]).SetZero()
+		value.FieldByIndex(setting.index).SetZero()
 	}
 	filtered.OAuthOnlyFields = nil
 	return &filtered
@@ -38,20 +38,20 @@ func (cfg Config) MarshalYAML() (any, error) {
 		setConfigScalar(&root, serverIDPath, cfg.ServerID)
 	}
 	value := reflect.ValueOf(cfg)
-	for _, path := range v8Paths {
-		if !strings.HasPrefix(path.current, "oauth.providers.") || !cfg.OAuthOnlyFields[path.old] {
+	for _, setting := range configSettings {
+		if !strings.HasPrefix(setting.spellings[0], "oauth.providers.") || !cfg.OAuthOnlyFields[setting.path] {
 			continue
 		}
-		field := yamlPath(&root, path.old)
+		field := yamlPath(&root, setting.path)
 		if field == nil {
 			field = new(yaml.Node)
-			if err := field.Encode(value.FieldByIndex(v8FieldIndexes[path.old]).Interface()); err != nil {
+			if err := field.Encode(value.FieldByIndex(setting.index).Interface()); err != nil {
 				return nil, err
 			}
 		}
 		copy := deepCopyNode(field)
-		deleteYAMLPath(&root, path.old)
-		setYAMLPath(&root, path.current, copy)
+		deleteYAMLPath(&root, setting.path)
+		setYAMLPath(&root, setting.spellings[0], copy)
 	}
 	return &root, nil
 }

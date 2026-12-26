@@ -153,7 +153,7 @@ func TestManagementServerIDConfigWrites(t *testing.T) {
 			if errParse != nil || disk.ServerID != id || !strings.HasSuffix(string(stored), tc.suffix) {
 				t.Fatalf("saved bytes=%q, parse error=%v, header=%q", stored, errParse, id)
 			}
-			if tc.name == "repair aliased value" && !strings.Contains(string(stored), "value: invalid") {
+			if tc.name == "repair aliased value" && !strings.Contains(string(stored), "value: &identity invalid") {
 				t.Fatalf("repair also changed anchor source: %s", stored)
 			}
 			got := request("GET", "/config/server/server-id", "")

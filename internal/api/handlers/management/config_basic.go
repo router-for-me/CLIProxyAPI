@@ -16,7 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
@@ -110,16 +110,15 @@ func WriteConfig(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	var commented []config.ArchivedV8Section
 	if config.IsV8ConfigLayout(doc.Content[0]) {
-		normalized, _, sections, errNorm := config.NormalizeConfigLayoutSilent(data, true)
+		normalized, _, errNorm := config.NormalizeConfigLayout(data, true)
 		if errNorm != nil {
 			return errNorm
 		}
 		if errValidate := config.ValidateConfigSave(data, normalized); errValidate != nil {
 			return errValidate
 		}
-		data, commented = normalized, sections
+		data = normalized
 	}
 	onDisk, err := config.ReadConfigFileSnapshot(path)
 	switch {
@@ -131,7 +130,6 @@ func WriteConfig(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	config.WarnUnrecognizedV8Sections(commented)
 	return nil
 }
 
@@ -185,7 +183,7 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "reload_failed", "message": err.Error()})
 		return
 	}
-	h.cfg = newCfg
+	h.setConfigLocked(newCfg)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "changed": []string{"config"}})
 }
 

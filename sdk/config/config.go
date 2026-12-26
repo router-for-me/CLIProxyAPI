@@ -6,7 +6,7 @@ package config
 
 import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 type RequestScopedErrorRule = internalconfig.RequestScopedErrorRule

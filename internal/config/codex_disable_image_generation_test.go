@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/json"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func disableImageGenModePtr(m DisableImageGenerationMode) *DisableImageGenerationMode {
@@ -329,16 +329,6 @@ func TestSaveConfigPreserveComments_CodexDisableImageGenerationRoundTrip(t *test
 		}
 		if loaded.CodexKey[1].DisableImageGeneration == nil || *loaded.CodexKey[1].DisableImageGeneration != DisableImageGenerationChat {
 			t.Fatalf("loaded.CodexKey[1].DisableImageGeneration = %v, want chat\nsaved YAML:\n%s", loaded.CodexKey[1].DisableImageGeneration, savedBytes)
-		}
-	})
-
-	t.Run("isKnownDefaultValue_scoping", func(t *testing.T) {
-		falseNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}
-		if isKnownDefaultValue([]string{"codex-api-key", "disable-image-generation"}, falseNode) {
-			t.Fatal("codex-api-key[].disable-image-generation: false should not be pruned")
-		}
-		if !isKnownDefaultValue([]string{"disable-image-generation"}, falseNode) {
-			t.Fatal("global disable-image-generation: false should be treated as known default")
 		}
 	})
 

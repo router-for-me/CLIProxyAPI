@@ -48,7 +48,7 @@ func TestLoadConfigOptionalWhitespaceFallbackAppliesCredentialInFlightDefaults(t
 
 func TestLoadConfigOptionalInvalidFallbackAppliesCredentialInFlightDefaults(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if errWrite := os.WriteFile(configPath, []byte(":"), 0o600); errWrite != nil {
+	if errWrite := os.WriteFile(configPath, []byte("port: ["), 0o600); errWrite != nil {
 		t.Fatal(errWrite)
 	}
 	cfg, errLoad := LoadConfigOptional(configPath, true)

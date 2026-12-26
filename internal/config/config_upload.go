@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // ValidateConfigSave checks that rewriting a plaintext management setting
@@ -61,11 +61,8 @@ func inspectConfigSecrets(docs []*yaml.Node) (plaintext, malformed bool) {
 					node := derefConfigNode(raw)
 					if node.Kind != yaml.ScalarNode {
 						malformed = true
-					} else if !isConfigNullScalar(node) {
-						value := configScalarString(node)
-						if value != "" && !((node.ShortTag() == "!!str" || node.ShortTag() == "!!binary") && looksLikeBcrypt(value)) {
-							plaintext = true
-						}
+					} else if isPlaintextSecret(node) {
+						plaintext = true
 					}
 					return true
 				})
@@ -73,6 +70,14 @@ func inspectConfigSecrets(docs []*yaml.Node) (plaintext, malformed bool) {
 		}
 	}
 	return plaintext, malformed
+}
+
+func isPlaintextSecret(node *yaml.Node) bool {
+	if node.Kind != yaml.ScalarNode || isConfigNullScalar(node) {
+		return false
+	}
+	value := configScalarString(node)
+	return value != "" && !((node.ShortTag() == "!!str" || node.ShortTag() == "!!binary") && looksLikeBcrypt(value))
 }
 
 func isConfigNullScalar(node *yaml.Node) bool {
