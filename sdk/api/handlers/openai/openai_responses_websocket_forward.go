@@ -62,6 +62,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 	// completion bookkeeping.
 	turnEnded := false
 	responseStarted := false
+	var droppedSeq int64
 	completedOutput := []byte("[]")
 	completedResponseID := ""
 	outputItemsByIndex := make(map[int64][]byte)
@@ -302,9 +303,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
 					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)) {
+					if _, okSeq := responsesValidPayloadSequenceNumber(payloads[i]); okSeq {
+						droppedSeq++
+					}
 					continue
 				}
 				if eventType == "response.created" {
+					droppedSeq = 0
 					responseStarted = true
 					markDownstreamCommitted()
 					completed = false
@@ -317,8 +322,25 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					pendingToolCallIDs = make(map[string]struct{})
 				}
 				collectResponsesWebsocketOutputItem(payloads[i], outputItemsByIndex, &outputItemsFallback)
+				var payloadDoc *ojson.Doc
 				if isResponsesWebsocketCompletionEvent(eventType) && (opts.preserveCompletionOutput == nil || !opts.preserveCompletionOutput()) {
-					payloads[i] = restoreResponsesWebsocketCompletionOutput(payloads[i], outputItemsByIndex, outputItemsFallback)
+					if restoredOutput, okRestore := restoredResponsesWebsocketCompletionOutput(payloads[i], outputItemsByIndex, outputItemsFallback); okRestore {
+						payloadDoc = ojson.NewDoc(payloads[i])
+						if errSet := payloadDoc.SetRawBytes("response.output", restoredOutput); errSet != nil {
+							payloadDoc = nil
+						}
+					}
+				}
+				if droppedSeq > 0 && eventType != "response.incomplete" && eventType != wsEventTypeError && eventType != "response.failed" {
+					if adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payloads[i], droppedSeq); okShift {
+						if payloadDoc == nil {
+							payloadDoc = ojson.NewDoc(payloads[i])
+						}
+						_ = payloadDoc.Set("sequence_number", adjusted)
+					}
+				}
+				if payloadDoc != nil {
+					payloads[i] = payloadDoc.Bytes()
 				}
 				if toolCacheTurn != nil {
 					toolCacheTurn.recordResponse(payloads[i])
@@ -367,8 +389,22 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					turnEnded = true
 					if isResponsesWebsocketCompletionEvent(eventType) {
 						sawCompletionEvent = true
-					} else if refusal := sanitizeResponsesContentFilterRefusal(payloads[i]); refusal != nil {
-						payloads[i] = refusal
+					} else {
+						var incompleteDoc *ojson.Doc
+						if refusalDoc := ojson.NewDoc(payloads[i]); sanitizeResponsesContentFilterRefusalDoc(refusalDoc) {
+							incompleteDoc = refusalDoc
+						}
+						if droppedSeq > 0 {
+							if adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payloads[i], droppedSeq); okShift {
+								if incompleteDoc == nil {
+									incompleteDoc = ojson.NewDoc(payloads[i])
+								}
+								_ = incompleteDoc.Set("sequence_number", adjusted)
+							}
+						}
+						if incompleteDoc != nil {
+							payloads[i] = incompleteDoc.Bytes()
+						}
 					}
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
@@ -414,7 +450,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 						}
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, websocket.ErrCloseSent
 					}
-					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, payloadErrMsg, payloads[i])
+					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalErrorWithSeqShift(writer, wsTimelineLog, payloadErrMsg, payloads[i], droppedSeq)
 					if wrote {
 						log.Infof(
 							"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
@@ -426,6 +462,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					}
 					cancel(payloadErrMsg.Error)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, errTerminate
+				}
+				if droppedSeq > 0 && (eventType == wsEventTypeError || eventType == "response.failed") {
+					if shiftedPayload, okShift := shiftResponsesPayloadSequenceNumberBytes(payloads[i], droppedSeq); okShift {
+						payloads[i] = shiftedPayload
+					}
 				}
 				// log.Infof(
 				// 	"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
@@ -722,6 +763,16 @@ func writeResponsesWebsocketTerminalError(
 	errMsg *interfaces.ErrorMessage,
 	payload []byte,
 ) ([]byte, bool, error) {
+	return writeResponsesWebsocketTerminalErrorWithSeqShift(writer, wsTimelineLog, errMsg, payload, 0)
+}
+
+func writeResponsesWebsocketTerminalErrorWithSeqShift(
+	writer *responsesWebsocketWriter,
+	wsTimelineLog websocketTimelineAppender,
+	errMsg *interfaces.ErrorMessage,
+	payload []byte,
+	droppedSeq int64,
+) ([]byte, bool, error) {
 	if !shouldExposeResponsesUpstreamError(errMsg) {
 		// Keep the upstream reason in the request-log timeline even though the client
 		// only observes a closed connection, otherwise silent failures are
@@ -748,7 +799,7 @@ func writeResponsesWebsocketTerminalError(
 			}
 			return nil, false, errBuild
 		}
-	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketTerminalErrorPayload(payload, errMsg); errNorm == nil {
+	} else if normalizedPayload, errNorm := normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload, errMsg, droppedSeq); errNorm == nil {
 		payload = normalizedPayload
 	}
 
@@ -825,28 +876,27 @@ func collectResponsesWebsocketOutputItem(payload []byte, outputItemsByIndex map[
 	*outputItemsFallback = append(*outputItemsFallback, bytes.Clone([]byte(item.Raw)))
 }
 
-func restoreResponsesWebsocketCompletionOutput(payload []byte, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) []byte {
+func restoredResponsesWebsocketCompletionOutput(payload []byte, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) ([]byte, bool) {
 	output := ojson.GetBytesNoCopy(payload, "response.output")
 	if output.Exists() && output.IsArray() && len(output.Array()) > 0 {
-		reconciledOutput, changed := reconcileResponsesWebsocketCompletionToolCalls(output, outputItemsByIndex, outputItemsFallback)
-		if !changed {
-			return payload
-		}
-		restored, errSet := ojson.SetRawBytes(payload, "response.output", reconciledOutput)
-		if errSet != nil {
-			return payload
-		}
-		return restored
+		return reconcileResponsesWebsocketCompletionToolCalls(output, outputItemsByIndex, outputItemsFallback)
 	}
 	if len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 {
-		return payload
+		return nil, false
 	}
+	return responseCompletedOutputFromPayload(payload, outputItemsByIndex, outputItemsFallback), true
+}
 
-	restored, errSet := ojson.SetRawBytes(payload, "response.output", responseCompletedOutputFromPayload(payload, outputItemsByIndex, outputItemsFallback))
-	if errSet != nil {
+func restoreResponsesWebsocketCompletionOutput(payload []byte, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) []byte {
+	restoredOutput, okRestore := restoredResponsesWebsocketCompletionOutput(payload, outputItemsByIndex, outputItemsFallback)
+	if !okRestore {
 		return payload
 	}
-	return restored
+	doc := ojson.NewDoc(payload)
+	if errSet := doc.SetRawBytes("response.output", restoredOutput); errSet != nil {
+		return payload
+	}
+	return doc.Bytes()
 }
 
 func reconcileResponsesWebsocketCompletionToolCalls(output ojson.Result, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) ([]byte, bool) {
@@ -1415,9 +1465,14 @@ func normalizeResponsesWebsocketErrorPayload(payload []byte) ([]byte, error) {
 }
 
 func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *interfaces.ErrorMessage) ([]byte, error) {
+	return normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload, errMsg, 0)
+}
+
+func normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload []byte, errMsg *interfaces.ErrorMessage, droppedSeq int64) ([]byte, error) {
 	if len(payload) == 0 || !json.Valid(payload) {
 		return payload, nil
 	}
+	adjustedSeq, okSeqShift := shiftedResponsesPayloadSequenceNumber(payload, droppedSeq)
 	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
 	errorNode := ojson.GetBytesNoCopy(payload, "error")
 	var rawErr []byte
@@ -1430,12 +1485,19 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 	} else if isTOS || isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
 		return buildResponsesWebsocketErrorPayload(errMsg)
 	} else {
-		return payload, nil
+		if !okSeqShift {
+			return payload, nil
+		}
+		payloadDoc := ojson.NewDoc(payload)
+		if errSet := payloadDoc.Set("sequence_number", adjustedSeq); errSet != nil {
+			return nil, errSet
+		}
+		return payloadDoc.Bytes(), nil
 	}
 	needsStatus429 := isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) &&
 		int(ojson.GetBytesNoCopy(payload, "status").Int()) != http.StatusTooManyRequests
 	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
-	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 {
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 && !okSeqShift {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
@@ -1481,6 +1543,11 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 		}
 		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, payload, rawErr, ""); errTOS != nil {
 			return nil, errTOS
+		}
+	}
+	if okSeqShift {
+		if errSet := payloadDoc.Set("sequence_number", adjustedSeq); errSet != nil {
+			return nil, errSet
 		}
 	}
 	return payloadDoc.Bytes(), nil

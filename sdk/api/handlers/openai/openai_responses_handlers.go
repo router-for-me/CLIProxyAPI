@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -78,6 +79,7 @@ type responsesSSEFramer struct {
 	failureEvent         string
 	isCodexClient        bool
 	dataFrames           int
+	droppedSeq           int64
 	writeErr             error
 	canComplete          func() bool
 }
@@ -287,10 +289,80 @@ func (f *responsesSSEFramer) shouldFilterPrivateEvent(streamEvent, payloadType s
 	return check(streamEvent) || check(payloadType)
 }
 
+func responsesPayloadSequenceNumber(payload []byte) (int64, bool) {
+	if len(payload) == 0 || !json.Valid(payload) {
+		return 0, false
+	}
+	return responsesValidPayloadSequenceNumber(payload)
+}
+
+func responsesValidPayloadSequenceNumber(payload []byte) (int64, bool) {
+	seq := ojson.GetBytesNoCopy(payload, "sequence_number")
+	if !seq.Exists() || seq.Type != ojson.Number {
+		return 0, false
+	}
+	val, errParse := strconv.ParseInt(strings.TrimSpace(seq.Raw), 10, 64)
+	if errParse != nil || val < 0 {
+		return 0, false
+	}
+	return val, true
+}
+
+func clampShiftedSequenceNumber(seq, droppedSeq int64) int64 {
+	if droppedSeq <= 0 {
+		return seq
+	}
+	adjusted := seq - droppedSeq
+	if adjusted < 0 {
+		return 0
+	}
+	return adjusted
+}
+
+func shiftedResponsesPayloadSequenceNumber(payload []byte, droppedSeq int64) (int64, bool) {
+	if droppedSeq <= 0 {
+		return 0, false
+	}
+	seq, okSeq := responsesValidPayloadSequenceNumber(payload)
+	if !okSeq {
+		return 0, false
+	}
+	adjusted := clampShiftedSequenceNumber(seq, droppedSeq)
+	if adjusted == seq {
+		return adjusted, false
+	}
+	return adjusted, true
+}
+
+func shiftResponsesPayloadSequenceNumberBytes(payload []byte, droppedSeq int64) ([]byte, bool) {
+	if droppedSeq <= 0 || len(payload) == 0 || !json.Valid(payload) {
+		return payload, false
+	}
+	adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payload, droppedSeq)
+	if !okShift {
+		return payload, false
+	}
+	doc := ojson.NewDoc(payload)
+	if errSet := doc.Set("sequence_number", adjusted); errSet != nil {
+		return payload, false
+	}
+	return doc.Bytes(), true
+}
+
+func (f *responsesSSEFramer) recordDroppedSequence(payload []byte, hasPayload bool) {
+	if f == nil || !hasPayload {
+		return
+	}
+	if _, okSeq := responsesPayloadSequenceNumber(payload); okSeq {
+		f.droppedSeq++
+	}
+}
+
 func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	payload, ok := responsesSSEDataPayload(frame)
 	streamEvent := responsesSSEEventName(frame)
 	if streamEvent != "" && f.shouldFilterPrivateEvent(streamEvent, "") {
+		f.recordDroppedSequence(payload, ok)
 		return nil
 	}
 	if !ok || len(payload) == 0 {
@@ -302,6 +374,7 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	}
 	payloadType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
 	if f.shouldFilterPrivateEvent(streamEvent, payloadType) {
+		f.recordDroppedSequence(payload, true)
 		return nil
 	}
 	if !json.Valid(payload) {
@@ -309,15 +382,22 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	}
 
 	f.dataFrames++
+	if payloadType == "response.created" || (payloadType == "" && streamEvent == "response.created") {
+		f.droppedSeq = 0
+	}
 
 	if responsesSSEErrorEvent(payloadType) || responsesSSEPayloadHasErrorForEvent(streamEvent, payload) {
 		if payloadType != "" {
 			f.lastEvent = sanitizeResponsesStreamEventName(payloadType)
 		}
 		if payloadType == "response.incomplete" && (streamEvent == "" || streamEvent == payloadType) {
-			if refusal := sanitizeResponsesContentFilterRefusal(payload); refusal != nil {
+			refusalDoc := ojson.NewDoc(payload)
+			if sanitizeResponsesContentFilterRefusalDoc(refusalDoc) {
+				if adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payload, f.droppedSeq); okShift {
+					_ = refusalDoc.Set("sequence_number", adjusted)
+				}
 				f.terminalEvent = payloadType
-				return responsesSSEFrameWithData(frame, refusal)
+				return responsesSSEFrameWithData(frame, refusalDoc.Bytes())
 			}
 		}
 		return f.repairErrorPayload(payload)
@@ -338,14 +418,28 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		f.terminalEvent = eventType
 	}
 
+	var payloadDoc *ojson.Doc
 	switch eventType {
 	case "response.output_item.done":
 		f.recordOutputItem(payload)
 	case "response.completed":
-		repaired := f.repairCompletedPayload(payload)
-		if !bytes.Equal(repaired, payload) {
-			return responsesSSEFrameWithData(frame, repaired)
+		if repairedOutput, okRepair := f.repairedCompletedOutputBytes(payload); okRepair {
+			payloadDoc = ojson.NewDoc(payload)
+			if errSet := payloadDoc.SetRawBytes("response.output", repairedOutput); errSet != nil {
+				payloadDoc = nil
+			}
 		}
+	}
+	if f.droppedSeq > 0 {
+		if adjusted, okShift := shiftedResponsesPayloadSequenceNumber(payload, f.droppedSeq); okShift {
+			if payloadDoc == nil {
+				payloadDoc = ojson.NewDoc(payload)
+			}
+			_ = payloadDoc.Set("sequence_number", adjusted)
+		}
+	}
+	if payloadDoc != nil {
+		frame = responsesSSEFrameWithData(frame, payloadDoc.Bytes())
 	}
 	if responsesSSETerminalEvent(streamEvent) && !responsesSSETerminalEvent(eventType) {
 		return responsesSSEFrameWithEvent(frame, eventType)
@@ -353,24 +447,23 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	return frame
 }
 
-// sanitizeResponsesContentFilterRefusal keeps the incomplete turn intact on SSE
+// sanitizeResponsesContentFilterRefusalDoc keeps the incomplete turn intact on SSE
 // and WebSocket. Only accept the code/message pair, never an explicit failure.
-func sanitizeResponsesContentFilterRefusal(payload []byte) []byte {
-	doc := ojson.NewDoc(payload)
+func sanitizeResponsesContentFilterRefusalDoc(doc *ojson.Doc) bool {
 	response := doc.Get("response")
 	if response.Get("status").Str != "incomplete" || response.Get("incomplete_details.reason").Str != "content_filter" {
-		return nil
+		return false
 	}
 	if doc.Get("error").Type != ojson.Null || doc.Get("body.error").Type != ojson.Null || (doc.Get("code").Exists() && doc.Get("message").Exists()) {
-		return nil
+		return false
 	}
 	details := response.Get("error").Map()
 	if len(details) != 2 || details["code"].Str == "" || details["message"].Str == "" {
-		return nil
+		return false
 	}
 	_ = doc.Set("response.error.code", sanitizeResponsesStreamErrorNode(details["code"].Str))
 	_ = doc.Set("response.error.message", sanitizeResponsesStreamErrorNode(details["message"].Str))
-	return doc.Bytes()
+	return true
 }
 
 func responsesSSEPayloadErrorMessage(payload []byte) *interfaces.ErrorMessage {
@@ -472,8 +565,15 @@ func (f *responsesSSEFramer) repairErrorPayload(payload []byte) []byte {
 	}
 	f.terminalEvent = failureEvent
 	errText := responsesStreamErrorText(errMsg, status)
+	if f != nil && f.droppedSeq > 0 {
+		if shiftedErrText, okShift := shiftResponsesPayloadSequenceNumberBytes([]byte(errText), f.droppedSeq); okShift {
+			errText = string(shiftedErrText)
+		}
+	}
 	seq := 0
-	if s := ojson.GetBytesNoCopy(payload, "sequence_number"); s.Exists() {
+	if origSeq, okSeq := responsesPayloadSequenceNumber(payload); okSeq {
+		seq = int(clampShiftedSequenceNumber(origSeq, f.droppedSeq))
+	} else if s := ojson.GetBytesNoCopy(payload, "sequence_number"); s.Exists() {
 		seq = int(s.Int())
 	} else if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
 		seq = int(origSeq.Int())
@@ -710,13 +810,13 @@ func (f *responsesSSEFramer) recordOutputItem(payload []byte) {
 	f.unindexedOutputItems = append(f.unindexedOutputItems, append([]byte(nil), item.Raw...))
 }
 
-func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
+func (f *responsesSSEFramer) repairedCompletedOutputBytes(payload []byte) ([]byte, bool) {
 	if len(f.outputOrder) == 0 && len(f.unindexedOutputItems) == 0 {
-		return payload
+		return nil, false
 	}
 	output := ojson.GetBytesNoCopy(payload, "response.output")
 	if output.Exists() && (!output.IsArray() || len(output.Array()) > 0) {
-		return payload
+		return nil, false
 	}
 
 	var outputJSON bytes.Buffer
@@ -743,12 +843,19 @@ func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
 		written++
 	}
 	outputJSON.WriteByte(']')
+	return outputJSON.Bytes(), true
+}
 
-	repaired, err := ojson.SetRawBytes(payload, "response.output", outputJSON.Bytes())
-	if err != nil {
+func (f *responsesSSEFramer) repairCompletedPayload(payload []byte) []byte {
+	repairedOutput, okRepair := f.repairedCompletedOutputBytes(payload)
+	if !okRepair {
 		return payload
 	}
-	return repaired
+	doc := ojson.NewDoc(payload)
+	if errSet := doc.SetRawBytes("response.output", repairedOutput); errSet != nil {
+		return payload
+	}
+	return doc.Bytes()
 }
 
 func responsesSSEFrameLen(chunk []byte) int {
@@ -1612,6 +1719,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		h.logResponsesStreamError(c, framer, errMsg)
 		if framer.terminalEvent != "" {
 			return
+		}
+		if framer != nil && framer.droppedSeq > 0 {
+			if shiftedErrText, okShift := shiftResponsesPayloadSequenceNumberBytes([]byte(errText), framer.droppedSeq); okShift {
+				errText = string(shiftedErrText)
+			}
 		}
 		seq := 0
 		if framer != nil {
