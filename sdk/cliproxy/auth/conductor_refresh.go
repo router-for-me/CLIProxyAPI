@@ -3113,6 +3113,12 @@ type ForceRefreshResult struct {
 	Error   string `json:"error,omitempty"`
 }
 
+// SupportsManualRefresh reports refresh capability independently of the disabled
+// state and bulk-only restrictions. It does not initiate a refresh.
+func (auth *Auth) SupportsManualRefresh() bool {
+	return auth != nil && !authDisallowsRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil)
+}
+
 // ForceRefreshAll triggers an immediate refresh for all credentials that have refresh tokens or custom refresh evaluators.
 func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	if m == nil {
@@ -3124,7 +3130,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !authDisallowsRefresh(auth) && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && auth.SupportsManualRefresh() && !m.shouldSkipAntigravityBulkRefresh(auth) {
 			ids = append(ids, id)
 		}
 	}
