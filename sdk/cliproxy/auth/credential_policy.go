@@ -5,6 +5,9 @@ import "strings"
 const (
 	// CredentialPolicyCodexAlphaSearchV1 selects credentials supported by Codex Alpha Search.
 	CredentialPolicyCodexAlphaSearchV1 = "codex_alpha_search_v1"
+	// CredentialPolicyCodexModelsV1 selects Codex OAuth credentials, which can read the
+	// ChatGPT Codex backend model catalog.
+	CredentialPolicyCodexModelsV1 = "codex_models_v1"
 )
 
 // NormalizeCredentialPolicy accepts an omitted policy and preserves an unknown
@@ -14,6 +17,8 @@ func NormalizeCredentialPolicy(policy string) (string, bool) {
 	switch strings.ToLower(policy) {
 	case CredentialPolicyCodexAlphaSearchV1:
 		return CredentialPolicyCodexAlphaSearchV1, true
+	case CredentialPolicyCodexModelsV1:
+		return CredentialPolicyCodexModelsV1, true
 	case "":
 		return "", true
 	default:
@@ -46,6 +51,8 @@ func CredentialPolicyAllows(policy string, auth *Auth) bool {
 		default:
 			return false
 		}
+	case CredentialPolicyCodexModelsV1:
+		return strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && auth.AuthKind() == AuthKindOAuth
 	default:
 		return false
 	}
