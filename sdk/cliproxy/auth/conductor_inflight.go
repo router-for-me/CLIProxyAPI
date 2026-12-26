@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -35,9 +36,11 @@ func newInFlightTracker() *inFlightTracker {
 
 // inFlightScope represents one tracked execution until its end is called.
 type inFlightScope struct {
+	parent   *inFlightScope
 	tracker  *inFlightTracker
 	provider string
 	done     sync.Once
+	ended    atomic.Bool
 }
 
 // setProvider updates the provider attribution of an in-flight scope without
@@ -67,6 +70,7 @@ func (s *inFlightScope) end() {
 		return
 	}
 	s.done.Do(func() {
+		s.ended.Store(true)
 		t := s.tracker
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -213,15 +217,21 @@ func contextWithInFlightScope(ctx context.Context, scope *inFlightScope) context
 	if ctx == nil || scope == nil {
 		return ctx
 	}
+	// Host model callbacks keep the parent execution context.
+	scope.parent = inFlightScopeFromContext(ctx)
 	return context.WithValue(ctx, inFlightScopeContextKey{}, scope)
 }
 
 // updateInFlightScopeProvider re-attributes the request scope to the actually
 // selected provider after auth selection. It is a no-op without a scope.
 func updateInFlightScopeProvider(ctx context.Context, provider string) {
+	inFlightScopeFromContext(ctx).setProvider(provider)
+}
+
+func inFlightScopeFromContext(ctx context.Context) *inFlightScope {
 	if ctx == nil {
-		return
+		return nil
 	}
 	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
-	scope.setProvider(provider)
+	return scope
 }
