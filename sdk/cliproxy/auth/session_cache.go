@@ -584,16 +584,21 @@ func isBindingAffinityOnlyAlias(binding *sessionBinding, sessionID string) bool 
 // querySessionID is recorded as an affinity-only alias on the matched binding,
 // strictly read-only under RLock without mutating TTL, eviction order, or expired entries.
 func (c *SessionCache) peekWithAffinityOnly(cacheKey, querySessionID string) (string, bool, bool, bool) {
+	authID, _, crossAccount, affinityOnly, ok := c.peekWithAffinityOnlyProvider(cacheKey, querySessionID)
+	return authID, crossAccount, affinityOnly, ok
+}
+
+func (c *SessionCache) peekWithAffinityOnlyProvider(cacheKey, querySessionID string) (string, string, bool, bool, bool) {
 	if c == nil || cacheKey == "" {
-		return "", false, false, false
+		return "", "", false, false, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry, ok := c.entries[cacheKey]
 	if !ok || !c.now().Before(entry.expiresAt) {
-		return "", false, false, false
+		return "", "", false, false, false
 	}
-	return entry.authID, entry.crossAccount, isBindingAffinityOnlyAlias(&entry.binding, querySessionID), true
+	return entry.authID, entry.binding.provider, entry.crossAccount, isBindingAffinityOnlyAlias(&entry.binding, querySessionID), true
 }
 
 // getWithAffinityOnly retrieves the bound auth ID, binding provider, cross-account

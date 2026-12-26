@@ -4663,6 +4663,161 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 	return "", false
 }
 
+// nonRebindableBoundAuthForRequest returns the bound credential ID when session
+// affinity forbids failing over this request to any other credential (rebind-on
+// never, Antigravity keepalive, or a prior Antigravity cross-account failover).
+// Strictly read-only: does not mutate caches, matchers, or request metadata.
+func (s *SessionAffinitySelector) nonRebindableBoundAuthForRequest(provider string, auths []*Auth, model string, opts cliproxyexecutor.Options) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	rebindNever := s.rebindNeverForModel(model)
+	isKeepalive := isAntigravityPromptCacheKeepalive(provider, auths, opts)
+	agProviders, isAG := antigravityAffinityProviders(provider, auths)
+	if !rebindNever && !isKeepalive && !isAG {
+		return "", false
+	}
+	modelKey := canonicalModelKey(model)
+	callerScope := sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	candidateProviders := make([]string, 0, 3)
+	if p := strings.TrimSpace(provider); p != "" {
+		candidateProviders = append(candidateProviders, p)
+	}
+	if !slices.Contains(candidateProviders, "mixed") {
+		candidateProviders = append(candidateProviders, "mixed")
+	}
+	if isAG && !slices.Contains(candidateProviders, "antigravity") {
+		candidateProviders = append(candidateProviders, "antigravity")
+	}
+	credential := func(authID string) (string, bool) {
+		if isRealHomeBoundAuthID(authID) {
+			return authID, true
+		}
+		return "", false
+	}
+
+	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.OriginalRequest)
+	if primaryID == "" && s.matcher != nil && (rebindNever || isKeepalive) {
+		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
+		fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
+		if len(fingerprints) > 0 && minPrefixLength > 0 && minPrefixLength <= len(fingerprints) {
+			for _, candidateProvider := range candidateProviders {
+				if namespace := s.lcpNamespaceForProvider(candidateProvider, model, opts.Metadata); namespace != "" {
+					match, ok := s.matcher.PeekFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+					if ok && !match.IsFork && match.AuthID != "" {
+						return credential(match.AuthID)
+					}
+				}
+			}
+			if s.hasPerModelRebindNever() && isAG {
+				if agNamespace := lcpAffinityNamespace("antigravity", model, opts.Metadata); agNamespace != "" {
+					match, ok := s.matcher.PeekFingerprintsWithContext(agNamespace, fingerprints, tailFingerprints, envDigest, minPrefixLength)
+					if ok && !match.IsFork && match.AuthID != "" {
+						return credential(match.AuthID)
+					}
+				}
+			}
+		}
+	}
+
+	if s.cache == nil {
+		return "", false
+	}
+	if primaryID == "" {
+		primaryID, fallbackID = extractImplicitSessionIDs(opts.OriginalRequest, opts.Metadata)
+	}
+	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
+	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+	preferExactModel := s.hasPerModelRebindNever()
+
+	boundAliasIDs := make([]string, 0, len(aliases))
+	for _, alias := range aliases {
+		alias = cliproxysession.BoundSessionIdentity(alias)
+		if alias == "" || alias == primaryID || alias == fallbackID {
+			continue
+		}
+		boundAliasIDs = append(boundAliasIDs, alias)
+	}
+
+	checkExplicit := func(id string, isAlias bool) (string, bool, bool) {
+		if id == "" {
+			return "", false, false
+		}
+		for _, candidateProvider := range candidateProviders {
+			key := sessionAffinityCacheKey(candidateProvider, id, modelKey, callerScope)
+			matchedSessionID, matchedAliases, authID, boundProvider, crossAccount, ok := s.explicitAffinityBinding(id, key, callerScope, agProviders, false, preferExactModel)
+			if !ok || authID == "" {
+				continue
+			}
+			if rebindNever || isKeepalive {
+				cred, okCred := credential(authID)
+				return cred, okCred, true
+			}
+			aliasOnly := false
+			if isAlias && primaryID != "" {
+				if isAliasAffinityOnlyMatch(false, matchedSessionID, primaryID) {
+					aliasOnly = true
+					crossAccount = s.ownSessionCrossAccountHistory(primaryID, boundAliasIDs, authID, provider, auths, agProviders, callerScope)
+				}
+			} else if primaryID != "" && slices.Contains(matchedAliases, primaryID) {
+				if isAliasAffinityOnlyMatch(false, matchedSessionID, primaryID) {
+					crossAccount = s.ownSessionCrossAccountHistory(primaryID, boundAliasIDs, authID, provider, auths, agProviders, callerScope)
+				}
+			}
+			if isAG && crossAccount && !aliasOnly && isAntigravityBindingProvider(boundProvider) {
+				cred, okCred := credential(authID)
+				return cred, okCred, true
+			}
+			return "", false, true
+		}
+		return "", false, false
+	}
+
+	if authID, forbidsFailover, found := checkExplicit(primaryID, false); found {
+		return authID, forbidsFailover
+	}
+	for _, alias := range boundAliasIDs {
+		if authID, forbidsFailover, found := checkExplicit(alias, true); found {
+			return authID, forbidsFailover
+		}
+	}
+	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if !isFork && !info.IsFork && fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) {
+		for _, candidateProvider := range candidateProviders {
+			key := sessionAffinityCacheKey(candidateProvider, fallbackID, modelKey, callerScope)
+			var (
+				authID               string
+				boundProvider        string
+				fallbackXA           bool
+				fallbackAffinityOnly bool
+				ok                   bool
+			)
+			if preferExactModel {
+				authID, boundProvider, fallbackXA, fallbackAffinityOnly, ok = s.cache.peekWithAffinityOnlyProvider(key, fallbackID)
+			}
+			if !ok && isAG {
+				_, _, authID, boundProvider, fallbackXA, ok = s.cache.latestSessionBindingWithProvider(fallbackID, agProviders, callerScope)
+				fallbackAffinityOnly = false
+			}
+			if !ok && !preferExactModel {
+				authID, boundProvider, fallbackXA, fallbackAffinityOnly, ok = s.cache.peekWithAffinityOnlyProvider(key, fallbackID)
+			}
+			if !ok || authID == "" {
+				continue
+			}
+			if rebindNever || isKeepalive {
+				return credential(authID)
+			}
+			if isAG && fallbackXA && !fallbackAffinityOnly && isAntigravityBindingProvider(boundProvider) {
+				return credential(authID)
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
 // isGuardianRequest deliberately matches the header, not the configurable review model.
 func isGuardianRequest(headers http.Header) bool {
 	for key, values := range headers {
