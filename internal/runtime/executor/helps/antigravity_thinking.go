@@ -272,6 +272,48 @@ func ApplyAntigravityRequestThinkingDocContext(ctx context.Context, doc *ojson.D
 		}
 	}
 	if effectiveLevel == "" {
+		if _, bound := cliproxyauth.ResolvedModelInfo(req); !bound {
+			baseModel := strings.TrimSpace(thinking.ParseSuffix(req.Model).ModelName)
+			var backfilled *registry.ModelInfo
+			if lookupInfo := registry.LookupModelInfo(baseModel, "antigravity"); lookupInfo == nil {
+				if staticInfo := antigravityStaticModelInfoByID(model.ID); staticInfo != nil {
+					backfilled = staticInfo
+				} else if staticInfo := antigravityStaticModelInfoByID(baseModel); staticInfo != nil {
+					backfilled = staticInfo
+				}
+			} else if lookupInfo.Thinking == nil && !lookupInfo.ExplicitThinking {
+				staticInfo := antigravityStaticModelInfoByID(model.ID)
+				if staticInfo == nil && !strings.EqualFold(model.ID, baseModel) {
+					staticInfo = antigravityStaticModelInfoByID(baseModel)
+				}
+				if staticInfo != nil && staticInfo.Thinking != nil {
+					cloned := *lookupInfo
+					thinkingCopy := *staticInfo.Thinking
+					thinkingCopy.Levels = append([]string(nil), staticInfo.Thinking.Levels...)
+					cloned.Thinking = &thinkingCopy
+					backfilled = &cloned
+				}
+			}
+			if backfilled != nil {
+				if from == "" {
+					from = "antigravity"
+				}
+				originalSource := opts.OriginalRequest
+				if len(originalSource) == 0 {
+					originalSource = req.Payload
+				}
+				source := req.Payload
+				if len(source) == 0 {
+					source = opts.OriginalRequest
+				}
+				summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
+				errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(ctx, doc, source, req.Model, from, "antigravity", "antigravity", backfilled, summary)
+				if errApply == nil {
+					_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
+				}
+				return errApply
+			}
+		}
 		return ApplyRequestThinkingDocContext(ctx, doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -231,7 +232,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
-	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-flash-image") {
+	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || helps.IsAntigravityImageModelForAuth(auth, baseModel, helps.PayloadRequestedModel(opts, req.Model)) {
 		return e.executeClaudeNonStream(ctx, auth, req, opts)
 	}
 
@@ -242,11 +243,44 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	to := sdktranslator.FromString("antigravity")
 
 	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, false, false)
+	handedOffToStreamHelper := false
 	if !prepared.cooldownRejected {
-		defer reporter.TrackFailure(ctx, &err)
+		defer func() {
+			if !handedOffToStreamHelper {
+				reporter.TrackFailure(ctx, &err)
+			}
+		}()
 	}
 	if errPrepare != nil {
 		return resp, errPrepare
+	}
+	if !strings.EqualFold(prepared.model.ID, baseModel) &&
+		(helps.IsAntigravityAnthropicModel(prepared.model.ID) ||
+			strings.Contains(strings.ToLower(prepared.model.ID), "gemini-3-pro") ||
+			helps.IsAntigravityImageModelForAuth(prepared.auth, prepared.model.ID)) {
+		// Re-translate with stream=true reusing the already-selected model snapshot
+		// and refreshed token so post-selection reroutes (e.g. deprecated ID ->
+		// gemini-nano-banana-3) use executeClaudeNonStream with a single catalog read.
+		streamPrepared := prepared
+		if (from != sdktranslator.FormatGemini && from != sdktranslator.FormatAntigravity) ||
+			!helps.HasAntigravityContinuationTokenDoc(ojson.NewDoc(streamPrepared.translated)) {
+			translateCtx := helps.WithPayloadRequestPath(cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(streamPrepared.auth)), helps.PayloadRequestPath(opts))
+			envelope := sdktranslator.RequestEnvelope{
+				Format:    from,
+				Model:     streamPrepared.model.ID,
+				Body:      streamPrepared.originalPayload,
+				Stream:    true,
+				ModelInfo: streamPrepared.model.TranslationModelInfo(req, baseModel, from),
+			}
+			var errRetranslate error
+			streamPrepared.originalTranslated, streamPrepared.translated, errRetranslate = helps.TranslateRequestEnvelopePairWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope, streamPrepared.originalPayload, streamPrepared.originalPayload)
+			if errRetranslate != nil {
+				err = errRetranslate
+				return resp, err
+			}
+		}
+		handedOffToStreamHelper = true
+		return e.executeClaudeNonStreamWithPrepared(ctx, streamPrepared.auth, req, opts, &streamPrepared)
 	}
 	if prepared.auth != auth {
 		auth = prepared.auth
@@ -370,7 +404,7 @@ unaryLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, auth, built, leg1BaseDoc, nextToken, selection.ID)
 				if errCont != nil {
 					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -968,6 +1002,10 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	return e.executeClaudeNonStreamWithPrepared(ctx, auth, req, opts, nil)
+}
+
+func (e *AntigravityExecutor) executeClaudeNonStreamWithPrepared(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, prePrepared *antigravityPreparedRequest) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
@@ -979,7 +1017,15 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("antigravity")
 
-	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false)
+	var (
+		prepared   antigravityPreparedRequest
+		errPrepare error
+	)
+	if prePrepared != nil {
+		prepared = *prePrepared
+	} else {
+		prepared, errPrepare = e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false)
+	}
 	if !prepared.cooldownRejected {
 		defer reporter.TrackFailure(ctx, &err)
 	}
@@ -1125,7 +1171,7 @@ claudeLegLoop:
 				}
 				usingAICode = false
 			} else {
-				contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, nextToken, selection.ID)
+				contPayload, errCont := buildContinuationV1InternalPayload(ctx, auth, built, leg1BaseDoc, nextToken, selection.ID)
 				if errCont != nil {
 					err = errCont
 					helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -1721,91 +1767,251 @@ func encodeAntigravityNonStreamJSON(value any) []byte {
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
 
-func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []byte {
-	var (
-		responseNodeRaw           string
-		responsePartsRaw          string
-		responsePartsIndex        int
-		traceID                   string
-		finishReason              string
-		continuationToken         string
-		modelVersion              string
-		responseID                string
-		role                      string
-		usageRaw                  string
-		groundingMetadataRaw      string
-		groundingMetadataNonEmpty bool
-		citationMetadata          antigravityCitationMetadataAccumulator
-		logprobsResultRaw         string
-		logprobsResultNonEmpty    bool
-		safetyRatingsRaw          string
-		promptFeedbackRaw         string
-		candidateIndexRaw         string
-		avgLogprobsRaw            string
-		parts                     []string
-		pendingKind               string
-		pendingText               strings.Builder
-		pendingThoughtSig         string
-		pendingFromCurrentChunk   bool
-	)
+type antigravityStreamCandidateAccumulator struct {
+	key                       int
+	templateRaw               string
+	finishReason              string
+	continuationToken         string
+	role                      string
+	groundingMetadataRaw      string
+	groundingMetadataNonEmpty bool
+	citationMetadata          antigravityCitationMetadataAccumulator
+	logprobsResultRaw         string
+	logprobsResultNonEmpty    bool
+	safetyRatingsRaw          string
+	candidateIndexRaw         string
+	avgLogprobsRaw            string
+	parts                     []string
+	pendingKind               string
+	pendingText               strings.Builder
+	pendingThoughtSig         string
+	pendingFromCurrentChunk   bool
+}
 
-	flushPending := func() {
-		if pendingKind == "" {
+func (c *antigravityStreamCandidateAccumulator) flushPending() {
+	if c.pendingKind == "" {
+		return
+	}
+	text := c.pendingText.String()
+	switch c.pendingKind {
+	case "text":
+		if text == "" && c.pendingThoughtSig == "" {
+			c.pendingKind = ""
+			c.pendingText.Reset()
+			c.pendingThoughtSig = ""
+			c.pendingFromCurrentChunk = false
 			return
 		}
-		text := pendingText.String()
-		switch pendingKind {
-		case "text":
-			if text == "" && pendingThoughtSig == "" {
-				pendingKind = ""
-				pendingText.Reset()
-				pendingThoughtSig = ""
-				pendingFromCurrentChunk = false
-				return
-			}
-			part := map[string]any{"text": text}
-			if pendingThoughtSig != "" {
-				part["thoughtSignature"] = pendingThoughtSig
-			}
-			parts = append(parts, string(encodeAntigravityNonStreamJSON(part)))
-		case "thought":
-			if text == "" && pendingThoughtSig == "" {
-				pendingKind = ""
-				pendingText.Reset()
-				pendingThoughtSig = ""
-				pendingFromCurrentChunk = false
-				return
-			}
-			part := map[string]any{"thought": true, "text": text}
-			if pendingThoughtSig != "" {
-				part["thoughtSignature"] = pendingThoughtSig
-			}
-			parts = append(parts, string(encodeAntigravityNonStreamJSON(part)))
+		part := map[string]any{"text": text}
+		if c.pendingThoughtSig != "" {
+			part["thoughtSignature"] = c.pendingThoughtSig
 		}
-		pendingKind = ""
-		pendingText.Reset()
-		pendingThoughtSig = ""
-		pendingFromCurrentChunk = false
+		c.parts = append(c.parts, string(encodeAntigravityNonStreamJSON(part)))
+	case "thought":
+		if text == "" && c.pendingThoughtSig == "" {
+			c.pendingKind = ""
+			c.pendingText.Reset()
+			c.pendingThoughtSig = ""
+			c.pendingFromCurrentChunk = false
+			return
+		}
+		part := map[string]any{"thought": true, "text": text}
+		if c.pendingThoughtSig != "" {
+			part["thoughtSignature"] = c.pendingThoughtSig
+		}
+		c.parts = append(c.parts, string(encodeAntigravityNonStreamJSON(part)))
 	}
+	c.pendingKind = ""
+	c.pendingText.Reset()
+	c.pendingThoughtSig = ""
+	c.pendingFromCurrentChunk = false
+}
 
-	normalizeRawPart := func(partResult ojson.Result, hasSnakeSig, hasSnakeInline bool, sig string, inlineRaw string) string {
-		if !hasSnakeSig && !hasSnakeInline {
-			return partResult.Raw
+func normalizeAntigravityNonStreamRawPart(partResult ojson.Result, hasSnakeSig, hasSnakeInline bool, sig string, inlineRaw string) string {
+	if !hasSnakeSig && !hasSnakeInline {
+		return partResult.Raw
+	}
+	partDoc := ojson.NewDoc([]byte(partResult.Raw))
+	if hasSnakeSig {
+		if sig != "" {
+			_ = partDoc.Set("thoughtSignature", sig)
 		}
-		partDoc := ojson.NewDoc([]byte(partResult.Raw))
-		if hasSnakeSig {
+		_ = partDoc.Delete("thought_signature")
+	}
+	if hasSnakeInline {
+		if inlineRaw != "" {
+			_ = partDoc.SetRawBytes("inlineData", []byte(inlineRaw))
+		}
+		_ = partDoc.Delete("inline_data")
+	}
+	return string(partDoc.Bytes())
+}
+
+func (c *antigravityStreamCandidateAccumulator) consumeParts(partsResult ojson.Result) {
+	if !partsResult.IsArray() {
+		return
+	}
+	c.pendingFromCurrentChunk = false
+	partsResult.ForEach(func(_, part ojson.Result) bool {
+		var (
+			hasOtherField  bool
+			hasSnakeInline bool
+			hasSnakeSig    bool
+			hasText        bool
+			sig            string
+			inlineRaw      string
+			text           string
+			thought        bool
+		)
+		part.ForEach(func(pk, pv ojson.Result) bool {
+			switch pk.String() {
+			case "inline_data":
+				hasOtherField = true
+				hasSnakeInline = true
+				inlineRaw = pv.Raw
+			case "thoughtSignature":
+				sig = pv.String()
+			case "thought_signature":
+				hasSnakeSig = true
+				if sig == "" {
+					sig = pv.String()
+				}
+			case "text":
+				hasText = true
+				text = pv.String()
+			case "thought":
+				thought = pv.Bool()
+			default:
+				hasOtherField = true
+			}
+			return true
+		})
+
+		if hasOtherField {
+			c.flushPending()
+			c.parts = append(c.parts, normalizeAntigravityNonStreamRawPart(part, hasSnakeSig, hasSnakeInline, sig, inlineRaw))
+			return true
+		}
+
+		if thought || hasText {
+			if text == "" && sig == "" {
+				return true
+			}
+			kind := "text"
+			if thought {
+				kind = "thought"
+			}
+			if !thought && text == "" && sig != "" {
+				// Preserve standalone empty-text signature carriers as distinct parts so
+				// downstream translators keep streaming/non-streaming parity and never
+				// overwrite consecutive detached signatures.
+				c.flushPending()
+				c.parts = append(c.parts, string(encodeAntigravityNonStreamJSON(map[string]any{"text": "", "thoughtSignature": sig})))
+				return true
+			}
+			isThoughtTrailingSig := thought && text == "" && sig != "" && c.pendingKind == "thought" && c.pendingThoughtSig == ""
+			if c.pendingKind != "" && (c.pendingKind != kind || c.pendingThoughtSig != "" || (c.pendingFromCurrentChunk && !isThoughtTrailingSig)) {
+				c.flushPending()
+			}
+			c.pendingKind = kind
+			c.pendingText.WriteString(text)
 			if sig != "" {
-				_ = partDoc.Set("thoughtSignature", sig)
+				c.pendingThoughtSig = sig
 			}
-			_ = partDoc.Delete("thought_signature")
+			c.pendingFromCurrentChunk = true
+			return true
 		}
-		if hasSnakeInline {
-			if inlineRaw != "" {
-				_ = partDoc.SetRawBytes("inlineData", []byte(inlineRaw))
+
+		c.flushPending()
+		c.parts = append(c.parts, normalizeAntigravityNonStreamRawPart(part, hasSnakeSig, hasSnakeInline, sig, inlineRaw))
+		return true
+	})
+}
+
+func (c *antigravityStreamCandidateAccumulator) applyMetadataToDoc(doc *ojson.Doc, prefix string) {
+	if c.role != "" {
+		_ = doc.Set(prefix+"content.role", c.role)
+	}
+	if c.candidateIndexRaw != "" {
+		_ = doc.SetRaw(prefix+"index", c.candidateIndexRaw)
+	}
+	if c.avgLogprobsRaw != "" {
+		_ = doc.SetRaw(prefix+"avgLogprobs", c.avgLogprobsRaw)
+	}
+	for _, alias := range []string{
+		"finish_reason", "continuation_token", "avg_logprobs", "safety_ratings",
+		"grounding_metadata", "citation_metadata", "logprobs_result",
+	} {
+		_ = doc.Delete(prefix + alias)
+	}
+	if c.finishReason != "" {
+		_ = doc.Set(prefix+"finishReason", c.finishReason)
+	} else {
+		_ = doc.Delete(prefix + "finishReason")
+	}
+	if c.finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(c.finishReason) {
+		_ = doc.Delete(prefix + "continuationToken")
+	} else if c.continuationToken != "" {
+		_ = doc.Set(prefix+"continuationToken", c.continuationToken)
+	}
+	if c.groundingMetadataRaw != "" && (c.groundingMetadataNonEmpty || !doc.Get(prefix+"groundingMetadata").Exists()) {
+		_ = doc.SetRawBytes(prefix+"groundingMetadata", []byte(c.groundingMetadataRaw))
+	}
+	if c.citationMetadata.hasNonEmpty {
+		_ = doc.SetRawBytes(prefix+"citationMetadata", c.citationMetadata.doc.Bytes())
+	} else if c.citationMetadata.fallbackEmptyRaw != "" && !doc.Get(prefix+"citationMetadata").Exists() {
+		_ = doc.SetRawBytes(prefix+"citationMetadata", []byte(c.citationMetadata.fallbackEmptyRaw))
+	}
+	if c.logprobsResultRaw != "" && (c.logprobsResultNonEmpty || !doc.Get(prefix+"logprobsResult").Exists()) {
+		_ = doc.SetRawBytes(prefix+"logprobsResult", []byte(c.logprobsResultRaw))
+	}
+	if c.safetyRatingsRaw != "" {
+		_ = doc.SetRawBytes(prefix+"safetyRatings", []byte(c.safetyRatingsRaw))
+	}
+}
+
+func (c *antigravityStreamCandidateAccumulator) buildPartsJSON() []byte {
+	partsTotalLen := 2
+	for i, p := range c.parts {
+		if i > 0 {
+			partsTotalLen++
+		}
+		partsTotalLen += len(p)
+	}
+	partsJSON := make([]byte, 0, partsTotalLen)
+	partsJSON = append(partsJSON, '[')
+	for i, p := range c.parts {
+		if i > 0 {
+			partsJSON = append(partsJSON, ',')
+		}
+		partsJSON = append(partsJSON, p...)
+	}
+	partsJSON = append(partsJSON, ']')
+	return partsJSON
+}
+
+func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []byte {
+	var (
+		responseNodeRaw    string
+		responsePartsRaw   string
+		responsePartsIndex int
+		traceID            string
+		modelVersion       string
+		responseID         string
+		usageRaw           string
+		promptFeedbackRaw  string
+		candidates         []*antigravityStreamCandidateAccumulator
+	)
+
+	getOrCreateCandidate := func(key int) *antigravityStreamCandidateAccumulator {
+		for _, c := range candidates {
+			if c.key == key {
+				return c
 			}
-			_ = partDoc.Delete("inline_data")
 		}
-		return string(partDoc.Bytes())
+		c := &antigravityStreamCandidateAccumulator{key: key}
+		candidates = append(candidates, c)
+		return c
 	}
 
 	for _, line := range chunks {
@@ -1824,12 +2030,17 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		} else if trace := root.Get("trace_id"); trace.String() != "" {
 			traceID = trace.String()
 		}
-		var partsResult ojson.Result
 		var frameUsage, frameSnakeUsage, frameFallbackUsage ojson.Result
 		sawResponseCandidatesArray := false
 		applyCandidates := func(rv ojson.Result, isFallbackRoot bool) {
-			cand0 := rv.Get("0")
-			if !cand0.IsObject() {
+			frameCandCount := 0
+			rv.ForEach(func(_, cand ojson.Result) bool {
+				if cand.IsObject() {
+					frameCandCount++
+				}
+				return true
+			})
+			if frameCandCount == 0 {
 				return
 			}
 			// Candidate-less usage frames cannot replace the response template.
@@ -1842,99 +2053,127 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 			}
 			responsePartsRaw = ""
 			responsePartsIndex = -1
-			var frameContToken, frameSnakeContToken string
-			cand0.ForEach(func(ck, cv ojson.Result) bool {
-				switch ck.String() {
-				case "finishReason", "finish_reason":
-					if cv.Type != ojson.String && cv.Type != ojson.Number {
-						break
-					}
-					val := strings.TrimSpace(cv.String())
-					if cv.Type == ojson.Number && cv.Float() == 0 {
-						val = "0"
-					}
-					if val == "" {
-						break
-					}
-					if helps.IsNonTerminalAntigravityFinishReason(val) {
-						if strings.EqualFold(val, "CONTINUATION") && (finishReason == "" || helps.IsNonTerminalAntigravityFinishReason(finishReason)) {
-							finishReason = val
+
+			candPos := 0
+			rv.ForEach(func(_, cand ojson.Result) bool {
+				if !cand.IsObject() {
+					candPos++
+					return true
+				}
+				var acc *antigravityStreamCandidateAccumulator
+				if idxField := cand.Get("index"); idxField.Type == ojson.Number {
+					acc = getOrCreateCandidate(int(idxField.Int()))
+				} else if frameCandCount == 1 && len(candidates) == 1 {
+					// A trailing single-candidate finishReason frame without an explicit
+					// index updates the sole existing candidate even when its earlier
+					// index was non-zero.
+					acc = candidates[0]
+				} else {
+					acc = getOrCreateCandidate(candPos)
+				}
+				acc.templateRaw = cand.Raw
+
+				var (
+					partsResult         ojson.Result
+					frameContToken      string
+					frameSnakeContToken string
+				)
+				cand.ForEach(func(ck, cv ojson.Result) bool {
+					switch ck.String() {
+					case "finishReason", "finish_reason":
+						if cv.Type != ojson.String && cv.Type != ojson.Number {
+							break
 						}
-						break
-					}
-					finishReason = val
-				case "continuationToken":
-					if frameContToken == "" {
-						if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
-							frameContToken = trimmedTok
+						val := strings.TrimSpace(cv.String())
+						if cv.Type == ojson.Number && cv.Float() == 0 {
+							val = "0"
 						}
-					}
-				case "continuation_token":
-					if frameSnakeContToken == "" {
-						if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
-							frameSnakeContToken = trimmedTok
+						if val == "" {
+							break
 						}
-					}
-				case "index":
-					if cv.Type == ojson.Number {
-						candidateIndexRaw = cv.Raw
-					}
-				case "avgLogprobs", "avg_logprobs":
-					if cv.Type == ojson.Number {
-						avgLogprobsRaw = cv.Raw
-					}
-				case "safetyRatings", "safety_ratings":
-					if isNonEmptyJSONArray(cv) && cv.Raw != "" {
-						safetyRatingsRaw = cv.Raw
-					}
-				case "groundingMetadata", "grounding_metadata":
-					if cv.IsObject() && cv.Raw != "" {
-						if isNonEmptyCandidateMetadataObject(cv) {
-							groundingMetadataRaw = cv.Raw
-							groundingMetadataNonEmpty = true
-						} else if !groundingMetadataNonEmpty {
-							groundingMetadataRaw = cv.Raw
+						if helps.IsNonTerminalAntigravityFinishReason(val) {
+							if strings.EqualFold(val, "CONTINUATION") && (acc.finishReason == "" || helps.IsNonTerminalAntigravityFinishReason(acc.finishReason)) {
+								acc.finishReason = val
+							}
+							break
 						}
-					}
-				case "citationMetadata", "citation_metadata":
-					citationMetadata.merge(cv)
-				case "logprobsResult", "logprobs_result":
-					if cv.IsObject() && cv.Raw != "" {
-						if isNonEmptyCandidateMetadataObject(cv) {
-							logprobsResultRaw = cv.Raw
-							logprobsResultNonEmpty = true
-						} else if !logprobsResultNonEmpty {
-							logprobsResultRaw = cv.Raw
+						acc.finishReason = val
+					case "continuationToken":
+						if frameContToken == "" {
+							if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+								frameContToken = trimmedTok
+							}
 						}
-					}
-				case "content":
-					if cv.IsObject() {
-						cv.ForEach(func(ctk, ctv ojson.Result) bool {
-							switch ctk.String() {
-							case "role":
-								if ctv.Type == ojson.String {
-									if trimmedRole := strings.TrimSpace(ctv.String()); trimmedRole != "" {
-										role = trimmedRole
+					case "continuation_token":
+						if frameSnakeContToken == "" {
+							if trimmedTok := strings.TrimSpace(cv.String()); trimmedTok != "" {
+								frameSnakeContToken = trimmedTok
+							}
+						}
+					case "index":
+						if cv.Type == ojson.Number {
+							acc.candidateIndexRaw = cv.Raw
+						}
+					case "avgLogprobs", "avg_logprobs":
+						if cv.Type == ojson.Number {
+							acc.avgLogprobsRaw = cv.Raw
+						}
+					case "safetyRatings", "safety_ratings":
+						if isNonEmptyJSONArray(cv) && cv.Raw != "" {
+							acc.safetyRatingsRaw = cv.Raw
+						}
+					case "groundingMetadata", "grounding_metadata":
+						if cv.IsObject() && cv.Raw != "" {
+							if isNonEmptyCandidateMetadataObject(cv) {
+								acc.groundingMetadataRaw = cv.Raw
+								acc.groundingMetadataNonEmpty = true
+							} else if !acc.groundingMetadataNonEmpty {
+								acc.groundingMetadataRaw = cv.Raw
+							}
+						}
+					case "citationMetadata", "citation_metadata":
+						acc.citationMetadata.merge(cv)
+					case "logprobsResult", "logprobs_result":
+						if cv.IsObject() && cv.Raw != "" {
+							if isNonEmptyCandidateMetadataObject(cv) {
+								acc.logprobsResultRaw = cv.Raw
+								acc.logprobsResultNonEmpty = true
+							} else if !acc.logprobsResultNonEmpty {
+								acc.logprobsResultRaw = cv.Raw
+							}
+						}
+					case "content":
+						if cv.IsObject() {
+							cv.ForEach(func(ctk, ctv ojson.Result) bool {
+								switch ctk.String() {
+								case "role":
+									if ctv.Type == ojson.String {
+										if trimmedRole := strings.TrimSpace(ctv.String()); trimmedRole != "" {
+											acc.role = trimmedRole
+										}
+									}
+								case "parts":
+									partsResult = ctv
+									if !isFallbackRoot && candPos == 0 && len(candidates) == 1 {
+										responsePartsRaw = ctv.Raw
+										responsePartsIndex = ctv.Index - responseNode.Index
 									}
 								}
-							case "parts":
-								partsResult = ctv
-								if !isFallbackRoot {
-									responsePartsRaw = ctv.Raw
-									responsePartsIndex = ctv.Index - responseNode.Index
-								}
-							}
-							return true
-						})
+								return true
+							})
+						}
 					}
+					return true
+				})
+				if frameContToken != "" {
+					acc.continuationToken = frameContToken
+				} else if frameSnakeContToken != "" {
+					acc.continuationToken = frameSnakeContToken
 				}
+				acc.consumeParts(partsResult)
+				candPos++
 				return true
 			})
-			if frameContToken != "" {
-				continuationToken = frameContToken
-			} else if frameSnakeContToken != "" {
-				continuationToken = frameSnakeContToken
-			}
 		}
 		responseNode.ForEach(func(rk, rv ojson.Result) bool {
 			switch rk.String() {
@@ -1981,86 +2220,80 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		case usageRaw == "" && frameFallbackUsage.IsObject():
 			usageRaw = frameFallbackUsage.Raw
 		}
-
-		if partsResult.IsArray() {
-			pendingFromCurrentChunk = false
-			partsResult.ForEach(func(_, part ojson.Result) bool {
-				var (
-					hasOtherField  bool
-					hasSnakeInline bool
-					hasSnakeSig    bool
-					hasText        bool
-					sig            string
-					inlineRaw      string
-					text           string
-					thought        bool
-				)
-				part.ForEach(func(pk, pv ojson.Result) bool {
-					switch pk.String() {
-					case "inline_data":
-						hasOtherField = true
-						hasSnakeInline = true
-						inlineRaw = pv.Raw
-					case "thoughtSignature":
-						sig = pv.String()
-					case "thought_signature":
-						hasSnakeSig = true
-						if sig == "" {
-							sig = pv.String()
-						}
-					case "text":
-						hasText = true
-						text = pv.String()
-					case "thought":
-						thought = pv.Bool()
-					default:
-						hasOtherField = true
-					}
-					return true
-				})
-
-				if hasOtherField {
-					flushPending()
-					parts = append(parts, normalizeRawPart(part, hasSnakeSig, hasSnakeInline, sig, inlineRaw))
-					return true
-				}
-
-				if thought || hasText {
-					if text == "" && sig == "" {
-						return true
-					}
-					kind := "text"
-					if thought {
-						kind = "thought"
-					}
-					if !thought && text == "" && sig != "" {
-						// Preserve standalone empty-text signature carriers as distinct parts so
-						// downstream translators keep streaming/non-streaming parity and never
-						// overwrite consecutive detached signatures.
-						flushPending()
-						parts = append(parts, string(encodeAntigravityNonStreamJSON(map[string]any{"text": "", "thoughtSignature": sig})))
-						return true
-					}
-					isThoughtTrailingSig := thought && text == "" && sig != "" && pendingKind == "thought" && pendingThoughtSig == ""
-					if pendingKind != "" && (pendingKind != kind || pendingThoughtSig != "" || (pendingFromCurrentChunk && !isThoughtTrailingSig)) {
-						flushPending()
-					}
-					pendingKind = kind
-					pendingText.WriteString(text)
-					if sig != "" {
-						pendingThoughtSig = sig
-					}
-					pendingFromCurrentChunk = true
-					return true
-				}
-
-				flushPending()
-				parts = append(parts, normalizeRawPart(part, hasSnakeSig, hasSnakeInline, sig, inlineRaw))
-				return true
-			})
-		}
 	}
-	flushPending()
+	for _, c := range candidates {
+		c.flushPending()
+	}
+
+	applyResponseLevelMetadata := func(templateDoc *ojson.Doc) {
+		if promptFeedbackRaw != "" {
+			_ = templateDoc.SetRaw("promptFeedback", promptFeedbackRaw)
+		}
+		for _, alias := range []string{"model_version", "response_id", "prompt_feedback", "usage_metadata"} {
+			_ = templateDoc.Delete(alias)
+		}
+		if modelVersion != "" {
+			_ = templateDoc.Set("modelVersion", modelVersion)
+		}
+		if responseID != "" {
+			_ = templateDoc.Set("responseId", responseID)
+		}
+		if usageRaw != "" {
+			_ = templateDoc.SetRawBytes("usageMetadata", []byte(usageRaw))
+		} else if !templateDoc.Get("usageMetadata").Exists() {
+			_ = templateDoc.SetRawBytes("usageMetadata", []byte(`{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0}`))
+		}
+		_ = templateDoc.Delete("cpaUsageMetadata")
+	}
+
+	traceJSON := encodeAntigravityNonStreamJSON(traceID)
+
+	if len(candidates) > 1 {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			return candidates[i].key < candidates[j].key
+		})
+		var templateDoc *ojson.Doc
+		if responseNodeRaw == "" {
+			templateDoc = ojson.NewDocString(`{"candidates":[]}`)
+		} else {
+			templateDoc = ojson.NewDoc([]byte(responseNodeRaw))
+		}
+		var candArray bytes.Buffer
+		candArray.WriteByte('[')
+		for i, c := range candidates {
+			if i > 0 {
+				candArray.WriteByte(',')
+			}
+			candRaw := c.templateRaw
+			if strings.TrimSpace(candRaw) == "" {
+				candRaw = `{"content":{"role":"model","parts":[]}}`
+			}
+			candDoc := ojson.NewDoc([]byte(candRaw))
+			c.applyMetadataToDoc(candDoc, "")
+			if len(c.parts) > 0 || c.role != "" || candDoc.Get("content").IsObject() {
+				_ = candDoc.SetRawBytes("content.parts", c.buildPartsJSON())
+			}
+			candArray.Write(candDoc.Bytes())
+		}
+		candArray.WriteByte(']')
+		_ = templateDoc.SetRawBytes("candidates", candArray.Bytes())
+		applyResponseLevelMetadata(templateDoc)
+		templateBytes := templateDoc.Bytes()
+		output := make([]byte, 0, len(templateBytes)+len(traceJSON)+28)
+		output = append(output, `{"response":`...)
+		output = append(output, templateBytes...)
+		output = append(output, `,"traceId":`...)
+		output = append(output, traceJSON...)
+		output = append(output, '}')
+		return output
+	}
+
+	var singleCand *antigravityStreamCandidateAccumulator
+	if len(candidates) == 1 {
+		singleCand = candidates[0]
+	} else {
+		singleCand = &antigravityStreamCandidateAccumulator{}
+	}
 
 	var templateDoc *ojson.Doc
 	if responseNodeRaw == "" {
@@ -2081,85 +2314,22 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 		_ = templateDoc.SetRawBytes("candidates.0.content.parts", []byte(antigravityPartsPlaceholder))
 	}
 
-	if role != "" {
-		_ = templateDoc.Set("candidates.0.content.role", role)
-	}
-	if candidateIndexRaw != "" {
-		_ = templateDoc.SetRaw("candidates.0.index", candidateIndexRaw)
-	}
-	if avgLogprobsRaw != "" {
-		_ = templateDoc.SetRaw("candidates.0.avgLogprobs", avgLogprobsRaw)
-	}
-	if promptFeedbackRaw != "" {
-		_ = templateDoc.SetRaw("promptFeedback", promptFeedbackRaw)
-	}
-	for _, alias := range []string{
-		"model_version", "response_id", "prompt_feedback", "usage_metadata",
-		"candidates.0.finish_reason", "candidates.0.continuation_token", "candidates.0.avg_logprobs", "candidates.0.safety_ratings",
-		"candidates.0.grounding_metadata", "candidates.0.citation_metadata", "candidates.0.logprobs_result",
-	} {
-		_ = templateDoc.Delete(alias)
-	}
-	if finishReason != "" {
-		_ = templateDoc.Set("candidates.0.finishReason", finishReason)
-	} else {
-		_ = templateDoc.Delete("candidates.0.finishReason")
-	}
-	if finishReason != "" && !helps.IsNonTerminalAntigravityFinishReason(finishReason) {
-		_ = templateDoc.Delete("candidates.0.continuationToken")
-	} else if continuationToken != "" {
-		_ = templateDoc.Set("candidates.0.continuationToken", continuationToken)
-	}
-	if groundingMetadataRaw != "" && (groundingMetadataNonEmpty || !templateDoc.Get("candidates.0.groundingMetadata").Exists()) {
-		_ = templateDoc.SetRawBytes("candidates.0.groundingMetadata", []byte(groundingMetadataRaw))
-	}
-	if citationMetadata.hasNonEmpty {
-		_ = templateDoc.SetRawBytes("candidates.0.citationMetadata", citationMetadata.doc.Bytes())
-	} else if citationMetadata.fallbackEmptyRaw != "" && !templateDoc.Get("candidates.0.citationMetadata").Exists() {
-		_ = templateDoc.SetRawBytes("candidates.0.citationMetadata", []byte(citationMetadata.fallbackEmptyRaw))
-	}
-	if logprobsResultRaw != "" && (logprobsResultNonEmpty || !templateDoc.Get("candidates.0.logprobsResult").Exists()) {
-		_ = templateDoc.SetRawBytes("candidates.0.logprobsResult", []byte(logprobsResultRaw))
-	}
-	if safetyRatingsRaw != "" {
-		_ = templateDoc.SetRawBytes("candidates.0.safetyRatings", []byte(safetyRatingsRaw))
-	}
-	if modelVersion != "" {
-		_ = templateDoc.Set("modelVersion", modelVersion)
-	}
-	if responseID != "" {
-		_ = templateDoc.Set("responseId", responseID)
-	}
-	if usageRaw != "" {
-		_ = templateDoc.SetRawBytes("usageMetadata", []byte(usageRaw))
-	} else if !templateDoc.Get("usageMetadata").Exists() {
-		_ = templateDoc.SetRawBytes("usageMetadata", []byte(`{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0}`))
-	}
-	_ = templateDoc.Delete("cpaUsageMetadata")
+	singleCand.applyMetadataToDoc(templateDoc, "candidates.0.")
+	applyResponseLevelMetadata(templateDoc)
 	templateBytes := templateDoc.Bytes()
 
 	partsTotalLen := 2
-	for i, p := range parts {
+	for i, p := range singleCand.parts {
 		if i > 0 {
 			partsTotalLen++
 		}
 		partsTotalLen += len(p)
 	}
 
-	traceJSON := encodeAntigravityNonStreamJSON(traceID)
 	placeholder := ojson.GetBytesNoCopy(templateBytes, "candidates.0.content.parts")
 	placeholderIdx := placeholder.Index
 	if placeholder.Raw != antigravityPartsPlaceholder || placeholderIdx <= 0 {
-		partsJSON := make([]byte, 0, partsTotalLen)
-		partsJSON = append(partsJSON, '[')
-		for i, p := range parts {
-			if i > 0 {
-				partsJSON = append(partsJSON, ',')
-			}
-			partsJSON = append(partsJSON, p...)
-		}
-		partsJSON = append(partsJSON, ']')
-		_ = templateDoc.SetRawBytes("candidates.0.content.parts", partsJSON)
+		_ = templateDoc.SetRawBytes("candidates.0.content.parts", singleCand.buildPartsJSON())
 		templateBytes = templateDoc.Bytes()
 		output := make([]byte, 0, len(templateBytes)+len(traceJSON)+28)
 		output = append(output, `{"response":`...)
@@ -2174,7 +2344,7 @@ func (e *AntigravityExecutor) convertStreamChunksToNonStream(chunks [][]byte) []
 	output = append(output, `{"response":`...)
 	output = append(output, templateBytes[:placeholderIdx]...)
 	output = append(output, '[')
-	for i, p := range parts {
+	for i, p := range singleCand.parts {
 		if i > 0 {
 			output = append(output, ',')
 		}

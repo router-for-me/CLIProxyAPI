@@ -6306,6 +6306,33 @@
       }
     },
     {
+      "id": "gemini-nano-banana-3",
+      "object": "model",
+      "owned_by": "antigravity",
+      "type": "antigravity",
+      "display_name": "Gemini Nano Banana 3",
+      "name": "gemini-nano-banana-3",
+      "description": "Gemini Nano Banana 3",
+      "context_length": 131072,
+      "max_completion_tokens": 65536,
+      "thinking": {
+        "levels": [
+          "minimal",
+          "medium",
+          "high"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "supportedOutputModalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
       "id": "gpt-oss-120b-medium",
       "object": "model",
       "owned_by": "antigravity",

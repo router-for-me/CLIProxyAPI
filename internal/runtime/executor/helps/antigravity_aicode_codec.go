@@ -492,6 +492,37 @@ func canonicalizeAICodeThinkingConfigAtDoc(doc *ojson.Doc, genConfigPath string)
 	}
 }
 
+func canonicalizeAICodeImageConfigAtDoc(doc *ojson.Doc, genConfigPath string) {
+	if doc == nil || !doc.Get(genConfigPath).IsObject() {
+		return
+	}
+	imgPath := genConfigPath + ".imageConfig"
+	snakeImgPath := genConfigPath + ".image_config"
+	if snakeImg := doc.Get(snakeImgPath); snakeImg.Exists() {
+		if snakeImg.IsObject() {
+			MergeAntigravityProtoObjectDoc(doc, imgPath, snakeImg)
+		}
+		_ = doc.Delete(snakeImgPath)
+	}
+	if doc.Get(imgPath).IsObject() {
+		canonicalizeAICodeFieldAliasesDoc(doc, imgPath+".aspectRatio", imgPath+".aspect_ratio")
+		canonicalizeAICodeFieldAliasesDoc(doc, imgPath+".imageSize", imgPath+".image_size")
+		canonicalizeAICodeFieldAliasesDoc(doc, imgPath+".personGeneration", imgPath+".person_generation")
+		optsPath := imgPath + ".imageOutputOptions"
+		snakeOptsPath := imgPath + ".image_output_options"
+		if snakeOpts := doc.Get(snakeOptsPath); snakeOpts.Exists() {
+			if snakeOpts.IsObject() {
+				MergeAntigravityProtoObjectDoc(doc, optsPath, snakeOpts)
+			}
+			_ = doc.Delete(snakeOptsPath)
+		}
+		if doc.Get(optsPath).IsObject() {
+			canonicalizeAICodeFieldAliasesDoc(doc, optsPath+".mimeType", optsPath+".mime_type")
+			canonicalizeAICodeFieldAliasesDoc(doc, optsPath+".compressionQuality", optsPath+".compression_quality")
+		}
+	}
+}
+
 func canonicalizeAICodeGenerationConfigFieldsAtDoc(doc *ojson.Doc, genConfigPath string) {
 	if doc == nil || !doc.Get(genConfigPath).IsObject() {
 		return
@@ -500,6 +531,7 @@ func canonicalizeAICodeGenerationConfigFieldsAtDoc(doc *ojson.Doc, genConfigPath
 		canonicalizeAICodeFieldAliasesDoc(doc, genConfigPath+"."+pair[0], genConfigPath+"."+pair[1])
 	}
 	canonicalizeAICodeThinkingConfigAtDoc(doc, genConfigPath)
+	canonicalizeAICodeImageConfigAtDoc(doc, genConfigPath)
 }
 
 func scrubAICodeThinkingConfigAtDoc(doc *ojson.Doc, genConfigPath string) {
@@ -540,12 +572,18 @@ func canonicalizeAICodeGenerationConfigDoc(doc *ojson.Doc) {
 				pruneBlankAICodeThinkingLevelAtDoc(doc, dstPath+".thinkingConfig")
 				pruneBlankAICodeThinkingLevelAtDoc(doc, aliasPath+".thinkingConfig")
 				pruneBlankAICodeThinkingLevelAtDoc(doc, aliasPath+".thinking_config")
-				MergeAntigravityProtoObjectDoc(doc, dstPath, alias, "thinkingconfig")
+				MergeAntigravityProtoObjectDoc(doc, dstPath, alias, "thinkingconfig", "imageconfig")
 				if tc := doc.Get(aliasPath + ".thinkingConfig"); tc.IsObject() {
 					MergeAntigravityProtoObjectDoc(doc, dstPath+".thinkingConfig", tc)
 				}
 				if tcSnake := doc.Get(aliasPath + ".thinking_config"); tcSnake.IsObject() {
 					MergeAntigravityProtoObjectDoc(doc, dstPath+".thinkingConfig", tcSnake)
+				}
+				if ic := doc.Get(aliasPath + ".imageConfig"); ic.IsObject() {
+					MergeAntigravityProtoObjectDoc(doc, dstPath+".imageConfig", ic)
+				}
+				if icSnake := doc.Get(aliasPath + ".image_config"); icSnake.IsObject() {
+					MergeAntigravityProtoObjectDoc(doc, dstPath+".imageConfig", icSnake)
 				}
 			}
 		}
