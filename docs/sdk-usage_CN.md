@@ -5,21 +5,20 @@
 ## 安装与导入
 
 ```bash
-go get github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy
+go get github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy
 ```
 
 ```go
 import (
     "context"
     "errors"
-    "time"
 
-    "github.com/router-for-me/CLIProxyAPI/v6/internal/config"
-    "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy"
+    "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
+    "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 ```
 
-注意模块路径包含 `/v6`。
+注意模块路径包含 `/v8`。
 
 ## 最小可用示例
 
@@ -45,7 +44,7 @@ if err := svc.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 
 ## 服务器可选项（中间件、路由、日志）
 
-通过 `WithServerOptions` 自定义：
+通过 `WithServerOptions` 自定义。选项函数位于 `sdk/api`，相关类型来自 `sdk/api/handlers`、`sdk/config` 与 `sdk/logging`：
 
 ```go
 svc, _ := cliproxy.NewBuilder().
@@ -53,15 +52,15 @@ svc, _ := cliproxy.NewBuilder().
   WithConfigPath("config.yaml").
   WithServerOptions(
     // 追加全局中间件
-    cliproxy.WithMiddleware(func(c *gin.Context) { c.Header("X-Embed", "1"); c.Next() }),
+    api.WithMiddleware(func(c *gin.Context) { c.Header("X-Embed", "1"); c.Next() }),
     // 提前调整 gin 引擎（如 CORS、trusted proxies）
-    cliproxy.WithEngineConfigurator(func(e *gin.Engine) { e.ForwardedByClientIP = true }),
+    api.WithEngineConfigurator(func(e *gin.Engine) { e.ForwardedByClientIP = true }),
     // 在默认路由之后追加自定义路由
-    cliproxy.WithRouterConfigurator(func(e *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
+    api.WithRouterConfigurator(func(e *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
       e.GET("/healthz", func(c *gin.Context) { c.String(200, "ok") })
     }),
     // 覆盖请求日志的创建（启用/目录）
-    cliproxy.WithRequestLoggerFactory(func(cfg *config.Config, cfgPath string) logging.RequestLogger {
+    api.WithRequestLoggerFactory(func(cfg *config.Config, cfgPath string) logging.RequestLogger {
       return logging.NewFileRequestLogger(true, "logs", filepath.Dir(cfgPath))
     }),
   ).
@@ -74,21 +73,25 @@ svc, _ := cliproxy.NewBuilder().
 
 - 仅当 `config.yaml` 中设置了 `remote-management.secret-key` 时才会挂载管理端点。
 - 远程访问还需要 `remote-management.allow-remote: true`。
-- 具体端点见 MANAGEMENT_API_CN.md。内嵌服务器会在配置端口下暴露 `/v0/management`。
+- 具体端点见 [management-api-v8.md](management-api-v8.md)。内嵌服务器会在配置端口下暴露 `/v8/management`（以及旧版 `/v0/management`）。
 
 ## 使用核心鉴权管理器
 
-服务内部使用核心 `auth.Manager` 负责选择、执行、自动刷新。内嵌时可自定义其传输或钩子：
+服务内部使用核心 `auth.Manager` 负责选择、执行、自动刷新。内嵌时可自定义其传输或钩子（`sdkauth` 为 `sdk/auth`，`coreauth` 为 `sdk/cliproxy/auth`）：
 
 ```go
-core := coreauth.NewManager(coreauth.NewFileStore(cfg.AuthDir), nil, nil)
-core.SetRoundTripperProvider(myRTProvider) // 按账户返回 *http.Transport
+store := sdkauth.NewFileTokenStore()
+store.SetBaseDir(cfg.AuthDir)
+core := coreauth.NewManager(store, nil, nil)
 
 svc, _ := cliproxy.NewBuilder().
     WithConfig(cfg).
     WithConfigPath("config.yaml").
     WithCoreAuthManager(core).
     Build()
+
+// Build 会安装默认的 transport provider，因此需在其后设置自定义实现。
+core.SetRoundTripperProvider(myRTProvider{}) // 按账户返回 *http.Transport
 ```
 
 实现每个账户的自定义传输：
@@ -109,8 +112,9 @@ func (myRTProvider) RoundTripperFor(a *coreauth.Auth) http.RoundTripper {
 resp, err := core.Execute(ctx, []string{"gemini"}, req, opts)
 
 // 流式
-chunks, err := core.ExecuteStream(ctx, []string{"gemini"}, req, opts)
-for ch := range chunks { /* ... */ }
+stream, err := core.ExecuteStream(ctx, []string{"gemini"}, req, opts)
+if err != nil { /* ... */ }
+for chunk := range stream.Chunks { /* chunk.Payload, chunk.Err */ }
 ```
 
 说明：运行 `Service` 时会自动注册内置的提供商执行器；若仅单独使用 `Manager` 而不启动 HTTP 服务器，则需要自行实现并注册满足 `auth.ProviderExecutor` 的执行器。
@@ -148,7 +152,7 @@ svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath("config.yaml").Wi
 
 ## 关闭
 
-`Run` 内部会延迟调用 `Shutdown`，因此只需取消父上下文即可。若需手动停止：
+`Run` 内部会延迟调用 `Shutdown`，因此只需取消父上下文即可。若需手动停止（还需导入 `time`）：
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -160,5 +164,4 @@ _ = svc.Shutdown(ctx)
 
 - 热更新：`config.yaml` 与 `auths/` 变化会被自动侦测并应用。
 - 请求日志可通过管理 API 在运行时开关。
-- `gemini-web.*` 相关配置在内嵌服务器中会被遵循。
 

@@ -5,21 +5,20 @@ The `sdk/cliproxy` module exposes the proxy as a reusable Go library so external
 ## Install & Import
 
 ```bash
-go get github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy
+go get github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy
 ```
 
 ```go
 import (
     "context"
     "errors"
-    "time"
 
-    "github.com/router-for-me/CLIProxyAPI/v6/internal/config"
-    "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy"
+    "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
+    "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 ```
 
-Note the `/v6` module path.
+Note the `/v8` module path.
 
 ## Minimal Embed
 
@@ -45,7 +44,7 @@ The service manages config/auth watching, background token refresh, and graceful
 
 ## Server Options (middleware, routes, logs)
 
-The server accepts options via `WithServerOptions`:
+The server accepts options via `WithServerOptions`. The option helpers live in `sdk/api`; the types they use come from `sdk/api/handlers`, `sdk/config` and `sdk/logging`:
 
 ```go
 svc, _ := cliproxy.NewBuilder().
@@ -53,15 +52,15 @@ svc, _ := cliproxy.NewBuilder().
   WithConfigPath("config.yaml").
   WithServerOptions(
     // Add global middleware
-    cliproxy.WithMiddleware(func(c *gin.Context) { c.Header("X-Embed", "1"); c.Next() }),
+    api.WithMiddleware(func(c *gin.Context) { c.Header("X-Embed", "1"); c.Next() }),
     // Tweak gin engine early (CORS, trusted proxies, etc.)
-    cliproxy.WithEngineConfigurator(func(e *gin.Engine) { e.ForwardedByClientIP = true }),
+    api.WithEngineConfigurator(func(e *gin.Engine) { e.ForwardedByClientIP = true }),
     // Add your own routes after defaults
-    cliproxy.WithRouterConfigurator(func(e *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
+    api.WithRouterConfigurator(func(e *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
       e.GET("/healthz", func(c *gin.Context) { c.String(200, "ok") })
     }),
     // Override request log writer/dir
-    cliproxy.WithRequestLoggerFactory(func(cfg *config.Config, cfgPath string) logging.RequestLogger {
+    api.WithRequestLoggerFactory(func(cfg *config.Config, cfgPath string) logging.RequestLogger {
       return logging.NewFileRequestLogger(true, "logs", filepath.Dir(cfgPath))
     }),
   ).
@@ -74,21 +73,25 @@ These options mirror the internals used by the CLI server.
 
 - Management endpoints are mounted only when `remote-management.secret-key` is set in `config.yaml`.
 - Remote access additionally requires `remote-management.allow-remote: true`.
-- See MANAGEMENT_API.md for endpoints. Your embedded server exposes them under `/v0/management` on the configured port.
+- See [management-api-v8.md](management-api-v8.md) for endpoints. Your embedded server exposes them under `/v8/management` (and the older `/v0/management`) on the configured port.
 
 ## Using the Core Auth Manager
 
-The service uses a core `auth.Manager` for selection, execution, and auto‑refresh. When embedding, you can provide your own manager to customize transports or hooks:
+The service uses a core `auth.Manager` for selection, execution, and auto‑refresh. When embedding, you can provide your own manager to customize transports or hooks (`sdkauth` is `sdk/auth`, `coreauth` is `sdk/cliproxy/auth`):
 
 ```go
-core := coreauth.NewManager(coreauth.NewFileStore(cfg.AuthDir), nil, nil)
-core.SetRoundTripperProvider(myRTProvider) // per‑auth *http.Transport
+store := sdkauth.NewFileTokenStore()
+store.SetBaseDir(cfg.AuthDir)
+core := coreauth.NewManager(store, nil, nil)
 
 svc, _ := cliproxy.NewBuilder().
     WithConfig(cfg).
     WithConfigPath("config.yaml").
     WithCoreAuthManager(core).
     Build()
+
+// Build installs the default transport provider, so set yours afterwards.
+core.SetRoundTripperProvider(myRTProvider{}) // per‑auth *http.Transport
 ```
 
 Implement a custom per‑auth transport:
@@ -109,8 +112,9 @@ Programmatic execution is available on the manager:
 resp, err := core.Execute(ctx, []string{"gemini"}, req, opts)
 
 // Streaming
-chunks, err := core.ExecuteStream(ctx, []string{"gemini"}, req, opts)
-for ch := range chunks { /* ... */ }
+stream, err := core.ExecuteStream(ctx, []string{"gemini"}, req, opts)
+if err != nil { /* ... */ }
+for chunk := range stream.Chunks { /* chunk.Payload, chunk.Err */ }
 ```
 
 Note: Built‑in provider executors are wired automatically when you run the `Service`. If you want to use `Manager` stand‑alone without the HTTP server, you must register your own executors that implement `auth.ProviderExecutor`.
@@ -148,7 +152,7 @@ svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath("config.yaml").Wi
 
 ## Shutdown
 
-`Run` defers `Shutdown`, so cancelling the parent context is enough. To stop manually:
+`Run` defers `Shutdown`, so cancelling the parent context is enough. To stop manually (this also needs the `time` import):
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -160,4 +164,3 @@ _ = svc.Shutdown(ctx)
 
 - Hot reload: changes to `config.yaml` and `auths/` are picked up automatically.
 - Request logging can be toggled at runtime via the Management API.
-- Gemini Web features (`gemini-web.*`) are honored in the embedded server.

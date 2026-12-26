@@ -5,7 +5,7 @@
 - 注册请求/响应翻译器进行协议转换
 - 注册模型以出现在 `/v1/models`
 
-示例基于 Go 1.24+ 与 v6 模块路径。
+示例基于 Go 1.26+ 与 v8 模块路径。
 
 ## 概念
 
@@ -22,10 +22,11 @@ package myprov
 
 import (
     "context"
+    "errors"
     "net/http"
 
-    coreauth "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/auth"
-    clipexec "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/executor"
+    coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+    clipexec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type Executor struct{}
@@ -43,19 +44,34 @@ func (Executor) Execute(ctx context.Context, a *coreauth.Auth, req clipexec.Requ
     return clipexec.Response{Payload: []byte(`{"ok":true}`)}, nil
 }
 
-func (Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (<-chan clipexec.StreamChunk, error) {
+func (Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (*clipexec.StreamResult, error) {
     ch := make(chan clipexec.StreamChunk, 1)
-    go func() { defer close(ch); ch <- clipexec.StreamChunk{Payload: []byte("data: {\\"done\\":true}\\n\\n")} }()
-    return ch, nil
+    go func() { defer close(ch); ch <- clipexec.StreamChunk{Payload: []byte("data: {\"done\":true}\n\n")} }()
+    return &clipexec.StreamResult{Chunks: ch}, nil
+}
+
+func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (clipexec.Response, error) {
+    return clipexec.Response{}, errors.New("count tokens not implemented")
+}
+
+// HttpRequest 注入凭据后发送原始 HTTP 请求，并优先使用按账户的 transport
+func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
+    httpReq := req.WithContext(ctx)
+    if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
+    client := &http.Client{}
+    if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }
+    return client.Do(httpReq)
 }
 
 func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) { return a, nil }
 ```
 
-在启动服务前将执行器注册到核心管理器：
+在启动服务前将执行器注册到核心管理器（`sdkauth` 为 `sdk/auth`）：
 
 ```go
-core := coreauth.NewManager(coreauth.NewFileStore(cfg.AuthDir), nil, nil)
+store := sdkauth.NewFileTokenStore()
+store.SetBaseDir(cfg.AuthDir)
+core := coreauth.NewManager(store, nil, nil)
 core.RegisterExecutor(myprov.Executor{})
 svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(cfgPath).WithCoreAuthManager(core).Build()
 ```
@@ -77,7 +93,7 @@ package myprov
 
 import (
   "context"
-  sdktr "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator"
+  sdktr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -87,12 +103,12 @@ const (
 
 func init() {
   sdktr.Register(FOpenAI, FMyProv,
-    func(model string, raw []byte, stream bool) []byte { return convertOpenAIToMyProv(model, raw, stream) },
+    func(model string, raw []byte, stream bool) ([]byte, error) { return convertOpenAIToMyProv(model, raw, stream), nil },
     sdktr.ResponseTransform{
-      Stream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) []string {
+      Stream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) [][]byte {
         return convertStreamMyProvToOpenAI(model, originalReq, translatedReq, raw)
       },
-      NonStream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) string {
+      NonStream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) []byte {
         return convertMyProvToOpenAI(model, originalReq, translatedReq, raw)
       },
     },
@@ -117,7 +133,7 @@ cliproxy.GlobalModelRegistry().RegisterClient(authID, "myprov", models)
 
 ## 凭据与传输
 
-- 使用 `Manager.SetRoundTripperProvider` 注入按账户的 `*http.Transport`（例如代理）：
+- 使用 `Manager.SetRoundTripperProvider` 注入按账户的 `*http.Transport`（例如代理）。请在 `Build()` 之后调用，因为 `Build()` 会安装默认实现：
   ```go
   core.SetRoundTripperProvider(myProvider) // 按账户返回 transport
   ```

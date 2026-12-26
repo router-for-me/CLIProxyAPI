@@ -5,7 +5,7 @@ This guide explains how to extend the embedded proxy with custom providers and s
 - Register request/response translators for schema conversion
 - Register models so they appear in `/v1/models`
 
-The examples use Go 1.24+ and the v6 module path.
+The examples use Go 1.26+ and the v8 module path.
 
 ## Concepts
 
@@ -22,10 +22,11 @@ package myprov
 
 import (
   "context"
+  "errors"
   "net/http"
 
-  coreauth "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/auth"
-  clipexec "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/executor"
+  coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+  clipexec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type Executor struct{}
@@ -34,21 +35,34 @@ func (Executor) Identifier() string { return "myprov" }
 
 // Optional: mutate outbound HTTP requests with credentials
 func (Executor) PrepareRequest(req *http.Request, a *coreauth.Auth) error {
-  // Example: req.Header.Set("Authorization", "Bearer "+a.APIKey)
+  // Example: req.Header.Set("Authorization", "Bearer "+a.Attributes["api_key"])
   return nil
 }
 
 func (Executor) Execute(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (clipexec.Response, error) {
   // Build HTTP request based on req.Payload (already translated into provider format)
-  // Use per‑auth transport if provided: transport := a.RoundTripper // via RoundTripperProvider
+  // Use per‑auth transport if provided: rt, _ := ctx.Value("cliproxy.roundtripper").(http.RoundTripper)
   // Perform call and return provider JSON payload
   return clipexec.Response{Payload: []byte(`{"ok":true}`)}, nil
 }
 
-func (Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (<-chan clipexec.StreamChunk, error) {
+func (Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (*clipexec.StreamResult, error) {
   ch := make(chan clipexec.StreamChunk, 1)
   go func() { defer close(ch); ch <- clipexec.StreamChunk{Payload: []byte("data: {\"done\":true}\n\n")} }()
-  return ch, nil
+  return &clipexec.StreamResult{Chunks: ch}, nil
+}
+
+func (Executor) CountTokens(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (clipexec.Response, error) {
+  return clipexec.Response{}, errors.New("count tokens not implemented")
+}
+
+// HttpRequest sends a raw HTTP request with the credentials injected, using the per‑auth transport if provided
+func (e Executor) HttpRequest(ctx context.Context, a *coreauth.Auth, req *http.Request) (*http.Response, error) {
+  httpReq := req.WithContext(ctx)
+  if err := e.PrepareRequest(httpReq, a); err != nil { return nil, err }
+  client := &http.Client{}
+  if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok { client.Transport = rt }
+  return client.Do(httpReq)
 }
 
 func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
@@ -57,10 +71,12 @@ func (Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, 
 }
 ```
 
-Register the executor with the core manager before starting the service:
+Register the executor with the core manager before starting the service (`sdkauth` is `sdk/auth`):
 
 ```go
-core := coreauth.NewManager(coreauth.NewFileStore(cfg.AuthDir), nil, nil)
+store := sdkauth.NewFileTokenStore()
+store.SetBaseDir(cfg.AuthDir)
+core := coreauth.NewManager(store, nil, nil)
 core.RegisterExecutor(myprov.Executor{})
 svc, _ := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(cfgPath).WithCoreAuthManager(core).Build()
 ```
@@ -82,7 +98,7 @@ package myprov
 
 import (
   "context"
-  sdktr "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator"
+  sdktr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -93,13 +109,13 @@ const (
 func init() {
   sdktr.Register(FOpenAI, FMyProv,
     // Request transform (model, rawJSON, stream)
-    func(model string, raw []byte, stream bool) []byte { return convertOpenAIToMyProv(model, raw, stream) },
+    func(model string, raw []byte, stream bool) ([]byte, error) { return convertOpenAIToMyProv(model, raw, stream), nil },
     // Response transform (stream & non‑stream)
     sdktr.ResponseTransform{
-      Stream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) []string {
+      Stream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) [][]byte {
         return convertStreamMyProvToOpenAI(model, originalReq, translatedReq, raw)
       },
-      NonStream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) string {
+      NonStream: func(ctx context.Context, model string, originalReq, translatedReq, raw []byte, param *any) []byte {
         return convertMyProvToOpenAI(model, originalReq, translatedReq, raw)
       },
     },
@@ -124,7 +140,7 @@ The embedded server calls this automatically for built‑in providers; for custo
 
 ## Credentials & Transports
 
-- Use `Manager.SetRoundTripperProvider` to inject per‑auth `*http.Transport` (e.g., proxy):
+- Use `Manager.SetRoundTripperProvider` to inject per‑auth `*http.Transport` (e.g., proxy). Call it after `Build()`, which installs the default provider:
   ```go
   core.SetRoundTripperProvider(myProvider) // returns transport per auth
   ```
