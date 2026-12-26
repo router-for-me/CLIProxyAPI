@@ -32,6 +32,11 @@ type SDKConfig struct {
 	// Config.EffectiveResponseCompression.
 	ResponseCompression ResponseCompressionConfig `yaml:"response-compression" json:"-"`
 
+	// ResponsesWebSocket configures opt-in resource budgets for downstream
+	// /v1/responses WebSocket connections, sessions, and transcript memory.
+	// All fields default to 0 (unlimited). Configured under server.responses-websocket.
+	ResponsesWebSocket ResponsesWebSocketConfig `yaml:"responses-websocket" json:"responses-websocket"`
+
 	// Client configures client-facing compatibility behavior.
 	Client ClientConfig `yaml:"client" json:"client"`
 
