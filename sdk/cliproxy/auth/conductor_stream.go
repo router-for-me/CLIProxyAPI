@@ -270,7 +270,11 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if retryAfterFromError(err) != nil {
 		return true
 	}
-	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
+	status := statusCodeFromError(err)
+	if status == http.StatusBadGateway && errorCodeFromError(err) == ErrorCodeTransientTransport {
+		return true
+	}
+	if status == http.StatusTooManyRequests && isCredentialScopedError(err) {
 		return true
 	}
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
