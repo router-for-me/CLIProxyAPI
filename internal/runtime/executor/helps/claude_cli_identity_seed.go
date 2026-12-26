@@ -73,8 +73,9 @@ func PrepareClaudeCLIFingerprintAuth(auth *cliproxyauth.Auth, seed string, synth
 // EnsureClaudeCLIFingerprintIdentity prepares auth.Metadata so the shared
 // ApplyClaudeCredentialMetadata path can run.
 //
-// When synthesizeMissing is false (real OAuth), this is a no-op: missing account
-// or device data must surface as credential errors.
+// When synthesizeMissing is false (real OAuth), this is a no-op: missing device
+// data must surface as credential errors, and a missing account_uuid leaves the
+// caller's identity in place (see ApplyClaudeCredentialMetadataDoc).
 // When synthesizeMissing is true (fingerprint-profile=claude-code-cli on API keys),
 // missing account_uuid / device pool are filled with stable values derived from seed.
 // Callers that hold a shared Auth must use PrepareClaudeCLIFingerprintAuth instead.
