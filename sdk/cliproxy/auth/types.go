@@ -187,6 +187,7 @@ type Auth struct {
 	quotaForceCooldownUntil      time.Time `json:"-"`
 	credQuotaForceUntil          time.Time `json:"-"`
 	credentialRetryAfter         time.Time `json:"-"`
+	refreshFailureRetryAfter     time.Time `json:"-"`
 	authCredentialRebindUntil    time.Time `json:"-"`
 	nonAuthCredentialRetryAfter  time.Time `json:"-"`
 	nonAuthCredentialLastError   *Error    `json:"-"`

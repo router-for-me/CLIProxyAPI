@@ -304,6 +304,9 @@ func checkWindowsRefreshReadinessWithState(ctx context.Context, state *windowsPo
 	if state == nil {
 		return nil
 	}
+	if IsInboundRequestRefresh(ctx) {
+		return state.checkInboundRequestReadiness(label)
+	}
 	return state.checkReadiness(label)
 }
 
