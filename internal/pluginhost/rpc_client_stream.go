@@ -19,7 +19,7 @@ func (a *rpcPluginAdapter) ExecuteStream(ctx context.Context, req pluginapi.Exec
 		gate = newStreamGate()
 	}
 	streamID, chunks, cleanupStream := a.host.streams.openGated(ctx, a.id, a.instance, helps.PluginUsageMeasurementCollectorFromContext(ctx), gate)
-	callbackID, closeCallback := a.openHostCallbackContext(ctx)
+	callbackID, closeCallback := a.openHostCallbackContext(withCallbackExecutionAuthID(ctx, req.AuthID))
 	cleanup := combinedCleanup(cleanupStream, closeCallback)
 	rpcReq := rpcExecutorRequest{
 		ExecutorRequest: req,
