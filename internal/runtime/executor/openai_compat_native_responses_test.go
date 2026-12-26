@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,9 +15,9 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -32,7 +33,7 @@ func newNativeResponsesTestExecutor(t *testing.T, handler http.HandlerFunc) (*Op
 		},
 	}}}
 	auth := &cliproxyauth.Auth{
-		Provider: "openai-compatibility",
+		Provider: "openai-compatible-platform",
 		Attributes: map[string]string{
 			"base_url":    server.URL + "/v1",
 			"api_key":     "fixture-key",
@@ -132,10 +133,7 @@ func TestOpenAICompatExecutorNativeResponsesStream(t *testing.T) {
 		_, _ = io.WriteString(w, frames)
 	})
 	payload := []byte(`{"model":"native-model","input":"check","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)
-	capture := &multiProviderUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 4)}
-	coreusage.RegisterNamedPlugin(t.Name(), capture)
-	t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), multiProviderNoopUsagePlugin{}) })
-	ctx := coreusage.WithRequestedModelAlias(t.Context(), t.Name())
+	ctx, capture := captureUpstreamUsage(t)
 	result, err := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{Model: "native-model", Payload: payload}, cliproxyexecutor.Options{
 		SourceFormat: translator.FormatOpenAIResponse, ResponseFormat: translator.FormatOpenAIResponse, Stream: true,
 	})
@@ -422,5 +420,140 @@ func TestOpenAICompatExecutorNativeResponsesNoFallback(t *testing.T) {
 		if calls.Load() != 1 || err == nil || !strings.Contains(err.Error(), "invalid tool") {
 			t.Fatalf("HTTP %d: calls=%d, err=%v", code, calls.Load(), err)
 		}
+	}
+}
+
+func TestOpenAICompatExecutorNativeResponsesAfterAuth(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			exec, auth := newNativeResponsesTestExecutor(t, func(w http.ResponseWriter, r *http.Request) {
+				body, errRead := io.ReadAll(r.Body)
+				if errRead != nil {
+					t.Error(errRead)
+				}
+				if r.URL.Path != "/v1/responses" || ojson.GetBytes(body, "model").String() != "native-model" {
+					t.Errorf("unexpected upstream route %s: %s", r.URL.Path, body)
+				}
+				if ojson.GetBytes(body, "input.#").Int() != 1 || ojson.GetBytes(body, "input.0.content").String() != "hello" ||
+					ojson.GetBytes(body, "reasoning.effort").String() != "xhigh" || ojson.GetBytes(body, "reasoning.summary").String() != "auto" {
+					t.Errorf("expected the last effort update without control items: %s", body)
+				}
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, nativeResponsesCreated+nativeResponsesCompleted)
+				} else {
+					_, _ = io.WriteString(w, nativeResponsesReply)
+				}
+			})
+			auth.ID, auth.Status = t.Name(), cliproxyauth.StatusActive
+			compat := &exec.cfg.OpenAICompatibility[0]
+			compat.BaseURL = auth.Attributes["base_url"]
+			compat.APIKeyEntries = []config.OpenAICompatibilityAPIKey{{APIKey: auth.Attributes["api_key"]}}
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(exec.cfg)
+			manager.RegisterExecutor(exec)
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "mobile"}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+			if _, errRegister := manager.Register(t.Context(), auth); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+			req := cliproxyexecutor.Request{Model: "mobile", Payload: []byte(`{
+				"model":"mobile","reasoning":{"effort":"low","summary":"auto"},
+				"input":[{"type":"configuration_update","reasoning":{"effort":"medium"}},
+				         {"role":"user","content":"hello"},
+				         {"type":"configuration_update","reasoning":{"effort":"xhigh"}}]
+			}`)}
+			var intercepted translator.Format
+			opts := cliproxyexecutor.Options{
+				SourceFormat: translator.FormatOpenAIResponse, Stream: stream,
+				RequestAfterAuthInterceptor: func(_ context.Context, r cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+					intercepted = r.ToFormat
+					return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+				},
+			}
+			providers := []string{auth.Provider}
+			if stream {
+				result, err := manager.ExecuteStream(t.Context(), providers, req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+				}
+			} else if _, err := manager.Execute(t.Context(), providers, req, opts); err != nil {
+				t.Fatal(err)
+			}
+			if intercepted != translator.FormatOpenAIResponse {
+				t.Errorf("after-auth format = %q, want Responses", intercepted)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatExecutorNativeResponsesFailureUsage(t *testing.T) {
+	for _, tc := range []struct{ name, errorField string }{
+		{"failed status", `null`},
+		{"error payload", `{"message":"failed after using tools"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, capture := captureUpstreamUsage(t)
+			exec, auth := newNativeResponsesTestExecutor(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"object":"response","status":"failed","error":%s,
+					"output":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}],
+					"usage":{"input_tokens":8,"output_tokens":5,"total_tokens":13}}`, tc.errorField)
+			})
+			req := cliproxyexecutor.Request{Model: "native-model", Payload: []byte(`{"input":"hello"}`)}
+			if _, err := exec.Execute(ctx, auth, req, cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse}); err == nil {
+				t.Fatal("failed response reported as success")
+			}
+			record := capture.await(t)
+			detail := record.Detail
+			if !record.Failed || detail.InputTokens != 8 || detail.OutputTokens != 5 || detail.TotalTokens != 13 ||
+				detail.ToolUsageDetails == nil || detail.ToolUsageDetails.ToolCallsRequested == nil || *detail.ToolUsageDetails.ToolCallsRequested != 1 {
+				t.Fatalf("failed=%v input=%d output=%d total=%d tools=%+v", record.Failed, detail.InputTokens, detail.OutputTokens, detail.TotalTokens, detail.ToolUsageDetails)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatExecutorNativeResponsesFormatPerAttempt(t *testing.T) {
+	exec := NewOpenAICompatExecutor("openai-compatibility", &config.Config{OpenAICompatibility: []config.OpenAICompatibility{
+		{Name: "platform", Models: []config.OpenAICompatibilityModel{{Name: "native-model", Alias: "mobile", NativeResponses: true}}},
+		{Name: "other", Models: []config.OpenAICompatibilityModel{{Name: "native-model", Alias: "mobile"}}},
+	}})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"compat_name": "platform"}}
+	other := &cliproxyauth.Auth{Attributes: map[string]string{"compat_name": "other"}}
+	req := cliproxyexecutor.Request{Model: "native-model"}
+	opts := cliproxyexecutor.Options{
+		SourceFormat: translator.FormatOpenAIResponse,
+		Metadata:     map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "mobile"},
+	}
+	for _, tc := range []struct {
+		name         string
+		credential   *cliproxyauth.Auth
+		countOnly    bool
+		output, want translator.Format
+	}{
+		{"native", auth, false, "", translator.FormatOpenAIResponse},
+		{"other credential", other, false, "", translator.FormatOpenAI},
+		{"count", auth, true, "", translator.FormatOpenAI},
+		{"mixed", auth, false, translator.FormatOpenAI, translator.FormatOpenAI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := opts
+			attempt.ResponseFormat = tc.output
+			planned, err := exec.PlanRequestRoute(t.Context(), tc.credential, req, attempt, tc.countOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := exec.RequestToFormat(req, planned); got != tc.want {
+				t.Errorf("format = %q, want %q", got, tc.want)
+			}
+			if len(opts.Metadata) != 1 {
+				t.Error("route planning mutated caller metadata")
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -38,6 +39,7 @@ const (
 	openAICompatDefaultImageEndpoint        = openAICompatImagesGenerationsPath
 	openAICompatMultipartMemory       int64 = 32 << 20
 	openAICompatDefaultUserAgent            = "cli-proxy-openai-compat"
+	openAICompatFormatKey                   = "openai_compat_attempt_format"
 )
 
 func ensureOpenAICompatUserAgent(r *http.Request, clientHeaders ...http.Header) {
@@ -66,6 +68,27 @@ func (e *OpenAICompatExecutor) Identifier() string { return e.provider }
 // UsesConfig reports whether the executor is bound to the provided config snapshot.
 func (e *OpenAICompatExecutor) UsesConfig(cfg *config.Config) bool {
 	return e != nil && e.cfg == cfg
+}
+
+// PlanRequestRoute exposes the selected wire format to after-auth interceptors
+// without sharing it across credential attempts. Token counting still uses Chat.
+func (e *OpenAICompatExecutor) PlanRequestRoute(_ context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countOnly bool) (cliproxyexecutor.Options, error) {
+	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
+		return opts, nil
+	}
+	format := sdktranslator.FormatOpenAI
+	if !countOnly {
+		format = helps.ResolveOpenAICompatRoute(e.resolveCompatConfig(auth, req), auth, req, opts, opts.Stream).Format
+	}
+	opts.Metadata = maps.Clone(opts.Metadata)
+	opts.EnsureMetadata()[openAICompatFormatKey] = format
+	return opts, nil
+}
+
+// RequestToFormat defers to the SDK's default mapping for unplanned requests.
+func (*OpenAICompatExecutor) RequestToFormat(_ cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format {
+	format, _ := opts.Metadata[openAICompatFormatKey].(sdktranslator.Format)
+	return format
 }
 
 // PrepareRequest injects OpenAI-compatible credentials into the outgoing HTTP request.
@@ -127,10 +150,8 @@ func (e *OpenAICompatExecutor) prepareOpenAICompatPayload(ctx context.Context, a
 	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	if !route.PreserveReasoning {
-		if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); errThinking != nil {
-			return nil, errThinking
-		}
+	if errThinking := route.ApplyThinking(ctx, doc, req, opts, e.Identifier(), updatesChanged); errThinking != nil {
+		return nil, errThinking
 	}
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
@@ -266,10 +287,13 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		status := ojson.GetBytesNoCopy(body, "status").String()
 		incomplete = status == "incomplete"
 		if upstreamErr, failed := openAICompatStreamDataError(body, ""); failed && !incomplete {
-			return resp, upstreamErr
+			err = upstreamErr
+		} else if status == "failed" {
+			err = statusErr{code: http.StatusBadGateway, msg: string(body)}
 		}
-		if status == "failed" {
-			return resp, statusErr{code: http.StatusBadGateway, msg: string(body)}
+		if err != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseOpenAIUsage(body), err)
+			return resp, err
 		}
 	}
 	// Ensure we at least record the request even if upstream doesn't return usage
