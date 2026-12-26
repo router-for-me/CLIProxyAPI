@@ -99,22 +99,6 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td><strong>10dian-API</strong><br>ひとつのキーで、世界中の AI を呼び出そう！<br>10dian-API は主要な AI モデルとプロトコルをひとつの API にまとめ、一般的なクライアントから利用できます。個人開発者や AI 愛好家もチームと同じ条件で利用でき、多数の同時リクエストでも安定して接続できます。料金は手頃で、課金倍率も公開しています。選んだモデルが別のモデルにすり替わることはありません。複数のチャージ方法に加え、主要な AI サブスクリプションの支払い代行にも対応しています。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">登録はこちら</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://subrouter.ai/register?aff=nP93"><img src="./assets/subrouter-logo.svg" alt="SubRouter" width="150"></a></td>
-<td>
-<strong>SubRouter</strong><br>
-<strong>🚀 主要 AI モデルをひとつに。登録で 100 万トークンを無料プレゼント！</strong>
-<p>🎁 無料トライアル: <a href="https://subrouter.ai/register?aff=nP93">今すぐ登録</a>すると、テストに使える 100 万トークンをすぐに受け取れます！</p>
-<ul>
-<li>主要モデルをひとつの API キーで：Claude、GPT、Gemini、Grok、DeepSeek を自由に切り替えられます。</li>
-<li>スマートルーティングと自動フェイルオーバー：ノードに障害が発生すると、負荷分散システムが正常なノードに自動で切り替え、リクエストの処理を継続します。</li>
-<li>透明な料金体系：API 呼び出しごとに実際のルーティング経路と料金をリアルタイムで確認できます。</li>
-<li>残高に有効期限なし：使った分だけ支払う従量課金制で、クレジットは月をまたいでも失効しません。</li>
-<li>選べるチャージ方法：USDT、Visa、WeChat Pay、Alipay に対応しています。</li>
-</ul>
-👉 無料の 100 万トークンを受け取る: <a href="https://subrouter.ai/register?aff=nP93">https://subrouter.ai/register?aff=nP93</a>
-</td>
-</tr>
-<tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> は、1 つの API キーで Claude、GPT、Gemini、DeepSeek などの人気モデルから、画像・音声・動画に対応した最新のマルチモーダルモデルまで利用できる AI モデル統合プラットフォームです。OpenAI と Anthropic の両 API に対応し、Claude Code、Codex、Cursor などのツールとシームレスに連携できます。サービス稼働率は 99.99% で、技術サポートは 24 時間 365 日対応です。ダッシュボードでは API 呼び出しごとの料金を確認し、予算や利用額の上限を管理できます。🎁 登録すると DeepSeek V4.1 Flash の最新版（1214）を半額で利用でき、初回チャージで最大 25 米ドルのボーナスも受け取れます。</td>
 </tr>

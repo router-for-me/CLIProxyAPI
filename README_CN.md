@@ -99,22 +99,6 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td><strong>10dian-API</strong><br>“用一把钥匙，召唤全世界的 AI～”<br>10dian-API 提供全品类主流 AI 模型与协议的 API 聚合接入，兼容常见客户端，个人开发者、AI 热爱者和团队用户均可低门槛使用。价格透明、低价不复杂；模型真实、倍率透明、不偷换模型；高并发稳定接入，并支持主流 AI 订阅代充。全品类一站式，支持多种充值方式，个人与团队同权，高并发接入门槛更低。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">点击注册</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://subrouter.ai/register?aff=nP93"><img src="./assets/subrouter-logo.svg" alt="SubRouter" width="150"></a></td>
-<td>
-<strong>SubRouter</strong><br>
-<strong>🚀 一站式 AI 模型平台：注册即送 100 万免费 Token！</strong>
-<p>🎁 免费试用: <a href="https://subrouter.ai/register?aff=nP93">立即注册</a>，即可领取 100 万免费 Token 用于测试！</p>
-<ul>
-<li>主流模型一站接入：用一个 API 密钥即可在 Claude、GPT、Gemini、Grok 和 DeepSeek 之间自由切换。</li>
-<li>智能路由与自动故障切换：节点发生故障时，负载均衡系统会自动切换到可用节点，确保请求顺利执行。</li>
-<li>计费完全透明：每次 API 调用均可查看实际路由路径和实时费用。</li>
-<li>余额永不过期：按量付费，未用完的额度不会按月清零。</li>
-<li>充值方式灵活：支持 USDT、Visa、微信支付和支付宝。</li>
-</ul>
-👉 领取 100 万免费 Token: <a href="https://subrouter.ai/register?aff=nP93">https://subrouter.ai/register?aff=nP93</a>
-</td>
-</tr>
-<tr>
 <td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
 <td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和图片、语音、视频最新多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，并提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 注册即享 5 折 DeepSeek V4.1 Flash 1214 最新版，首次充值最高还可享 25 美元奖励。</td>
 </tr>
