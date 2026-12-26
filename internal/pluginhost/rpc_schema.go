@@ -19,6 +19,12 @@ type rpcRegistration struct {
 	Capabilities  rpcCapabilities    `json:"capabilities"`
 }
 
+// rpcCapabilities is the registration capability set an out-of-process
+// plugin advertises. It deliberately has no
+// executor_reports_antigravity_business_attempt field: RPC executors have
+// no callback to report attempts into the host request context, so the
+// host keeps recording their attempts itself. Re-add such a field only
+// together with a reporting callback.
 type rpcCapabilities struct {
 	ModelRegistrar                           bool                         `json:"model_registrar"`
 	ModelProvider                            bool                         `json:"model_provider"`
@@ -40,6 +46,7 @@ type rpcCapabilities struct {
 	ExecutorAuthProviders                    []string                     `json:"executor_auth_providers,omitempty"`
 	ExecutorInputFormats                     []string                     `json:"executor_input_formats,omitempty"`
 	ExecutorOutputFormats                    []string                     `json:"executor_output_formats,omitempty"`
+	ExecutorAntigravityScrubbing             bool                         `json:"executor_supports_antigravity_cross_account_signature_scrubbing,omitempty"`
 	RequestTranslator                        bool                         `json:"request_translator"`
 	RequestNormalizer                        bool                         `json:"request_normalizer"`
 	RequestInterceptor                       bool                         `json:"request_interceptor"`
@@ -302,6 +309,36 @@ func schedulerWantsPickCancel(caps pluginapi.Capabilities) bool {
 	return false
 }
 
+func executorSupportsAntigravitySignatureScrubbing(caps pluginapi.Capabilities) bool {
+	if caps.Executor == nil {
+		return false
+	}
+	if caps.ExecutorSupportsAntigravityCrossAccountSignatureScrubbing {
+		return true
+	}
+	if scrubber, ok := caps.Executor.(interface {
+		SupportsAntigravityCrossAccountSignatureScrubbing() bool
+	}); ok && scrubber != nil {
+		return scrubber.SupportsAntigravityCrossAccountSignatureScrubbing()
+	}
+	return false
+}
+
+func executorReportsAntigravityBusinessAttempt(caps pluginapi.Capabilities) bool {
+	if caps.Executor == nil {
+		return false
+	}
+	if caps.ExecutorReportsAntigravityBusinessAttempt {
+		return true
+	}
+	if reporter, ok := caps.Executor.(interface {
+		ReportsAntigravityBusinessAttempt() bool
+	}); ok && reporter != nil {
+		return reporter.ReportsAntigravityBusinessAttempt()
+	}
+	return false
+}
+
 func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 	caps := plugin.Capabilities
 	return rpcCapabilities{
@@ -325,6 +362,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		ExecutorAuthProviders:                    append([]string(nil), caps.ExecutorAuthProviders...),
 		ExecutorInputFormats:                     append([]string(nil), caps.ExecutorInputFormats...),
 		ExecutorOutputFormats:                    append([]string(nil), caps.ExecutorOutputFormats...),
+		ExecutorAntigravityScrubbing:             executorSupportsAntigravitySignatureScrubbing(caps),
 		RequestTranslator:                        caps.RequestTranslator != nil,
 		RequestNormalizer:                        caps.RequestNormalizer != nil,
 		RequestInterceptor:                       caps.RequestInterceptor != nil,

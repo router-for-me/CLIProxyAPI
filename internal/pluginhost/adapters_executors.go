@@ -295,15 +295,17 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 	return executorRegistration{
 		provider: provider,
 		adapter: &executorAdapter{
-			host:              h,
-			pluginID:          record.id,
-			path:              record.path,
-			version:           record.version,
-			provider:          provider,
-			usageExecutorType: helps.PluginExecutorType(record.id),
-			executor:          executor,
-			inputFormats:      normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
-			outputFormats:     normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
+			host:                 h,
+			pluginID:             record.id,
+			path:                 record.path,
+			version:              record.version,
+			provider:             provider,
+			usageExecutorType:    helps.PluginExecutorType(record.id),
+			executor:             executor,
+			inputFormats:         normalizeExecutorFormats(record.plugin.Capabilities.ExecutorInputFormats),
+			outputFormats:        normalizeExecutorFormats(record.plugin.Capabilities.ExecutorOutputFormats),
+			antigravityScrubbing: executorSupportsAntigravitySignatureScrubbing(record.plugin.Capabilities),
+			antigravityReporting: executorReportsAntigravityBusinessAttempt(record.plugin.Capabilities),
 		},
 	}
 }
@@ -581,17 +583,19 @@ func (h *Host) modelProvidersForPlugin(pluginID string) []string {
 }
 
 type executorAdapter struct {
-	host              *Host
-	pluginID          string
-	path              string
-	version           string
-	provider          string
-	homeAuthProvider  string
-	homePlugin        *loadedPlugin
-	usageExecutorType string
-	executor          pluginapi.ProviderExecutor
-	inputFormats      []sdktranslator.Format
-	outputFormats     []sdktranslator.Format
+	host                 *Host
+	pluginID             string
+	path                 string
+	version              string
+	provider             string
+	homeAuthProvider     string
+	homePlugin           *loadedPlugin
+	usageExecutorType    string
+	executor             pluginapi.ProviderExecutor
+	inputFormats         []sdktranslator.Format
+	outputFormats        []sdktranslator.Format
+	antigravityScrubbing bool
+	antigravityReporting bool
 }
 
 func (a *executorAdapter) Identifier() string {
@@ -602,6 +606,19 @@ func (a *executorAdapter) Identifier() string {
 		return a.homeAuthProvider
 	}
 	return a.provider
+}
+
+// SupportsAntigravityCrossAccountSignatureScrubbing forwards the plugin's
+// registration capability so signed-history failover can include plugin
+// executors that scrub foreign Antigravity thought signatures.
+func (a *executorAdapter) SupportsAntigravityCrossAccountSignatureScrubbing() bool {
+	return a != nil && a.antigravityScrubbing
+}
+
+// ReportsAntigravityBusinessAttempt forwards the plugin's registration
+// capability declaring explicit business-attempt reporting.
+func (a *executorAdapter) ReportsAntigravityBusinessAttempt() bool {
+	return a != nil && a.antigravityReporting
 }
 
 func (a *executorAdapter) UsageExecutorType() string {

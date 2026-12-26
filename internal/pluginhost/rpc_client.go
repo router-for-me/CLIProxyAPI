@@ -160,6 +160,14 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			ExecutorAuthProviders:         append([]string(nil), resp.Capabilities.ExecutorAuthProviders...),
 			ExecutorInputFormats:          append([]string(nil), resp.Capabilities.ExecutorInputFormats...),
 			ExecutorOutputFormats:         append([]string(nil), resp.Capabilities.ExecutorOutputFormats...),
+			ExecutorSupportsAntigravityCrossAccountSignatureScrubbing: resp.Capabilities.Executor && resp.Capabilities.ExecutorAntigravityScrubbing,
+			// ExecutorReportsAntigravityBusinessAttempt is deliberately not
+			// honored for RPC executors: Execute sends only a serialized
+			// request, so no callback can propagate the plugin's attempt
+			// report into the host request context. Trusting the flag would
+			// suppress host-side recording and leave executed credentials
+			// unrecorded, so RPC executors stay on host-side recording
+			// until a reporting callback is exposed.
 		},
 	}
 	if resp.Capabilities.ModelRegistrar {
