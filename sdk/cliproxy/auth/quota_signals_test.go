@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -681,5 +683,45 @@ func TestObserveResponseHeadersKeepsPrimaryWhenTruncatingAdditional(t *testing.T
 	}
 	if len(quota.Signals) != maxQuotaSignalHeaders {
 		t.Fatalf("snapshot size = %d, want %d", len(quota.Signals), maxQuotaSignalHeaders)
+	}
+}
+
+func TestQuotaObservationAcrossDisableReload(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	path := filepath.Join(t.TempDir(), "claude.json")
+	snapshot := func(disabled bool, account string) *Auth {
+		a := &Auth{ID: "claude.json", Provider: "claude", Disabled: disabled, Status: StatusActive, Metadata: map[string]any{"account_id": account}}
+		if disabled {
+			a.Status = StatusDisabled
+		}
+		data := []byte(fmt.Sprintf(`{"disabled":%t,"account_id":%q}`, disabled, account))
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.BindFileSnapshot(path, data)
+		return a
+	}
+	initial := snapshot(false, "first")
+	observed := time.Unix(10, 0)
+	initial.Quota = QuotaState{ObservedAt: observed, Signals: map[string]string{"status": "allowed"}, Exceeded: true, NextRecoverAt: time.Now().Add(time.Hour)}
+	if _, err := m.Register(t.Context(), initial); err != nil {
+		t.Fatal(err)
+	}
+	for _, disabled := range []bool{true, true, false} {
+		a := snapshot(disabled, "first")
+		got, err := m.Update(t.Context(), a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Disabled != disabled || !got.Quota.ObservedAt.Equal(observed) || got.Quota.Signals["status"] != "allowed" || got.Quota.Exceeded || !got.Quota.NextRecoverAt.IsZero() {
+			t.Fatalf("disabled=%v: expected only the observation, got %+v", a.Disabled, got.Quota)
+		}
+	}
+	got, err := m.Update(t.Context(), snapshot(true, "second"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Quota.ObservedAt.IsZero() || len(got.Quota.Signals) != 0 {
+		t.Fatal("replacement account inherited observation")
 	}
 }
