@@ -76,3 +76,50 @@ func joinModalities(modalities []string) string {
 	}
 	return out
 }
+
+func TestBuildOpenAICompatibilityConfigModelsInheritsCatalogContextLength(t *testing.T) {
+	compat := &config.OpenAICompatibility{
+		Name: "openrouter",
+		Models: []config.OpenAICompatibilityModel{
+			{Name: "meta/muse-ember-1.1:free"},
+			{Name: "meta/muse-ember-1.1:free", Alias: "ember-clamped", MaxContextLength: 131072},
+			{Name: "meta/unknown-model-9:free", Alias: "unknown-compat"},
+		},
+	}
+
+	models := buildOpenAICompatibilityConfigModels(compat)
+	if len(models) != 3 {
+		t.Fatalf("model count = %d, want 3", len(models))
+	}
+	byID := make(map[string]*ModelInfo, len(models))
+	for _, model := range models {
+		byID[model.ID] = model
+	}
+
+	ember := byID["meta/muse-ember-1.1:free"]
+	if ember == nil {
+		t.Fatal("expected inherited Ember model")
+	}
+	if ember.ContextLength != 1048576 {
+		t.Fatalf("Ember ContextLength = %d, want catalog 1048576", ember.ContextLength)
+	}
+	if ember.MaxContextLength != 0 {
+		t.Fatalf("Ember MaxContextLength = %d, want 0 (no explicit override)", ember.MaxContextLength)
+	}
+	if ember.Thinking == nil || len(ember.Thinking.Levels) != 6 {
+		t.Fatalf("Ember Thinking = %+v, want catalog levels", ember.Thinking)
+	}
+
+	clamped := byID["ember-clamped"]
+	if clamped == nil || clamped.ContextLength != 131072 || clamped.MaxContextLength != 131072 {
+		t.Fatalf("explicit override = %+v, want ContextLength/MaxContextLength 131072", clamped)
+	}
+
+	unknown := byID["unknown-compat"]
+	if unknown == nil || unknown.ContextLength != 0 {
+		t.Fatalf("unknown model = %+v, want ContextLength 0", unknown)
+	}
+	if unknown.Thinking == nil || len(unknown.Thinking.Levels) != 3 {
+		t.Fatalf("unknown model Thinking = %+v, want low/medium/high default", unknown.Thinking)
+	}
+}
