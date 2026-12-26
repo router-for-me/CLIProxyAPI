@@ -568,6 +568,15 @@ func (w *ResponseWriterWrapper) cloneHeaders() map[string][]string {
 }
 
 func (w *ResponseWriterWrapper) extractAPIRequest(c *gin.Context) []byte {
+	if c != nil {
+		if value, exists := c.Get(logging.APIResponseSnapshotterContextKey); exists {
+			if snapshotter, ok := value.(interface{ SnapshotAPIRequest() []byte }); ok && snapshotter != nil {
+				if data := snapshotter.SnapshotAPIRequest(); len(data) > 0 {
+					return data
+				}
+			}
+		}
+	}
 	apiRequest, isExist := c.Get("API_REQUEST")
 	if !isExist {
 		return nil
