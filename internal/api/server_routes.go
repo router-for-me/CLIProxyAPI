@@ -1374,6 +1374,9 @@ func formatHomeClaudeModel(entry homeModelEntry) map[string]any {
 	if entry.created > 0 {
 		model["created_at"] = time.Unix(entry.created, 0).UTC().Format(time.RFC3339)
 	}
+	if capabilities := registry.ClaudeModelCapabilities(entry.modelType, entry.thinking); capabilities != nil {
+		model["capabilities"] = capabilities
+	}
 	return model
 }
 
