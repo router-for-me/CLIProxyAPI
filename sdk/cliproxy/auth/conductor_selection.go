@@ -1157,6 +1157,11 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	}
 
 	if len(availableByPriority) == 0 {
+		if fallback := pickEarliestCooldownCandidate(ctx, auths, func(candidate *Auth) string {
+			return m.selectionModelForAuth(candidate, routeModel)
+		}, now, clientHeaders...); fallback != nil {
+			return []*Auth{fallback}, nil
+		}
 		lastCandidateErr := latestCandidateErrorForModel(auths, func(candidate *Auth) string {
 			return m.selectionModelForAuth(candidate, routeModel)
 		})

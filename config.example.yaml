@@ -297,6 +297,17 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+    # Maximum computed exponential quota or transient error cooldown duration in seconds.
+    # Set to 0 (default) to leave computed cooldown durations uncapped.
+    # Explicit positive upstream Retry-After hints are honored as-is and are not clamped.
+    max-seconds: 0
+
+    # When true, if all eligible (non-disabled, non-unauthorized) candidates for a model are
+    # currently in cooldown, select the single candidate with the earliest NextRetryAfter
+    # instead of immediately returning a model_cooldown error. Permanently disabled or
+    # unauthorized credentials are never selected by this fallback. Default is false.
+    fallback-earliest-recovery: false
+
     # HTTP status code returned to clients when all eligible credentials for a model are cooling down.
     # Set to 0 (default) to keep HTTP 429; values in 400-599 are honored as-is (e.g. 529 for Claude Code overloaded retries).
     status-code: 0
