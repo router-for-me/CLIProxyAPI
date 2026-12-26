@@ -34,6 +34,7 @@ type rpcCapabilities struct {
 	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
 	SessionBindingOutcomeObserver            bool                         `json:"session_binding_outcome_observer,omitempty"`
 	SessionBindingRestorer                   bool                         `json:"session_binding_restorer,omitempty"`
+	SchedulerQuotaSignals                    bool                         `json:"scheduler_quota_signals,omitempty"`
 	ModelRouter                              bool                         `json:"model_router"`
 	Executor                                 bool                         `json:"executor"`
 	ExecutorModelScope                       pluginapi.ExecutorModelScope `json:"executor_model_scope"`
@@ -302,6 +303,19 @@ func schedulerWantsPickCancel(caps pluginapi.Capabilities) bool {
 	return false
 }
 
+func schedulerWantsQuotaSignals(caps pluginapi.Capabilities) bool {
+	if caps.Scheduler == nil {
+		return false
+	}
+	if caps.SchedulerQuotaSignals {
+		return true
+	}
+	if opt, ok := caps.Scheduler.(interface{ SchedulerWantsQuotaSignals() bool }); ok && opt != nil {
+		return opt.SchedulerWantsQuotaSignals()
+	}
+	return false
+}
+
 func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 	caps := plugin.Capabilities
 	return rpcCapabilities{
@@ -319,6 +333,7 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
 		SessionBindingOutcomeObserver:            caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
 		SessionBindingRestorer:                   caps.SessionBindingRestorer != nil,
+		SchedulerQuotaSignals:                    schedulerWantsQuotaSignals(caps),
 		ModelRouter:                              caps.ModelRouter != nil,
 		Executor:                                 caps.Executor != nil,
 		ExecutorModelScope:                       normalizedExecutorModelScope(caps),
