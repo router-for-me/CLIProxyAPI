@@ -1774,6 +1774,46 @@ func TestScheduleConfigReloadDebounces(t *testing.T) {
 	}
 }
 
+func TestOpenAICompatNativeResponsesReload(t *testing.T) {
+	cfg := &config.Config{
+		OpenAICompatibility: []config.OpenAICompatibility{{
+			Name:          "example",
+			BaseURL:       "https://example.com/v1",
+			APIKeyEntries: []config.OpenAICompatibilityAPIKey{{APIKey: "test-key"}},
+			Models:        []config.OpenAICompatibilityModel{{Name: "model"}},
+		}},
+	}
+	dir := t.TempDir()
+	w := &Watcher{authQueue: make(chan AuthUpdate)}
+	reload := func() []AuthUpdate {
+		return w.prepareAuthUpdatesLocked(snapshotCoreAuths(cfg, dir, nil), false)
+	}
+	initial := reload()
+	if len(initial) != 1 || initial[0].Action != AuthUpdateActionAdd {
+		t.Fatalf("expected a single initial auth, got %+v", initial)
+	}
+	const legacyKey = "model|||image=false|force-mapping=false|is-compat=false|use-max-completion-tokens=false|input=|output=|thinking=null"
+	legacyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(legacyKey)))
+	if got := initial[0].Auth.Attributes["models_hash"]; got != legacyHash {
+		t.Fatalf("default model hash changed: got %q, want %q", got, legacyHash)
+	}
+	for _, enabled := range []bool{true, false} {
+		cfg.OpenAICompatibility[0].Models[0].NativeResponses = enabled
+		updates := reload()
+		if len(updates) != 1 || updates[0].Action != AuthUpdateActionModify || updates[0].ID != initial[0].ID {
+			t.Fatalf("native-responses=%t: expected an update for the same auth, got %+v", enabled, updates)
+		}
+		hash := updates[0].Auth.Attributes["models_hash"]
+		changed := hash != legacyHash
+		if hash == "" || changed != enabled {
+			t.Fatalf("native-responses=%t: unexpected model hash %q", enabled, hash)
+		}
+		if len(reload()) != 0 {
+			t.Fatalf("native-responses=%t: unchanged config triggered another update", enabled)
+		}
+	}
+}
+
 func TestPrepareAuthUpdatesLockedForceAndDelete(t *testing.T) {
 	w := &Watcher{
 		currentAuths: map[string]*coreauth.Auth{
