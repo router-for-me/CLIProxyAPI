@@ -2064,7 +2064,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			isFork = true
 		}
 	}
-	isSubagent := !isFork && isSubagentSession(primaryID, fallbackID)
+	isSubagent := !isFork && (isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemorySubagent(opts.Headers, primaryID, fallbackID))
 	fallbackKey := ""
 	if fallbackID != "" && fallbackID != primaryID {
 		fallbackKey = sessionAffinityCacheKey(provider, fallbackID, modelKey, callerScope)
@@ -4441,7 +4441,7 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 	}
 	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 	var fallbackKey string
-	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isFork {
+	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isAuxiliaryMemorySubagent(res.Options.Headers, primaryID, fallbackID) && !isFork {
 		fallbackKey = sessionAffinityCacheKey(ns, fallbackID, nsModel, callerScope)
 	}
 	if res.Success {
@@ -4657,7 +4657,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		}
 	}
 	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-	if !isFork && !info.IsFork && fallbackID != primaryID && (!isSubagentSession(primaryID, fallbackID) || s.subagentAffinity) {
+	if !isFork && !info.IsFork && fallbackID != primaryID && (!(isSubagentSession(primaryID, fallbackID) || isAuxiliaryMemorySubagent(opts.Headers, primaryID, fallbackID)) || s.subagentAffinity) {
 		return checkID(fallbackID)
 	}
 	return "", false
@@ -4668,6 +4668,46 @@ func isGuardianRequest(headers http.Header) bool {
 	for key, values := range headers {
 		if strings.EqualFold(key, "X-Openai-Subagent") && len(values) > 0 {
 			return strings.EqualFold(strings.TrimSpace(values[0]), "guardian")
+		}
+	}
+	return false
+}
+
+// isAuxiliaryMemorySubagent reports whether an auxiliary memory/memgen request
+// carries a distinct parent session fallback rather than a same-session alias
+// (prompt_cache_key -> conversation or message-hash continuation).
+func isAuxiliaryMemorySubagent(headers http.Header, primaryID, fallbackID string) bool {
+	if !isAuxiliaryMemoryRequest(headers) {
+		return false
+	}
+	if fallbackID == "" || primaryID == "" || fallbackID == primaryID {
+		return false
+	}
+	if strings.HasPrefix(primaryID, "pck:") && strings.HasPrefix(fallbackID, "conv:") {
+		return false
+	}
+	if strings.HasPrefix(primaryID, "msg:") && strings.HasPrefix(fallbackID, "msg:") {
+		return false
+	}
+	return true
+}
+
+// isAuxiliaryMemoryRequest matches Codex background memory and Computer History
+// (memgen) requests so they obey session-affinity-subagents instead of
+// inheriting or overwriting the interactive parent thread's credential binding.
+func isAuxiliaryMemoryRequest(headers http.Header) bool {
+	for key, values := range headers {
+		if len(values) == 0 {
+			continue
+		}
+		if strings.EqualFold(key, "X-OpenAI-Memgen-Request") && strings.EqualFold(strings.TrimSpace(values[0]), "true") {
+			return true
+		}
+		if strings.EqualFold(key, "X-Openai-Subagent") {
+			subagent := strings.ToLower(strings.TrimSpace(values[0]))
+			if subagent == "memory" || strings.HasPrefix(subagent, "memory_") {
+				return true
+			}
 		}
 	}
 	return false
