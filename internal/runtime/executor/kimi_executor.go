@@ -688,6 +688,21 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 		return resp, errRead
 	}
 	reporter.ObserveResponseModel(data)
+	if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(data, "status").String()), "failed") {
+		code := http.StatusBadGateway
+		if rawStatus := int(ojson.GetBytesNoCopy(data, "error.status").Int()); rawStatus >= http.StatusBadRequest && rawStatus <= 599 {
+			code = rawStatus
+		}
+		failErr := statusErr{code: code, msg: string(data)}
+		if detail, ok := helps.ParseCodexUsage(data); ok && (detail.TotalTokens > 0 || detail.InputTokens > 0) {
+			reporter.PublishFailureWithDetail(ctx, detail, failErr)
+		} else if detail := helps.ParseOpenAIUsage(data); detail.TotalTokens > 0 || detail.InputTokens > 0 {
+			reporter.PublishFailureWithDetail(ctx, detail, failErr)
+		} else {
+			reporter.PublishFailure(ctx, failErr)
+		}
+		return resp, failErr
+	}
 
 	originalRequest := req.Payload
 	if len(opts.OriginalRequest) > 0 {
@@ -980,7 +995,8 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 				dataBytes = bytes.Join(upstreamFrameData, []byte("\n"))
 			}
 			eventType := strings.TrimSpace(ojson.GetBytesNoCopy(dataBytes, "type").String())
-			if !kimiResponsesTerminalEvent(eventType) && !kimiResponsesTerminalEvent(upstreamEvent) {
+			if !kimiResponsesTerminalEvent(eventType) && !kimiResponsesTerminalEvent(upstreamEvent) &&
+				!strings.EqualFold(eventType, "response.failed") && !strings.EqualFold(upstreamEvent, "response.failed") {
 				return
 			}
 			if usage, ok := helps.ParseCodexUsage(dataBytes); ok && (usage.TotalTokens > 0 || usage.InputTokens > 0) {
