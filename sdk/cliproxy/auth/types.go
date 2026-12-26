@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -99,6 +100,10 @@ type Auth struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	// Quota captures recent quota information for load balancers.
 	Quota QuotaState `json:"quota"`
+	// QuotaBuckets is the latest cached provider quota snapshot used by reset-first routing.
+	// Inference selection only reads this snapshot and never fetches provider quota.
+	QuotaBuckets    []pluginapi.QuotaBucket `json:"quota_buckets,omitempty"`
+	QuotaSnapshotAt time.Time               `json:"quota_snapshot_at,omitempty"`
 	// LastError stores the last failure encountered while executing or refreshing.
 	LastError *Error `json:"last_error,omitempty"`
 	// CreatedAt is the creation timestamp in UTC.
@@ -569,6 +574,7 @@ func (a *Auth) Clone() *Auth {
 	}
 	copyAuth := *a
 	copyAuth.Quota = a.Quota.Clone()
+	copyAuth.QuotaBuckets = slices.Clone(a.QuotaBuckets)
 	if a.LastError != nil {
 		copyAuth.LastError = a.LastError.Clone()
 	}

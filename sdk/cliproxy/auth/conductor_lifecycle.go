@@ -597,6 +597,13 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.CreatedAt = existing.CreatedAt
 	}
 	auth.Success = existing.Success
+	if !quotaSnapshotIdentityMatches(existing, auth) && quotaSnapshotFieldsEqual(existing, auth) {
+		auth.QuotaBuckets = nil
+		auth.QuotaSnapshotAt = time.Time{}
+	} else if auth.QuotaSnapshotAt.IsZero() && len(auth.QuotaBuckets) == 0 && quotaSnapshotIdentityMatches(existing, auth) {
+		auth.QuotaBuckets = existing.Clone().QuotaBuckets
+		auth.QuotaSnapshotAt = existing.QuotaSnapshotAt
+	}
 	auth.Failed = existing.Failed
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
@@ -1018,6 +1025,39 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
 	}
 	return auth.Clone(), true, baseSuperseded, cooldownStateChanged, nil
+}
+
+// QuotaSnapshotIdentityMatches reports whether cached quota data can safely
+// move between two representations of the same credential identity.
+func QuotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	if existing == nil || updated == nil || !strings.EqualFold(existing.Provider, updated.Provider) {
+		return false
+	}
+	if authMetadataString(existing, "base_url") != authMetadataString(updated, "base_url") {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(existing.Provider))
+	if provider == "claude" || provider == "anthropic" {
+		existingAccount := authMetadataString(existing, "account_uuid")
+		updatedAccount := authMetadataString(updated, "account_uuid")
+		existingOrg := authMetadataString(existing, "organization_uuid")
+		updatedOrg := authMetadataString(updated, "organization_uuid")
+		return existingAccount != "" && existingAccount == updatedAccount && existingOrg != "" && existingOrg == updatedOrg
+	}
+	existingAccount := authMetadataString(existing, "account_id")
+	updatedAccount := authMetadataString(updated, "account_id")
+	return existingAccount != "" && existingAccount == updatedAccount
+}
+
+func quotaSnapshotIdentityMatches(existing, updated *Auth) bool {
+	return QuotaSnapshotIdentityMatches(existing, updated)
+}
+
+func quotaSnapshotFieldsEqual(existing, updated *Auth) bool {
+	if existing == nil || updated == nil {
+		return false
+	}
+	return existing.QuotaSnapshotAt.Equal(updated.QuotaSnapshotAt) && reflect.DeepEqual(existing.QuotaBuckets, updated.QuotaBuckets)
 }
 
 // reconcileReenabledAuthState reconciles availability and status when a

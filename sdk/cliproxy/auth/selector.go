@@ -96,6 +96,60 @@ func weightedSelectorStateModel(ctx context.Context, availabilityModel string) s
 // rolling-window subscription caps (e.g. chat message limits).
 type FillFirstSelector struct{}
 
+// ResetFirstSelector prefers eligible credentials whose cached quota windows
+// reset soonest. Missing or stale snapshots use round-robin selection.
+type ResetFirstSelector struct {
+	roundRobin RoundRobinSelector
+}
+
+func (s *ResetFirstSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	if isAntigravityPromptCacheKeepalive(provider, auths, opts) {
+		return nil, unboundKeepaliveError()
+	}
+	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	available = preferCodexWebsocketAuths(ctx, provider, available)
+	if len(available) < 2 {
+		return available[0], nil
+	}
+	var bestReset time.Time
+	best := make([]*Auth, 0, len(available))
+	for _, candidate := range available {
+		reset, ok := latestQuotaReset(candidate.QuotaBuckets, candidate.QuotaSnapshotAt, time.Now())
+		if !ok {
+			return s.roundRobin.Pick(ctx, provider, model, opts, auths)
+		}
+		if bestReset.IsZero() || reset.Before(bestReset) {
+			bestReset = reset
+			best = best[:0]
+		}
+		if reset.Equal(bestReset) {
+			best = append(best, candidate)
+		}
+	}
+	return s.roundRobin.Pick(ctx, provider, model, opts, best)
+}
+
+// Keep quota snapshots bounded in age; selection never triggers a refresh.
+func latestQuotaReset(buckets []pluginapi.QuotaBucket, observedAt, now time.Time) (time.Time, bool) {
+	if observedAt.IsZero() || observedAt.After(now) || now.Sub(observedAt) > 24*time.Hour {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	for _, bucket := range buckets {
+		reset, err := time.Parse(time.RFC3339, strings.TrimSpace(bucket.ResetTime))
+		if err != nil || !reset.After(now) || math.IsNaN(bucket.RemainingFraction) || bucket.RemainingFraction < 0 || bucket.RemainingFraction > 1 {
+			return time.Time{}, false
+		}
+		if reset.After(latest) {
+			latest = reset
+		}
+	}
+	return latest, !latest.IsZero()
+}
+
 type blockReason int
 
 const (
@@ -850,7 +904,7 @@ func preferCodexWebsocketAuths(ctx context.Context, provider string, available [
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) {
 		return available
 	}
-	if !strings.EqualFold(strings.TrimSpace(provider), "codex") {
+	if !strings.EqualFold(strings.TrimSpace(provider), "codex") && !strings.EqualFold(strings.TrimSpace(provider), "xai") {
 		return available
 	}
 

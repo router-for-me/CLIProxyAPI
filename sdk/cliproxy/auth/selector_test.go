@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -62,6 +63,71 @@ func TestRoundRobinSelectorPick_CyclesDeterministic(t *testing.T) {
 		if got.ID != id {
 			t.Fatalf("Pick() #%d auth.ID = %q, want %q", i, got.ID, id)
 		}
+	}
+}
+
+func TestResetFirstSelectorPick_UsesLatestWindowResetAndFallsBackWithoutSnapshot(t *testing.T) {
+	now := time.Now().UTC()
+	quota := func(short, long time.Duration) []pluginapi.QuotaBucket {
+		return []pluginapi.QuotaBucket{
+			{RemainingFraction: 0.2, ResetTime: now.Add(short).Format(time.RFC3339)},
+			{RemainingFraction: 0.9, ResetTime: now.Add(long).Format(time.RFC3339)},
+		}
+	}
+	auths := []*Auth{
+		{ID: "a", QuotaBuckets: quota(30*time.Minute, 7*24*time.Hour), QuotaSnapshotAt: now},
+		{ID: "b", QuotaBuckets: quota(3*24*time.Hour, 3*24*time.Hour), QuotaSnapshotAt: now},
+	}
+	selector := &ResetFirstSelector{}
+	got, err := selector.Pick(context.Background(), "gemini", "", cliproxyexecutor.Options{}, auths)
+	if err != nil || got.ID != "b" {
+		t.Fatalf("Pick() = (%v, %v), want account b with the earlier latest window reset", got, err)
+	}
+	auths[0].QuotaBuckets = nil
+	got, err = selector.Pick(context.Background(), "gemini", "", cliproxyexecutor.Options{}, auths)
+	if err != nil || got == nil {
+		t.Fatalf("Pick() without complete snapshots = (%v, %v), want round-robin fallback", got, err)
+	}
+}
+
+func TestResetFirstSelectorIsBuiltInAndPrevalidatesAliasCandidates(t *testing.T) {
+	selector := &ResetFirstSelector{}
+	if !isBuiltInSelector(selector) {
+		t.Fatal("reset-first selector must use built-in prevalidated candidate handling")
+	}
+	ctx := selectorContextForAvailableAuths(context.Background(), selector, "alias-model")
+	validated, _ := ctx.Value(prevalidatedAuthCandidatesKey{}).(bool)
+	if !validated {
+		t.Fatal("reset-first alias candidates must be marked prevalidated")
+	}
+}
+
+func TestResetFirstSelectorDisablesSchedulerFastPath(t *testing.T) {
+	manager := NewManager(nil, &ResetFirstSelector{}, nil)
+	if manager.useSchedulerFastPath() {
+		t.Fatal("reset-first must use selector-based routing instead of scheduler fast path")
+	}
+}
+
+func TestResetFirstMixedSingleProviderPreservesCodexWebsocketPreference(t *testing.T) {
+	for _, provider := range []string{"codex", "xai"} {
+		t.Run(provider, func(t *testing.T) {
+			manager := NewManager(nil, &ResetFirstSelector{}, nil)
+			manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
+			now := time.Now().UTC()
+			for _, candidate := range []*Auth{
+				{ID: provider + "-http", Provider: provider, Attributes: map[string]string{"websockets": "false"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+				{ID: provider + "-ws", Provider: provider, Attributes: map[string]string{"websockets": "true"}, QuotaBuckets: []pluginapi.QuotaBucket{{ResetTime: now.Add(2 * time.Hour).Format(time.RFC3339)}}, QuotaSnapshotAt: now},
+			} {
+				if _, errRegister := manager.Register(context.Background(), candidate); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			selected, _, providerKey, errPick := manager.pickNextMixedLegacy(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), []string{provider}, "", cliproxyexecutor.Options{}, nil)
+			if errPick != nil || selected == nil || selected.ID != provider+"-ws" || providerKey != provider {
+				t.Fatalf("mixed websocket selection = auth=%v provider=%q err=%v, want %s-ws/%s", selected, providerKey, errPick, provider, provider)
+			}
+		})
 	}
 }
 

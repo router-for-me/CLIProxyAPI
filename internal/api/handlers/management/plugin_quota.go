@@ -108,6 +108,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 				c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 				return
 			}
+			h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
 			c.JSON(http.StatusOK, quotaResp)
 			return
 		}
@@ -123,6 +124,7 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 						c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("quota probe failed: %v", errProbe)})
 						return
 					}
+					h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
 					c.JSON(http.StatusOK, quotaResp)
 					return
 				}
@@ -131,6 +133,50 @@ func (h *Handler) FetchCredentialQuota(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusNotImplemented, gin.H{"error": "no quota provider available for credential"})
+}
+
+func (h *Handler) recordQuotaSnapshot(c *gin.Context, auth *coreauth.Auth, groups []pluginapi.QuotaGroup, serverTimeOffsetMs int64) {
+	if h == nil || h.authManager == nil || auth == nil {
+		return
+	}
+	_, _, errUpdate := h.authManager.Modify(c.Request.Context(), auth.ID, auth.RegistrationEpoch, func(updated *coreauth.Auth) error {
+		if !quotaFetchAuthStillCurrent(auth, updated) {
+			return fmt.Errorf("credential %s was replaced while quota fetch was running", auth.Index)
+		}
+		updated.QuotaBuckets = nil
+		for _, group := range groups {
+			for _, bucket := range group.Buckets {
+				bucket.ResetTime = normalizeQuotaResetTime(bucket.ResetTime, serverTimeOffsetMs)
+				updated.QuotaBuckets = append(updated.QuotaBuckets, bucket)
+			}
+		}
+		updated.QuotaSnapshotAt = time.Now().UTC()
+		return nil
+	})
+	if errUpdate != nil {
+		log.WithError(errUpdate).Warnf("failed to retain quota snapshot for credential %s", auth.Index)
+	}
+}
+
+func normalizeQuotaResetTime(resetTime string, serverTimeOffsetMs int64) string {
+	if serverTimeOffsetMs == 0 {
+		return resetTime
+	}
+	reset, errParse := time.Parse(time.RFC3339, strings.TrimSpace(resetTime))
+	if errParse != nil {
+		return resetTime
+	}
+	return reset.Add(-time.Duration(serverTimeOffsetMs) * time.Millisecond).Format(time.RFC3339)
+}
+
+func quotaFetchAuthStillCurrent(fetched, current *coreauth.Auth) bool {
+	if fetched == nil || current == nil || !strings.EqualFold(strings.TrimSpace(fetched.Provider), strings.TrimSpace(current.Provider)) {
+		return false
+	}
+	if fetched.CredentialVersion != 0 && current.CredentialVersion != 0 {
+		return fetched.CredentialVersion == current.CredentialVersion
+	}
+	return coreauth.QuotaSnapshotIdentityMatches(fetched, current)
 }
 
 // ResetCredentialQuota resets quota or usage for a credential.
@@ -251,6 +297,15 @@ func (h *Handler) GetPluginQuota(c *gin.Context) {
 
 // FetchPluginQuota handles POST /v0/management/plugins/:id/quota
 func (h *Handler) FetchPluginQuota(c *gin.Context) {
+	h.fetchPluginQuota(c, false)
+}
+
+// FetchPluginQuotaV8 handles POST /v8/management/plugins/:id/quota.
+func (h *Handler) FetchPluginQuotaV8(c *gin.Context) {
+	h.fetchPluginQuota(c, true)
+}
+
+func (h *Handler) fetchPluginQuota(c *gin.Context, recordSnapshot bool) {
 	pluginID := strings.TrimSpace(c.Param("id"))
 	var body credentialQuotaRequest
 	if errBind := c.ShouldBindJSON(&body); errBind != nil {
@@ -262,10 +317,10 @@ func (h *Handler) FetchPluginQuota(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "auth_index is required"})
 		return
 	}
-	h.fetchQuotaForPlugin(c, pluginID, authIndex)
+	h.fetchQuotaForPlugin(c, pluginID, authIndex, recordSnapshot)
 }
 
-func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string) {
+func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string, recordSnapshot ...bool) {
 	auth := h.authByIndex(authIndex)
 	if auth == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth not found"})
@@ -295,6 +350,9 @@ func (h *Handler) fetchQuotaForPlugin(c *gin.Context, pluginID, authIndex string
 	if errFetch != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to fetch quota: %v", errFetch)})
 		return
+	}
+	if len(recordSnapshot) > 0 && recordSnapshot[0] {
+		h.recordQuotaSnapshot(c, auth, quotaResp.Groups, quotaResp.ServerTimeOffsetMs)
 	}
 	c.JSON(http.StatusOK, quotaResp)
 }

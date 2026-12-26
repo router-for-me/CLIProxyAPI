@@ -78,7 +78,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/plugins/store", s.mgmt.ListPluginStore)
 	v8.POST("/plugins/store/:id/install", s.mgmt.InstallPluginFromStore)
 	v8.GET("/plugins/:id/quota", s.mgmt.GetPluginQuota)
-	v8.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuota)
+	v8.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuotaV8)
 	v8.DELETE("/plugins/:id/quota", s.mgmt.ResetPluginQuota)
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
 		v8.Handle(method, "/plugin-routes/:id/*subpath", s.mgmt.InvokePluginManagementRoute)
