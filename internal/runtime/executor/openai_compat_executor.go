@@ -250,6 +250,13 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
 	}
+	if e.cfg != nil && e.cfg.Routing.DetectHTTP200SoftErrors {
+		if softStatus, softMsg, isSoftErr := helps.DetectHTTP200SoftError(body); isSoftErr {
+			helps.LogWithRequestID(ctx).Debugf("request soft error on HTTP 200, error status: %d, error message: %s", softStatus, softMsg)
+			err = statusErr{code: softStatus, msg: softMsg}
+			return resp, err
+		}
+	}
 	reporter.ObserveResponseModel(body)
 	// Ensure we at least record the request even if upstream doesn't return usage
 	// Translate response back to source format when needed
@@ -523,6 +530,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		var streamAborted bool
 		var upstreamEvent string
 		var frameData [][]byte
+		detectSoftErrors := e.cfg != nil && e.cfg.Routing.DetectHTTP200SoftErrors
+		committed := !detectSoftErrors
+		var preCommitChunks [][]byte
 		defer func() {
 			if errCtx := ctx.Err(); (streamAborted || errCtx != nil) && !seenDone && !terminalDelivered && !streamFailed {
 				if errCtx == nil {
@@ -606,13 +616,53 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				return true
 			}
 			if !isDone {
+				if detectSoftErrors && !committed {
+					if softStatus, softMsg, isSoftErr := helps.DetectHTTP200SoftError(dataPayload); isSoftErr {
+						preCommitChunks = nil
+						publishStreamError(statusErr{code: softStatus, msg: softMsg}, true)
+						return true
+					}
+				}
 				if streamErr, isError := openAICompatStreamDataError(dataPayload, eventName); isError {
+					preCommitChunks = nil
 					publishStreamError(streamErr, true)
 					return true
 				}
 				if !sawFinishReason && openAICompatChunkHasFinishReason(dataPayload) {
 					sawFinishReason = true
 				}
+			}
+
+			if detectSoftErrors && !committed {
+				if isDone {
+					preCommitChunks = nil
+					publishStreamError(statusErr{code: http.StatusBadGateway, msg: "upstream stream ended before emitting content"}, false)
+					return true
+				}
+				hasContent := helps.HasOpenAICompatContentDelta(dataPayload)
+				// Observe complete upstream frames before translation or downstream backpressure.
+				if len(dataLines) > 1 {
+					streamUsage.ObserveOpenAIStream(dataPayload)
+				}
+				helps.ObserveChatTokenEvent(reporter, dataPayload)
+				streamLine := append([]byte("data: "), dataPayload...)
+				chunks := helps.TranslateStreamWithClaudeInputTokens(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, streamLine, &param, claudeInputTokens)
+				if !hasContent {
+					preCommitChunks = append(preCommitChunks, chunks...)
+					return false
+				}
+				committed = true
+				if len(preCommitChunks) > 0 {
+					buffered := preCommitChunks
+					preCommitChunks = nil
+					if deliverTranslated(buffered) {
+						return true
+					}
+				}
+				if deliverTranslated(chunks) {
+					return true
+				}
+				return false
 			}
 
 			// Observe complete upstream frames before translation or downstream backpressure.
@@ -664,6 +714,11 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		errScan := scanner.Err()
 		if errScan == nil && !seenDone && !streamFailed && !streamAborted && len(frameData) > 0 {
 			_ = processFrame()
+		}
+		if detectSoftErrors && !committed && !streamFailed && !streamAborted && errScan == nil {
+			preCommitChunks = nil
+			publishStreamError(statusErr{code: http.StatusBadGateway, msg: "upstream stream ended before emitting content"}, false)
+			return
 		}
 		if !streamFailed && !streamAborted && deliverTranslated(helps.FinalizeApplyPatchStream(param)) {
 			return
