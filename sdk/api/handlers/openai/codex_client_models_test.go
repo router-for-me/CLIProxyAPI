@@ -10,7 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestCodexClientModelsResponseMultiAgentV2FollowsConfig(t *testing.T) {
+func TestCodexClientModelsResponseMultiAgentPolicyIgnoresOptimizationFlag(t *testing.T) {
 	modelID := "codex-client-multi-agent-v2-test"
 	clientID := "codex-client-multi-agent-v2-test-client"
 	modelRegistry := registry.GetGlobalRegistry()
@@ -46,19 +46,10 @@ func TestCodexClientModelsResponseMultiAgentV2FollowsConfig(t *testing.T) {
 			if entry == nil {
 				t.Fatalf("missing synthesized model %q", modelID)
 			}
-			// The synthesized model inherits multi_agent_version from the
-			// catalog's default template, which currently carries "v2";
-			// runtime code preserves it when the opt-in is disabled and
-			// rewrites it to "v2" when enabled.
+			// Request optimizations cannot certify subagent protocol delivery.
 			value, exists := entry["multi_agent_version"]
-			if tt.enabled {
-				if !exists || value != "v2" {
-					t.Fatalf("multi_agent_version = %#v, want v2", value)
-				}
-				return
-			}
-			if !exists || value != "v2" {
-				t.Fatalf("multi_agent_version = %#v, want preserved template value v2", value)
+			if !exists || value != "v1" {
+				t.Fatalf("multi_agent_version = %#v, want v1", value)
 			}
 		})
 	}
