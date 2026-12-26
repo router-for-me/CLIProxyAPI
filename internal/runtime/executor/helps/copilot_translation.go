@@ -17,7 +17,7 @@ import (
 
 // These are standard Responses conversions, not Codex wire defaults. Only a
 // Copilot attempt selects them; SDK and plugin capability discovery stays unchanged.
-var copilotResponses = func() *translator.Registry {
+var standardResponses = func() *translator.Registry {
 	r := translator.NewRegistryWithDefaultPluginHooks()
 	for _, pair := range []struct {
 		source  translator.Format
@@ -36,18 +36,27 @@ var copilotResponses = func() *translator.Registry {
 	return r
 }()
 
+// StandardResponsesTranslationRegistry returns the shared standard Responses
+// conversion table when the upstream route uses FormatOpenAIResponse.
+func StandardResponsesTranslationRegistry(client, upstream translator.Format) *translator.Registry {
+	if upstream == translator.FormatOpenAIResponse && standardResponses.HasRequestTransformer(client, upstream) {
+		return standardResponses
+	}
+	return nil
+}
+
 // Request and response formats may be chosen independently. Registry keys
 // are always (client format, upstream format), even for the return path.
 func CopilotTranslationRegistry(client, upstream translator.Format) *translator.Registry {
-	if upstream == translator.FormatOpenAIResponse && copilotResponses.HasRequestTransformer(client, upstream) {
-		return copilotResponses
+	if registry := StandardResponsesTranslationRegistry(client, upstream); registry != nil {
+		return registry
 	}
 	return translator.Default()
 }
 
 func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, headers http.Header, cfg *config.Config, from, to translator.Format, model string, original, working []byte, stream, deferCodexIntNorm bool) ([]byte, []byte, bool, error) {
 	return translateRequestPair(original, working, func(body []byte) ([]byte, bool, error) {
-		if r != copilotResponses {
+		if r != standardResponses {
 			out, changed, err := translateRequestWithAPIKeyModelCompatibilityAndUpdateIntentForExecutor(ctx, headers, cfg, copilot.Provider, from, to, model, body, stream, false, deferCodexIntNorm)
 			if err == nil && to == translator.FormatClaude && (from == translator.FormatOpenAI || from == translator.FormatOpenAIResponse) {
 				// The shared Claude translators synthesize a Claude Code user ID. Copilot

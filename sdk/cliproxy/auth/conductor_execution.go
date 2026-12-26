@@ -3992,6 +3992,12 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 	return m.prepareRequestAuthInternal(ctx, preparer, auth, 0, 0)
 }
 
+// PrepareRequestAuthAtVersion prepares a registered credential only while it still
+// matches the selected registration epoch and credential version.
+func (m *Manager) PrepareRequestAuthAtVersion(ctx context.Context, preparer RequestAuthPreparer, auth *Auth, expectedEpoch, expectedVersion uint64) (*Auth, error) {
+	return m.prepareRequestAuthInternal(ctx, preparer, auth, expectedEpoch, expectedVersion)
+}
+
 func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer RequestAuthPreparer, auth *Auth, expectedEpoch, expectedVersion uint64) (prepared *Auth, err error) {
 	if m == nil || preparer == nil || auth == nil {
 		return auth, nil

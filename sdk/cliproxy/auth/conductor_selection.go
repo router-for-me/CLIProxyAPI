@@ -539,12 +539,15 @@ func isCopilotAuth(auth *Auth) bool {
 func (m *Manager) buildPublishedModelMigrationMaps(auth *Auth, supportedModels []*registry.ModelInfo) (authoritativeTargets, routeToTarget map[string]string) {
 	authoritativeTargets = make(map[string]string, len(supportedModels))
 	routeToTarget = make(map[string]string, len(supportedModels))
-	providerPrefix := strings.ToLower(strings.TrimSpace(auth.Provider)) + "/"
+	prefixes := PublishedModelPrefixes(auth.Provider)
 	isCopilot := isCopilotAuth(auth)
 	// Unsuffixed provider-qualified state keys are source IDs, even when a new alias
 	// reuses one. Other legacy keys can still follow exact published routes.
 	isLegacyKey := func(key string) bool {
-		return !strings.HasPrefix(key, providerPrefix) || thinking.ParseSuffix(key).HasSuffix
+		if _, qualified := matchPublishedModelPrefix(prefixes, key); !qualified {
+			return true
+		}
+		return thinking.ParseSuffix(key).HasSuffix
 	}
 	for _, model := range supportedModels {
 		if model == nil || strings.TrimSpace(model.ID) == "" {
@@ -558,10 +561,12 @@ func (m *Manager) buildPublishedModelMigrationMaps(auth *Auth, supportedModels [
 		if targetKey == "" {
 			targetKey = routeID
 		}
-		if nativeID, qualified := strings.CutPrefix(targetKey, providerPrefix); qualified {
-			legacyLookup := strings.ToLower(nativeID)
-			if _, exists := routeToTarget[legacyLookup]; !exists {
-				routeToTarget[legacyLookup] = targetKey
+		if len(prefixes) == 1 {
+			if nativeID, qualified := strings.CutPrefix(targetKey, prefixes[0]); qualified {
+				legacyLookup := strings.ToLower(nativeID)
+				if _, exists := routeToTarget[legacyLookup]; !exists {
+					routeToTarget[legacyLookup] = targetKey
+				}
 			}
 		}
 		authoritativeTargets[strings.ToLower(targetKey)] = targetKey

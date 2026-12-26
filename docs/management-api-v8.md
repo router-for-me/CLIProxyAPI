@@ -216,8 +216,8 @@ Aliases in `models`, plugin defaults and global rules can still apply.
 ## OAuth
 
 The login URL is shared by all providers. Set the required `provider` query
-parameter to `claude`, `codex`, `antigravity`, `kimi`, `kimi-ai`, `xai`, `devin`,
-`copilot`, `meta`, or a registered plugin provider ID. For example:
+parameter to `claude`, `codex`, `antigravity`, `kimi`, `kimi-ai`, `opencode`, `xai`,
+`devin`, `copilot`, `meta`, or a registered plugin provider ID. For example:
 
 ```http
 GET /v8/management/oauth/auth-url?provider=codex
@@ -344,6 +344,46 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 The v0 callback and credential-list contracts are unchanged. SIWC activation,
 unbinding, and standalone SIWC credential creation are not separate management
 operations in this release.
+
+### OpenCode OAuth
+
+Start OpenCode device login with `GET /oauth/auth-url?provider=opencode` or POST JSON.
+The optional `server` query or body field overrides the console server
+(default `https://opencode.ai/console`; `https://console.opencode.ai` is
+canonicalized to that value), and `org_id` selects an organization explicitly.
+The login response includes `flow: "device"`, the verification URL, `user_code`,
+and `expires_in`. OpenCode discovers the authenticated user's organizations,
+persists one credential per `(server, user.id, org_id)`, and rejects targeted
+re-authentication that resolves to a different organization.
+
+On v8, OpenCode entries in `GET /credentials` and disk-backed credential lists
+include the non-secret fields `org_id`, `org_name`, and normalized `server`.
+These fields are not exposed on the deprecated `/v0/management/auth-files`
+response. `GET /credentials/models` also includes `source_model_id` when a
+published route maps to a provider source model such as `opencode-go/<model>`.
+
+OpenCode credentials expose inference under both the `opencode/*` (Zen) and
+`opencode-go/*` namespaces. Requests are never rerouted between namespaces,
+including when both publish the same bare model ID. Catalogs are fetched from
+`GET {server}/api/v2/config` with `Authorization: Bearer <token>`,
+`x-org-id: <org_id>`, and `User-Agent: opencode/cli/2.6.6/opencode`, cached for
+five minutes, and replaced by static fallback definitions before first
+discovery. Inference requests validate destination URLs, disable redirects,
+send `x-opencode-org-id`, preserve OpenCode session affinity headers, and use
+the credential header required by the selected wire format (`openai`,
+`openai-response`, `claude`, or `gemini`).
+
+`POST /requests/api-call` with an OpenCode credential validates the destination
+origin strictly and requires an allowlisted path without userinfo, fragments, or
+a `Host` override. `/zen/go/v1/usage` and `/inference/go/v1/usage` are allowed
+only on the credential's exact server origin or on an HTTPS origin present in
+the credential's active catalog. `/api/policies/current-budgets` under the
+credential's server path is allowed only on the exact credential server origin.
+`$TOKEN$` is accepted only in `Authorization`. The organization header is bound
+automatically and canonicalized per endpoint: `x-org-id` for the budgets endpoint
+and `x-opencode-org-id` for the usage endpoints. Provided values must match the
+credential organization; case-variant or alias duplicates are rejected, and
+redirects are never followed.
 
 ## Session affinity release
 

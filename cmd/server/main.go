@@ -120,6 +120,8 @@ func run() (exitStatus int) {
 	var antigravityLogin bool
 	var kimiLogin bool
 	var kimiAILogin bool
+	var opencodeLogin bool
+	var opencodeServer string
 	var xaiLogin bool
 	var copilotLogin bool
 	var devinLogin bool
@@ -156,6 +158,8 @@ func run() (exitStatus int) {
 		antigravityLogin:            &antigravityLogin,
 		kimiLogin:                   &kimiLogin,
 		kimiAILogin:                 &kimiAILogin,
+		opencodeLogin:               &opencodeLogin,
+		opencodeServer:              &opencodeServer,
 		xaiLogin:                    &xaiLogin,
 		copilotLogin:                &copilotLogin,
 		devinLogin:                  &devinLogin,
@@ -655,9 +659,10 @@ func run() (exitStatus int) {
 		NoBrowser:    noBrowser,
 		CallbackPort: oauthCallbackPort,
 		ProxyURL:     loginProxyURL,
+		Server:       opencodeServer,
 	}
 
-	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
+	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || opencodeLogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
@@ -731,6 +736,8 @@ func run() (exitStatus int) {
 		cmd.DoKimiLogin(cfg, options)
 	} else if kimiAILogin {
 		cmd.DoKimiAILogin(cfg, options)
+	} else if opencodeLogin {
+		cmd.DoOpenCodeLogin(cfg, options)
 	} else if xaiLogin {
 		cmd.DoXAILogin(cfg, options)
 	} else if copilotLogin {
@@ -952,6 +959,8 @@ type serverFlagPointers struct {
 	antigravityLogin            *bool
 	kimiLogin                   *bool
 	kimiAILogin                 *bool
+	opencodeLogin               *bool
+	opencodeServer              *string
 	xaiLogin                    *bool
 	copilotLogin                *bool
 	devinLogin                  *bool
@@ -988,6 +997,8 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		antigravityLogin:            new(bool),
 		kimiLogin:                   new(bool),
 		kimiAILogin:                 new(bool),
+		opencodeLogin:               new(bool),
+		opencodeServer:              new(string),
 		xaiLogin:                    new(bool),
 		copilotLogin:                new(bool),
 		devinLogin:                  new(bool),
@@ -1024,6 +1035,8 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.BoolVar(opts.antigravityLogin, "antigravity-login", false, "Login to Antigravity using OAuth")
 	fs.BoolVar(opts.kimiLogin, "kimi-login", false, "Login to Kimi (.com) using OAuth")
 	fs.BoolVar(opts.kimiAILogin, "kimi-ai-login", false, "Login to Kimi.ai using OAuth")
+	fs.BoolVar(opts.opencodeLogin, "opencode-login", false, "Login to OpenCode using device OAuth")
+	fs.StringVar(opts.opencodeServer, "opencode-server", "", "OpenCode console server URL (default https://opencode.ai/console)")
 	fs.BoolVar(opts.xaiLogin, "xai-login", false, "Login to xAI using OAuth")
 	fs.BoolVar(opts.copilotLogin, "copilot-login", false, "Login to Copilot using device OAuth")
 	fs.BoolVar(opts.devinLogin, "devin-login", false, "Login to Devin using OAuth")

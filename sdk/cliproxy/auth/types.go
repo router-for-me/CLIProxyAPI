@@ -75,6 +75,9 @@ type Auth struct {
 	Storage baseauth.TokenStorage `json:"-"`
 	// CopilotCatalog holds this account's discovered routes in memory only.
 	CopilotCatalog *copilot.Catalog `json:"-"`
+	// OpenCodeCatalog holds this account's discovered OpenCode routes in memory only.
+	// it stores a pointer to the provider catalog or an unavailable marker when denied.
+	OpenCodeCatalog any `json:"-"`
 	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.

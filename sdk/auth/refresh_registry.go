@@ -51,6 +51,11 @@ func BuiltInRefreshReason(a *cliproxyauth.Auth) string {
 			return "missing_refresh_token"
 		}
 		return ""
+	case "opencode":
+		if OpenCodeRefreshToken(a) == "" {
+			return "missing_refresh_token"
+		}
+		return ""
 	case "":
 		return "no_refresh_handler"
 	}
@@ -84,7 +89,7 @@ func RefreshCredential(ctx context.Context, cfg *config.Config, a *cliproxyauth.
 	}
 	capabilities, _ := LookupOAuthProvider(a.Provider)
 	provider := capabilities.RefreshFamily
-	if client == nil && (provider == "copilot" || provider == "antigravity" || provider == "google-ultra") {
+	if client == nil && (provider == "copilot" || provider == "antigravity" || provider == "google-ultra" || provider == "opencode") {
 		var proxy config.SDKConfig
 		if cfg != nil {
 			proxy = cfg.SDKConfig
@@ -123,6 +128,8 @@ func RefreshCredential(ctx context.Context, cfg *config.Config, a *cliproxyauth.
 		updated, err = RefreshClaude(ctx, cfg, a, client, nil)
 	case "kimi":
 		updated, err = RefreshKimi(ctx, cfg, a, client)
+	case "opencode":
+		updated, err = RefreshOpenCode(ctx, cfg, a, client)
 	case "xai":
 		updated, err = RefreshXAI(ctx, cfg, a, client)
 	case "meta":
