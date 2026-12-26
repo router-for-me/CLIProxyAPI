@@ -139,7 +139,9 @@ type Host struct {
 	managementRoutes                   map[string]managementRouteRecord
 	reservedManagementRoutes           map[string]struct{}
 	resourceRoutes                     map[string]resourceRouteRecord
+	dataPlaneRoutes                    map[string]dataPlaneRouteRecord
 	managementRebuildSeq               uint64
+	dataPlaneRebuildSeq                uint64
 	streams                            *streamBridge
 	httpStreams                        *hostHTTPStreamBridge
 	httpOperations                     *hostHTTPOperationBridge
@@ -201,6 +203,7 @@ func New() *Host {
 		managementRoutes:                   make(map[string]managementRouteRecord),
 		reservedManagementRoutes:           make(map[string]struct{}),
 		resourceRoutes:                     make(map[string]resourceRouteRecord),
+		dataPlaneRoutes:                    make(map[string]dataPlaneRouteRecord),
 		streams:                            newStreamBridge(),
 		httpStreams:                        newHostHTTPStreamBridge(),
 		httpOperations:                     newHostHTTPOperationBridge(),
@@ -322,9 +325,10 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if !rc.Enabled {
 		h.detachUnselectedPlugins(ctx, nil)
 		h.mu.Lock()
-		h.managementRebuildSeq++
+		h.advancePluginLifecycleLocked()
 		h.managementRoutes = make(map[string]managementRouteRecord)
 		h.resourceRoutes = make(map[string]resourceRouteRecord)
+		h.dataPlaneRoutes = make(map[string]dataPlaneRouteRecord)
 		h.rebuildActivePluginMapsLocked(nil)
 		h.snapshot.Store(emptySnapshot())
 		h.mu.Unlock()
@@ -571,7 +575,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	if len(loadedFiles) > 0 {
 		h.cleanupFilesPending = false
 	}
-	h.managementRebuildSeq++
+	h.advancePluginLifecycleLocked()
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
@@ -1034,9 +1038,10 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.executorProviders = make(map[string]struct{})
 	h.commandLineFlags = make(map[string]commandLineFlagRecord)
 	h.commandLineHits = make(map[string]struct{})
-	h.managementRebuildSeq++
+	h.advancePluginLifecycleLocked()
 	h.managementRoutes = make(map[string]managementRouteRecord)
 	h.resourceRoutes = make(map[string]resourceRouteRecord)
+	h.dataPlaneRoutes = make(map[string]dataPlaneRouteRecord)
 	h.pluginFileVersions = make(map[string]string)
 	h.activePluginVersions = make(map[string]string)
 	h.activePluginPaths = make(map[string]string)
@@ -1201,8 +1206,16 @@ func (h *Host) snapshotWithoutPluginLocked(id string) ([]capabilityRecord, bool)
 	return records, snap.enabled
 }
 
-func (h *Host) removePluginRuntimeStateLocked(id string) {
+// advancePluginLifecycleLocked invalidates route-table rebuilds that are in flight across a
+// change to the loaded plugin set (load, reload, unload, disable). Callers hold h.mu. Route
+// refreshes that do not change the plugin set advance only their own sequence.
+func (h *Host) advancePluginLifecycleLocked() {
 	h.managementRebuildSeq++
+	h.dataPlaneRebuildSeq++
+}
+
+func (h *Host) removePluginRuntimeStateLocked(id string) {
+	h.advancePluginLifecycleLocked()
 	for key, record := range h.managementRoutes {
 		if record.pluginID == id {
 			delete(h.managementRoutes, key)
@@ -1211,6 +1224,11 @@ func (h *Host) removePluginRuntimeStateLocked(id string) {
 	for key, record := range h.resourceRoutes {
 		if record.pluginID == id {
 			delete(h.resourceRoutes, key)
+		}
+	}
+	for key, record := range h.dataPlaneRoutes {
+		if record.pluginID == id {
+			delete(h.dataPlaneRoutes, key)
 		}
 	}
 	for name, record := range h.commandLineFlags {
@@ -1450,7 +1468,7 @@ func (h *Host) removeActivePluginRecord(id string) {
 	}
 	delete(h.activePluginPaths, id)
 	delete(h.activePluginVersions, id)
-	h.managementRebuildSeq++
+	h.advancePluginLifecycleLocked()
 	records, enabled := h.snapshotWithoutPluginLocked(id)
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
@@ -1513,7 +1531,7 @@ func (h *Host) updateActivePluginRecord(record capabilityRecord) {
 		updated = append(updated, record)
 	}
 	sortRecords(updated)
-	h.managementRebuildSeq++
+	h.advancePluginLifecycleLocked()
 	h.snapshot.Store(&Snapshot{
 		enabled:                 enabled,
 		records:                 updated,
@@ -1782,7 +1800,8 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.UsagePlugin != nil ||
 		caps.CommandLinePlugin != nil ||
 		caps.ManagementAPI != nil ||
-		caps.QuotaProvider != nil
+		caps.QuotaProvider != nil ||
+		caps.DataPlaneAPI != nil
 }
 
 func typeName(v any) string {

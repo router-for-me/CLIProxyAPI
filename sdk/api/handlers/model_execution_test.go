@@ -2045,3 +2045,99 @@ func TestExecuteModelStreamStartupErrorExitsPluginProducer(t *testing.T) {
 		t.Fatal("plugin stream producer goroutine did not exit after startup error")
 	}
 }
+
+func TestExecuteModelPluginUpstreamPathMetadata(t *testing.T) {
+	model := "embed-model"
+	executor := &modelExecutionCaptureExecutor{
+		// A declared upstream path is only served by the OpenAI-compatible
+		// executor, so the provider name must be a compatibility provider.
+		provider: "openai-compatible-test",
+		execute: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(`{}`)}, nil
+		},
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`data: {}`)}
+			close(chunks)
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+
+	if _, errMsg := handler.ExecuteModel(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Body:          []byte(`{"model":"embed-model"}`),
+		UpstreamPath:  "/v2/infer",
+	}); errMsg != nil {
+		t.Fatalf("ExecuteModel() error = %+v", errMsg)
+	}
+	_, opts := executor.captured()
+	if got := opts.Metadata[coreexecutor.PluginUpstreamPathMetadataKey]; got != "/v2/infer" {
+		t.Fatalf("plugin upstream path metadata = %v, want /v2/infer", got)
+	}
+
+	stream, errStream := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Stream:        true,
+		Body:          []byte(`{"model":"embed-model"}`),
+		UpstreamPath:  "/v2/stream",
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteModelStream() error = %+v", errStream)
+	}
+	for range stream.Chunks {
+	}
+	_, streamOpts := executor.captured()
+	if got := streamOpts.Metadata[coreexecutor.PluginUpstreamPathMetadataKey]; got != "/v2/stream" {
+		t.Fatalf("stream plugin upstream path metadata = %v, want /v2/stream", got)
+	}
+
+	if _, errMsg := handler.ExecuteModel(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Body:          []byte(`{"model":"embed-model"}`),
+		Path:          "/v1/embeddings",
+	}); errMsg != nil {
+		t.Fatalf("ExecuteModel() error = %+v", errMsg)
+	}
+	_, nativeOpts := executor.captured()
+	if got, exists := nativeOpts.Metadata[coreexecutor.PluginUpstreamPathMetadataKey]; exists {
+		t.Fatalf("request without UpstreamPath carried plugin upstream path metadata %v", got)
+	}
+}
+
+func TestExecuteModelForwardsUpstreamStatus(t *testing.T) {
+	model := "status-model"
+	executor := &modelExecutionCaptureExecutor{
+		provider: "openai-compatible-test",
+		execute: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
+			return coreexecutor.Response{Payload: []byte(`{}`), StatusCode: http.StatusCreated}, nil
+		},
+		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks <- coreexecutor.StreamChunk{Payload: []byte(`data: {}`)}
+			close(chunks)
+			return &coreexecutor.StreamResult{Chunks: chunks}, nil
+		},
+	}
+	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+
+	resp, errMsg := handler.ExecuteModel(context.Background(), ModelExecutionRequest{
+		EntryProtocol: "openai",
+		ExitProtocol:  "openai",
+		Model:         model,
+		Body:          []byte(`{"model":"status-model"}`),
+		UpstreamPath:  "/embeddings",
+	})
+	if errMsg != nil {
+		t.Fatalf("ExecuteModel() error = %+v", errMsg)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("StatusCode = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+}
