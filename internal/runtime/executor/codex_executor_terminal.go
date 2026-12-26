@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/feedback"
 )
 
 const codexIncompleteStreamMessage = "stream error: stream disconnected before completion: stream closed before response.completed"
@@ -675,15 +676,33 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		if !isCodexRetryAfterQuotaObject(quota) {
 			continue
 		}
+		capCooldown := strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") ||
+			strings.EqualFold(strings.TrimSpace(quota.Get("code").String()), "usage_limit_reached")
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
+			if capCooldown && resetsAt > now.Add(feedback.CodexUsageLimitMaxCooldown).Unix() {
+				capped := feedback.CodexUsageLimitMaxCooldown
+				return &capped
+			}
 			resetAtTime := time.Unix(resetsAt, 0)
 			if resetAtTime.After(now) {
 				retryAfter := resetAtTime.Sub(now)
+				if capCooldown {
+					capped, _ := feedback.CodexUsageLimitHints(now, &resetAtTime, &retryAfter)
+					return capped
+				}
 				return &retryAfter
 			}
 		}
 		if resetsInSeconds := quota.Get("resets_in_seconds").Int(); resetsInSeconds > 0 {
+			if capCooldown && resetsInSeconds >= int64(feedback.CodexUsageLimitMaxCooldown/time.Second) {
+				capped := feedback.CodexUsageLimitMaxCooldown
+				return &capped
+			}
 			retryAfter := time.Duration(resetsInSeconds) * time.Second
+			if capCooldown {
+				capped, _ := feedback.CodexUsageLimitHints(now, nil, &retryAfter)
+				return capped
+			}
 			return &retryAfter
 		}
 	}
