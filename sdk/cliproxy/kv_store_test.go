@@ -209,7 +209,7 @@ func TestServiceApplyKVStoreConfig_AppliesSyncAndTTLRefreshOptions(t *testing.T)
 	})
 	svc := &Service{}
 
-	// Default config keeps strict sync mode and disabled TTL refresh threshold.
+	// Default config uses periodic sync mode (5s) and 0.5 TTL refresh threshold.
 	if errApply := svc.applyKVStoreConfig(&config.Config{
 		KVStore: config.KVStoreConfig{Path: dbPath},
 	}); errApply != nil {
@@ -220,27 +220,52 @@ func TestServiceApplyKVStoreConfig_AppliesSyncAndTTLRefreshOptions(t *testing.T)
 		t.Fatalf("CurrentKVClient(default) = %v, %v, %v", clientDefault, active, errDefault)
 	}
 	boltDefault := clientDefault.(*kvstore.BoltStore)
-	if boltDefault.SyncMode() != config.KVStoreSyncModeSync || boltDefault.TTLRefreshThreshold() != 0 {
-		t.Fatalf("default BoltStore = mode:%q threshold:%v", boltDefault.SyncMode(), boltDefault.TTLRefreshThreshold())
+	if boltDefault.SyncMode() != config.KVStoreSyncModePeriodic ||
+		boltDefault.SyncInterval() != config.DefaultKVStoreSyncInterval ||
+		boltDefault.TTLRefreshThreshold() != config.DefaultKVStoreTTLRefreshThreshold {
+		t.Fatalf("default BoltStore = mode:%q interval:%v threshold:%v",
+			boltDefault.SyncMode(), boltDefault.SyncInterval(), boltDefault.TTLRefreshThreshold())
 	}
 
-	// Hot-reloading periodic sync mode + sync interval + TTL refresh threshold reconfigures BoltStore.
+	// Hot-reloading explicit sync mode + ttl-refresh-threshold: 0 opt-out reconfigures BoltStore.
+	zeroThreshold := 0.0
+	svc.applyConfigUpdate(&config.Config{
+		KVStore: config.KVStoreConfig{
+			Path:                dbPath,
+			SyncMode:            config.KVStoreSyncModeSync,
+			TTLRefreshThreshold: &zeroThreshold,
+		},
+	})
+	clientSync, active, errSync := kvstore.CurrentKVClient()
+	if errSync != nil || !active || clientSync == nil || clientSync == clientDefault {
+		t.Fatalf("CurrentKVClient(sync) = %v, %v, %v; want new instance", clientSync, active, errSync)
+	}
+	boltSync := clientSync.(*kvstore.BoltStore)
+	if boltSync.SyncMode() != config.KVStoreSyncModeSync ||
+		boltSync.SyncInterval() != 0 ||
+		boltSync.TTLRefreshThreshold() != 0 {
+		t.Fatalf("sync BoltStore = mode:%q interval:%v threshold:%v",
+			boltSync.SyncMode(), boltSync.SyncInterval(), boltSync.TTLRefreshThreshold())
+	}
+
+	// Hot-reloading periodic mode with custom sync interval and threshold reconfigures BoltStore.
+	customThreshold := 0.25
 	svc.applyConfigUpdate(&config.Config{
 		KVStore: config.KVStoreConfig{
 			Path:                dbPath,
 			SyncMode:            config.KVStoreSyncModePeriodic,
 			SyncInterval:        "10s",
-			TTLRefreshThreshold: 0.5,
+			TTLRefreshThreshold: &customThreshold,
 		},
 	})
 	clientPeriodic, active, errPeriodic := kvstore.CurrentKVClient()
-	if errPeriodic != nil || !active || clientPeriodic == nil || clientPeriodic == clientDefault {
+	if errPeriodic != nil || !active || clientPeriodic == nil || clientPeriodic == clientSync {
 		t.Fatalf("CurrentKVClient(periodic) = %v, %v, %v; want new instance", clientPeriodic, active, errPeriodic)
 	}
 	boltPeriodic := clientPeriodic.(*kvstore.BoltStore)
 	if boltPeriodic.SyncMode() != config.KVStoreSyncModePeriodic ||
 		boltPeriodic.SyncInterval() != 10*time.Second ||
-		boltPeriodic.TTLRefreshThreshold() != 0.5 {
+		boltPeriodic.TTLRefreshThreshold() != 0.25 {
 		t.Fatalf("periodic BoltStore = mode:%q interval:%v threshold:%v",
 			boltPeriodic.SyncMode(), boltPeriodic.SyncInterval(), boltPeriodic.TTLRefreshThreshold())
 	}
