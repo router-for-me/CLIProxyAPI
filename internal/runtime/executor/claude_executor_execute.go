@@ -178,7 +178,9 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	ensureModelMaxTokensDoc(doc, baseModel)
 
 	// Disable thinking if tool_choice forces tool use (Anthropic API constraint)
-	disableThinkingIfToolChoiceForcedDoc(doc)
+	if !helps.PreserveClaude56ToolChoice(e.upstreamRequestLogProvider(), upstreamModel) {
+		disableThinkingIfToolChoiceForcedDoc(doc)
+	}
 	reconcileClaudeCodeContextManagementDoc(doc, contextManagementState)
 	normalizeClaudeSamplingForUpstreamDoc(doc, confirmedClaudeCode)
 

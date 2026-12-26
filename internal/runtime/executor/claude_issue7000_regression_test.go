@@ -100,11 +100,13 @@ func TestClaudeExecutor_Issue7000ModelAndChoiceBoundaries(t *testing.T) {
 		{name: "sonnet bracket", route: "claude-sonnet-5-5[1m]", choice: forced, want: auto},
 		{name: "high date bracket thinking suffix", route: "claude-opus-5-5-high-20260901[1m](high)", choice: forced, want: auto},
 		{name: "reasoning variant", route: "claude-sonnet-5-5-reasoning", choice: forced, want: auto},
-		{name: "opus 5.6", route: "claude-opus-5-6", choice: forced, want: auto},
-		{name: "sonnet 5.6", route: "claude-sonnet-5-6", choice: forced, want: auto},
-		{name: "sonnet 5.6 bracket", route: "claude-sonnet-5-6[1m]", choice: forced, want: auto},
-		{name: "opus 5.6 high date bracket thinking suffix", route: "claude-opus-5-6-high-20261221[1m](high)", choice: forced, want: auto},
-		{name: "prefixed dated 5.6 alias", route: "custom-alias", normalized: "anthropic/claude-sonnet-5-6-20261221[1m]", choice: forced, want: auto},
+		{name: "opus 5.6 auto", route: "claude-opus-5-6", choice: auto, want: auto},
+		{name: "sonnet 5.6 auto", route: "claude-sonnet-5-6", choice: auto, want: auto},
+		{name: "opus 5.6", route: "claude-opus-5-6", choice: forced, want: forced},
+		{name: "sonnet 5.6", route: "claude-sonnet-5-6", choice: forced, want: forced},
+		{name: "sonnet 5.6 bracket", route: "claude-sonnet-5-6[1m]", choice: forced, want: forced},
+		{name: "opus 5.6 high date bracket thinking suffix", route: "claude-opus-5-6-high-20261221[1m](high)", choice: forced, want: forced},
+		{name: "prefixed dated 5.6 alias", route: "custom-alias", normalized: "anthropic/claude-sonnet-5-6-20261221[1m]", choice: forced, want: forced},
 		{name: "prefixed near match", route: "anthropic/claude-opus-5-60", choice: forced, want: forced},
 		{name: "prefixed custom variant", route: "anthropic/claude-sonnet-5-6-custom", choice: forced, want: forced},
 		{name: "near match opus 5.6", route: "claude-opus-5-60", choice: forced, want: forced},
@@ -160,18 +162,17 @@ func TestClaudeExecutor_PrefixedClaude56ToolChoicePreservesThinking(t *testing.T
 					body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), auth, req, opts, method)
 					for path, want := range map[string]any{
 						"model":                                 model,
-						"tool_choice.type":                      "auto",
+						"tool_choice.type":                      ojson.Get(choice, "type").String(),
 						"tool_choice.disable_parallel_tool_use": true,
 						"thinking.type":                         "adaptive",
 						"output_config.effort":                  "high",
-						"thinking.block_binding.prefix_mismatch_behavior": "drop_block",
 					} {
 						if got := ojson.GetBytes(body, path).Value(); got != want {
 							t.Errorf("%s = %v, want %v", path, got, want)
 						}
 					}
-					if ojson.GetBytes(body, "tool_choice.name").Exists() || !strings.Contains(string(body), preservedThinkingTestSignature) {
-						t.Error("forced tool name survived or signed thinking was lost")
+					if ojson.GetBytes(body, "tool_choice.name").String() != ojson.Get(choice, "name").String() || !strings.Contains(string(body), preservedThinkingTestSignature) {
+						t.Error("tool name changed or signed thinking was lost")
 					}
 				})
 			}
@@ -326,8 +327,12 @@ func checkClaudeToolChoicePayloadRules(t *testing.T, model string) {
 				name = method + "/filter"
 			}
 			t.Run(name, func(t *testing.T) {
-				// Conditions must see auto and surviving thinking, not the incoming forced choice.
-				models := []config.PayloadModelRule{{Name: model, Exist: []string{"thinking"}, Match: []map[string]any{{"tool_choice.type": "auto"}}}}
+				// Conditions see the model-specific wire choice and surviving thinking.
+				wireChoice := "auto"
+				if model == "anthropic/claude-sonnet-5-6" {
+					wireChoice = "tool"
+				}
+				models := []config.PayloadModelRule{{Name: model, Exist: []string{"thinking"}, Match: []map[string]any{{"tool_choice.type": wireChoice}}}}
 				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: models, Params: map[string]any{"tool_choice": map[string]any{"type": "tool", "name": "user_override"}, "observed_builtin": true}}}}}
 				if filter {
 					cfg.Payload = config.PayloadConfig{Filter: []config.PayloadFilterRule{{Models: models, Params: []string{"tool_choice", "thinking", "output_config.effort", "tools"}}}}
@@ -452,5 +457,33 @@ func TestClaudeExecutor_Issue7000ManagerRetryKeepsAuto(t *testing.T) {
 				t.Error("executor mutated the caller payload reused by retries")
 			}
 		})
+	}
+}
+
+func TestClaude56ForcedChoicePropagatesProviderRejection(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, choice := range []string{`{"type":"any"}`, `{"type":"tool","name":"lookup_weather"}`} {
+			t.Run(model+"/"+ojson.Get(choice, "type").String(), func(t *testing.T) {
+				calls := 0
+				transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					calls++
+					body, err := io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					defer req.Body.Close()
+					if ojson.GetBytes(body, "model").String() != model || !reflect.DeepEqual(ojson.GetBytes(body, "tool_choice").Value(), ojson.Parse(choice).Value()) {
+						t.Fatal("upstream model or tool choice changed")
+					}
+					return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"unsupported forced tool choice"}}`)), Request: req}, nil
+				})
+				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+				_, err := NewClaudeExecutor(&config.Config{}).Execute(ctx, &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "fixture-key"}}, cliproxyexecutor.Request{Model: model, Payload: claudeIssue7000Payload(model, choice)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+				status, ok := err.(interface{ StatusCode() int })
+				if calls != 1 || !ok || status.StatusCode() != 400 {
+					t.Fatalf("calls=%d error=%v", calls, err)
+				}
+			})
+		}
 	}
 }
