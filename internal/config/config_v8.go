@@ -106,6 +106,7 @@ func CredentialConfigPaths() []CredentialConfigPath {
 		{"codex.websocket-compression", "upstream.codex.websocket-compression"},
 		{"codex", "oauth.providers.codex"}, {"codex-header-defaults", "oauth.providers.codex.header-defaults"},
 		{"claude.oauth-include-create-api-key", "oauth.providers.claude.oauth-include-create-api-key"},
+		{"claude.live-models", "oauth.providers.claude.live-models"},
 		{"claude", "upstream.claude"}, {"claude-code", "upstream.claude"},
 		{"disable-claude-cloak-mode", "upstream.claude.disable-claude-cloak-mode"},
 		{"claude-header-defaults", "upstream.claude.header-defaults"},
