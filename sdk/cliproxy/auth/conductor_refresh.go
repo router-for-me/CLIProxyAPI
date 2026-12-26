@@ -2011,6 +2011,28 @@ func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string
 	}
 }
 
+// SetUnknownModelResolver installs the callback that may discover a model just
+// before a request for it is refused.
+func (m *Manager) SetUnknownModelResolver(f func(context.Context, string)) {
+	m.mu.Lock()
+	m.unknownModelResolver = f
+	m.mu.Unlock()
+}
+
+// ResolveUnknownModel may register an unknown model, but does not grant a route.
+// The caller must resolve the model through the normal registry after it returns.
+func (m *Manager) ResolveUnknownModel(ctx context.Context, model string) {
+	if m == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	m.mu.RLock()
+	f := m.unknownModelResolver
+	m.mu.RUnlock()
+	if f != nil {
+		f(ctx, model)
+	}
+}
+
 // IsAuthAvailableForLazyCatalogDiscovery reports whether auth is currently eligible
 // to serve model without disablement, unauthorized failure, or credential/model-level
 // cooldown or unavailability. Access-token expiry is intentionally ignored because

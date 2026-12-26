@@ -348,6 +348,7 @@ func (b *Builder) Build() (*Service, error) {
 		serverOptions:         append([]api.ServerOption(nil), b.serverOptions...),
 	}
 	coreManager.SetLazyAntigravityCatalogResolver(service.ensureLazyAntigravityCatalog)
+	coreManager.SetUnknownModelResolver(service.discoverUnknownClaudeModel)
 	service.proxyPoolPublisher = helps.RegisterProxyPoolPublisher()
 	helps.AdvanceProxyPoolGeneration(service.proxyPoolPublisher, service.cfg)
 	if b.postAuthHook != nil {

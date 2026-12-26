@@ -15,6 +15,11 @@ config-version: 8
 # Failed refreshes retain the last valid catalog; custom sources never fall back
 # to official URLs. Files and URLs are refreshed every 3 hours and on source changes.
 # Home mode never loads the general catalog, even when explicitly configured.
+# With the official general catalog, each Claude OAuth login also asks Anthropic's
+# Models API for models the catalog does not list yet: at startup, every 3 hours, and
+# when a request names an unknown Claude model (at most once per 5 minutes per login).
+# Those models are added to that login only, and its model exclusions still apply.
+# A custom catalog or --local-model turns this off.
 models:
   catalog: ""
   codex-catalog: ""
