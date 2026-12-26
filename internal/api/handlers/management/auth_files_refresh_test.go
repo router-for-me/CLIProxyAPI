@@ -314,3 +314,37 @@ func (e *pluginRefreshHostExecutor) CountTokens(ctx context.Context, auth *corea
 func (e *pluginRefreshHostExecutor) HttpRequest(ctx context.Context, auth *coreauth.Auth, req *http.Request) (*http.Response, error) {
 	return nil, nil
 }
+
+func TestPluginManualRefreshCapability(t *testing.T) {
+	dir := t.TempDir()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: dir}, nil)
+	path := filepath.Join(dir, "example.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auth := &coreauth.Auth{
+		ID: "example.json", Provider: "example", Status: coreauth.StatusActive,
+		Attributes: map[string]string{coreauth.AttributePath: path, coreauth.AttributePluginOwned: "true"},
+		Metadata:   map[string]any{"refresh_token": "fixture-refresh"},
+	}
+	check := func(v8 bool, want any) {
+		t.Helper()
+		entry := h.buildAuthFileEntry(auth, authFileQuotaContext{v8: v8})
+		if entry == nil || entry["supports_manual_refresh"] != want {
+			t.Fatalf("supports_manual_refresh = %v, want %v", entry["supports_manual_refresh"], want)
+		}
+		if _, ok := entry["refresh_token"]; ok {
+			t.Fatal("refresh token exposed")
+		}
+	}
+	check(true, true)
+	check(false, nil)
+	delete(auth.Metadata, "refresh_token")
+	check(true, false)
+	auth.Metadata["refreshToken"] = "fixture-refresh"
+	check(true, true)
+	auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindAPIKey
+	check(true, false)
+	delete(auth.Attributes, coreauth.AttributePluginOwned)
+	check(true, nil)
+}
