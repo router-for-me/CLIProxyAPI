@@ -20,10 +20,11 @@ type authAutoRefreshLoop struct {
 	interval    time.Duration
 	concurrency int
 
-	mu    sync.Mutex
-	queue refreshMinHeap
-	index map[string]*refreshHeapItem
-	dirty map[string]struct{}
+	mu           sync.Mutex
+	queue        refreshMinHeap
+	index        map[string]*refreshHeapItem
+	dirty        map[string]struct{}
+	warnedExpiry map[string]time.Time
 
 	wakeCh chan struct{}
 	jobs   chan *authRefreshJob
@@ -265,6 +266,20 @@ func (l *authAutoRefreshLoop) popDue(now time.Time) []string {
 	return due
 }
 
+// firstExpiryWarning deduplicates scheduled checks for one login deadline.
+func (l *authAutoRefreshLoop) firstExpiryWarning(id string, expiry time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.warnedExpiry[id].Equal(expiry) {
+		return false
+	}
+	if l.warnedExpiry == nil {
+		l.warnedExpiry = make(map[string]time.Time)
+	}
+	l.warnedExpiry[id] = expiry
+	return true
+}
+
 func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, authID string) {
 	if authID == "" {
 		return
@@ -282,7 +297,13 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
 	registrationEpoch := auth.RegistrationEpoch
+	expiry, due := auth.claudeSignInDue(now)
+	index := auth.Index
 	manager.mu.RUnlock()
+
+	if due && l.firstExpiryWarning(authID, expiry) {
+		log.WithField("auth_index", index).Warnf("Claude OAuth sign-in deadline: %s. Sign in again to avoid an interruption", expiry.Format(time.RFC3339))
+	}
 
 	if !shouldSchedule {
 		l.remove(authID)
@@ -394,6 +415,7 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.dirty, authID)
+	delete(l.warnedExpiry, authID)
 	item, ok := l.index[authID]
 	if !ok || item == nil {
 		return

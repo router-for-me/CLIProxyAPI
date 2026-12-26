@@ -24,9 +24,10 @@ func TestAuthFilesList_ReportsClaudePlanMetadata(t *testing.T) {
 			FileName: "claude-pro.json",
 			Provider: "claude",
 			Metadata: map[string]any{
-				"email":             "pro@example.com",
-				"organization_type": " claude_pro ",
-				"rate_limit_tier":   " default_claude_pro ",
+				"email":                    "pro@example.com",
+				"refresh_token_expires_at": "2099-01-01T01:00:00+01:00",
+				"organization_type":        " claude_pro ",
+				"rate_limit_tier":          " default_claude_pro ",
 			},
 		},
 		{
@@ -123,6 +124,9 @@ func TestAuthFilesList_ReportsClaudePlanMetadata(t *testing.T) {
 	}
 
 	v8Files := listFiles(true)
+	if got := v8Files["claude-pro"]["refresh_token_expires_at"]; got != "2099-01-01T00:00:00Z" {
+		t.Fatalf("v8 login deadline = %v", got)
+	}
 	cases := []struct {
 		id       string
 		wantOrg  string
@@ -161,6 +165,9 @@ func TestAuthFilesList_ReportsClaudePlanMetadata(t *testing.T) {
 
 	// The deprecated v0 route keeps its frozen response shape.
 	for id, file := range listFiles(false) {
+		if _, ok := file["refresh_token_expires_at"]; ok {
+			t.Fatalf("v0 exposed refresh deadline for %s", id)
+		}
 		if got, ok := file["organization_type"]; ok {
 			t.Errorf("%s: v0 auth files must not expose organization_type, got %#v", id, got)
 		}
@@ -174,7 +181,7 @@ func TestAuthFilesListFromDisk_ReportsClaudePlanMetadataV8Only(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	authDir := t.TempDir()
 	claudeFile := filepath.Join(authDir, "claude-max.json")
-	if errWrite := os.WriteFile(claudeFile, []byte(`{"type":"claude","email":"max@example.com","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}`), 0o600); errWrite != nil {
+	if errWrite := os.WriteFile(claudeFile, []byte(`{"type":"claude","email":"max@example.com","refresh_token_expires_at":"2099-01-01T00:00:00Z","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}`), 0o600); errWrite != nil {
 		t.Fatalf("write claude file: %v", errWrite)
 	}
 	plainFile := filepath.Join(authDir, "claude-plain.json")
@@ -214,6 +221,9 @@ func TestAuthFilesListFromDisk_ReportsClaudePlanMetadataV8Only(t *testing.T) {
 
 	v8Files := listDisk(true)
 	maxEntry := v8Files["claude-max.json"]
+	if got := maxEntry["refresh_token_expires_at"]; got != "2099-01-01T00:00:00Z" {
+		t.Fatalf("disk login deadline = %v", got)
+	}
 	if maxEntry["organization_type"] != "claude_max" || maxEntry["rate_limit_tier"] != "default_claude_max_20x" {
 		t.Fatalf("v8 disk claude-max = %#v, want organization_type/rate_limit_tier", maxEntry)
 	}
