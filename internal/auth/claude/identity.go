@@ -183,6 +183,23 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	return value
 }
 
+// ReadMetadataBool reads a bool-valued metadata entry under the metadata lock,
+// so it cannot observe a map being concurrently written by another path. A
+// missing or non-bool entry reads as false.
+func ReadMetadataBool(metadata *map[string]any, key string) bool {
+	if metadata == nil {
+		return false
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata == nil {
+		return false
+	}
+	value, _ := (*metadata)[key].(bool)
+	return value
+}
+
 func parseOptionalMetadataBool(raw any) *bool {
 	switch typed := raw.(type) {
 	case bool:
