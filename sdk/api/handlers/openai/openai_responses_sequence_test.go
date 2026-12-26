@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 // The first filtered event has no sequence_number, so only the second one leaves a gap.
@@ -53,6 +56,35 @@ func TestResponsesSSEFramerRenumbersAfterFilteredEvents(t *testing.T) {
 	}
 }
 
+func TestForwardResponsesStreamErrorRenumbersAfterFilteredEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	framer := &responsesSSEFramer{}
+	for _, payload := range filteredSequenceEvents[:4] {
+		framer.WriteChunk(c.Writer, []byte("data: "+payload+"\n\n"))
+	}
+	errs := make(chan *interfaces.ErrorMessage, 1)
+	errs <- &interfaces.ErrorMessage{
+		StatusCode: http.StatusInternalServerError,
+		Error:      errors.New(`{"type":"error","sequence_number":3,"error":{"type":"server_error","message":"boom"}}`),
+	}
+	close(errs)
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	h.forwardResponsesStream(c, c.Writer, func(error) {}, make(chan []byte), errs, framer)
+
+	var got []int64
+	for _, line := range strings.Split(recorder.Body.String(), "\n") {
+		if payload, ok := strings.CutPrefix(line, "data: "); ok {
+			got = append(got, ojson.Get(payload, "sequence_number").Int())
+		}
+	}
+	if want := []int64{0, 1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("sequence numbers = %v, want %v; stream: %q", got, want, recorder.Body.String())
+	}
+}
+
 func TestForwardResponsesWebsocketRenumbersAfterFilteredEvents(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	// Two responses on one socket: the second starts over at 0.
@@ -64,7 +96,11 @@ func TestForwardResponsesWebsocketRenumbersAfterFilteredEvents(t *testing.T) {
 			t.Errorf("upgrade websocket: %v", errUpgrade)
 			return
 		}
-		defer func() { _ = conn.Close() }()
+		defer func() {
+			if errClose := conn.Close(); errClose != nil {
+				t.Logf("close websocket: %v", errClose)
+			}
+		}()
 		data := make(chan []byte, len(events))
 		for _, payload := range events {
 			data <- []byte("data: " + payload + "\n\n")
@@ -84,7 +120,11 @@ func TestForwardResponsesWebsocketRenumbersAfterFilteredEvents(t *testing.T) {
 	if errDial != nil {
 		t.Fatalf("dial websocket: %v", errDial)
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Logf("close websocket: %v", errClose)
+		}
+	}()
 	want := []int64{0, 1, 2, 3, 0, 1, 2, 3}
 	var got []int64
 	for range want {

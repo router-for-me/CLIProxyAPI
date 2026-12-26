@@ -1656,6 +1656,8 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 			seq = framer.dataFrames
 		}
 		if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
+			// The chunk builders read the number from errText again, so shift it there.
+			errText = string(framer.sequenceShift.apply([]byte(errText)))
 			seq = int(framer.sequenceShift.number(origSeq.Int()))
 		}
 		if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
