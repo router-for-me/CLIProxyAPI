@@ -388,6 +388,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				"provider_key": internalProviderKey,
 				"config_index": strconv.Itoa(i),
 			}
+			attrs["request_compression"] = strconv.FormatBool(compat.RequestCompression)
 			metadata := map[string]any{}
 			if disableCooling != nil {
 				metadata["disable_cooling"] = *disableCooling
@@ -445,6 +446,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				"provider_key": internalProviderKey,
 				"config_index": strconv.Itoa(i),
 			}
+			attrs["request_compression"] = strconv.FormatBool(compat.RequestCompression)
 			metadata := map[string]any{}
 			if disableCooling != nil {
 				metadata["disable_cooling"] = *disableCooling

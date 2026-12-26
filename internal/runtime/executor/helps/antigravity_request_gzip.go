@@ -11,8 +11,9 @@ import (
 // AntigravityGzipTransport compresses replayable generation requests only. The original
 // request is never mutated, so a 415 can replay exactly the original payload and headers.
 type AntigravityGzipTransport struct {
-	Base     http.RoundTripper
-	MinBytes int
+	Base         http.RoundTripper
+	MinBytes     int
+	AllowAnyPath bool
 }
 
 func (rt AntigravityGzipTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -22,7 +23,8 @@ func (rt AntigravityGzipTransport) RoundTrip(req *http.Request) (*http.Response,
 	}
 	const maxBytes = 128 << 20
 	path := req.URL.Path
-	if rt.MinBytes < 0 || req.Method != http.MethodPost || !(strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")) || req.Header.Get("Content-Encoding") != "" || req.GetBody == nil || req.ContentLength <= 0 || req.ContentLength > maxBytes || req.ContentLength < int64(rt.MinBytes) {
+	pathOK := rt.AllowAnyPath || strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
+	if rt.MinBytes < 0 || req.Method != http.MethodPost || !pathOK || req.Header.Get("Content-Encoding") != "" || req.GetBody == nil || req.ContentLength <= 0 || req.ContentLength > maxBytes || req.ContentLength < int64(rt.MinBytes) {
 		return base.RoundTrip(req)
 	}
 	reader, err := req.GetBody()

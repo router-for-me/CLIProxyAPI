@@ -1499,6 +1499,9 @@ type OpenAICompatibility struct {
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
+	// RequestCompression enables gzip compression of upstream request bodies.
+	RequestCompression bool `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 // CompatibilityIdentity returns the fields used to select a provider group.
