@@ -203,8 +203,22 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 	return !hasSIWC
 }
 
+// claudeAutoRefreshUnavailable skips automatic refresh for Claude credentials
+// that have no refresh token. RefreshClaude returns those unchanged, and treating
+// that no-op as success clears a rejected setup-token (issue #9355).
+// Runtime evaluators and Home retain control over their own refresh mechanisms.
+func (m *Manager) claudeAutoRefreshUnavailable(a *Auth) bool {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "claude") || m.HomeEnabled() {
+		return false
+	}
+	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
+		return false
+	}
+	return authMetadataString(a, "refresh_token") == "" && authMetadataString(a, "refreshToken") == ""
+}
+
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.claudeAutoRefreshUnavailable(a) || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
 	check := m.antigravityRefreshPolicy(a).CredentialCheck(a, now, refreshCheckInterval, true, standaloneRefreshCapabilities(a))
