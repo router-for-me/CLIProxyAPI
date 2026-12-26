@@ -49,18 +49,19 @@ func isRemoteCatalogSource(source string) bool {
 // Cancellation saves work; the generation check also protects against readers
 // that finish after cancellation (including local file reads).
 type catalogUpdater struct {
-	mu              sync.Mutex
-	source          string
-	proxyURL        string
-	generation      uint64
-	requestSeq      uint64
-	publishedSeq    uint64
-	cancel          context.CancelFunc
-	ctx             context.Context
-	parentDone      <-chan struct{}
-	fetch           func(context.Context, string) ([]byte, error)
-	fetchWithSource func(context.Context, string) ([]byte, string, error)
-	publish         func([]byte) ([]string, error)
+	mu                  sync.Mutex
+	source              string
+	proxyURL            string
+	generation          uint64
+	requestSeq          uint64
+	publishedSeq        uint64
+	cancel              context.CancelFunc
+	ctx                 context.Context
+	parentDone          <-chan struct{}
+	fetch               func(context.Context, string) ([]byte, error)
+	fetchWithSource     func(context.Context, string) ([]byte, string, error)
+	publish             func([]byte) ([]string, error)
+	activePublishSource string // read inside publish while u.mu is held
 }
 
 func (u *catalogUpdater) fetchCatalog(ctx context.Context, source string) ([]byte, string, error) {
@@ -141,6 +142,14 @@ type CatalogRefreshResult struct {
 	ChangedProviders []string                       `json:"changed_providers"`
 }
 
+// publishCatalogLocked publishes data while u.mu is held, exposing source to
+// the publish callback without requiring it to reacquire u.mu.
+func (u *catalogUpdater) publishCatalogLocked(data []byte, source string) ([]string, error) {
+	u.activePublishSource = source
+	defer func() { u.activePublishSource = "" }()
+	return u.publish(data)
+}
+
 func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) {
 	u.mu.Lock()
 	u.requestSeq++
@@ -159,7 +168,7 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 		u.mu.Unlock()
 		return
 	}
-	changed, errPublish := u.publish(data)
+	changed, errPublish := u.publishCatalogLocked(data, source)
 	if errPublish == nil {
 		u.publishedSeq = seq
 	}
@@ -267,7 +276,7 @@ func (u *catalogUpdater) refreshOnDemandWithProxy(ctx context.Context, fallbackS
 			Refreshed: true,
 		}, nil
 	}
-	changed, errPublish := u.publish(data)
+	changed, errPublish := u.publishCatalogLocked(data, source)
 	if errPublish == nil {
 		u.publishedSeq = seq
 	}
@@ -383,6 +392,10 @@ func validateCatalogBytes(data []byte) error {
 }
 
 func publishCatalogBytes(data []byte) ([]string, error) {
+	return publishGeneralCatalogBytes(data, false)
+}
+
+func publishGeneralCatalogBytes(data []byte, keepPublishedModels bool) ([]string, error) {
 	var parsed staticModelsJSON
 	if errUnmarshal := json.Unmarshal(data, &parsed); errUnmarshal != nil {
 		return nil, errUnmarshal
@@ -395,10 +408,61 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if len(parsed.Meta) == 0 && old != nil {
 		parsed.Meta = old.Meta
 	}
-	parsed.ApplyCodexEffortUpdates(modelsCatalogStore.codex)
-	modelsCatalogStore.data = &parsed
+	published := &parsed
+	if keepPublishedModels {
+		published = mergeRemoteModelCatalog(old, published)
+	}
+	published.ApplyCodexEffortUpdates(modelsCatalogStore.codex)
+	modelsCatalogStore.data = published
 	modelsCatalogStore.mu.Unlock()
-	return detectChangedProviders(old, &parsed), nil
+	return detectChangedProviders(old, published), nil
+}
+
+// mergeRemoteModelCatalog preserves previously published models missing from an
+// incomplete default remote snapshot while letting incoming definitions update
+// matching IDs.
+func mergeRemoteModelCatalog(previous, incoming *staticModelsJSON) *staticModelsJSON {
+	if previous == nil {
+		return incoming
+	}
+	out := *incoming
+	sections := []struct {
+		previous []*ModelInfo
+		target   *[]*ModelInfo
+	}{
+		{previous.Copilot, &out.Copilot},
+		{previous.Claude, &out.Claude},
+		{previous.Gemini, &out.Gemini},
+		{previous.Vertex, &out.Vertex},
+		{previous.AIStudio, &out.AIStudio},
+		{previous.CodexFree, &out.CodexFree},
+		{previous.CodexTeam, &out.CodexTeam},
+		{previous.CodexPlus, &out.CodexPlus},
+		{previous.CodexPro, &out.CodexPro},
+		{previous.Kimi, &out.Kimi},
+		{previous.Antigravity, &out.Antigravity},
+		{previous.XAI, &out.XAI},
+		{previous.Devin, &out.Devin},
+		{previous.Meta, &out.Meta},
+		{previous.GoogleUltra, &out.GoogleUltra},
+	}
+	for _, section := range sections {
+		merged := cloneModelInfos(*section.target)
+		seen := make(map[string]bool, len(merged))
+		for _, model := range merged {
+			if model != nil {
+				seen[model.ID] = true
+			}
+		}
+		for _, model := range section.previous {
+			if model != nil && !seen[model.ID] {
+				merged = append(merged, cloneModelInfo(model))
+				seen[model.ID] = true
+			}
+		}
+		*section.target = merged
+	}
+	return &out
 }
 
 func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate func([]byte) error) func(context.Context, string) ([]byte, string, error) {
@@ -415,6 +479,18 @@ var generalCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedModelsJSON, &modelsURLs, validateCatalogBytes),
 	publish:         publishCatalogBytes,
 }
+
+func init() {
+	generalCatalogUpdater.publish = publishGeneralCatalogFromUpdater
+}
+
+// publishGeneralCatalogFromUpdater runs while generalCatalogUpdater.mu is held.
+// Only an explicit catalog source may revoke previously published models;
+// refreshes from the default remote (source == "") add and update only.
+func publishGeneralCatalogFromUpdater(data []byte) ([]string, error) {
+	return publishGeneralCatalogBytes(data, strings.TrimSpace(generalCatalogUpdater.activePublishSource) == "")
+}
+
 var codexCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON),
 	publish: func(data []byte) ([]string, error) {
