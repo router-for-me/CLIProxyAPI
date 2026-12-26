@@ -260,7 +260,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		return resp, errPrep
 	}
 	if chatModelUID != "" {
-		reporter.SetUpstreamModel(chatModelUID)
+		reporter.SetDevinUpstreamModel(chatModelUID)
 	}
 
 	authID, authLabel, authType, authValue := devinAuthLogFields(auth)
@@ -388,7 +388,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, errPrep
 	}
 	if chatModelUID != "" {
-		reporter.SetUpstreamModel(chatModelUID)
+		reporter.SetDevinUpstreamModel(chatModelUID)
 	}
 
 	authID, authLabel, authType, authValue := devinAuthLogFields(auth)
@@ -494,6 +494,19 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 	}
 
 	chatModelUID := helps.ResolveDevinChatModelUIDContext(ctx, req.Model, thinkingLevel, budgetTokens)
+	// Only OpenAI requests use Fast and Priority as aliases. Read the original
+	// field because Responses translation to Interactions can omit it.
+	if opts.SourceFormat == sdktranslator.FormatOpenAI || opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		tier := ojson.GetBytesNoCopy(req.Payload, "service_tier")
+		if tier.Type != ojson.Null && tier.Type != ojson.String {
+			return nil, "", nil, statusErr{code: http.StatusBadRequest, msg: "service_tier must be a string", requestScoped: true}
+		}
+		var errTier error
+		chatModelUID, errTier = helps.ResolveDevinServiceTier(chatModelUID, tier.String())
+		if errTier != nil {
+			return nil, "", nil, statusErr{code: http.StatusBadRequest, msg: errTier.Error(), requestScoped: true}
+		}
+	}
 
 	helps.RestoreDevinToolCallIDs(prompts)
 	matcher := e.getSensitiveWordMatcher()
@@ -538,6 +551,7 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 	if errPayload != nil {
 		return nil, "", nil, errPayload
 	}
+	chatModelUID = ojson.GetBytes(logBody, "model").String()
 
 	framed := helps.WrapConnectEnvelope(protoBytes)
 	url := strings.TrimRight(baseURL, "/") + helps.DevinChatPath

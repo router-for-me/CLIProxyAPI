@@ -68,6 +68,7 @@ type devinModelJSON struct {
 	SupportedInputModalities  []string           `json:"supportedInputModalities,omitempty"`
 	SupportedOutputModalities []string           `json:"supportedOutputModalities,omitempty"`
 	Thinking                  *devinThinkingJSON `json:"thinking,omitempty"`
+	PriorityUIDs              []string           `json:"priority_uids,omitzero"`
 }
 
 type devinThinkingJSON struct {
@@ -477,99 +478,6 @@ func (r rawDevinModel) catalogModel() devinModelJSON {
 	}
 }
 
-var devinCompoundSuffixes = []struct {
-	suffix string
-	effort string
-	readd  string
-}{
-	{suffix: "-low-fast", effort: "low"},
-	{suffix: "-medium-fast", effort: "medium"},
-	{suffix: "-high-fast", effort: "high"},
-	{suffix: "-xhigh-fast", effort: "xhigh"},
-	{suffix: "-max-fast", effort: "max"},
-	{suffix: "-none-fast", effort: "none"},
-	{suffix: "-low-priority", effort: "low"},
-	{suffix: "-medium-priority", effort: "medium"},
-	{suffix: "-high-priority", effort: "high"},
-	{suffix: "-xhigh-priority", effort: "xhigh"},
-	{suffix: "-max-priority", effort: "max"},
-	{suffix: "-none-priority", effort: "none"},
-	{suffix: "-thinking-1m", effort: "", readd: "-1m"},
-	{suffix: "-thinking", effort: ""},
-	{suffix: "-max-1m", effort: "max", readd: "-1m"},
-	{suffix: "-none-1m", effort: "none", readd: "-1m"},
-	// Lightning tier keeps the effort before the -lightning suffix upstream
-	// (e.g. swe-2-high-lightning), so it aggregates as <base>-lightning.
-	{suffix: "-minimal-lightning", effort: "minimal", readd: "-lightning"},
-	{suffix: "-low-lightning", effort: "low", readd: "-lightning"},
-	{suffix: "-medium-lightning", effort: "medium", readd: "-lightning"},
-	{suffix: "-high-lightning", effort: "high", readd: "-lightning"},
-	{suffix: "-xhigh-lightning", effort: "xhigh", readd: "-lightning"},
-	{suffix: "-max-lightning", effort: "max", readd: "-lightning"},
-	{suffix: "-none-lightning", effort: "none", readd: "-lightning"},
-}
-
-var devinSimpleEffortSuffixes = []struct {
-	suffix string
-	effort string
-}{
-	{suffix: "-none", effort: "none"},
-	{suffix: "-minimal", effort: "minimal"},
-	{suffix: "-low", effort: "low"},
-	{suffix: "-medium", effort: "medium"},
-	{suffix: "-high", effort: "high"},
-	{suffix: "-xhigh", effort: "xhigh"},
-	{suffix: "-max", effort: "max"},
-}
-
-func splitDevinUID(uid string) (string, string) {
-	if uid == "swe-1-6-slow" {
-		return uid, ""
-	}
-	if uid == "swe-1-6-fast" {
-		return "swe-1-6", ""
-	}
-
-	upper := strings.ToUpper(uid)
-	for _, s := range []struct {
-		suffix string
-		effort string
-	}{
-		{"_NONE", "none"},
-		{"_MINIMAL", "minimal"},
-		{"_LOW", "low"},
-		{"_MEDIUM", "medium"},
-		{"_HIGH", "high"},
-		{"_XHIGH", "xhigh"},
-		{"_MAX", "max"},
-		{"_THINKING", "high"},
-	} {
-		if strings.HasSuffix(upper, s.suffix) {
-			base := uid[:len(uid)-len(s.suffix)]
-			return base, s.effort
-		}
-	}
-
-	for _, s := range devinCompoundSuffixes {
-		if strings.HasSuffix(uid, s.suffix) {
-			base := uid[:len(uid)-len(s.suffix)]
-			if s.readd != "" {
-				base += s.readd
-			}
-			return base, s.effort
-		}
-	}
-
-	for _, s := range devinSimpleEffortSuffixes {
-		if strings.HasSuffix(uid, s.suffix) {
-			base := uid[:len(uid)-len(s.suffix)]
-			return base, s.effort
-		}
-	}
-
-	return uid, ""
-}
-
 func (m rawDevinModel) selectable() bool {
 	// Quick review and internal defaults are not selectable chat models.
 	if m.Disabled || m.DisplayOption == 4 || m.DisplayOption == 6 {
@@ -586,7 +494,8 @@ func (m rawDevinModel) selectable() bool {
 func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 	type aggEntry struct {
 		rawDevinModel
-		levels map[string]struct{}
+		levels       map[string]struct{}
+		priorityUIDs []string
 	}
 
 	grouped := make(map[string]*aggEntry)
@@ -598,7 +507,7 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 			continue
 		}
 		seen[r.UID] = true
-		base, level := splitDevinUID(r.UID)
+		base, level := registry.SplitDevinModelID(r.UID)
 		// A standalone priority UID is already complete, with no effort suffix.
 		if level == "" && !strings.HasSuffix(base, "-priority") {
 			level = r.EffortTier
@@ -621,6 +530,8 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 			entry = &aggEntry{
 				rawDevinModel: rawDevinModel{UID: base, Label: r.Label, VendorID: r.VendorID},
 				levels:        initialLevels,
+				// An empty list distinguishes an observed absence from a legacy catalog.
+				priorityUIDs: []string{},
 			}
 			grouped[base] = entry
 			order = append(order, base)
@@ -638,6 +549,9 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 		entry.MaxCompletionTokens = max(entry.MaxCompletionTokens, r.MaxCompletionTokens)
 		if level != "" && level != "priority" {
 			entry.levels[level] = struct{}{}
+			if registry.IsDevinPriorityVariant(r.UID) {
+				entry.priorityUIDs = append(entry.priorityUIDs, r.UID)
+			}
 		}
 	}
 
@@ -664,6 +578,7 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 			sortLevels(levelsList)
 			model.Thinking = &devinThinkingJSON{Levels: levelsList}
 		}
+		model.PriorityUIDs = entry.priorityUIDs
 		res = append(res, model)
 	}
 

@@ -167,7 +167,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
 			}
-			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+			applyCodexClientDevinMetadata(entry, id, metadataID, model, providersForModel)
 			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
 			applyCodexClientOpenAIGrammarToolCapability(entry, id, model, templateFreeform, grammarToolProvidersForModel, clientVersion)
@@ -182,7 +182,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
 		sanitizeCodexClientReasoningMetadata(entry, clientVersion)
 		applyCodexClientVisibilityOverride(entry, id)
-		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
+		applyCodexClientDevinMetadata(entry, id, metadataID, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
 		applyCodexClientOpenAIGrammarToolCapability(entry, id, model, false, grammarToolProvidersForModel, clientVersion)
 		result = append(result, entry)
@@ -315,9 +315,27 @@ func applyCodexClientDisplayName(entry map[string]any, model map[string]any) {
 	}
 }
 
-func applyCodexClientDevinDisplayName(entry map[string]any, id string, model map[string]any, providersForModel ProvidersForModelFunc) {
+func devinServiceTiers(modelID string) []any {
+	base := strings.ReplaceAll(modelID, ".", "-")
+	if len(registry.DevinFastUIDs(base)) == 0 {
+		return []any{}
+	}
+	return []any{map[string]any{"id": "priority", "name": "Fast", "description": "Use Fast mode. Usage may increase."}}
+}
+
+func applyCodexClientDevinMetadata(entry map[string]any, id, metadataID string, model map[string]any, providersForModel ProvidersForModelFunc) {
 	if !isCodexClientDevinModel(id, model, entry, providersForModel) {
 		return
+	}
+	if providersForModel == nil {
+		// Home exposes public aliases without route targets. A matching Codex
+		// template cannot establish Fast support for a Devin route.
+		if model["type"] == "devin" {
+			entry["service_tiers"] = []any{}
+		}
+	} else if allCodexClientProvidersAre(codexClientModelProviders(id, providersForModel), "devin") {
+		target := registry.GetGlobalRegistry().DevinRouteTarget(id, metadataID)
+		entry["service_tiers"] = devinServiceTiers(target)
 	}
 	displayName := stringModelValue(entry, "display_name")
 	if displayName == "" {
