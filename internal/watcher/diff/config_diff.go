@@ -241,6 +241,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.ToolSearch != newCfg.Claude.ToolSearch {
 		changes = append(changes, fmt.Sprintf("claude.tool-search: %t -> %t", oldCfg.Claude.ToolSearch, newCfg.Claude.ToolSearch))
 	}
+	if oldCfg.Claude.StreamBootstrapBuffering != newCfg.Claude.StreamBootstrapBuffering {
+		changes = append(changes, fmt.Sprintf("claude.stream-bootstrap-buffering: %t -> %t", oldCfg.Claude.StreamBootstrapBuffering, newCfg.Claude.StreamBootstrapBuffering))
+	}
 	if oldCfg.Claude.ServerSideFallback != newCfg.Claude.ServerSideFallback {
 		changes = append(changes, fmt.Sprintf("claude.server-side-fallback: %t -> %t", oldCfg.Claude.ServerSideFallback, newCfg.Claude.ServerSideFallback))
 	}
