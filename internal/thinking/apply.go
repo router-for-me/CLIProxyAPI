@@ -608,6 +608,9 @@ func applyThinkingDocCore(ctx context.Context, doc *ojson.Doc, docValid bool, in
 	if errApply != nil {
 		return inputItems, modified, errApply
 	}
+	if providerFormat == "claude" && suffixResult.HasSuffix && clearClaudeEffortDirectivesDoc(doc) {
+		modified = true
+	}
 	if thinkingIsFullyDisabled(*validated) || nativeResponses || (!isPluginApplier && thinkingConfigRemovedByApplierDoc(providerFormat, doc, docValid)) {
 		return inputItems, modified, nil
 	}
@@ -823,6 +826,9 @@ func applyUserDefinedModelDocWithItems(ctx context.Context, doc *ojson.Doc, docV
 	}
 	if err != nil {
 		return inputItems, modified, err
+	}
+	if toFormat == "claude" && suffixResult.HasSuffix && clearClaudeEffortDirectivesDoc(doc) {
+		modified = true
 	}
 	if thinkingIsFullyDisabled(config) || nativeResponses || (!isPluginApplier && thinkingConfigRemovedByApplierDoc(toFormat, doc, docValid)) {
 		return inputItems, modified, nil
