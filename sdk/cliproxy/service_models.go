@@ -46,6 +46,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	// not overwrite or remove the newer registration when it finishes last.
 	fence := newModelRegistrationFence(a, cfg)
 	s.cancelStaleAntigravityProbes(a.ID)
+	s.cancelStaleVertexCatalog(a.ID)
 	if a.Disabled {
 		if s != nil && s.coreManager != nil {
 			if current, ok := s.coreManager.GetByID(a.ID); ok && current != nil && !current.Disabled {
@@ -126,7 +127,22 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		} else {
-			models = appendVertexServiceAccountModels(cfg, a, models)
+			var ids []string
+			if key, ok := vertexKey(a, cfg); ok && s != nil && s.coreManager != nil {
+				cached := s.vertexCatalog(a.ID)
+				if cached != nil && cached.key == key {
+					// Keep the last complete catalog visible during refresh.
+					ids = cached.ids
+				}
+				if cached.needsRefresh(key) {
+					defer func() {
+						if published && ctx.Err() == nil {
+							s.startVertexDiscovery(ctx, a.ID, key)
+						}
+					}()
+				}
+			}
+			models = appendVertexServiceAccountModels(cfg, a, models, ids)
 		}
 	case "aistudio":
 		models = registry.GetAIStudioModels()
@@ -892,7 +908,17 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	return models
 }
 
-func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo) []*ModelInfo {
+func vertexServiceAccountModelInfo(name string) *ModelInfo {
+	info := modelconfig.ResolveModelInfo(name, "vertex", nil)
+	// Helium accepts discrete levels including minimal, but no thinking budget.
+	// Supply its capabilities only when missing from the catalog.
+	if info.Thinking == nil && strings.EqualFold(info.ID, "gemini-helium") {
+		info.Thinking = &registry.ThinkingSupport{Levels: []string{"minimal", "low", "medium", "high", "xhigh"}}
+	}
+	return info
+}
+
+func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, baseModels []*ModelInfo, discovered []string) []*ModelInfo {
 	if a == nil {
 		return baseModels
 	}
@@ -961,12 +987,12 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 		addName(aliasEntry.Name)
 	}
 
-	if len(extraNames) == 0 {
+	if len(extraNames) == 0 && len(discovered) == 0 {
 		return baseModels
 	}
 
 	now := time.Now().Unix()
-	out := make([]*ModelInfo, 0, len(baseModels)+len(extraNames))
+	out := make([]*ModelInfo, 0, len(baseModels)+len(extraNames)+len(discovered))
 	out = append(out, baseModels...)
 	for _, name := range extraNames {
 		ownedBy := "google"
@@ -984,8 +1010,31 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 			UserDefined:     true,
 			Thinking:        &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}},
 		}
-		if resolved := modelconfig.ResolveModelInfo(name, "vertex", nil); resolved.Thinking != nil {
+		if resolved := vertexServiceAccountModelInfo(name); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
+		}
+		out = append(out, info)
+	}
+	// Discovery is not an explicit capability override. Keep configured models
+	// authoritative and preserve known metadata without inventing thinking levels.
+	for _, name := range discovered {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if _, exists := seen[key]; exists || key == "" {
+			continue
+		}
+		seen[key] = struct{}{}
+		info := vertexServiceAccountModelInfo(name)
+		if info.Thinking == nil && strings.HasPrefix(key, "gemini-") && registry.LookupStaticModelInfo(name) == nil {
+			info.ThinkingUnknown = true
+		}
+		info.MetadataModelID = name
+		info.OwnedBy = "google"
+		info.Object = "model"
+		if info.DisplayName == "" {
+			info.DisplayName = name
+		}
+		if info.Created == 0 {
+			info.Created = now
 		}
 		out = append(out, info)
 	}

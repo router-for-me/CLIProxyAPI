@@ -462,6 +462,11 @@ func applyThinkingDocCore(ctx context.Context, doc *ojson.Doc, docValid bool, in
 		}
 		return inputItems, modified, nil
 	}
+	// Discovery alone must not turn an unknown model into a non-thinking one.
+	// Use the same passthrough path as a missing model until capabilities are known.
+	if modelInfo != nil && modelInfo.ThinkingUnknown && modelInfo.Thinking == nil {
+		modelInfo = nil
+	}
 	if IsUserDefinedModel(modelInfo) || (isPluginApplier && modelInfo.Thinking == nil) {
 		var userMod bool
 		var errUser error

@@ -106,6 +106,10 @@ type ModelInfo struct {
 	// This is optional and currently used for Gemini thinking budget normalization.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
 
+	// ThinkingUnknown distinguishes a discovered model with no capability data
+	// from a catalog model known to have no thinking support.
+	ThinkingUnknown bool `json:"-"`
+
 	// Config holds model-specific runtime overrides loaded from models.json.
 	Config *ModelConfig `json:"config,omitempty"`
 
