@@ -64,6 +64,37 @@ func flushResponsesSSE(w http.ResponseWriter) error {
 	return httpwire.FlushResponse(w)
 }
 
+// responsesSequenceShift closes the gaps that filtered private events leave in the
+// sequence_number values of one response.
+type responsesSequenceShift int64
+
+// drop records a filtered event. Events without a sequence_number leave no gap.
+func (s *responsesSequenceShift) drop(payload []byte) {
+	if ojson.GetBytesNoCopy(payload, "sequence_number").Type == ojson.Number {
+		*s++
+	}
+}
+
+func (s responsesSequenceShift) number(seq int64) int64 {
+	return max(seq-int64(s), 0)
+}
+
+// apply renumbers a forwarded event and returns the payload as is when nothing was dropped.
+func (s responsesSequenceShift) apply(payload []byte) []byte {
+	if s == 0 {
+		return payload
+	}
+	seq := ojson.GetBytesNoCopy(payload, "sequence_number")
+	if seq.Type != ojson.Number {
+		return payload
+	}
+	doc := ojson.NewDoc(payload)
+	if errSet := doc.Set("sequence_number", s.number(seq.Int())); errSet != nil {
+		return payload
+	}
+	return doc.Bytes()
+}
+
 type responsesSSEFramer struct {
 	pending              []byte
 	nextFramePrefix      []byte
@@ -78,6 +109,7 @@ type responsesSSEFramer struct {
 	failureEvent         string
 	isCodexClient        bool
 	dataFrames           int
+	sequenceShift        responsesSequenceShift
 	writeErr             error
 	canComplete          func() bool
 }
@@ -291,6 +323,7 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	payload, ok := responsesSSEDataPayload(frame)
 	streamEvent := responsesSSEEventName(frame)
 	if streamEvent != "" && f.shouldFilterPrivateEvent(streamEvent, "") {
+		f.sequenceShift.drop(payload)
 		return nil
 	}
 	if !ok || len(payload) == 0 {
@@ -302,10 +335,15 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	}
 	payloadType := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "type").String())
 	if f.shouldFilterPrivateEvent(streamEvent, payloadType) {
+		f.sequenceShift.drop(payload)
 		return nil
 	}
 	if !json.Valid(payload) {
 		return frame
+	}
+	if f.sequenceShift > 0 {
+		payload = f.sequenceShift.apply(payload)
+		frame = responsesSSEFrameWithData(frame, payload)
 	}
 
 	f.dataFrames++
@@ -1618,7 +1656,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 			seq = framer.dataFrames
 		}
 		if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
-			seq = int(origSeq.Int())
+			// The chunk builders read the number from errText again, so shift it there.
+			errText = string(framer.sequenceShift.apply([]byte(errText)))
+			seq = int(framer.sequenceShift.number(origSeq.Int()))
 		}
 		if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
 			chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)

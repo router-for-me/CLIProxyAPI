@@ -66,6 +66,8 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 	completedResponseID := ""
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
+	// sequenceShift covers one response, response.created starts over.
+	var sequenceShift responsesSequenceShift
 	pendingToolCallIDs := make(map[string]struct{})
 	downstreamSessionKey := ""
 	if c != nil && c.Request != nil {
@@ -302,9 +304,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
 					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)) {
+					sequenceShift.drop(payloads[i])
 					continue
 				}
 				if eventType == "response.created" {
+					sequenceShift = 0
 					responseStarted = true
 					markDownstreamCommitted()
 					completed = false
@@ -316,6 +320,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					outputItemsFallback = nil
 					pendingToolCallIDs = make(map[string]struct{})
 				}
+				payloads[i] = sequenceShift.apply(payloads[i])
 				collectResponsesWebsocketOutputItem(payloads[i], outputItemsByIndex, &outputItemsFallback)
 				if isResponsesWebsocketCompletionEvent(eventType) && (opts.preserveCompletionOutput == nil || !opts.preserveCompletionOutput()) {
 					payloads[i] = restoreResponsesWebsocketCompletionOutput(payloads[i], outputItemsByIndex, outputItemsFallback)
