@@ -310,6 +310,12 @@ func candidateQuotaExhausted(a *Auth, model string, deadline, now time.Time) boo
 	state := existingModelState(a, model)
 	if a.Quota.Reason == "credential_quota" && a.Quota.Exceeded && a.Quota.NextRecoverAt.After(now) {
 		effectiveDeadline := laterTime(deadline, a.Quota.NextRecoverAt)
+		if a.credentialRetryAfter.After(effectiveDeadline) {
+			effectiveDeadline = a.credentialRetryAfter
+		}
+		if len(a.ModelStates) == 0 && a.NextRetryAfter.After(effectiveDeadline) {
+			effectiveDeadline = a.NextRetryAfter
+		}
 		if state != nil && state.NextRetryAfter.After(effectiveDeadline) {
 			effectiveDeadline = state.NextRetryAfter
 		}
@@ -319,13 +325,13 @@ func candidateQuotaExhausted(a *Auth, model string, deadline, now time.Time) boo
 		return modelQuotaControlsDeadline(state, effectiveDeadline, now)
 	}
 	if len(a.ModelStates) == 0 {
-		effectiveDeadline := laterTime(deadline, a.NextRetryAfter)
+		effectiveDeadline := laterTime(deadline, laterTime(a.NextRetryAfter, a.credentialRetryAfter))
 		return a.Quota.Exceeded && a.Quota.NextRecoverAt.After(now) && !effectiveDeadline.After(a.Quota.NextRecoverAt) && quotaExplicitlyExhausted(a.Quota, a.LastError)
 	}
 	if state == nil {
 		return false
 	}
-	effectiveDeadline := laterTime(deadline, state.NextRetryAfter)
+	effectiveDeadline := laterTime(deadline, laterTime(state.NextRetryAfter, a.credentialRetryAfter))
 	return modelQuotaControlsDeadline(state, effectiveDeadline, now)
 }
 

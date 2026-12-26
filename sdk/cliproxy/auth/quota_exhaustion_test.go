@@ -692,6 +692,58 @@ func TestQuotaExhaustionProvenanceSurvivesLaterFailures(t *testing.T) {
 		assertTerminal(t, m, modelA, true)
 		assertTerminal(t, m, modelB, true)
 	})
+
+	t.Run("longer credential-scoped 503 overrides shorter explicit credential quota", func(t *testing.T) {
+		oneHour := time.Hour
+		twoHours := 2 * time.Hour
+		fiveMin := 5 * time.Minute
+		err503 := &Error{Code: "service_unavailable", Message: "upstream overloaded", HTTPStatus: http.StatusServiceUnavailable}
+
+		// Auth-level (no ModelStates, as used by Muse relay): 1h explicit credential quota
+		// followed by a 2h credential-scoped 503 must stay a retryable 503.
+		mAuth := newManager(t, "prov-cred-503-longer")
+		mAuth.MarkResult(t.Context(), Result{
+			AuthID:          "prov-cred-503-longer",
+			Provider:        "codex",
+			RetryAfter:      &oneHour,
+			CredentialScope: true,
+			Error:           quotaErr,
+		})
+		mAuth.MarkResult(t.Context(), Result{
+			AuthID:          "prov-cred-503-longer",
+			Provider:        "codex",
+			RetryAfter:      &twoHours,
+			CredentialScope: true,
+			Error:           err503,
+		})
+		annotated := mAuth.AnnotatePoolCooldownTerminalError(t.Context(), []string{"codex"}, modelA, cliproxyexecutor.Options{}, err503)
+		if SafeResponseHeaders(annotated).Get("X-Should-Retry") == "false" || statusCodeFromError(annotated) != http.StatusServiceUnavailable {
+			t.Fatalf("longer 503 converted into terminal quota: status=%d headers=%v err=%v", statusCodeFromError(annotated), SafeResponseHeaders(annotated), annotated)
+		}
+		assertTerminal(t, mAuth, modelA, false)
+
+		// Shorter 5m credential-scoped 503 after 2h explicit credential quota stays terminal.
+		mShort := newManager(t, "prov-cred-503-shorter")
+		mShort.MarkResult(t.Context(), Result{
+			AuthID:          "prov-cred-503-shorter",
+			Provider:        "codex",
+			RetryAfter:      &twoHours,
+			CredentialScope: true,
+			Error:           quotaErr,
+		})
+		mShort.MarkResult(t.Context(), Result{
+			AuthID:          "prov-cred-503-shorter",
+			Provider:        "codex",
+			RetryAfter:      &fiveMin,
+			CredentialScope: true,
+			Error:           err503,
+		})
+		annotatedShort := mShort.AnnotatePoolCooldownTerminalError(t.Context(), []string{"codex"}, modelA, cliproxyexecutor.Options{}, err503)
+		if SafeResponseHeaders(annotatedShort).Get("X-Should-Retry") != "false" || statusCodeFromError(annotatedShort) != http.StatusTooManyRequests {
+			t.Fatalf("shorter 503 masked longer explicit quota: status=%d headers=%v err=%v", statusCodeFromError(annotatedShort), SafeResponseHeaders(annotatedShort), annotatedShort)
+		}
+		assertTerminal(t, mShort, modelA, true)
+	})
 }
 
 type stubDirectResponseErr struct {
