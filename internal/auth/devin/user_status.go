@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,8 +39,161 @@ type DevinUserStatus struct {
 	WeeklyQuotaRemainingPercent int64     `json:"weekly_quota_remaining_percent"`
 	DailyQuotaResetAt           time.Time `json:"daily_quota_reset_at,omitempty"`
 	WeeklyQuotaResetAt          time.Time `json:"weekly_quota_reset_at,omitempty"`
+	ACUConsumed                 float64   `json:"acu_consumed,omitempty"`
+	ACULimit                    float64   `json:"acu_limit,omitempty"`
+	PrimaryACULimit             float64   `json:"primary_acu_limit,omitempty"`
+	DollarsConsumed             float64   `json:"dollars_consumed,omitempty"`
+	DollarsLimit                float64   `json:"dollars_limit,omitempty"`
+	PrimaryDollarsLimit         float64   `json:"primary_dollars_limit,omitempty"`
 	PlanStart                   time.Time `json:"plan_start,omitempty"`
 	PlanEnd                     time.Time `json:"plan_end,omitempty"`
+
+	hasDailyQuota  bool
+	hasWeeklyQuota bool
+}
+
+// EffectiveACULimit returns the positive plan-period ACU cap, falling back to
+// PrimaryACULimit when ACULimit is unset or non-positive.
+func (s *DevinUserStatus) EffectiveACULimit() float64 {
+	if s == nil {
+		return 0
+	}
+	if !math.IsNaN(s.ACULimit) && !math.IsInf(s.ACULimit, 0) && s.ACULimit > 0 {
+		return s.ACULimit
+	}
+	if !math.IsNaN(s.PrimaryACULimit) && !math.IsInf(s.PrimaryACULimit, 0) && s.PrimaryACULimit > 0 {
+		return s.PrimaryACULimit
+	}
+	return 0
+}
+
+// HasACU reports whether the status carries ACU-billed usage or a positive ACU cap.
+func (s *DevinUserStatus) HasACU() bool {
+	if s == nil {
+		return false
+	}
+	if s.EffectiveACULimit() > 0 {
+		return true
+	}
+	return !math.IsNaN(s.ACUConsumed) && !math.IsInf(s.ACUConsumed, 0) && s.ACUConsumed > 0
+}
+
+// EffectiveDollarsLimit returns the positive plan-period dollar cap, falling
+// back to PrimaryDollarsLimit when DollarsLimit is unset or non-positive.
+func (s *DevinUserStatus) EffectiveDollarsLimit() float64 {
+	if s == nil {
+		return 0
+	}
+	if !math.IsNaN(s.DollarsLimit) && !math.IsInf(s.DollarsLimit, 0) && s.DollarsLimit > 0 {
+		return s.DollarsLimit
+	}
+	if !math.IsNaN(s.PrimaryDollarsLimit) && !math.IsInf(s.PrimaryDollarsLimit, 0) && s.PrimaryDollarsLimit > 0 {
+		return s.PrimaryDollarsLimit
+	}
+	return 0
+}
+
+// HasDollars reports whether the status carries dollar-denominated enterprise
+// usage or a positive dollar cap.
+func (s *DevinUserStatus) HasDollars() bool {
+	if s == nil {
+		return false
+	}
+	if s.EffectiveDollarsLimit() > 0 {
+		return true
+	}
+	return !math.IsNaN(s.DollarsConsumed) && !math.IsInf(s.DollarsConsumed, 0) && s.DollarsConsumed > 0
+}
+
+func formatDevinQuotaFloat(v float64) string {
+	rounded := math.Round(v*1e6) / 1e6
+	if rounded == 0 {
+		rounded = 0
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
+}
+
+func applyUsageBudgetSignals(signals map[string]string, prefix string, active bool, rawUsed, limit float64) {
+	consumedKey := prefix + "_consumed"
+	limitKey := prefix + "_limit"
+	remainingKey := prefix + "_remaining"
+	percentKey := prefix + "_remaining_percent"
+	if !active {
+		delete(signals, consumedKey)
+		delete(signals, limitKey)
+		delete(signals, remainingKey)
+		delete(signals, percentKey)
+		return
+	}
+	used := rawUsed
+	if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+		used = 0
+	}
+	signals[consumedKey] = formatDevinQuotaFloat(used)
+	if limit > 0 {
+		remaining := limit - used
+		if remaining < 0 {
+			remaining = 0
+		}
+		remainingPct := int64(math.Round((remaining / limit) * 100))
+		if remainingPct < 0 {
+			remainingPct = 0
+		} else if remainingPct > 100 {
+			remainingPct = 100
+		}
+		signals[limitKey] = formatDevinQuotaFloat(limit)
+		signals[remainingKey] = formatDevinQuotaFloat(remaining)
+		signals[percentKey] = fmt.Sprintf("%d%%", remainingPct)
+		return
+	}
+	delete(signals, limitKey)
+	delete(signals, remainingKey)
+	delete(signals, percentKey)
+}
+
+// ApplyQuotaSignals writes observed Devin plan, daily/weekly quota, ACU, and
+// dollar balance signals into the target map, clearing stale signals from
+// billing models that do not apply to the account.
+func (s *DevinUserStatus) ApplyQuotaSignals(signals map[string]string) {
+	if s == nil || signals == nil {
+		return
+	}
+	if s.Plan != "" {
+		signals["plan"] = s.Plan
+	}
+
+	hasACU := s.HasACU()
+	hasDollars := s.HasDollars()
+	hasUsageBudget := hasACU || hasDollars
+	hasDailyWeekly := s.hasDailyQuota || s.hasWeeklyQuota ||
+		s.DailyQuotaRemainingPercent > 0 || s.WeeklyQuotaRemainingPercent > 0 ||
+		!s.DailyQuotaResetAt.IsZero() || !s.WeeklyQuotaResetAt.IsZero()
+
+	if !hasUsageBudget || hasDailyWeekly {
+		signals["daily_quota_remaining_percent"] = fmt.Sprintf("%d%%", s.DailyQuotaRemainingPercent)
+		signals["weekly_quota_remaining_percent"] = fmt.Sprintf("%d%%", s.WeeklyQuotaRemainingPercent)
+		if !s.DailyQuotaResetAt.IsZero() {
+			signals["daily_quota_reset_at"] = s.DailyQuotaResetAt.Format(time.RFC3339)
+		}
+		if !s.WeeklyQuotaResetAt.IsZero() {
+			signals["weekly_quota_reset_at"] = s.WeeklyQuotaResetAt.Format(time.RFC3339)
+		}
+	} else {
+		delete(signals, "daily_quota_remaining_percent")
+		delete(signals, "weekly_quota_remaining_percent")
+		delete(signals, "daily_quota_reset_at")
+		delete(signals, "weekly_quota_reset_at")
+	}
+
+	applyUsageBudgetSignals(signals, "acu", hasACU, s.ACUConsumed, s.EffectiveACULimit())
+	applyUsageBudgetSignals(signals, "dollars", hasDollars, s.DollarsConsumed, s.EffectiveDollarsLimit())
+
+	if !s.PlanStart.IsZero() {
+		signals["plan_start"] = s.PlanStart.Format(time.RFC3339)
+	}
+	if !s.PlanEnd.IsZero() {
+		signals["plan_end"] = s.PlanEnd.Format(time.RFC3339)
+	}
 }
 
 // GenerateDeviceFingerprint generates a 732-character hex device fingerprint.
@@ -107,6 +262,7 @@ func ParseGetUserStatusResponse(data []byte) (*DevinUserStatus, error) {
 	}
 
 	status := &DevinUserStatus{}
+	var topPlan, nestedPlan devinPlanInfo
 	rem := data
 	for len(rem) > 0 {
 		num, wireType, n := protowire.ConsumeTag(rem)
@@ -123,7 +279,16 @@ func ParseGetUserStatusResponse(data []byte) (*DevinUserStatus, error) {
 			}
 			rem = rem[m:]
 
-			parseUserStatus(userStatusBytes, status)
+			parseUserStatus(userStatusBytes, status, &nestedPlan)
+		} else if num == 2 && wireType == protowire.BytesType {
+			// Field 2: plan_info (authoritative copy; nested plan_status.plan_info fills omitted devin_info)
+			planInfoBytes, m := protowire.ConsumeBytes(rem)
+			if m <= 0 {
+				return nil, protowire.ParseError(m)
+			}
+			rem = rem[m:]
+
+			parsePlanInfo(planInfoBytes, &topPlan)
 		} else {
 			m := protowire.ConsumeFieldValue(num, wireType, rem)
 			if m <= 0 {
@@ -133,10 +298,29 @@ func ParseGetUserStatusResponse(data []byte) (*DevinUserStatus, error) {
 		}
 	}
 
+	status.Plan = topPlan.plan
+	if status.Plan == "" {
+		status.Plan = nestedPlan.plan
+	}
+	status.OrgID = topPlan.orgID
+	if status.OrgID == "" {
+		status.OrgID = nestedPlan.orgID
+	}
+	status.OrgName = topPlan.orgName
+	if status.OrgName == "" {
+		status.OrgName = nestedPlan.orgName
+	}
+
 	return status, nil
 }
 
-func parseUserStatus(data []byte, status *DevinUserStatus) {
+type devinPlanInfo struct {
+	plan    string
+	orgID   string
+	orgName string
+}
+
+func parseUserStatus(data []byte, status *DevinUserStatus, nestedPlan *devinPlanInfo) {
 	rem := data
 	for len(rem) > 0 {
 		num, wireType, n := protowire.ConsumeTag(rem)
@@ -160,7 +344,7 @@ func parseUserStatus(data []byte, status *DevinUserStatus) {
 			case 7:
 				status.Email = string(bytesVal)
 			case 13:
-				parsePlanStatus(bytesVal, status)
+				parsePlanStatus(bytesVal, status, nestedPlan)
 			case 36:
 				status.UserID = string(bytesVal)
 			}
@@ -174,7 +358,7 @@ func parseUserStatus(data []byte, status *DevinUserStatus) {
 	}
 }
 
-func parsePlanStatus(data []byte, status *DevinUserStatus) {
+func parsePlanStatus(data []byte, status *DevinUserStatus, nestedPlan *devinPlanInfo) {
 	rem := data
 	for len(rem) > 0 {
 		num, wireType, n := protowire.ConsumeTag(rem)
@@ -193,7 +377,7 @@ func parsePlanStatus(data []byte, status *DevinUserStatus) {
 
 			switch num {
 			case 1:
-				parsePlanInfo(bytesVal, status)
+				parsePlanInfo(bytesVal, nestedPlan)
 			case 2:
 				sec := parseSecondsSubfield(bytesVal)
 				if sec > 0 {
@@ -216,8 +400,10 @@ func parsePlanStatus(data []byte, status *DevinUserStatus) {
 			switch num {
 			case 14:
 				status.DailyQuotaRemainingPercent = int64(val)
+				status.hasDailyQuota = true
 			case 15:
 				status.WeeklyQuotaRemainingPercent = int64(val)
+				status.hasWeeklyQuota = true
 			case 17:
 				if val > 0 {
 					status.DailyQuotaResetAt = time.Unix(int64(val), 0).UTC()
@@ -226,6 +412,32 @@ func parsePlanStatus(data []byte, status *DevinUserStatus) {
 				if val > 0 {
 					status.WeeklyQuotaResetAt = time.Unix(int64(val), 0).UTC()
 				}
+			}
+
+		case protowire.Fixed64Type:
+			val, m := protowire.ConsumeFixed64(rem)
+			if m <= 0 {
+				return
+			}
+			rem = rem[m:]
+
+			f := math.Float64frombits(val)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				continue
+			}
+			switch num {
+			case 19:
+				status.ACUConsumed = f
+			case 20:
+				status.ACULimit = f
+			case 21:
+				status.DollarsConsumed = f
+			case 22:
+				status.DollarsLimit = f
+			case 23:
+				status.PrimaryACULimit = f
+			case 24:
+				status.PrimaryDollarsLimit = f
 			}
 
 		default:
@@ -238,7 +450,7 @@ func parsePlanStatus(data []byte, status *DevinUserStatus) {
 	}
 }
 
-func parsePlanInfo(data []byte, status *DevinUserStatus) {
+func parsePlanInfo(data []byte, info *devinPlanInfo) {
 	rem := data
 	for len(rem) > 0 {
 		num, wireType, n := protowire.ConsumeTag(rem)
@@ -256,9 +468,11 @@ func parsePlanInfo(data []byte, status *DevinUserStatus) {
 
 			switch num {
 			case 2:
-				status.Plan = string(bytesVal)
+				if v := strings.TrimSpace(string(bytesVal)); v != "" {
+					info.plan = v
+				}
 			case 33:
-				parsePlanInfoOrg(bytesVal, status)
+				parsePlanInfoOrg(bytesVal, info)
 			}
 		} else {
 			m := protowire.ConsumeFieldValue(num, wireType, rem)
@@ -270,7 +484,7 @@ func parsePlanInfo(data []byte, status *DevinUserStatus) {
 	}
 }
 
-func parsePlanInfoOrg(data []byte, status *DevinUserStatus) {
+func parsePlanInfoOrg(data []byte, info *devinPlanInfo) {
 	rem := data
 	for len(rem) > 0 {
 		num, wireType, n := protowire.ConsumeTag(rem)
@@ -288,9 +502,13 @@ func parsePlanInfoOrg(data []byte, status *DevinUserStatus) {
 
 			switch num {
 			case 4:
-				status.OrgID = string(bytesVal)
+				if v := strings.TrimSpace(string(bytesVal)); v != "" {
+					info.orgID = v
+				}
 			case 8:
-				status.OrgName = string(bytesVal)
+				if v := strings.TrimSpace(string(bytesVal)); v != "" {
+					info.orgName = v
+				}
 			}
 		} else {
 			m := protowire.ConsumeFieldValue(num, wireType, rem)

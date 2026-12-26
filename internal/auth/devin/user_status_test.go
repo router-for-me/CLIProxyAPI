@@ -3,6 +3,7 @@ package devin
 import (
 	"context"
 	"crypto/tls"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -246,4 +247,227 @@ func TestLiveDevinUserStatus(t *testing.T) {
 	if status.Email == "" {
 		t.Error("expected non-empty email")
 	}
+}
+
+func TestParseGetUserStatusResponse_EnterpriseACU(t *testing.T) {
+	// Nested plan_status.plan_info carries devin_info org details while top-level
+	// GetUserStatusResponse.plan_info carries the authoritative plan_name.
+	var nestedOrg []byte
+	nestedOrg = protowire.AppendTag(nestedOrg, 4, protowire.BytesType)
+	nestedOrg = protowire.AppendString(nestedOrg, "org-acme-1")
+	nestedOrg = protowire.AppendTag(nestedOrg, 8, protowire.BytesType)
+	nestedOrg = protowire.AppendString(nestedOrg, "Acme Labs")
+
+	var nestedPlanInfo []byte
+	nestedPlanInfo = protowire.AppendTag(nestedPlanInfo, 2, protowire.BytesType)
+	nestedPlanInfo = protowire.AppendString(nestedPlanInfo, "Legacy Name")
+	nestedPlanInfo = protowire.AppendTag(nestedPlanInfo, 33, protowire.BytesType)
+	nestedPlanInfo = protowire.AppendBytes(nestedPlanInfo, nestedOrg)
+
+	var topPlanInfo []byte
+	topPlanInfo = protowire.AppendTag(topPlanInfo, 2, protowire.BytesType)
+	topPlanInfo = protowire.AppendString(topPlanInfo, "Enterprise")
+
+	var planStart []byte
+	planStart = protowire.AppendTag(planStart, 1, protowire.VarintType)
+	planStart = protowire.AppendVarint(planStart, 1790000000)
+
+	var planEnd []byte
+	planEnd = protowire.AppendTag(planEnd, 1, protowire.VarintType)
+	planEnd = protowire.AppendVarint(planEnd, 1792592000)
+
+	var planStatus []byte
+	planStatus = protowire.AppendTag(planStatus, 1, protowire.BytesType)
+	planStatus = protowire.AppendBytes(planStatus, nestedPlanInfo)
+	planStatus = protowire.AppendTag(planStatus, 2, protowire.BytesType)
+	planStatus = protowire.AppendBytes(planStatus, planStart)
+	planStatus = protowire.AppendTag(planStatus, 3, protowire.BytesType)
+	planStatus = protowire.AppendBytes(planStatus, planEnd)
+	planStatus = protowire.AppendTag(planStatus, 19, protowire.Fixed64Type)
+	planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(42.5))
+	planStatus = protowire.AppendTag(planStatus, 20, protowire.Fixed64Type)
+	planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(200))
+	planStatus = protowire.AppendTag(planStatus, 23, protowire.Fixed64Type)
+	planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(150))
+
+	var userStatus []byte
+	userStatus = protowire.AppendTag(userStatus, 3, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "enterprise-user")
+	userStatus = protowire.AppendTag(userStatus, 5, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "team-ent-9")
+	userStatus = protowire.AppendTag(userStatus, 7, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "dev@example.com")
+	userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+	userStatus = protowire.AppendBytes(userStatus, planStatus)
+	userStatus = protowire.AppendTag(userStatus, 36, protowire.BytesType)
+	userStatus = protowire.AppendString(userStatus, "user-ent-1")
+
+	var resp []byte
+	resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+	resp = protowire.AppendBytes(resp, userStatus)
+	resp = protowire.AppendTag(resp, 2, protowire.BytesType)
+	resp = protowire.AppendBytes(resp, topPlanInfo)
+
+	status, err := ParseGetUserStatusResponse(resp)
+	if err != nil {
+		t.Fatalf("ParseGetUserStatusResponse failed: %v", err)
+	}
+	if status.Plan != "Enterprise" {
+		t.Errorf("Plan = %q, want Enterprise", status.Plan)
+	}
+	if status.OrgID != "org-acme-1" {
+		t.Errorf("OrgID = %q, want org-acme-1", status.OrgID)
+	}
+	if status.OrgName != "Acme Labs" {
+		t.Errorf("OrgName = %q, want Acme Labs", status.OrgName)
+	}
+	if status.ACUConsumed != 42.5 || status.ACULimit != 200 || status.PrimaryACULimit != 150 {
+		t.Errorf("ACU = (%v, %v, %v), want (42.5, 200, 150)", status.ACUConsumed, status.ACULimit, status.PrimaryACULimit)
+	}
+	if got := status.EffectiveACULimit(); got != 200 {
+		t.Errorf("EffectiveACULimit() = %v, want 200", got)
+	}
+	if !status.HasACU() {
+		t.Fatal("HasACU() = false, want true")
+	}
+
+	signals := map[string]string{
+		"daily_quota_remaining_percent":  "0%",
+		"weekly_quota_remaining_percent": "0%",
+	}
+	status.ApplyQuotaSignals(signals)
+	if _, exists := signals["daily_quota_remaining_percent"]; exists {
+		t.Errorf("ACU-only account must clear daily_quota_remaining_percent, got %q", signals["daily_quota_remaining_percent"])
+	}
+	if _, exists := signals["weekly_quota_remaining_percent"]; exists {
+		t.Errorf("ACU-only account must clear weekly_quota_remaining_percent, got %q", signals["weekly_quota_remaining_percent"])
+	}
+	for key, want := range map[string]string{
+		"plan":                  "Enterprise",
+		"acu_consumed":          "42.5",
+		"acu_limit":             "200",
+		"acu_remaining":         "157.5",
+		"acu_remaining_percent": "79%",
+		"plan_start":            time.Unix(1790000000, 0).UTC().Format(time.RFC3339),
+		"plan_end":              time.Unix(1792592000, 0).UTC().Format(time.RFC3339),
+	} {
+		if got := signals[key]; got != want {
+			t.Errorf("signals[%q] = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestParseGetUserStatusResponse_PrimaryACUFallbackAndEdgeCases(t *testing.T) {
+	t.Run("primary_acu_limit fallback and over-cap clamp", func(t *testing.T) {
+		var planStatus []byte
+		planStatus = protowire.AppendTag(planStatus, 19, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(125))
+		planStatus = protowire.AppendTag(planStatus, 23, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(100))
+
+		var userStatus []byte
+		userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+		userStatus = protowire.AppendBytes(userStatus, planStatus)
+
+		var resp []byte
+		resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+		resp = protowire.AppendBytes(resp, userStatus)
+
+		status, err := ParseGetUserStatusResponse(resp)
+		if err != nil {
+			t.Fatalf("ParseGetUserStatusResponse failed: %v", err)
+		}
+		if got := status.EffectiveACULimit(); got != 100 {
+			t.Fatalf("EffectiveACULimit() = %v, want 100", got)
+		}
+		signals := make(map[string]string)
+		status.ApplyQuotaSignals(signals)
+		if signals["acu_consumed"] != "125" || signals["acu_limit"] != "100" || signals["acu_remaining"] != "0" || signals["acu_remaining_percent"] != "0%" {
+			t.Fatalf("unexpected ACU signals: %v", signals)
+		}
+	})
+
+	t.Run("uncapped ACU and non-finite guard", func(t *testing.T) {
+		var planStatus []byte
+		planStatus = protowire.AppendTag(planStatus, 19, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(12.25))
+		planStatus = protowire.AppendTag(planStatus, 20, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(math.NaN()))
+		planStatus = protowire.AppendTag(planStatus, 23, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(math.Inf(1)))
+
+		var userStatus []byte
+		userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+		userStatus = protowire.AppendBytes(userStatus, planStatus)
+
+		var resp []byte
+		resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+		resp = protowire.AppendBytes(resp, userStatus)
+
+		status, err := ParseGetUserStatusResponse(resp)
+		if err != nil {
+			t.Fatalf("ParseGetUserStatusResponse failed: %v", err)
+		}
+		if status.EffectiveACULimit() != 0 {
+			t.Fatalf("EffectiveACULimit() = %v, want 0", status.EffectiveACULimit())
+		}
+		signals := map[string]string{"acu_limit": "999", "acu_remaining": "999", "acu_remaining_percent": "100%"}
+		status.ApplyQuotaSignals(signals)
+		if signals["acu_consumed"] != "12.25" {
+			t.Fatalf("acu_consumed = %q, want 12.25", signals["acu_consumed"])
+		}
+		for _, key := range []string{"acu_limit", "acu_remaining", "acu_remaining_percent"} {
+			if _, exists := signals[key]; exists {
+				t.Errorf("uncapped ACU must omit %q, got %q", key, signals[key])
+			}
+		}
+	})
+
+	t.Run("enterprise dollar fields and primary_dollars_limit fallback", func(t *testing.T) {
+		var planStatus []byte
+		planStatus = protowire.AppendTag(planStatus, 21, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(250.123456))
+		planStatus = protowire.AppendTag(planStatus, 24, protowire.Fixed64Type)
+		planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(1000.5))
+
+		var userStatus []byte
+		userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+		userStatus = protowire.AppendBytes(userStatus, planStatus)
+
+		var resp []byte
+		resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+		resp = protowire.AppendBytes(resp, userStatus)
+
+		status, err := ParseGetUserStatusResponse(resp)
+		if err != nil {
+			t.Fatalf("ParseGetUserStatusResponse failed: %v", err)
+		}
+		if !status.HasDollars() || status.HasACU() {
+			t.Fatalf("HasDollars=%v HasACU=%v, want true/false", status.HasDollars(), status.HasACU())
+		}
+		if got := status.EffectiveDollarsLimit(); got != 1000.5 {
+			t.Fatalf("EffectiveDollarsLimit() = %v, want 1000.5", got)
+		}
+		signals := map[string]string{
+			"daily_quota_remaining_percent":  "0%",
+			"weekly_quota_remaining_percent": "0%",
+			"acu_consumed":                   "10",
+		}
+		status.ApplyQuotaSignals(signals)
+		for _, stale := range []string{"daily_quota_remaining_percent", "weekly_quota_remaining_percent", "acu_consumed"} {
+			if _, exists := signals[stale]; exists {
+				t.Errorf("dollar-billed account must clear stale %q", stale)
+			}
+		}
+		for key, want := range map[string]string{
+			"dollars_consumed":          "250.123456",
+			"dollars_limit":             "1000.5",
+			"dollars_remaining":         "750.376544",
+			"dollars_remaining_percent": "75%",
+		} {
+			if got := signals[key]; got != want {
+				t.Errorf("signals[%q] = %q, want %q", key, got, want)
+			}
+		}
+	})
 }
