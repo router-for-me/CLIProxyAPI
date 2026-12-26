@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -497,6 +498,34 @@ func TestPluginNormalizersChainAfterNative(t *testing.T) {
 	}
 	if hasCall(hooks.calls, "translate-request") || hasCall(hooks.calls, "translate-response") {
 		t.Fatalf("plugin translators should not run when native transformers exist, calls=%v", hooks.calls)
+	}
+}
+
+func TestTranslateTokenCountAllowsSelfUnregister(t *testing.T) {
+	r := NewRegistry()
+	const client, upstream Format = "client", "upstream"
+	const raw = `{"totalTokens":42}`
+	r.Register(client, upstream, nil, ResponseTransform{
+		TokenCount: func(context.Context, int64) []byte {
+			r.Unregister(client, upstream)
+			return []byte(`{"input_tokens":42}`)
+		},
+	})
+
+	done := make(chan []byte, 1)
+	go func() {
+		done <- r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte(raw))
+	}()
+	select {
+	case got := <-done:
+		if string(got) != `{"input_tokens":42}` {
+			t.Fatalf("unexpected translated token count: %s", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("token count callback blocked unregistering its own format pair")
+	}
+	if got := r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte(raw)); string(got) != raw {
+		t.Fatalf("expected raw response after unregister, got %s", got)
 	}
 }
 
