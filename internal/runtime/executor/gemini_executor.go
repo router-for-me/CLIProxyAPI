@@ -837,27 +837,7 @@ func geminiPromptBlockErrorMessage(payload []byte) (string, bool) {
 }
 
 func geminiStreamHasFinishSignal(payload []byte) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	for _, path := range []string{
-		"candidates.#.finishReason",
-		"response.candidates.#.finishReason",
-		"promptFeedback.blockReason",
-		"response.promptFeedback.blockReason",
-	} {
-		res := ojson.GetBytesNoCopy(payload, path)
-		if res.IsArray() {
-			for _, item := range res.Array() {
-				if strings.TrimSpace(item.String()) != "" {
-					return true
-				}
-			}
-		} else if res.Exists() && strings.TrimSpace(res.String()) != "" {
-			return true
-		}
-	}
-	return false
+	return helps.GeminiStreamHasFinishSignal(payload)
 }
 
 func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {

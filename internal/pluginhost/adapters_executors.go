@@ -27,6 +27,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -1087,18 +1088,43 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 		defer cancelAttempt()
 		defer close(out)
 		var param any
+		// Gemini streams carry no terminal marker of their own, so the host feeds
+		// [DONE] to the translator on close, as the built-in Gemini executors do.
+		// Only cross-format streams need it: a same-format client must never see it.
+		geminiCrossFormat := !sameFormat && prepared.outputFormat == sdktranslator.FormatGemini
+		var sawFinish, sawErr bool
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case chunk, ok := <-in:
 				if !ok {
+					if prepared.outputFormat == sdktranslator.FormatGemini {
+						if !geminiCrossFormat || sawErr {
+							return
+						}
+						if !sawFinish {
+							if errTruncated := geminiStreamTruncationError(prepared.requestedFormat); errTruncated != nil {
+								_ = sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Err: errTruncated})
+							}
+							return
+						}
+					}
 					a.emitTranslatedExecutorStreamTail(ctx, prepared, out, &param)
 					return
 				}
 				if chunk.Err != nil {
+					sawErr = true
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)
 					continue
+				}
+				if geminiCrossFormat {
+					// The host emits the marker itself on close; forwarding the
+					// plugin's own would terminate the translated stream twice.
+					if isExecutorStreamDoneMarker(chunk.Payload) {
+						continue
+					}
+					sawFinish = sawFinish || helps.GeminiStreamHasFinishSignal(chunk.Payload)
 				}
 				frames := a.translateExecutorStreamPayload(ctx, prepared, chunk.Payload, &param)
 				for _, frame := range frames {
@@ -1159,6 +1185,30 @@ func executorStreamDonePayload(format sdktranslator.Format) []byte {
 	switch format {
 	case sdktranslator.FormatOpenAI:
 		return []byte("data: [DONE]")
+	case sdktranslator.FormatGemini:
+		return []byte("[DONE]")
+	default:
+		return nil
+	}
+}
+
+func isExecutorStreamDoneMarker(payload []byte) bool {
+	trimmed := bytes.TrimSpace(payload)
+	trimmed = bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
+	return bytes.Equal(trimmed, []byte("[DONE]"))
+}
+
+// geminiStreamTruncationError reports a cross-format Gemini stream that closed
+// before any finish signal, matching the built-in Gemini executors. It returns
+// nil for formats whose translators do not derive a terminal event from [DONE].
+func geminiStreamTruncationError(requested sdktranslator.Format) error {
+	switch requested {
+	case sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, sdktranslator.FormatOpenAIResponse:
+		return rpcError{
+			Code:       pluginabi.ErrorCodeStreamTruncated,
+			message:    "upstream stream closed before finishReason",
+			statusCode: http.StatusBadGateway,
+		}
 	default:
 		return nil
 	}
@@ -1623,6 +1673,11 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 			case chunk, ok := <-translatedOut:
 				if !ok {
 					return
+				}
+				if chunk.Err != nil {
+					// Translation can fail a stream the plugin closed cleanly
+					// (truncation). Upstream errors were already published.
+					publishFailure(chunk.Err)
 				}
 				mapped = coreexecutor.StreamChunk{
 					Payload: adapterBody(chunk.Payload, a.executor),

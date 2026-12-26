@@ -35,3 +35,41 @@ func IsGeminiTerminalStreamChunk(chunk []byte) bool {
 	}
 	return false
 }
+
+// GeminiStreamHasFinishSignal reports whether a Gemini stream payload, bare JSON
+// or SSE-framed, carries a finish reason or a prompt block reason.
+func GeminiStreamHasFinishSignal(payload []byte) bool {
+	if geminiJSONHasFinishSignal(JSONPayload(payload)) {
+		return true
+	}
+	for _, line := range bytes.Split(payload, []byte("\n")) {
+		if geminiJSONHasFinishSignal(JSONPayload(line)) {
+			return true
+		}
+	}
+	return false
+}
+
+func geminiJSONHasFinishSignal(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	for _, path := range []string{
+		"candidates.#.finishReason",
+		"response.candidates.#.finishReason",
+		"promptFeedback.blockReason",
+		"response.promptFeedback.blockReason",
+	} {
+		res := ojson.GetBytesNoCopy(payload, path)
+		if res.IsArray() {
+			for _, item := range res.Array() {
+				if strings.TrimSpace(item.String()) != "" {
+					return true
+				}
+			}
+		} else if res.Exists() && strings.TrimSpace(res.String()) != "" {
+			return true
+		}
+	}
+	return false
+}
