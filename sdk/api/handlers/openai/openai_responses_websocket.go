@@ -747,7 +747,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 									)
 								}
 							}
-							if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil {
+							// An idle upstream teardown still closes the client socket, but it is not an error.
+							if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil &&
+								!cliproxyexecutor.IsUpstreamWebsocketIdleClose(disconnectErr) {
 								recordedDisconnectErr.CompareAndSwap(nil, handlers.ExecutionErrorMessage(disconnectErr))
 							}
 						}

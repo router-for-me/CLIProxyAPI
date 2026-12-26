@@ -110,7 +110,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		if completed && clienterror.IsClaudePolicyRefusalError(errMsg.Error) {
 			errMsg = sanitizeResponsesStreamErrorMessage(errMsg)
 		}
-		h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+		// An idle upstream teardown ends the socket without being an API error.
+		if errMsg == nil || !cliproxyexecutor.IsUpstreamWebsocketIdleClose(errMsg.Error) {
+			h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+		}
 		if opts.suppressError != nil && opts.suppressError(errMsg) {
 			cancel(errMsg.Error)
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, nil
