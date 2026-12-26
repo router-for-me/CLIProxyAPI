@@ -255,6 +255,17 @@ func stripEmptyAnthropicTextBlocksDoc(doc *ojson.Doc, baseURL string) {
 	}
 }
 
+// finalizeClaudeTrailingAssistantDoc runs on every Claude request path after
+// the built-in cleanup and before user payload rules, so Chat Completions,
+// native Messages, Responses and count_tokens share one trailing-turn policy.
+// Compatibility models keep the caller's turns, as the Responses translator does.
+func finalizeClaudeTrailingAssistantDoc(doc *ojson.Doc, req cliproxyexecutor.Request) {
+	if helps.APIKeyModelIsCompat(req) {
+		return
+	}
+	helps.FinalizeClaudeTrailingAssistantDoc(doc)
+}
+
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
 // arrays from built-in web_search tools. Some clients (e.g. litellm) emit an
 // empty array instead of omitting the field, and Anthropic rejects it with
