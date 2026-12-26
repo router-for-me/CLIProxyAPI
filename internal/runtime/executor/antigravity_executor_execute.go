@@ -802,7 +802,15 @@ unaryLegLoop:
 		}
 		recordAntigravityResponseThoughtSignatures(ctx, auth, rawResponseBody)
 	}
-	bodyBytes = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, bodyBytes)
+	responseDoc := ojson.NewDoc(bodyBytes)
+	responseChanged := helps.StripAntigravityEmptyThoughtPartsDoc(responseDoc)
+	if shouldResolveAntigravityWebSearchGroundingURLs(from, originalPayload, translated) &&
+		helps.ResolveAntigravityGroundingURLsWithTokenDoc(ctx, e.cfg, auth, baseURL, prepared.token, responseDoc) {
+		responseChanged = true
+	}
+	if responseChanged {
+		bodyBytes = responseDoc.Bytes()
+	}
 	var param any
 	converted := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bodyBytes, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(converted) == 0 {
