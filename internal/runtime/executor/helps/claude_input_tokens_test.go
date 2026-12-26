@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
@@ -184,11 +186,11 @@ func TestCountClaudeInputTokensExcludesMultimediaAndControlFields(t *testing.T) 
         "stream":true
     }`)
 
-	baseCount, errBase := countClaudeInputTokens(enc, base)
+	baseCount, errBase := countClaudeInputTokens(enc, nil, base)
 	if errBase != nil {
 		t.Fatalf("countClaudeInputTokens(base) error = %v", errBase)
 	}
-	excludedCount, errExcluded := countClaudeInputTokens(enc, withExcludedFields)
+	excludedCount, errExcluded := countClaudeInputTokens(enc, nil, withExcludedFields)
 	if errExcluded != nil {
 		t.Fatalf("countClaudeInputTokens(withExcludedFields) error = %v", errExcluded)
 	}
@@ -440,7 +442,7 @@ func TestClaudeInputTokenizerConcurrentCount(t *testing.T) {
 			defer wg.Done()
 			for iteration := 0; iteration < iterations; iteration++ {
 				payload := []byte(fmt.Sprintf(`{"messages":[{"role":"user","content":"worker %d iteration %d 你好"}]}`, worker, iteration))
-				count, errCount := countClaudeInputTokens(first, payload)
+				count, errCount := countClaudeInputTokens(first, claudeInputTokenCounts, payload)
 				if errCount != nil {
 					errs <- errCount
 					return
@@ -481,4 +483,226 @@ func joinClaudeInputChunks(chunks [][]byte) string {
 		builder.Write(chunk)
 	}
 	return builder.String()
+}
+
+type countingClaudeInputCodec struct {
+	tokenizer.Codec
+	mu    sync.Mutex
+	calls int
+	bytes int
+}
+
+func (codec *countingClaudeInputCodec) Count(text string) (int, error) {
+	codec.mu.Lock()
+	codec.calls++
+	codec.bytes += len(text)
+	codec.mu.Unlock()
+	return codec.Codec.Count(text)
+}
+
+func newClaudeInputTokenCache() *claudeInputTokenCache {
+	return &claudeInputTokenCache{seed: maphash.MakeSeed(), entries: make(map[claudeInputTokenCacheKey]int)}
+}
+
+func claudeInputSystemRequest(tb testing.TB, parts []string) []byte {
+	tb.Helper()
+	doc := ojson.NewDoc([]byte(`{}`))
+	for i, part := range parts {
+		if err := doc.Set(fmt.Sprintf("system.%d.type", i), "text"); err != nil {
+			tb.Fatal(err)
+		}
+		if err := doc.Set(fmt.Sprintf("system.%d.text", i), part); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return doc.Bytes()
+}
+
+func largeClaudeInputTokenRequest(tb testing.TB, messages int) []byte {
+	tb.Helper()
+	doc := ojson.NewDoc([]byte(`{"model":"claude-test"}`))
+	set := func(path string, value any) {
+		if err := doc.Set(path, value); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	set("system", strings.Repeat("You are a careful coding assistant. Follow the repository rules and explain each change.\n", 100))
+	for i := 0; i < 40; i++ {
+		set(fmt.Sprintf("tools.%d.name", i), fmt.Sprintf("tool_%d", i))
+		set(fmt.Sprintf("tools.%d.description", i), strings.Repeat(fmt.Sprintf("Tool %d reads files and returns structured output for /src/pkg%d/file.go. ", i, i), 20))
+		if err := doc.SetRaw(fmt.Sprintf("tools.%d.input_schema", i), fmt.Sprintf(`{"type":"object","properties":{"path_%d":{"type":"string"},"limit":{"type":"integer"}},"required":["path_%d"]}`, i, i)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for i := 0; i < messages; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		var text strings.Builder
+		for j := 0; j < 12; j++ {
+			fmt.Fprintf(&text, "func handler%d(w http.ResponseWriter, r *http.Request) {\n\tif err := r.ParseForm(); err != nil {\n\t\treturn\n\t}\n}\n", i*100+j)
+			fmt.Fprintf(&text, "/tmp/build-%d.log: step %d passed; 你好，世界 %d.\n", i, j, j)
+		}
+		set(fmt.Sprintf("messages.%d.role", i), role)
+		set(fmt.Sprintf("messages.%d.content", i), text.String())
+	}
+	return doc.Bytes()
+}
+
+func TestCountClaudeInputTokensCacheMatchesJoinedCount(t *testing.T) {
+	enc, err := claudeInputTokenizer()
+	if err != nil {
+		t.Fatalf("claudeInputTokenizer() error = %v", err)
+	}
+	payloads := map[string][]byte{
+		"punctuation absorbs newline": claudeInputSystemRequest(t, []string{strings.Repeat("x ", 256) + "x.", "///,d"}),
+		"large request":               largeClaudeInputTokenRequest(t, 20),
+	}
+	for name, payload := range payloads {
+		want, errWant := countClaudeInputTokens(enc, nil, payload)
+		if errWant != nil {
+			t.Fatalf("%s: joined count error = %v", name, errWant)
+		}
+		got, errGot := countClaudeInputTokens(enc, newClaudeInputTokenCache(), payload)
+		if errGot != nil {
+			t.Fatalf("%s: cached count error = %v", name, errGot)
+		}
+		if got != want {
+			t.Fatalf("%s: cached count = %d, want joined count %d", name, got, want)
+		}
+	}
+}
+
+func TestCountClaudeInputTokensCacheMatchesJoinedCountRandom(t *testing.T) {
+	enc, err := claudeInputTokenizer()
+	if err != nil {
+		t.Fatalf("claudeInputTokenizer() error = %v", err)
+	}
+	pieces := []string{
+		"a", "Z", "word", "Word", "WORD", "é", "\u0301", "你好", "1", "123", "٣",
+		".", ",", ";", "{", "}", "\"", "'s", "'LL", "'", "-", "_", "#", "\\", "/", "//", "😀", "©",
+		" ", "  ", "\t", "\n", "\r\n", "\n\n", "\u00a0", "\u3000", "\u2028",
+	}
+	rng := rand.New(rand.NewPCG(6750, 1))
+	for round := 0; round < 40; round++ {
+		parts := make([]string, 2+rng.IntN(40))
+		for i := range parts {
+			var part strings.Builder
+			for n := rng.IntN(300); n > 0; n-- {
+				part.WriteString(pieces[rng.IntN(len(pieces))])
+			}
+			parts[i] = part.String()
+		}
+		payload := claudeInputSystemRequest(t, parts)
+		want, errWant := countClaudeInputTokens(enc, nil, payload)
+		if errWant != nil {
+			t.Fatalf("round %d: joined count error = %v", round, errWant)
+		}
+		got, errGot := countClaudeInputTokens(enc, newClaudeInputTokenCache(), payload)
+		if errGot != nil {
+			t.Fatalf("round %d: cached count error = %v", round, errGot)
+		}
+		if got != want {
+			t.Fatalf("round %d: cached count = %d, want joined count %d", round, got, want)
+		}
+	}
+}
+
+func TestCountClaudeInputTokensCacheSkipsRepeatedHistory(t *testing.T) {
+	enc, err := claudeInputTokenizer()
+	if err != nil {
+		t.Fatalf("claudeInputTokenizer() error = %v", err)
+	}
+	codec := &countingClaudeInputCodec{Codec: enc}
+	cache := newClaudeInputTokenCache()
+	payload := largeClaudeInputTokenRequest(t, 20)
+	first, errFirst := countClaudeInputTokens(codec, cache, payload)
+	if errFirst != nil {
+		t.Fatalf("first count error = %v", errFirst)
+	}
+	codec.calls, codec.bytes = 0, 0
+	second, errSecond := countClaudeInputTokens(codec, cache, payload)
+	if errSecond != nil {
+		t.Fatalf("second count error = %v", errSecond)
+	}
+	if second != first || codec.calls != 0 {
+		t.Fatalf("repeated count = %d with %d tokenizer calls, want %d with none", second, codec.calls, first)
+	}
+
+	appended := largeClaudeInputTokenRequest(t, 21)
+	codec.calls, codec.bytes = 0, 0
+	got, errGot := countClaudeInputTokens(codec, cache, appended)
+	if errGot != nil {
+		t.Fatalf("appended count error = %v", errGot)
+	}
+	want, errWant := countClaudeInputTokens(enc, nil, appended)
+	if errWant != nil {
+		t.Fatalf("appended joined count error = %v", errWant)
+	}
+	if got != want {
+		t.Fatalf("appended count = %d, want %d", got, want)
+	}
+	if codec.bytes*4 > len(appended) {
+		t.Fatalf("appending one message tokenized %d of %d bytes", codec.bytes, len(appended))
+	}
+}
+
+func TestClaudeInputTokenCacheDoesNotBypassCodec(t *testing.T) {
+	originalLogOutput := log.StandardLogger().Out
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(originalLogOutput)
+
+	payload := claudeInputSystemRequest(t, []string{strings.Repeat("cached system text ", 64)})
+	count, err := CountClaudeInputTokens(payload)
+	if err != nil || count == 0 {
+		t.Fatalf("CountClaudeInputTokens() = %d, %v", count, err)
+	}
+
+	state := NewClaudeInputTokenState(sdktranslator.FormatClaude, sdktranslator.FormatOpenAI, sdktranslator.FormatClaude, payload)
+	state.codec = failingClaudeInputCodec{}
+	chunks := [][]byte{[]byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\n")}
+	if tokens := messageStartInputTokens(state.apply(context.Background(), chunks)); tokens != 0 {
+		t.Fatalf("input_tokens = %d, want failing codec fallback 0", tokens)
+	}
+}
+
+func BenchmarkCountClaudeInputTokensLargeRequest(b *testing.B) {
+	enc, err := claudeInputTokenizer()
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := largeClaudeInputTokenRequest(b, 300)
+	appended := largeClaudeInputTokenRequest(b, 301)
+	count, err := countClaudeInputTokens(enc, nil, payload)
+	if err != nil {
+		b.Fatal(err)
+	}
+	run := func(b *testing.B, prepare func() *claudeInputTokenCache) {
+		for b.Loop() {
+			b.StopTimer()
+			cache := prepare()
+			b.StartTimer()
+			if _, errCount := countClaudeInputTokens(enc, cache, appended); errCount != nil {
+				b.Fatal(errCount)
+			}
+		}
+		b.ReportMetric(float64(count), "tokens")
+		b.ReportMetric(float64(len(payload)), "bytes")
+	}
+	b.Run("joined", func(b *testing.B) {
+		run(b, func() *claudeInputTokenCache { return nil })
+	})
+	b.Run("cold", func(b *testing.B) {
+		run(b, newClaudeInputTokenCache)
+	})
+	b.Run("next_turn", func(b *testing.B) {
+		run(b, func() *claudeInputTokenCache {
+			cache := newClaudeInputTokenCache()
+			if _, errWarm := countClaudeInputTokens(enc, cache, payload); errWarm != nil {
+				b.Fatal(errWarm)
+			}
+			return cache
+		})
+	})
 }
