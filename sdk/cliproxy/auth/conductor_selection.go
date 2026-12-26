@@ -148,6 +148,9 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	ownerScope                CredentialOwnerScope
+	// checkOwner is false only for request-independent lookups (nil ctx) such as provider routing.
+	checkOwner bool
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -210,6 +213,8 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
+		eligibility.ownerScope = CredentialOwnerScopeFromContext(ctx)
+		eligibility.checkOwner = true
 	}
 	return eligibility
 }
@@ -232,6 +237,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
+		return false
+	}
+	if e.checkOwner && !e.ownerScope.Allows(auth) {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {

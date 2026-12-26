@@ -1147,7 +1147,21 @@ func (m *Manager) pickNextViaHome(ctx context.Context, model string, opts clipro
 	return auth, executor, provider, nil
 }
 
+// pickHomeDispatchSelection applies the request's credential owner scope to every
+// Home selection, new or retained, since Home picks credentials without it.
 func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
+	selection, errSelection := m.pickHomeDispatchSelectionUnscoped(ctx, model, opts)
+	if errSelection != nil || selection == nil || ctx == nil {
+		return selection, errSelection
+	}
+	if !CredentialOwnerScopeFromContext(ctx).Allows(homeSelectionOwnerAuth(selection.CloneAuth())) {
+		selection.End("credential_owner_mismatch")
+		return nil, credentialOwnerMismatchError()
+	}
+	return selection, nil
+}
+
+func (m *Manager) pickHomeDispatchSelectionUnscoped(ctx context.Context, model string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
 	if m == nil {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}

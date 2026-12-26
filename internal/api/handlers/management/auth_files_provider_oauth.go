@@ -100,7 +100,45 @@ var (
 	}
 )
 
+// bindOAuthSessionOwner records the access user starting a login so the saved credential is owned by them.
+func bindOAuthSessionOwner(c *gin.Context, state string) {
+	if c == nil {
+		return
+	}
+	if owner := strings.TrimSpace(c.GetString(oauthSessionOwnerContextKey)); owner != "" {
+		oauthSessions.SetOwner(state, owner)
+	}
+}
+
+// applyOAuthOwnerToRecord marks record as owned by owner. The owner is prefixed to the
+// credential ID so two users logging in the same upstream account keep separate files.
+func applyOAuthOwnerToRecord(owner string, record *coreauth.Auth) {
+	owner = coreauth.NormalizeOwner(owner)
+	if owner == "" || record == nil {
+		return
+	}
+	if record.Metadata == nil {
+		record.Metadata = make(map[string]any)
+	}
+	if existing, _ := record.Metadata[coreauth.MetadataKeyOwner].(string); existing == owner {
+		// Already namespaced. Provider file names may start with the owner text
+		// (user "claude"), so the prefix itself is not a reliable marker.
+		coreauth.ApplyAuthOwnerMetadata(record)
+		return
+	}
+	record.Metadata[coreauth.MetadataKeyOwner] = owner
+	coreauth.ApplyAuthOwnerMetadata(record)
+	ownerPrefix := owner + "-"
+	if id := strings.TrimSpace(record.ID); id != "" {
+		record.ID = ownerPrefix + id
+	}
+	if name := strings.TrimSpace(record.FileName); name != "" {
+		record.FileName = ownerPrefix + name
+	}
+}
+
 func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oauthRecoveryTarget, bool) {
+	bindOAuthSessionOwner(c, state)
 	sessionTarget, hasSessionTarget := oauthSessionTargetFromContext(c)
 	if !hasSessionTarget {
 		return oauthRecoveryTarget{}, false
@@ -313,6 +351,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 	}
 
 	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
+	bindOAuthSessionOwner(c, state)
 	sessionTarget, hasSessionTarget := oauthSessionTargetFromContext(c)
 	if hasSessionTarget {
 		SetOAuthSessionTarget(state, sessionTarget)
@@ -584,6 +623,8 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 			return "", false
 		}
 		ctx = withTargetedOAuthSave(ctx)
+	} else if owner := GetOAuthSessionOwner(state); owner != "" {
+		applyOAuthOwnerToRecord(owner, record)
 	}
 
 	var hadPrevAuth bool

@@ -161,6 +161,20 @@ access:
     - "your-api-key-2"
     - "your-api-key-3"
 
+  # Optional named users. Each user signs in at http://<host>:<port>/user/ with one of
+  # their keys and connects their own OAuth accounts there. Requests made with a user's
+  # key only use credentials owned by that user (credential file field "owner": "<name>"),
+  # and plain api-keys above never use owned credentials. Admins can also assign an
+  # existing credential to a user by adding "owner": "<name>" to its auth file.
+  # users:
+  #   - name: "alice"
+  #     api-keys:
+  #       - "alice-secret-key"
+  #   - name: "bob"
+  #     api-keys:
+  #       - "bob-secret-key"
+  #     allow-shared: true # also fall back to credentials without an owner (default false)
+
 # Optional credential concurrency and observation contracts.
 
 # credentials:

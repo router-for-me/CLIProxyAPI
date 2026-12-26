@@ -119,7 +119,7 @@ func TestClientSecretStoreRejectsExpiredToken(t *testing.T) {
 	store := newClientSecretStore()
 	now := time.Unix(1700000000, 0)
 	store.now = func() time.Time { return now }
-	token, _, _, errCreate := store.create(json.RawMessage(`{"type":"realtime","model":"gpt-live-1-codex"}`), time.Minute, "issuer", "test")
+	token, _, _, errCreate := store.create(json.RawMessage(`{"type":"realtime","model":"gpt-live-1-codex"}`), time.Minute, "issuer", "test", nil)
 	if errCreate != nil {
 		t.Fatalf("create() error = %v", errCreate)
 	}
@@ -258,5 +258,19 @@ func TestApplyClientSecretCallSession(t *testing.T) {
 	}
 	if payload.SDP != "v=0\r\n" || payload.Session.Instructions != "help" {
 		t.Fatalf("payload = %+v", payload)
+	}
+}
+
+func TestClientSecretStoreKeepsIssuerAccessMetadata(t *testing.T) {
+	store := newClientSecretStore()
+	issuerMetadata := map[string]string{"user": "alice"}
+	token, _, _, errCreate := store.create(json.RawMessage(`{"type":"realtime","model":"gpt-live-1-codex"}`), time.Minute, "issuer", "test", issuerMetadata)
+	if errCreate != nil {
+		t.Fatalf("create() error = %v", errCreate)
+	}
+	issuerMetadata["user"] = "bob"
+	authorization, errAuthenticate := store.authenticate(token)
+	if errAuthenticate != nil || authorization.IssuerMetadata["user"] != "alice" {
+		t.Fatalf("authorization = %#v err=%v, want issuer user alice", authorization, errAuthenticate)
 	}
 }
