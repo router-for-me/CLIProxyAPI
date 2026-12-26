@@ -574,6 +574,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 			fallbackFn:  fallbackFn,
 		},
 	}
+	InstallSameOriginRedirectPolicy(client)
 	if timeout > 0 {
 		client.Timeout = timeout
 	}
