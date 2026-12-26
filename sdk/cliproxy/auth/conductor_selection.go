@@ -457,6 +457,8 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 				clonedState := state.Clone()
 				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
+				// Expiry permits a new probe; only recovery resets its backoff.
+				clonedState.catalogMissBackoff = state.catalogMissBackoff
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
 			}

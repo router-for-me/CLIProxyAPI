@@ -435,6 +435,9 @@ type ModelState struct {
 	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// UpdatedAt is the execution time. An account wrap or release does not advance it.
 	UpdatedAt time.Time `json:"updated_at"`
+	// catalogMissBackoff tracks local routing misses independently of quota.
+	catalogMissBackoff time.Duration
+	catalogMissUntil   time.Time
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current model cooldown was recorded. Successes from executions
 	// stamped at or below it were dispatched before the cooldown existed and
