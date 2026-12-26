@@ -156,6 +156,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		}
+		models = appendDistinctModels(models, s.claudeCodeModels(cfg, a))
 	case "codex":
 		if authKind == "apikey" {
 			if !isNonConfigCatalogAuth(a) {

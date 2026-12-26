@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tls "github.com/refraction-networking/utls"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
@@ -210,7 +211,7 @@ const (
 // It offers the hybrid post-quantum group X25519MLKEM768 first, sends key
 // shares for both X25519MLKEM768 and X25519, and prepends ML-DSA-65/87/44 to
 // signature_algorithms. Keep this spec in sync with a fresh native capture
-// whenever the advertised Claude Code version changes.
+// whenever claudeCodeFallbackVersion, the measured baseline, changes.
 func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		CipherSuites: []uint16{
@@ -489,7 +490,7 @@ func (f *fallbackRoundTripper) fallbackRoundTripper() http.RoundTripper {
 }
 
 func (f *fallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if IsAnthropicUpstreamURL(req.URL) {
+	if claudeauth.IsAnthropicUpstreamURL(req.URL) {
 		return f.anthropicRoundTripper().RoundTrip(req)
 	}
 	if req.URL.Scheme == "https" && strings.EqualFold(req.URL.Hostname(), "chatgpt.com") {

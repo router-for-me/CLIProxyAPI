@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -235,6 +236,54 @@ func TestParseConfigBytesClaudeUpstreamRequestCompression(t *testing.T) {
 				t.Fatalf("cfg.ForAPIKey().Claude.UpstreamRequestCompression = %t, want %t", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestClaudeFetchModelListSwitch(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"port: 8317\n": true,
+		"config-version: 8\noauth:\n  providers:\n    claude:\n      fetch-model-list: true\n":  true,
+		"config-version: 8\noauth:\n  providers:\n    claude:\n      fetch-model-list: false\n": false,
+	} {
+		cfg, errParse := ParseConfigBytes([]byte(raw))
+		if errParse != nil {
+			t.Fatalf("ParseConfigBytes(%q) error = %v", raw, errParse)
+		}
+		if got := cfg.Claude.FetchModelListEnabled(); got != want {
+			t.Fatalf("FetchModelListEnabled() = %t, want %t for %q", got, want, raw)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if errWrite := os.WriteFile(path, []byte("config-version: 8\nserver:\n  port: 8317\n"), 0600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	for _, setting := range []*bool{new(false), new(true), nil} {
+		if errSave := SaveConfigPreserveComments(path, &Config{Port: 8317, Claude: ClaudeConfig{FetchModelList: setting}}, true); errSave != nil {
+			t.Fatal(errSave)
+		}
+		saved, errRead := os.ReadFile(path)
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		if errValidate := ValidateV8Config(saved); errValidate != nil {
+			t.Fatalf("ValidateV8Config() error = %v\n%s", errValidate, saved)
+		}
+		var doc yaml.Node
+		if errUnmarshal := yaml.Unmarshal(saved, &doc); errUnmarshal != nil {
+			t.Fatal(errUnmarshal)
+		}
+		node := yamlPath(doc.Content[0], "oauth.providers.claude.fetch-model-list")
+		if (node == nil) != (setting == nil) || (node != nil && node.Value != strconv.FormatBool(*setting)) {
+			t.Fatalf("saved setting = %+v, want the explicit value or nothing\n%s", node, saved)
+		}
+		reloaded, errLoad := LoadConfig(path)
+		if errLoad != nil {
+			t.Fatal(errLoad)
+		}
+		if got, want := reloaded.Claude.FetchModelListEnabled(), setting == nil || *setting; got != want {
+			t.Fatalf("reloaded FetchModelListEnabled() = %t, want %t\n%s", got, want, saved)
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -42,7 +43,7 @@ func hasContentEncodingHeader(h http.Header) bool {
 // Anthropic accepts only gzip; it answers zstd with 400 and br with 415.
 func CompressClaudeRequest(req *http.Request, body []byte, cfg *config.Config) *http.Request {
 	if req == nil || cfg == nil || !cfg.Claude.UpstreamRequestCompression ||
-		!IsAnthropicUpstreamURL(req.URL) || len(body) < claudeGzipMinBytes ||
+		!claudeauth.IsAnthropicUpstreamURL(req.URL) || len(body) < claudeGzipMinBytes ||
 		hasContentEncodingHeader(req.Header) {
 		return nil
 	}

@@ -53,6 +53,8 @@ func renderToolSearchExecutorGolden(t *testing.T) map[string]string {
 		return toolSearchExecutorGoldenDate
 	}
 	t.Cleanup(func() { claudeCodeCurrentTimeFunc = nil })
+	// The golden was recorded while 2.1.354 was the advertised release.
+	t.Cleanup(helps.SetClaudeCodeVersionForTest("2.1.354"))
 	payload := []byte(toolSearchExecutorGoldenPayload)
 	auths := map[string]map[string]string{
 		"official": {"api_key": "key-123", "cloak_mode": "never"},
