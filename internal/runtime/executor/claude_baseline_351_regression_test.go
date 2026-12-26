@@ -16,8 +16,8 @@ func TestApplyClaudeHeadersUsesMeasuredBaseline351RequestClass(t *testing.T) {
 	if errApply := applyClaudeHeaders(req, auth, "sk-ant-oat01-baseline-351", false, nil, body, nil, nil, false); errApply != nil {
 		t.Fatalf("applyClaudeHeaders() error = %v", errApply)
 	}
-	if got := req.Header.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
-		t.Errorf("User-Agent = %q, want measured 2.1.354 baseline", got)
+	if got := req.Header.Get("User-Agent"); got != "claude-cli/2.1.357 (external, cli)" {
+		t.Errorf("User-Agent = %q, want measured 2.1.357 baseline", got)
 	}
 	if got := req.Header.Get("X-Claude-1P-Request-Class"); got != "main" {
 		t.Errorf("X-Claude-1P-Request-Class = %q, want main", got)
