@@ -301,6 +301,18 @@ func (e *GeminiVertexExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	if helps.IsOpenAIImageRequest(opts) {
 		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
 	}
+	// Vertex embedding support is not uniform across models: some expose predict
+	// instances/predictions while others expose embedContent, and
+	// batchEmbedContents is unverified. Reject explicitly instead of silently
+	// degrading to generateContent.
+	if action := helps.GeminiEmbeddingAction(req); action != "" {
+		return resp, statusErr{code: http.StatusNotImplemented, msg: fmt.Sprintf("vertex: %s is not supported", action)}
+	}
+	// The Decisions API is only available on the Gemini Developer API, so Vertex must
+	// reject it instead of forwarding it to a chat endpoint.
+	if helps.GeminiDecisionAction(req) != "" {
+		return resp, statusErr{code: http.StatusNotImplemented, msg: "vertex: decisions is not supported"}
+	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPI(ctx, auth, req, opts)
 	}
@@ -331,6 +343,12 @@ func (e *GeminiVertexExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	}
 	if helps.IsOpenAIImageRequest(opts) {
 		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
+	}
+	if action := helps.GeminiEmbeddingAction(req); action != "" {
+		return nil, statusErr{code: http.StatusNotImplemented, msg: fmt.Sprintf("vertex: %s does not support streaming", action)}
+	}
+	if helps.GeminiDecisionAction(req) != "" {
+		return nil, statusErr{code: http.StatusNotImplemented, msg: "vertex: decisions is not supported"}
 	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPIStream(ctx, auth, req, opts)
@@ -2124,6 +2142,9 @@ func (e *GeminiVertexExecutor) resolveVertexConfig(auth *cliproxyauth.Auth) *con
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *GeminiVertexExecutor) SupportsApplyPatch() bool { return e != nil }
+
+// SupportsGeminiNativeAction reports that Vertex rejects native Gemini actions with 501.
+func (e *GeminiVertexExecutor) SupportsGeminiNativeAction() bool { return false }
 
 func shouldExecuteVertexInteractions(auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
 	return opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth)

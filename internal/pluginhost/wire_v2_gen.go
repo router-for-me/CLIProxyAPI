@@ -608,6 +608,7 @@ func binaryFields(value any, visit func(string, any)) bool {
 		visit("proxy_url", &x.ProxyURL)
 		visit("path", &x.Path)
 		visit("caller_scope", &x.CallerScope)
+		visit("action", &x.Action)
 		visit("host_callback_id", &x.HostCallbackID)
 	case *rpcIdentifierResponse:
 		visit("identifier", &x.Identifier)
