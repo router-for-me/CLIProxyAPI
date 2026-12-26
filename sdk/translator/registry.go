@@ -617,12 +617,14 @@ func translationToolInputFailed(param *any) bool {
 // TranslateTokenCount applies the registered token count response translator.
 func (r *Registry) TranslateTokenCount(ctx context.Context, from, to Format, count int64, rawJSON []byte) []byte {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
+	var tokenCount ResponseTokenCountTransform
 	if byTarget, ok := r.responses[to]; ok {
-		if fn, isOk := byTarget[from]; isOk && fn.TokenCount != nil {
-			return fn.TokenCount(ctx, count)
-		}
+		tokenCount = byTarget[from].TokenCount
+	}
+	r.mu.RUnlock()
+
+	if tokenCount != nil {
+		return tokenCount(ctx, count)
 	}
 	return rawJSON
 }
