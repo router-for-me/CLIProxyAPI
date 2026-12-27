@@ -164,8 +164,9 @@ func (st *liveModelState) retain(active map[string]struct{}) {
 }
 
 // liveModelKey identifies what a credential's live models are read for: the
-// credential, its provider, and the account and plan it signs in with. A token
-// refresh keeps the key. A credential replaced in place by another account's
+// credential, its provider, and the account, organization, and plan it signs in
+// with. Codex logins name the account in account_id, and Claude logins in
+// account_uuid and organization_uuid. A token refresh keeps the key. A credential replaced in place by another account's
 // or another provider's login gets a new key, so nothing read for the previous
 // one applies to it.
 func liveModelKey(auth *coreauth.Auth) string {
@@ -173,7 +174,7 @@ func liveModelKey(auth *coreauth.Auth) string {
 		return ""
 	}
 	parts := []string{auth.ID, strings.ToLower(strings.TrimSpace(auth.Provider))}
-	for _, field := range []string{"email", "account_id"} {
+	for _, field := range []string{"email", "account_id", "account_uuid", "organization_uuid"} {
 		value, _ := auth.Metadata[field].(string)
 		parts = append(parts, strings.ToLower(strings.TrimSpace(value)))
 	}

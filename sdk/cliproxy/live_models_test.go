@@ -98,6 +98,15 @@ func claudeOAuthAuth(id, baseURL, token, email string) *coreauth.Auth {
 	}
 }
 
+// claudeOrganizationAuth returns the login of one account, always the same, in
+// the given organization.
+func claudeOrganizationAuth(id, baseURL, token, organization string) *coreauth.Auth {
+	auth := claudeOAuthAuth(id, baseURL, token, "a@example.com")
+	auth.Metadata["account_uuid"] = "account-a"
+	auth.Metadata["organization_uuid"] = organization
+	return auth
+}
+
 func codexOAuthAuth(id, baseURL, token, accountID, plan string) *coreauth.Auth {
 	return &coreauth.Auth{
 		ID:         id,
@@ -295,11 +304,13 @@ func TestLiveModelKeyFollowsTheLogin(t *testing.T) {
 		t.Fatal("a token refresh changed the live model key")
 	}
 	for name, change := range map[string]func(*coreauth.Auth){
-		"id":       func(a *coreauth.Auth) { a.ID = "key-test-2" },
-		"provider": func(a *coreauth.Auth) { a.Provider = "claude" },
-		"email":    func(a *coreauth.Auth) { a.Metadata["email"] = "other@example.com" },
-		"account":  func(a *coreauth.Auth) { a.Metadata["account_id"] = "acct-2" },
-		"plan":     func(a *coreauth.Auth) { a.Attributes["plan_type"] = "team" },
+		"id":                  func(a *coreauth.Auth) { a.ID = "key-test-2" },
+		"provider":            func(a *coreauth.Auth) { a.Provider = "claude" },
+		"email":               func(a *coreauth.Auth) { a.Metadata["email"] = "other@example.com" },
+		"account":             func(a *coreauth.Auth) { a.Metadata["account_id"] = "acct-2" },
+		"Claude account":      func(a *coreauth.Auth) { a.Metadata["account_uuid"] = "uuid-2" },
+		"Claude organization": func(a *coreauth.Auth) { a.Metadata["organization_uuid"] = "org-2" },
+		"plan":                func(a *coreauth.Auth) { a.Attributes["plan_type"] = "team" },
 	} {
 		changed := base.Clone()
 		change(changed)
@@ -819,6 +830,30 @@ func TestSyncLiveModelsBindsAdditionsToTheLogin(t *testing.T) {
 	}
 }
 
+func TestSyncLiveModelsBindsAdditionsToTheClaudeOrganization(t *testing.T) {
+	claude := newFakeModelList(t, byToken(map[string]string{
+		"token-a": `{"data":[{"id":"claude-zz-organization-a"}]}`,
+		"token-b": `{"data":[{"id":"claude-zz-organization-b"}]}`,
+	}))
+	s := newLiveModelsTestService(liveModelsConfig(true, false))
+	id := t.Name()
+	putAuth(t, s, claudeOrganizationAuth(id, claude.server.URL, "token-a", "org-a"))
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	syncLiveModelsAndWait(t, s, now)
+	if registeredLiveModel(id, "claude-zz-organization-a") == nil {
+		t.Fatal("organization A's model was not registered")
+	}
+
+	putAuth(t, s, claudeOrganizationAuth(id, claude.server.URL, "token-b", "org-b"))
+	if registeredLiveModel(id, "claude-zz-organization-a") != nil {
+		t.Fatal("organization A's model stayed on organization B's login")
+	}
+	syncLiveModelsAndWait(t, s, now.Add(liveModelSyncTick))
+	if registeredLiveModel(id, "claude-zz-organization-b") == nil || registeredLiveModel(id, "claude-zz-organization-a") != nil {
+		t.Fatal("organization B's login does not carry exactly its own model")
+	}
+}
+
 func TestSyncLiveModelsDiscardsReadsThatFinishLate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -826,6 +861,9 @@ func TestSyncLiveModelsDiscardsReadsThatFinishLate(t *testing.T) {
 	}{
 		{"credential replaced by another account", func(t *testing.T, s *Service, id, baseURL string) {
 			putAuth(t, s, claudeOAuthAuth(id, baseURL, "token-b", "b@example.com"))
+		}},
+		{"credential replaced by another organization's login of the same account", func(t *testing.T, s *Service, id, baseURL string) {
+			putAuth(t, s, claudeOrganizationAuth(id, baseURL, "token-b", "org-b"))
 		}},
 		{"credential removed", func(_ *testing.T, s *Service, id, _ string) {
 			s.applyCoreAuthRemoval(context.Background(), id)
@@ -844,7 +882,7 @@ func TestSyncLiveModelsDiscardsReadsThatFinishLate(t *testing.T) {
 			})
 			s := newLiveModelsTestService(liveModelsConfig(true, false))
 			id := t.Name()
-			first := claudeOAuthAuth(id, claude.server.URL, "token-a", "a@example.com")
+			first := claudeOrganizationAuth(id, claude.server.URL, "token-a", "org-a")
 			putAuth(t, s, first)
 
 			s.syncLiveModels(context.Background(), time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
