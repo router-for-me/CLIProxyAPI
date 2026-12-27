@@ -1397,7 +1397,10 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 			break
 		}
 	}
-	hasTopLevelErrorFields := ojson.GetBytesNoCopy(payload, "code").Exists() && ojson.GetBytesNoCopy(payload, "message").Exists()
+	// Some providers (e.g. iFlytek Spark) put a numeric status on every chunk, where code 0 means success.
+	code := ojson.GetBytesNoCopy(payload, "code")
+	isSuccessCode := code.Type == ojson.Number && code.Int() == 0
+	hasTopLevelErrorFields := code.Exists() && !isSuccessCode && ojson.GetBytesNoCopy(payload, "message").Exists()
 	if !hasError && !strings.EqualFold(payloadType, "error") && !strings.EqualFold(payloadType, "response.error") && !strings.EqualFold(payloadType, "response.failed") &&
 		!openAICompatErrorEvent(eventName) && !hasTopLevelErrorFields {
 		return statusErr{}, false

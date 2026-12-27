@@ -1148,6 +1148,76 @@ func TestOpenAICompatExecutorResponsesStreamPreservesUpstreamDataError(t *testin
 	}
 }
 
+func TestOpenAICompatExecutorStreamTopLevelStatusCode(t *testing.T) {
+	const okPrefix = `data: {"code":0,"message":"Success","sid":"cha1","id":"cha1","created":1719546385,`
+	okLines := []string{
+		okPrefix + `"choices":[{"delta":{"role":"assistant","content":"hello"},"index":0}]}` + "\n\n",
+		okPrefix + `"choices":[{"delta":{"role":"assistant","content":" world"},"index":0}],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}` + "\n\n",
+		"data: [DONE]\n\n",
+	}
+	tests := []struct {
+		name     string
+		lines    []string
+		wantText string
+		wantErr  string
+	}{
+		{name: "zero is success", lines: okLines, wantText: "hello world"},
+		{
+			name:     "non-zero is an error",
+			lines:    []string{okLines[0], `data: {"code":10013,"message":"input rejected","sid":"cha1"}` + "\n\n"},
+			wantText: "hello",
+			wantErr:  "input rejected",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, line := range tc.lines {
+					_, _ = w.Write([]byte(line))
+				}
+			}))
+			defer server.Close()
+
+			executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
+			auth := &cliproxyauth.Auth{Attributes: map[string]string{"base_url": server.URL + "/v1", "api_key": "test"}}
+			request := []byte(`{"model":"generalv3.5","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+			result, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "generalv3.5",
+				Payload: request,
+			}, cliproxyexecutor.Options{
+				SourceFormat:    sdktranslator.FormatOpenAI,
+				OriginalRequest: request,
+				Stream:          true,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteStream error: %v", err)
+			}
+
+			var text strings.Builder
+			var streamErr error
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					streamErr = chunk.Err
+					continue
+				}
+				text.WriteString(ojson.GetBytes(chunk.Payload, "choices.0.delta.content").String())
+			}
+			if text.String() != tc.wantText {
+				t.Errorf("streamed text = %q, want %q", text.String(), tc.wantText)
+			}
+			if tc.wantErr == "" {
+				if streamErr != nil {
+					t.Errorf("stream error = %v, want nil", streamErr)
+				}
+			} else if streamErr == nil || !strings.Contains(streamErr.Error(), tc.wantErr) {
+				t.Errorf("stream error = %v, want %q", streamErr, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestOpenAICompatExecutorResponsesStreamPreservesNamedErrorEvent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
