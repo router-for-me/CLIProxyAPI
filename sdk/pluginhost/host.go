@@ -3,11 +3,13 @@ package pluginhost
 import (
 	"context"
 	"fmt"
+	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
@@ -59,6 +61,9 @@ type RegisteredPluginInfo = internalpluginhost.RegisteredPluginInfo
 // RegisteredPluginMenu describes a plugin-owned resource menu entry.
 type RegisteredPluginMenu = internalpluginhost.RegisteredPluginMenu
 
+// RegisteredPluginManagementRoute describes an active plugin-owned Management API route.
+type RegisteredPluginManagementRoute = internalpluginhost.RegisteredPluginManagementRoute
+
 // AuthProviderEntry describes user-facing display metadata for one OAuth login entry.
 type AuthProviderEntry = pluginapi.AuthProviderEntry
 
@@ -70,6 +75,23 @@ type Host struct {
 // New creates a plugin host.
 func New() *Host {
 	return &Host{inner: internalpluginhost.New()}
+}
+
+// ModelCatalogEntry pairs a published model with its currently available providers.
+// The Info field accepts *metadata.ModelInfo from sdk/cliproxy/modelcatalog/metadata.
+type ModelCatalogEntry = internalregistry.AvailableModelCatalogEntry
+
+// ModelCatalogSource returns available models for a trimmed, lowercase provider
+// or the complete catalog for "". Each entry must include its available providers.
+// The host filters and orders the snapshot and never falls back on a source error.
+type ModelCatalogSource = internalpluginhost.ModelCatalogSource
+
+// SetModelCatalogSource supplies this host's read-only host.model.catalog callback.
+// Passing nil restores the CPA registry. The source may be called concurrently.
+func (h *Host) SetModelCatalogSource(source ModelCatalogSource) {
+	if h != nil && h.inner != nil {
+		h.inner.SetModelCatalogSource(source)
+	}
 }
 
 // ApplyConfig applies plugin runtime configuration.
@@ -168,6 +190,11 @@ func (h *Host) ModelsForProvider(provider string) []ModelInfo {
 	return registryModelsToPluginModels(h.inner.ModelsForProvider(provider))
 }
 
+// CanRefreshAuth reports whether a live auth provider matches this credential.
+func (h *Host) CanRefreshAuth(auth *coreauth.Auth) bool {
+	return h != nil && h.inner != nil && h.inner.CanRefreshAuth(auth)
+}
+
 // RefreshAuth lets plugin auth providers refresh a credential.
 func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (*coreauth.Auth, bool, error) {
 	if h == nil || h.inner == nil {
@@ -229,6 +256,64 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
 // HasScheduler reports whether any active plugin provides a scheduler.
 func (h *Host) HasScheduler() bool {
 	return h != nil && h.inner != nil && h.inner.HasScheduler()
+}
+
+// HasSessionBindingAdvisor reports whether any active plugin advises native session affinity
+// new/replacement bindings without acting as a full scheduler.
+func (h *Host) HasSessionBindingAdvisor() bool {
+	return h != nil && h.inner != nil && h.inner.HasSessionBindingAdvisor()
+}
+
+// AdviseSessionBinding asks active session-binding advisor plugins for a preferred candidate ID
+// when native session affinity creates or replaces a binding.
+func (h *Host) AdviseSessionBinding(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerPickResponse{}, false, nil
+	}
+	return h.inner.AdviseSessionBinding(ctx, req)
+}
+
+// AdviseSessionBindingWithOutcome asks active session-binding advisor plugins for a preferred
+// candidate ID and optionally returns a private single-use reporter for the originating advisor
+// when it opted into outcome notifications.
+func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, func(result string, selectionID string), error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SchedulerPickResponse{}, false, nil, nil
+	}
+	return h.inner.AdviseSessionBindingWithOutcome(ctx, req)
+}
+
+// HasSessionBindingRestorer reports whether any active non-scheduler plugin opts into
+// post-restart native explicit session binding restore and no full scheduler is active.
+func (h *Host) HasSessionBindingRestorer() bool {
+	return h != nil && h.inner != nil && h.inner.HasSessionBindingRestorer()
+}
+
+// LookupSessionBindingRestore asks active opted-in restorer plugins for a persisted
+// pre-restart candidate suggestion on an eligible explicit session miss.
+func (h *Host) LookupSessionBindingRestore(ctx context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, bool, func(observedAt, expiresAt time.Time, crossAccount bool, stillValid func() bool), error) {
+	if h == nil || h.inner == nil {
+		return pluginapi.SessionBindingRestoreLookupResponse{}, false, nil, nil
+	}
+	return h.inner.LookupSessionBindingRestore(ctx, req)
+}
+
+// ObserveSessionBindingCommitted notifies active opted-in restorer plugins about a
+// confirmed, committed explicit session binding.
+func (h *Host) ObserveSessionBindingCommitted(event pluginapi.SessionBindingRestoreEvent, stillValid func() bool) {
+	if h == nil || h.inner == nil {
+		return
+	}
+	h.inner.ObserveSessionBindingCommitted(event, stillValid)
+}
+
+// ReleaseSessionBindingRestore notifies active opted-in restorer plugins that an explicit
+// session or credential release occurred so persisted hints are invalidated.
+func (h *Host) ReleaseSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreReleaseEvent) {
+	if h == nil || h.inner == nil {
+		return
+	}
+	h.inner.ReleaseSessionBindingRestore(ctx, event)
 }
 
 // SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
@@ -333,51 +418,9 @@ func registryModelsToPluginModels(models []*internalregistry.ModelInfo) []ModelI
 		if model == nil {
 			continue
 		}
-		out = append(out, registryModelToPluginModel(model))
+		out = append(out, modelmetadata.ToPluginModel(model))
 	}
 	return out
-}
-
-func registryModelToPluginModel(model *internalregistry.ModelInfo) ModelInfo {
-	if model == nil {
-		return ModelInfo{}
-	}
-	return ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int64(model.InputTokenLimit),
-		OutputTokenLimit:           int64(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int64(model.ContextLength),
-		MaxCompletionTokens:        int64(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   thinkingSupportToPlugin(model.Thinking),
-		SupportsDecisions:          model.SupportsDecisions,
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func thinkingSupportToPlugin(thinking *internalregistry.ThinkingSupport) *ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
 }
 
 func cloneStringSlice(in []string) []string {

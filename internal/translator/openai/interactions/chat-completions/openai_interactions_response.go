@@ -762,7 +762,7 @@ func setOpenAIChatUsageFromInteractionsDoc(outDoc *ojson.Doc, path string, usage
 	if value, ok := interactionsUsageInt(usage, "input_tokens", "total_input_tokens"); ok {
 		_ = outDoc.Set(path+".prompt_tokens", value)
 	}
-	if value, ok := interactionsUsageInt(usage, "output_tokens", "total_output_tokens"); ok {
+	if value, ok := translatorcommon.InteractionsOutputTokens(usage); ok {
 		_ = outDoc.Set(path+".completion_tokens", value)
 	}
 	if value, ok := interactionsUsageInt(usage, "total_tokens"); ok {

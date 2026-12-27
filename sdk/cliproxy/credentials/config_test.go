@@ -25,6 +25,36 @@ func TestExecutionOptionsFromConfigUsesOneCompatibilityKey(t *testing.T) {
 	}
 }
 
+func TestExecutionOptionsUseProviderNormalization(t *testing.T) {
+	for _, provider := range []string{"meta", "xai", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			source := map[string]any{"http-to-websockets": true, "alpha-search": true}
+			options, err := ExecutionOptionsFromConfig(provider, source, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for field, original := range source {
+				if (options[field] == true) != (provider == "codex") || original != true {
+					t.Errorf("%s normalized incorrectly or mutated the source", field)
+				}
+			}
+		})
+	}
+	source := map[string]any{"openapi-location": " global ", "models": []any{map[string]any{"name": "    "}, map[string]any{"name": " upstream ", "alias": " alias "}}}
+	options, err := ExecutionOptionsFromConfig("vertex", source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, _ := options["models"].([]any)
+	if options["openapi-location"] != "global" || len(models) != 1 {
+		t.Fatal("Vertex options did not use the server's normalization")
+	}
+	model, _ := models[0].(map[string]any)
+	if model["name"] != "upstream" || model["alias"] != "alias" {
+		t.Fatal("Vertex model fields were not normalized")
+	}
+}
+
 func TestStripRenewalSecretsRemovesDeviceProof(t *testing.T) {
 	original := map[string]any{"dpop": map[string]any{"jwk": map[string]any{"d": "private"}}, "access_token": "usable"}
 	dispatch := map[string]any{"token": original}

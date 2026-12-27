@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -406,36 +407,87 @@ func videoIDFromPayload(payload []byte) string {
 	return strings.Clone(videoID)
 }
 
-func (h *OpenAIAPIHandler) bindVideoAuthIDFromPayload(payload []byte, authID string) {
-	h.bindVideoAuthIDAndModelFromPayload(payload, authID, strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String())))
+type sharedVideoBinding struct {
+	AuthID string `json:"auth_id"`
+	Model  string `json:"model"`
 }
 
-func (h *OpenAIAPIHandler) bindVideoAuthIDAndModelFromPayload(payload []byte, authID string, model string) {
-	videoID := videoIDFromPayload(payload)
-	if videoID == "" {
+func videoBindingKey(videoID string) string {
+	return "cpa:video:binding:v1:" + kvstore.HashKeyPart(videoID)
+}
+
+func (h *OpenAIAPIHandler) bindVideoAuthID(ctx context.Context, videoID, authID, model string) {
+	videoID = strings.TrimSpace(videoID)
+	authID = strings.TrimSpace(authID)
+	if videoID == "" || authID == "" {
 		return
 	}
-	videoAuthBindings.setWithModel(videoID, authID, routingXAIVideosModel(model), h.videoAuthBindingTTL())
-}
+	ttl := h.videoAuthBindingTTL()
+	model = routingXAIVideosModel(model)
+	videoAuthBindings.setWithModel(videoID, authID, model, ttl)
 
-func (h *OpenAIAPIHandler) bindVideoAuthID(videoID string, authID string, model string) {
-	videoAuthBindings.setWithModel(videoID, authID, routingXAIVideosModel(model), h.videoAuthBindingTTL())
-}
-
-func (h *OpenAIAPIHandler) contextWithVideoAuthBinding(ctx context.Context, videoID string) context.Context {
-	if authID, ok := videoAuthBindings.get(videoID); ok {
-		return handlers.WithPinnedAuthID(ctx, authID)
+	// Keep the upstream result usable locally even when Home cannot persist it.
+	client, active, err := kvstore.CurrentHomeKVClient()
+	if !active {
+		return
 	}
-	return ctx
+	if err != nil {
+		log.Warn("video: Home KV unavailable; using local binding")
+		return
+	}
+	raw, errMarshal := json.Marshal(sharedVideoBinding{AuthID: authID, Model: model})
+	if errMarshal != nil {
+		log.Warn("video: failed to encode binding for Home KV")
+		return
+	}
+	written, errSet := client.KVSet(ctx, videoBindingKey(videoID), raw, kvstore.KVSetOptions{PX: ttl})
+	if errSet != nil || !written {
+		log.Warn("video: failed to save binding to Home KV; using local binding")
+	}
 }
 
-func (h *OpenAIAPIHandler) modelWithVideoAuthBinding(videoID string, fallbackModel string) string {
+func lookupVideoBinding(ctx context.Context, videoID string) (videoAuthBinding, error) {
 	if binding, ok := videoAuthBindings.getBinding(videoID); ok {
-		if model := strings.TrimSpace(binding.model); model != "" {
-			return model
-		}
+		return binding, nil
 	}
-	return fallbackModel
+	client, active, err := kvstore.CurrentHomeKVClient()
+	if !active || err != nil {
+		return videoAuthBinding{}, err
+	}
+	raw, found, errGet := client.KVGet(ctx, videoBindingKey(videoID))
+	if errGet != nil || !found {
+		return videoAuthBinding{}, errGet
+	}
+	var shared sharedVideoBinding
+	if json.Unmarshal(raw, &shared) != nil || strings.TrimSpace(shared.AuthID) == "" || !isXAIVideosModel(shared.Model) {
+		return videoAuthBinding{}, fmt.Errorf("invalid video binding")
+	}
+	return videoAuthBinding{authID: strings.TrimSpace(shared.AuthID), model: routingXAIVideosModel(shared.Model)}, nil
+}
+
+// Resolve the model and credential together before dispatching any video lookup.
+func (h *OpenAIAPIHandler) executeVideoRetrieve(ctx context.Context, videoID string) ([]byte, http.Header, string, *interfaces.ErrorMessage) {
+	binding, err := lookupVideoBinding(ctx, videoID)
+	if err != nil {
+		// A failed lookup is not a cache miss: never guess a different account.
+		return nil, nil, "", &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: fmt.Errorf("video binding unavailable")}
+	}
+	if binding.authID != "" {
+		ctx = handlers.WithPinnedAuthID(ctx, binding.authID)
+	}
+	if binding.model == "" {
+		binding.model = defaultXAIVideosModel
+	}
+	ctx = handlers.WithSelectedAuthIDCallback(ctx, func(authID string) {
+		binding.authID = authID
+	})
+	doc := ojson.NewDocString("{}")
+	_ = doc.Set("request_id", videoID)
+	resp, headers, errMsg := h.ExecuteWithAuthManager(ctx, xaiVideosHandlerType, binding.model, doc.Bytes(), "")
+	if errMsg == nil {
+		h.bindVideoAuthID(ctx, videoID, binding.authID, binding.model)
+	}
+	return resp, headers, binding.model, errMsg
 }
 
 func buildXAIVideosCreateRequest(rawJSON []byte, model string) ([]byte, xaiVideoCreateMetadata, error) {
@@ -849,8 +901,9 @@ func (h *OpenAIAPIHandler) handleXAIVideosNativePost(c *gin.Context) {
 	}
 
 	routingModel := routingXAIVideosModel(videoModel)
-	rawJSON, _ = ojson.SetBytes(rawJSON, "model", canonicalXAIVideosModel(videoModel))
-	h.collectXAIVideosNative(c, rawJSON, routingModel, true)
+	doc := ojson.NewDoc(rawJSON)
+	_ = doc.Set("model", canonicalXAIVideosModel(videoModel))
+	h.collectXAIVideosNative(c, doc.Bytes(), routingModel)
 }
 
 func (h *OpenAIAPIHandler) XAIVideosRetrieve(c *gin.Context) {
@@ -868,9 +921,7 @@ func (h *OpenAIAPIHandler) XAIVideosRetrieve(c *gin.Context) {
 		return
 	}
 
-	payload := []byte(`{}`)
-	payload, _ = ojson.SetBytes(payload, "request_id", requestID)
-	h.collectXAIVideosNative(c, payload, defaultXAIVideosModel, false)
+	h.collectVideosRetrieve(c, requestID, false)
 }
 
 func (h *OpenAIAPIHandler) VideosRetrieve(c *gin.Context) {
@@ -884,20 +935,14 @@ func (h *OpenAIAPIHandler) VideosRetrieve(c *gin.Context) {
 		})
 		return
 	}
+	h.collectVideosRetrieve(c, videoID, true)
+}
 
-	payload := []byte(`{}`)
-	payload, _ = ojson.SetBytes(payload, "request_id", videoID)
-
+func (h *OpenAIAPIHandler) collectVideosRetrieve(c *gin.Context, videoID string, openAIFormat bool) {
 	c.Header("Content-Type", "application/json")
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	selectedAuthID := ""
-	cliCtx = h.contextWithVideoAuthBinding(cliCtx, videoID)
-	executionModel := h.modelWithVideoAuthBinding(videoID, defaultXAIVideosModel)
-	cliCtx = handlers.WithSelectedAuthIDCallback(cliCtx, func(authID string) {
-		selectedAuthID = authID
-	})
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
-	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, xaiVideosHandlerType, executionModel, payload, "")
+	resp, upstreamHeaders, executionModel, errMsg := h.executeVideoRetrieve(cliCtx, videoID)
 	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
@@ -909,15 +954,16 @@ func (h *OpenAIAPIHandler) VideosRetrieve(c *gin.Context) {
 		return
 	}
 
-	out, err := buildVideosRetrieveAPIResponseFromXAI(videoID, resp, executionModel)
-	if err != nil {
-		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
-		h.WriteErrorResponse(c, errMsg)
-		cliCancel(err)
-		return
+	out := resp
+	if openAIFormat {
+		var err error
+		out, err = buildVideosRetrieveAPIResponseFromXAI(videoID, resp, executionModel)
+		if err != nil {
+			h.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err})
+			cliCancel(err)
+			return
+		}
 	}
-
-	h.bindVideoAuthID(videoID, selectedAuthID, executionModel)
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(out)
 	cliCancel(nil)
@@ -949,18 +995,9 @@ func (h *OpenAIAPIHandler) VideosContent(c *gin.Context) {
 		return
 	}
 
-	payload := []byte(`{}`)
-	payload, _ = ojson.SetBytes(payload, "request_id", videoID)
-
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	selectedAuthID := ""
-	cliCtx = h.contextWithVideoAuthBinding(cliCtx, videoID)
-	executionModel := h.modelWithVideoAuthBinding(videoID, defaultXAIVideosModel)
-	cliCtx = handlers.WithSelectedAuthIDCallback(cliCtx, func(authID string) {
-		selectedAuthID = authID
-	})
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
-	resp, _, errMsg := h.ExecuteWithAuthManager(cliCtx, xaiVideosHandlerType, executionModel, payload, "")
+	resp, _, _, errMsg := h.executeVideoRetrieve(cliCtx, videoID)
 	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
@@ -972,7 +1009,6 @@ func (h *OpenAIAPIHandler) VideosContent(c *gin.Context) {
 		return
 	}
 
-	h.bindVideoAuthID(videoID, selectedAuthID, executionModel)
 	contentURL, err := xaiVideoContentURLFromPayload(resp)
 	if err != nil {
 		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
@@ -1076,17 +1112,11 @@ func copyVideoContentHeaders(dst http.Header, src http.Header) {
 	}
 }
 
-func (h *OpenAIAPIHandler) collectXAIVideosNative(c *gin.Context, rawJSON []byte, model string, bindCreatedVideoAuth bool) {
+func (h *OpenAIAPIHandler) collectXAIVideosNative(c *gin.Context, rawJSON []byte, executionModel string) {
 	c.Header("Content-Type", "application/json")
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	selectedAuthID := ""
-	videoID := videoIDFromPayload(rawJSON)
-	executionModel := model
-	if !bindCreatedVideoAuth {
-		cliCtx = h.contextWithVideoAuthBinding(cliCtx, videoID)
-		executionModel = h.modelWithVideoAuthBinding(videoID, model)
-	}
 	cliCtx = handlers.WithSelectedAuthIDCallback(cliCtx, func(authID string) {
 		selectedAuthID = authID
 	})
@@ -1103,11 +1133,7 @@ func (h *OpenAIAPIHandler) collectXAIVideosNative(c *gin.Context, rawJSON []byte
 		return
 	}
 
-	if bindCreatedVideoAuth {
-		h.bindVideoAuthIDAndModelFromPayload(resp, selectedAuthID, executionModel)
-	} else {
-		h.bindVideoAuthID(videoID, selectedAuthID, executionModel)
-	}
+	h.bindVideoAuthID(cliCtx, videoIDFromPayload(resp), selectedAuthID, executionModel)
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(resp)
 	cliCancel(nil)
@@ -1146,7 +1172,7 @@ func (h *OpenAIAPIHandler) collectXAIVideosCreate(c *gin.Context, xaiReq []byte,
 		return
 	}
 
-	h.bindVideoAuthIDAndModelFromPayload(out, selectedAuthID, routingModel)
+	h.bindVideoAuthID(cliCtx, videoIDFromPayload(out), selectedAuthID, routingModel)
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	_, _ = c.Writer.Write(out)
 	cliCancel(nil)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin"
@@ -123,87 +124,6 @@ type AuthModelResult struct {
 	Auth     *coreauth.Auth
 	Handled  bool
 	Err      error
-}
-
-func pluginModelInfoToRegistryModelInfo(model pluginapi.ModelInfo) *registry.ModelInfo {
-	return &registry.ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int(model.InputTokenLimit),
-		OutputTokenLimit:           int(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int(model.ContextLength),
-		MaxCompletionTokens:        int(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   pluginThinkingSupportToRegistryThinkingSupport(model.Thinking),
-		SupportsDecisions:          model.SupportsDecisions,
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func pluginThinkingSupportToRegistryThinkingSupport(thinking *pluginapi.ThinkingSupport) *registry.ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &registry.ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
-}
-
-func registryModelInfoToPluginModelInfo(model *registry.ModelInfo) pluginapi.ModelInfo {
-	if model == nil {
-		return pluginapi.ModelInfo{}
-	}
-	return pluginapi.ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int64(model.InputTokenLimit),
-		OutputTokenLimit:           int64(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int64(model.ContextLength),
-		MaxCompletionTokens:        int64(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   registryThinkingSupportToPluginThinkingSupport(model.Thinking),
-		SupportsDecisions:          model.SupportsDecisions,
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func registryThinkingSupportToPluginThinkingSupport(thinking *registry.ThinkingSupport) *pluginapi.ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &pluginapi.ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
 }
 
 func cloneStringSlice(in []string) []string {
@@ -335,7 +255,7 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 
 			models := make([]*registry.ModelInfo, 0, len(entry.Models))
 			for _, item := range entry.Models {
-				model := pluginModelInfoToRegistryModelInfo(item)
+				model := modelmetadata.FromPluginModel(item)
 				if model == nil || strings.TrimSpace(model.ID) == "" {
 					continue
 				}
@@ -479,7 +399,7 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 		}
 		models := make([]*registry.ModelInfo, 0, len(resp.Models))
 		for _, item := range resp.Models {
-			model := pluginModelInfoToRegistryModelInfo(item)
+			model := modelmetadata.FromPluginModel(item)
 			if model != nil {
 				model.ID = strings.TrimSpace(model.ID)
 			}
@@ -625,7 +545,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 		AuthProvider: auth.Provider,
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(auth.Metadata),
-		Attributes:   cloneStringMap(auth.Attributes),
+		Attributes:   authAttributes(auth),
 		Host:         h.hostConfigSummary(),
 		HTTPClient:   h.newHTTPClient(auth),
 	})

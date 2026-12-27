@@ -3,14 +3,16 @@ package helps
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
 
 type codexInputAudioRewrite struct {
-	path string
-	raw  []byte
+	itemIdx int
+	path    string
+	raw     []byte
 }
 
 // NormalizeCodexInputAudio rewrites inline input_audio content parts on raw
@@ -32,17 +34,31 @@ func NormalizeCodexInputAudio(body []byte) []byte {
 // in place, preserving message and part ordering. Parts that already specify a
 // non-empty audio_url or lack inline audio data are left unchanged.
 func NormalizeCodexInputAudioDoc(doc *ojson.Doc) bool {
+	_, changed := NormalizeCodexInputAudioDocWithItems(doc, nil)
+	return changed
+}
+
+// NormalizeCodexInputAudioDocWithItems behaves like NormalizeCodexInputAudioDoc
+// while reusing and updating a caller-supplied input items slice to avoid
+// re-materializing doc's input array.
+func NormalizeCodexInputAudioDocWithItems(doc *ojson.Doc, items []ojson.Result) ([]ojson.Result, bool) {
 	if doc == nil || doc.Len() == 0 {
-		return false
+		return items, false
 	}
-	input := doc.Get("input")
-	if !input.IsArray() {
-		return false
+	callerSupplied := items != nil
+	if !callerSupplied {
+		input := doc.Get("input")
+		if !input.IsArray() || (!strings.Contains(input.Raw, "input_audio") && !strings.Contains(input.Raw, "\\u")) {
+			return nil, false
+		}
+		items = input.Array()
 	}
 
 	var rewrites []codexInputAudioRewrite
-	items := input.Array()
 	for itemIdx, item := range items {
+		if callerSupplied && !strings.Contains(item.Raw, "input_audio") && !strings.Contains(item.Raw, "\\u") {
+			continue
+		}
 		content := item.Get("content")
 		if !content.IsArray() {
 			continue
@@ -75,22 +91,37 @@ func NormalizeCodexInputAudioDoc(doc *ojson.Doc) bool {
 			partDoc := ojson.NewDocString(`{"type":"input_audio","audio_url":""}`)
 			_ = partDoc.Set("audio_url", audioURL)
 			rewrites = append(rewrites, codexInputAudioRewrite{
-				path: fmt.Sprintf("input.%d.content.%d", itemIdx, partIdx),
-				raw:  partDoc.Bytes(),
+				itemIdx: itemIdx,
+				path:    fmt.Sprintf("input.%d.content.%d", itemIdx, partIdx),
+				raw:     partDoc.Bytes(),
 			})
 		}
 	}
 	if len(rewrites) == 0 {
-		return false
+		if callerSupplied {
+			return items, false
+		}
+		return nil, false
 	}
 
 	changed := false
+	dirtyItemIdx := -1
 	for _, rw := range rewrites {
 		if errSet := doc.SetRawBytes(rw.path, rw.raw); errSet == nil {
 			changed = true
+			if dirtyItemIdx >= 0 && dirtyItemIdx != rw.itemIdx {
+				items[dirtyItemIdx] = doc.Get("input." + strconv.Itoa(dirtyItemIdx))
+			}
+			dirtyItemIdx = rw.itemIdx
 		}
 	}
-	return changed
+	if dirtyItemIdx >= 0 {
+		items[dirtyItemIdx] = doc.Get("input." + strconv.Itoa(dirtyItemIdx))
+	}
+	if !changed && !callerSupplied {
+		return nil, false
+	}
+	return items, changed
 }
 
 func firstNonEmptyTrimmed(values ...string) string {

@@ -122,14 +122,14 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
 	defer cleanup()
-	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
+	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, auth, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)
 	}
 	return resolved
 }
 
-func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, trimmedBase, trimmedToken, userAgent, rawURL string) string {
+func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, auth *cliproxyauth.Auth, trimmedBase, trimmedToken, userAgent, rawURL string) string {
 	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) || trimmedBase == "" || trimmedToken == "" || cliproxyauth.IsAntigravityAICodeHost(trimmedBase) {
 		return rawURL
 	}
@@ -149,6 +149,7 @@ func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, 
 	req.Header.Set("Authorization", "Bearer "+trimmedToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
+	ApplyAntigravityAccountTrack(req, auth)
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -344,7 +345,7 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 
 		resolveOne := func(rawURI string) string {
 			if useRewriteURI {
-				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, userAgent, rawURI)
+				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, auth, trimmedBase, trimmedToken, userAgent, rawURI)
 			}
 			return resolveAntigravityGroundingURLWithClient(ctx, client, userAgent, rawURI)
 		}

@@ -158,15 +158,17 @@ type homeErrorEnvelope struct {
 }
 
 type homeErrorDetail struct {
-	Type         string `json:"type"`
-	Message      string `json:"message"`
-	Code         string `json:"code,omitempty"`
-	Retryable    bool   `json:"retryable,omitempty"`
-	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
-	RequestRetry *int   `json:"request_retry,omitempty"`
+	BlockingReasons CredentialBlockingSummary `json:"blocking_reasons,omitempty"`
+	Type            string                    `json:"type"`
+	Message         string                    `json:"message"`
+	Code            string                    `json:"code,omitempty"`
+	Retryable       bool                      `json:"retryable,omitempty"`
+	RetryAfterMS    int64                     `json:"retry_after_ms,omitempty"`
+	RequestRetry    *int                      `json:"request_retry,omitempty"`
 }
 
 type homeDispatchRetryAfterError struct {
+	CredentialBlockingSummary
 	cause           *Error
 	retryAfter      time.Duration
 	requestRetry    int
@@ -181,6 +183,7 @@ type homeRetryRoundExhaustedError struct {
 	retryAfter    time.Duration
 	hasRetryAfter bool
 	retryNow      bool
+	modelCooldown bool
 }
 
 func (e *homeRetryRoundExhaustedError) Error() string {
@@ -205,14 +208,22 @@ func (e *homeRetryRoundExhaustedError) RetryAfter() *time.Duration {
 	return &value
 }
 
+func (e *homeRetryRoundExhaustedError) IsModelCooldown() bool {
+	return e != nil && e.modelCooldown && statusCodeFromError(e.cause) == http.StatusTooManyRequests
+}
+
 func markHomeRetryRoundExhausted(err error, retryAfter *time.Duration, retryNow bool) error {
+	return markHomeRetryRoundExhaustedWithCooldown(err, retryAfter, retryNow, false)
+}
+
+func markHomeRetryRoundExhaustedWithCooldown(err error, retryAfter *time.Duration, retryNow bool, modelCooldown bool) error {
 	if err == nil {
 		return nil
 	}
 	upstreamAttempt := hasUpstreamExecutionAttempt(err)
 	upstreamProvider := upstreamAttemptProviderFromError(err)
 	err = unwrapUpstreamExecutionAttempt(err)
-	marked := &homeRetryRoundExhaustedError{cause: err, retryNow: retryNow}
+	marked := &homeRetryRoundExhaustedError{cause: err, retryNow: retryNow, modelCooldown: modelCooldown}
 	if retryAfter != nil {
 		marked.retryAfter = *retryAfter
 		marked.hasRetryAfter = true
@@ -523,6 +534,35 @@ func homeDispatchHeaders(ctx context.Context, headers http.Header) http.Header {
 		return out
 	}
 	return headers
+}
+
+// homeDispatchHeadersForSession extends homeDispatchHeaders by aligning a
+// superseded generic X-Session-ID header when CPA resolved a higher-priority
+// harness body session (such as Claude Code metadata.user_id or an official
+// Antigravity systemInstruction triplet), so Home does not route by the stale
+// generic X-Session-ID header.
+func homeDispatchHeadersForSession(ctx context.Context, headers http.Header, sessionID string) http.Header {
+	out := homeDispatchHeaders(ctx, headers)
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || out == nil {
+		return out
+	}
+	if headerValueFromHTTPHeader(out, "X-Session-ID") == "" {
+		return out
+	}
+	shouldOverride := (strings.HasPrefix(sessionID, "agy:") && headerValueFromHTTPHeader(out, "X-Http-Session-Id") == "") ||
+		(strings.HasPrefix(sessionID, "claude:") && headerValueFromHTTPHeader(out, "X-Claude-Code-Session-Id") == "")
+	if !shouldOverride {
+		return out
+	}
+	cloned := out.Clone()
+	for k := range cloned {
+		if strings.EqualFold(k, "X-Session-ID") {
+			delete(cloned, k)
+		}
+	}
+	cloned.Set("X-Session-ID", sessionID)
+	return cloned
 }
 
 // Keep the derived identity on the Copilot lookup or attempt's own metadata.
@@ -1343,7 +1383,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			delete(opts.Metadata, homeDispatchedCanonicalSessionIDMetadataKey)
 		}
 	}
-	dispatchHeaders := homeDispatchHeaders(ctx, opts.Headers)
+	dispatchHeaders := homeDispatchHeadersForSession(ctx, opts.Headers, sessionID)
 	if opts.Metadata != nil {
 		nodeKind, _ := opts.Metadata[cliproxyexecutor.NodeKindMetadataKey].(string)
 		if isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); isFork {
@@ -3210,7 +3250,7 @@ func (m *Manager) antigravityCreditsStateModel(auth *Auth, routeModel string) st
 	return stateModel
 }
 
-func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Context, c creditsCandidateEntry, routeModel string, creditsOpts cliproxyexecutor.Options, errPrepare error) error {
+func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Context, c creditsCandidateEntry, routeModel string, creditsOpts cliproxyexecutor.Options, errPrepare error, prepareSeq uint64) error {
 	if errCtx := creditsCtx.Err(); errCtx != nil {
 		return errCtx
 	}
@@ -3219,6 +3259,8 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 	}
 	result := Result{
 		AuthID:            c.auth.ID,
+		AccountID:         c.auth.ConfiguredAccountID(),
+		accountIDCaptured: true,
 		Provider:          c.provider,
 		Model:             m.antigravityCreditsStateModel(c.auth, routeModel),
 		RouteModel:        routeModel,
@@ -3229,6 +3271,7 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 		RefreshToken:      authRefreshToken(c.auth),
 		CredentialVersion: c.auth.CredentialVersion,
 		RegistrationEpoch: c.auth.RegistrationEpoch,
+		ExecutionSeq:      prepareSeq,
 	}
 	if ra := retryAfterFromError(errPrepare); ra != nil {
 		result.RetryAfter = ra
@@ -3327,12 +3370,13 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
 		creditsCtx = coreusage.WithSelectionID(creditsCtx, "")
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
 				c.auth = preparedAuth
 			}
-			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
+			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare, prepareSeq); errAbort != nil {
 				return cliproxyexecutor.Response{}, false, errAbort
 			}
 			continue
@@ -3378,6 +3422,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			}
 			creditsCtx = refreshExecCtx(creditsCtx)
 			executionSeq := m.nextExecutionSeq()
+			attemptStart := time.Now()
 			resp, errExec := c.executor.Execute(creditsCtx, c.auth, execReq, execOpts)
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(creditsCtx, errExec)
@@ -3399,6 +3444,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 					didRefreshOnUnauthorized = true
 					creditsCtx = refreshExecCtx(m.newUpstreamAttemptContext(creditsCtx))
 					executionSeq = m.nextExecutionSeq()
+					attemptStart = time.Now()
 					resp, errExec = c.executor.Execute(creditsCtx, c.auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(creditsCtx, errExec)
@@ -3410,7 +3456,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			if errCancel := claudeOAuthRequestCancellation(creditsCtx, c.auth, errExec); errCancel != nil {
 				return cliproxyexecutor.Response{}, false, errCancel
 			}
-			result := Result{AuthID: c.auth.ID, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result := Result{AuthID: c.auth.ID, AccountID: c.auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: c.provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(creditsCtx, c.auth, execOpts.Headers), RefreshToken: authRefreshToken(c.auth), CredentialVersion: c.auth.CredentialVersion, RegistrationEpoch: c.auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -3512,12 +3558,13 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		creditsCtx = contextWithRequestedModelAlias(creditsCtx, creditsOpts, routeModel)
 		creditsCtx = coreusage.WithSelectionID(creditsCtx, "")
 		creditsCtx = m.newUpstreamAttemptContext(creditsCtx)
+		prepareSeq := m.nextExecutionSeq()
 		preparedAuth, errPrepare := m.prepareRequestAuth(creditsCtx, c.executor, c.auth)
 		if errPrepare != nil {
 			if preparedAuth != nil {
 				c.auth = preparedAuth
 			}
-			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
+			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare, prepareSeq); errAbort != nil {
 				return nil, false, errAbort
 			}
 			continue

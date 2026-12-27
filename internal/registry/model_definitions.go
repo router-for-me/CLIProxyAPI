@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 )
 
 const (
@@ -30,15 +31,12 @@ const (
 
 // staticModelsJSON mirrors the top-level structure of models.json.
 type staticModelsJSON struct {
+	modelcatalog.CodexPlans[ModelInfo, *ModelInfo]
 	Copilot     []*ModelInfo `json:"copilot"`
 	Claude      []*ModelInfo `json:"claude"`
 	Gemini      []*ModelInfo `json:"gemini"`
 	Vertex      []*ModelInfo `json:"vertex"`
 	AIStudio    []*ModelInfo `json:"aistudio"`
-	CodexFree   []*ModelInfo `json:"codex-free"`
-	CodexTeam   []*ModelInfo `json:"codex-team"`
-	CodexPlus   []*ModelInfo `json:"codex-plus"`
-	CodexPro    []*ModelInfo `json:"codex-pro"`
 	Kimi        []*ModelInfo `json:"kimi"`
 	Antigravity []*ModelInfo `json:"antigravity"`
 	XAI         []*ModelInfo `json:"xai"`
@@ -133,10 +131,10 @@ func AntigravityWebSearchModelFor(modelID string) string {
 // An explicit static native_capabilities.web_search=false on modelID vetoes
 // inheritance.
 func AntigravityStaticThinkingVariantSupportsWebSearch(group, modelID string, memberLevels ...string) bool {
-	return antigravityStaticThinkingVariantSupportsWebSearch(getModels().Antigravity, group, modelID, memberLevels...)
+	return AntigravityThinkingVariantSupportsWebSearchIn(getModels().Antigravity, group, modelID, memberLevels...)
 }
 
-func antigravityStaticThinkingVariantSupportsWebSearch(models []*ModelInfo, group, modelID string, memberLevels ...string) bool {
+func AntigravityThinkingVariantSupportsWebSearchIn(models []*ModelInfo, group, modelID string, memberLevels ...string) bool {
 	group = normalizeAntigravityCapabilityModelID(group)
 	modelID = normalizeAntigravityCapabilityModelID(modelID)
 	if group == "" {
@@ -192,10 +190,10 @@ func antigravityStaticThinkingVariantSupportsWebSearch(models []*ModelInfo, grou
 // native web search support from a static Antigravity model definition in the
 // same thinking group.
 func AntigravityStaticCatalogVariantSupportsWebSearch(modelID string) bool {
-	return antigravityStaticCatalogVariantSupportsWebSearch(getModels().Antigravity, modelID)
+	return AntigravityCatalogVariantSupportsWebSearchIn(getModels().Antigravity, modelID)
 }
 
-func antigravityStaticCatalogVariantSupportsWebSearch(models []*ModelInfo, modelID string) bool {
+func AntigravityCatalogVariantSupportsWebSearchIn(models []*ModelInfo, modelID string) bool {
 	norm := normalizeAntigravityCapabilityModelID(modelID)
 	if norm == "" {
 		return false
@@ -207,17 +205,17 @@ func antigravityStaticCatalogVariantSupportsWebSearch(models []*ModelInfo, model
 	if !isCanonicalAntigravityThinkingSuffix(norm[sep+1:]) {
 		return false
 	}
-	return antigravityStaticThinkingVariantSupportsWebSearch(models, norm[:sep], norm)
+	return AntigravityThinkingVariantSupportsWebSearchIn(models, norm[:sep], norm)
 }
 
 // AntigravityStaticModelOrVariantSupportsWebSearch reports whether modelID
 // advertises native web search directly in the static Antigravity definitions
 // or inherits it as a canonical thinking variant of a web-search-enabled group.
 func AntigravityStaticModelOrVariantSupportsWebSearch(modelID string) bool {
-	return antigravityStaticModelOrVariantSupportsWebSearch(getModels().Antigravity, modelID)
+	return AntigravityModelOrVariantSupportsWebSearchIn(getModels().Antigravity, modelID)
 }
 
-func antigravityStaticModelOrVariantSupportsWebSearch(models []*ModelInfo, modelID string) bool {
+func AntigravityModelOrVariantSupportsWebSearchIn(models []*ModelInfo, modelID string) bool {
 	norm := normalizeAntigravityCapabilityModelID(modelID)
 	if norm == "" {
 		return false
@@ -230,7 +228,7 @@ func antigravityStaticModelOrVariantSupportsWebSearch(models []*ModelInfo, model
 			return antigravityStaticModelAdvertisesWebSearch(model)
 		}
 	}
-	return antigravityStaticCatalogVariantSupportsWebSearch(models, norm)
+	return AntigravityCatalogVariantSupportsWebSearchIn(models, norm)
 }
 
 func isCanonicalAntigravityThinkingSuffix(suffix string) bool {
@@ -518,7 +516,7 @@ func upsertModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
 			continue
 		}
 		extraIDs[key] = struct{}{}
-		extraList = append(extraList, cloneModelInfo(extra))
+		extraList = append(extraList, CloneModelInfo(extra))
 	}
 
 	if len(extraList) == 0 {
@@ -551,7 +549,7 @@ func cloneModelInfos(models []*ModelInfo) []*ModelInfo {
 	}
 	out := make([]*ModelInfo, len(models))
 	for i, m := range models {
-		out[i] = cloneModelInfo(m)
+		out[i] = CloneModelInfo(m)
 	}
 	return out
 }
@@ -623,7 +621,7 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 	channel = strings.ToLower(strings.TrimSpace(channel))
 	models := staticModelDefinitionsByChannel(channel)
 	if model := findStaticModel(models, modelID); model != nil {
-		return cloneModelInfo(model)
+		return CloneModelInfo(model)
 	}
 	if prefix, nativeID, qualified := strings.Cut(modelID, "/"); qualified && nativeID != "" && strings.EqualFold(prefix, channel) {
 		model := findStaticModel(models, nativeID)
@@ -631,7 +629,7 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 			model = findStaticModel(models, lowerID)
 		}
 		if model != nil {
-			info := cloneModelInfo(model)
+			info := CloneModelInfo(model)
 			info.ID = channel + "/" + info.ID
 			return info
 		}
@@ -639,7 +637,7 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 	if channel == "claude" {
 		for _, familyID := range claudeFamilyModelIDs(modelID) {
 			if model := findStaticModel(models, familyID); model != nil {
-				return cloneModelInfo(model)
+				return CloneModelInfo(model)
 			}
 		}
 	}
@@ -813,7 +811,7 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 		additionalCatalog,
 	} {
 		if model := findStaticModel(models, modelID); model != nil {
-			return cloneModelInfo(model)
+			return CloneModelInfo(model)
 		}
 	}
 	if strings.HasPrefix(modelID, "claude-") {

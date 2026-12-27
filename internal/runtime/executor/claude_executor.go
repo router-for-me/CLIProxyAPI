@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -219,6 +220,40 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 		_ = doc.Delete(fmt.Sprintf("messages.%d", droppedMessages[k]))
 	}
 	return report, modified
+}
+
+// Anthropic rejects zero-length text blocks. Other Messages gateways own their
+// validation policy, and whitespace-only text is meaningful to callers.
+func stripEmptyAnthropicTextBlocksDoc(doc *ojson.Doc, baseURL string) {
+	if !isAnthropicUpstreamBase(baseURL) {
+		return
+	}
+	messages := doc.Get("messages")
+	if !messages.IsArray() || !strings.Contains(messages.Raw, `""`) {
+		return
+	}
+	// Delete in reverse order so the original message and block indices stay valid.
+	turns := messages.Array()
+	for i := len(turns) - 1; i >= 0; i-- {
+		content := turns[i].Get("content")
+		if !content.IsArray() || !strings.Contains(content.Raw, `""`) {
+			continue
+		}
+		parts := content.Array()
+		var empty []int
+		for j, part := range parts {
+			if part.Get("type").String() == "text" && part.Get("text").Raw == `""` {
+				empty = append(empty, j)
+			}
+		}
+		if len(empty) == len(parts) && len(empty) > 0 && turns[i].Get("role").String() == "assistant" {
+			_ = doc.Delete(fmt.Sprintf("messages.%d", i))
+			continue
+		}
+		for j := len(empty) - 1; j >= 0; j-- {
+			_ = doc.Delete(fmt.Sprintf("messages.%d.content.%d", i, empty[j]))
+		}
+	}
 }
 
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
@@ -590,18 +625,19 @@ func (e *ClaudeExecutor) SupportsNativeToolSearch(auth *cliproxyauth.Auth, upstr
 }
 
 func (e *ClaudeExecutor) supportsNativeToolSearch(toolSearch bool, auth *cliproxyauth.Auth, upstreamModel string) bool {
-	if !toolSearch || helps.ClaudeModelLacksToolSearch(upstreamModel) {
+	if !toolSearch {
 		return false
 	}
-	_, baseURL := claudeCreds(auth)
-	if baseURL = strings.TrimSpace(baseURL); baseURL == "" || isAnthropicUpstreamBase(baseURL) {
-		return true
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
 	}
-	if auth != nil && auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes["native_tool_search"]), "true") {
-		return true
+	var configured bool
+	if strings.TrimSpace(attrs["base_url"]) != "" {
+		entry := resolveClaudeKeyConfig(e.cfg, auth)
+		configured = entry != nil && entry.NativeToolSearch
 	}
-	entry := resolveClaudeKeyConfig(e.cfg, auth)
-	return entry != nil && entry.NativeToolSearch
+	return publication.ClaudeNativeToolSearchSupported(attrs, upstreamModel, configured)
 }
 
 // applyNativeToolSearchFallback removes Codex tool_search from a Responses

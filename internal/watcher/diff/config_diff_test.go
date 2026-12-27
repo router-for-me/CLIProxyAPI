@@ -48,6 +48,28 @@ func TestBuildConfigChangeDetailsClientCodexOptimizeMultiAgentV2(t *testing.T) {
 	}
 }
 
+func TestBuildConfigChangeDetailsClientCodexExtraUserAgents(t *testing.T) {
+	oldCfg, newCfg := &config.Config{}, &config.Config{}
+	newCfg.Client.Codex.ExtraUserAgents = []string{"orca_desktop", "T3 Code/"}
+	for _, tc := range []struct {
+		old, new *config.Config
+		want     string
+	}{
+		{oldCfg, newCfg, "client.codex.extra-user-agents: [] -> [orca_desktop T3 Code/]"},
+		{newCfg, oldCfg, "client.codex.extra-user-agents: [orca_desktop T3 Code/] -> []"},
+	} {
+		changes := BuildConfigChangeDetails(tc.old, tc.new)
+		if len(changes) != 1 || changes[0] != tc.want {
+			t.Fatalf("changes = %v, want [%s]", changes, tc.want)
+		}
+	}
+	sameNormalized := &config.Config{}
+	sameNormalized.Client.Codex.ExtraUserAgents = []string{" orca_desktop ", "", "ORCA_DESKTOP", "T3 Code/"}
+	if changes := BuildConfigChangeDetails(newCfg, sameNormalized); len(changes) != 0 {
+		t.Fatalf("equivalent normalized ExtraUserAgents produced changes: %v", changes)
+	}
+}
+
 func TestBuildConfigChangeDetailsClientCodexWebSearchResultCache(t *testing.T) {
 	oldCfg, newCfg := &config.Config{}, &config.Config{}
 	newCfg.Client.Codex.WebSearchResultCache = config.CodexWebSearchResultCacheConfig{

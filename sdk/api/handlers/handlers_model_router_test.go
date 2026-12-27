@@ -175,6 +175,23 @@ func (h *handlerDirectExecutorInterceptorHost) PluginExecutorRequestToFormat(plu
 	return sdktranslator.FormatCodex
 }
 
+func TestVideoForcedCodexProviderRejectsPluginRouter(t *testing.T) {
+	for _, kind := range []pluginapi.ModelRouteTargetKind{pluginapi.ModelRouteTargetExecutor, pluginapi.ModelRouteTargetSelf} {
+		host := &handlerDirectExecutorRouteHost{}
+		host.hasRouters = true
+		host.route = func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+			return pluginapi.ModelRouteResponse{Handled: true, TargetKind: kind, Target: "other-executor"}, true
+		}
+		handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+		handler.SetModelRouterHost(host)
+		protocol := sdktranslator.FormatOpenAIResponse.String()
+		_, failure := handler.ExecuteProtocolWithAuthManager(t.Context(), ProtocolExecutionRequest{EntryProtocol: protocol, ExitProtocol: protocol, ForcedProvider: "codex", Model: "gpt-6.3-astra", Body: []byte(`{"model":"gpt-6.3-astra"}`)})
+		if failure == nil || failure.StatusCode != http.StatusBadRequest || host.lastPluginID != "" {
+			t.Fatalf("route %s: failure=%v plugin=%q", kind, failure, host.lastPluginID)
+		}
+	}
+}
+
 func TestHandlerModelRouterRoutesBeforeRequestDetails(t *testing.T) {
 	originalModel := "handler-router-original-model"
 	targetPluginID := "websearch-plugin"

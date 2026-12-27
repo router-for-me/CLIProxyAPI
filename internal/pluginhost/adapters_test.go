@@ -19,6 +19,7 @@ import (
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -55,8 +56,8 @@ func TestPluginModelInfoToRegistryModelInfoClonesThinkingAndSlices(t *testing.T)
 		UserDefined: true,
 	}
 
-	got := pluginModelInfoToRegistryModelInfo(model)
-	if !got.SupportsDecisions || !registryModelInfoToPluginModelInfo(got).SupportsDecisions {
+	got := modelmetadata.FromPluginModel(model)
+	if !got.SupportsDecisions || !modelmetadata.ToPluginModel(got).SupportsDecisions {
 		t.Fatal("lost the plugin model's Decisions declaration")
 	}
 	if got.ID != model.ID || got.Object != model.Object || got.Created != model.Created || got.OwnedBy != model.OwnedBy || got.Type != model.Type ||

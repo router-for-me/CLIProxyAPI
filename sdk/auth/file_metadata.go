@@ -75,6 +75,29 @@ func OAuthFileProvider(metadata map[string]any) (provider string, pluginRequired
 	return provider, provider == "gemini-cli"
 }
 
+// OAuthFileIdentity resolves the native provider and display label after the
+// plugin parser has had a chance to claim the original file type.
+func OAuthFileIdentity(provider string, metadata map[string]any) (string, string) {
+	switch provider {
+	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+		if KimiCredentialDomain(provider, nil, metadata) == KimiAIDomain {
+			provider = "kimi-ai"
+		} else {
+			provider = "kimi"
+		}
+	}
+	label := provider
+	if provider == "copilot" {
+		if username, _ := metadata["username"].(string); username != "" {
+			label = username
+		}
+	}
+	if email, _ := metadata["email"].(string); email != "" {
+		label = email
+	}
+	return provider, label
+}
+
 func credentialPrefix(metadata map[string]any, plugin bool) string {
 	prefix := strings.Trim(grantString(metadata, "prefix"), "/")
 	if !plugin && strings.Contains(prefix, "/") {
@@ -416,6 +439,18 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 	if auth == nil || metadata == nil {
 		return
 	}
+	names := VertexOpenAPIModelNames(metadata)
+	if len(names) == 0 {
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["openapi_models"] = strings.Join(names, ",")
+}
+
+// VertexOpenAPIModelNames reads unique model names from current and legacy credential fields.
+func VertexOpenAPIModelNames(metadata map[string]any) []string {
 	var names []string
 	seen := make(map[string]struct{})
 	add := func(raw string) {
@@ -457,13 +492,7 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 			}
 		}
 	}
-	if len(names) == 0 {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["openapi_models"] = strings.Join(names, ",")
+	return names
 }
 
 // ExtractExcludedModelsFromMetadata reads per-account excluded models from the OAuth JSON metadata.

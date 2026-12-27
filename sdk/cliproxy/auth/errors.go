@@ -299,26 +299,29 @@ func (e *errorWithCause) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.base)
 }
 
-// unavailableReasonCounts tracks aggregate, account-agnostic blocking reasons
+// CredentialBlockingSummary tracks aggregate, account-agnostic blocking reasons
 // across all unavailable candidates when credential selection fails.
-type unavailableReasonCounts struct {
-	temporaryOverload int
-	quotaCooldown     int
-	unauthorized      int
-	other             int
+type CredentialBlockingSummary struct {
+	TemporaryOverload int `json:"temporary_overload,omitempty"`
+	QuotaCooldown     int `json:"quota_cooldown,omitempty"`
+	Unauthorized      int `json:"unauthorized,omitempty"`
+	Other             int `json:"other,omitempty"`
 }
 
-func (c *unavailableReasonCounts) add(other unavailableReasonCounts) {
+// Merge combines disjoint candidate sets without re-evaluating their credentials.
+func (c *CredentialBlockingSummary) Merge(other CredentialBlockingSummary) {
 	if c == nil {
 		return
 	}
-	c.temporaryOverload += other.temporaryOverload
-	c.quotaCooldown += other.quotaCooldown
-	c.unauthorized += other.unauthorized
-	c.other += other.other
+	c.TemporaryOverload += other.TemporaryOverload
+	c.QuotaCooldown += other.QuotaCooldown
+	c.Unauthorized += other.Unauthorized
+	c.Other += other.Other
 }
 
-func (c *unavailableReasonCounts) recordCandidate(ctx context.Context, candidate *Auth, model string, now time.Time, clientHeaders ...http.Header) {
+// RecordCandidate classifies one blocked credential using the server's model
+// and account state. Callers must filter out ineligible candidates first.
+func (c *CredentialBlockingSummary) RecordCandidate(ctx context.Context, candidate *Auth, model string, now time.Time, clientHeaders ...http.Header) {
 	if c == nil || candidate == nil {
 		return
 	}
@@ -329,50 +332,50 @@ func (c *unavailableReasonCounts) recordCandidate(ctx context.Context, candidate
 		return
 	}
 	if codexRefreshMissingAccessForRequest(ctx, candidate, clientHeaders...) {
-		c.other++
+		c.Other++
 		return
 	}
 	if hasUnauthorizedAuthFailure(candidate) {
-		c.unauthorized++
+		c.Unauthorized++
 		return
 	}
 	if exp, ok := candidate.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-		c.other++
+		c.Other++
 		return
 	}
 
 	if authForce := effectiveAuthForceUntil(candidate); authForce.After(now) && candidate.NextRetryAfter.After(now) {
 		if isActiveAuthForceQuotaCooldown(candidate, model, now) {
-			c.quotaCooldown++
+			c.QuotaCooldown++
 			return
 		}
 		if isTemporaryOverloadError(authBlockingError(candidate)) {
-			c.temporaryOverload++
+			c.TemporaryOverload++
 			return
 		}
-		c.other++
+		c.Other++
 		return
 	}
 
 	if candidate.Quota.Exceeded && candidate.Quota.Reason == "credential_quota" && candidate.Quota.NextRecoverAt.After(now) {
 		if candidate.NextRetryAfter.After(candidate.Quota.NextRecoverAt) && candidate.LastError != nil && !isQuotaCooldownLastError(candidate.LastError) {
 			if isTemporaryOverloadError(authBlockingError(candidate)) {
-				c.temporaryOverload++
+				c.TemporaryOverload++
 				return
 			}
-			c.other++
+			c.Other++
 			return
 		}
-		c.quotaCooldown++
+		c.QuotaCooldown++
 		return
 	}
 
 	if !candidate.credentialRetryAfter.IsZero() && candidate.credentialRetryAfter.After(now) {
 		if isTemporaryOverloadError(authBlockingError(candidate)) {
-			c.temporaryOverload++
+			c.TemporaryOverload++
 			return
 		}
-		c.other++
+		c.Other++
 		return
 	}
 
@@ -416,14 +419,14 @@ func (c *unavailableReasonCounts) recordCandidate(ctx context.Context, candidate
 				return
 			}
 			if isActiveModelStateQuotaCooldown(winningState, now) {
-				c.quotaCooldown++
+				c.QuotaCooldown++
 				return
 			}
 			if !winningNext.IsZero() && winningNext.After(now) && isTemporaryOverloadError(modelStateBlockingError(winningState, candidate)) {
-				c.temporaryOverload++
+				c.TemporaryOverload++
 				return
 			}
-			c.other++
+			c.Other++
 			return
 		}
 	}
@@ -437,35 +440,58 @@ func (c *unavailableReasonCounts) recordCandidate(ctx context.Context, candidate
 		return
 	}
 	if isActiveAuthQuotaCooldown(candidate, quotaExceeded, now) {
-		c.quotaCooldown++
+		c.QuotaCooldown++
 		return
 	}
 	if !authNext.IsZero() && authNext.After(now) && isTemporaryOverloadError(authBlockingError(candidate)) {
-		c.temporaryOverload++
+		c.TemporaryOverload++
 		return
 	}
-	c.other++
+	c.Other++
 }
 
-func (c unavailableReasonCounts) summary() string {
-	parts := make([]string, 0, 4)
-	if c.temporaryOverload > 0 {
-		parts = append(parts, fmt.Sprintf("temporary overload (%d)", c.temporaryOverload))
-	}
-	if c.quotaCooldown > 0 {
-		parts = append(parts, fmt.Sprintf("quota cooldown (%d)", c.quotaCooldown))
-	}
-	if c.unauthorized > 0 {
-		parts = append(parts, fmt.Sprintf("unauthorized (%d)", c.unauthorized))
-	}
-	if c.other > 0 {
-		parts = append(parts, fmt.Sprintf("other (%d)", c.other))
-	}
-	// Only emit an aggregate breakdown when multiple distinct blocking reasons coexist.
-	if len(parts) < 2 {
+// BlockingSummary returns an account-independent diagnostic only for mixed causes.
+func (c CredentialBlockingSummary) BlockingSummary() string {
+	if c.MixedReasons() == nil {
 		return ""
 	}
+	parts := make([]string, 0, 4)
+	if c.TemporaryOverload > 0 {
+		parts = append(parts, fmt.Sprintf("temporary overload (%d)", c.TemporaryOverload))
+	}
+	if c.QuotaCooldown > 0 {
+		parts = append(parts, fmt.Sprintf("quota cooldown (%d)", c.QuotaCooldown))
+	}
+	if c.Unauthorized > 0 {
+		parts = append(parts, fmt.Sprintf("unauthorized (%d)", c.Unauthorized))
+	}
+	if c.Other > 0 {
+		parts = append(parts, fmt.Sprintf("other (%d)", c.Other))
+	}
 	return strings.Join(parts, ", ")
+}
+
+// MixedReasons supplies a structured, optional transport field. Single-cause
+// failures retain the legacy wire representation.
+func (c CredentialBlockingSummary) MixedReasons() *CredentialBlockingSummary {
+	found := false
+	for _, count := range [...]int{c.TemporaryOverload, c.QuotaCooldown, c.Unauthorized, c.Other} {
+		if count > 0 {
+			if found {
+				return &c
+			}
+			found = true
+		}
+	}
+	return nil
+}
+
+// Describe appends a mixed-pool diagnostic without changing a host's error code.
+func (c CredentialBlockingSummary) Describe(message string) string {
+	if summary := c.BlockingSummary(); summary != "" && !strings.Contains(message, summary) {
+		return message + " (blocked: " + summary + ")"
+	}
+	return message
 }
 
 func isActiveAuthForceQuotaCooldown(candidate *Auth, model string, now time.Time) bool {
@@ -629,8 +655,8 @@ func newAuthUnavailableErrorWithCauseAndSummary(next, now time.Time, cause error
 	return err
 }
 
-// AuthUnavailableBlockingSummary returns the aggregate blocking reason summary
-// attached to an auth_unavailable error when multiple blocking causes coexist.
+// AuthUnavailableBlockingSummary returns the mixed blocking reasons attached
+// to a local or Home credential selection error.
 func AuthUnavailableBlockingSummary(err error) string {
 	if err == nil {
 		return ""
@@ -638,6 +664,10 @@ func AuthUnavailableBlockingSummary(err error) string {
 	var unavailable *authUnavailableError
 	if errors.As(err, &unavailable) && unavailable != nil {
 		return strings.TrimSpace(unavailable.blockingSummary)
+	}
+	var summarized interface{ BlockingSummary() string }
+	if errors.As(err, &summarized) {
+		return summarized.BlockingSummary()
 	}
 	return ""
 }

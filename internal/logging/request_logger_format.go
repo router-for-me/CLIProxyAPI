@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,29 +41,58 @@ func (l *FileRequestLogger) writeNonStreamingLog(
 	requestTimestamp time.Time,
 	apiResponseTimestamp time.Time,
 ) error {
-	apiResponseErrors, diagnostics := splitResponseDiagnostics(apiResponseErrors)
+	return l.writeNonStreamingLogInput(w, NonStreamingLogInput{
+		URL:                        url,
+		Method:                     method,
+		RequestHeaders:             requestHeaders,
+		RequestBody:                requestBody,
+		StatusCode:                 statusCode,
+		ResponseHeaders:            responseHeaders,
+		WebsocketTimeline:          websocketTimeline,
+		WebsocketTimelineSource:    websocketTimelineSource,
+		APIRequest:                 apiRequest,
+		APIRequestSource:           apiRequestSource,
+		APIResponse:                apiResponse,
+		APIResponseSource:          apiResponseSource,
+		APIWebsocketTimeline:       apiWebsocketTimeline,
+		APIWebsocketTimelineSource: apiWebsocketTimelineSource,
+		APIResponseErrors:          apiResponseErrors,
+		RequestTimestamp:           requestTimestamp,
+		APIResponseTimestamp:       apiResponseTimestamp,
+	}, requestBodyPath, response, decompressErr)
+}
+
+func (l *FileRequestLogger) writeNonStreamingLogInput(
+	w io.Writer,
+	input NonStreamingLogInput,
+	requestBodyPath string,
+	response []byte,
+	decompressErr error,
+) error {
+	apiResponseErrors, diagnostics := splitResponseDiagnostics(input.APIResponseErrors)
+	requestTimestamp := input.RequestTimestamp
 	if requestTimestamp.IsZero() {
 		requestTimestamp = time.Now()
 	}
-	isWebsocketTranscript := hasSectionPayload(websocketTimeline) || hasFileBodySourcePayload(websocketTimelineSource)
-	downstreamTransport := inferDownstreamTransport(requestHeaders, websocketTimeline, websocketTimelineSource)
-	upstreamTransport := inferUpstreamTransport(apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors)
-	if errWrite := writeRequestInfoWithBody(w, url, method, requestHeaders, requestBody, requestBodyPath, requestTimestamp, downstreamTransport, upstreamTransport, !isWebsocketTranscript); errWrite != nil {
+	isWebsocketTranscript := hasSectionPayload(input.WebsocketTimeline) || hasFileBodySourcePayload(input.WebsocketTimelineSource)
+	downstreamTransport := inferDownstreamTransport(input.RequestHeaders, input.WebsocketTimeline, input.WebsocketTimelineSource)
+	upstreamTransport := inferUpstreamTransportWithWriter(input.APIRequestWriter != nil, input.APIRequest, input.APIRequestSource, input.APIResponse, input.APIResponseSource, input.APIWebsocketTimeline, input.APIWebsocketTimelineSource, apiResponseErrors)
+	if errWrite := writeRequestInfoWithBodyWriter(w, input.URL, input.Method, input.RequestHeaders, input.RequestBody, requestBodyPath, input.RequestBodyWriter, requestTimestamp, downstreamTransport, upstreamTransport, !isWebsocketTranscript); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writeAPISectionWithSource(w, "=== WEBSOCKET TIMELINE ===\n", "=== WEBSOCKET TIMELINE", websocketTimeline, websocketTimelineSource, time.Time{}); errWrite != nil {
+	if errWrite := writeAPISectionWithSource(w, "=== WEBSOCKET TIMELINE ===\n", "=== WEBSOCKET TIMELINE", input.WebsocketTimeline, input.WebsocketTimelineSource, time.Time{}); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writeAPISectionWithSource(w, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", apiWebsocketTimeline, apiWebsocketTimelineSource, time.Time{}); errWrite != nil {
+	if errWrite := writeAPISectionWithSource(w, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", input.APIWebsocketTimeline, input.APIWebsocketTimelineSource, time.Time{}); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writePreformattedAPISectionWithSource(w, "=== API REQUEST ===\n", "=== API REQUEST", apiRequest, apiRequestSource, time.Time{}); errWrite != nil {
+	if errWrite := writePreformattedAPISectionWithWriter(w, "=== API REQUEST ===\n", "=== API REQUEST", input.APIRequest, input.APIRequestWriter, input.APIRequestSource, time.Time{}); errWrite != nil {
 		return errWrite
 	}
 	if errWrite := writeAPIErrorResponses(w, apiResponseErrors); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writePreformattedAPISectionWithSource(w, "=== API RESPONSE ===\n", "=== API RESPONSE", apiResponse, apiResponseSource, apiResponseTimestamp); errWrite != nil {
+	if errWrite := writePreformattedAPISectionWithSource(w, "=== API RESPONSE ===\n", "=== API RESPONSE", input.APIResponse, input.APIResponseSource, input.APIResponseTimestamp); errWrite != nil {
 		return errWrite
 	}
 	if isWebsocketTranscript {
@@ -72,7 +102,7 @@ func (l *FileRequestLogger) writeNonStreamingLog(
 		}
 		return writeResponseSection(w, 0, false, nil, nil, nil, true, diagnostics)
 	}
-	return writeResponseSection(w, statusCode, true, responseHeaders, bytes.NewReader(response), decompressErr, true, diagnostics)
+	return writeResponseSection(w, input.StatusCode, true, input.ResponseHeaders, bytes.NewReader(response), decompressErr, true, diagnostics)
 }
 
 func writeRequestInfoWithBody(
@@ -81,6 +111,21 @@ func writeRequestInfoWithBody(
 	headers map[string][]string,
 	body []byte,
 	bodyPath string,
+	timestamp time.Time,
+	downstreamTransport string,
+	upstreamTransport string,
+	includeBody bool,
+) error {
+	return writeRequestInfoWithBodyWriter(w, url, method, headers, body, bodyPath, nil, timestamp, downstreamTransport, upstreamTransport, includeBody)
+}
+
+func writeRequestInfoWithBodyWriter(
+	w io.Writer,
+	url, method string,
+	headers map[string][]string,
+	body []byte,
+	bodyPath string,
+	bodyWriter io.WriterTo,
 	timestamp time.Time,
 	downstreamTransport string,
 	upstreamTransport string,
@@ -118,8 +163,8 @@ func writeRequestInfoWithBody(
 	if _, errWrite := io.WriteString(w, "=== HEADERS ===\n"); errWrite != nil {
 		return errWrite
 	}
-	for key, values := range headers {
-		for _, value := range values {
+	for _, key := range sortedHeaderKeys(headers) {
+		for _, value := range headers[key] {
 			masked := util.MaskSensitiveHeaderValue(key, value)
 			if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, masked)); errWrite != nil {
 				return errWrite
@@ -139,7 +184,16 @@ func writeRequestInfoWithBody(
 	}
 
 	bodyTrailingNewlines := 1
-	if bodyPath != "" {
+	if bodyWriter != nil {
+		tracker := &trailingNewlineTrackingWriter{writer: w}
+		written, errCopy := bodyWriter.WriteTo(tracker)
+		if errCopy != nil {
+			return errCopy
+		}
+		if written > 0 {
+			bodyTrailingNewlines = tracker.trailingNewlines
+		}
+	} else if bodyPath != "" {
 		bodyFile, errOpen := os.Open(bodyPath)
 		if errOpen != nil {
 			return errOpen
@@ -147,7 +201,9 @@ func writeRequestInfoWithBody(
 		tracker := &trailingNewlineTrackingWriter{writer: w}
 		written, errCopy := io.Copy(tracker, bodyFile)
 		if errCopy != nil {
-			_ = bodyFile.Close()
+			if errClose := bodyFile.Close(); errClose != nil {
+				log.WithError(errClose).Warn("failed to close request body temp file")
+			}
 			return errCopy
 		}
 		if written > 0 {
@@ -230,8 +286,12 @@ func inferDownstreamTransport(headers map[string][]string, websocketTimeline []b
 	return "http"
 }
 
-func inferUpstreamTransport(apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, _ []*interfaces.ErrorMessage) string {
-	hasHTTP := hasSectionPayload(apiRequest) || hasFileBodySourcePayload(apiRequestSource) || hasSectionPayload(apiResponse) || hasFileBodySourcePayload(apiResponseSource)
+func inferUpstreamTransport(apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage) string {
+	return inferUpstreamTransportWithWriter(false, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors)
+}
+
+func inferUpstreamTransportWithWriter(hasAPIRequestWriter bool, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, _ []*interfaces.ErrorMessage) string {
+	hasHTTP := hasAPIRequestWriter || hasSectionPayload(apiRequest) || hasFileBodySourcePayload(apiRequestSource) || hasSectionPayload(apiResponse) || hasFileBodySourcePayload(apiResponseSource)
 	hasWS := hasSectionPayload(apiWebsocketTimeline) || hasFileBodySourcePayload(apiWebsocketTimelineSource)
 	switch {
 	case hasHTTP && hasWS:
@@ -322,21 +382,166 @@ func writeAPISectionWithSource(w io.Writer, sectionHeader string, sectionPrefix 
 }
 
 func writePreformattedAPISectionWithSource(w io.Writer, sectionHeader string, sectionPrefix string, payload []byte, source *FileBodySource, timestamp time.Time) error {
-	if !hasFileBodySourcePayload(source) {
-		return writeAPISection(w, sectionHeader, sectionPrefix, payload, timestamp)
-	}
+	return writePreformattedAPISectionWithWriter(w, sectionHeader, sectionPrefix, payload, nil, source, timestamp)
+}
+
+func writePreformattedAPISectionWithWriter(w io.Writer, sectionHeader string, sectionPrefix string, payload []byte, writer io.WriterTo, source *FileBodySource, timestamp time.Time) error {
 	if len(payload) > 0 {
 		if errWrite := writeAPISection(w, sectionHeader, sectionPrefix, payload, timestamp); errWrite != nil {
 			return errWrite
 		}
 	}
-	tracker := &trailingNewlineTrackingWriter{writer: w}
-	if _, errWrite := source.WriteTo(tracker); errWrite != nil {
+	if writer != nil {
+		sw := newSectionPrefixWriter(w, sectionHeader, sectionPrefix, timestamp)
+		if _, errWrite := writer.WriteTo(sw); errWrite != nil {
+			return errWrite
+		}
+		if errFlush := sw.Flush(); errFlush != nil {
+			return errFlush
+		}
+		if sw.written {
+			if errWrite := writeSectionSpacing(w, sw.trailingNewlines); errWrite != nil {
+				return errWrite
+			}
+		}
+	}
+	if hasFileBodySourcePayload(source) {
+		tracker := &trailingNewlineTrackingWriter{writer: w}
+		if _, errWrite := source.WriteTo(tracker); errWrite != nil {
+			return errWrite
+		}
+		if errWrite := writeSectionSpacing(w, tracker.trailingNewlines); errWrite != nil {
+			return errWrite
+		}
+	}
+	return nil
+}
+
+type sectionPrefixWriter struct {
+	writer           io.Writer
+	sectionHeader    string
+	sectionPrefix    []byte
+	timestamp        time.Time
+	headerDecided    bool
+	prefixStorage    [32]byte
+	prefixBuf        []byte
+	written          bool
+	trailingNewlines int
+}
+
+func newSectionPrefixWriter(w io.Writer, sectionHeader string, sectionPrefix string, timestamp time.Time) *sectionPrefixWriter {
+	sw := &sectionPrefixWriter{
+		writer:        w,
+		sectionHeader: sectionHeader,
+		sectionPrefix: []byte(sectionPrefix),
+		timestamp:     timestamp,
+	}
+	if len(sw.sectionPrefix) <= len(sw.prefixStorage) {
+		sw.prefixBuf = sw.prefixStorage[:0]
+	} else {
+		sw.prefixBuf = make([]byte, 0, len(sw.sectionPrefix))
+	}
+	return sw
+}
+
+func (s *sectionPrefixWriter) writeHeader() error {
+	if _, errWrite := io.WriteString(s.writer, s.sectionHeader); errWrite != nil {
 		return errWrite
 	}
-	if errWrite := writeSectionSpacing(w, tracker.trailingNewlines); errWrite != nil {
-		return errWrite
+	if !s.timestamp.IsZero() {
+		if _, errWrite := io.WriteString(s.writer, fmt.Sprintf("Timestamp: %s\n", s.timestamp.Format(time.RFC3339Nano))); errWrite != nil {
+			return errWrite
+		}
 	}
+	return nil
+}
+
+func (s *sectionPrefixWriter) writePayload(payload []byte) (int, error) {
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	written, errWrite := s.writer.Write(payload)
+	if written > 0 {
+		s.written = true
+		writtenPayload := payload[:written]
+		trailing := countTrailingNewlinesBytes(writtenPayload)
+		if trailing == len(writtenPayload) {
+			s.trailingNewlines += trailing
+		} else {
+			s.trailingNewlines = trailing
+		}
+	}
+	return written, errWrite
+}
+
+func (s *sectionPrefixWriter) Write(payload []byte) (int, error) {
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	if s.headerDecided {
+		return s.writePayload(payload)
+	}
+	if len(s.sectionPrefix) == 0 {
+		s.headerDecided = true
+		return s.writePayload(payload)
+	}
+	if len(s.prefixBuf) == 0 && len(payload) >= len(s.sectionPrefix) {
+		if !bytes.HasPrefix(payload, s.sectionPrefix) {
+			if errHeader := s.writeHeader(); errHeader != nil {
+				return 0, errHeader
+			}
+		}
+		s.headerDecided = true
+		return s.writePayload(payload)
+	}
+
+	need := len(s.sectionPrefix) - len(s.prefixBuf)
+	take := len(payload)
+	if take > need {
+		take = need
+	}
+	s.prefixBuf = append(s.prefixBuf, payload[:take]...)
+	if len(s.prefixBuf) < len(s.sectionPrefix) && bytes.HasPrefix(s.sectionPrefix, s.prefixBuf) {
+		return take, nil
+	}
+
+	if !bytes.Equal(s.prefixBuf, s.sectionPrefix) {
+		if errHeader := s.writeHeader(); errHeader != nil {
+			return 0, errHeader
+		}
+	}
+	s.headerDecided = true
+	nPrefix, errPrefix := s.writePayload(s.prefixBuf)
+	if errPrefix != nil {
+		return 0, errPrefix
+	}
+	if nPrefix < len(s.prefixBuf) {
+		return 0, io.ErrShortWrite
+	}
+	s.prefixBuf = s.prefixBuf[:0]
+	if take < len(payload) {
+		nRest, errRest := s.writePayload(payload[take:])
+		return take + nRest, errRest
+	}
+	return take, nil
+}
+
+func (s *sectionPrefixWriter) Flush() error {
+	if s.headerDecided || len(s.prefixBuf) == 0 {
+		return nil
+	}
+	if errHeader := s.writeHeader(); errHeader != nil {
+		return errHeader
+	}
+	s.headerDecided = true
+	nPrefix, errPrefix := s.writePayload(s.prefixBuf)
+	if errPrefix != nil {
+		return errPrefix
+	}
+	if nPrefix < len(s.prefixBuf) {
+		return io.ErrShortWrite
+	}
+	s.prefixBuf = s.prefixBuf[:0]
 	return nil
 }
 
@@ -412,8 +617,8 @@ func writeResponseSection(w io.Writer, statusCode int, statusWritten bool, respo
 				return errWrite
 			}
 		}
-		for key, values := range responseHeaders {
-			for _, value := range values {
+		for _, key := range sortedHeaderKeys(responseHeaders) {
+			for _, value := range responseHeaders[key] {
 				if _, errWrite := io.WriteString(w, fmt.Sprintf("%s: %s\n", key, value)); errWrite != nil {
 					return errWrite
 				}
@@ -552,8 +757,8 @@ func (l *FileRequestLogger) formatLogContent(url, method string, headers map[str
 	if len(responseHeaders) == 0 {
 		content.WriteString("<none>\n")
 	}
-	for key, values := range responseHeaders {
-		for _, value := range values {
+	for _, key := range sortedHeaderKeys(responseHeaders) {
+		for _, value := range responseHeaders[key] {
 			content.WriteString(fmt.Sprintf("%s: %s\n", key, value))
 		}
 	}
@@ -723,8 +928,8 @@ func (l *FileRequestLogger) formatRequestInfo(url, method string, headers map[st
 	content.WriteString("\n")
 
 	content.WriteString("=== HEADERS ===\n")
-	for key, values := range headers {
-		for _, value := range values {
+	for _, key := range sortedHeaderKeys(headers) {
+		for _, value := range headers[key] {
 			masked := util.MaskSensitiveHeaderValue(key, value)
 			content.WriteString(fmt.Sprintf("%s: %s\n", key, masked))
 		}
@@ -740,4 +945,16 @@ func (l *FileRequestLogger) formatRequestInfo(url, method string, headers map[st
 	content.WriteString("\n\n")
 
 	return content.String()
+}
+
+func sortedHeaderKeys(headers map[string][]string) []string {
+	if len(headers) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }

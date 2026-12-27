@@ -2,6 +2,7 @@ package registry
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,36 +10,29 @@ import (
 )
 
 func TestCodexConfigurationUpdateCapability(t *testing.T) {
-	// Counterexample: present in every tier without support_configuration_update.
-	const incapableModelID = "gpt-5.6-luna"
 	for _, tier := range []struct {
 		name    string
 		models  func() []*ModelInfo
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
-			byID := make(map[string]*ModelInfo)
-			for _, info := range tier.models() {
-				if info != nil {
-					byID[info.ID] = info
-				}
-			}
-			for _, id := range append([]string{incapableModelID}, tier.capable...) {
-				info := byID[id]
+			models := tier.models()
+			for _, id := range append([]string{"gpt-5.6-luna", "gpt-6-chat-thinking"}, tier.capable...) {
+				info := findStaticModel(models, id)
 				if info == nil {
 					t.Errorf("%s is missing", id)
 					continue
 				}
-				want := id != incapableModelID
+				want := slices.Contains(tier.capable, id)
 				if info.SupportConfigurationUpdate != want {
 					t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
 				}
-				if cloned := cloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
+				if cloned := CloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
 					t.Errorf("%s clone configuration_update = %v, want %v", id, cloned.SupportConfigurationUpdate, want)
 				}
 				raw, errMarshal := json.Marshal(info)
@@ -48,26 +42,6 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				if strings.Contains(string(raw), "support_configuration_update") || strings.Contains(string(raw), "SupportConfigurationUpdate") {
 					t.Errorf("%s exposed configuration_update capability: %s", id, raw)
 				}
-			}
-		})
-	}
-
-	for _, tt := range []struct {
-		name string
-		raw  string
-		want bool
-	}{
-		{name: "true", raw: `{"id":"test","support_configuration_update":true}`, want: true},
-		{name: "false", raw: `{"id":"test","support_configuration_update":false}`},
-		{name: "absent", raw: `{"id":"test"}`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			info := ModelInfo{SupportConfigurationUpdate: true}
-			if errUnmarshal := json.Unmarshal([]byte(tt.raw), &info); errUnmarshal != nil {
-				t.Fatal(errUnmarshal)
-			}
-			if info.SupportConfigurationUpdate != tt.want {
-				t.Errorf("capability = %v, want %v", info.SupportConfigurationUpdate, tt.want)
 			}
 		})
 	}
@@ -351,23 +325,23 @@ func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
 		{ID: "gemini-custom-xhigh", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &enabled}},
 		{ID: "gemini-custom-low", NativeCapabilities: &NativeCapabilities{WebSearch: &disabled}},
 	}
-	if antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(customCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false on target variant should veto group inheritance")
 	}
-	if !antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-high") {
+	if !AntigravityThinkingVariantSupportsWebSearchIn(customCatalog, "gemini-custom", "gemini-custom-high") {
 		t.Fatal("sibling variant without explicit veto should inherit group web search")
 	}
 	reversedCatalog := []*ModelInfo{customCatalog[1], customCatalog[0]}
-	if antigravityStaticThinkingVariantSupportsWebSearch(reversedCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(reversedCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false veto must be order-independent")
 	}
 	customLevelCatalog := []*ModelInfo{
 		{ID: "gemini-custom-ultra-turbo", SupportsWebSearch: true},
 	}
-	if antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("non-canonical suffix without matching memberLevels should not match group")
 	}
-	if !antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
+	if !AntigravityThinkingVariantSupportsWebSearchIn(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
 		t.Fatal("declared custom memberLevel should allow group inheritance")
 	}
 
@@ -407,7 +381,7 @@ func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
 			t.Fatalf("AntigravityStaticModelOrVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
 		}
 	}
-	if antigravityStaticModelOrVariantSupportsWebSearch(customCatalog, "gemini-custom-low") {
+	if AntigravityModelOrVariantSupportsWebSearchIn(customCatalog, "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false should stay false in AntigravityStaticModelOrVariantSupportsWebSearch")
 	}
 }

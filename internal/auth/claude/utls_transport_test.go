@@ -3,12 +3,15 @@ package claude
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,17 +53,19 @@ func TestUtlsRoundTripperBoundsTLSHandshake(t *testing.T) {
 	}
 }
 
-// TestClaudeOAuthTLSClientHelloSpecMatchesNative334Capture pins the OAuth
-// control-plane ClientHello of the native Claude Code 2.1.334 build (Bun 1.4.6)
-// sent to api.anthropic.com.
-func TestClaudeOAuthTLSClientHelloSpecMatchesNative334Capture(t *testing.T) {
+// TestClaudeOAuthTLSClientHelloSpecMatchesNative351Capture pins the OAuth
+// control-plane ClientHello of the native Claude Code 2.1.351 build (Bun 1.5.0)
+// sent to api.anthropic.com, including the leading ML-DSA-65/87/44 signature
+// algorithms (0x0905/0x0906/0x0904).
+func TestClaudeOAuthTLSClientHelloSpecMatchesNative351Capture(t *testing.T) {
 	t.Parallel()
 
 	const wantJA3 = "771,4865-4866-4867-49199-49195-49200-49196-49191-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,4588-29-23-24,0"
 	const wantJA3MD5 = "5355e3851d76d069ab8a98fdb51cf1b4"
+	const wantJA4 = "t13d181000_5d04281c6031_be631e386201"
 	wantCipherSuites := []uint16{4865, 4866, 4867, 49199, 49195, 49200, 49196, 49191, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53}
 	wantExtensions := []uint16{0, 23, 65281, 10, 11, 35, 13, 51, 45, 43}
-	wantSignatureAlgorithms := []tls.SignatureScheme{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 2055, 1539, 513}
+	wantSignatureAlgorithms := []tls.SignatureScheme{2309, 2310, 2308, 1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 2055, 1539, 513}
 	wantKeyShareGroups := []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
 
 	spec := claudeOAuthTLSClientHelloSpec()
@@ -91,23 +96,37 @@ func TestClaudeOAuthTLSClientHelloSpecMatchesNative334Capture(t *testing.T) {
 	}
 
 	record := captureClaudeOAuthClientHello(t)
-	if got := len(record) - 9; got != 1473 {
-		t.Fatalf("ClientHello length = %d, want 1473", got)
+	if got := len(record) - 9; got != 1479 {
+		t.Fatalf("ClientHello length = %d, want 1479", got)
 	}
 	wire, errFingerprint := (&tls.Fingerprinter{}).FingerprintClientHello(record)
 	if errFingerprint != nil {
 		t.Fatal(errFingerprint)
 	}
+	var wireSigAlgs []tls.SignatureScheme
 	var keyShareGroups []tls.CurveID
 	for _, extension := range wire.Extensions {
-		if keyShares, ok := extension.(*tls.KeyShareExtension); ok {
-			for _, keyShare := range keyShares.KeyShares {
+		switch ext := extension.(type) {
+		case *tls.SignatureAlgorithmsExtension:
+			wireSigAlgs = append(wireSigAlgs, ext.SupportedSignatureAlgorithms...)
+		case *tls.KeyShareExtension:
+			for _, keyShare := range ext.KeyShares {
 				keyShareGroups = append(keyShareGroups, keyShare.Group)
 			}
 		}
 	}
+	if !reflect.DeepEqual(wireSigAlgs, wantSignatureAlgorithms) {
+		t.Fatalf("signature algorithms on the wire = %v, want %v", wireSigAlgs, wantSignatureAlgorithms)
+	}
 	if !reflect.DeepEqual(keyShareGroups, wantKeyShareGroups) {
 		t.Fatalf("key share groups on the wire = %v, want %v", keyShareGroups, wantKeyShareGroups)
+	}
+	wireExtTypes := claudeOAuthExtensionTypes(t, wire.Extensions)
+	if !reflect.DeepEqual(wireExtTypes, wantExtensions) {
+		t.Fatalf("extension types on the wire = %v, want %v", wireExtTypes, wantExtensions)
+	}
+	if gotJA4 := computeClaudeOAuthJA4(wire.CipherSuites, wireExtTypes, wireSigAlgs); gotJA4 != wantJA4 {
+		t.Fatalf("JA4 = %q, want %q", gotJA4, wantJA4)
 	}
 }
 
@@ -265,6 +284,40 @@ func joinClaudeOAuthUint8(values []uint8) string {
 		parts[index] = strconv.Itoa(int(value))
 	}
 	return strings.Join(parts, "-")
+}
+
+func computeClaudeOAuthJA4(ciphers, extensions []uint16, sigAlgs []tls.SignatureScheme) string {
+	sortedCiphers := slices.Clone(ciphers)
+	slices.Sort(sortedCiphers)
+	cipherHex := make([]string, len(sortedCiphers))
+	for i, cipher := range sortedCiphers {
+		cipherHex[i] = fmt.Sprintf("%04x", cipher)
+	}
+	ja4B := sha256.Sum256([]byte(strings.Join(cipherHex, ",")))
+
+	sortedExts := make([]uint16, 0, len(extensions))
+	for _, ext := range extensions {
+		if ext == 0 || ext == 16 {
+			continue
+		}
+		sortedExts = append(sortedExts, ext)
+	}
+	slices.Sort(sortedExts)
+	extHex := make([]string, len(sortedExts))
+	for i, ext := range sortedExts {
+		extHex[i] = fmt.Sprintf("%04x", ext)
+	}
+	sigHex := make([]string, len(sigAlgs))
+	for i, sig := range sigAlgs {
+		sigHex[i] = fmt.Sprintf("%04x", uint16(sig))
+	}
+	ja4C := sha256.Sum256([]byte(strings.Join(extHex, ",") + "_" + strings.Join(sigHex, ",")))
+
+	return fmt.Sprintf("t13d%02d%02d00_%s_%s",
+		len(ciphers), len(extensions),
+		hex.EncodeToString(ja4B[:])[:12],
+		hex.EncodeToString(ja4C[:])[:12],
+	)
 }
 
 func captureClaudeOAuthClientHello(t *testing.T) []byte {

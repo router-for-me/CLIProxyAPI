@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ const streamBridgeBufferSize = 16
 var errStreamBridgeClosed = errors.New("stream is not open")
 
 type streamBridgeStream struct {
+	gate          *streamGate
 	pluginID      string
 	ownerInstance *hostCallbackInstance
 	collector     *helps.PluginUsageMeasurementCollector
@@ -177,6 +179,10 @@ func (s *streamBridgeStream) run() {
 				request.done <- err
 				continue
 			}
+			if s.ownerInstance != nil && s.ownerInstance.closed.Load() {
+				request.done <- errStreamBridgeClosed
+				continue
+			}
 			chunk := request.chunk
 			if s.collector != nil && len(chunk.UsageMeasurements) > 0 {
 				// Record emitted measurements in stream order before acknowledging emit,
@@ -188,6 +194,10 @@ func (s *streamBridgeStream) run() {
 				chunk.UsageMeasurements = nil
 			}
 			if chunk.Err != nil || len(chunk.Payload) > 0 || len(chunk.UsageMeasurements) > 0 {
+				// The native caller waits for the acknowledgement. Borrow until the queue accepts this frame.
+				if s.gate != nil {
+					chunk.Payload = bytes.Clone(chunk.Payload)
+				}
 				queue = append(queue, chunk)
 			}
 			request.done <- nil
@@ -209,6 +219,9 @@ func (s *streamBridgeStream) abortStream() {
 		return
 	}
 	s.abortOnce.Do(func() {
+		if s.gate != nil {
+			s.gate.Abort()
+		}
 		s.markClosed()
 		close(s.abort)
 	})
@@ -275,6 +288,9 @@ func (b *streamBridge) open(ctx context.Context) (string, <-chan pluginapi.Execu
 }
 
 func (b *streamBridge) openWithMeasurements(ctx context.Context, pluginID string, ownerInstance *hostCallbackInstance, collector *helps.PluginUsageMeasurementCollector) (string, <-chan pluginapi.ExecutorStreamChunk, func()) {
+	return b.openGated(ctx, pluginID, ownerInstance, collector, nil)
+}
+func (b *streamBridge) openGated(ctx context.Context, pluginID string, ownerInstance *hostCallbackInstance, collector *helps.PluginUsageMeasurementCollector, gate *streamGate) (string, <-chan pluginapi.ExecutorStreamChunk, func()) {
 	if b == nil {
 		chunks := make(chan pluginapi.ExecutorStreamChunk)
 		close(chunks)
@@ -282,8 +298,16 @@ func (b *streamBridge) openWithMeasurements(ctx context.Context, pluginID string
 	}
 	id := strconv.FormatUint(b.next.Add(1), 10)
 	stream := newStreamBridgeStream(pluginID, ownerInstance, collector)
+	stream.gate = gate
+	if gate != nil {
+		gate.owner = ownerInstance
+	}
 	b.mu.Lock()
-	b.streams[id] = stream
+	if ownerInstance != nil && ownerInstance.closed.Load() {
+		stream.abortStream()
+	} else {
+		b.streams[id] = stream
+	}
 	b.mu.Unlock()
 	cleanup := func() {
 		b.mu.Lock()
@@ -296,8 +320,11 @@ func (b *streamBridge) openWithMeasurements(ctx context.Context, pluginID string
 	if ctx != nil && ctx.Done() != nil {
 		// Abort streams canceled before ExecuteStream can install cleanupWhenStreamDone.
 		go func() {
-			<-ctx.Done()
-			cleanup()
+			select {
+			case <-ctx.Done():
+				cleanup()
+			case <-stream.finished:
+			}
 		}()
 	}
 	return id, stream.chunks, cleanup

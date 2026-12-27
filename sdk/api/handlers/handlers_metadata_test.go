@@ -77,6 +77,42 @@ func TestRequestExecutionMetadataIncludesExecutionSessionWithoutIdempotencyKey(t
 	}
 }
 
+func TestRequestCallerScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	if got := RequestCallerScope(nil); got != "" {
+		t.Fatalf("RequestCallerScope(nil) = %q, want empty", got)
+	}
+
+	missingCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	if got := RequestCallerScope(missingCtx); got != "" {
+		t.Fatalf("RequestCallerScope(missing) = %q, want empty", got)
+	}
+
+	nilValCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	nilValCtx.Set("userApiKey", nil)
+	if got := RequestCallerScope(nilValCtx); got != "" {
+		t.Fatalf("RequestCallerScope(nil value) = %q, want empty", got)
+	}
+
+	blankCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	blankCtx.Set("userApiKey", "   ")
+	if got := RequestCallerScope(blankCtx); got != "" {
+		t.Fatalf("RequestCallerScope(blank) = %q, want empty", got)
+	}
+
+	authCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	authCtx.Set("userApiKey", "downstream-secret")
+	if got, want := RequestCallerScope(authCtx), coresession.CallerScope("downstream-secret"); got != want {
+		t.Fatalf("RequestCallerScope(string) = %q, want %q", got, want)
+	}
+
+	nonStringCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	nonStringCtx.Set("userApiKey", 12345)
+	if got, want := RequestCallerScope(nonStringCtx), coresession.CallerScope("12345"); got != want {
+		t.Fatalf("RequestCallerScope(int) = %q, want %q", got, want)
+	}
+}
+
 func TestRequestExecutionMetadataIncludesHashedCallerScope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())

@@ -576,23 +576,41 @@ func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claud
 }
 
 func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.ErrorMessage, retryAfter string) claudeErrorResponse {
-	status := http.StatusInternalServerError
-	errText := http.StatusText(status)
+	rawStatus := http.StatusInternalServerError
+	var errCause error
 	if msg != nil {
 		if msg.StatusCode > 0 {
-			status = msg.StatusCode
-			errText = http.StatusText(status)
+			rawStatus = msg.StatusCode
 		}
+		errCause = msg.Error
+	}
+	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	return h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter)
+}
+
+func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.ErrorMessage, rawStatus, status int, statusOverridden bool, retryAfter string) claudeErrorResponse {
+	errText := http.StatusText(rawStatus)
+	var errCause error
+	if msg != nil {
+		errCause = msg.Error
 		if msg.Error != nil {
 			if v := strings.TrimSpace(claudeErrorText(msg.Error)); v != "" {
 				errText = v
 			}
 		}
+		if msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) > 0 {
+			if errCause == nil || !hasResponseBody(errCause) {
+				errText = strings.TrimSpace(string(msg.Body))
+			}
+		}
 	}
 	errType, message := claudeErrorDetailFromText(status, errText)
-	if status == http.StatusTooManyRequests && msg != nil && msg.Error != nil {
+	if statusOverridden {
+		errType = claudeErrorTypeFromStatus(status)
+	}
+	if rawStatus == http.StatusTooManyRequests && errCause != nil {
 		var cooldown interface{ IsModelCooldown() bool }
-		if errors.As(msg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
+		if errors.As(errCause, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
 			if seconds, errParse := strconv.ParseInt(retryAfter, 10, 64); errParse == nil && seconds > 0 {
 				delay := retryAfter + "s"
 				if seconds <= (1<<63-1)/int64(time.Second) {
@@ -615,12 +633,28 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 	return response
 }
 
-func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
-	status := http.StatusInternalServerError
-	if msg != nil && msg.StatusCode > 0 {
-		status = msg.StatusCode
+func hasResponseBody(err error) bool {
+	if err == nil {
+		return false
 	}
-	if msg != nil && msg.DirectResponse {
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	return errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0
+}
+
+func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
+	rawStatus := http.StatusInternalServerError
+	var errCause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			rawStatus = msg.StatusCode
+		}
+		errCause = msg.Error
+	}
+	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
@@ -655,24 +689,36 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range msg.Addon {
-			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
-				continue
+	if msg != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+		writeHeaders := func(headers http.Header, skipContentType bool) {
+			for key, values := range headers {
+				if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
+					continue
+				}
+				canonicalKey := http.CanonicalHeaderKey(key)
+				if skipContentType && canonicalKey == "Content-Type" {
+					continue
+				}
+				// A locally trusted cooldown deadline outranks the raw upstream
+				// Retry-After; keep the value written above.
+				if coreauth.HasTrustedRetryDeadline(msg.Error) && canonicalKey == "Retry-After" {
+					continue
+				}
+				c.Writer.Header().Del(key)
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
 			}
-			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
+		}
+		if msg.Addon != nil {
+			writeHeaders(msg.Addon, false)
+		}
+		if msg.DirectResponse && len(msg.Headers) > 0 {
+			writeHeaders(handlers.FilterUpstreamHeaders(msg.Headers), true)
 		}
 	}
 
-	body, err := json.Marshal(h.toClaudeErrorWithRetryAfter(msg, retryAfter))
+	body, err := json.Marshal(h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter))
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}

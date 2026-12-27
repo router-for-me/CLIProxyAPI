@@ -127,13 +127,49 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	return enriched
 }
 
+// IsCooldownError reports whether err represents a model-level or pool-level
+// credential cooldown rejection.
+func IsCooldownError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type modelCooldownMarker interface {
+		IsModelCooldown() bool
+	}
+	var mcm modelCooldownMarker
+	if errors.As(err, &mcm) && mcm != nil && mcm.IsModelCooldown() {
+		return true
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown") {
+		return true
+	}
+	return false
+}
+
+// ResolveCooldownStatusCode maps a 429 cooldown status to the configured
+// client-facing cooldown status code (routing.cooldown.status-code). The
+// second return value reports whether the status was overridden to a non-429 code.
+func (h *BaseAPIHandler) ResolveCooldownStatusCode(status int, err error) (int, bool) {
+	if status != http.StatusTooManyRequests || !IsCooldownError(err) {
+		return status, false
+	}
+	resolved := h.CurrentConfig().EffectiveCooldownStatusCode()
+	return resolved, resolved != http.StatusTooManyRequests
+}
+
 // WriteErrorResponse writes an error message to the response writer using the HTTP status embedded in the message.
 func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
 	status := http.StatusInternalServerError
-	if msg != nil && msg.StatusCode > 0 {
-		status = msg.StatusCode
+	var errCause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			status = msg.StatusCode
+		}
+		errCause = msg.Error
 	}
-	if msg != nil && msg.DirectResponse {
+	status, statusOverridden := h.ResolveCooldownStatusCode(status, errCause)
+	if msg != nil && msg.DirectResponse && !statusOverridden {
 		h.writeDirectErrorResponse(c, status, msg)
 		return
 	}
@@ -142,36 +178,45 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range msg.Addon {
-			if len(values) == 0 || IsCPAReservedResponseHeader(key) {
-				continue
+	if msg != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
+		writeHeaders := func(headers http.Header, skipContentType bool) {
+			for key, values := range headers {
+				if len(values) == 0 || IsCPAReservedResponseHeader(key) {
+					continue
+				}
+				canonicalKey := http.CanonicalHeaderKey(key)
+				if skipContentType && canonicalKey == "Content-Type" {
+					continue
+				}
+				// A locally trusted cooldown deadline outranks the raw upstream
+				// Retry-After / Retry-After-Ms; keep the value written above.
+				if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
+					continue
+				}
+				c.Writer.Header().Del(key)
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
 			}
-			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After / Retry-After-Ms; keep the value written above.
-			canonicalKey := http.CanonicalHeaderKey(key)
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
+		}
+		if msg.Addon != nil {
+			writeHeaders(msg.Addon, false)
+		}
+		if msg.DirectResponse && len(msg.Headers) > 0 {
+			writeHeaders(FilterUpstreamHeaders(msg.Headers), true)
 		}
 	}
 
 	errText := http.StatusText(status)
-	if msg != nil && msg.Error != nil {
+	if msg != nil && msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) > 0 {
+		errText = strings.TrimSpace(string(msg.Body))
+	} else if msg != nil && msg.Error != nil {
 		if v := strings.TrimSpace(msg.Error.Error()); v != "" {
 			errText = v
 		}
 	}
 
-	var errCause error
-	if msg != nil {
-		errCause = msg.Error
-	}
-	body := BuildErrorResponseBodyWithError(status, errText, errCause)
+	body := buildErrorResponseBodyWithError(status, errText, errCause, statusOverridden)
 	// Append first to preserve upstream response logs, then drop duplicate payloads if already recorded.
 	var previous []byte
 	if existing, exists := c.Get("API_RESPONSE"); exists {

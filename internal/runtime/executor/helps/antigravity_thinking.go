@@ -224,6 +224,12 @@ func escapeAntigravityOJSONKey(key string) string {
 // ApplyAntigravityRequestThinkingDoc formats a selected level with the canonical
 // provider applier while leaving unmatched requests on the original path.
 func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
+	return ApplyAntigravityRequestThinkingDocContext(context.Background(), doc, req, opts, model)
+}
+
+// ApplyAntigravityRequestThinkingDocContext formats a selected level with the
+// canonical provider applier while tagging thinking logs with the request ID from ctx.
+func ApplyAntigravityRequestThinkingDocContext(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model AntigravityRequestModel) error {
 	from := opts.SourceFormat.String()
 	level := strings.TrimSpace(string(model.Level))
 	effectiveLevel := ""
@@ -255,7 +261,7 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 					targetModel = model.ID + "(" + parsed.RawSuffix + ")"
 				}
 				summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
-				errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, targetModel, from, "antigravity", "antigravity", staticInfo, summary)
+				errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(ctx, doc, req.Payload, targetModel, from, "antigravity", "antigravity", staticInfo, summary)
 				if errApply == nil {
 					_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
 				}
@@ -266,7 +272,7 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 		}
 	}
 	if effectiveLevel == "" {
-		return ApplyRequestThinkingDoc(doc, req, opts, from, "antigravity", "antigravity")
+		return ApplyRequestThinkingDocContext(ctx, doc, req, opts, from, "antigravity", "antigravity")
 	}
 	if from == "" {
 		from = "antigravity"
@@ -277,7 +283,7 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 		originalSource = req.Payload
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, req.Payload, originalSource, req.Model, from, "antigravity")
-	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDoc(doc, req.Payload, model.ID+"("+effectiveLevel+")", from, "antigravity", "antigravity", modelInfo, summary)
+	errApply := thinking.ApplyThinkingWithModelInfoAndSummaryDocContext(ctx, doc, req.Payload, model.ID+"("+effectiveLevel+")", from, "antigravity", "antigravity", modelInfo, summary)
 	if errApply == nil {
 		_ = util.DeleteJSONDocIfExists(doc, "request.generationConfig.thinking_config")
 	}

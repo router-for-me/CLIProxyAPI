@@ -430,6 +430,58 @@ func TestAICodeConfigTypedMendelFlags(t *testing.T) {
 	}
 }
 
+func TestFetchAICodeQuotaStatusUsesOverriddenEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, target, parent string
+		wantStatus                 AntigravityProbeStatus
+	}{
+		{"business override", AntigravityAICodeBaseURL, antigravity.BusinessAICodeAPIEndpoint, "projects/quota-project", AntigravityProbeStatusSuccess},
+		{"consumer override", antigravity.BusinessAICodeAPIEndpoint, AntigravityAICodeBaseURL, "", AntigravityProbeStatusTransientError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Scheme+"://"+req.URL.Host != tc.target || req.URL.Path != "/custom" || req.URL.Query().Get("fixed") != "1" || req.URL.Query().Get("parent") != tc.parent {
+					t.Fatalf("unexpected quota URL %s", req.URL)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"overageInfo":{"enabled":true}}`))}, nil
+			})}
+			_, status, err := FetchAICodeQuotaStatus(t.Context(), AICodeProbeRequest{
+				AccessToken: "fixture", HTTPClient: client, QuotaProject: "quota-project",
+				BaseURL: tc.base, EndpointURL: tc.target + "/custom?fixed=1",
+			})
+			if status != tc.wantStatus || (err == nil) != (status == AntigravityProbeStatusSuccess) {
+				t.Fatalf("quota status = %v, error = %v", status, err)
+			}
+		})
+	}
+}
+
+func TestAntigravityRPCDenialDetails(t *testing.T) {
+	const expired = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_EXPIRED"}`
+	for _, tc := range []struct {
+		name, body, policy string
+		untyped            bool
+		want               AntigravityProbeStatus
+	}{
+		{"only expired", `{"error":{"details":[` + expired + `]}}`, "", false, AntigravityProbeStatusUnauthorized},
+		{"additional legacy denial", `{"error":{"details":[` + expired + `,{"reason":"USER_DISABLED"}]}}`, "", true, AntigravityProbeStatusForbidden},
+		{"policy in later response", `[{"error":{"details":[` + expired + `]}},{"response":{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"paId":" approval "}}]}}}]`, "approval", false, AntigravityProbeStatusForbidden},
+		{"snake case policy", `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"approval"}}]}}`, "approval", false, AntigravityProbeStatusForbidden},
+		{"untyped policy metadata is ignored", `{"error":{"details":[{"reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"untrusted"}}]}}`, "", true, AntigravityProbeStatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			rpc, ok := ParseAntigravityRPCError(body)
+			if !ok || !rpc.HasStrictDenial || rpc.HasUntypedDenial != tc.untyped || rpc.PolicyApprovalID != tc.policy {
+				t.Fatalf("incorrect denial details: %+v", rpc)
+			}
+			if got := ClassifyAntigravityAICodeProbe(http.StatusUnauthorized, rpc, ok, body); got != tc.want {
+				t.Fatalf("status = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFetchAICodeQuotaStatusBusinessParentAndStringInt64Credits(t *testing.T) {
 	t.Run("businessaicode sends bare X-Goog-User-Project and prefixed parent while parsing business schema", func(t *testing.T) {
 		cases := []struct {
@@ -1818,7 +1870,7 @@ func TestAICodeHub2360ControlPlaneRequiredFieldsCatalogGatesAnd403Classification
 		}
 	})
 
-	t.Run("classifyAICodeProbeStatus enforces strict 06 §19.3 and structured-reason precedence", func(t *testing.T) {
+	t.Run("ClassifyAntigravityAICodeProbe enforces strict 06 §19.3 and structured-reason precedence", func(t *testing.T) {
 		cases := []struct {
 			name       string
 			httpStatus int

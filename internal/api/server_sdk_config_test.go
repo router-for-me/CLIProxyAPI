@@ -1,6 +1,7 @@
 package api
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -70,5 +71,18 @@ codex:
 	sdkCfg := effectiveSDKConfig(&cfg)
 	if sdkCfg == nil || !sdkCfg.CodexResponseSteering {
 		t.Fatalf("sdkCfg.CodexResponseSteering = false, want true")
+	}
+}
+
+func TestEffectiveSDKConfigCopiesClientCodexExtraUserAgents(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Client.Codex.ExtraUserAgents = []string{"orca_desktop", "T3 Code/"}
+	sdkCfg := effectiveSDKConfig(cfg)
+	if sdkCfg == nil || !slices.Equal(sdkCfg.Client.Codex.ExtraUserAgents, []string{"orca_desktop", "T3 Code/"}) {
+		t.Fatalf("SDK client ExtraUserAgents = %#v, want [orca_desktop T3 Code/]", sdkCfg.Client.Codex.ExtraUserAgents)
+	}
+	cfg.Client.Codex.ExtraUserAgents[0] = "mutated"
+	if sdkCfg.Client.Codex.ExtraUserAgents[0] != "orca_desktop" {
+		t.Fatalf("effective SDK config shares ExtraUserAgents backing slice: %#v", sdkCfg.Client.Codex.ExtraUserAgents)
 	}
 }

@@ -1698,7 +1698,7 @@ func setResponsesUsageFromInteractionsDoc(outDoc *ojson.Doc, path string, usage 
 		if v, ok := firstUsageInt(usage, "input_tokens", "total_input_tokens"); ok {
 			inputTokens = v
 		}
-		if v, ok := firstUsageInt(usage, "output_tokens", "total_output_tokens"); ok {
+		if v, ok := translatorcommon.InteractionsOutputTokens(usage); ok {
 			outputTokens = v
 		}
 		if v, ok := firstUsageInt(usage, "total_tokens"); ok {

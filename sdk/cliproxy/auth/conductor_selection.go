@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -32,13 +31,7 @@ func (m *Manager) SetPluginScheduler(scheduler PluginScheduler) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) hasPluginScheduler() bool {
-	if m == nil {
-		return false
-	}
-	m.mu.RLock()
-	scheduler := m.pluginScheduler
-	m.mu.RUnlock()
+func isPluginSchedulerActive(scheduler PluginScheduler) bool {
 	if scheduler == nil {
 		return false
 	}
@@ -46,6 +39,33 @@ func (m *Manager) hasPluginScheduler() bool {
 		return state.HasScheduler()
 	}
 	return true
+}
+
+type sessionBindingAdvisorContextKey struct{}
+
+func withSessionBindingAdvisor(ctx context.Context, advisor PluginSessionBindingAdvisor) context.Context {
+	if advisor == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sessionBindingAdvisorContextKey{}, advisor)
+}
+
+func sessionBindingAdvisorFromContext(ctx context.Context) PluginSessionBindingAdvisor {
+	if ctx == nil {
+		return nil
+	}
+	advisor, _ := ctx.Value(sessionBindingAdvisorContextKey{}).(PluginSessionBindingAdvisor)
+	return advisor
+}
+
+func (m *Manager) hasPluginScheduler() bool {
+	if m == nil {
+		return false
+	}
+	return isPluginSchedulerActive(m.snapshotPluginSchedulerRef())
 }
 
 func pluginSchedulerWantsAcrossPriorities(scheduler PluginScheduler) bool {
@@ -58,24 +78,6 @@ func pluginSchedulerWantsAcrossPriorities(scheduler PluginScheduler) bool {
 	return false
 }
 
-func pluginSchedulerNeedsAllPriorities(scheduler PluginScheduler) bool {
-	if pluginSchedulerWantsAcrossPriorities(scheduler) {
-		return true
-	}
-	if pool, ok := scheduler.(pluginSchedulerPriorityPool); ok && pool != nil {
-		if pool.SchedulerWantsAllPriorityCandidates() {
-			return true
-		}
-		// Hosts that narrow per-scheduler priority tiers internally can receive the full
-		// available pool while an active scheduler is installed, so hot-reloading a single
-		// non-across scheduler into an across-priorities replacement still sees lower tiers.
-		if state, okState := scheduler.(pluginSchedulerState); okState && state != nil && state.HasScheduler() {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Manager) snapshotPluginSchedulerRef() PluginScheduler {
 	if m == nil {
 		return nil
@@ -84,11 +86,6 @@ func (m *Manager) snapshotPluginSchedulerRef() PluginScheduler {
 	scheduler := m.pluginScheduler
 	m.mu.RUnlock()
 	return scheduler
-}
-
-func (m *Manager) snapshotPluginScheduler() (PluginScheduler, bool) {
-	scheduler := m.snapshotPluginSchedulerRef()
-	return scheduler, pluginSchedulerNeedsAllPriorities(scheduler)
 }
 
 // PluginSchedulerWantsAcrossPriorities reports whether the configured plugin scheduler
@@ -423,6 +420,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 					continue
 				}
 				clonedState := state.Clone()
+				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
@@ -719,7 +717,7 @@ func (m *Manager) migrateAuthAliasModelStatesLocked(auth *Auth, supportedModels 
 		if working == nil {
 			working = &Auth{Provider: auth.Provider, ModelStates: cloneModelStates(auth.ModelStates)}
 		}
-		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now)) {
+		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now) || modelStateHasRecoveryWatermarks(state)) {
 			mergeOrSetModelState(working, targetKey, state)
 		}
 		delete(working.ModelStates, stateKey)
@@ -914,7 +912,11 @@ func (m *Manager) SetSelector(selector Selector) {
 		m.mu.Unlock()
 		return
 	}
+	if affinitySel, okAffinity := selector.(*SessionAffinitySelector); okAffinity && affinitySel != nil && !m.startedAt.IsZero() {
+		affinitySel.inheritHostStartedAt(m.startedAt)
+	}
 	m.selector = selector
+	m.selectorGeneration.Add(1)
 	m.mu.Unlock()
 
 	if oldSelector != nil {
@@ -1010,12 +1012,21 @@ func (m *Manager) InvalidateSessionAffinity(sessionID string) SessionAffinityInv
 		return SessionAffinityInvalidationResult{}
 	}
 	sel := m.Selector()
-	if invalidator, ok := sel.(interface {
+	var (
+		res                 SessionAffinityInvalidationResult
+		releasedBindingKeys []string
+	)
+	if affinity, ok := sel.(*SessionAffinitySelector); ok && affinity != nil {
+		res, releasedBindingKeys = affinity.invalidateSessionWithBindingKeys(sessionID)
+	} else if invalidator, ok := sel.(interface {
 		InvalidateSession(string) SessionAffinityInvalidationResult
 	}); ok && invalidator != nil {
-		return invalidator.InvalidateSession(sessionID)
+		res = invalidator.InvalidateSession(sessionID)
 	}
-	return SessionAffinityInvalidationResult{}
+	if res.Active {
+		m.releasePluginSessionBindingsForSession(sessionID, releasedBindingKeys...)
+	}
+	return res
 }
 
 // InvalidateAuthSessionAffinity releases all session-affinity bindings held by
@@ -1025,16 +1036,19 @@ func (m *Manager) InvalidateAuthSessionAffinity(authID string) SessionAffinityIn
 		return SessionAffinityInvalidationResult{}
 	}
 	sel := m.Selector()
+	var res SessionAffinityInvalidationResult
 	if invalidator, ok := sel.(interface {
 		InvalidateAuthCount(string) SessionAffinityInvalidationResult
 	}); ok && invalidator != nil {
-		return invalidator.InvalidateAuthCount(authID)
-	}
-	if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
+		res = invalidator.InvalidateAuthCount(authID)
+	} else if invalidator, ok := sel.(interface{ InvalidateAuth(string) }); ok && invalidator != nil {
 		invalidator.InvalidateAuth(authID)
-		return SessionAffinityInvalidationResult{Active: true}
+		res = SessionAffinityInvalidationResult{Active: true}
 	}
-	return SessionAffinityInvalidationResult{}
+	if res.Active {
+		m.releasePluginSessionBindingsForAuth(authID)
+	}
+	return res
 }
 
 // SetStore swaps the underlying persistence store.
@@ -1084,7 +1098,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	cooldownCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
-	var blockingReasons unavailableReasonCounts
+	var blockingReasons CredentialBlockingSummary
 	for _, candidate := range auths {
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
@@ -1097,7 +1111,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			cooldownCount++
 		}
 		if reason != blockReasonDisabled {
-			blockingReasons.recordCandidate(ctx, candidate, checkModel, now, clientHeaders...)
+			blockingReasons.RecordCandidate(ctx, candidate, checkModel, now, clientHeaders...)
 		}
 		if reason != blockReasonDisabled && next.After(now) && (earliest.IsZero() || next.Before(earliest)) {
 			earliest = next
@@ -1138,7 +1152,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 				HTTPStatus: http.StatusServiceUnavailable,
 			}, terminalCause)
 		}
-		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.summary())
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil
@@ -1342,6 +1356,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 
 func schedulerAttributeSensitive(key string) bool {
 	key = strings.ToLower(strings.TrimSpace(key))
+	if key == AttributeConfiguredAccountID {
+		return true
+	}
 	normalized := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(key)
 	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key)
 	for _, fragment := range []string{
@@ -1468,17 +1485,6 @@ func pickSchedulerAuthByID(candidates []*Auth, authID string) *Auth {
 	return nil
 }
 
-func builtinSchedulerStrategy(delegate string) (schedulerStrategy, bool) {
-	switch strings.TrimSpace(delegate) {
-	case pluginapi.SchedulerBuiltinRoundRobin:
-		return schedulerStrategyRoundRobin, true
-	case pluginapi.SchedulerBuiltinFillFirst:
-		return schedulerStrategyFillFirst, true
-	default:
-		return schedulerStrategyCustom, false
-	}
-}
-
 func (m *Manager) pickViaBuiltinScheduler(ctx context.Context, strategy schedulerStrategy, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, bool, error) {
 	if m == nil || m.scheduler == nil {
 		return nil, false, nil
@@ -1563,82 +1569,33 @@ func filterAuthsExcluding(auths []*Auth, excluded map[string]struct{}) []*Auth {
 	return filtered
 }
 
-func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginScheduler, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, error) {
-	if scheduler == nil || len(candidates) == 0 {
-		clearSchedulerSelectionID(opts.Metadata)
-		return nil, false, nil, nil
-	}
-	if state, ok := scheduler.(pluginSchedulerState); ok && !state.HasScheduler() {
-		clearSchedulerSelectionID(opts.Metadata)
-		return nil, false, nil, nil
-	}
-	opts.EnsureMetadata()
-	selectionID := uuid.NewString()
-	opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
-	keepSelectionID := false
-	defer func() {
-		if !keepSelectionID {
-			clearSchedulerSelectionID(opts.Metadata)
-		}
-	}()
-	providerKey := strings.ToLower(strings.TrimSpace(provider))
-	requestProvider := providerKey
-	if providerKey == "mixed" {
-		requestProvider = ""
-	}
-	req := pluginapi.SchedulerPickRequest{
-		Provider:   requestProvider,
-		Providers:  schedulerProviders(providerKey, providers),
-		Model:      model,
-		Stream:     opts.Stream,
-		Options:    schedulerOptions(opts),
-		Candidates: schedulerAuthCandidates(candidates),
-	}
-	resp, handled, errPick := scheduler.PickAuth(ctx, req)
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, true, nil, errCtx
-		}
-	}
+func (m *Manager) pickViaPluginScheduler(ctx context.Context, plan PluginSchedulerPlan, provider string, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, candidates []*Auth) (*Auth, bool, map[string]struct{}, error) {
+	clearSchedulerSelectionID(opts.Metadata)
+	decision, errPick := plan.Pick(ctx, PluginSchedulerRequest{
+		Provider: provider, Providers: providers, Model: model, Options: opts, Candidates: candidates,
+	})
 	if errPick != nil {
 		return nil, true, nil, errPick
 	}
-	excluded := excludedCandidateIDSet(resp.ExcludeCandidates)
-	if !handled || !resp.Handled {
-		return nil, false, excluded, nil
+	if decision.SelectionID != "" {
+		opts.EnsureMetadata()[cliproxyexecutor.SelectionIDMetadataKey] = decision.SelectionID
 	}
-	if resp.Reject {
-		rejectCode := strings.TrimSpace(resp.RejectCode)
-		if rejectCode == "" {
-			rejectCode = "auth_unavailable"
-		}
-		rejectMessage := strings.TrimSpace(resp.RejectReason)
-		if rejectMessage == "" {
-			rejectMessage = "scheduler rejected candidate selection"
-		}
-		return nil, true, nil, wrapSchedulerRejectError(newSchedulerRejectionError(
-			rejectCode,
-			rejectMessage,
-			resp.RejectHTTPStatus,
-			resp.RejectRetryAfterSeconds,
-			resp.RejectBody,
-		))
+	if decision.Auth != nil {
+		return decision.Auth, true, nil, nil
 	}
-	if selected := pickSchedulerAuthByID(candidates, resp.AuthID); selected != nil {
-		keepSelectionID = true
-		return selected, true, nil, nil
+	if decision.DelegateBuiltin == "" {
+		return nil, false, decision.Excluded, nil
 	}
-
-	strategy, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin)
-	if !okStrategy {
-		return nil, false, nil, nil
+	strategy := schedulerStrategyRoundRobin
+	if decision.DelegateBuiltin == pluginapi.SchedulerBuiltinFillFirst {
+		strategy = schedulerStrategyFillFirst
 	}
-	effectiveTried := mergeTriedAuthIDs(tried, excluded)
-	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, effectiveTried)
-	if errBuiltin == nil && handledBuiltin && selected != nil {
-		keepSelectionID = true
+	effectiveTried := mergeTriedAuthIDs(tried, decision.Excluded)
+	selected, handledBuiltin, errBuiltin := m.pickViaBuiltinScheduler(ctx, strategy, strings.ToLower(strings.TrimSpace(provider)), providers, model, opts, effectiveTried)
+	if errBuiltin != nil || !handledBuiltin || selected == nil {
+		clearSchedulerSelectionID(opts.Metadata)
 	}
-	return selected, handledBuiltin, excluded, errBuiltin
+	return selected, handledBuiltin, decision.Excluded, errBuiltin
 }
 
 func (m *Manager) authSupportsRouteModel(registryRef *registry.ModelRegistry, auth *Auth, routeModel string) bool {
@@ -2677,10 +2634,16 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
+	pluginScheduler := m.snapshotPluginSchedulerRef()
+	schedulerPlan := NewPluginSchedulerPlan(pluginScheduler)
+	schedulerAcross := schedulerPlan.AllPriorities
+	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
+	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
 	selector := m.selector
+	selectorGen := m.selectorGeneration.Load()
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	executor, okExecutor := m.executorLocked(provider)
 	if !okExecutor {
@@ -2743,7 +2706,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		candidates = append(candidates, candidate)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider})
-	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (pluginScheduler == nil || isAntigravityKeepalive)
+	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
 		return nil, nil, eligibility.noCandidateError(tried, skippedImageGenDisabled)
@@ -2781,7 +2744,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available)
+		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, schedulerPlan, provider, []string{provider}, model, opts, tried, available)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {
@@ -2820,6 +2783,51 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if sessionBindingAdvisor != nil {
+			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
+		}
+		if sessionBindingRestorer != nil {
+			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
+				isSelectorCurrent: func() bool {
+					return m.selectorGeneration.Load() == selectorGen
+				},
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+					m.mu.RLock()
+					liveCandidates := make([]*Auth, 0, len(m.auths))
+					liveAffinity := make([]*Auth, 0, len(m.auths))
+					for _, cand := range m.auths {
+						if cand == nil || isAuthDisabled(cand) || canonicalSchedulingProvider(executorKeyFromAuth(cand)) != targetKey {
+							continue
+						}
+						if !eligibility.allows(cand, model) {
+							continue
+						}
+						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+							continue
+						}
+						liveAffinity = append(liveAffinity, cand)
+						if _, used := effectiveTried[cand.ID]; used {
+							continue
+						}
+						liveCandidates = append(liveCandidates, cand)
+					}
+					affinityCopy := cloneAuthSlice(liveAffinity)
+					if len(liveCandidates) == 0 {
+						m.mu.RUnlock()
+						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
+					}
+					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, provider, model, checkNow, schedulerAcross, opts.Headers)
+					m.mu.RUnlock()
+					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					if errFresh != nil {
+						return nil, affinityCopy, freshTransient, errFresh
+					}
+					return freshSelectorAuths, affinityCopy, freshTransient, nil
+				},
+			})
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
@@ -2866,6 +2874,7 @@ func (m *Manager) SelectAuthExcluding(ctx context.Context, provider, model strin
 	if m != nil && m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 	selected, _, errPick := m.pickNextLegacy(ctx, provider, model, opts, tried)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
@@ -2895,7 +2904,7 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 		return nil, &Error{Code: "invalid_auth_kind", Message: "required auth kind is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 
-	selectionCtx := withRequiredAuthKind(ctx, requiredKind)
+	selectionCtx := withRequiredAuthKind(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), requiredKind)
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
@@ -2921,7 +2930,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	selectionCtx := withCredentialPolicy(ctx, policy)
+	selectionCtx := withCredentialPolicy(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), policy)
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
@@ -2947,7 +2956,7 @@ func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provid
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	selectionCtx := withCredentialPolicy(ctx, policy)
+	selectionCtx := withCredentialPolicy(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), policy)
 	homeAuthCount := homeAuthCountFromMetadata(opts.Metadata)
 	tried := make(map[string]struct{})
 	for {
@@ -2994,6 +3003,7 @@ func (m *Manager) SelectHomeAuthByKind(ctx context.Context, provider string, mod
 	if m == nil || !m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "home control center unavailable", HTTPStatus: http.StatusServiceUnavailable}
 	}
+	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
 
 	homeAuthCount := homeAuthCountFromMetadata(opts.Metadata)
 	tried := make(map[string]struct{})
@@ -3193,10 +3203,16 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	if len(providerSet) == 0 {
 		return nil, nil, "", &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
-	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
+	pluginScheduler := m.snapshotPluginSchedulerRef()
+	schedulerPlan := NewPluginSchedulerPlan(pluginScheduler)
+	schedulerAcross := schedulerPlan.AllPriorities
+	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
+	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
 	selector := m.selector
+	selectorGen := m.selectorGeneration.Load()
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
 	candidates := make([]*Auth, 0, len(m.auths))
 	modelKey := strings.TrimSpace(model)
@@ -3263,7 +3279,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		candidates = append(candidates, candidate)
 	}
 	isAntigravityKeepalive := !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers)
-	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (pluginScheduler == nil || isAntigravityKeepalive)
+	canInspectUnavailableAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindNeverForModel(model) || isAntigravityKeepalive) && (!pluginSchedulerActive || isAntigravityKeepalive)
 	if len(candidates) == 0 && !canInspectUnavailableAffinity {
 		m.mu.RUnlock()
 		return nil, nil, "", eligibility.noCandidateError(tried, skippedImageGenDisabled)
@@ -3301,7 +3317,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		errPick  error
 	)
 	if !isAntigravityKeepalive {
-		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
+		selected, handled, excluded, errPick = m.pickViaPluginScheduler(ctx, schedulerPlan, "mixed", providers, model, opts, tried, available)
 	}
 	effectiveTried := mergeTriedAuthIDs(tried, excluded)
 	if errPick != nil {
@@ -3340,6 +3356,58 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		if sessionBindingAdvisor != nil {
+			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
+		}
+		if sessionBindingRestorer != nil {
+			selectorCtx = withSessionBindingRestorer(selectorCtx, sessionBindingRestorer)
+			selectorCtx = withSessionBindingRestoreLiveEvaluator(selectorCtx, &sessionBindingRestoreLiveEvaluator{
+				isSelectorCurrent: func() bool {
+					return m.selectorGeneration.Load() == selectorGen
+				},
+				refreshCandidates: func(checkNow time.Time) ([]*Auth, []*Auth, map[string]struct{}, error) {
+					m.mu.RLock()
+					liveCandidates := make([]*Auth, 0, len(m.auths))
+					liveAffinity := make([]*Auth, 0, len(m.auths))
+					for _, cand := range m.auths {
+						if cand == nil || isAuthDisabled(cand) {
+							continue
+						}
+						provKey := canonicalSchedulingProvider(executorKeyFromAuth(cand))
+						if _, okProv := providerSet[provKey]; !okProv {
+							continue
+						}
+						if _, okExec := m.executorLocked(provKey); !okExec {
+							continue
+						}
+						if !eligibility.allows(cand, model) {
+							continue
+						}
+						if modelKey != "" && !m.authSupportsRouteModel(registryRef, cand, model) {
+							continue
+						}
+						liveAffinity = append(liveAffinity, cand)
+						if _, used := effectiveTried[cand.ID]; used {
+							continue
+						}
+						liveCandidates = append(liveCandidates, cand)
+					}
+					affinityCopy := cloneAuthSlice(liveAffinity)
+					if len(liveCandidates) == 0 {
+						m.mu.RUnlock()
+						freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+						return nil, affinityCopy, freshTransient, &Error{Code: "auth_not_found", Message: "no auth available"}
+					}
+					_, freshSelectorAuths, errFresh := m.availableAuthsForSelector(ctx, selector, liveCandidates, "mixed", model, checkNow, schedulerAcross, opts.Headers)
+					m.mu.RUnlock()
+					freshTransient := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinityCopy, model, opts, checkNow)
+					if errFresh != nil {
+						return nil, affinityCopy, freshTransient, errFresh
+					}
+					return freshSelectorAuths, affinityCopy, freshTransient, nil
+				},
+			})
+		}
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}

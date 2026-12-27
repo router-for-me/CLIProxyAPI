@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -324,29 +325,19 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
 // into selection.
 func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			}
-			return config.AntigravityAICodeEndpointModeV1Internal, false, false
-		}
-	}
 	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			switch norm {
-			case config.AntigravityAICodeEndpointModeV1Alpha:
-				return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			case config.AntigravityAICodeEndpointModeAuto:
-				usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-				trafficMigration := selection.AICodeTrafficMigrationEnabled ||
-					selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
-				useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
-				return norm, useAICode, usePreprod
-			}
-		}
+		mode = cfg.Antigravity.AICodeEndpointMode
 	}
-	return config.AntigravityAICodeEndpointModeV1Internal, false, false
+	mode = cliproxyauth.ResolveAntigravityAICodeMode(mode)
+	switch mode {
+	case config.AntigravityAICodeEndpointModeV1Alpha:
+		useAICode = true
+	case config.AntigravityAICodeEndpointModeAuto:
+		trafficMigration := selection.AICodeTrafficMigrationEnabled ||
+			selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
+		useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
+	}
+	return mode, useAICode, useAICode && selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
 }
 
 func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
@@ -415,6 +406,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -1844,18 +1836,12 @@ func withAntigravityUserProjectRedirectGuard(client *http.Client, auth *cliproxy
 	}
 	authMode := helps.AntigravityAuthMode(auth)
 	copied := *client
-	previous := copied.CheckRedirect
+	checkRedirect := antigravityhttp.AccountTrackRedirectPolicy(copied.CheckRedirect)
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req != nil && req.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
 			req.Header.Del("X-Goog-User-Project")
 		}
-		if previous != nil {
-			return previous(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
+		return checkRedirect(req, via)
 	}
 	return &copied
 }

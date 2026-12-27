@@ -455,3 +455,38 @@ func TestBuildOpenAIResponsesStreamErrorChunk_DevinContentPolicyUsesUnauthorized
 		t.Fatalf("non-devin 403 error.code = %v, want insufficient_quota (chunk=%s)", nonDevinChunk.Error["code"], string(nonDevinChunkBytes))
 	}
 }
+
+func TestBuildOpenAIResponsesStreamErrorChunk_CloudflareSignatureBlockUsesUnauthorizedClient(t *testing.T) {
+	const cf1010Msg = "error code: 1010"
+
+	errChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, cf1010Msg, 1)
+	var errChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(errChunkBytes, &errChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal error chunk: %v", errUnmarshal)
+	}
+	if errChunk.Error["code"] != "unauthorized_client" {
+		t.Fatalf("error.code = %v, want unauthorized_client (chunk=%s)", errChunk.Error["code"], string(errChunkBytes))
+	}
+
+	failedChunkBytes := BuildOpenAIResponsesStreamFailedChunk(http.StatusForbidden, cf1010Msg, 2)
+	var failedPayload struct {
+		Response struct {
+			Error map[string]any `json:"error"`
+		} `json:"response"`
+	}
+	if errUnmarshal := json.Unmarshal(failedChunkBytes, &failedPayload); errUnmarshal != nil {
+		t.Fatalf("unmarshal failed chunk: %v", errUnmarshal)
+	}
+	if failedPayload.Response.Error["code"] != "unauthorized_client" {
+		t.Fatalf("response.error.code = %v, want unauthorized_client (chunk=%s)", failedPayload.Response.Error["code"], string(failedChunkBytes))
+	}
+
+	collisionChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, "error code: 10100", 3)
+	var collisionChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(collisionChunkBytes, &collisionChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal collision chunk: %v", errUnmarshal)
+	}
+	if collisionChunk.Error["code"] != "insufficient_quota" {
+		t.Fatalf("collision 403 error.code = %v, want insufficient_quota (chunk=%s)", collisionChunk.Error["code"], string(collisionChunkBytes))
+	}
+}

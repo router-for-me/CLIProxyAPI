@@ -65,8 +65,9 @@ func TranslateCopilotRequestPair(ctx context.Context, r *translator.Registry, he
 			return out, changed, err
 		}
 		// The Copilot-specific converters take client protocol input.
-		if !deferCodexIntNorm && IsCodexUserAgent(headers) && !shouldSkipCodexToolIntegerNormalization(copilot.Provider, to.String(), model) {
-			body = NormalizeCodexToolIntegerTypes(body, headers)
+		extraUAs := codexExtraUserAgents(cfg)
+		if !deferCodexIntNorm && IsCodexUserAgent(headers, extraUAs...) && !shouldSkipCodexToolIntegerNormalization(copilot.Provider, to.String(), model) {
+			body = NormalizeCodexToolIntegerTypes(body, headers, extraUAs...)
 		}
 		req := r.TranslateRequestEnvelope(ctx, from, to, translator.RequestEnvelope{Format: from, Model: model, Body: body, Stream: stream})
 		return req.Body, req.ConfigurationUpdatesChanged, req.Err

@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"unicode"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -157,6 +159,19 @@ func ResolveAntigravityAICodeBaseURLWithPreprodForAuth(envURL string, auth *clip
 	return antigravity.AICodeAPIEndpoint, false
 }
 
+// ApplyAntigravityAccountTrack allows the configured Cloud Code proxy on the initial
+// upstream request only. Generic HTTP requests and redirects use Google's hosts only.
+func ApplyAntigravityAccountTrack(req *http.Request, auth *cliproxyauth.Auth) {
+	if auth == nil {
+		return
+	}
+	track := antigravity.AccountTrackForMetadata(auth.Metadata)
+	if track == "" {
+		return
+	}
+	antigravityhttp.ApplyAccountTrackForEndpoint(req, track, cliproxyauth.AntigravityAdminModelBaseURL(auth))
+}
+
 // ResolveAntigravityCCPAFallbackBaseURL resolves the v1internal CCPA base URL
 // and guarantees that an AICode host (including trailing DNS root dots or a
 // custom AICODE_ENDPOINT_URL target) is never targeted with v1internal paths or
@@ -229,20 +244,7 @@ func AntigravityAICodeQuotaProject(auth *cliproxyauth.Auth, projectID string) st
 // AntigravityAuthMode returns the optional auth_mode / authMode attribute or
 // metadata value (e.g. business_agent_platform_paygo, business_licensed_enterprise).
 func AntigravityAuthMode(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthAttrString(auth, key); v != "" {
-			return v
-		}
-	}
-	for _, key := range []string{"auth_mode", "authMode"} {
-		if v := antigravityAuthMetaString(auth, key); v != "" {
-			return v
-		}
-	}
-	return ""
+	return cliproxyauth.AntigravityAuthMode(auth)
 }
 
 func isVerifiedAntigravityPaidTier(tier string) bool {

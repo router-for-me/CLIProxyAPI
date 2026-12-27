@@ -29,6 +29,7 @@ func (s *ModelAvailabilitySummary) Observe(state *ModelState, now time.Time) {
 			}
 		default:
 			if state.Unavailable && !state.NextRetryAfter.IsZero() {
+				promoteExpiredModelCooldownWatermarks(state, now)
 				state.Unavailable = false
 				state.NextRetryAfter = time.Time{}
 			}

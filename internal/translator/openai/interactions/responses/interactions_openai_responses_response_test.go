@@ -124,6 +124,9 @@ data: [DONE]
 		t.Fatalf("response.created models = %q, want gpt-test", got)
 	}
 	completedPayload := findResponsesEventPayload(out, "response.completed")
+	if got := ojson.GetBytesNoCopy(completedPayload, "response.usage.output_tokens").Int(); got != 276 {
+		t.Fatalf("output_tokens = %d, want 276. Payload: %s", got, string(completedPayload))
+	}
 	if got := ojson.GetBytesNoCopy(completedPayload, "response.usage.total_tokens").Int(); got != 399 {
 		t.Fatalf("total_tokens = %d, want 399. Payload: %s", got, string(completedPayload))
 	}
@@ -668,8 +671,8 @@ func TestConvertInteractionsResponseToOpenAIResponsesStreamFinishMetadataUsage(t
 	if got := ojson.GetBytesNoCopy(payload, "response.usage.input_tokens").Int(); got != 2 {
 		t.Fatalf("input_tokens = %d, want 2. Payload: %s", got, string(payload))
 	}
-	if got := ojson.GetBytesNoCopy(payload, "response.usage.output_tokens").Int(); got != 6 {
-		t.Fatalf("output_tokens = %d, want 6. Payload: %s", got, string(payload))
+	if got := ojson.GetBytesNoCopy(payload, "response.usage.output_tokens").Int(); got != 9 {
+		t.Fatalf("output_tokens = %d, want 9. Payload: %s", got, string(payload))
 	}
 	if got := ojson.GetBytesNoCopy(payload, "response.usage.output_tokens_details.reasoning_tokens").Int(); got != 3 {
 		t.Fatalf("reasoning_tokens = %d, want 3. Payload: %s", got, string(payload))
@@ -679,6 +682,61 @@ func TestConvertInteractionsResponseToOpenAIResponsesStreamFinishMetadataUsage(t
 	}
 	if got := ojson.GetBytesNoCopy(payload, "response.usage.total_tokens").Int(); got != 11 {
 		t.Fatalf("total_tokens = %d, want 11. Payload: %s", got, string(payload))
+	}
+}
+
+func TestConvertInteractionsResponseToOpenAIResponsesUsageThoughtTokens(t *testing.T) {
+	tests := []struct {
+		name          string
+		usageJSON     string
+		wantOutput    int64
+		wantReasoning int64
+		wantTotal     int64
+	}{
+		{
+			name:          "separate native Interactions usage with total_tokens",
+			usageJSON:     `{"total_tokens":530,"total_input_tokens":62,"total_output_tokens":171,"total_thought_tokens":297}`,
+			wantOutput:    468,
+			wantReasoning: 297,
+			wantTotal:     530,
+		},
+		{
+			name:          "separate native Interactions usage without total_tokens",
+			usageJSON:     `{"total_input_tokens":62,"total_output_tokens":171,"total_thought_tokens":297}`,
+			wantOutput:    468,
+			wantReasoning: 297,
+			wantTotal:     530,
+		},
+		{
+			name:          "inclusive bridged usage with total_tokens does not double count",
+			usageJSON:     `{"total_tokens":25,"input_tokens":15,"total_input_tokens":15,"output_tokens":10,"total_output_tokens":10,"reasoning_tokens":4,"total_thought_tokens":4}`,
+			wantOutput:    10,
+			wantReasoning: 4,
+			wantTotal:     25,
+		},
+		{
+			name:          "inclusive bridged usage without total_tokens does not double count",
+			usageJSON:     `{"input_tokens":15,"output_tokens":10,"reasoning_tokens":4}`,
+			wantOutput:    10,
+			wantReasoning: 4,
+			wantTotal:     25,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{"id":"i1","model":"gemini-4-neon","steps":[{"type":"model_output","content":[{"type":"text","text":"ok"}]}],"usage":` + tt.usageJSON + `}`)
+			out := ConvertInteractionsResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "usage.output_tokens").Int(); got != tt.wantOutput {
+				t.Fatalf("output_tokens = %d, want %d. Output: %s", got, tt.wantOutput, string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "usage.output_tokens_details.reasoning_tokens").Int(); got != tt.wantReasoning {
+				t.Fatalf("reasoning_tokens = %d, want %d. Output: %s", got, tt.wantReasoning, string(out))
+			}
+			if got := ojson.GetBytesNoCopy(out, "usage.total_tokens").Int(); got != tt.wantTotal {
+				t.Fatalf("total_tokens = %d, want %d. Output: %s", got, tt.wantTotal, string(out))
+			}
+		})
 	}
 }
 
