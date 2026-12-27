@@ -93,6 +93,8 @@ type Auth struct {
 	// credential. Nil means no pooling, which is the default. Pools are per
 	// credential, so an override here never shares connections with another auth.
 	ProxyConnectionPool *ProxyConnectionPoolOverride `json:"proxy_connection_pool,omitempty"`
+	// ConfigKey references the immutable key definition that produced this credential.
+	ConfigKey internalconfig.PayloadFilterSource `json:"-" yaml:"-"`
 	// Attributes stores provider specific metadata needed by executors (immutable configuration).
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
