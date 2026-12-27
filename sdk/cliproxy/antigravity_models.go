@@ -965,17 +965,8 @@ func (s *Service) cachedAntigravityHints(auth *coreauth.Auth) antigravityModelCa
 	return s.cachedAntigravityHintsForKey(auth, endpoint, routeFingerprint, key, aicodeMode)
 }
 
-func antigravityCatalogScopeDenied(auth *coreauth.Auth, mode string) bool {
-	if auth == nil || (mode != internalconfig.AntigravityAICodeEndpointModeAuto && mode != internalconfig.AntigravityAICodeEndpointModeV1Alpha) {
-		return false
-	}
-	value, exists := auth.Metadata["aicode_scope_granted"]
-	granted, _ := value.(bool)
-	return exists && !granted
-}
-
 func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, routeFingerprint, key, aicodeMode string) antigravityModelCapabilityHints {
-	if antigravityCatalogScopeDenied(auth, aicodeMode) {
+	if coreauth.AntigravityCatalogScopeDenied(auth, aicodeMode) {
 		return antigravityModelCapabilityHints{strictAICodeDenial: true, suppressAICodeMetadata: true}
 	}
 	antigravityCapabilityMu.RLock()
@@ -1091,7 +1082,7 @@ func persistedAntigravityCatalogNeedsDescriptors(ids map[string]struct{}) bool {
 }
 
 func (s *Service) persistedAntigravityHintsForAuth(auth *coreauth.Auth, endpoint, expectedRouteFingerprint, aicodeMode string) (antigravityModelCapabilityHints, bool) {
-	if auth == nil || auth.RequiresSignIn || antigravityCatalogScopeDenied(auth, aicodeMode) || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) {
+	if auth == nil || auth.RequiresSignIn || coreauth.AntigravityCatalogScopeDenied(auth, aicodeMode) || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) {
 		return antigravityModelCapabilityHints{}, false
 	}
 	activeGrantFP := coreauth.AntigravityAuthGrantFingerprint(auth)
@@ -1304,7 +1295,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			hints.suppressAICodeMetadata = true
 		}
 		cached := now.Before(entry.expiresAt) || now.Before(antigravityFailureNextRetryLocked(cacheKey, flightKey))
-		if antigravityCatalogScopeDenied(auth, aicodeMode) && !hints.strictAICodeDenial {
+		if coreauth.AntigravityCatalogScopeDenied(auth, aicodeMode) && !hints.strictAICodeDenial {
 			cached = false
 		}
 		var staleState antigravityPublishedSnapshotStaleState
@@ -2544,7 +2535,7 @@ func effectiveAntigravityV1InternalEndpoint(auth *coreauth.Auth) string {
 }
 
 func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth *coreauth.Auth, cfg *config.Config, aicodeMode string, baseURLs []string, proxyURL, accessToken, userAgent, cacheKey, routeFingerprint, snapshotRouteFingerprint string) antigravityModelCapabilityProbeResult {
-	if antigravityCatalogScopeDenied(auth, aicodeMode) {
+	if coreauth.AntigravityCatalogScopeDenied(auth, aicodeMode) {
 		return antigravityModelCapabilityProbeResult{hints: antigravityModelCapabilityHints{strictAICodeDenial: true}, status: antigravityProbeStatusForbidden}
 	}
 	if helps.HasAntigravityAICodeBareDenial(helps.AntigravityAICodeCacheKey(auth, ""), antigravityNowFunc()) {
@@ -3664,7 +3655,7 @@ func (s *Service) refreshAntigravityModels(ctx context.Context) {
 		needsPublish := s.antigravitySnapshotNeedsPublishLocked(snapshot, key, entry, routeFP)
 		seededStale := s.antigravitySeededSnapshotStaleLocked(snapshot, entry, routeFP)
 		staleRevoke := entry.hints.ModelIDs == nil && s.antigravityPublishedSnapshotStaleForRouteLocked(snapshot.ID, key, routeFP)
-		scopeRevoked := antigravityCatalogScopeDenied(snapshot, aicodeMode) && !entry.hints.strictAICodeDenial
+		scopeRevoked := coreauth.AntigravityCatalogScopeDenied(snapshot, aicodeMode) && !entry.hints.strictAICodeDenial
 		fresh := !needsPublish && !entry.checkSeededEnums && !seededStale && !staleRevoke && !scopeRevoked && ((antigravityNowFunc().Before(entry.expiresAt) && registered && persisted) || antigravityNowFunc().Before(antigravityFailureNextRetryLocked(key, failureKey)))
 		antigravityCapabilityMu.RUnlock()
 		if fresh {

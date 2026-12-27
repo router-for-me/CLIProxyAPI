@@ -403,9 +403,8 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 		if hasAntigravityTOSViolation(a) {
 			out[antigravityTOSViolationMetaKey] = true
 		}
-		if value, exists := a.Metadata["aicode_scope_granted"]; exists {
-			granted, _ := value.(bool)
-			out["aicode_scope_granted"] = granted
+		if scope := AntigravityAICodeScope(a.Metadata); scope != AICodeScopeUnknown {
+			out["aicode_scope_granted"] = scope == AICodeScopeGranted
 		}
 		if project := ResolveAntigravityAICodeQuotaProject(a); project != "" {
 			out["quota_project"] = project

@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 )
 
 // registerModelsForAuth (re)binds provider models in the global registry using the core auth ID as client identifier.
@@ -837,23 +838,7 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 		if resolved := modelconfig.ResolveModelInfo(name, modelType, model.GetThinking()); resolved.Thinking != nil {
 			info.Thinking = resolved.Thinking
 		}
-		lookupName := strings.TrimSpace(thinking.ParseSuffix(name).ModelName)
-		if lookupName == "" {
-			lookupName = name
-		}
-		if staticInfo := registry.LookupStaticModelInfoByChannel(lookupName, metadataChannel); staticInfo != nil {
-			info.SupportsDecisions = staticInfo.SupportsDecisions
-			info.NativeCapabilities = cloneModelInfoForCatalogRoute(staticInfo).NativeCapabilities
-			if len(info.SupportedInputModalities) == 0 && len(staticInfo.SupportedInputModalities) > 0 {
-				info.SupportedInputModalities = append([]string(nil), staticInfo.SupportedInputModalities...)
-			}
-			if len(info.SupportedOutputModalities) == 0 && len(staticInfo.SupportedOutputModalities) > 0 {
-				info.SupportedOutputModalities = append([]string(nil), staticInfo.SupportedOutputModalities...)
-			}
-			if len(info.SupportedGenerationMethods) == 0 && len(staticInfo.SupportedGenerationMethods) > 0 {
-				info.SupportedGenerationMethods = append([]string(nil), staticInfo.SupportedGenerationMethods...)
-			}
-		}
+		modelmetadata.ApplyConfiguredCapabilities(info, name, metadataChannel, registry.LookupStaticModelInfoByChannel)
 		out = append(out, info)
 	}
 	return out

@@ -2011,6 +2011,54 @@ func (s *testOutcomeAdvisorScheduler) AdviseSessionBindingWithOutcome(ctx contex
 	}, nil
 }
 
+func TestAdviseSessionBindingHostCommit(t *testing.T) {
+	first := &Auth{ID: "first", Provider: "Claude", Attributes: map[string]string{"priority": "5"}, Metadata: map[string]any{"private": true}}
+	second := &Auth{ID: "second", Provider: "codex"}
+	candidates := []*Auth{nil, first, {}, second}
+	s := &testOutcomeAdvisorScheduler{testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true}}
+	s.advise = func(ctx context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+		if len(req.Candidates) != 2 || req.Candidates[0].Provider != "claude" || req.Candidates[0].Priority != 5 ||
+			req.Candidates[0].Attributes != nil || req.Candidates[0].Metadata != nil {
+			t.Fatal("advisor received unfiltered candidate data")
+		}
+		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: " second "}, true, nil
+	}
+	meta := map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "first"}
+	request := SessionBindingRequest{Candidates: candidates, Metadata: meta}
+	if a, err := AdviseSessionBinding(t.Context(), s, request); err != nil || a.Called {
+		t.Fatalf("unexpected pinned advice: %+v %v", a, err)
+	}
+	delete(meta, cliproxyexecutor.PinnedAuthMetadataKey)
+	request.PreserveBinding = true
+	if preserved, errPreserve := AdviseSessionBinding(t.Context(), s, request); errPreserve != nil || preserved.Called {
+		t.Fatalf("unexpected preserved binding advice: %+v %v", preserved, errPreserve)
+	}
+	request.PreserveBinding = false
+	a, err := AdviseSessionBinding(t.Context(), s, request)
+	if err != nil || !a.Called || a.Auth != second || len(s.outcomes) != 0 {
+		t.Fatalf("expected speculative selection: %+v %v", a, err)
+	}
+	copyAdvice := a
+	a.Finish(meta, SessionBindingOutcome{Superseded: true, PropagateSelectionID: true})
+	copyAdvice.Finish(meta, SessionBindingOutcome{Bound: true})
+	if len(s.outcomes) != 1 || s.outcomes[0].result != pluginapi.SessionBindingOutcomeSuperseded ||
+		s.outcomes[0].selectionID == "" || meta[cliproxyexecutor.SelectionIDMetadataKey] != s.outcomes[0].selectionID {
+		t.Fatalf("unexpected terminal outcomes: %+v", s.outcomes)
+	}
+	s.advise = func(_ context.Context, req pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+		req.Candidates[0].ID = "excluded"
+		return pluginapi.SchedulerPickResponse{Handled: true, AuthID: "excluded"}, true, nil
+	}
+	rejected, errReject := AdviseSessionBinding(t.Context(), s, request)
+	if errReject != nil || !rejected.Called || rejected.Auth != nil {
+		t.Fatal("accepted a recommendation outside the original candidate set")
+	}
+	rejected.Finish(meta, SessionBindingOutcome{})
+	if len(s.outcomes) != 1 {
+		t.Fatal("invalid recommendation reported an outcome")
+	}
+}
+
 func TestSessionBindingAdvisor_Issue9120_ExplicitConcurrentSameBAndWarmHit(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{

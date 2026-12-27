@@ -42,17 +42,6 @@ func isPluginSchedulerActive(scheduler PluginScheduler) bool {
 	return true
 }
 
-func snapshotSessionBindingAdvisor(scheduler PluginScheduler) PluginSessionBindingAdvisor {
-	if scheduler == nil {
-		return nil
-	}
-	advisor, ok := scheduler.(PluginSessionBindingAdvisor)
-	if !ok || advisor == nil || !advisor.HasSessionBindingAdvisor() {
-		return nil
-	}
-	return advisor
-}
-
 type sessionBindingAdvisorContextKey struct{}
 
 func withSessionBindingAdvisor(ctx context.Context, advisor PluginSessionBindingAdvisor) context.Context {
@@ -2731,7 +2720,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
-	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
 	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()
@@ -3298,7 +3287,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	pluginScheduler, schedulerAcross := m.snapshotPluginScheduler()
 	pluginSchedulerActive := isPluginSchedulerActive(pluginScheduler)
-	sessionBindingAdvisor := snapshotSessionBindingAdvisor(pluginScheduler)
+	sessionBindingAdvisor, _ := pluginScheduler.(PluginSessionBindingAdvisor)
 	sessionBindingRestorer := snapshotSessionBindingRestorer(pluginScheduler)
 
 	m.mu.RLock()

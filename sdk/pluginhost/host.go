@@ -76,6 +76,23 @@ func New() *Host {
 	return &Host{inner: internalpluginhost.New()}
 }
 
+// ModelCatalogEntry pairs a published model with its currently available providers.
+// The Info field accepts *metadata.ModelInfo from sdk/cliproxy/modelcatalog/metadata.
+type ModelCatalogEntry = internalregistry.AvailableModelCatalogEntry
+
+// ModelCatalogSource returns available models for a trimmed, lowercase provider
+// or the complete catalog for "". Each entry must include its available providers.
+// The host filters and orders the snapshot and never falls back on a source error.
+type ModelCatalogSource = internalpluginhost.ModelCatalogSource
+
+// SetModelCatalogSource supplies this host's read-only host.model.catalog callback.
+// Passing nil restores the CPA registry. The source may be called concurrently.
+func (h *Host) SetModelCatalogSource(source ModelCatalogSource) {
+	if h != nil && h.inner != nil {
+		h.inner.SetModelCatalogSource(source)
+	}
+}
+
 // ApplyConfig applies plugin runtime configuration.
 func (h *Host) ApplyConfig(ctx context.Context, cfg RuntimeConfig) {
 	if h == nil || h.inner == nil {
