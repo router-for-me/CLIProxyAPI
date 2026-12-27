@@ -10,10 +10,10 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
-	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	applypatch "github.com/gemmux/cpa-translator/internal/client/codex/apply-patch"
+	"github.com/gemmux/cpa-translator/internal/signature"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 type interactionsSyntheticReasoningState struct {

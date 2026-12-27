@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // Applier implements thinking.ProviderApplier for the native Interactions API.

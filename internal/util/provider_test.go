@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // TestMaskSensitiveQueryMasksValue covers the related half of issue #6666:

@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 func TestConvertOpenAIRequestToGemini_StripsTrailingAssistantPrefill(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
 )
 
 // ModelSupportsWebSearch checks whether the given model supports native web search,

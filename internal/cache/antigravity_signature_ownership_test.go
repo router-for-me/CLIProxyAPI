@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
-	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
+	homekv "github.com/gemmux/cpa-translator/internal/home"
+	internalsignature "github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/signature/signaturetest"
 )
 
 func TestAntigravityCredentialSignatureOwnershipIsolation(t *testing.T) {

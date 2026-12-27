@@ -8,9 +8,9 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/antigravitycatalog"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 

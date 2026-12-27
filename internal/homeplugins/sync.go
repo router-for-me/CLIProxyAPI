@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
-	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
+	"github.com/gemmux/cpa-translator/internal/config"
+	"github.com/gemmux/cpa-translator/internal/util"
+	sdkconfig "github.com/gemmux/cpa-translator/sdk/config"
+	sdkpluginstore "github.com/gemmux/cpa-translator/sdk/pluginstore"
 	"gopkg.in/yaml.v3"
 )
 

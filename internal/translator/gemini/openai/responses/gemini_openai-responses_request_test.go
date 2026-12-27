@@ -9,8 +9,8 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"github.com/MoeForge/moego/ojson"
-	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	internalsignature "github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 const testResponsesGeminiThoughtSignature = "EjQKMgEMOdbHO0Gd+c9Mxk4ELwPGbpCEcp2mFfYYLix2UVtBH3fL8GECc4+JITVnHF4qZDsA"

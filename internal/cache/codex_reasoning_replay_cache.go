@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	homekv "github.com/gemmux/cpa-translator/internal/home"
+	"github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 

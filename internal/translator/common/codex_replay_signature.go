@@ -4,8 +4,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	sigcompat "github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/thinking"
 )
 
 // ResolveCodexReplayTargetModel returns the model name to use for reasoning

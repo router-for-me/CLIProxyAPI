@@ -3,7 +3,7 @@ package config_test
 import (
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/gemmux/cpa-translator/internal/config"
 )
 
 func TestGeminiAllowVertexSignaturesLegacyDecoding(t *testing.T) {

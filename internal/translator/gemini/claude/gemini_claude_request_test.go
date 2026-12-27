@@ -3,12 +3,12 @@ package claude
 import (
 	"errors"
 	"fmt"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
 	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	internalsignature "github.com/gemmux/cpa-translator/internal/signature"
 )
 
 func TestConvertClaudeRequestToGemini_ToolUseWithoutInputDefaultsToEmptyObject(t *testing.T) {

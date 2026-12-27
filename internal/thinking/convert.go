@@ -3,7 +3,7 @@ package thinking
 import (
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/registry"
 )
 
 // levelToBudgetMap defines the standard Level → Budget mapping.

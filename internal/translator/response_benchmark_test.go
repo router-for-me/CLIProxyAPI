@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	translatorapi "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
+	translatorapi "github.com/gemmux/cpa-translator/internal/translator/translator"
 )
 
 var benchmarkResponseTranslationOutput []byte

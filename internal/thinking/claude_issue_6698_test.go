@@ -4,9 +4,9 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/claude"
 )
 
 // claude-sonnet-5-5 rejects thinking.type="disabled" and requires "between_tools"

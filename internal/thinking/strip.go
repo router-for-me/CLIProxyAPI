@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // StripThinkingConfig removes thinking configuration fields from request body.

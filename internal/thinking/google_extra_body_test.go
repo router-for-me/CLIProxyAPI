@@ -3,7 +3,7 @@ package thinking_test
 import (
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/thinking"
 )
 
 func TestExtractReasoningEffort_ExtraBodyGoogleThinkingConfig(t *testing.T) {

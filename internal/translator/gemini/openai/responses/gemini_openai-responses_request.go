@@ -10,13 +10,13 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/misc"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	sigcompat "github.com/gemmux/cpa-translator/internal/signature"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
+	"github.com/gemmux/cpa-translator/internal/translator/gemini/common"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 const geminiResponsesThoughtSignature = "skip_thought_signature_validator"

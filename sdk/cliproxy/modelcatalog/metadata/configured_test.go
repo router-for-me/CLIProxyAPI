@@ -3,7 +3,7 @@ package metadata_test
 import (
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
+	"github.com/gemmux/cpa-translator/sdk/cliproxy/modelcatalog/metadata"
 )
 
 func TestApplyConfiguredCapabilities(t *testing.T) {

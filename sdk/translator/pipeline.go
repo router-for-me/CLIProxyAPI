@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/registry"
 )
 
 // RequestEnvelope represents a request in the translation pipeline.

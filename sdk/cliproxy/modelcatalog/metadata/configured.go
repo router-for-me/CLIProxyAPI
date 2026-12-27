@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/thinking"
 )
 
 // ModelInfo describes a configured or published model.

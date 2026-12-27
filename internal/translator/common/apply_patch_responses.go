@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	applypatch "github.com/gemmux/cpa-translator/internal/client/codex/apply-patch"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // NormalizeApplyPatchResponsesRequest adapts declarations and explicit custom patch history.

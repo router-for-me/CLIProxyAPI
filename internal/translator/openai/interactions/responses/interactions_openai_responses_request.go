@@ -6,11 +6,11 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
-	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/gemmux/cpa-translator/internal/cache"
+	applypatch "github.com/gemmux/cpa-translator/internal/client/codex/apply-patch"
+	"github.com/gemmux/cpa-translator/internal/signature"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 const syntheticResponsesIDPrefix = "resp_local_"
@@ -57,6 +57,9 @@ func ResolvePreviousResponseID(id string) (string, bool) {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
 		return "", false
+	}
+	if extID, ok := resolveExternalPreviousResponseID(trimmed); ok && extID != "" {
+		return extID, true
 	}
 	if !isSyntheticResponsesID(trimmed) {
 		return trimmed, true

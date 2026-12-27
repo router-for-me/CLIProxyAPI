@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	sdkpluginstore "github.com/gemmux/cpa-translator/sdk/pluginstore"
 	"gopkg.in/yaml.v3"
 )
 

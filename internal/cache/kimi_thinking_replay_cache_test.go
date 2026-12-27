@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	homekv "github.com/gemmux/cpa-translator/internal/home"
 )
 
 type fakeKimiThinkingReplayKVClient struct {

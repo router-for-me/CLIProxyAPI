@@ -5,7 +5,7 @@
 package config
 
 import (
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internalconfig "github.com/gemmux/cpa-translator/internal/config"
 	"gopkg.in/yaml.v3"
 )
 

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpfetch"
+	"github.com/gemmux/cpa-translator/internal/httpfetch"
 	log "github.com/sirupsen/logrus"
 )
 

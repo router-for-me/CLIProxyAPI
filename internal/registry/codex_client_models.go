@@ -5,7 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
+	"github.com/gemmux/cpa-translator/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 

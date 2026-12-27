@@ -3,11 +3,11 @@ package responses
 import (
 	"context"
 
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	. "github.com/gemmux/cpa-translator/internal/constant"
+	"github.com/gemmux/cpa-translator/internal/interfaces"
+	"github.com/gemmux/cpa-translator/internal/translator/common"
+	"github.com/gemmux/cpa-translator/internal/translator/translator"
+	sdktranslator "github.com/gemmux/cpa-translator/sdk/translator"
 )
 
 func init() {

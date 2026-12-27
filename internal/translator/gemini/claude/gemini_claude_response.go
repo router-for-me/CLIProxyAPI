@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	geminicommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	translatorcommon "github.com/gemmux/cpa-translator/internal/translator/common"
+	geminicommon "github.com/gemmux/cpa-translator/internal/translator/gemini/common"
+	"github.com/gemmux/cpa-translator/internal/util"
 )
 
 // Params holds parameters for response conversion.

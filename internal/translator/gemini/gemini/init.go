@@ -1,9 +1,9 @@
 package gemini
 
 import (
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
+	. "github.com/gemmux/cpa-translator/internal/constant"
+	"github.com/gemmux/cpa-translator/internal/interfaces"
+	"github.com/gemmux/cpa-translator/internal/translator/translator"
 )
 
 // Register a no-op response translator and a request normalizer for Gemini→Gemini.

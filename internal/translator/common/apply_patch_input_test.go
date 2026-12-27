@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
+	applypatch "github.com/gemmux/cpa-translator/internal/client/codex/apply-patch"
 )
 
 func TestApplyPatchInputDecoderEverySplit(t *testing.T) {

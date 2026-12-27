@@ -4,13 +4,13 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/antigravity"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/gemini"
-	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/openai"
+	"github.com/gemmux/cpa-translator/internal/registry"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/antigravity"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/claude"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/codex"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/gemini"
+	_ "github.com/gemmux/cpa-translator/internal/thinking/provider/openai"
 )
 
 func TestApplyThinking_NonThinkingModelStripsBlankAndNullEffortFields(t *testing.T) {

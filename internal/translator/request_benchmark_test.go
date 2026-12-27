@@ -8,7 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
-	translatorapi "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
+	translatorapi "github.com/gemmux/cpa-translator/internal/translator/translator"
 )
 
 const benchmarkHistorySentinel = "benchmark-final-history-turn"

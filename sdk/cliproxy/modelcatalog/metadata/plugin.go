@@ -1,6 +1,6 @@
 package metadata
 
-import "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+import "github.com/gemmux/cpa-translator/sdk/pluginapi"
 
 // FromPluginModel copies a plugin declaration into a writable catalog entry.
 func FromPluginModel(model pluginapi.ModelInfo) *ModelInfo {

@@ -5,8 +5,8 @@
 package xai
 
 import (
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
+	"github.com/gemmux/cpa-translator/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/thinking/provider/codex"
 )
 
 // Applier implements thinking.ProviderApplier for xAI models.

@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/gemmux/cpa-translator/internal/thinking"
 )
 
 // ApplyOpenAIModalitiesToGeminiDoc maps OpenAI-style modalities (e.g. ["text", "image"])

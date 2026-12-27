@@ -6,8 +6,8 @@ package util
 import (
 	"net/http"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
+	"github.com/gemmux/cpa-translator/sdk/config"
+	"github.com/gemmux/cpa-translator/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 )
 
