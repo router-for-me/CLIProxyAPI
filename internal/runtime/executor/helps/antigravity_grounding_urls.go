@@ -12,10 +12,8 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	log "github.com/sirupsen/logrus"
@@ -124,22 +122,14 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	}
 	client, cleanup := newAntigravityGroundingHTTP11Client(ctx, cfg, auth)
 	defer cleanup()
-	var accountTrack string
-	if auth != nil {
-		accountTrack = antigravity.AccountTrackForMetadata(auth.Metadata)
-	}
-	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), accountTrack, rawURL)
+	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, auth, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
 		antigravityGroundingURLCache.Set(cacheKey, resolved)
 	}
 	return resolved
 }
 
-func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, trimmedBase, trimmedToken, userAgent, rawURL string) string {
-	return resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx, client, trimmedBase, trimmedToken, userAgent, "", rawURL)
-}
-
-func resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx context.Context, client *http.Client, trimmedBase, trimmedToken, userAgent, accountTrack, rawURL string) string {
+func resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx context.Context, client *http.Client, auth *cliproxyauth.Auth, trimmedBase, trimmedToken, userAgent, rawURL string) string {
 	if client == nil || !isAntigravityVertexSearchRedirect(rawURL) || trimmedBase == "" || trimmedToken == "" || cliproxyauth.IsAntigravityAICodeHost(trimmedBase) {
 		return rawURL
 	}
@@ -159,7 +149,7 @@ func resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx context.Cont
 	req.Header.Set("Authorization", "Bearer "+trimmedToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
-	antigravityhttp.ApplyAccountTrack(req, accountTrack)
+	ApplyAntigravityAccountTrack(req, auth)
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -353,13 +343,9 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 		}
 		defer cleanup()
 
-		var accountTrack string
-		if auth != nil {
-			accountTrack = antigravity.AccountTrackForMetadata(auth.Metadata)
-		}
 		resolveOne := func(rawURI string) string {
 			if useRewriteURI {
-				return resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx, client, trimmedBase, trimmedToken, userAgent, accountTrack, rawURI)
+				return resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, auth, trimmedBase, trimmedToken, userAgent, rawURI)
 			}
 			return resolveAntigravityGroundingURLWithClient(ctx, client, userAgent, rawURI)
 		}

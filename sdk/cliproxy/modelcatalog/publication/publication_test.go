@@ -91,6 +91,40 @@ func TestVertexPublication(t *testing.T) {
 	}
 }
 
+func TestAntigravityStaticAndDeprecatedRoutesWithoutLiveDescriptors(t *testing.T) {
+	const id = sdkauth.AntigravityOrchestratorProModelID
+	static := []*metadata.ModelInfo{{ID: id}}
+	const endpoint = sdkauth.AntigravityModelBaseURLDaily
+	persisted := sdkauth.BuildPersistedAntigravityCapabilityHints("project", endpoint, sdkauth.AntigravityModelCapabilityHints{
+		ModelIDs:                map[string]struct{}{id: {}},
+		CatalogModels:           map[string]sdkauth.AntigravityCatalogModel{id: {}},
+		DeprecatedModelReroutes: map[string]string{"old-model": id},
+	})
+	hints, ok := sdkauth.ParsePersistedAntigravityCapabilityHints(map[string]any{sdkauth.AntigravityPersistedHintsMetaKey: persisted}, "project", endpoint)
+	if !ok || len(hints.CatalogModels) != 0 {
+		t.Fatal("expected persisted model IDs without live descriptors")
+	}
+	public, candidates := publication.BuildAntigravityCatalog(static, hints, publication.AntigravityOptions{Business: true})
+	for _, models := range [][]*metadata.ModelInfo{public, candidates} {
+		if len(models) != 2 || models[0].ID != id || models[1].ID != "old-model" || models[1].SourceModelID != id {
+			t.Fatalf("lost static or deprecated model on cold start: %+v", models)
+		}
+	}
+	public, candidates = publication.BuildAntigravityCatalog(static, hints, publication.AntigravityOptions{})
+	if len(public)+len(candidates) != 0 {
+		t.Fatal("consumer published a business-only model")
+	}
+	unknown, _ := publication.BuildAntigravityCatalog(static, sdkauth.AntigravityModelCapabilityHints{}, publication.AntigravityOptions{Business: true})
+	if len(unknown) != 0 {
+		t.Fatal("business-only model published without an upstream grant")
+	}
+	hints.UnavailableModelIDs = map[string]struct{}{id: {}}
+	public, candidates = publication.BuildAntigravityCatalog(static, hints, publication.AntigravityOptions{Business: true})
+	if len(public)+len(candidates) != 0 {
+		t.Fatal("unavailable target published directly or through a deprecated route")
+	}
+}
+
 func TestAntigravityCatalogIsolation(t *testing.T) {
 	const family = "gemini-4-neon"
 	const low = family + "-low"

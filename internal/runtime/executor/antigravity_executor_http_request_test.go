@@ -565,6 +565,46 @@ func TestAntigravityHttpRequest_SetsHostAndCustomAuthHeaders(t *testing.T) {
 	})
 }
 
+func TestAntigravityAccountTrackForConfiguredUpstream(t *testing.T) {
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "")
+	const proxy = "https://proxy.example.com:8443"
+	exec := NewAntigravityExecutor(&config.Config{})
+	for _, tc := range []struct {
+		name, configured, base, host, explicit, want string
+	}{
+		{name: "configured proxy", configured: proxy, base: proxy, want: "business"},
+		{name: "local proxy", configured: "http://127.0.0.1:8090", base: "http://127.0.0.1:8090", want: "business"},
+		{name: "not configured", base: proxy},
+		{name: "insecure remote", configured: "http://proxy.example.com", base: "http://proxy.example.com"},
+		{name: "different origin", configured: proxy, base: "https://proxy.example.com"},
+		{name: "different Host", configured: proxy, base: proxy, host: "other.example.com"},
+		{name: "explicit header", configured: proxy, base: proxy, explicit: "consumer", want: "consumer"},
+		{name: "AICode", configured: "https://aicode.googleapis.com", base: "https://aicode.googleapis.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &cliproxyauth.Auth{
+				Provider:   "antigravity",
+				Metadata:   map[string]any{"oauth_client": "unified", "account_track": "business"},
+				Attributes: map[string]string{"base_url": tc.configured},
+			}
+			if tc.host != "" {
+				auth.Attributes["header:Host"] = tc.host
+			}
+			if tc.explicit != "" {
+				auth.Attributes["header:X-Aicode-Account-Track"] = tc.explicit
+			}
+			req, err := exec.buildAntigravityUpstreamHTTPRequest(t.Context(), auth, tc.base, "/v1internal:generateContent", false, "", "token", []byte("{}"), antigravityRequestOptions{}, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := req.Header.Get("X-Aicode-Account-Track"); got != tc.want {
+				t.Fatalf("account track = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAntigravityExecutorAccountTrackRedirectGuard(t *testing.T) {
 	auth := &cliproxyauth.Auth{
 		ID:       "ag-unified-redirect",

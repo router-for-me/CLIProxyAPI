@@ -23,6 +23,10 @@ func IsTrustedCloudCodeTarget(target *url.URL, hostOverride string) bool {
 		!trustedAuthority(target.Host) || (hostOverride != "" && hostOverride != target.Host && !trustedAuthority(hostOverride)) {
 		return false
 	}
+	return cloudCodePath(target)
+}
+
+func cloudCodePath(target *url.URL) bool {
 	p := target.EscapedPath()
 	return (p == "/v1internal" || strings.HasPrefix(p, "/v1internal:") || strings.HasPrefix(p, "/v1internal/")) &&
 		path.Clean(target.Path) == strings.TrimSuffix(target.Path, "/")
@@ -48,10 +52,24 @@ func trustedAuthority(authority string) bool {
 // are finalized. It reports whether the header was automatically added. Callers
 // following redirects should install AccountTrackRedirectPolicy in that case.
 func ApplyAccountTrack(req *http.Request, track string) bool {
+	return ApplyAccountTrackForEndpoint(req, track, "")
+}
+
+// ApplyAccountTrackForEndpoint also permits the exact Cloud Code origin validated
+// by the administrator endpoint resolver. Never infer it from the request or a redirect.
+func ApplyAccountTrackForEndpoint(req *http.Request, track, adminOrigin string) bool {
 	track = strings.TrimSpace(track)
 	if (track != AccountTrackConsumer && track != AccountTrackBusiness) || req == nil ||
-		!IsTrustedCloudCodeTarget(req.URL, req.Host) || req.Header.Get(AccountTrackHeader) != "" {
+		req.URL == nil || req.Header.Get(AccountTrackHeader) != "" {
 		return false
+	}
+	if !IsTrustedCloudCodeTarget(req.URL, req.Host) {
+		target := req.URL
+		if adminOrigin == "" || target.User != nil || target.Opaque != "" ||
+			!strings.EqualFold(target.Scheme+"://"+target.Host, adminOrigin) ||
+			(req.Host != "" && !strings.EqualFold(req.Host, target.Host)) || !cloudCodePath(target) {
+			return false
+		}
 	}
 	if req.Header == nil {
 		req.Header = make(http.Header)

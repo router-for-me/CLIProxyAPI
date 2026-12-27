@@ -75,7 +75,8 @@ func (c *antigravityCatalog) allowed(id string) bool {
 	}
 	switch id {
 	case sdkauth.AntigravityOrchestratorProModelID, sdkauth.AntigravityOrchestratorProG1ModelID, sdkauth.AntigravityOrchestratorWorkerModelID:
-		_, listed := c.CatalogModels[id]
+		// Persisted grants retain the exact upstream IDs, but not live descriptors.
+		_, listed := c.ModelIDs[id]
 		return c.business && listed
 	}
 	return true

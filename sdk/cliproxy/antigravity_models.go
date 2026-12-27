@@ -2556,6 +2556,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth),
 			BaseURLs:   v1internalURLs, ProxyURL: proxyURL, AccessToken: accessToken, ProjectID: project, UserAgent: userAgent,
 			AccountTrack: antigravity.AccountTrackForMetadata(auth.Metadata),
+			AdminBaseURL: coreauth.AntigravityAdminModelBaseURL(auth),
 		})
 	}
 	explicit := aicodeMode == internalconfig.AntigravityAICodeEndpointModeV1Alpha

@@ -406,9 +406,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
-	if auth != nil {
-		antigravityhttp.ApplyAccountTrack(httpReq, antigravity.AccountTrackForMetadata(auth.Metadata))
-	}
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}

@@ -44,6 +44,27 @@ func TestApplyAccountTrack(t *testing.T) {
 	}
 }
 
+func TestAccountTrackConfiguredOriginIsInitialOnly(t *testing.T) {
+	const origin = "https://proxy.example.com:8443"
+	for _, path := range []string{"/v1alpha:rpc", "/v1internalFake:rpc", "/v1internal/%2e%2e/v1alpha:rpc"} {
+		req := httptest.NewRequest(http.MethodPost, origin+path, nil)
+		if ApplyAccountTrackForEndpoint(req, AccountTrackBusiness, origin) {
+			t.Errorf("unexpected track for %s", path)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, origin+"/v1internal:rpc", nil)
+	if !ApplyAccountTrackForEndpoint(req, AccountTrackBusiness, origin) {
+		t.Fatal("missing initial track")
+	}
+	next := req.Clone(t.Context())
+	if err := AccountTrackRedirectPolicy(nil)(next, []*http.Request{req}); err != nil {
+		t.Fatal(err)
+	}
+	if next.Header.Get(AccountTrackHeader) != "" {
+		t.Fatal("configured origin was trusted on redirect")
+	}
+}
+
 func TestAccountTrackExplicitAndMissing(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, trustedRPC, nil)
 	if ApplyAccountTrack(req, "") || ApplyAccountTrack(req, "invalid") || req.Header.Get(AccountTrackHeader) != "" {
