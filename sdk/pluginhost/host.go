@@ -9,6 +9,7 @@ import (
 	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
@@ -417,51 +418,9 @@ func registryModelsToPluginModels(models []*internalregistry.ModelInfo) []ModelI
 		if model == nil {
 			continue
 		}
-		out = append(out, registryModelToPluginModel(model))
+		out = append(out, modelmetadata.ToPluginModel(model))
 	}
 	return out
-}
-
-func registryModelToPluginModel(model *internalregistry.ModelInfo) ModelInfo {
-	if model == nil {
-		return ModelInfo{}
-	}
-	return ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int64(model.InputTokenLimit),
-		OutputTokenLimit:           int64(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int64(model.ContextLength),
-		MaxCompletionTokens:        int64(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   thinkingSupportToPlugin(model.Thinking),
-		SupportsDecisions:          model.SupportsDecisions,
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func thinkingSupportToPlugin(thinking *internalregistry.ThinkingSupport) *ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
 }
 
 func cloneStringSlice(in []string) []string {
