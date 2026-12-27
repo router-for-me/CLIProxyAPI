@@ -12,7 +12,9 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 )
@@ -385,11 +387,21 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		if targetProvider == "" {
 			targetProvider = strings.TrimSpace(effectiveTargetAuth.Provider)
 		}
+		targetServer := ""
+		if strings.EqualFold(targetProvider, opencodeauth.ProviderID) {
+			server, errServer := sdkAuth.ResolveOpenCodeServer(effectiveTargetAuth)
+			if errServer != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "credential server is invalid"})
+				return
+			}
+			targetServer = server
+		}
 		c.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{
 			AuthID:           targetAuth.ID,
 			FileName:         targetFileName,
 			Path:             targetPath,
 			Provider:         targetProvider,
+			Server:           targetServer,
 			Email:            targetEmail,
 			AccountID:        targetAccountID,
 			OrganizationID:   targetOrgID,
@@ -413,6 +425,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestKimiToken(c)
 	case "kimi-ai":
 		h.RequestKimiAIToken(c)
+	case "opencode":
+		h.RequestOpenCodeToken(c)
 	case "xai":
 		h.RequestXAIToken(c)
 	case "devin":

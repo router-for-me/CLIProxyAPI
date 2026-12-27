@@ -70,6 +70,157 @@ func CountOpenAIChatTokens(enc tokenizer.Codec, payload []byte) (int64, error) {
 	return int64(count), nil
 }
 
+// CountGeminiContentTokens approximates prompt tokens for Gemini generateContent payloads.
+func CountGeminiContentTokens(enc tokenizer.Codec, payload []byte) (int64, error) {
+	if enc == nil {
+		return 0, fmt.Errorf("encoder is nil")
+	}
+	if len(payload) == 0 {
+		return 0, nil
+	}
+
+	root := util.ParseGJSONBytesNoCopy(payload)
+	segments := make([]string, 0, 32)
+	collectGeminiContents(root.Get("contents"), &segments)
+	collectGeminiSystemInstruction(root, &segments)
+	collectGeminiTools(root.Get("tools"), &segments)
+	if toolConfig := root.Get("toolConfig"); toolConfig.Exists() {
+		addIfNotEmpty(&segments, toolConfig.Raw)
+	} else if toolConfig := root.Get("tool_config"); toolConfig.Exists() {
+		addIfNotEmpty(&segments, toolConfig.Raw)
+	}
+	joined := strings.TrimSpace(strings.Join(segments, "\n"))
+	if joined == "" {
+		return 0, nil
+	}
+	count, err := enc.Count(joined)
+	if err != nil {
+		return 0, err
+	}
+	return int64(count), nil
+}
+
+func collectGeminiContents(contents ojson.Result, segments *[]string) {
+	if !contents.Exists() || !contents.IsArray() {
+		return
+	}
+	contents.ForEach(func(_, content ojson.Result) bool {
+		addIfNotEmpty(segments, content.Get("role").String())
+		collectGeminiParts(content.Get("parts"), segments)
+		return true
+	})
+}
+
+func collectGeminiSystemInstruction(root ojson.Result, segments *[]string) {
+	node := root.Get("systemInstruction")
+	if !node.Exists() {
+		node = root.Get("system_instruction")
+	}
+	if !node.Exists() {
+		return
+	}
+	if parts := node.Get("parts"); parts.Exists() && parts.IsArray() {
+		collectGeminiParts(parts, segments)
+		return
+	}
+	if node.Type == ojson.String {
+		addIfNotEmpty(segments, node.String())
+		return
+	}
+	addIfNotEmpty(segments, node.Raw)
+}
+
+func collectGeminiParts(parts ojson.Result, segments *[]string) {
+	if !parts.Exists() || !parts.IsArray() {
+		return
+	}
+	parts.ForEach(func(_, part ojson.Result) bool {
+		addIfNotEmpty(segments, part.Get("text").String())
+		if fc := part.Get("functionCall"); fc.Exists() {
+			addIfNotEmpty(segments, fc.Get("name").String())
+			if args := fc.Get("args"); args.Exists() {
+				addIfNotEmpty(segments, args.Raw)
+			}
+		}
+		if fc := part.Get("function_call"); fc.Exists() {
+			addIfNotEmpty(segments, fc.Get("name").String())
+			if args := fc.Get("args"); args.Exists() {
+				addIfNotEmpty(segments, args.Raw)
+			}
+		}
+		if fr := part.Get("functionResponse"); fr.Exists() {
+			addIfNotEmpty(segments, fr.Get("name").String())
+			if response := fr.Get("response"); response.Exists() {
+				addIfNotEmpty(segments, response.Raw)
+			}
+		}
+		if fr := part.Get("function_response"); fr.Exists() {
+			addIfNotEmpty(segments, fr.Get("name").String())
+			if response := fr.Get("response"); response.Exists() {
+				addIfNotEmpty(segments, response.Raw)
+			}
+		}
+		if inline := part.Get("inlineData"); inline.Exists() {
+			addIfNotEmpty(segments, inline.Get("mimeType").String())
+			addIfNotEmpty(segments, inline.Get("data").String())
+		}
+		if inline := part.Get("inline_data"); inline.Exists() {
+			addIfNotEmpty(segments, inline.Get("mime_type").String())
+			addIfNotEmpty(segments, inline.Get("data").String())
+		}
+		if file := part.Get("fileData"); file.Exists() {
+			addIfNotEmpty(segments, file.Get("mimeType").String())
+			addIfNotEmpty(segments, file.Get("fileUri").String())
+		}
+		if file := part.Get("file_data"); file.Exists() {
+			addIfNotEmpty(segments, file.Get("mime_type").String())
+			addIfNotEmpty(segments, file.Get("file_uri").String())
+		}
+		if code := part.Get("executableCode"); code.Exists() {
+			addIfNotEmpty(segments, code.Get("code").String())
+		}
+		if code := part.Get("executable_code"); code.Exists() {
+			addIfNotEmpty(segments, code.Get("code").String())
+		}
+		if result := part.Get("codeExecutionResult"); result.Exists() {
+			addIfNotEmpty(segments, result.Get("output").String())
+		}
+		if result := part.Get("code_execution_result"); result.Exists() {
+			addIfNotEmpty(segments, result.Get("output").String())
+		}
+		return true
+	})
+}
+
+func collectGeminiTools(tools ojson.Result, segments *[]string) {
+	if !tools.Exists() || !tools.IsArray() {
+		return
+	}
+	tools.ForEach(func(_, tool ojson.Result) bool {
+		declarations := tool.Get("functionDeclarations")
+		if !declarations.Exists() {
+			declarations = tool.Get("function_declarations")
+		}
+		if declarations.Exists() && declarations.IsArray() {
+			declarations.ForEach(func(_, declaration ojson.Result) bool {
+				addIfNotEmpty(segments, declaration.Get("name").String())
+				addIfNotEmpty(segments, declaration.Get("description").String())
+				if params := declaration.Get("parameters"); params.Exists() {
+					addIfNotEmpty(segments, params.Raw)
+				} else if params := declaration.Get("parametersJsonSchema"); params.Exists() {
+					addIfNotEmpty(segments, params.Raw)
+				} else if params := declaration.Get("parameters_json_schema"); params.Exists() {
+					addIfNotEmpty(segments, params.Raw)
+				}
+				return true
+			})
+			return true
+		}
+		addIfNotEmpty(segments, tool.Raw)
+		return true
+	})
+}
+
 // BuildOpenAIUsageJSON returns a minimal usage structure understood by downstream translators.
 func BuildOpenAIUsageJSON(count int64) []byte {
 	return []byte(fmt.Sprintf(`{"usage":{"prompt_tokens":%d,"completion_tokens":0,"total_tokens":%d}}`, count, count))

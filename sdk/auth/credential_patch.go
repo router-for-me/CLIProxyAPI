@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -142,6 +143,27 @@ func normalizeAuthFilePatchFields(fields map[string]json.RawMessage) (map[string
 		}
 	}
 	return normalized, nil
+}
+
+// ValidateForAuth checks provider-specific field values against the target credential.
+func (p *CredentialFieldPatch) ValidateForAuth(a *coreauth.Auth) error {
+	if p == nil || a == nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(a.Provider), opencodeauth.ProviderID) {
+		return nil
+	}
+	for path := range p.fields {
+		if strings.HasPrefix(path, "server.") {
+			return fmt.Errorf("server does not support nested fields")
+		}
+	}
+	if rawServer, exists := p.fields["server"]; exists {
+		if errServer := validateOpenCodeServerValue(rawServer); errServer != nil {
+			return errServer
+		}
+	}
+	return nil
 }
 
 // Apply updates metadata and the attributes used for dispatch in one operation.

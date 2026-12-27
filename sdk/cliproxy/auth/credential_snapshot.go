@@ -216,13 +216,21 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 		return false
 	}
 	changed := false
-	published := UsesPublishedCredentialModels(shared.Provider)
-	prefix := strings.ToLower(strings.TrimSpace(shared.Provider)) + "/"
+	prefixes := PublishedModelPrefixes(shared.Provider)
+	published := len(prefixes) > 0
 	for key, outer := range local.ModelStates {
 		// A legacy peer can still sync a bare execution after this node has
-		// already stored the qualified success or reset watermark.
-		if published && !strings.HasPrefix(strings.ToLower(key), prefix) {
-			key = publishedFeedbackStateKey(prefix, canonicalModelKey(key), shared.ModelStates)
+		// already stored the qualified success or reset watermark. Multi-prefix
+		// providers keep bare keys isolated because their namespaces may share IDs.
+		if published {
+			if _, hasPrefix := matchPublishedModelPrefix(prefixes, key); !hasPrefix {
+				if len(prefixes) == 1 {
+					key = publishedFeedbackStateKey(prefixes, canonicalModelKey(key), shared.ModelStates)
+				} else {
+					// A bare legacy key cannot identify which namespace owns the state.
+					continue
+				}
+			}
 		}
 		if outer == nil {
 			continue

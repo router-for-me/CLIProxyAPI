@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -462,10 +463,10 @@ func isIdentitylessOAuthProvider(provider string) bool {
 }
 
 func matchesOAuthRecoveryTarget(target oauthRecoveryTarget, email, accountID, candidateFileName string) bool {
-	return matchesOAuthRecoveryTargetWithOrg(target, email, accountID, "", candidateFileName)
+	return matchesOAuthRecoveryTargetWithOrg(target, email, accountID, "", "", candidateFileName)
 }
 
-func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accountID, organizationID, candidateFileName string) bool {
+func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accountID, organizationID, server, candidateFileName string) bool {
 	targetAccountID := strings.TrimSpace(target.AccountID)
 	targetEmail := strings.TrimSpace(target.Email)
 	targetOrgID := strings.TrimSpace(target.OrganizationID)
@@ -475,6 +476,24 @@ func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accoun
 
 	if targetOrgID != "" {
 		if gotOrgID == "" || !strings.EqualFold(gotOrgID, targetOrgID) {
+			return false
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(target.Provider), opencodeauth.ProviderID) {
+		targetServer := strings.TrimSpace(target.Server)
+		if targetServer == "" {
+			targetServer = opencodeauth.DefaultConsoleServer
+		}
+		normalizedTarget, errTarget := opencodeauth.NormalizeServer(targetServer)
+		if errTarget != nil {
+			return false
+		}
+		normalizedGot, errGot := opencodeauth.NormalizeServer(strings.TrimSpace(server))
+		if errGot != nil || normalizedGot != normalizedTarget {
+			return false
+		}
+		if gotAccountID != targetAccountID || gotOrgID != targetOrgID {
 			return false
 		}
 	}
@@ -514,9 +533,17 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 	}
 	gotEmail, gotAccountID := authIdentityEmailAndAccountID(record)
 	gotOrgID := authIdentityOrganizationID(record)
+	gotServer := ""
+	if strings.EqualFold(strings.TrimSpace(record.Provider), opencodeauth.ProviderID) {
+		resolved, errServer := sdkAuth.ResolveOpenCodeServer(record)
+		if errServer != nil {
+			return false
+		}
+		gotServer = resolved
+	}
 	candidateFileName := coreauth.EnsureAuthJSONFileName(firstNonEmpty(strings.TrimSpace(record.FileName), strings.TrimSpace(record.ID)))
 
-	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
+	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, gotServer, candidateFileName) {
 		return false
 	}
 
@@ -751,6 +778,15 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 			accessToken = strings.TrimSpace(storage.AccessToken)
 			refreshToken = strings.TrimSpace(storage.RefreshToken)
 		}
+	case *opencodeauth.TokenStorage:
+		if storage != nil {
+			accessToken = strings.TrimSpace(storage.AccessToken)
+			refreshToken = strings.TrimSpace(storage.RefreshToken)
+			accountID = strings.TrimSpace(storage.UserID)
+			if email == "" {
+				email = strings.TrimSpace(storage.Email)
+			}
+		}
 	case *xaiauth.TokenStorage:
 		if storage != nil {
 			accessToken = strings.TrimSpace(storage.AccessToken)
@@ -783,6 +819,9 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 		if accountID == "" {
 			accountID, _ = auth.Metadata["account_id"].(string)
 		}
+		if accountID == "" {
+			accountID, _ = auth.Metadata["user_id"].(string)
+		}
 	}
 	if auth.Attributes != nil {
 		if accessToken == "" {
@@ -814,6 +853,9 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 					}
 					if accountID == "" {
 						accountID, _ = rawMap["account_id"].(string)
+					}
+					if accountID == "" {
+						accountID, _ = rawMap["user_id"].(string)
 					}
 					if email == "" {
 						email, _ = rawMap["email"].(string)
@@ -1886,6 +1928,15 @@ func authIdentityEmailAndAccountID(auth *coreauth.Auth) (email string, accountID
 			if storage != nil && email == "" {
 				email = strings.TrimSpace(storage.Email)
 			}
+		case *opencodeauth.TokenStorage:
+			if storage != nil {
+				if accountID == "" {
+					accountID = strings.TrimSpace(storage.UserID)
+				}
+				if email == "" {
+					email = strings.TrimSpace(storage.Email)
+				}
+			}
 		}
 	}
 	if (accountID == "" || email == "") && auth.Storage != nil {
@@ -1919,14 +1970,23 @@ func authIdentityOrganizationID(auth *coreauth.Auth) string {
 		return ""
 	}
 	if auth.Metadata != nil {
-		if raw, ok := auth.Metadata["organization_uuid"].(string); ok {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				return trimmed
+		for _, key := range []string{"org_id", "organization_uuid"} {
+			if raw, ok := auth.Metadata[key].(string); ok {
+				if trimmed := strings.TrimSpace(raw); trimmed != "" {
+					return trimmed
+				}
 			}
 		}
 	}
 	if auth.Attributes != nil {
-		if trimmed := strings.TrimSpace(auth.Attributes["organization_uuid"]); trimmed != "" {
+		for _, key := range []string{"org_id", "organization_uuid"} {
+			if trimmed := strings.TrimSpace(auth.Attributes[key]); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if storage, ok := auth.Storage.(*opencodeauth.TokenStorage); ok && storage != nil {
+		if trimmed := strings.TrimSpace(storage.OrgID); trimmed != "" {
 			return trimmed
 		}
 	}
@@ -1940,9 +2000,11 @@ func authIdentityOrganizationID(auth *coreauth.Auth) string {
 			if raw := rawer.RawJSON(); len(raw) > 0 {
 				var rawMap map[string]any
 				if json.Unmarshal(raw, &rawMap) == nil {
-					if rawOrg, okOrg := rawMap["organization_uuid"].(string); okOrg {
-						if trimmed := strings.TrimSpace(rawOrg); trimmed != "" {
-							return trimmed
+					for _, key := range []string{"org_id", "organization_uuid"} {
+						if rawOrg, okOrg := rawMap[key].(string); okOrg {
+							if trimmed := strings.TrimSpace(rawOrg); trimmed != "" {
+								return trimmed
+							}
 						}
 					}
 				}

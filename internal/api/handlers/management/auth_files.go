@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -362,6 +363,7 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 	// Get models from registry
 	reg := registry.GetGlobalRegistry()
 	models := reg.GetModelsForClient(authID)
+	isV8 := c.GetBool(ConfigV8ContextKey)
 
 	result := make([]gin.H, 0, len(models))
 	for _, m := range models {
@@ -376,6 +378,9 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 		}
 		if m.OwnedBy != "" {
 			entry["owned_by"] = m.OwnedBy
+		}
+		if isV8 && m.SourceModelID != "" {
+			entry["source_model_id"] = m.SourceModelID
 		}
 		result = append(result, entry)
 	}
@@ -427,8 +432,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [9]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier")
+			var fieldBuf [12]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", "org_id", "org_name", "server")
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -490,6 +495,25 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 				if rateLimitTier := fields[8]; rateLimitTier.Exists() && rateLimitTier.Type == ojson.String {
 					if trimmed := strings.TrimSpace(rateLimitTier.String()); trimmed != "" {
 						fileData["rate_limit_tier"] = strings.Clone(trimmed)
+					}
+				}
+			}
+			if isV8 && strings.EqualFold(strings.TrimSpace(typeValue), "opencode") {
+				for index, key := range []string{"org_id", "org_name", "server"} {
+					field := fields[9+index]
+					if !field.Exists() || field.Type != ojson.String {
+						continue
+					}
+					value := sanitizeOpenCodeMetadataValue(field.String())
+					if key == "server" {
+						normalized, errServer := opencodeauth.NormalizeServer(value)
+						if errServer != nil {
+							continue
+						}
+						value = normalized
+					}
+					if value != "" {
+						fileData[key] = value
 					}
 				}
 			}
@@ -885,6 +909,19 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			}
 			entry["renewal_event"] = event
 		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "opencode") {
+			if orgID := sanitizeOpenCodeMetadataValue(authIdentityOrganizationID(auth)); orgID != "" {
+				entry["org_id"] = orgID
+			}
+			if orgName := sanitizeOpenCodeMetadataValue(sdkAuth.OpenCodeOrgName(auth)); orgName != "" {
+				entry["org_name"] = orgName
+			}
+			if server, errServer := sdkAuth.ResolveOpenCodeServer(auth); errServer == nil {
+				if value := sanitizeOpenCodeMetadataValue(server); value != "" {
+					entry["server"] = value
+				}
+			}
+		}
 	}
 	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		entry["siwc_bind_supported"] = siwcBindEligible(auth)
@@ -1056,6 +1093,24 @@ func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {
 		return nil
 	}
 	return result
+}
+
+func sanitizeOpenCodeMetadataValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 256 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func authEmail(auth *coreauth.Auth) string {

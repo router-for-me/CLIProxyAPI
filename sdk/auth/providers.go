@@ -32,6 +32,7 @@ func builtInGrants(register func(Authenticator, string, string, ...string)) {
 	register(NewKimiAuthenticator(), "", "kimi")
 	register(NewKimiAIAuthenticator(), "", "kimi")
 	register(NewKimiAIDotAuthenticator(), "", "kimi")
+	register(NewOpenCodeAuthenticator(), "", "opencode")
 	register(CopilotAuthenticator{}, "", "copilot")
 	register(NewMetaAuthenticator(), "", "meta")
 }

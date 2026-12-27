@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -311,6 +312,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"xai",
 		"copilot",
 		"devin",
+		opencodeauth.ProviderID,
 		"meta",
 		"openai-compatibility",
 	}
@@ -429,6 +431,14 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 			}
 		}
 		s.registerExecutor(executor.NewCopilotExecutor(cfg))
+	case opencodeauth.ProviderID:
+		if existing, found := s.ownedExecutor(opencodeauth.ProviderID); found {
+			if previous, ok := existing.(*executor.OpenCodeExecutor); ok {
+				s.registerExecutor(previous.WithConfig(cfg))
+				return
+			}
+		}
+		s.registerExecutor(executor.NewOpenCodeExecutor(cfg))
 	case "devin":
 		s.registerExecutor(executor.NewDevinExecutor(cfg))
 	case "meta":

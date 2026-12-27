@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
+	opencodeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opencode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/diff"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -56,6 +57,13 @@ func prepareOAuthFileMetadata(metadata map[string]any, strict bool) ([]string, e
 	if strict {
 		if _, errAliases := DecodeOAuthModelAliases(metadata["model_aliases"]); errAliases != nil {
 			return nil, errAliases
+		}
+		if strings.EqualFold(grantString(metadata, "type"), opencodeauth.ProviderID) {
+			if rawServer, exists := metadata["server"]; exists {
+				if errServer := validateOpenCodeServerValue(rawServer); errServer != nil {
+					return nil, errServer
+				}
+			}
 		}
 	}
 	excluded, err := ExtractExcludedModelsFromMetadata(metadata)
@@ -129,6 +137,17 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	coreauth.NormalizeCredentialMetadata(metadata)
 	if plugin {
 		coreauth.NormalizeCredentialMetadata(a.Metadata)
+	}
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" {
+		provider = grantString(metadata, "type")
+	}
+	if strings.EqualFold(provider, opencodeauth.ProviderID) {
+		if rawServer, exists := metadata["server"]; exists {
+			if errServer := validateOpenCodeServerValue(rawServer); errServer != nil {
+				return errServer
+			}
+		}
 	}
 	if a.Attributes == nil {
 		a.Attributes = make(map[string]string)
@@ -223,6 +242,38 @@ func syncProviderRouting(a *coreauth.Auth, metadata map[string]any, changed map[
 				delete(a.Attributes, "plan_type")
 			}
 			ApplyCodexPlan(metadata, a.Attributes)
+		}
+	case opencodeauth.ProviderID:
+		if !touched("server") && !touched("org_id") && !touched("org_name") && !touched("user_id") {
+			return
+		}
+		if changed != nil {
+			delete(a.Attributes, "server")
+			delete(a.Attributes, "org_id")
+			delete(a.Attributes, "org_name")
+			delete(a.Attributes, "user_id")
+		}
+		server := ""
+		if rawServer, exists := metadata["server"]; !exists || rawServer == nil {
+			server = opencodeauth.DefaultConsoleServer
+		} else if value, okString := rawServer.(string); okString {
+			if strings.TrimSpace(value) == "" {
+				server = opencodeauth.DefaultConsoleServer
+			} else if normalized, errServer := opencodeauth.NormalizeServer(value); errServer == nil {
+				server = normalized
+			}
+		}
+		if server != "" {
+			a.Attributes["server"] = server
+		}
+		if orgID := grantString(metadata, "org_id"); orgID != "" {
+			a.Attributes["org_id"] = orgID
+		}
+		if orgName := grantString(metadata, "org_name"); orgName != "" {
+			a.Attributes["org_name"] = orgName
+		}
+		if userID := grantString(metadata, "user_id"); userID != "" {
+			a.Attributes["user_id"] = userID
 		}
 	}
 }
@@ -487,6 +538,23 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 		auth.Attributes = make(map[string]string)
 	}
 	auth.Attributes["openapi_models"] = strings.Join(names, ",")
+}
+
+func validateOpenCodeServerValue(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	server, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("server must be a string")
+	}
+	if strings.TrimSpace(server) == "" {
+		return nil
+	}
+	if _, errServer := opencodeauth.NormalizeServer(server); errServer != nil {
+		return fmt.Errorf("invalid server: %w", errServer)
+	}
+	return nil
 }
 
 // ExtractExcludedModelsFromMetadata reads per-account excluded models from the OAuth JSON metadata.
