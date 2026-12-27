@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -561,7 +560,7 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 				pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 				pendingErrors <- errMsg
 				close(pendingErrors)
-				h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false)
+				h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false, nil)
 				return
 			}
 			// Upstream failed immediately. Return proper error status and JSON.
@@ -581,7 +580,7 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 						pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 						pendingErrors <- errMsg
 						close(pendingErrors)
-						h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false)
+						h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false, nil)
 						return
 					}
 					h.WriteErrorResponse(c, errMsg)
@@ -618,7 +617,7 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 			}
 
 			// Continue streaming the rest
-			h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, dataChan, errChan, initialHasFinishReason)
+			h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, dataChan, errChan, initialHasFinishReason, nil)
 			return
 		case <-waitKeepAliveC:
 			if canWriteWaitKeepAlive() && !writeKeepAlive() {
@@ -739,7 +738,7 @@ func (h *OpenAIAPIHandler) handleCompletionsStreamingResponse(c *gin.Context, ra
 				pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 				pendingErrors <- errMsg
 				close(pendingErrors)
-				h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false)
+				h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false, nil)
 				return
 			}
 			h.WriteErrorResponse(c, errMsg)
@@ -758,7 +757,7 @@ func (h *OpenAIAPIHandler) handleCompletionsStreamingResponse(c *gin.Context, ra
 						pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 						pendingErrors <- errMsg
 						close(pendingErrors)
-						h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false)
+						h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, make(chan []byte), pendingErrors, false, nil)
 						return
 					}
 					h.WriteErrorResponse(c, errMsg)
@@ -798,38 +797,7 @@ func (h *OpenAIAPIHandler) handleCompletionsStreamingResponse(c *gin.Context, ra
 				flusher.Flush()
 			}
 
-			done := make(chan struct{})
-			var doneOnce sync.Once
-			stop := func() { doneOnce.Do(func() { close(done) }) }
-
-			convertedChan := make(chan []byte)
-			go func() {
-				defer close(convertedChan)
-				for {
-					select {
-					case <-done:
-						return
-					case chunk, ok := <-dataChan:
-						if !ok {
-							return
-						}
-						converted := convertChatCompletionsStreamChunkToCompletions(chunk)
-						if converted == nil {
-							continue
-						}
-						select {
-						case <-done:
-							return
-						case convertedChan <- converted:
-						}
-					}
-				}
-			}()
-
-			h.handleStreamResult(c, flusher, func(err error) {
-				stop()
-				cliCancel(err)
-			}, convertedChan, errChan, initialHasFinishReason)
+			h.handleStreamResult(c, flusher, func(err error) { cliCancel(err) }, dataChan, errChan, initialHasFinishReason, convertChatCompletionsStreamChunkToCompletions)
 			return
 		case <-waitKeepAliveC:
 			if canWriteWaitKeepAlive() && !writeKeepAlive() {
@@ -878,7 +846,9 @@ func chunkHasFinishReason(chunk []byte) bool {
 	return false
 }
 
-func (h *OpenAIAPIHandler) handleStreamResult(c *gin.Context, flusher http.Flusher, cancel func(error), data <-chan []byte, errs <-chan *interfaces.ErrorMessage, initialHasFinishReason bool) {
+// handleStreamResult checks for terminal errors before converting legacy completions.
+// Convert inline so a later transport error cannot overtake the last data chunk.
+func (h *OpenAIAPIHandler) handleStreamResult(c *gin.Context, flusher http.Flusher, cancel func(error), data <-chan []byte, errs <-chan *interfaces.ErrorMessage, initialHasFinishReason bool, convert func([]byte) []byte) {
 	sawFinishReason := initialHasFinishReason
 	loggedTerminalErr := false
 	var terminalChunkErr *interfaces.ErrorMessage
@@ -891,7 +861,13 @@ func (h *OpenAIAPIHandler) handleStreamResult(c *gin.Context, flusher http.Flush
 					h.LoggingAPIResponseError(c, termErr)
 					loggedTerminalErr = true
 				}
-			} else if !sawFinishReason && chunkHasFinishReason(chunk) {
+			} else if convert != nil {
+				chunk = convert(chunk)
+				if chunk == nil {
+					return
+				}
+			}
+			if !sawFinishReason && chunkHasFinishReason(chunk) {
 				sawFinishReason = true
 			}
 			_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", string(chunk))

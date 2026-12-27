@@ -59,10 +59,10 @@ func (*mockStreamExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Re
 }
 
 func runMockStreamTest(t *testing.T, chunks []string, authID string) string {
-	return runMockStreamTestWithError(t, chunks, nil, authID)
+	return runMockStreamTestWithError(t, "/v1/chat/completions", chunks, nil, authID)
 }
 
-func runMockStreamTestWithError(t *testing.T, chunks []string, trailingErr error, authID string) string {
+func runMockStreamTestWithError(t *testing.T, path string, chunks []string, trailingErr error, authID string) string {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -80,9 +80,13 @@ func runMockStreamTestWithError(t *testing.T, chunks []string, trailingErr error
 	h := NewOpenAIAPIHandler(base)
 	router := gin.New()
 	router.POST("/v1/chat/completions", h.ChatCompletions)
+	router.POST("/v1/completions", h.Completions)
 
 	body := `{"model":"truncated-stream-chat-model","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	if path == "/v1/completions" {
+		body = `{"model":"truncated-stream-chat-model","prompt":"hi","stream":true}`
+	}
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -109,9 +113,16 @@ func TestChatCompletionsStreamWithoutFinishReasonIsReportedAsError(t *testing.T)
 	}
 }
 
-// A translated terminal error chunk ends the stream on its own: the handler
-// must not add a second "closed before finish_reason" error after it.
 func TestChatCompletionsStreamTerminalErrorChunkIsTheOnlyError(t *testing.T) {
+	testStreamTerminalErrorChunk(t, "/v1/chat/completions")
+}
+
+func TestCompletionsStreamTerminalErrorChunkIsTheOnlyError(t *testing.T) {
+	testStreamTerminalErrorChunk(t, "/v1/completions")
+}
+
+func testStreamTerminalErrorChunk(t *testing.T, path string) {
+	t.Helper()
 	for _, tc := range []struct {
 		name        string
 		chunks      []string
@@ -130,7 +141,10 @@ func TestChatCompletionsStreamTerminalErrorChunkIsTheOnlyError(t *testing.T) {
 		}, trailingErr: errors.New("upstream stream closed before message_stop")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := runMockStreamTestWithError(t, tc.chunks, tc.trailingErr, "terminal-error-"+strings.ReplaceAll(tc.name, " ", "-"))
+			out := runMockStreamTestWithError(t, path, tc.chunks, tc.trailingErr, "terminal-error-"+strings.ReplaceAll(tc.name, " ", "-"))
+			if path == "/v1/completions" && len(tc.chunks) > 1 && !strings.Contains(out, `"text":"partial"`) {
+				t.Fatalf("missing converted text before terminal error: %q", out)
+			}
 			if got := strings.Count(out, `"error":`); got != 1 {
 				t.Fatalf("error objects = %d, want 1: %q", got, out)
 			}
