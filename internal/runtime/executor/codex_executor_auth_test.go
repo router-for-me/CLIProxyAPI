@@ -17,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 
 	"github.com/gorilla/websocket"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -1724,9 +1725,12 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 				}
 				defer func() { _ = conn.Close() }()
 				for {
-					_, _, errRead := conn.ReadMessage()
+					_, frame, errRead := conn.ReadMessage()
 					if errRead != nil {
 						return
+					}
+					if r.Header.Get("Authorization") == "Bearer outer-non-siwc-token" && ojson.GetBytes(frame, "access_programs.cyber").String() != "daybreak_blue" {
+						t.Error("native Codex frame missing Blue")
 					}
 					completed := []byte(`{"type":"response.completed","response":{"id":"resp_ws","status":"completed","model":"gpt-5.4","output":[{"type":"message","id":"msg_ws","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
 					if errWrite := conn.WriteMessage(websocket.TextMessage, completed); errWrite != nil {
@@ -1738,34 +1742,38 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 
 			authWSReuse := auth.Clone()
 			authWSReuse.Attributes["base_url"] = wsSrv.URL
-			sessionMeta := map[string]any{
-				cliproxyexecutor.ExecutionSessionMetadataKey: "shared-ws-session-" + ua,
-			}
-			wsCtx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
-			// First request: non-Codex client (curl) dials with SIWC token
-			if _, errWS1 := wsExec.Execute(wsCtx, authWSReuse, cliproxyexecutor.Request{
-				Model:   "gpt-5.4",
-				Payload: reqPayload,
-			}, cliproxyexecutor.Options{
-				SourceFormat: sdktranslator.FormatOpenAIResponse,
-				Headers:      http.Header{"User-Agent": []string{"curl/8.7.1"}},
-				Metadata:     sessionMeta,
-			}); errWS1 != nil {
-				t.Fatalf("wsExec.Execute (non-Codex) error: %v", errWS1)
-			}
-			// Second request: Codex client on the same session must detach SIWC conn and dial with outer token
-			if _, errWS2 := wsExec.Execute(wsCtx, authWSReuse, cliproxyexecutor.Request{
-				Model:   "gpt-5.4",
-				Payload: reqPayload,
-			}, cliproxyexecutor.Options{
-				SourceFormat: sdktranslator.FormatOpenAIResponse,
-				Headers:      headers,
-				Metadata:     sessionMeta,
-			}); errWS2 != nil {
-				t.Fatalf("wsExec.Execute (Codex client) error: %v", errWS2)
-			}
-			if len(wsHandshakes) != 2 || wsHandshakes[0] != "Bearer siwc-token-must-not-be-used" || wsHandshakes[1] != "Bearer outer-non-siwc-token" {
-				t.Fatalf("wsHandshakes = %v, want [Bearer siwc-token-must-not-be-used, Bearer outer-non-siwc-token]", wsHandshakes)
+			authWSReuse.CodexCatalog = daybreakTestAuth(t, wsSrv.URL).CodexCatalog
+			authWSReuse.Metadata["daybreak_blue"] = true
+			sessionID := "shared-ws-session-" + ua
+			defer wsExec.CloseExecutionSession(sessionID)
+			sessionMeta := map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}
+			wsCtx := cliproxyexecutor.WithDownstreamWebsocket(t.Context())
+			for _, stream := range []bool{false, true} {
+				wsHandshakes = nil
+				req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: reqPayload}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Headers: http.Header{"User-Agent": {"curl/8.7.1"}}, Metadata: sessionMeta}
+				if _, errWS1 := wsExec.Execute(wsCtx, authWSReuse, req, opts); errWS1 != nil {
+					t.Fatalf("wsExec.Execute (non-Codex) error: %v", errWS1)
+				}
+				// Native Codex must reconnect with the outer grant before sending Blue.
+				ctx := cliproxyexecutor.WithUpstreamAttemptTracker(wsCtx)
+				opts.Headers, opts.Stream = headers, stream
+				var errWS2 error
+				if stream {
+					var res *cliproxyexecutor.StreamResult
+					res, errWS2 = wsExec.ExecuteStream(ctx, authWSReuse, req, opts)
+					if errWS2 == nil {
+						_, errWS2 = drainChunks(res)
+					}
+				} else {
+					_, errWS2 = wsExec.Execute(ctx, authWSReuse, req, opts)
+				}
+				if errWS2 != nil || cliproxyexecutor.UpstreamGrantOverridden(ctx) {
+					t.Fatalf("native Codex stream=%v: err=%v, override=%v", stream, errWS2, cliproxyexecutor.UpstreamGrantOverridden(ctx))
+				}
+				if len(wsHandshakes) != 2 || wsHandshakes[0] != "Bearer siwc-token-must-not-be-used" || wsHandshakes[1] != "Bearer outer-non-siwc-token" {
+					t.Fatal("expected separate SIWC and native Codex handshakes")
+				}
 			}
 
 			// 6. Missing non-SIWC access_token on a use_siwc=true credential must fail closed (401) for Codex clients and never fall back to SIWC.

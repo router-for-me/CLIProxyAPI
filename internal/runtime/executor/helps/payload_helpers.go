@@ -212,6 +212,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 }
 
 type payloadRuleHooks struct {
+	codexProgram         *codexProgramSource
 	onOverride           func(string)
 	onFilter             func(string)
 	resolveCodexToolName func(string) string
@@ -448,10 +449,15 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 				}
 			}
 			originalHadEmptyTools := toolsState.known && toolsState.hadEmptyTools
+			autoBlue := hooks.codexProgram != nil && *hooks.codexProgram == automaticDaybreakBlue
 			userWroteToolChoice := false
 			var userWrittenPaths []string
 			noteRuleWrite := func(resolvedPath string) {
 				markTouched(resolvedPath)
+				if autoBlue && payloadRuleTargetsPath(resolvedPath, "access_programs.cyber") {
+					autoBlue = false
+					*hooks.codexProgram = noCodexProgram
+				}
 				if deferCodexIntNorm && resolvedPath != "" {
 					userWrittenPaths = append(userWrittenPaths, resolvedPath)
 				}
@@ -542,6 +548,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 			var createdByDefault map[string]struct{}
 			var initialArrayLengths map[string]int
 			sourcePathExists := func(resolvedPath string) bool {
+				if hooks.codexProgram != nil && *hooks.codexProgram == clientCodexProgram && payloadRuleTargetsPath(resolvedPath, "access_programs.cyber") {
+					return true
+				}
 				if len(original) > 0 {
 					return ojson.GetBytesNoCopy(original, resolvedPath).Exists()
 				}
@@ -769,6 +778,11 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 						markTouched(resolvedPath)
 					}
 				}
+			}
+			// A model override can invalidate the automatic program. Never undo a
+			// client selection or a program written by a matching payload rule.
+			if autoBlue && retractIneligibleDaybreakBlue(doc, auth) {
+				mutated = true
 			}
 			// Codex compatibility (#7270/#7384): reconcile only untouched automatic
 			// image tools against the configured reasoning and route. Preserve explicit

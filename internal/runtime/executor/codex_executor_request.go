@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -328,14 +330,21 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 	} else {
 		helps.SanitizeCodexInputItemIDsDoc(doc)
 	}
-	helps.FinalizePayloadDoc(ctx, doc)
+	useSIWC := codexUseSIWCForRequest(ctx, auth, headers)
+	if from.String() == codexOpenAIImageSourceFormat && (strings.HasSuffix(url, codexDirectImagesGenerations) || strings.HasSuffix(url, codexDirectImagesEdit)) {
+		// Direct image endpoints use their own payload contract. Only hosted
+		// images run through a Codex mainline model on /responses.
+		helps.FinalizePayloadDoc(ctx, doc)
+	} else {
+		ctx = finalizeCodexRequest(ctx, doc, req.Payload, auth, useSIWC).withContext(ctx)
+	}
 	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
 		return nil, errMarker
 	}
 	plainLen := docLen(doc)
 	var compressedBody []byte
 	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
-		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
+		!codexAuthUsesAPIKey(auth) && !useSIWC &&
 		plainLen >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
@@ -455,6 +464,7 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 		return fmt.Errorf("codex executor: decode upstream response: %w", errDecode)
 	}
 	resp.Body = decoded
+	resp.Header = helps.CodexResponseHeaders(resp.Header)
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
@@ -483,7 +493,8 @@ func doCodexRequestWithDoc(client httpfetch.Doer, req *http.Request, plainDoc *o
 func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, buildPlain func(context.Context, string, string) (*http.Request, error), prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
-	resp, errDo := client.Do(req)
+	binding := codexRequestBinding(req)
+	resp, errDo := binding.do(client, req)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -496,6 +507,19 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
 		return resp, nil
 	}
+	// A policy rejection can use the same status as an unsupported encoding.
+	// Keep the decoded body for normal error handling when a key is required
+	// or the rejection is too large to classify safely before retrying.
+	const maxRejection = 64 << 10
+	reader := bufio.NewReaderSize(resp.Body, maxRejection)
+	body, errPeek := reader.Peek(maxRejection)
+	if _, challenge := codexRejectionChallenge(req.Context(), resp.StatusCode, body); errPeek != io.EOF || challenge {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{reader, resp.Body}
+		return resp, nil
+	}
 	if errClose := resp.Body.Close(); errClose != nil {
 		log.Errorf("codex executor: close rejected response body error: %v", errClose)
 	}
@@ -505,11 +529,12 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 	}
 	plainReq.Header = req.Header.Clone()
 	plainReq.Header.Del("Content-Encoding")
-	if prepareHeaders != nil {
+	// A catalog-bound retry must reuse the verified headers exactly.
+	if prepareHeaders != nil && binding == nil {
 		prepareHeaders(plainReq)
 	}
 	alignCodexContentEncoding(plainReq)
-	resp, errDo = client.Do(plainReq)
+	resp, errDo = binding.do(client, plainReq)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -522,6 +547,63 @@ func doCodexRequestWithRetryBuilder(client httpfetch.Doer, req *http.Request, bu
 	return resp, nil
 }
 
+// Keep the final model and the source of the program selection with the
+// prepared request. Retries recheck access without repeating payload rules.
+type codexCatalogBinding struct {
+	auth          *cliproxyauth.Auth
+	model         string
+	automaticBlue bool
+}
+
+type codexCatalogBindingKey struct{}
+
+func (b *codexCatalogBinding) withContext(ctx context.Context) context.Context {
+	if b == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, codexCatalogBindingKey{}, b)
+}
+
+func codexRequestBinding(req *http.Request) *codexCatalogBinding {
+	b, _ := req.Context().Value(codexCatalogBindingKey{}).(*codexCatalogBinding)
+	return b
+}
+
+func finalizeCodexRequest(ctx context.Context, doc *ojson.Doc, original []byte, auth *cliproxyauth.Auth, useSIWC bool) *codexCatalogBinding {
+	automaticBlue := helps.FinalizeCodexPayloadDoc(ctx, doc, original, auth, useSIWC)
+	if doc == nil {
+		return nil
+	}
+	model := strings.TrimSpace(doc.Get("model").String())
+	outerBlue := !useSIWC && doc.Get("access_programs.cyber").String() == "daybreak_blue"
+	if !auth.UsesCodexCatalog(model, outerBlue) {
+		return nil
+	}
+	return &codexCatalogBinding{auth: auth, model: strings.Clone(model), automaticBlue: automaticBlue}
+}
+
+func (b *codexCatalogBinding) validate(ctx context.Context, headers http.Header, sess *codexWebsocketSession) error {
+	if b == nil {
+		return nil
+	}
+	current, ok := cliproxyauth.CurrentCodexExecutionAuth(ctx, b.auth, b.model, headers)
+	if !ok || !current.CodexCatalogHeadersMatch(headers) || sess.hasOverriddenGrant(b.auth.ID) ||
+		(b.automaticBlue && !current.DaybreakBlueForModel(b.model, time.Now())) {
+		return statusErr{code: http.StatusConflict, msg: "Codex request does not match the account's model catalog. Check credential settings and reconnect.", requestScoped: true, requestStop: true}
+	}
+	return nil
+}
+
+func (b *codexCatalogBinding) do(client httpfetch.Doer, req *http.Request) (*http.Response, error) {
+	if err := b.validate(req.Context(), req.Header, nil); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return client.Do(req)
+}
+
 func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, clientHeaders ...http.Header) {
 	var ginHeaders http.Header
 	if len(clientHeaders) > 0 && clientHeaders[0] != nil {
@@ -530,6 +612,15 @@ func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, s
 		ginHeaders = ginCtx.Request.Header
 	}
 	applyCodexHeadersWithSIWC(r, auth, codexUseSIWCForRequest(r.Context(), auth, ginHeaders), token, stream, cfg, ginHeaders)
+}
+
+// Standard requests allow custom grants. Only attribute a recovery prompt
+// to the selected credential when the final headers and socket belong to it.
+func applyCodexModelHeaders(ctx context.Context, auth *cliproxyauth.Auth, headers http.Header, model string, sess *codexWebsocketSession) {
+	applyModelHeaderOverrides(headers, model)
+	if auth != nil {
+		cliproxyexecutor.SetUpstreamGrantOverridden(ctx, !auth.CodexCatalogHeadersMatch(headers) || sess.hasOverriddenGrant(auth.ID))
+	}
 }
 
 // applyModelHeaderOverrides forces models.json config.override_header onto upstream headers.

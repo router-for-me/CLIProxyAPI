@@ -300,7 +300,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
 		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, upstreamModel, serviceTier, opts.Headers)
-		applyModelHeaderOverrides(request.Header, upstreamModel)
+		applyCodexModelHeaders(ctx, auth, request.Header, upstreamModel, nil)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -329,6 +329,9 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		if httpReq.Host != "chatgpt.com" || httpReq.Header.Get("Authorization") != "Bearer "+strings.TrimSpace(apiKey) ||
 			httpReq.Header.Get("ChatGPT-Account-ID") != strings.TrimSpace(account) {
 			return resp, codexvideo.ErrUnsupported
+		}
+		if errAccess := codexRequestBinding(httpReq).validate(ctx, httpReq.Header, nil); errAccess != nil {
+			return resp, errAccess
 		}
 		if errPrepare := video.Prepare(ctx, doc); errPrepare != nil {
 			return resp, errPrepare
@@ -373,7 +376,7 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
+		b, errRead := readCodexResponseBody(ctx, httpResp)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -386,14 +389,14 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 		return resp, err
 	}
 	data, errRead := io.ReadAll(httpResp.Body)
-	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 
-	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+	events := helps.NewCodexResponseScanner(ctx, bytes.NewReader(data), len(data)+1, nil)
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
 	for events.Scan() {
-		line := events.Bytes()
+		line := sanitizeCodexSSELine(events.Bytes())
+		helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 		if !bytes.HasPrefix(line, dataTag) {
 			continue
 		}
@@ -672,7 +675,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	prepareHeaders := func(request *http.Request) {
 		applyCodexHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
 		applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, baseModel, serviceTier, opts.Headers)
-		applyModelHeaderOverrides(request.Header, baseModel)
+		applyCodexModelHeaders(ctx, auth, request.Header, baseModel, nil)
 		alignCodexContentEncoding(request)
 	}
 	prepareHeaders(httpReq)
@@ -714,7 +717,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
+		b, errRead := readCodexResponseBody(ctx, httpResp)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -723,7 +726,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
 		return resp, err
 	}
-	data, err := io.ReadAll(httpResp.Body)
+	data, err := readCodexResponseBody(ctx, httpResp)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)

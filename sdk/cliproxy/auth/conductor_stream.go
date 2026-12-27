@@ -1190,7 +1190,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			lockAntigravityRequestAfterUnauthorized(execCtx, provider, errStream)
 			if allowRetry && !ephemeralResult && errIntercept == nil {
 				alreadyTried := didRefreshOnUnauthorized
-				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, errStream, alreadyTried, execOpts.Headers)
+				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForModel(newUpstreamAttemptContext(execCtx), auth, execModel, errStream, alreadyTried, execOpts.Headers)
 				if errRefresh != nil {
 					return nil, errRefresh
 				}
@@ -1300,7 +1300,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			lockAntigravityRequestAfterUnauthorized(execCtx, provider, bootstrapErr)
 			if allowRetry && !ephemeralResult {
 				alreadyTried := didRefreshOnUnauthorized
-				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(newUpstreamAttemptContext(execCtx), auth, bootstrapErr, alreadyTried, execOpts.Headers)
+				refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForModel(newUpstreamAttemptContext(execCtx), auth, execModel, bootstrapErr, alreadyTried, execOpts.Headers)
 				if errRefresh != nil {
 					return nil, errRefresh
 				}

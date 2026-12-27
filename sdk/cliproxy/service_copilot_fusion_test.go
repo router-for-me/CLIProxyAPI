@@ -590,8 +590,8 @@ func TestCopilotFusionTiersAndRetries(t *testing.T) {
 	}
 	changed.Store(true)
 	h.discovery.states[a].refresh = true
-	h.discovery.reconcileID(t.Context(), a, time.Now().Add(copilotCatalogRetryDelay))
-	var job *copilotCatalogJob
+	h.discovery.reconcileID(t.Context(), a, time.Now().Add(catalogRetryDelay))
+	var job *catalogJob
 	select {
 	case job = <-h.discovery.jobs:
 	default:

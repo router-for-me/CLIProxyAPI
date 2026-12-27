@@ -887,6 +887,15 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		}
 	}
 	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		catalog := auth.ActiveCodexCatalog(time.Now())
+		if blue := catalog.BlueModels(); len(blue) > 0 {
+			entry["daybreak_blue_models"] = blue
+			entry["daybreak_blue"] = auth.Metadata["daybreak_blue"] == true
+			entry["daybreak_revision"] = catalog.BlueRevision()
+		}
+		if auth.DaybreakKeyRequired {
+			entry["daybreak_key_required"] = true
+		}
 		entry["siwc_bind_supported"] = siwcBindEligible(auth)
 		entry["use_siwc"] = coreauth.IsCodexUseSIWC(auth)
 		entry["siwc_status"] = string(auth.CodexSIWCStatus(time.Now().UTC()))

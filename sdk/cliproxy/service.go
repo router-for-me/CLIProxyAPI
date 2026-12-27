@@ -117,7 +117,7 @@ type Service struct {
 	coreManager *coreauth.Manager
 
 	// copilotCatalogs owns provider-local discovery; protected by cfgMu.
-	copilotCatalogs *copilotCatalogRefresher
+	copilotCatalogs *catalogRefresher
 
 	// cooldownStateStore persists runtime cooldown state when enabled.
 	cooldownStateStore coreauth.CooldownStateStore

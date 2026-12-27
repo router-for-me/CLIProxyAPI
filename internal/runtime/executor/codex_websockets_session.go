@@ -66,6 +66,9 @@ type codexWebsocketSession struct {
 	connCloser                *websocketConnectionCloser
 	wsURL                     string
 	authID                    string
+	grantEpoch                uint64
+	grantFingerprint          string
+	grantOverridden           bool
 	proxyURL                  string
 	useSIWC                   bool
 	connCfg                   *config.Config
@@ -838,6 +841,40 @@ func (e *CodexWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-cha
 	return sess.upstreamDisconnectCh
 }
 
+// Only a reusable handshake can supply credentials for the next request.
+func (s *codexWebsocketSession) matchingTarget(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, wsURL string, useSIWC bool) *codexWebsocketSession {
+	if s == nil || auth == nil || websocketSessionTargetChanged(s, auth.ID, wsURL, executionProxyURL(ctx, s.effectiveConfig(auth.ID, cfg), auth), useSIWC) {
+		return nil
+	}
+	return s
+}
+
+// A follow-up turn uses the handshake's credentials, even if header
+// substitutions on the new turn would now resolve to the original grant.
+func (s *codexWebsocketSession) hasOverriddenGrant(authID string) bool {
+	if s == nil {
+		return false
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.conn != nil && s.authID == authID && s.grantOverridden
+}
+
+// discardStaleGrant runs under reqMu before consulting any connection-bound
+// state, including the previous turn's session instructions.
+func (s *codexWebsocketSession) discardStaleGrant(auth *cliproxyauth.Auth) {
+	if s == nil || auth == nil {
+		return
+	}
+	s.connMu.Lock()
+	stale := s.conn != nil && s.authID == auth.ID &&
+		(s.grantEpoch != auth.RegistrationEpoch || s.grantFingerprint != auth.CodexGrantFingerprint(s.useSIWC))
+	s.connMu.Unlock()
+	if stale {
+		closeCodexWebsocketSession(s, "credential_changed")
+	}
+}
+
 func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *cliproxyauth.Auth, sess *codexWebsocketSession, authID string, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
 	return e.ensureUpstreamConnWithSIWC(ctx, auth, sess, authID, wsURL, headers, codexWebsocketRequestUsesSIWC(ctx, auth, headers))
 }
@@ -908,11 +945,21 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
 	sess.multiAgentV2OptimizedConn = nil
 	sess.wsURL = wsURL
 	sess.authID = authID
+	sess.grantOverridden = auth != nil && !auth.CodexCatalogHeadersMatch(headers)
+	if auth != nil {
+		sess.grantEpoch, sess.grantFingerprint = auth.RegistrationEpoch, auth.CodexGrantFingerprint(useSIWC)
+	}
 	sess.proxyURL = dialProxyURL
 	sess.useSIWC = useSIWC
 	sess.readerConn = conn
 	sess.connMu.Unlock()
 
+	// Publish the binding before the check so a concurrent login either sees
+	// and closes this socket or is detected here before the first submission.
+	if _, current := cliproxyauth.CurrentCodexExecutionAuth(ctx, auth, ""); !current {
+		closeCodexWebsocketSession(sess, "credential_changed")
+		return nil, nil, nil, statusErr{code: http.StatusConflict, msg: "Codex credential changed while connecting. Reconnect and retry.", requestStop: true, requestScoped: true}
+	}
 	sess.configureConn(conn)
 	go e.readUpstreamLoop(sess, conn)
 	logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, false)

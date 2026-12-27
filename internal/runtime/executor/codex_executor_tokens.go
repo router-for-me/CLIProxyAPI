@@ -59,7 +59,7 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	}
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth))
-	helps.FinalizePayloadDoc(ctx, doc)
+	helps.FinalizeCodexPayloadDoc(ctx, doc, req.Payload, auth, codexUseSIWCForRequest(ctx, auth, opts.Headers))
 	body := doc.Bytes()
 	enc, err := tokenizerForCodexModel(baseModel)
 	if err != nil {

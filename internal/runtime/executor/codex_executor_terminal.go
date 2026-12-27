@@ -2,6 +2,8 @@ package executor
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const codexIncompleteStreamMessage = "stream error: stream disconnected before completion: stream closed before response.completed"
@@ -191,7 +194,7 @@ func codexTerminalFailureStatus(body []byte) int {
 	errorType := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.type").String()))
 	errorCode := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))
 	switch {
-	case errorCode == "cyber_policy",
+	case errorCode == "cyber_policy", errorCode == "cyberpolicy",
 		errorCode == "cyber_policy_violation",
 		errorCode == "bio_policy",
 		errorCode == "misalignment_policy_violation",
@@ -341,7 +344,7 @@ func codexPolicyFallbackMessage(code string) string {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "bio_policy":
 		return "This content was flagged for possible biological risk."
-	case "cyber_policy", "cyber_policy_violation":
+	case "cyber_policy", "cyberpolicy", "cyber_policy_violation":
 		return "This request has been flagged for possible cybersecurity risk."
 	case "misalignment_policy_violation":
 		return "This request was blocked due to a misalignment policy violation."
@@ -385,7 +388,111 @@ func codexQuotaErrorScope(body []byte, modelLevelCooling bool) (isUsageLimit boo
 	return isUsageLimit, isAccountQuota, credentialScoped, transientCapacity
 }
 
+// A policy rejection takes precedence over a trailing transport error. Never
+// expose the original challenge bytes to diagnostics or a retry decision.
+func readCodexResponseBody(ctx context.Context, resp *http.Response) ([]byte, error) {
+	data, err := io.ReadAll(resp.Body)
+	status := resp.StatusCode
+	if status >= 200 && status < 300 {
+		status = http.StatusBadRequest
+	}
+	if challenge, ok := codexRejectionChallenge(ctx, status, data); ok {
+		return []byte(challenge.Error()), challenge
+	}
+	return data, err
+}
+
+func mayContainCodexPolicyError(body []byte) bool {
+	return bytes.Contains(body, []byte(`"code"`)) || bytes.Contains(body, []byte(`"message"`))
+}
+
+// HTTP rejections (including failed WebSocket upgrades) can carry either a
+// single JSON error or a sequence of SSE events, regardless of Content-Type.
+func codexRejectionChallenge(ctx context.Context, status int, body []byte) (statusErr, bool) {
+	if !mayContainCodexPolicyError(body) {
+		return statusErr{}, false
+	}
+	events := helps.NewCodexResponseScanner(ctx, bytes.NewReader(body), len(body)+1, nil)
+	for events.Scan() {
+		if challenge, matched := codexPolicyRejection(status, codexChallengeData(events.Bytes())); matched {
+			return challenge, true
+		}
+	}
+	return statusErr{}, false
+}
+
+func codexChallengeData(event []byte) []byte {
+	event = bytes.TrimPrefix(event, dataTag)
+	// The scanner preserves the original data lines of a truncated event.
+	// Rejoin them for classification only, leaving other events untouched.
+	if bytes.Contains(event, []byte("\ndata:")) {
+		event = bytes.ReplaceAll(event, []byte("\ndata:"), []byte("\n"))
+	}
+	return bytes.TrimSpace(event)
+}
+
+// A streaming endpoint can send a bare JSON rejection with a 200 status.
+// The terminal event handler expects SSE framing even in that case.
+func sanitizeCodexSSELine(line []byte) []byte {
+	if mayContainCodexPolicyError(line) {
+		event := codexChallengeData(line)
+		if frame := codexChallengeFrame(event); frame != nil {
+			return append([]byte("data: "), frame...)
+		}
+	}
+	return line
+}
+
+func sanitizeCodexChallenge(payload []byte) []byte {
+	if mayContainCodexPolicyError(payload) {
+		if frame := codexChallengeFrame(payload); frame != nil {
+			return frame
+		}
+	}
+	return payload
+}
+
+// Replace the whole event before logging, observer delivery or downstream
+// forwarding. A challenge can include private fields at any depth.
+func codexChallengeFrame(event []byte) []byte {
+	challenge, ok := codexPolicyRejection(http.StatusBadRequest, event)
+	if !ok {
+		return nil
+	}
+	frame := ojson.NewDocString(challenge.Error())
+	switch helps.CodexResponseEventType(event) {
+	case "response.failed":
+		frame = ojson.NewDocString(`{"type":"response.failed","response":{"status":"failed"}}`)
+		_ = frame.SetRawBytes("response.error", []byte(ojson.Get(challenge.Error(), "error").Raw))
+	default:
+		_ = frame.Set("type", "error")
+	}
+	if status := codexWebsocketErrorStatus(event); status >= 400 && status <= 599 {
+		_ = frame.Set("status", status)
+	}
+	return frame.Bytes()
+}
+
+// Preserve the policy code even for 401 or authentication_error. Token
+// refresh cannot satisfy a hardware-key challenge.
+func codexPolicyRejection(status int, body []byte) (statusErr, bool) {
+	code := cliproxyauth.CodexPolicyStopCode(statusErr{msg: string(body)})
+	if code == "" {
+		return statusErr{}, false
+	}
+	// Do not relay provider metadata, URLs, or free-form sign-in instructions.
+	doc := ojson.NewDocString(`{"error":{"type":"invalid_request_error","message":"To use Daybreak Blue, re-authenticate this Codex account with your registered hardware key, reconnect, and retry."}}`)
+	if code == cliproxyauth.IncompleteCodexPolicyResponse {
+		_ = doc.Set("error.message", "Codex returned an incomplete policy response.")
+	}
+	_ = doc.Set("error.code", code)
+	return statusErr{code: status, msg: doc.String(), requestScoped: true, requestStop: true}, true
+}
+
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
+	if challenge, ok := codexPolicyRejection(statusCode, body); ok {
+		return challenge
+	}
 	errCode := statusCode
 	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(body, modelLevelCooling)
 	if transientCapacity || isUsageLimit || isAccountQuota || isCodexModelCooldownError(body) {

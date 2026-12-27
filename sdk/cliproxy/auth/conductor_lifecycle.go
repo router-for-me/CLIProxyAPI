@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
@@ -291,6 +292,8 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	m.authEpochs[auth.ID]++
 	if auth.RegistrationEpoch != 0 {
 		auth.CopilotCatalog = nil
+		auth.CodexCatalog = nil
+		auth.DaybreakKeyRequired = false
 	}
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	resetAuthExecutionSeqWatermarks(auth)
@@ -325,6 +328,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
+	replacedCodex := m.auths[auth.ID] != nil && m.auths[auth.ID].Provider == "codex"
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil {
 		delete(m.deferredRefreshLog, auth.ID)
@@ -337,6 +341,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if replacedCodex {
+		m.closeCodexCredentialSessions(auth.ID)
+	}
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
 		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
 	}
@@ -622,6 +629,20 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.CopilotCatalog = existing.CopilotCatalog
 		}
 	}
+	credChanged := CredentialsChanged(existing, auth)
+	keepCodexCatalog := isFileSnapshot || auth.Generation < existing.Generation
+	refreshPatchBeforeSave := auth.CodexRefreshPatch
+	renewedOuterGrant := func() bool {
+		return mode == updateModeRefresh && (refreshPatchBeforeSave == nil || refreshPatchBeforeSave.RenewedOuterGrant(existing.Metadata, auth.Metadata)) ||
+			m.adoptingCodexRenewal(existing, auth)
+	}
+	// An SDK replacement can retain the previous settings even when neither
+	// grant identifies its owner. A file snapshot supplies its own preference.
+	renewal := renewedOuterGrant()
+	if !isFileSnapshot && (codexAccountChanged(existing, auth, renewal) ||
+		auth.Provider == "codex" && !renewal && !codex.SameDaybreakOwner(existing.Metadata, auth.Metadata)) {
+		delete(auth.Metadata, "daybreak_blue")
+	}
 	if auth.Generation <= existing.Generation {
 		auth.Generation = existing.Generation + 1
 	} else {
@@ -631,7 +652,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
-	credChanged := CredentialsChanged(existing, auth)
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
@@ -922,9 +942,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	// Save before publication, including the transactional Meta mint path.
 	// Runtime-only changes made during I/O are merged below, never overwritten.
 	existingBeforeSave := existing.Clone()
-	refreshPatchBeforeSave := auth.CodexRefreshPatch
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
 	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
+		if isDaybreakPreferenceEdit(ctx) {
+			m.mu.Unlock()
+			return nil, false, baseSuperseded, false, fmt.Errorf("persist Daybreak preference: %w", errPersist)
+		}
 		// A minted Meta key must reach the store before requests can use it.
 		if persistMetaMint {
 			m.mu.Unlock()
@@ -938,6 +961,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
 	mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
+	// A refresh may adopt a login from disk before the file watcher runs.
+	renewal = renewedOuterGrant()
+	if reconcileCodexGrant(existing, auth, renewal, keepCodexCatalog, now) {
+		cooldownStateChanged = true
+	}
 	if m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) {
 		cooldownStateChanged = true
 		updateAggregatedAvailability(auth, now)
@@ -1013,6 +1041,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	forgetEpoch := authClone.RegistrationEpoch
 	forgetGen := authClone.Generation
 	m.mu.Unlock()
+	if existingBeforeSave.Provider == "codex" && existingBeforeSave.CredentialVersion != authClone.CredentialVersion &&
+		codexLoginChanged(existingBeforeSave, authClone, renewal) {
+		// Only close sessions belonging to this credential.
+		m.closeCodexCredentialSessions(auth.ID)
+	}
 	_ = schedulerSnapshot
 	if shouldForgetWeighted {
 		m.forgetWeightedAuthUpTo(authClone.ID, forgetEpoch, forgetGen)
@@ -1277,6 +1310,14 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	return true
 }
 
+func (m *Manager) closeCodexCredentialSessions(id string) {
+	if exec, ok := m.Executor("codex"); ok {
+		if closer, okCloser := unwrapProviderExecutor(exec).(AuthExecutionSessionCloser); okCloser {
+			closer.CloseAuthExecutionSessions(id)
+		}
+	}
+}
+
 func (m *Manager) invalidateSessionAffinity(authID string) {
 	if m == nil || authID == "" {
 		return
@@ -1366,6 +1407,8 @@ func (m *Manager) Load(ctx context.Context) error {
 			updateAggregatedAvailability(auth, now)
 		}
 		auth.CopilotCatalog = nil
+		auth.CodexCatalog = nil
+		auth.DaybreakKeyRequired = false
 		knownRegistration := m.authEpochs[auth.ID] != 0
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
@@ -1455,26 +1498,30 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 	m.mu.RLock()
 	store := m.store
 	m.mu.RUnlock()
+	var skipped error
+	if isDaybreakPreferenceEdit(ctx) {
+		skipped = fmt.Errorf("Daybreak settings require a persistent credential")
+	}
 	if store == nil || auth == nil {
-		return nil
+		return skipped
 	}
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return fmt.Errorf("persist auth: %w", errWeight)
 	}
 	if IsConfigAPIKeyAuth(auth) {
-		return nil
+		return skipped
 	}
 	if auth.Attributes != nil {
 		if v := strings.ToLower(strings.TrimSpace(auth.Attributes["runtime_only"])); v == "true" {
-			return nil
+			return skipped
 		}
 	}
 	if IsPluginVirtualAuth(auth) {
-		return nil
+		return skipped
 	}
 	// Skip persistence when metadata is absent (e.g., runtime-only auths).
 	if auth.Metadata == nil {
-		return nil
+		return skipped
 	}
 
 	lockVal, _ := m.persistLocks.LoadOrStore(auth.ID, &authPersistLock{})
@@ -1483,30 +1530,24 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		pLock.mu.Lock()
 		defer pLock.mu.Unlock()
 		if auth.RegistrationEpoch < pLock.lastEpoch || (auth.RegistrationEpoch == pLock.lastEpoch && auth.Generation < pLock.lastGeneration) {
-			return nil
+			return skipped
 		}
 		pLock.lastEpoch = auth.RegistrationEpoch
 		pLock.lastGeneration = auth.Generation
-		if shouldSkipPersist(ctx) {
-			return nil
-		}
-		releaseFg, errWait := m.beginForegroundStoreSave(ctx)
-		if errWait != nil {
-			return errWait
-		}
-		defer releaseFg()
-		_, err := store.Save(ctx, auth)
-		return err
 	}
 
 	if shouldSkipPersist(ctx) {
-		return nil
+		return skipped
 	}
 	releaseFg, errWait := m.beginForegroundStoreSave(ctx)
 	if errWait != nil {
 		return errWait
 	}
 	defer releaseFg()
-	_, err := store.Save(ctx, auth)
+	path, err := store.Save(ctx, auth)
+	// Stores skip a disabled credential whose source has been removed.
+	if err == nil && path == "" && isDaybreakPreferenceEdit(ctx) {
+		return ErrCodexCredentialChanged
+	}
 	return err
 }

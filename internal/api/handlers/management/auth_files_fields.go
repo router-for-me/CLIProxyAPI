@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -321,12 +322,63 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
-	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	var enableBlue *bool
+	if c.GetBool(ConfigV8ContextKey) {
+		enableBlue, errPatch = patch.DaybreakBlue()
+		if errPatch != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
+			return
+		}
+	}
+	errDaybreakUnavailable := errors.New("Daybreak Blue eligibility could not be confirmed for this credential")
+	errDaybreakChanged := errors.New("Daybreak Blue eligibility changed. Reopen the credential settings and try again")
+	saveCtx := ctx
+	if enableBlue != nil {
+		saveCtx = coreauth.WithDaybreakPreferenceEdit(ctx, targetAuth.Metadata)
+	}
+	updatedAuth, committed, errModify := h.authManager.Modify(saveCtx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		if enableBlue != nil {
+			revision := current.ActiveCodexCatalog(time.Now()).BlueRevision()
+			if revision == "" {
+				return errDaybreakUnavailable
+			}
+			// Require the specific eligibility shown in the drawer, even when
+			// a new account has since become eligible at the same file path.
+			if tags := c.Request.Header.Values("If-Match"); len(tags) != 1 || strings.TrimSpace(tags[0]) != `"`+revision+`"` {
+				return errDaybreakChanged
+			}
+		}
 		patch.Apply(current)
+		if enableBlue != nil && !codex.SameDaybreakOwner(targetAuth.Metadata, current.Metadata) {
+			return errDaybreakUnavailable
+		}
 		current.UpdatedAt = time.Now()
 		return nil
 	})
+	if errors.Is(errModify, errDaybreakChanged) {
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": errModify.Error()})
+		return
+	}
+	if enableBlue != nil && errors.Is(errModify, coreauth.ErrCodexCredentialChanged) {
+		// A different login or settings edit may have reached disk before the watcher ran.
+		// Adopt its actual settings without writing the rejected edit back.
+		if path := authAttribute(targetAuth, "path"); path != "" {
+			if errReload := h.registerAuthFromFileWithID(coreauth.WithSkipPersist(ctx), path, nil, targetAuth.ID); errReload != nil {
+				log.Debug("codex: credential unavailable after a conflicting settings save")
+			}
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": "Credential changed. Reopen the credential settings and try again"})
+		return
+	}
+	if errors.Is(errModify, errDaybreakUnavailable) {
+		c.JSON(http.StatusConflict, gin.H{"error": errModify.Error()})
+		return
+	}
 	if errModify != nil {
+		if enableBlue != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save Daybreak Blue settings"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}

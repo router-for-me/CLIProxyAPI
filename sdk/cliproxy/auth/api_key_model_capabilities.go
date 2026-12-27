@@ -3,6 +3,7 @@ package auth
 import (
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -266,6 +267,9 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	models := CodexModelsForPlan(auth.Attributes["plan_type"],
 		registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels)
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	if auth.CodexCatalog != nil || codexCyberModel(selected) {
+		models = auth.WithCodexCatalog(models, time.Now())
+	}
 	for _, model := range models {
 		if model != nil && strings.EqualFold(model.ID, selected) {
 			return model, true

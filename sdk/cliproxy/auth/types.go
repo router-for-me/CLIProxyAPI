@@ -73,6 +73,9 @@ type Auth struct {
 	FileName string `json:"-"`
 	// Storage holds the token persistence implementation used during login flows.
 	Storage baseauth.TokenStorage `json:"-"`
+	// Codex discovery and step-up authentication belong to this runtime grant only.
+	CodexCatalog        *CodexCatalog `json:"-"`
+	DaybreakKeyRequired bool          `json:"-"`
 	// CopilotCatalog holds this account's discovered routes in memory only.
 	CopilotCatalog *copilot.Catalog `json:"-"`
 	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.

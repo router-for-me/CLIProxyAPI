@@ -100,6 +100,9 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
+	if challenge, ok := codexPolicyRejection(status, out); ok {
+		return challenge, true
+	}
 	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
 	if isUsageLimit || isAccountQuota || isCodexModelCooldownError(out) {
@@ -308,7 +311,7 @@ func recordAPIWebsocketHandshake(ctx context.Context, cfg *config.Config, resp *
 	if resp == nil {
 		return
 	}
-	helps.RecordAPIWebsocketHandshake(ctx, cfg, resp.StatusCode, resp.Header.Clone())
+	helps.RecordAPIWebsocketHandshake(ctx, cfg, resp.StatusCode, helps.CodexResponseHeaders(resp.Header))
 	closeHTTPResponseBody(resp, "codex websockets executor: close handshake response body error")
 }
 
@@ -321,6 +324,9 @@ func websocketHandshakeBodyWithReadErr(resp *http.Response) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
 		return nil, nil
 	}
+	if errDecode := decodeCodexUpstreamResponse(resp); errDecode != nil {
+		return nil, errDecode
+	}
 	body, errRead := io.ReadAll(resp.Body)
 	closeHTTPResponseBody(resp, "codex websockets executor: close handshake response body error")
 	if len(body) == 0 {
@@ -332,7 +338,10 @@ func websocketHandshakeBodyWithReadErr(resp *http.Response) ([]byte, error) {
 func recordWebsocketUpgradeRejection(ctx context.Context, cfg *config.Config, wsReqLog helps.UpstreamRequestLog, resp *http.Response) []byte {
 	bodyErr, errRead := websocketHandshakeBodyWithReadErr(resp)
 	if resp != nil {
-		helps.RecordAPIWebsocketUpgradeRejection(ctx, cfg, websocketUpgradeRequestLog(wsReqLog), resp.StatusCode, resp.Header.Clone(), bodyErr)
+		if challenge, ok := codexRejectionChallenge(ctx, resp.StatusCode, bodyErr); ok {
+			bodyErr = []byte(challenge.Error())
+		}
+		helps.RecordAPIWebsocketUpgradeRejection(ctx, cfg, websocketUpgradeRequestLog(wsReqLog), resp.StatusCode, helps.CodexResponseHeaders(resp.Header), bodyErr)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, cfg, errRead)
 		}
@@ -344,6 +353,16 @@ func recordWebsocketDialFailure(ctx context.Context, cfg *config.Config, wsReqLo
 	bodyErr := recordWebsocketUpgradeRejection(ctx, cfg, wsReqLog, resp)
 	helps.RecordAPIWebsocketError(ctx, cfg, "dial", errDial)
 	return bodyErr
+}
+
+func codexWebsocketRedialError(ctx context.Context, cfg *config.Config, req helps.UpstreamRequestLog, resp *http.Response, errDial error) error {
+	body := recordWebsocketDialRetryFailure(ctx, cfg, req, resp, errDial)
+	if resp != nil {
+		if challenge, ok := codexPolicyRejection(resp.StatusCode, body); ok {
+			return challenge
+		}
+	}
+	return errDial
 }
 
 func recordWebsocketDialRetryFailure(ctx context.Context, cfg *config.Config, wsReqLog helps.UpstreamRequestLog, resp *http.Response, errDial error) []byte {

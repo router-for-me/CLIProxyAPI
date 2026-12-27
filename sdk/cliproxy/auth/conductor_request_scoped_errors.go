@@ -629,6 +629,10 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
 		return "", false
 	}
+	if auth != nil && auth.Provider == "codex" && CodexPolicyStopCode(err) != "" {
+		// A truncated challenge is also unsafe to replay on another account.
+		return RequestScopedActionStop, true
+	}
 	if _, rejected := errors.AsType[antigravityTargetRejectedError](err); rejected {
 		return "", false
 	}
@@ -642,6 +646,11 @@ func applyRequestScopedActionToResult(err error, action string, okAction bool, r
 	provider := result.Provider
 	if strings.TrimSpace(provider) == "" {
 		provider = attemptProviderFromError(err)
+	}
+	if provider == "codex" && isRequestScopedStop(action, okAction) {
+		// err is the original provider response. Verification sanitizes the
+		// result copy and the scheduling code below replaces its error code.
+		result.daybreakHardwareKey = IsDaybreakHardwareKeyError(err)
 	}
 	// Classify built-in Antigravity policy stops on the original error before
 	// message conversion/prefixing so request-only policies stay request-scoped

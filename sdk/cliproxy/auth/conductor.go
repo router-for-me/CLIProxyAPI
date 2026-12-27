@@ -107,6 +107,9 @@ type Result struct {
 	CredentialScope bool
 	// Error describes the failure when Success is false.
 	Error *Error
+	// Preserve the challenge classification when verification redacts the provider error.
+	daybreakHardwareKey bool
+	daybreakGrant       string
 	// Options carries execution request options (headers, metadata, etc.) for result tracking.
 	Options cliproxyexecutor.Options
 	// SkipQuotaObservation reports that this result must not replace the last

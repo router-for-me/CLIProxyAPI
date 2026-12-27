@@ -508,6 +508,24 @@ func matchesOAuthRecoveryTargetWithOrg(target oauthRecoveryTarget, email, accoun
 	return true
 }
 
+type codexRecoveryOwner struct {
+	email, accountID, grantHash string
+}
+
+func codexOwnerOnDisk(disk map[string]any) codexRecoveryOwner {
+	if !strings.EqualFold(metadataStringValue(disk, "type"), "codex") {
+		return codexRecoveryOwner{}
+	}
+	current := &coreauth.Auth{Provider: "codex", Metadata: disk}
+	email, account := authIdentityEmailAndAccountID(current)
+	owner := codexRecoveryOwner{email: strings.ToLower(email), accountID: strings.ToLower(account)}
+	if account == "" || email == "" {
+		// An email can span workspaces and a workspace can have multiple members.
+		owner.grantHash = authGrantFingerprint(current)
+	}
+	return owner
+}
+
 func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreauth.Auth) bool {
 	if record == nil || strings.TrimSpace(target.AuthID) == "" {
 		return false
@@ -518,6 +536,17 @@ func applyOAuthRecoveryTargetToRecord(target oauthRecoveryTarget, record *coreau
 
 	if !matchesOAuthRecoveryTargetWithOrg(target, gotEmail, gotAccountID, gotOrgID, candidateFileName) {
 		return false
+	}
+
+	if storage, ok := record.Storage.(*codex.CodexTokenStorage); ok && storage != nil {
+		// The browser can stay open across other logins. Validate the original
+		// target again when the store holds the credential file lock.
+		storage.ValidateLoginTarget = func(disk map[string]any) bool {
+			owner := codexOwnerOnDisk(disk)
+			return owner != (codexRecoveryOwner{}) && owner == target.codexFileOwner &&
+				(owner.accountID == "" || strings.EqualFold(owner.accountID, gotAccountID)) &&
+				(owner.email == "" || strings.EqualFold(owner.email, gotEmail))
+		}
 	}
 
 	if strings.EqualFold(strings.TrimSpace(record.Provider), "xai") {

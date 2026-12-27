@@ -502,6 +502,11 @@ func (m *Manager) filterExecutionModelsForRequest(ctx context.Context, auth *Aut
 	now := time.Now()
 	out := make([]string, 0, len(candidates))
 	for _, upstreamModel := range candidates {
+		// The registry may still contain an alias for a specialist model while
+		// the catalog expires or the credential is being replaced.
+		if !m.codexModelAllowed(ctx, auth, upstreamModel, now, clientHeaders...) {
+			continue
+		}
 		stateModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 		blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, stateModel, now, clientHeaders...)
 		if blocked {

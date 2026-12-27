@@ -46,7 +46,7 @@ type copilotAutoHarness struct {
 	t         *testing.T
 	cfg       *config.Config
 	manager   *coreauth.Manager
-	discovery *copilotCatalogRefresher
+	discovery *catalogRefresher
 	handler   http.Handler
 	now       time.Time
 }

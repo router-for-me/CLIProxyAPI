@@ -230,6 +230,22 @@ func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
 	err := m.persist(ctx, saved)
 	m.mu.Lock()
 	mergeAuthSaveDelta(auth, before, saved, true)
+	if before.Provider == "codex" && CredentialsChanged(before, auth) {
+		auth.CredentialVersion++
+		renewal := m.adoptingCodexRenewal(before, auth)
+		reconcileCodexGrant(before, auth, renewal, false, time.Now())
+		// Runtime result saves can also adopt a newer grant in place.
+		// Replacements close their sessions after publication instead.
+		if m.auths[auth.ID] == auth {
+			m.notifyAuthChangeLocked(auth.ID)
+			if !codexLoginChanged(before, auth, renewal) {
+				return err
+			}
+			m.mu.Unlock()
+			m.closeCodexCredentialSessions(auth.ID)
+			m.mu.Lock()
+		}
+	}
 	return err
 }
 

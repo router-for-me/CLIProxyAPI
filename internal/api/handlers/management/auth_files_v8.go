@@ -341,6 +341,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		}
 		targetFileName := firstNonEmpty(strings.TrimSpace(targetAuth.FileName), targetAuth.ID)
 		effectiveTargetAuth := targetAuth
+		var diskMeta map[string]any
 		diskPath := targetPath
 		if diskPath == "" && targetFileName != "" {
 			if cfg := h.configSnapshot(); cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
@@ -349,7 +350,6 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		}
 		if diskPath != "" {
 			if raw, errRead := os.ReadFile(diskPath); errRead == nil && len(raw) > 0 {
-				var diskMeta map[string]any
 				if json.Unmarshal(raw, &diskMeta) == nil && len(diskMeta) > 0 {
 					mergedMeta := make(map[string]any, len(diskMeta)+len(targetAuth.Metadata))
 					for k, v := range diskMeta {
@@ -385,7 +385,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		if targetProvider == "" {
 			targetProvider = strings.TrimSpace(effectiveTargetAuth.Provider)
 		}
-		c.Set(oauthSessionTargetContextKey, oauthRecoveryTarget{
+		target := oauthRecoveryTarget{
 			AuthID:           targetAuth.ID,
 			FileName:         targetFileName,
 			Path:             targetPath,
@@ -395,7 +395,17 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 			OrganizationID:   targetOrgID,
 			VerifyAfterLogin: verifyAfterLogin,
 			VerifyModel:      verifyModel,
-		})
+		}
+		// Legacy files may have fewer identity fields than the runtime.
+		// Keep the disk identity separate from the browser login requirements.
+		if targetProvider == "codex" {
+			target.codexFileOwner = codexOwnerOnDisk(diskMeta)
+			if grant := target.codexFileOwner.grantHash; grant != "" && grant != authGrantFingerprint(targetAuth) {
+				c.JSON(http.StatusConflict, gin.H{"error": "Credential changed. Reopen the credential settings and try again"})
+				return
+			}
+		}
+		c.Set(oauthSessionTargetContextKey, target)
 	}
 
 	c.Set(oauthSessionProviderContextKey, provider)

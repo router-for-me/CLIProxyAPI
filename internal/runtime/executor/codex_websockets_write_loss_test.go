@@ -55,13 +55,15 @@ func TestCodexWebsocketWriteLossIsRecordedForNextContinuation(t *testing.T) {
 	}
 
 	const sessionID = "write-loss-session"
+	auth := &cliproxyauth.Auth{ID: "auth-a", Provider: "codex", Attributes: map[string]string{"api_key": "k", "base_url": server.URL}}
 	exec := NewCodexWebsocketsExecutor(&config.Config{})
 	exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
 	sess := exec.getOrCreateSession(sessionID)
 	sess.connMu.Lock()
 	sess.conn = conn
 	sess.connCloser = newWebsocketConnectionCloser(conn)
-	sess.authID = "auth-a"
+	sess.authID = auth.ID
+	sess.grantEpoch, sess.grantFingerprint = auth.RegistrationEpoch, auth.CodexGrantFingerprint(false)
 	sess.wsURL = wsURL
 	sess.readerConn = conn // no reader: only the write path can see the failure
 	sess.connMu.Unlock()
@@ -70,7 +72,6 @@ func TestCodexWebsocketWriteLossIsRecordedForNextContinuation(t *testing.T) {
 		t.Fatal(errClose)
 	}
 
-	auth := &cliproxyauth.Auth{ID: "auth-a", Provider: "codex", Attributes: map[string]string{"api_key": "k", "base_url": server.URL}}
 	opts := cliproxyexecutor.Options{
 		SourceFormat: sdktranslator.FormatOpenAIResponse,
 		Metadata:     map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID},

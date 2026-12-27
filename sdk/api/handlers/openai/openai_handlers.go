@@ -138,7 +138,15 @@ func (h *OpenAIAPIHandler) ChatCompletions(c *gin.Context) {
 	// Convert them to Chat Completions so downstream translators preserve tool metadata.
 	if shouldTreatAsResponsesFormat(rawJSON) {
 		modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
+		programs := ojson.GetBytesNoCopy(rawJSON, "access_programs")
 		rawJSON, _ = responsesconverter.ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName, rawJSON, stream)
+		// The compatibility converter rebuilds the request. Preserve an explicit
+		// selection so account defaults cannot replace it during execution.
+		if programs.Get("cyber").Exists() {
+			doc := ojson.NewDoc(rawJSON)
+			_ = doc.SetRawBytes("access_programs", []byte(programs.Raw))
+			rawJSON = doc.Bytes()
+		}
 		stream = ojson.GetBytesNoCopy(rawJSON, "stream").Bool()
 	}
 
@@ -233,6 +241,9 @@ func convertCompletionsRequestToChatCompletions(rawJSON []byte) []byte {
 	_ = outDoc.Set("messages.0.content", prompt)
 
 	// Copy other parameters from completions to chat completions
+	if programs := root.Get("access_programs"); programs.Get("cyber").Exists() {
+		_ = outDoc.SetRawBytes("access_programs", []byte(programs.Raw))
+	}
 	if maxTokens := root.Get("max_tokens"); maxTokens.Type == ojson.Number {
 		_ = outDoc.Set("max_tokens", maxTokens.Int())
 	}

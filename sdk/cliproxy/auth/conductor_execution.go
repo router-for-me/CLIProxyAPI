@@ -2074,7 +2074,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
-			m.MarkResult(execCtx, result)
+			m.recordExecutionResult(execCtx, result, auth, false)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
@@ -2181,7 +2181,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
+				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForModel(refreshCtx, auth, upstreamModel, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
 					return cliproxyexecutor.Response{}, errRefresh
 				} else if okRefresh {
 					preRefreshExecErr = errExec
@@ -2243,7 +2243,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
-					m.MarkResult(execCtx, result)
+					m.recordExecutionResult(execCtx, result, auth, false)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
 				}
 				if hasUpstreamExecutionAttempt(errExec) {
@@ -2434,7 +2434,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
-			m.MarkResult(execCtx, result)
+			m.recordExecutionResult(execCtx, result, auth, false)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
@@ -2540,7 +2540,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
+				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForModel(refreshCtx, auth, upstreamModel, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
 					return cliproxyexecutor.Response{}, errRefresh
 				} else if okRefresh {
 					preRefreshExecErr = errExec
@@ -2602,7 +2602,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					if isCredentialScopedError(errExec) && classifyAntigravityPolicyStopForProvider(provider, errExec) != antigravityPolicyStopRequestOnly {
 						result.CredentialScope = true
 					}
-					m.MarkResult(execCtx, result)
+					m.recordExecutionResult(execCtx, result, auth, false)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
 				}
 				if hasUpstreamExecutionAttempt(errExec) {
@@ -3031,7 +3031,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				m.reportHomeResult(execCtx, result, auth)
 				releaseAttempt()
 			} else {
-				m.MarkResult(execCtx, result)
+				m.recordExecutionResult(execCtx, result, auth, false)
 			}
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
@@ -5037,7 +5037,7 @@ func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provi
 		ExecutionSeq:      executionSeq,
 	}
 	m.ApplyRequestScopedErrorResult(execCtx, auth, err, &result)
-	m.MarkResult(execCtx, result)
+	m.recordExecutionResult(execCtx, result, auth, false)
 }
 
 func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64, attemptStart time.Time) (*Auth, error) {
@@ -5233,7 +5233,29 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		})
 	}
 
+	// Operator verification bypasses normal candidate selection. Check the
+	// current grant on each attempt, including a fallback after a stream error.
+	checkVerifyAccess := func() error {
+		if provider != "codex" || !strings.Contains(verifyModel, "-cyber") {
+			return nil
+		}
+		current, ok := m.GetByID(auth.ID)
+		if !ok {
+			return verifyCredentialRemovedError()
+		}
+		if current.RegistrationEpoch != regEpoch || current.CredentialVersion != credVersion {
+			return verifyCredentialSupersededError()
+		}
+		if !m.codexModelAllowed(execCtx, current, verifyModel, time.Now(), opts.Headers) {
+			return &Error{Code: "model_access_unconfirmed", Message: "Codex model access could not be confirmed for this credential.", HTTPStatus: http.StatusConflict}
+		}
+		auth = current
+		return nil
+	}
 	for {
+		if errAccess := checkVerifyAccess(); errAccess != nil {
+			return auth, errAccess
+		}
 		activeVerifyAuth.Store(auth)
 		verifyStreamStart := time.Now()
 		streamRes, errStream := executor.ExecuteStream(verifyRefreshCtx(execCtx), auth, req, opts)
@@ -5251,9 +5273,12 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				return updated, errCancel
 			}
 			rerr := resultErrorFromError(errStream)
-			if rerr != nil && rerr.HTTPStatus == http.StatusNotImplemented {
+			if rerr != nil && rerr.HTTPStatus == http.StatusNotImplemented && CodexPolicyStopCode(errStream) == "" {
 				opts.Stream = false
 				for {
+					if errAccess := checkVerifyAccess(); errAccess != nil {
+						return auth, errAccess
+					}
 					activeVerifyAuth.Store(auth)
 					verifyExecStart := time.Now()
 					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)

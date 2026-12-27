@@ -41,7 +41,7 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		return nil, err
 	}
 	var committed *Auth
-	cooldownChanged := false
+	var cooldownChanged, loginChanged bool
 	err = codex.WithFileLock(path, func() error {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return errCtx
@@ -117,7 +117,7 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		// The file owns this toggle; stale attribute overrides must not mask it
 		// or prevent a later file edit from disabling SIWC.
 		delete(updated.Attributes, "use_siwc")
-		if disabled, ok := disk["disabled"].(bool); ok {
+		if disabled, ok := ParseCredentialBool(disk["disabled"]); ok {
 			updated.Disabled = disabled
 		}
 		if updated.Disabled {
@@ -154,6 +154,10 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 				updated.Status = current.Status
 			}
 		}
+		// The file can contain a newer outer login even though only SIWC was bound.
+		renewal := m.adoptingCodexRenewal(current, updated)
+		loginChanged = codexLoginChanged(current, updated, renewal)
+		cooldownChanged = reconcileCodexGrant(current, updated, renewal, true, now) || cooldownChanged
 		updated.Generation++
 		updated.CredentialVersion = max(current.CredentialVersion, 1) + 1
 		updated.UpdatedAt = now
@@ -166,6 +170,9 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 	})
 	if err != nil {
 		return nil, err
+	}
+	if loginChanged {
+		m.closeCodexCredentialSessions(id)
 	}
 	release()
 	m.finishAuthUpdate(ctx, committed, cooldownChanged)

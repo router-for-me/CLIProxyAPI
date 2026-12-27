@@ -230,10 +230,9 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		if (strings.TrimSpace(diskOuterRef) != "" && strings.TrimSpace(diskOuterRef) != strings.TrimSpace(inOuterRef)) ||
 			(strings.TrimSpace(diskOuterAcc) != "" && strings.TrimSpace(diskOuterAcc) != strings.TrimSpace(inOuterAcc)) {
 			diskRotatedOuter = true
-			for _, key := range []string{"id_token", "access_token", "refresh_token", "account_id", "last_refresh", "email", "expired", "plan_type", "type"} {
-				if val, exists := diskMap[key]; exists {
-					auth.Metadata[key] = val
-				}
+			codexauth.ReplaceOuterCredentials(auth.Metadata, diskMap)
+			if val, exists := diskMap["type"]; exists {
+				auth.Metadata["type"] = val
 			}
 		}
 		diskSIWC, _ := diskMap["siwc"].(map[string]any)
@@ -434,7 +433,7 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 			return nil, fmt.Errorf("codex executor: credential %s switched to api_key auth during refresh", diskPath)
 		}
 		mergedDisk := patch.Apply(latestDisk)
-		if errWrite := codexauth.WriteJSONFileAtomic(diskPath, mergedDisk); errWrite != nil {
+		if errWrite := auth.WriteCodexRefresh(ctx, diskPath, mergedDisk); errWrite != nil {
 			return auth, fmt.Errorf("codex executor: persist refreshed credentials to %s: %w", diskPath, errWrite)
 		}
 		auth.Metadata = mergedDisk

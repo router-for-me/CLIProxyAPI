@@ -829,7 +829,7 @@ func shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg *interfaces.ErrorMes
 }
 
 func shouldReleaseResponsesWebsocketPinnedAuth(errMsg *interfaces.ErrorMessage) bool {
-	if errMsg == nil {
+	if errMsg == nil || coreauth.CodexPolicyStopCode(errMsg.Error) != "" {
 		return false
 	}
 	switch responsesWebsocketErrorStatus(errMsg) {

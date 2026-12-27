@@ -31,6 +31,7 @@ func payloadFinalizerKeyPtr(f PayloadFinalizer) uintptr {
 
 type payloadDocProbe struct {
 	doc             *ojson.Doc
+	codexProgram    *codexProgramSource
 	root            string
 	overriddenPaths []string
 	filteredPaths   []string
@@ -40,17 +41,17 @@ type payloadDocProbe struct {
 
 // FinalizeDoc applies the finalizer to doc in place without probing custom wrappers.
 func (f PayloadFinalizer) FinalizeDoc(doc *ojson.Doc) {
-	_, _, _, _ = f.finalizeDocTracked(doc, false)
+	_, _, _, _ = f.finalizeDocTracked(doc, false, nil)
 }
 
-func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool) (string, []string, []string, bool) {
+func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool, program *codexProgramSource) (string, []string, []string, bool) {
 	if f == nil || doc == nil {
 		return "", nil, nil, false
 	}
 	if ptr := payloadFinalizerKeyPtr(f); ptr != 0 && ptr == builtinFinalizerCodePtr.Load() {
 		var probeBuf [1]byte
 		key := &probeBuf[0]
-		probe := &payloadDocProbe{doc: doc, trackRules: trackRules}
+		probe := &payloadDocProbe{doc: doc, trackRules: trackRules, codexProgram: program}
 		payloadDocProbes.Store(key, probe)
 		_ = f(probeBuf[:0])
 		if _, remaining := payloadDocProbes.LoadAndDelete(key); !remaining {
@@ -118,7 +119,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 			if v, ok := payloadDocProbes.LoadAndDelete(key); ok {
 				if probe, okProbe := v.(*payloadDocProbe); okProbe && probe != nil && probe.doc != nil {
 					probe.root = root
-					var hooks payloadRuleHooks
+					hooks := payloadRuleHooks{codexProgram: probe.codexProgram}
 					if probe.trackRules {
 						hooks.onOverride = func(overriddenPath string) {
 							probe.overriddenPaths = append(probe.overriddenPaths, overriddenPath)
@@ -181,11 +182,15 @@ func FinalizePayload(ctx context.Context, body []byte) []byte {
 // mutating doc in place and recording which payload paths matched Payload.Override
 // and Payload.Filter rules during this single rule-engine pass.
 func FinalizePayloadDoc(ctx context.Context, doc *ojson.Doc) {
+	finalizePayloadDoc(ctx, doc, nil)
+}
+
+func finalizePayloadDoc(ctx context.Context, doc *ojson.Doc, program *codexProgramSource) {
 	if doc == nil || ctx == nil {
 		return
 	}
 	if state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState); ok && state != nil && state.finalize != nil {
-		root, overriddenPaths, filteredPaths, mutated := state.finalize.finalizeDocTracked(doc, true)
+		root, overriddenPaths, filteredPaths, mutated := state.finalize.finalizeDocTracked(doc, true, program)
 		state.mu.Lock()
 		state.root = root
 		state.overriddenPaths = overriddenPaths

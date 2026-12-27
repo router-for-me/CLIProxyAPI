@@ -17,6 +17,7 @@ const StatusClientClosedRequest = 499
 
 var requestFaultCodes = map[string]struct{}{
 	"cyber_policy":                   {},
+	"cyberpolicy":                    {},
 	"cyber_policy_violation":         {},
 	"bio_policy":                     {},
 	"misalignment_policy_violation":  {},
