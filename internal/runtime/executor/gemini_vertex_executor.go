@@ -17,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	vertexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/vertex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -2098,11 +2099,134 @@ func vertexBaseURL(location string) string {
 	return fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 }
 
+const (
+	vertexCatalogMaxPages     = 32
+	vertexCatalogMaxPageBytes = 4 << 20
+)
+
+var (
+	vertexCatalogLocation = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	vertexCatalogResource = regexp.MustCompile(`^(?:/?projects/[a-z0-9][a-z0-9-]*/locations/[a-z][a-z0-9-]*/)?publishers/google/models/([^/]+)$`)
+	// Publisher names do not consistently expose supported methods. Accept new
+	// Gemini names while excluding specialized endpoints and catalog-only entries.
+	vertexGeminiID           = regexp.MustCompile(`^gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*$`)
+	vertexGeminiExcluded     = regexp.MustCompile(`[.-](?:embeddings?|live|tts|transcribe|transcription|audio|speech|video|omni|info)(?:[.-]|$)`)
+	vertexImagenGenerationID = regexp.MustCompile(`^imagen-[0-9]+\.[0-9]+-(?:fast-|ultra-)?generate-(?:[0-9]+|preview-[0-9]+)$`)
+)
+
+type vertexCatalogPage struct {
+	PublisherModels []struct {
+		Name string `json:"name"`
+	} `json:"publisherModels"`
+	NextPageToken string `json:"nextPageToken"`
+}
+
+func readVertexCatalogPage(resp *http.Response) (*vertexCatalogPage, error) {
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Warn("vertex: failed to close publisher models response")
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vertex: list publisher models: HTTP %d", resp.StatusCode)
+	}
+	data, errRead := io.ReadAll(io.LimitReader(resp.Body, vertexCatalogMaxPageBytes+1))
+	if errRead != nil {
+		return nil, errors.New("vertex: failed to read publisher models")
+	}
+	if len(data) > vertexCatalogMaxPageBytes {
+		return nil, errors.New("vertex: publisher models page too large")
+	}
+	var result *vertexCatalogPage
+	if errDecode := json.Unmarshal(data, &result); errDecode != nil || result == nil {
+		return nil, errors.New("vertex: invalid publisher models response")
+	}
+	return result, nil
+}
+
+// ListModels prepares the service account request once and reuses its bearer token across pages.
+func (e *GeminiVertexExecutor) ListModels(ctx context.Context, auth *cliproxyauth.Auth) ([]string, error) {
+	if key, _ := vertexAPICreds(auth); key != "" || !hasVertexServiceAccount(auth) {
+		return nil, nil
+	}
+	location, _ := auth.Metadata["location"].(string)
+	location = strings.ToLower(strings.TrimSpace(location))
+	if location != "" && !vertexCatalogLocation.MatchString(location) {
+		return nil, errors.New("vertex: invalid catalog location")
+	}
+	req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, vertexBaseURL(location)+"/v1beta1/publishers/google/models", nil)
+	if errRequest != nil {
+		return nil, errors.New("vertex: failed to create publisher models request")
+	}
+	if errPrepare := e.PrepareRequest(req, auth); errPrepare != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("vertex: failed to authenticate publisher models request")
+	}
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	seen := make(map[string]bool)
+	var ids []string
+	for range vertexCatalogMaxPages {
+		resp, errDo := client.Do(req)
+		if errDo != nil {
+			// Transport errors can include the full URL and opaque page token.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("vertex: publisher models request failed")
+		}
+		result, errPage := readVertexCatalogPage(resp)
+		if errPage != nil {
+			return nil, errPage
+		}
+		for _, model := range result.PublisherModels {
+			match := vertexCatalogResource.FindStringSubmatch(model.Name)
+			if match == nil {
+				continue
+			}
+			id := match[1]
+			if (vertexGeminiID.MatchString(id) && !vertexGeminiExcluded.MatchString(id)) || vertexImagenGenerationID.MatchString(id) {
+				ids = append(ids, id)
+			}
+		}
+		page := result.NextPageToken
+		if page == "" {
+			return ids, nil
+		}
+		if seen[page] {
+			return nil, errors.New("vertex: repeated page token")
+		}
+		seen[page] = true
+		req = req.Clone(ctx)
+		req.URL.RawQuery = "pageToken=" + url.QueryEscape(page)
+	}
+	return nil, errors.New("vertex: publisher models page limit exceeded")
+}
+
+// The OAuth JWT source uses Client.PostForm without a request context. Bind
+// the exchange to its caller so cancellation also interrupts token acquisition.
+type vertexTokenTransport struct {
+	ctx  context.Context
+	base http.RoundTripper
+}
+
+func (t vertexTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.base.RoundTrip(req.WithContext(t.ctx))
+}
+
 func vertexAccessToken(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, saJSON []byte) (string, error) {
 	// Token exchange stays on the credential or global proxy. The execution proxy
 	// applies only to the model request that follows.
 	tokenCtx := cliproxyexecutor.WithoutRequestProxyURL(ctx)
 	if httpClient := helps.NewProxyAwareHTTPClient(tokenCtx, cfg, auth, 0); httpClient != nil {
+		if tokenCtx.Done() != nil {
+			base := httpClient.Transport
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			httpClient.Transport = vertexTokenTransport{ctx: tokenCtx, base: base}
+		}
 		ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 	}
 	// Use cloud-platform scope for Vertex AI.

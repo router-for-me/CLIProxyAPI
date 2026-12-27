@@ -292,6 +292,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		if runCancel != nil {
 			runCancel()
 		}
+		shutdownErr = s.stopVertexDiscovery(ctx)
 		s.cfgMu.RLock()
 		catalogs := s.copilotCatalogs
 		s.cfgMu.RUnlock()
