@@ -14,6 +14,10 @@ Priority callers always use normal routing. Provider limits still apply.
 The host can try another credential without changing global cooldowns.
 If none is available, HTTP 429 reports the last rejected credential's retry delay.
 
+Codex duplex turns can share a request ID. The hook cannot reliably distinguish
+a new turn from a retry, so each streaming Codex attempt counts separately.
+This can also throttle a retry on the same credential, including over HTTP.
+
 ## Setup
 
 Build with CGO from the repository root (use `.dylib` on macOS). Tested on v8.1.14.

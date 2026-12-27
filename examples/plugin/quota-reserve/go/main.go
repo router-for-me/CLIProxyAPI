@@ -135,7 +135,11 @@ func (p *policy) handleMethod(method string, raw []byte, now int64) ([]byte, err
 			return nil, err
 		}
 		index, _ := req.Metadata["selected_auth_index"].(string)
-		result = p.admit(index, req.CallerScope, req.RequestID, now)
+		retryID := req.RequestID
+		if req.Stream && req.ToFormat == "codex" {
+			retryID = ""
+		}
+		result = p.admit(index, req.CallerScope, retryID, now)
 	default:
 		return pluginabi.NewErrorEnvelope("unknown_method", "unsupported quota-reserve method")
 	}

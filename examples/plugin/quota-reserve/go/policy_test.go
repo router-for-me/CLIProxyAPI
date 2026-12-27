@@ -241,6 +241,44 @@ func TestPluginAdmission(t *testing.T) {
 	}
 }
 
+func TestPluginRepeatedRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		format string
+		stream bool
+		reject bool
+	}{
+		{"codex", true, true},
+		{"codex", false, false},
+		{"claude", true, false},
+	} {
+		t.Run(tc.format+"/stream="+strconv.FormatBool(tc.stream), func(t *testing.T) {
+			guard := newPolicy(t)
+			usage := sample("codex", "X-Codex-Primary", "70", 500)
+			if tc.format == "claude" {
+				usage = sample("claude", "Anthropic-Ratelimit-Unified-5h", "0.70", 500)
+			}
+			guard.observe(usage, 100)
+			req := pluginapi.RequestInterceptRequest{
+				RequestID: "lifecycle", CallerScope: "ordinary", ToFormat: tc.format, Stream: tc.stream,
+				Metadata: map[string]any{"selected_auth_index": "shared"},
+			}
+			for _, now := range []int64{110, 112, 120} {
+				raw := callPlugin(t, guard, pluginabi.MethodRequestInterceptAfter, req, now)
+				var got pluginapi.RequestInterceptResponse
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Terminate != (tc.reject && now == 112) {
+					t.Fatalf("at %d: terminate = %v", now, got.Terminate)
+				}
+				if got.Terminate && (got.StatusCode != http.StatusTooManyRequests || got.TerminateScope != "credential" || got.ResponseHeaders.Get("Retry-After") != "8") {
+					t.Fatalf("unexpected throttle: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestThrottleEndsAtReset(t *testing.T) {
 	p := newPolicy(t)
 	p.observe(sample("codex", "X-Codex-Primary", "65", 115), 100)
