@@ -980,8 +980,10 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	if model.NativeCapabilities != nil {
 		copyCapabilities := *model.NativeCapabilities
 		if model.NativeCapabilities.WebSearch != nil {
-			webSearch := *model.NativeCapabilities.WebSearch
-			copyCapabilities.WebSearch = &webSearch
+			copyCapabilities.WebSearch = boolPointer(*model.NativeCapabilities.WebSearch)
+		}
+		if model.NativeCapabilities.ToolSearch != nil {
+			copyCapabilities.ToolSearch = boolPointer(*model.NativeCapabilities.ToolSearch)
 		}
 		copyModel.NativeCapabilities = &copyCapabilities
 	}

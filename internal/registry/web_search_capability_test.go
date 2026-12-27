@@ -95,17 +95,26 @@ func TestNativeCapabilitiesCloneIsolationAndJSONVisibility(t *testing.T) {
 	reg := newTestModelRegistry()
 	value := true
 	input := &ModelInfo{ID: "clone-test", NativeCapabilities: testNativeCapabilities(&value)}
+	input.NativeCapabilities.ToolSearch = boolPointer(false)
 	reg.RegisterClient("clone-client", "codex", []*ModelInfo{input})
 
 	*input.NativeCapabilities.WebSearch = false
+	*input.NativeCapabilities.ToolSearch = true
 	got := reg.GetModelsForClient("clone-client")
 	if len(got) != 1 || got[0].NativeCapabilities == nil || got[0].NativeCapabilities.WebSearch == nil || !*got[0].NativeCapabilities.WebSearch {
 		t.Fatalf("registered metadata changed through input alias: %+v", got)
 	}
+	if toolSearch := got[0].NativeCapabilities.ToolSearch; toolSearch == nil || *toolSearch {
+		t.Fatal("tool search changed through the registration input")
+	}
 	*got[0].NativeCapabilities.WebSearch = false
+	*got[0].NativeCapabilities.ToolSearch = true
 	gotAgain := reg.GetModelsForClient("clone-client")
 	if !*gotAgain[0].NativeCapabilities.WebSearch {
 		t.Fatal("registered metadata changed through output clone")
+	}
+	if toolSearch := gotAgain[0].NativeCapabilities.ToolSearch; toolSearch == nil || *toolSearch {
+		t.Fatal("tool search changed through the returned snapshot")
 	}
 
 	raw, err := json.Marshal(gotAgain[0])
