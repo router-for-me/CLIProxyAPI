@@ -55,6 +55,7 @@ func TestAntigravityAgentHTTPKeyOrder(t *testing.T) {
 		{name: "retry", model: "gemini-3-flash", requestType: "agent", path: antigravityGeneratePath, agent: true, retry: true},
 		{name: "web_search", model: "gemini-3-flash", requestType: "web_search", path: antigravityGeneratePath},
 		{name: "image", model: "gemini-3.1-flash-image", requestType: "image_gen", path: antigravityStreamPath},
+		{name: "image_nano_banana_3", model: "gemini-nano-banana-3", requestType: "image_gen", path: antigravityStreamPath},
 		{name: "count_tokens", model: "gemini-3-flash", requestType: "agent", path: antigravityCountTokensPath, count: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

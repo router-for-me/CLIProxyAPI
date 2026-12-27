@@ -1605,3 +1605,44 @@ func TestVerifyInference_ModelSelectionSkipsNonTextOutputModels_Issue7737(t *tes
 		t.Fatalf("VerifyInference selected model %q, want text-capable grok-4.7 instead of video-only grok-imagine-video", exec.lastModel)
 	}
 }
+
+func TestSelectVerifyInferenceModel_DeprioritizesImageOutputWithoutImageInName(t *testing.T) {
+	models := []*registry.ModelInfo{
+		{
+			ID:                        "gemini-nano-banana-3",
+			SupportedInputModalities:  []string{"text", "image", "video"},
+			SupportedOutputModalities: []string{"text", "image"},
+		},
+		{
+			ID:                        "gemini-3-flash",
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+			Thinking:                  &registry.ThinkingSupport{Min: 128, Max: 32768},
+		},
+	}
+	if got := selectVerifyInferenceModel(models); got != "gemini-3-flash" {
+		t.Fatalf("selectVerifyInferenceModel() = %q, want gemini-3-flash over image-output gemini-nano-banana-3", got)
+	}
+	if got := selectVerifyInferenceModel(models[:1]); got != "gemini-nano-banana-3" {
+		t.Fatalf("selectVerifyInferenceModel(only image-output) = %q, want fallback gemini-nano-banana-3", got)
+	}
+
+	// Sparse ModelInfo omitting SupportedOutputModalities and Thinking must still
+	// fall back to static modalities so gemini-nano-banana-3 does not outrank gemini-3-flash.
+	sparseModels := []*registry.ModelInfo{
+		{
+			ID:   "gemini-nano-banana-3",
+			Type: "antigravity",
+		},
+		{
+			ID:                        "gemini-3-flash",
+			Type:                      "antigravity",
+			SupportedInputModalities:  []string{"text", "image", "audio", "video"},
+			SupportedOutputModalities: []string{"text"},
+			Thinking:                  &registry.ThinkingSupport{Min: 128, Max: 32768},
+		},
+	}
+	if got := selectVerifyInferenceModel(sparseModels); got != "gemini-3-flash" {
+		t.Fatalf("selectVerifyInferenceModel(sparse) = %q, want gemini-3-flash over sparse gemini-nano-banana-3", got)
+	}
+}

@@ -1306,7 +1306,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						}
 						usingAICode = false
 					} else {
-						contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, legContinuationToken, selection.ID)
+						contPayload, errCont := buildContinuationV1InternalPayload(ctx, auth, built, leg1BaseDoc, legContinuationToken, selection.ID)
 						if errCont != nil {
 							streamErr = errCont
 							stopDeliverySupport()
