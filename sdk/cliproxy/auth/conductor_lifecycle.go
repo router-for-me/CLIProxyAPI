@@ -667,7 +667,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+			auth.quotaForceExplicit = existing.quotaForceExplicit
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
+			auth.credQuotaForceExplicit = existing.credQuotaForceExplicit
 			auth.credentialRetryAfter = existing.credentialRetryAfter
 			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter
@@ -713,6 +715,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.cooldownRecordedSeq = 0
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
+						auth.quotaForceExplicit = false
 						auth.credentialRetryAfter = time.Time{}
 						auth.authCredentialRebindUntil = time.Time{}
 						auth.nonAuthCredentialRetryAfter = time.Time{}
@@ -811,7 +814,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+			auth.quotaForceExplicit = existing.quotaForceExplicit
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
+			auth.credQuotaForceExplicit = existing.credQuotaForceExplicit
 			if !clearedAuthGrantRetry {
 				auth.credentialRetryAfter = existing.credentialRetryAfter
 				auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
@@ -830,7 +835,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
+			auth.quotaForceExplicit = existing.quotaForceExplicit
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
+			auth.credQuotaForceExplicit = existing.credQuotaForceExplicit
 			auth.credentialRetryAfter = existing.credentialRetryAfter
 			auth.authCredentialRebindUntil = existing.authCredentialRebindUntil
 			auth.nonAuthCredentialRetryAfter = existing.nonAuthCredentialRetryAfter

@@ -99,7 +99,7 @@ func stripModelQuota(s *ModelState, now time.Time) bool {
 			s.StatusMessage = cooldownReason("", f.Challenge, f.Error)
 		}
 	}
-	s.forceCooldownUntil, s.quotaForceCooldownUntil = force, time.Time{}
+	s.forceCooldownUntil, s.quotaForceCooldownUntil, s.quotaForceExplicit = force, time.Time{}, false
 	applyCooldownFields(&s.Quota, QuotaState{})
 	if f := s.NonQuota; f != nil && f.Challenge.NextRecoverAt.After(now) {
 		applyCooldownFields(&s.Quota, f.Challenge)
@@ -177,6 +177,7 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 			a.forceCooldownUntil = time.Time{}
 		}
 		a.quotaForceCooldownUntil = time.Time{}
+		a.quotaForceExplicit = false
 		applyCooldownFields(&a.Quota, QuotaState{})
 	}
 	if !reset.Account && len(reset.Models) == 0 {
@@ -302,6 +303,7 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			if dst.Quota.Exceeded && dst.Quota.Reason != "cloudflare challenge" {
 				own.Quota = dst.Quota.Clone()
 				own.quotaForceCooldownUntil = dst.quotaForceCooldownUntil
+				own.quotaForceExplicit = dst.quotaForceExplicit
 				own.forceCooldownUntil = laterTime(own.forceCooldownUntil, dst.quotaForceCooldownUntil)
 				own.NextRetryAfter = laterTime(own.NextRetryAfter, dst.Quota.NextRecoverAt)
 				own.Unavailable = true

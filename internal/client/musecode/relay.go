@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -99,8 +100,127 @@ type relayAttemptResponse struct {
 	body       []byte
 }
 
-func writeRelayAttemptResponse(c *gin.Context, resp *relayAttemptResponse) {
+func isRelayTerminalQuotaError(err error) bool {
+	return err != nil && auth.SafeResponseHeaders(err).Get("X-Should-Retry") == "false"
+}
+
+func relayTerminalQuotaResetAt(err error) int64 {
+	if !isRelayTerminalQuotaError(err) {
+		return 0
+	}
+	return ojson.Get(err.Error(), "error.resets_at").Int()
+}
+
+func isEarlierTerminalQuota(candidate, current error) bool {
+	if current == nil {
+		return candidate != nil
+	}
+	candReset := relayTerminalQuotaResetAt(candidate)
+	curReset := relayTerminalQuotaResetAt(current)
+	return candReset > 0 && (curReset <= 0 || candReset < curReset)
+}
+
+func relayRetryAfterSeconds(err error) (int64, bool) {
+	if err == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(auth.SafeResponseHeaders(err).Get("Retry-After"))
+	if raw == "" {
+		return 0, false
+	}
+	secs, errParse := strconv.ParseInt(raw, 10, 64)
+	if errParse != nil || secs <= 0 {
+		return 0, false
+	}
+	return secs, true
+}
+
+func isPreferredNonTerminalSelectionError(candidate, current error) bool {
+	if current == nil {
+		return candidate != nil
+	}
+	candRetry, candHasRetry := relayRetryAfterSeconds(candidate)
+	curRetry, curHasRetry := relayRetryAfterSeconds(current)
+	return candHasRetry && (!curHasRetry || candRetry < curRetry)
+}
+
+func metaModelHasOnlyTerminalAuthFailures(manager *auth.Manager, modelID string) bool {
+	if manager == nil || strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	reg := registry.GetGlobalRegistry()
+	if reg == nil {
+		return false
+	}
+	found := false
+	for _, candidate := range manager.List() {
+		if candidate == nil || candidate.Disabled || candidate.Status == auth.StatusDisabled {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(candidate.Provider), "meta") {
+			continue
+		}
+		hasModel := false
+		for _, info := range reg.GetModelsForClient(candidate.ID) {
+			if info != nil && strings.TrimSpace(info.ID) == modelID {
+				hasModel = true
+				break
+			}
+		}
+		if !hasModel {
+			continue
+		}
+		found = true
+		if !auth.HasUnauthorizedAuthFailure(candidate) {
+			return false
+		}
+	}
+	return found
+}
+
+func (h *Handler) reconcileRelayTerminalQuota(ctx context.Context, selectionOpts coreexecutor.Options, resp *relayAttemptResponse) (error, http.Header) {
+	if h == nil || h.authManager == nil || resp == nil {
+		return nil, nil
+	}
+	if resp.statusCode != http.StatusTooManyRequests && resp.statusCode != http.StatusBadGateway && resp.statusCode != http.StatusServiceUnavailable {
+		return nil, nil
+	}
+	rawErr := &auth.Error{HTTPStatus: resp.statusCode, Message: string(resp.body)}
+	models := metaCandidateModels(h.authManager)
+	if len(models) == 0 {
+		models = []string{""}
+	}
+	var bestErr error
+	var bestHeaders http.Header
+	for _, modelID := range models {
+		callOpts := selectionOpts
+		if selectionOpts.Metadata != nil {
+			callOpts.Metadata = maps.Clone(selectionOpts.Metadata)
+		}
+		annotated := h.authManager.AnnotatePoolCooldownTerminalError(ctx, []string{"meta"}, modelID, callOpts, rawErr)
+		safeHeaders := auth.SafeResponseHeaders(annotated)
+		if safeHeaders.Get("X-Should-Retry") != "false" {
+			if metaModelHasOnlyTerminalAuthFailures(h.authManager, modelID) {
+				continue
+			}
+			return nil, nil
+		}
+		if isEarlierTerminalQuota(annotated, bestErr) {
+			bestErr = annotated
+			bestHeaders = safeHeaders
+		}
+	}
+	return bestErr, bestHeaders
+}
+
+func (h *Handler) writeRelayAttemptResponse(ctx context.Context, c *gin.Context, selectionOpts coreexecutor.Options, resp *relayAttemptResponse) {
 	if c == nil || resp == nil {
+		return
+	}
+	if annotated, safeHeaders := h.reconcileRelayTerminalQuota(ctx, selectionOpts, resp); annotated != nil {
+		handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+		status := clienterror.HTTPStatusFromErrorOr(annotated, resp.statusCode)
+		c.Data(status, "application/json; charset=utf-8", handlers.BuildErrorResponseBodyWithError(status, annotated.Error(), annotated))
 		return
 	}
 	writeRelayResponseHeaders(c.Writer.Header(), resp.headers)
@@ -174,7 +294,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		selected, errSelect := h.selectMetaAuthExcluding(ctx, selectionOpts, tried)
 		if errSelect != nil {
 			if lastResp != nil {
-				writeRelayAttemptResponse(c, lastResp)
+				h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 				return
 			}
 			if lastErr != nil {
@@ -182,15 +302,21 @@ func (h *Handler) Handle(c *gin.Context) {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)
-			for _, value := range auth.SafeResponseHeaders(errSelect).Values("Retry-After") {
+			safeHeaders := auth.SafeResponseHeaders(errSelect)
+			for _, value := range safeHeaders.Values("Retry-After") {
 				c.Writer.Header().Add("Retry-After", value)
+			}
+			handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+			if safeHeaders.Get("X-Should-Retry") == "false" {
+				c.Data(status, "application/json; charset=utf-8", handlers.BuildErrorResponseBodyWithError(status, errSelect.Error(), errSelect))
+				return
 			}
 			c.JSON(status, gin.H{"error": errSelect.Error()})
 			return
 		}
 		if selected == nil {
 			if lastResp != nil {
-				writeRelayAttemptResponse(c, lastResp)
+				h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 				return
 			}
 			if lastErr != nil {
@@ -246,12 +372,12 @@ func (h *Handler) Handle(c *gin.Context) {
 			lastErr = nil
 			continue
 		}
-		writeRelayAttemptResponse(c, respAttempt)
+		h.writeRelayAttemptResponse(ctx, c, selectionOpts, respAttempt)
 		return
 	}
 
 	if lastResp != nil {
-		writeRelayAttemptResponse(c, lastResp)
+		h.writeRelayAttemptResponse(ctx, c, selectionOpts, lastResp)
 		return
 	}
 	if lastErr != nil {
@@ -368,7 +494,12 @@ func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor
 		}
 	}
 
-	var firstErr error
+	var (
+		nonTerminalErr  error
+		terminalErr     error
+		terminalAuthErr error
+		notFoundErr     error
+	)
 	for _, modelID := range models {
 		callOpts := opts
 		if opts.Metadata != nil {
@@ -378,14 +509,42 @@ func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor
 		if errSelect == nil && selected != nil {
 			return selected, nil
 		}
-		if errSelect != nil {
-			if firstErr == nil || !isAuthNotFoundError(errSelect) {
-				firstErr = errSelect
+		if errSelect == nil {
+			continue
+		}
+		if isAuthNotFoundError(errSelect) {
+			if notFoundErr == nil {
+				notFoundErr = errSelect
 			}
+			continue
+		}
+		if isRelayTerminalQuotaError(errSelect) {
+			if isEarlierTerminalQuota(errSelect, terminalErr) {
+				terminalErr = errSelect
+			}
+			continue
+		}
+		if auth.IsTerminalAuthError(errSelect) {
+			if terminalAuthErr == nil {
+				terminalAuthErr = errSelect
+			}
+			continue
+		}
+		if isPreferredNonTerminalSelectionError(errSelect, nonTerminalErr) {
+			nonTerminalErr = errSelect
 		}
 	}
-	if firstErr != nil {
-		return nil, firstErr
+	if nonTerminalErr != nil {
+		return nil, nonTerminalErr
+	}
+	if terminalErr != nil {
+		return nil, terminalErr
+	}
+	if terminalAuthErr != nil {
+		return nil, terminalAuthErr
+	}
+	if notFoundErr != nil {
+		return nil, notFoundErr
 	}
 	return nil, &auth.Error{
 		Code:       "auth_not_found",

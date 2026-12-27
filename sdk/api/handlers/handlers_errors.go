@@ -158,6 +158,16 @@ func (h *BaseAPIHandler) ResolveCooldownStatusCode(status int, err error) (int, 
 	return resolved, resolved != http.StatusTooManyRequests
 }
 
+// ApplyQuotaRetryHeaders applies the local pool decision after passthrough
+// so no upstream header can reinstate a per-credential retry delay.
+func ApplyQuotaRetryHeaders(headers, safe http.Header) {
+	if safe.Get("X-Should-Retry") == "false" {
+		headers.Del("Retry-After")
+		headers.Del("Retry-After-Ms")
+		headers.Set("X-Should-Retry", "false")
+	}
+}
+
 // WriteErrorResponse writes an error message to the response writer using the HTTP status embedded in the message.
 func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
 	status := http.StatusInternalServerError
@@ -173,10 +183,9 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		h.writeDirectErrorResponse(c, status, msg)
 		return
 	}
-	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
-		}
+	safe := coreauth.SafeResponseHeaders(errCause)
+	for _, value := range safe.Values("Retry-After") {
+		c.Writer.Header().Add("Retry-After", value)
 	}
 	if msg != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
 		writeHeaders := func(headers http.Header, skipContentType bool) {
@@ -207,6 +216,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		}
 	}
 
+	ApplyQuotaRetryHeaders(c.Writer.Header(), safe)
 	errText := http.StatusText(status)
 	if msg != nil && msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) > 0 {
 		errText = strings.TrimSpace(string(msg.Body))
@@ -251,9 +261,13 @@ func hasHeaderIgnoreCase(headers http.Header, target string) bool {
 }
 
 func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, msg *interfaces.ErrorMessage) {
-	if msg != nil && msg.Error != nil && !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
-			c.Writer.Header().Add("Retry-After", value)
+	var safe http.Header
+	if msg != nil && msg.Error != nil {
+		safe = coreauth.SafeResponseHeaders(msg.Error)
+		if !hasHeaderIgnoreCase(msg.Headers, "Retry-After") {
+			for _, value := range safe.Values("Retry-After") {
+				c.Writer.Header().Add("Retry-After", value)
+			}
 		}
 	}
 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
@@ -280,6 +294,7 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 			c.Writer.Header().Add(key, value)
 		}
 	}
+	ApplyQuotaRetryHeaders(c.Writer.Header(), safe)
 	body := bytes.Clone(msg.Body)
 	appendAPIResponse(c, body)
 	if !c.Writer.Written() && c.Writer.Header().Get("Content-Type") == "" {

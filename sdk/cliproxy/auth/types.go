@@ -185,7 +185,9 @@ type Auth struct {
 	cooldownExpiredSeq           uint64    `json:"-"`
 	forceCooldownUntil           time.Time `json:"-"`
 	quotaForceCooldownUntil      time.Time `json:"-"`
+	quotaForceExplicit           bool      `json:"-"`
 	credQuotaForceUntil          time.Time `json:"-"`
+	credQuotaForceExplicit       bool      `json:"-"`
 	credentialRetryAfter         time.Time `json:"-"`
 	authCredentialRebindUntil    time.Time `json:"-"`
 	nonAuthCredentialRetryAfter  time.Time `json:"-"`
@@ -389,6 +391,9 @@ type QuotaState struct {
 	NextRecoverAt time.Time `json:"next_recover_at"`
 	// BackoffLevel stores the progressive cooldown exponent used for rate limits.
 	BackoffLevel int `json:"backoff_level,omitempty"`
+	// ExplicitExhaustion records whether the active quota cooldown window was
+	// established or extended by an explicit structured quota-exhaustion error.
+	ExplicitExhaustion bool `json:"explicit_exhaustion,omitempty"`
 	// ObservedAt is the time the current Signals snapshot was observed.
 	ObservedAt time.Time `json:"observed_at,omitempty"`
 	// Signals stores bounded, provider-specific quota watermark values observed
@@ -459,6 +464,7 @@ type ModelState struct {
 	QuotaResetFenceAt               time.Time `json:"quota_reset_fence_at,omitzero"`
 	forceCooldownUntil              time.Time `json:"-"`
 	quotaForceCooldownUntil         time.Time `json:"-"`
+	quotaForceExplicit              bool      `json:"-"`
 	nonQuotaCooldownUntil           time.Time `json:"-"`
 	nonCapacityCooldownUntil        time.Time `json:"-"`
 	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`

@@ -778,19 +778,45 @@ func (e *authUnavailableError) Headers() http.Header {
 
 // poolCooldownTerminalError wraps a terminal upstream 429 when every eligible
 // candidate credential for the requested model is blocked and at least one is
-// in a timed cooldown. It keeps the upstream error text, body, status, and
-// passthrough headers while marking the error as a model cooldown and exposing
-// the pool's earliest recovery deadline via Retry-After.
+// in a timed cooldown. The pool's earliest recovery controls retry advice,
+// even if the last upstream response carried a different reset.
 type poolCooldownTerminalError struct {
-	cause    error
-	deadline time.Time
+	quotaExhausted bool
+	response       string
+	cause          error
+	deadline       time.Time
 }
 
 func (e *poolCooldownTerminalError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
 	}
+	if e.response != "" {
+		return e.response
+	}
 	return e.cause.Error()
+}
+
+func (e *poolCooldownTerminalError) ResponseBody() []byte {
+	if e == nil {
+		return nil
+	}
+	if e.response != "" {
+		return []byte(e.response)
+	}
+	var bodyProvider interface{ ResponseBody() []byte }
+	if errors.As(e.cause, &bodyProvider) && bodyProvider != nil {
+		return bodyProvider.ResponseBody()
+	}
+	return nil
+}
+
+func (e *poolCooldownTerminalError) DirectResponse() bool {
+	if e == nil {
+		return false
+	}
+	var direct interface{ DirectResponse() bool }
+	return errors.As(e.cause, &direct) && direct != nil && direct.DirectResponse()
 }
 
 func (e *poolCooldownTerminalError) Unwrap() error {
@@ -839,6 +865,9 @@ func (e *poolCooldownTerminalError) RetryAfter() *time.Duration {
 func (e *poolCooldownTerminalError) SafeResponseHeaders() http.Header {
 	if e == nil || e.deadline.IsZero() {
 		return nil
+	}
+	if e.quotaExhausted {
+		return http.Header{"X-Should-Retry": {"false"}}
 	}
 	return safeRetryAfterHeader(time.Until(e.deadline))
 }

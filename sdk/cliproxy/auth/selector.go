@@ -108,6 +108,7 @@ const (
 type modelCooldownError struct {
 	model          string
 	resetIn        time.Duration
+	quotaReset     time.Time
 	provider       string
 	cause          error
 	claudeCooldown bool
@@ -139,6 +140,14 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		claudeCooldown: claudeCooldown,
 		claudeSignals:  maps.Clone(claudeSignals),
 	}
+}
+
+func newPoolCooldownError(model, provider string, earliest, now time.Time, cause error, claudeCooldown bool, claudeSignals map[string]string, allExhausted bool) *modelCooldownError {
+	err := newModelCooldownErrorForCandidates(model, provider, earliest.Sub(now), cause, claudeCooldown, claudeSignals)
+	if allExhausted && earliest.After(now) {
+		err.quotaReset = earliest
+	}
+	return err
 }
 
 func isClaudeCooldownProvider(provider string) bool {
@@ -181,6 +190,11 @@ func (e *modelCooldownError) Error() string {
 		"model":         e.model,
 		"reset_time":    displayDuration.String(),
 		"reset_seconds": resetSeconds,
+	}
+	if !e.quotaReset.IsZero() {
+		errorBody["type"] = "usage_limit_reached"
+		errorBody["resets_at"] = e.quotaReset.Unix()
+		errorBody["retryable"] = false
 	}
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
@@ -402,7 +416,11 @@ func (e *modelCooldownError) resetSeconds() int64 {
 func (e *modelCooldownError) SafeResponseHeaders() http.Header {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
-	headers.Set("Retry-After", strconv.FormatInt(e.resetSeconds(), 10))
+	if e != nil && !e.quotaReset.IsZero() {
+		headers.Set("X-Should-Retry", "false")
+	} else {
+		headers.Set("Retry-After", strconv.FormatInt(e.resetSeconds(), 10))
+	}
 	return headers
 }
 
@@ -868,10 +886,10 @@ func preferCodexWebsocketAuths(ctx context.Context, provider string, available [
 }
 
 func collectAvailableByPriority(auths []*Auth, model string, now time.Time) (available map[int][]*Auth, cooldownCount int, earliest time.Time) {
-	return collectAvailableByPriorityForRequest(nil, auths, model, now)
+	return collectAvailableByPriorityForRequest(nil, auths, model, now, nil)
 }
 
-func collectAvailableByPriorityForRequest(ctx context.Context, auths []*Auth, model string, now time.Time, clientHeaders ...http.Header) (available map[int][]*Auth, cooldownCount int, earliest time.Time) {
+func collectAvailableByPriorityForRequest(ctx context.Context, auths []*Auth, model string, now time.Time, evidence *poolQuotaEvidence, clientHeaders ...http.Header) (available map[int][]*Auth, cooldownCount int, earliest time.Time) {
 	available = make(map[int][]*Auth)
 	for i := 0; i < len(auths); i++ {
 		candidate := auths[i]
@@ -880,6 +898,9 @@ func collectAvailableByPriorityForRequest(ctx context.Context, auths []*Auth, mo
 			priority := authPriority(candidate)
 			available[priority] = append(available[priority], candidate)
 			continue
+		}
+		if evidence != nil && reason != blockReasonDisabled {
+			evidence.record(candidate, model, now, reason == blockReasonCooldown, next)
 		}
 		if reason == blockReasonCooldown {
 			cooldownCount++
@@ -934,21 +955,17 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
 
-	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
+	var evidence poolQuotaEvidence
+	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, &evidence, clientHeaders...)
 	if len(availableByPriority) == 0 {
-		if cooldownCount == len(auths) && !earliest.IsZero() {
+		if evidence.isCooldown(len(auths), cooldownCount) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
 				providerForError = ""
 			}
-			resetIn := earliest.Sub(now)
-			if resetIn < 0 {
-				resetIn = 0
-			}
-			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(*Auth) string {
-				return model
-			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			modelForAuth := func(*Auth) string { return model }
+			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, modelForAuth, now, clientHeaders...)
+			return nil, newPoolCooldownError(model, providerForError, earliest, now, nil, claudeCooldown, claudeSignals, evidence.exhausted == len(auths))
 		}
 		var blockingReasons CredentialBlockingSummary
 		for _, candidate := range auths {

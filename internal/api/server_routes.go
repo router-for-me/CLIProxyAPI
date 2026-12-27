@@ -456,8 +456,14 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	}
 	if err != nil {
 		status := clienterror.HTTPStatusFromErrorOr(err, http.StatusServiceUnavailable)
-		for _, value := range auth.SafeResponseHeaders(err).Values("Retry-After") {
+		safeHeaders := auth.SafeResponseHeaders(err)
+		for _, value := range safeHeaders.Values("Retry-After") {
 			c.Writer.Header().Add("Retry-After", value)
+		}
+		handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+		if safeHeaders.Get("X-Should-Retry") == "false" {
+			c.Data(status, "application/json; charset=utf-8", handlers.BuildErrorResponseBodyWithError(status, err.Error(), err))
+			return
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
 		return

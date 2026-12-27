@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -553,9 +554,11 @@ func (h *ClaudeCodeAPIHandler) forwardClaudeStreamWithState(c *gin.Context, flus
 }
 
 type claudeErrorDetail struct {
-	Type    string              `json:"type"`
-	Message string              `json:"message"`
-	Details *claudeErrorDetails `json:"details,omitempty"`
+	Type      string              `json:"type"`
+	Message   string              `json:"message"`
+	Retryable *bool               `json:"retryable,omitempty"`
+	ResetsAt  int64               `json:"resets_at,omitempty"`
+	Details   *claudeErrorDetails `json:"details,omitempty"`
 }
 
 type claudeErrorDetails struct {
@@ -605,7 +608,9 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 		}
 	}
 	errType, message := claudeErrorDetailFromText(status, errText)
-	if statusOverridden {
+	terminalQuota := rawStatus == http.StatusTooManyRequests && !statusOverridden &&
+		coreauth.SafeResponseHeaders(errCause).Get("X-Should-Retry") == "false"
+	if statusOverridden || terminalQuota {
 		errType = claudeErrorTypeFromStatus(status)
 	}
 	if rawStatus == http.StatusTooManyRequests && errCause != nil {
@@ -626,6 +631,13 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 			Type:    errType,
 			Message: message,
 		},
+	}
+	if terminalQuota {
+		retryable := false
+		response.Error.Retryable = &retryable
+		if resetsAt := ojson.Get(errText, "error.resets_at").Int(); resetsAt > 0 {
+			response.Error.ResetsAt = resetsAt
+		}
 	}
 	if clienterror.IsClaudeThreadNotFound(status, errors.New(errText)) {
 		response.Error.Details = &claudeErrorDetails{ErrorCode: "thread_not_found"}
@@ -654,7 +666,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		errCause = msg.Error
 	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
-	if msg != nil && msg.DirectResponse && !statusOverridden {
+	safeHeaders := coreauth.SafeResponseHeaders(errCause)
+	terminalQuota := rawStatus == http.StatusTooManyRequests && !statusOverridden &&
+		safeHeaders.Get("X-Should-Retry") == "false"
+	if msg != nil && msg.DirectResponse && !statusOverridden && !terminalQuota {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
@@ -664,6 +679,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				c.Writer.Header().Add(key, value)
 			}
 		}
+		handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
 		body := bytes.Clone(msg.Body)
 		if clienterror.IsClaudeThreadNotFound(status, errors.New(string(body))) {
 			if markedBody, errMarshal := json.Marshal(h.toClaudeError(&interfaces.ErrorMessage{
@@ -681,15 +697,13 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		_, _ = c.Writer.Write(body)
 		return
 	}
-	var retryAfter string
+	retryAfter := safeHeaders.Get("Retry-After")
 	if msg != nil && msg.Error != nil {
-		safeHeaders := coreauth.SafeResponseHeaders(msg.Error)
-		retryAfter = safeHeaders.Get("Retry-After")
 		for _, value := range safeHeaders.Values("Retry-After") {
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+	if msg != nil {
 		writeHeaders := func(headers http.Header, skipContentType bool) {
 			for key, values := range headers {
 				if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
@@ -700,8 +714,8 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 					continue
 				}
 				// A locally trusted cooldown deadline outranks the raw upstream
-				// Retry-After; keep the value written above.
-				if coreauth.HasTrustedRetryDeadline(msg.Error) && canonicalKey == "Retry-After" {
+				// Retry-After / Retry-After-Ms; keep the value written above.
+				if coreauth.HasTrustedRetryDeadline(msg.Error) && (canonicalKey == "Retry-After" || canonicalKey == "Retry-After-Ms") {
 					continue
 				}
 				c.Writer.Header().Del(key)
@@ -710,15 +724,21 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 				}
 			}
 		}
-		if msg.Addon != nil {
+		passthrough := handlers.PassthroughHeadersEnabled(h.CurrentConfig())
+		if msg.Addon != nil && passthrough {
 			writeHeaders(msg.Addon, false)
 		}
-		if msg.DirectResponse && len(msg.Headers) > 0 {
+		if msg.DirectResponse && len(msg.Headers) > 0 && (terminalQuota || passthrough) {
 			writeHeaders(handlers.FilterUpstreamHeaders(msg.Headers), true)
 		}
 	}
 
-	body, err := json.Marshal(h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter))
+	handlers.ApplyQuotaRetryHeaders(c.Writer.Header(), safeHeaders)
+	claudeErr := h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter)
+	if terminalQuota {
+		reconcileClaudeUnifiedResetHeaders(c.Writer.Header(), claudeErr.Error.ResetsAt)
+	}
+	body, err := json.Marshal(claudeErr)
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}
@@ -728,6 +748,57 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 	}
 	c.Status(status)
 	_, _ = c.Writer.Write(body)
+}
+
+func reconcileClaudeUnifiedResetHeaders(headers http.Header, resetsAt int64) {
+	if headers == nil || resetsAt <= 0 {
+		return
+	}
+	resetStr := strconv.FormatInt(resetsAt, 10)
+	if strings.TrimSpace(headers.Get("Anthropic-Ratelimit-Unified-Reset")) != "" {
+		headers.Set("Anthropic-Ratelimit-Unified-Reset", resetStr)
+	}
+	var rejectedWindows []string
+	for key := range headers {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		rest, hasPrefix := strings.CutPrefix(lower, "anthropic-ratelimit-unified-")
+		if !hasPrefix {
+			continue
+		}
+		window, hasSuffix := strings.CutSuffix(rest, "-status")
+		if !hasSuffix || window == "" || window == "overage" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(headers.Get(key)), "rejected") {
+			rejectedWindows = append(rejectedWindows, window)
+		}
+	}
+	if len(rejectedWindows) == 1 {
+		resetHeader := http.CanonicalHeaderKey("Anthropic-Ratelimit-Unified-" + rejectedWindows[0] + "-Reset")
+		if strings.TrimSpace(headers.Get(resetHeader)) != "" {
+			headers.Set(resetHeader, resetStr)
+		}
+		return
+	}
+	if len(rejectedWindows) > 1 {
+		sort.Strings(rejectedWindows)
+		latestHeader := ""
+		var latestEpoch int64
+		for _, window := range rejectedWindows {
+			resetHeader := http.CanonicalHeaderKey("Anthropic-Ratelimit-Unified-" + window + "-Reset")
+			raw := strings.TrimSpace(headers.Get(resetHeader))
+			if raw == "" {
+				continue
+			}
+			if parsed, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && (latestHeader == "" || parsed >= latestEpoch) {
+				latestHeader = resetHeader
+				latestEpoch = parsed
+			}
+		}
+		if latestHeader != "" {
+			headers.Set(latestHeader, resetStr)
+		}
+	}
 }
 
 func claudeErrorText(err error) string {
