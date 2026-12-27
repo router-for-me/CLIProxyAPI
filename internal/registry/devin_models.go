@@ -2,6 +2,7 @@ package registry
 
 import (
 	"bytes"
+	"cmp"
 	_ "embed"
 	"fmt"
 	"slices"
@@ -29,10 +30,17 @@ type devinModelsStore struct {
 }
 
 var devinCatalogStore = &devinModelsStore{}
+var embeddedDevinPriorityUIDs = make(map[string][]string)
 
 func init() {
 	if _, err := loadDevinModelsFromBytes(embeddedDevinModelsJSON, "embed"); err != nil {
 		log.Warnf("registry: failed to parse embedded devin_models.json (will rely on legacy definitions, built-ins, and remote refresh): %v", err)
+		return
+	}
+	for _, model := range devinCatalogStore.models {
+		if len(model.DevinPriorityUIDs) > 0 {
+			embeddedDevinPriorityUIDs[model.ID] = model.DevinPriorityUIDs
+		}
 	}
 }
 
@@ -107,10 +115,73 @@ func LookupDevinModel(modelID string) *ModelInfo {
 
 	// Fallback: If clean is a thinking variant (e.g. claude-opus-5-low-fast or gpt-6-astra-high),
 	// look up its base model (e.g. claude-opus-5 or gpt-6-astra).
-	if base, _ := splitDevinModelID(clean); base != clean && base != "" {
+	if base, _ := SplitDevinModelID(clean); base != clean && base != "" {
 		return cloneModelInfo(findStaticModel(models, base))
 	}
 	return nil
+}
+
+// IsDevinPriorityVariant identifies Fast UIDs folded into the base model.
+// SWE has separate Lightning and Priority models, so neither belongs here.
+func IsDevinPriorityVariant(uid string) bool {
+	return !strings.HasPrefix(uid, "swe-") && (strings.HasSuffix(uid, "-priority") || strings.HasSuffix(uid, "-fast"))
+}
+
+// DevinServiceTier returns the OpenAI tier encoded in a wire UID.
+func DevinServiceTier(uid string) string {
+	uid = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(uid)), "devin/")
+	switch {
+	case IsDevinPriorityVariant(uid), uid == "swe-1-6-fast":
+		return "priority"
+	case strings.HasPrefix(uid, "swe-") && strings.HasSuffix(uid, "-lightning"):
+		if _, effort := SplitDevinModelID(uid); effort != "" {
+			return "priority"
+		}
+	}
+	return ""
+}
+
+// DevinRouteTarget returns the common target of all local routes, or an empty
+// string if they disagree. Only use fallback for catalogs without local routes.
+func (r *ModelRegistry) DevinRouteTarget(publicID, fallback string) string {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	var target string
+	for clientID, models := range r.clientModelInfos {
+		info := models[publicID]
+		if info == nil {
+			continue
+		}
+		id := strings.TrimPrefix(cmp.Or(info.SourceModelID, info.MetadataModelID, info.ID), "devin/")
+		if r.clientProviders[clientID] != "devin" || (target != "" && target != id) {
+			return ""
+		}
+		target = id
+	}
+	return cmp.Or(target, fallback)
+}
+
+// DevinFastUIDs lists the variants available through OpenAI Fast mode.
+// SWE Lightning is published separately with its own supported efforts.
+func DevinFastUIDs(modelID string) []string {
+	id := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(modelID)), "devin/")
+	models := devinModelDefinitions()
+	model := findStaticModel(models, id)
+	if model == nil {
+		return nil
+	}
+	if !strings.HasPrefix(id, "swe-") {
+		return slices.Clone(model.DevinPriorityUIDs)
+	}
+	lightning := findStaticModel(models, id+"-lightning")
+	if lightning == nil || lightning.Thinking == nil {
+		return nil
+	}
+	uids := make([]string, 0, len(lightning.Thinking.Levels))
+	for _, level := range lightning.Thinking.Levels {
+		uids = append(uids, id+"-"+level+"-lightning")
+	}
+	return uids
 }
 
 // GetDevinModelsJSON returns the current raw JSON payload of the Devin model catalog.
@@ -250,7 +321,8 @@ var devinLevelOrder = map[string]int{
 	"priority": 8,
 }
 
-func splitDevinModelID(cleanID string) (string, string) {
+// SplitDevinModelID returns the public catalog ID and effort for a wire UID.
+func SplitDevinModelID(cleanID string) (string, string) {
 	if cleanID == "swe-1-6-slow" {
 		return cleanID, ""
 	}
@@ -330,7 +402,7 @@ func aggregateDevinModels(models []*ModelInfo) []*ModelInfo {
 			continue
 		}
 		cleanID := m.ID
-		baseID, effort := splitDevinModelID(cleanID)
+		baseID, effort := SplitDevinModelID(cleanID)
 		if baseID == "" {
 			baseID = cleanID
 		}
@@ -340,6 +412,7 @@ func aggregateDevinModels(models []*ModelInfo) []*ModelInfo {
 		if !exists {
 			clone := *m
 			clone.ID = baseID
+			clone.DevinPriorityUIDs = nil
 			clone.DisplayName = cleanDevinDisplayName(m.DisplayName)
 			if clone.DisplayName == "" {
 				clone.DisplayName = m.DisplayName
@@ -352,6 +425,10 @@ func aggregateDevinModels(models []*ModelInfo) []*ModelInfo {
 			order = append(order, baseID)
 		}
 
+		entry.model.DevinPriorityUIDs = append(entry.model.DevinPriorityUIDs, m.DevinPriorityUIDs...)
+		if effort != "" && IsDevinPriorityVariant(cleanID) {
+			entry.model.DevinPriorityUIDs = append(entry.model.DevinPriorityUIDs, cleanID)
+		}
 		if isBase {
 			if m.DisplayName != "" {
 				entry.model.DisplayName = cleanDevinDisplayName(m.DisplayName)
@@ -467,6 +544,7 @@ func aggregateDevinModels(models []*ModelInfo) []*ModelInfo {
 
 func sanitizeAndValidateDevinModels(models []*ModelInfo) ([]*ModelInfo, error) {
 	seenExact := make(map[string]struct{}, len(models))
+	legacy := true
 
 	for i, m := range models {
 		if m == nil {
@@ -477,11 +555,35 @@ func sanitizeAndValidateDevinModels(models []*ModelInfo) ([]*ModelInfo, error) {
 			return nil, fmt.Errorf("model at index %d has empty id", i)
 		}
 		m.ID = id
+		base, _ := SplitDevinModelID(id)
+		if m.DevinPriorityUIDs != nil || base != id {
+			legacy = false
+		}
+		for _, uid := range m.DevinPriorityUIDs {
+			parent, effort := SplitDevinModelID(uid)
+			if parent != id || effort == "" || !IsDevinPriorityVariant(uid) {
+				return nil, fmt.Errorf("invalid priority UID %q for Devin model %q", uid, id)
+			}
+		}
 		if _, exists := seenExact[id]; exists {
 			return nil, fmt.Errorf("duplicate model id: %q", id)
 		}
 		seenExact[id] = struct{}{}
 	}
 
+	// Older aggregated remote catalogs discarded Fast and Priority UIDs. Only
+	// restore known variants at efforts still offered by that catalog.
+	if legacy {
+		for _, m := range models {
+			if m.Thinking == nil {
+				continue
+			}
+			for _, uid := range embeddedDevinPriorityUIDs[m.ID] {
+				if _, effort := SplitDevinModelID(uid); slices.Contains(m.Thinking.Levels, effort) {
+					m.DevinPriorityUIDs = append(m.DevinPriorityUIDs, uid)
+				}
+			}
+		}
+	}
 	return aggregateDevinModels(models), nil
 }

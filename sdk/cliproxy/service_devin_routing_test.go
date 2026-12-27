@@ -123,6 +123,7 @@ func TestDevinPublishedModelRoutes(t *testing.T) {
 			router := gin.New()
 			router.GET("/v1/models", chat.OpenAIModels)
 			router.POST("/v1/chat/completions", chat.ChatCompletions)
+			router.POST("/v1/responses", responses.Responses)
 			router.GET("/v1/responses/ws", responses.ResponsesWebsocket)
 
 			list := httptest.NewRecorder()
@@ -196,7 +197,7 @@ func TestDevinPublishedModelRoutes(t *testing.T) {
 				}
 			}
 			for _, req := range []struct{ suffix, effort, uid string }{
-				{"(medium-fast)", "max", "swe-2-medium-fast"},
+				{"(medium-fast)", "max", "swe-2-medium-lightning"},
 				{"(8192)", "max", "swe-2-medium"},
 				{"", "medium", "swe-2-medium"},
 				{"", "", "swe-2-high"},
@@ -209,6 +210,24 @@ func TestDevinPublishedModelRoutes(t *testing.T) {
 					t.Fatalf("request to %q returned %d: %s", id+req.suffix, got.Code, got.Body)
 				}
 				assertWire(req.uid, 1)
+			}
+			for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+				for _, tier := range []string{"fast", "priority"} {
+					body := ojson.NewDocString(`{"messages":[{"role":"user","content":"hello"}]}`)
+					if path == "/v1/responses" {
+						body = ojson.NewDocString(`{"input":"hello"}`)
+					}
+					_ = body.Set("model", "team/"+baseSource+"(medium)")
+					_ = body.Set("service_tier", tier)
+					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body.String()))
+					req.Header.Set("Content-Type", "application/json")
+					recorder := httptest.NewRecorder()
+					router.ServeHTTP(recorder, req)
+					if recorder.Code != http.StatusOK {
+						t.Fatalf("%s tier %q returned %d: %s", path, tier, recorder.Code, recorder.Body)
+					}
+					assertWire("swe-2-medium-lightning", 1)
+				}
 			}
 			got := chatRequest(prefixedAlias+"(high)", "", true)
 			if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"model":"team/chat"`) || !strings.Contains(got.Body.String(), "hello from Devin") {

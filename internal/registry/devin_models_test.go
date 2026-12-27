@@ -10,6 +10,33 @@ import (
 	"time"
 )
 
+func TestDevinPriorityUIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name, catalog string
+		want          []string
+	}{
+		{"raw", `[{"id":"gpt-6-astra-max"},{"id":"gpt-6-astra-high-priority"}]`, []string{"gpt-6-astra-high-priority"}},
+		{"SWE Priority is independent", `[{"id":"swe-2-1-high"},{"id":"swe-2-1-high-priority"}]`, nil},
+		{"aggregated", `[{"id":"claude-opus-5","thinking":{"levels":["low","high"]},"priority_uids":["claude-opus-5-low-fast"]}]`, []string{"claude-opus-5-low-fast"}},
+		{"legacy", `[{"id":"gpt-6-astra","thinking":{"levels":["medium","high"]}}]`, []string{"gpt-6-astra-medium-priority", "gpt-6-astra-high-priority"}},
+		{"explicitly empty", `[{"id":"gpt-6-astra","thinking":{"levels":["high"]},"priority_uids":[]}]`, nil},
+		{"unknown family", `[{"id":"gpt-future","thinking":{"levels":["high"]}}]`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			models, err := ValidateDevinModelsJSON([]byte(tc.catalog))
+			if err != nil || len(models) != 1 {
+				t.Fatalf("models = %v, err = %v", models, err)
+			}
+			if got := models[0].DevinPriorityUIDs; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("priority UIDs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if _, err := ValidateDevinModelsJSON([]byte(`[{"id":"a","priority_uids":["b-high-fast"]}]`)); err == nil {
+		t.Fatal("accepted a priority UID for a different model")
+	}
+}
+
 func TestValidateDevinModelsJSONAggregatesLightning(t *testing.T) {
 	data := []byte(`{
 		"devin": [

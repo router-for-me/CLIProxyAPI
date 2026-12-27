@@ -7,6 +7,68 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
+func TestResolveDevinServiceTier(t *testing.T) {
+	for _, tc := range []struct{ model, tier, want string }{
+		{"gpt-6-astra(high)", "default", "gpt-6-astra-high"},
+		{"gpt-6-astra(high)", "auto", "gpt-6-astra-high"},
+		{"gpt-5.5", "priority", "gpt-5-5-low-priority"},
+		{"gpt-6-astra(high)", "fast", "gpt-6-astra-high-priority"},
+		{"claude-opus-5-5(max)", "fast", "claude-opus-5-5-max-fast"},
+		{"swe-2-1(high)", "fast", "swe-2-1-high-lightning"},
+		{"swe-2-1(high-fast)", "fast", "swe-2-1-high-lightning"},
+		{"swe-2-1(high-fast)", "priority", "swe-2-1-high-lightning"},
+		{"swe-2-1-priority", "fast", ""},
+		{"swe-2-lightning", "fast", "swe-2-high-lightning"},
+		{"swe-1-7", "fast", ""},
+		{"claude-sonnet-5-5", "fast", ""},
+		{"claude-sonnet-5-5(high-fast)", "priority", ""},
+		{"claude-sonnet-5-5(high-fast)", "", "claude-sonnet-5-5-high-fast"},
+		{"gpt-5-4-mini(high)", "fast", ""},
+		{"gpt-5-4-mini(high-fast)", "fast", ""},
+		{"gpt-6-astra-high-priority", "fast", "gpt-6-astra-high-priority"},
+		{"swe-2-low-lightning", "priority", ""},
+		{"claude-opus-5(high-fast)", "priority", "claude-opus-5-high-fast"},
+		{"swe-2-1-priority", "", "swe-2-1-priority"},
+		{"swe-2-1-priority", "default", "swe-2-1-priority"},
+		{"swe-2-1-priority", "priority", ""},
+		{"swe-2-1-high-priority", "priority", ""},
+		{"swe-2-1", "ultrafast", ""},
+		{"swe-2-flash(max)", "priority", "swe-2-flash-max-lightning"},
+		{"swe-2(low)", "priority", "swe-2-medium-lightning"},
+		{"swe-2-lightning", "priority", "swe-2-high-lightning"},
+		{"claude-opus-5(high-fast)", "default", ""},
+		{"gpt-6-astra", "ultrafast", ""},
+		{"gemini-4-carbon", "priority", ""},
+		{"swe-2", "flex", ""},
+	} {
+		t.Run(tc.model+"/"+tc.tier, func(t *testing.T) {
+			uid := ResolveDevinChatModelUID(tc.model, "", 0)
+			got, err := ResolveDevinServiceTier(uid, tc.tier)
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Fatalf("UID = %q, err = %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDevinFastThinkingLevels(t *testing.T) {
+	for _, tc := range []struct{ model, level, want string }{
+		{"gpt-6-3-astra(high-fast)", "low", "gpt-6-3-astra-high-priority"},
+		{"gpt-5-5", "fast", "gpt-5-5-low-priority"},
+		{"gpt-5-5", "max-fast", "gpt-5-5-xhigh-priority"},
+		{"swe-2-1(fast)", "low", "swe-2-1-high-lightning"},
+		{"swe-2-1", "low-fast", "swe-2-1-low-lightning"},
+		{"swe-2-flash:max-fast", "", "swe-2-flash-max-lightning"},
+		{"swe-2-lightning", "medium-fast", "swe-2-medium-lightning"},
+	} {
+		t.Run(tc.model+"/"+tc.level, func(t *testing.T) {
+			if uid := ResolveDevinChatModelUID("devin/"+tc.model, tc.level, 0); uid != tc.want {
+				t.Fatalf("UID = %q, want %q", uid, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveDevinChatModelUID(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -836,6 +898,11 @@ func TestResolveDevinChatModelUID_AllCatalogModels(t *testing.T) {
 			resolved := ResolveDevinChatModelUID("devin/"+baseID, eff, 0)
 			if resolved == "" {
 				t.Errorf("model %q with effort %q resolved to empty string", baseID, eff)
+			}
+			fast, errFast := ResolveDevinServiceTier(resolved, "fast")
+			priority, errPriority := ResolveDevinServiceTier(resolved, "priority")
+			if fast != priority || (errFast == nil) != (errPriority == nil) {
+				t.Errorf("%q: fast = %q (%v), priority = %q (%v)", resolved, fast, errFast, priority, errPriority)
 			}
 			// If model defines thinking levels, resolved UID must have an effort suffix
 			if m.Thinking != nil && len(m.Thinking.Levels) > 0 {

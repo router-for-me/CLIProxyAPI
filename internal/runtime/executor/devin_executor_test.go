@@ -124,32 +124,88 @@ func TestDevinSWE17ModelUIDFromThinkingBudget(t *testing.T) {
 			if errPrep != nil {
 				t.Fatal(errPrep)
 			}
-			defer func() {
-				if err := httpReq.Body.Close(); err != nil {
-					t.Error(err)
-				}
-			}()
-			flag, wire, errRead := helps.ReadConnectFrame(httpReq.Body)
-			if errRead != nil || flag != 0 {
-				t.Fatalf("read request frame: flag=%d, err=%v", flag, errRead)
+			if uid := readDevinRequestUID(t, httpReq); uid != tc.wantUID {
+				t.Errorf("upstream model UID = %q, want %q", uid, tc.wantUID)
 			}
-			for len(wire) > 0 {
-				num, typ, n := protowire.ConsumeField(wire)
-				if n < 0 {
-					t.Fatal(protowire.ParseError(n))
-				}
-				if num == 21 && typ == protowire.BytesType {
-					_, _, tagLen := protowire.ConsumeTag(wire)
-					uid, _ := protowire.ConsumeString(wire[tagLen:n])
-					if uid != tc.wantUID {
-						t.Errorf("upstream model UID = %q, want %q", uid, tc.wantUID)
-					}
-					return
-				}
-				wire = wire[n:]
-			}
-			t.Fatal("upstream model UID is missing")
 		})
+	}
+}
+
+func TestDevinServiceTierWireUID(t *testing.T) {
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}}
+	for _, tc := range []struct {
+		name, model, body, want string
+		format                  sdktranslator.Format
+		override                string
+	}{
+		{"chat priority", "devin/gpt-6-3-astra", `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","service_tier":"priority"}`, "gpt-6-3-astra-high-priority", sdktranslator.FormatOpenAI, ""},
+		{"GPT fast thinking", "devin/gpt-6-3-astra", `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high-fast"}`, "gpt-6-3-astra-high-priority", sdktranslator.FormatOpenAI, ""},
+		{"Claude fast thinking", "devin/claude-opus-5-5", `{"input":"hi","reasoning":{"effort":"high-fast"}}`, "claude-opus-5-5-high-fast", sdktranslator.FormatOpenAIResponse, ""},
+		{"SWE fast thinking", "devin/swe-2-1(max-fast)", `{"input":"hi","reasoning":{"effort":"low"}}`, "swe-2-1-max-lightning", sdktranslator.FormatOpenAIResponse, ""},
+		{"SWE fast tier", "devin/swe-2-1", `{"input":"hi","reasoning":{"effort":"max"},"service_tier":"fast"}`, "swe-2-1-max-lightning", sdktranslator.FormatOpenAIResponse, ""},
+		{"responses priority", "devin/claude-opus-5-5", `{"input":"hi","reasoning":{"effort":"max"},"service_tier":"priority"}`, "claude-opus-5-5-max-fast", sdktranslator.FormatOpenAIResponse, ""},
+		{"SWE priority tier", "devin/swe-2-1", `{"input":"hi","reasoning":{"effort":"max"},"service_tier":"priority"}`, "swe-2-1-max-lightning", sdktranslator.FormatOpenAIResponse, ""},
+		{"SWE chat priority", "devin/swe-2-1(low)", `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"max","service_tier":"priority"}`, "swe-2-1-low-lightning", sdktranslator.FormatOpenAI, ""},
+		{"SWE priority model", "devin/swe-2-1-priority", `{"input":"hi"}`, "swe-2-1-priority", sdktranslator.FormatOpenAIResponse, ""},
+		{"Gemini Interactions tier", "devin/swe-2-1", `{"input":"hi","service_tier":"priority"}`, "swe-2-1-high", sdktranslator.FormatInteractions, ""},
+		{"Claude Messages tier", "devin/swe-2-1", `{"messages":[{"role":"user","content":"hi"}],"service_tier":"standard_only"}`, "swe-2-1-high", sdktranslator.FormatClaude, ""},
+		{"payload override wins", "devin/swe-2-1", `{"input":"hi","service_tier":"priority"}`, "swe-2-1-medium-lightning", sdktranslator.FormatOpenAIResponse, "swe-2-1-medium-lightning"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			if tc.override != "" {
+				cfg.Payload.Override = []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "*", Protocol: "devin"}},
+					Params: map[string]any{"model": tc.override},
+				}}
+			}
+			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
+			opts := cliproxyexecutor.Options{SourceFormat: tc.format, Stream: tc.format == sdktranslator.FormatOpenAIResponse}
+			httpReq, uid, _, err := NewDevinExecutor(cfg).prepareDevinHTTPRequest(t.Context(), auth, req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := readDevinRequestUID(t, httpReq); got != tc.want || uid != tc.want {
+				t.Fatalf("wire UID = %q, reported UID = %q, want %q", got, uid, tc.want)
+			}
+		})
+	}
+}
+
+func readDevinRequestUID(t *testing.T, req *http.Request) string {
+	t.Helper()
+	defer func() {
+		if err := req.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	flag, wire, errRead := helps.ReadConnectFrame(req.Body)
+	if errRead != nil || flag != 0 {
+		t.Fatalf("read request frame: flag=%d, err=%v", flag, errRead)
+	}
+	for len(wire) > 0 {
+		num, typ, n := protowire.ConsumeField(wire)
+		if n < 0 {
+			t.Fatal(protowire.ParseError(n))
+		}
+		if num == 21 && typ == protowire.BytesType {
+			_, _, tagLen := protowire.ConsumeTag(wire)
+			uid, _ := protowire.ConsumeString(wire[tagLen:n])
+			return uid
+		}
+		wire = wire[n:]
+	}
+	t.Fatal("upstream model UID is missing")
+	return ""
+}
+
+func TestDevinRejectsUnsupportedServiceTier(t *testing.T) {
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}}
+	req := cliproxyexecutor.Request{Model: "devin/gpt-6-astra", Payload: []byte(`{"input":"hi","service_tier":"ultrafast"}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+	_, _, _, err := NewDevinExecutor(&config.Config{}).prepareDevinHTTPRequest(t.Context(), auth, req, opts)
+	if status, ok := err.(statusErr); !ok || status.StatusCode() != http.StatusBadRequest || !status.IsRequestScoped() {
+		t.Fatalf("expected a request-scoped 400, got %v", err)
 	}
 }
 

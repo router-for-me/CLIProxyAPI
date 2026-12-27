@@ -38,12 +38,39 @@ func TestSplitDevinUID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.uid, func(t *testing.T) {
-			base, effort := splitDevinUID(tt.uid)
+			base, effort := registry.SplitDevinModelID(tt.uid)
 			if base != tt.wantBase {
-				t.Errorf("splitDevinUID(%q) base = %q, want %q", tt.uid, base, tt.wantBase)
+				t.Errorf("SplitDevinModelID(%q) base = %q, want %q", tt.uid, base, tt.wantBase)
 			}
 			if effort != tt.wantEffort {
-				t.Errorf("splitDevinUID(%q) effort = %q, want %q", tt.uid, effort, tt.wantEffort)
+				t.Errorf("SplitDevinModelID(%q) effort = %q, want %q", tt.uid, effort, tt.wantEffort)
+			}
+		})
+	}
+}
+
+func TestAggregateModelsPriorityRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []rawDevinModel
+		want []string
+	}{
+		{"missing", []rawDevinModel{{UID: "gpt-6-astra-high"}}, nil},
+		{"partial", []rawDevinModel{{UID: "gpt-6-astra-high-priority"}}, []string{"gpt-6-astra-high-priority"}},
+		{"selectable variants only", []rawDevinModel{
+			{UID: "gpt-6-astra-medium-priority", Disabled: true},
+			{UID: "gpt-6-astra-high-priority"},
+			{UID: "gpt-6-astra-high-priority"},
+		}, []string{"gpt-6-astra-high-priority"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(devinCatalogOutput{Devin: aggregateModels(tc.raw)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			models, errValidate := registry.ValidateDevinModelsJSON(data)
+			if errValidate != nil || len(models) != 1 || !reflect.DeepEqual(models[0].DevinPriorityUIDs, tc.want) {
+				t.Fatalf("unexpected priority variants after loading %s: %v, err = %v", data, models, errValidate)
 			}
 		})
 	}
@@ -95,6 +122,9 @@ func TestAggregateModels_MergesThinkingVariants_Issue6141(t *testing.T) {
 
 	// Verify test-opus-model
 	opus := aggregated[0]
+	if !reflect.DeepEqual(opus.PriorityUIDs, []string{"test-opus-model-low-fast", "test-opus-model-high-fast"}) {
+		t.Errorf("unexpected Fast UIDs: %v", opus.PriorityUIDs)
+	}
 	if opus.ID != "test-opus-model" {
 		t.Errorf("expected ID test-opus-model, got %q", opus.ID)
 	}
@@ -111,6 +141,9 @@ func TestAggregateModels_MergesThinkingVariants_Issue6141(t *testing.T) {
 
 	// Verify test-astra-model
 	astra := aggregated[1]
+	if !reflect.DeepEqual(astra.PriorityUIDs, []string{"test-astra-model-low-priority", "test-astra-model-high-priority"}) {
+		t.Errorf("unexpected Priority UIDs: %v", astra.PriorityUIDs)
+	}
 	if astra.ID != "test-astra-model" {
 		t.Errorf("expected ID test-astra-model, got %q", astra.ID)
 	}
@@ -123,6 +156,16 @@ func TestAggregateModels_MergesThinkingVariants_Issue6141(t *testing.T) {
 	wantAstraLevels := []string{"low", "high"}
 	if !reflect.DeepEqual(astra.Thinking.Levels, wantAstraLevels) {
 		t.Errorf("test-astra-model levels = %v, want %v", astra.Thinking.Levels, wantAstraLevels)
+	}
+}
+
+func TestAggregateModelsPreservesKnownLightningEfforts(t *testing.T) {
+	// The current Devin catalog lists all five variants, even when a
+	// particular account only reports one of them.
+	models := aggregateModels([]rawDevinModel{{UID: "swe-2-1-high-lightning"}})
+	want := []string{"low", "medium", "high", "xhigh", "max"}
+	if len(models) != 1 || models[0].ID != "swe-2-1-lightning" || models[0].Thinking == nil || !reflect.DeepEqual(models[0].Thinking.Levels, want) {
+		t.Fatalf("unexpected Lightning models: %+v", models)
 	}
 }
 
