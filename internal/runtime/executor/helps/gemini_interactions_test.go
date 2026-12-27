@@ -30,6 +30,38 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_ScopesVertexBareTink(t *t
 	}
 }
 
+func TestSanitizeVertexGeminiInteractionsUnsupportedInputIDs_DropsProtobufField2AndKeepsBareTink(t *testing.T) {
+	const validGeminiThoughtSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
+	bareTink := testVertexBareTinkInteractionsSignature()
+	body := []byte(`{"input":[` +
+		`{"type":"thought","signature":"` + validGeminiThoughtSig + `"},` +
+		`{"type":"thought","signature":"` + bareTink + `"},` +
+		`{"role":"model","content":[` +
+		`{"type":"thought","thoughtSignature":"` + validGeminiThoughtSig + `"},` +
+		`{"type":"thought","thoughtSignature":"` + bareTink + `"},` +
+		`{"type":"text","text":"answer"}` +
+		`]}]}`)
+
+	got := SanitizeVertexGeminiInteractionsUnsupportedInputIDs(body)
+	items := ojson.GetBytes(got, "input").Array()
+	if len(items) != 2 {
+		t.Fatalf("top-level input len = %d, want 2 (bare-Tink thought + model turn); body=%s", len(items), got)
+	}
+	if sig := items[0].Get("signature").String(); sig != bareTink {
+		t.Fatalf("input.0.signature = %q, want bare-Tink %q; body=%s", sig, bareTink, got)
+	}
+	parts := items[1].Get("content").Array()
+	if len(parts) != 2 {
+		t.Fatalf("nested content len = %d, want 2 (bare-Tink thought + text); body=%s", len(parts), got)
+	}
+	if sig := parts[0].Get("signature").String(); sig != bareTink {
+		t.Fatalf("nested thought signature = %q, want bare-Tink %q; body=%s", sig, bareTink, got)
+	}
+	if parts[1].Get("type").String() != "text" || parts[1].Get("text").String() != "answer" {
+		t.Fatalf("nested text part = %s, want answer", parts[1].Raw)
+	}
+}
+
 func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *testing.T) {
 	const validGeminiThoughtSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
 

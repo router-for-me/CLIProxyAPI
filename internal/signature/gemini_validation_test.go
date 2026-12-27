@@ -973,6 +973,25 @@ func TestInspectGeminiThoughtSignature_BareTinkRequiresVertexKeyID(t *testing.T)
 	}
 }
 
+func TestIsGeminiProtobufField2Signature(t *testing.T) {
+	wrapped := testGeminiThoughtSignatureEnvelope()
+	if !IsGeminiProtobufField2Signature(wrapped) {
+		t.Fatal("protobuf field-2 signature must be recognized")
+	}
+	if !IsGeminiProtobufField2Signature("gemini#" + wrapped) {
+		t.Fatal("provider-prefixed protobuf field-2 signature must be recognized")
+	}
+	if IsGeminiProtobufField2Signature(testGeminiBareTinkSignature(405)) {
+		t.Fatal("Vertex bare-Tink signature must not be classified as protobuf field-2")
+	}
+	if IsGeminiProtobufField2Signature(GeminiSkipThoughtSignatureValidator) {
+		t.Fatal("bypass sentinel must not be classified as protobuf field-2")
+	}
+	if IsGeminiProtobufField2Signature("not-a-valid-signature") {
+		t.Fatal("invalid signature must not be classified as protobuf field-2")
+	}
+}
+
 func TestValidateGeminiFunctionCallPairing_AcceptsOutOfOrderIDMatchedParallelResponses(t *testing.T) {
 	t.Run("distinct_tools_reversed", func(t *testing.T) {
 		input := []byte(`{

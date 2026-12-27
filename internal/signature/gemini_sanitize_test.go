@@ -662,6 +662,56 @@ func TestSanitizeNonVertexGeminiRequestThoughtSignatures_PreservesWrappedEnvelop
 	}
 }
 
+func TestSanitizeVertexGeminiRequestThoughtSignatures_ReplacesProtobufField2(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  string
+	}{
+		{name: "raw", sig: testGeminiThoughtSignatureEnvelope()},
+		{name: "provider_prefixed", sig: "gemini#" + testGeminiThoughtSignatureEnvelope()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := SanitizeVertexGeminiRequestThoughtSignatures(bareTinkReplayPayload(tc.sig), "contents")
+
+			if got := ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+				t.Fatalf("functionCall signature = %q, want bypass sentinel", got)
+			}
+			if ojson.GetBytes(out, "contents.3.parts.0.thoughtSignature").Exists() {
+				t.Fatalf("text signature should be dropped: %s", out)
+			}
+			if got := ojson.GetBytes(out, "contents.1.parts.0.thought").Bool(); !got {
+				t.Fatalf("thought part must stay untouched: %s", out)
+			}
+		})
+	}
+}
+
+func TestSanitizeVertexGeminiRequestThoughtSignatures_PreservesBareTinkInMixedHistory(t *testing.T) {
+	vertexSig := testGeminiBareTinkSignature(405)
+	aiStudioSig := testGeminiThoughtSignatureEnvelope()
+	input := []byte(`{"contents":[` +
+		`{"role":"user","parts":[{"text":"step 1"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"` + vertexSig + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"ok":true}}}]},` +
+		`{"role":"model","parts":[` +
+		`{"text":"thinking","thought":true},` +
+		`{"functionCall":{"name":"bash","args":{"cmd":"ls"}},"thoughtSignature":"` + aiStudioSig + `"},` +
+		`{"functionCall":{"name":"read","args":{"path":"b"}},"thoughtSignature":"` + aiStudioSig + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"bash","response":{"ok":true}}},{"functionResponse":{"name":"read","response":{"ok":true}}}]}]}`)
+
+	out := SanitizeVertexGeminiRequestThoughtSignatures(input, "contents")
+
+	if got := ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").String(); got != vertexSig {
+		t.Fatalf("Vertex bare-Tink turn signature = %q, want preserved %q", got, vertexSig)
+	}
+	if got := ojson.GetBytes(out, "contents.3.parts.1.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+		t.Fatalf("AI Studio turn first functionCall signature = %q, want bypass sentinel", got)
+	}
+	if ojson.GetBytes(out, "contents.3.parts.2.thoughtSignature").Exists() {
+		t.Fatalf("AI Studio turn sibling functionCall signature should be dropped: %s", out)
+	}
+}
+
 func TestSanitizeGeminiRequestThoughtSignatures_StripsEmptySystemInstructionParts(t *testing.T) {
 	t.Run("drops_systemInstruction_when_all_parts_are_empty_objects", func(t *testing.T) {
 		input := []byte(`{"request":{"systemInstruction":{"parts":[{}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)

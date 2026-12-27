@@ -630,6 +630,18 @@ func IsGeminiVertexBareTinkSignature(rawSignature string) bool {
 	return err == nil && info.Envelope == GeminiThoughtSignatureEnvelopeBareTink
 }
 
+// IsGeminiProtobufField2Signature reports whether rawSignature is a Gemini
+// protobuf field-2 thought signature emitted by AI Studio, Gemini API, or
+// Antigravity. Google Vertex AI endpoints use bare-Tink signatures and reject
+// foreign protobuf field-2 signatures on strict models.
+func IsGeminiProtobufField2Signature(rawSignature string) bool {
+	info, err := InspectGeminiThoughtSignature(
+		SignaturePayloadWithoutProviderPrefix(rawSignature),
+		GeminiThoughtSignatureValidationOptions{RequireKnownEnvelope: true},
+	)
+	return err == nil && info.Envelope == GeminiThoughtSignatureEnvelopeProtobufField2
+}
+
 type geminiEnvelopeInfo struct {
 	RecordCount      int
 	OpaquePayloadLen int

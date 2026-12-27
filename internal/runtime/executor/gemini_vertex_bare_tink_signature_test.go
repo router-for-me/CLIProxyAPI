@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -368,6 +369,293 @@ func TestGeminiExecutorAllowVertexSignaturesPreservesBareTink(t *testing.T) {
 					if bytes.Contains(captured, []byte(sig)) {
 						t.Fatalf("allow=false stream=%v leaked bare-Tink signature; body=%s", stream, captured)
 					}
+				}
+			}
+		}
+	})
+}
+
+// testAIStudioProtobufThoughtSignature builds a synthetic Gemini protobuf
+// field-2 -> field-1 thought signature matching AI Studio / Gemini API output.
+func testAIStudioProtobufThoughtSignature() string {
+	const innerLen = 200
+	inner := make([]byte, 0, innerLen)
+	inner = append(inner, 0x01, 0x58, 0xd5, 0x07, 0x7b)
+	for len(inner) < innerLen {
+		inner = append(inner, byte(0x30+len(inner)%0x40))
+	}
+	// field 1 (wire type 2 = 0x0a), varint length 200 (0xc8 0x01)
+	container := append([]byte{0x0a, 0xc8, 0x01}, inner...)
+	// field 2 (wire type 2 = 0x12), varint length 203 (0xcb 0x01)
+	wrapped := append([]byte{0x12, 0xcb, 0x01}, container...)
+	return base64.StdEncoding.EncodeToString(wrapped)
+}
+
+func mixedVertexAndAIStudioGeminiHistory(vertexSig, aiStudioSig string) []byte {
+	return []byte(`{"contents":[` +
+		`{"role":"user","parts":[{"text":"step 1"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + vertexSig + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"list_dir","response":{"files":[]}}}]},` +
+		`{"role":"model","parts":[{"text":"thinking","thought":true},{"functionCall":{"name":"list_dir","args":{"path":"src"}},"thoughtSignature":"` + aiStudioSig + `"}]},` +
+		`{"role":"user","parts":[{"functionResponse":{"name":"list_dir","response":{"files":["a.go"]}}}]}],` +
+		`"tools":[{"functionDeclarations":[{"name":"list_dir","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}]}`)
+}
+
+func TestGeminiVertexExecutorReplacesNonVertexProtobufThoughtSignatures(t *testing.T) {
+	vertexSig := testVertexBareTinkSignature()
+	aiStudioSig := testAIStudioProtobufThoughtSignature()
+	if !internalsignature.IsGeminiProtobufField2Signature(aiStudioSig) {
+		t.Fatalf("synthetic AI Studio signature must be classified as protobuf_field_2")
+	}
+
+	newVertexServer := func(t *testing.T, captured *[]byte) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"mock-vertex-token","token_type":"Bearer","expires_in":3600}`)
+				return
+			}
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil {
+				t.Errorf("read request body: %v", errRead)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			*captured = append([]byte(nil), body...)
+			switch {
+			case bytes.Contains([]byte(r.URL.Path), []byte("streamGenerateContent")):
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+vertexBareTinkTestOKResponse+"\n\n")
+			case bytes.Contains([]byte(r.URL.Path), []byte("countTokens")):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"totalTokens": 42}`)
+			case bytes.Contains([]byte(r.URL.Path), []byte("/interactions")):
+				if ojson.GetBytes(body, "stream").Bool() {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"event_type\":\"interaction.complete\",\"interaction\":{\"id\":\"inter_v1\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"inter_v1","status":"completed","outputs":[{"type":"text","text":"ok"}]}`)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, vertexBareTinkTestOKResponse)
+			}
+		}))
+	}
+
+	newRedirectCtx := func(t *testing.T, serverURL string) context.Context {
+		t.Helper()
+		target, errParse := parseTestURL(t, serverURL)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		t.Cleanup(transport.CloseIdleConnections)
+		return context.WithValue(context.Background(), "cliproxy.roundtripper", issue6258RedirectTransport{
+			target: target,
+			base:   transport,
+		})
+	}
+
+	newServiceAccountAuth := func(t *testing.T, tokenURL string, interactions bool) *cliproxyauth.Auth {
+		t.Helper()
+		var sa map[string]any
+		if errUnmarshal := json.Unmarshal(testVertexServiceAccountJSON(t, tokenURL), &sa); errUnmarshal != nil {
+			t.Fatal(errUnmarshal)
+		}
+		meta := map[string]any{
+			"project_id":      "proxy-test",
+			"location":        "global",
+			"service_account": sa,
+		}
+		if interactions {
+			meta["interactions"] = true
+		}
+		return &cliproxyauth.Auth{ID: t.Name(), Provider: "vertex", Metadata: meta}
+	}
+
+	assertMixedHistory := func(t *testing.T, body []byte, wantAIStudioSig string) {
+		t.Helper()
+		if got := ojson.GetBytes(body, "contents.1.parts.0.thoughtSignature").String(); got != vertexSig {
+			t.Fatalf("Vertex bare-Tink turn signature = %q, want preserved %q; body=%s", got, vertexSig, body)
+		}
+		if got := ojson.GetBytes(body, "contents.3.parts.1.thoughtSignature").String(); got != wantAIStudioSig {
+			t.Fatalf("AI Studio turn signature = %q, want %q; body=%s", got, wantAIStudioSig, body)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		mode            string
+		wantAIStudioSig string
+	}{
+		{name: "service_account", mode: "service_account", wantAIStudioSig: internalsignature.GeminiSkipThoughtSignatureValidator},
+		{name: "api_key_google_vertex_host", mode: "api_key_google", wantAIStudioSig: internalsignature.GeminiSkipThoughtSignatureValidator},
+		{name: "api_key_third_party_relay", mode: "api_key_relay", wantAIStudioSig: aiStudioSig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, op := range []string{"execute", "stream", "count_tokens"} {
+				t.Run(op, func(t *testing.T) {
+					var captured []byte
+					server := newVertexServer(t, &captured)
+					defer server.Close()
+
+					ctx := context.Background()
+					var auth *cliproxyauth.Auth
+					switch tc.mode {
+					case "service_account":
+						auth = newServiceAccountAuth(t, server.URL+"/token", false)
+						ctx = newRedirectCtx(t, server.URL)
+					case "api_key_google":
+						auth = &cliproxyauth.Auth{ID: t.Name(), Provider: "vertex", Attributes: map[string]string{"api_key": "test-key"}}
+						ctx = newRedirectCtx(t, server.URL)
+					case "api_key_relay":
+						auth = &cliproxyauth.Auth{ID: t.Name(), Provider: "vertex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL}}
+					}
+
+					exec := NewGeminiVertexExecutor(&config.Config{})
+					req := cliproxyexecutor.Request{
+						Model:   "gemini-4-neon",
+						Payload: mixedVertexAndAIStudioGeminiHistory(vertexSig, aiStudioSig),
+					}
+					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+
+					switch op {
+					case "execute":
+						if _, errExec := exec.Execute(ctx, auth, req, opts); errExec != nil {
+							t.Fatalf("Execute() error = %v", errExec)
+						}
+					case "stream":
+						streamRes, errStream := exec.ExecuteStream(ctx, auth, req, opts)
+						if errStream != nil {
+							t.Fatalf("ExecuteStream() error = %v", errStream)
+						}
+						for chunk := range streamRes.Chunks {
+							if chunk.Err != nil {
+								t.Fatalf("ExecuteStream() chunk error = %v", chunk.Err)
+							}
+						}
+					case "count_tokens":
+						if _, errCount := exec.CountTokens(ctx, auth, req, opts); errCount != nil {
+							t.Fatalf("CountTokens() error = %v", errCount)
+						}
+					}
+					assertMixedHistory(t, captured, tc.wantAIStudioSig)
+				})
+			}
+		})
+	}
+
+	t.Run("post_replay_replaces_cached_ai_studio_signature_on_vertex", func(t *testing.T) {
+		internalcache.ClearAntigravityReasoningReplayCache()
+		t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+		var captured []byte
+		server := newVertexServer(t, &captured)
+		defer server.Close()
+
+		const model = "gemini-3.8-flash"
+		asymOpts := cliproxyexecutor.Options{
+			SourceFormat:   sdktranslator.FormatOpenAIResponse,
+			ResponseFormat: sdktranslator.FormatOpenAIResponse,
+			Headers:        http.Header{"X-Session-Id": []string{"sess-vertex-post-replay-ai-studio"}},
+		}
+		turn1 := []byte(`{"contents":[{"role":"user","parts":[{"text":"Call get_weather"}]}]}`)
+		doc1 := ojson.NewDoc(turn1)
+		scope1, replayReq1, _, errPrepare1 := prepareGeminiTopLevelReasoningReplayPayloadDoc(
+			context.Background(),
+			model,
+			cliproxyexecutor.Request{Model: model, Payload: turn1},
+			asymOpts,
+			doc1,
+		)
+		if errPrepare1 != nil || !scope1.valid() {
+			t.Fatalf("prepare turn 1: scope=%+v err=%v", scope1, errPrepare1)
+		}
+		aiStudioResp := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"` + aiStudioSig + `","functionCall":{"name":"get_weather","args":{"city":"Tokyo"},"id":"call_ai"}}]},"finishReason":"STOP"}]}`)
+		cacheAntigravityReasoningReplayFromResponse(context.Background(), scope1, replayReq1, aiStudioResp)
+
+		turn2Payload := []byte(`{"model":"` + model + `","input":[` +
+			`{"type":"message","role":"user","content":[{"type":"input_text","text":"Call get_weather"}]},` +
+			`{"type":"function_call","call_id":"call_ai","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"},` +
+			`{"type":"function_call_output","call_id":"call_ai","output":"{\"result\":\"clear\"}"}]}`)
+		auth := newServiceAccountAuth(t, server.URL+"/token", false)
+		ctx := newRedirectCtx(t, server.URL)
+		exec := NewGeminiVertexExecutor(&config.Config{})
+		if _, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{Model: model, Payload: turn2Payload}, asymOpts); errExec != nil {
+			t.Fatalf("Execute() error = %v", errExec)
+		}
+		if bytes.Contains(captured, []byte(aiStudioSig)) {
+			t.Fatalf("cached AI Studio protobuf signature leaked to Google Vertex after replay: %s", captured)
+		}
+		if got := ojson.GetBytes(captured, "contents.1.parts.0.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("post-replay Vertex functionCall signature = %q, want bypass sentinel; body=%s", got, captured)
+		}
+	})
+
+	t.Run("interactions_drops_protobuf_thought_on_google_vertex_and_keeps_bare_tink", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			relay            bool
+			wantProtobufKept bool
+		}{
+			{name: "google_vertex_service_account", relay: false, wantProtobufKept: false},
+			{name: "third_party_relay", relay: true, wantProtobufKept: true},
+		} {
+			for _, stream := range []bool{false, true} {
+				var captured []byte
+				server := newVertexServer(t, &captured)
+
+				ctx := context.Background()
+				var auth *cliproxyauth.Auth
+				if tc.relay {
+					auth = &cliproxyauth.Auth{
+						ID:       t.Name(),
+						Provider: "vertex",
+						Attributes: map[string]string{
+							"api_key":      "test-key",
+							"base_url":     server.URL,
+							"interactions": "true",
+						},
+					}
+				} else {
+					auth = newServiceAccountAuth(t, server.URL+"/token", true)
+					ctx = newRedirectCtx(t, server.URL)
+				}
+
+				payload := []byte(`{"model":"gemini-4-neon","input":[{"type":"thought","signature":"` + aiStudioSig + `"},{"type":"thought","signature":"` + vertexSig + `"},{"type":"text","text":"next"}]}`)
+				req := cliproxyexecutor.Request{Model: "gemini-4-neon", Payload: payload}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatInteractions}
+				exec := NewGeminiVertexExecutor(&config.Config{})
+				if stream {
+					streamRes, errStream := exec.ExecuteStream(ctx, auth, req, opts)
+					if errStream != nil {
+						server.Close()
+						t.Fatalf("%s stream=true ExecuteStream() error = %v", tc.name, errStream)
+					}
+					for chunk := range streamRes.Chunks {
+						if chunk.Err != nil {
+							server.Close()
+							t.Fatalf("%s stream=true chunk error = %v", tc.name, chunk.Err)
+						}
+					}
+				} else {
+					if _, errExec := exec.Execute(ctx, auth, req, opts); errExec != nil {
+						server.Close()
+						t.Fatalf("%s stream=false Execute() error = %v", tc.name, errExec)
+					}
+				}
+				server.Close()
+
+				if !bytes.Contains(captured, []byte(vertexSig)) {
+					t.Fatalf("%s stream=%v dropped Vertex bare-Tink thought; body=%s", tc.name, stream, captured)
+				}
+				hasProtobuf := bytes.Contains(captured, []byte(aiStudioSig))
+				if hasProtobuf != tc.wantProtobufKept {
+					t.Fatalf("%s stream=%v protobuf thought present = %v, want %v; body=%s", tc.name, stream, hasProtobuf, tc.wantProtobufKept, captured)
 				}
 			}
 		}
