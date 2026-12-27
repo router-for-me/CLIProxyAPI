@@ -686,17 +686,25 @@ func ensureAntigravityGeminiLeadingUserContentDoc(modelName string, doc *ojson.D
 }
 
 // ensureAntigravityGeminiTrailingUserContent appends a synthetic empty user turn
-// if the final turn is a model turn. Claude targets are left unchanged because
-// the adapter rejects empty text parts.
+// if the final turn is a model turn, unless the target model supports assistant
+// prefill and the final turn is a text prefill turn. Claude targets are left
+// unchanged because the adapter rejects empty text parts.
 func ensureAntigravityGeminiTrailingUserContent(modelName string, payload []byte) []byte {
-	if helps.IsAntigravityAnthropicModel(modelName) {
+	if len(payload) == 0 || helps.IsAntigravityAnthropicModel(modelName) {
 		return payload
 	}
-	return helps.EnsureGeminiTrailingUserContent(payload, "request.contents")
+	doc := ojson.NewDoc(payload)
+	if !ensureAntigravityGeminiTrailingUserContentDoc(modelName, doc) {
+		return payload
+	}
+	return doc.Bytes()
 }
 
 func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.Doc) bool {
 	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) {
+		return false
+	}
+	if helps.AntigravityModelSupportsAssistantPrefill(modelName) && helps.HasGeminiAssistantTextPrefillTailDoc(doc, "request.contents") {
 		return false
 	}
 	return helps.EnsureGeminiTrailingUserContentDoc(doc, "request.contents")
@@ -705,24 +713,28 @@ func ensureAntigravityGeminiTrailingUserContentDoc(modelName string, doc *ojson.
 // ensureAntigravityGeminiBoundaryUserContent normalizes both leading and trailing
 // turns for Gemini targets. A trailing reasoning-only model turn is dropped first
 // so the request does not rely only on a synthetic empty user turn (#6530).
-// Claude targets are left unchanged.
+// Valid text prefill tails on prefill-capable models are preserved. Claude
+// targets are left unchanged.
 func ensureAntigravityGeminiBoundaryUserContent(modelName string, payload []byte) []byte {
-	if helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenBytes(payload) {
+	if len(payload) == 0 || helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenBytes(payload) {
 		return payload
 	}
-	payload = helps.DropGeminiTrailingThoughtOnlyContent(payload, "request.contents")
-	return helps.EnsureGeminiBoundaryUserContent(payload, "request.contents")
+	doc := ojson.NewDoc(payload)
+	if !ensureAntigravityGeminiBoundaryUserContentDoc(modelName, doc) {
+		return payload
+	}
+	return doc.Bytes()
 }
 
 func ensureAntigravityGeminiBoundaryUserContentDoc(modelName string, doc *ojson.Doc) bool {
 	if doc == nil || helps.IsAntigravityAnthropicModel(modelName) || helps.HasAntigravityContinuationTokenDoc(doc) {
 		return false
 	}
-	changed := helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "request.contents")
-	if helps.EnsureGeminiBoundaryUserContentDoc(doc, "request.contents") {
-		changed = true
-	}
-	return changed
+	return helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(
+		doc,
+		"request.contents",
+		helps.AntigravityModelSupportsAssistantPrefill(modelName),
+	)
 }
 
 type antigravityContentEdit struct {

@@ -29,10 +29,12 @@ type ClaudeInputTokenState struct {
 	originalRequest []byte
 	codec           tokenizer.Codec
 	handled         bool
+	openAIPrefill   *OpenAIChatPrefillStreamStitcher
 }
 
 // NewClaudeInputTokenState creates request-scoped state for translated Claude input token usage.
 func NewClaudeInputTokenState(sourceFormat, upstreamFormat, responseFormat sdktranslator.Format, originalRequest []byte) *ClaudeInputTokenState {
+	prefillStitcher := NewOpenAIChatPrefillStreamStitcher(responseFormat, originalRequest)
 	enabled := sourceFormat == sdktranslator.FormatClaude &&
 		upstreamFormat != sdktranslator.FormatClaude &&
 		responseFormat == sdktranslator.FormatClaude
@@ -44,6 +46,7 @@ func NewClaudeInputTokenState(sourceFormat, upstreamFormat, responseFormat sdktr
 		responseFormat:  responseFormat,
 		originalRequest: originalRequest,
 		handled:         !enabled,
+		openAIPrefill:   prefillStitcher,
 	}
 }
 
@@ -78,6 +81,9 @@ func (state *ClaudeInputTokenState) FinalizeTranslatedUsage(ctx context.Context,
 		for i, chunk := range chunks {
 			chunks[i] = EnsureResponsesUsageDetails(chunk)
 		}
+	}
+	if state != nil && state.openAIPrefill != nil {
+		chunks = state.openAIPrefill.Apply(chunks)
 	}
 	if state == nil {
 		return chunks

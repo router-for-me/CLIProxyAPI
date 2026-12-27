@@ -242,6 +242,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
 	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
+	if disableThinkingIfUnsignedAssistantPrefillDoc(upstreamModel, doc) {
+		normalizeClaudeSamplingForUpstreamDoc(doc, confirmedClaudeCode)
+	}
 	if fp.ApplyCLIIdentity {
 		err = applyClaudeCLIIdentityDoc(doc, auth, apiKey, url, claudeSessionID, fp.SynthesizeIdentity)
 		if err != nil {
@@ -528,6 +531,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		var param any
 		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), bodyForTranslation, &param)
+		openAIPrefill := helps.NewOpenAIChatPrefillStreamStitcher(responseFormat, originalPayload)
 		var upstreamMessageID string
 		var upstreamStreamErr error
 		var eventBuf bytes.Buffer
@@ -562,9 +566,13 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				bytes.Clone(line),
 				&param,
 			)
-			if responseFormat == sdktranslator.FormatOpenAIResponse && helps.ApplyPatchTranslationError(param) == nil {
-				for i, chunk := range chunks {
-					chunks[i] = helps.EnsureResponsesUsageDetails(chunk)
+			if helps.ApplyPatchTranslationError(param) == nil {
+				if responseFormat == sdktranslator.FormatOpenAIResponse {
+					for i, chunk := range chunks {
+						chunks[i] = helps.EnsureResponsesUsageDetails(chunk)
+					}
+				} else if openAIPrefill != nil {
+					chunks = openAIPrefill.Apply(chunks)
 				}
 			}
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})

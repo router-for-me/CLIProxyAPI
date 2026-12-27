@@ -867,9 +867,10 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 		action = "streamGenerateContent"
 	}
 	_ = doc.Delete("session_id")
-	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
-	if action != "countTokens" {
-		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
+	if action == "countTokens" {
+		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+	} else {
+		helps.EnsureGeminiPrefillAwareBoundaryUserContentDoc(doc, "contents", helps.GeminiModelSupportsAssistantPrefill(baseModel))
 	}
 	normalizeAIStudioThinkingLevelDoc(doc)
 	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
