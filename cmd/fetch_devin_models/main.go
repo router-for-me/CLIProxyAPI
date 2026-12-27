@@ -1,6 +1,7 @@
 // Command fetch_devin_models connects to the Devin/Codeium Connect-RPC API using
-// stored auth credentials and saves the dynamically fetched model list to a
-// JSON file for inspection or offline catalog updates.
+// DEVIN_API_KEY or stored auth credentials and saves the model catalog.
+// With DEVIN_API_KEY set, no config or auth files are required. An explicit
+// --config can still provide proxy settings.
 //
 // Usage:
 //
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/devin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -37,7 +39,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -74,12 +75,18 @@ type devinThinkingJSON struct {
 }
 
 type rawDevinModel struct {
-	UID           string
-	Label         string
-	ContextLength int
-	Multimodal    bool
-	VendorID      uint64
-	EffortTier    string
+	UID                 string
+	Label               string
+	ContextLength       int
+	Multimodal          bool
+	VendorID            uint64
+	MaxCompletionTokens int
+	Disabled            bool
+	DisplayOption       int
+	IsRouter            bool
+	HasHarness          bool
+	EffortTier          string
+	OneMillionContext   bool
 }
 
 func main() {
@@ -90,92 +97,19 @@ func main() {
 	var pretty bool
 
 	flag.StringVar(&authsDir, "auths-dir", "", "Directory containing auth JSON files (overrides config auth-dir)")
-	flag.StringVar(&configPath, "config", "", "Configure File Path")
+	flag.StringVar(&configPath, "config", "", "Config file (defaults to config.yaml unless DEVIN_API_KEY is set)")
 	flag.StringVar(&outputPath, "output", "devin_models.json", "Output JSON file path")
 	flag.BoolVar(&rawOutput, "raw", false, "Dump all raw model configurations without aggregation")
 	flag.BoolVar(&pretty, "pretty", true, "Pretty-print the output JSON")
 	flag.Parse()
 
-	authsDirOverridden := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "auths-dir" {
-			authsDirOverridden = true
-		}
-	})
-
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: cannot get working directory: %v\n", err)
-		os.Exit(1)
-	}
-
-	if strings.TrimSpace(configPath) == "" {
-		configPath = filepath.Join(wd, "config.yaml")
-	}
-	cfg, err := config.LoadConfigOptional(configPath, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to load config file %s: %v\n", configPath, err)
-		os.Exit(1)
-	}
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
-
-	if !authsDirOverridden {
-		authsDir = cfg.AuthDir
-	} else if strings.TrimSpace(authsDir) != "" && !strings.HasPrefix(strings.TrimSpace(authsDir), "~") && !filepath.IsAbs(authsDir) {
-		authsDir = filepath.Join(wd, authsDir)
-	}
-	if authsDir, err = util.ResolveAuthDir(authsDir); err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to resolve auth directory: %v\n", err)
-		os.Exit(1)
-	}
-	if !filepath.IsAbs(outputPath) {
-		outputPath = filepath.Join(wd, outputPath)
-	}
-
-	fmt.Printf("Scanning auth files in: %s\n", authsDir)
-
-	fileStore := sdkauth.NewFileTokenStore()
-	fileStore.SetBaseDir(authsDir)
-
 	ctx := context.Background()
-	authList, err := fileStore.List(ctx)
+	cfg, chosen, apiKey, err := resolveCredentials(ctx, configPath, authsDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to list auth files: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 
-	var chosen *coreauth.Auth
-	for _, a := range authList {
-		if a == nil || a.Disabled {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
-			chosen = a
-			break
-		}
-	}
-	if chosen == nil {
-		fmt.Fprintf(os.Stderr, "error: no enabled devin auth found in %s\n", authsDir)
-		os.Exit(1)
-	}
-
-	apiKey := ""
-	if chosen.Attributes != nil {
-		apiKey = chosen.Attributes["api_key"]
-	}
-	if apiKey == "" && chosen.Metadata != nil {
-		if val, ok := chosen.Metadata["api_key"].(string); ok {
-			apiKey = val
-		}
-	}
-	if apiKey == "" {
-		fmt.Fprintf(os.Stderr, "error: devin auth %s has no api_key\n", chosen.ID)
-		os.Exit(1)
-	}
-
-	fmt.Printf("Using auth: id=%s label=%s\n", chosen.ID, chosen.Label)
 	fmt.Println("Fetching Devin model catalog from upstream...")
 
 	rawModels, err := fetchRawDevinModels(ctx, cfg, chosen, apiKey)
@@ -192,6 +126,10 @@ func main() {
 	} else {
 		outputJSON.Devin = aggregateModels(rawModels)
 	}
+	if len(outputJSON.Devin) == 0 {
+		fmt.Fprintln(os.Stderr, "error: no Devin models returned")
+		os.Exit(1)
+	}
 
 	var encoded []byte
 	if pretty {
@@ -202,6 +140,12 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to encode JSON: %v\n", err)
 		os.Exit(1)
+	}
+	if !rawOutput {
+		if _, errValidate := registry.ValidateDevinModelsJSON(encoded); errValidate != nil {
+			fmt.Fprintf(os.Stderr, "error: invalid Devin catalog: %v\n", errValidate)
+			os.Exit(1)
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
@@ -216,11 +160,58 @@ func main() {
 	fmt.Printf("Catalog written to: %s (%d models)\n", outputPath, len(outputJSON.Devin))
 }
 
+func resolveCredentials(ctx context.Context, configPath, authsDir string) (*config.Config, *coreauth.Auth, string, error) {
+	key, fromEnv := os.LookupEnv("DEVIN_API_KEY")
+	key = strings.TrimSpace(key)
+	if fromEnv && key == "" {
+		return nil, nil, "", errors.New("DEVIN_API_KEY is empty")
+	}
+	cfg := &config.Config{}
+	if configPath != "" || !fromEnv {
+		if configPath == "" {
+			configPath = "config.yaml"
+		}
+		loaded, err := config.LoadConfig(configPath)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("load config: %w", err)
+		}
+		cfg = loaded
+	}
+	if fromEnv {
+		return cfg, nil, devin.FormatSessionToken(key), nil
+	}
+	if authsDir == "" {
+		authsDir = cfg.AuthDir
+	}
+	dir, err := util.ResolveAuthDir(authsDir)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("resolve auth directory: %w", err)
+	}
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(dir)
+	auths, err := store.List(ctx)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("list auth files: %w", err)
+	}
+	for _, a := range auths {
+		if a == nil || a.Disabled || !strings.EqualFold(strings.TrimSpace(a.Provider), "devin") {
+			continue
+		}
+		if token := coreauth.DevinSessionToken(a); token != "" {
+			return cfg, a, devin.FormatSessionToken(token), nil
+		}
+	}
+	return nil, nil, "", errors.New("no enabled Devin credential with an API key found")
+}
+
 func fetchRawDevinModels(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, apiKey string) ([]rawDevinModel, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	f1Bytes := helps.BuildDevinClientMetadataBytes(apiKey, "", "")
+	// Metadata.supported_model_displays is a packed list of CLI display options.
+	f1Bytes = protowire.AppendTag(f1Bytes, 30, protowire.BytesType)
+	f1Bytes = protowire.AppendBytes(f1Bytes, []byte{3, 4, 6, 7, 8})
 	var reqBody []byte
 	reqBody = protowire.AppendTag(reqBody, 1, protowire.BytesType)
 	reqBody = protowire.AppendBytes(reqBody, f1Bytes)
@@ -251,8 +242,7 @@ func fetchRawDevinModels(ctx context.Context, cfg *config.Config, auth *coreauth
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("upstream returned status %d: %s", resp.StatusCode, proxyutil.Redact(string(bodySnippet)))
+		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)
@@ -265,99 +255,172 @@ func fetchRawDevinModels(ctx context.Context, cfg *config.Config, auth *coreauth
 
 func parseRawDevinModelsProto(b []byte) ([]rawDevinModel, error) {
 	var results []rawDevinModel
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return nil, errors.New("malformed protobuf tag")
+	err := visitFields(b, func(num protowire.Number, _ uint64, data []byte) error {
+		if num != 1 || data == nil {
+			return nil
 		}
-		b = b[n:]
-
-		if num == 1 && typ == protowire.BytesType {
-			subBytes, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return nil, errors.New("malformed protobuf submessage")
-			}
-			b = b[m:]
-
-			model := parseSingleModelConfig(subBytes)
-			if model.UID != "" {
-				results = append(results, model)
-			}
-		} else {
-			skip := protowire.ConsumeFieldValue(num, typ, b)
-			if skip < 0 {
-				return nil, errors.New("failed to skip field")
-			}
-			b = b[skip:]
+		model, err := parseSingleModelConfig(data)
+		if err != nil {
+			return fmt.Errorf("decode Devin model config: %w", err)
 		}
+		if model.UID != "" {
+			results = append(results, model)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return results, nil
 }
 
-func parseSingleModelConfig(b []byte) rawDevinModel {
-	var m rawDevinModel
+// visitFields decodes the two wire types used by the catalog and skips
+// unknown fixed-width fields and groups.
+func visitFields(b []byte, visit func(protowire.Number, uint64, []byte) error) error {
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			break
+			return protowire.ParseError(n)
 		}
 		b = b[n:]
-
-		switch num {
-		case 1: // label
-			if typ == protowire.BytesType {
-				val, mLen := protowire.ConsumeString(b)
-				if mLen >= 0 {
-					m.Label = val
-					b = b[mLen:]
-					continue
-				}
-			}
-		case 5: // multimodal
-			if typ == protowire.VarintType {
-				val, mLen := protowire.ConsumeVarint(b)
-				if mLen >= 0 {
-					m.Multimodal = (val == 1)
-					b = b[mLen:]
-					continue
-				}
-			}
-		case 10: // vendor
-			if typ == protowire.VarintType {
-				val, mLen := protowire.ConsumeVarint(b)
-				if mLen >= 0 {
-					m.VendorID = val
-					b = b[mLen:]
-					continue
-				}
-			}
-		case 18: // context length
-			if typ == protowire.VarintType {
-				val, mLen := protowire.ConsumeVarint(b)
-				if mLen >= 0 {
-					m.ContextLength = int(val)
-					b = b[mLen:]
-					continue
-				}
-			}
-		case 22: // chat_model_uid
-			if typ == protowire.BytesType {
-				val, mLen := protowire.ConsumeString(b)
-				if mLen >= 0 {
-					m.UID = val
-					b = b[mLen:]
-					continue
-				}
+		var v uint64
+		var data []byte
+		switch typ {
+		case protowire.VarintType:
+			v, n = protowire.ConsumeVarint(b)
+		case protowire.BytesType:
+			data, n = protowire.ConsumeBytes(b)
+		default:
+			n = protowire.ConsumeFieldValue(num, typ, b)
+		}
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		if typ == protowire.VarintType || typ == protowire.BytesType {
+			if err := visit(num, v, data); err != nil {
+				return err
 			}
 		}
-
-		skip := protowire.ConsumeFieldValue(num, typ, b)
-		if skip < 0 {
-			break
-		}
-		b = b[skip:]
+		b = b[n:]
 	}
-	return m
+	return nil
+}
+
+func parseSingleModelConfig(b []byte) (rawDevinModel, error) {
+	var m rawDevinModel
+	var info []byte
+	err := visitFields(b, func(num protowire.Number, v uint64, data []byte) error {
+		switch num {
+		case 1:
+			m.Label = strings.TrimSpace(string(data))
+		case 4:
+			m.Disabled = v != 0
+		case 5:
+			m.Multimodal = v != 0
+		case 10:
+			m.VendorID = v
+		case 18:
+			m.ContextLength = int(int32(v))
+		case 22:
+			m.UID = strings.TrimSpace(string(data))
+		case 23:
+			info = data
+		case 30:
+			return m.parseFamily(data)
+		}
+		return nil
+	})
+	if err != nil {
+		return m, err
+	}
+	// Read nested capabilities last, independent of protobuf field order.
+	err = visitFields(info, func(num protowire.Number, v uint64, data []byte) error {
+		switch num {
+		case 4: // ModelInfo.max_tokens
+			if m.ContextLength <= 0 {
+				m.ContextLength = int(int32(v))
+			}
+		case 6: // Omitted supports_images inside a present ModelFeatures means false.
+			m.Multimodal = false
+			return visitFields(data, func(feature protowire.Number, enabled uint64, _ []byte) error {
+				if feature == 11 {
+					m.Multimodal = enabled != 0
+				}
+				return nil
+			})
+		case 13: // ModelInfo.max_output_tokens
+			m.MaxCompletionTokens = int(int32(v))
+		case 20: // ModelInfo.harness_uids
+			m.HasHarness = m.HasHarness || len(data) > 0
+		case 22:
+			m.DisplayOption = int(v)
+		case 25:
+			m.IsRouter = v != 0
+		}
+		return nil
+	})
+	return m, err
+}
+
+// Some families use the bare UID for an effort tier, e.g. SWE-1.7 Max.
+// Keep the wire-derived CPA ID even when the family label differs.
+func (m *rawDevinModel) parseFamily(family []byte) error {
+	var thinkingOff bool
+	err := visitFields(family, func(num protowire.Number, _ uint64, data []byte) error {
+		if num != 2 {
+			return nil
+		}
+		key, name, order, err := parseFamilyEntry(data)
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "thinking":
+			thinkingOff = order == 0
+		case "1m context":
+			m.OneMillionContext = order == 1
+		case "effort", "reasoning effort":
+			switch name {
+			case "none", "nothinking":
+				m.EffortTier = "none"
+			case "minimal", "low", "medium", "high", "xhigh", "max":
+				m.EffortTier = name
+			}
+		}
+		return nil
+	})
+	if thinkingOff {
+		m.EffortTier = "none"
+	}
+	return err
+}
+
+func parseFamilyEntry(entry []byte) (key, name string, order int, err error) {
+	err = visitFields(entry, func(num protowire.Number, _ uint64, data []byte) error {
+		switch num {
+		case 1:
+			key = strings.ToLower(strings.TrimSpace(string(data)))
+		case 2:
+			return visitFields(data, func(field protowire.Number, v uint64, text []byte) error {
+				switch field {
+				case 1:
+					order = int(v)
+				case 2:
+					name = strings.ReplaceAll(strings.ToLower(string(text)), " ", "")
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	return
+}
+
+func withDefault(value, fallback int) int {
+	if value > 0 {
+		return value
+	}
+	return fallback
 }
 
 func vendorName(id uint64, uid string) string {
@@ -389,23 +452,29 @@ func vendorName(id uint64, uid string) string {
 func formatRawModels(raw []rawDevinModel) []devinModelJSON {
 	res := make([]devinModelJSON, 0, len(raw))
 	for _, r := range raw {
-		modalities := []string{"text"}
-		if r.Multimodal {
-			modalities = append(modalities, "image")
-		}
-		res = append(res, devinModelJSON{
-			ID:                        r.UID,
-			Object:                    "model",
-			Type:                      "devin",
-			OwnedBy:                   vendorName(r.VendorID, r.UID),
-			DisplayName:               r.Label,
-			ContextLength:             r.ContextLength,
-			MaxCompletionTokens:       64000,
-			SupportedInputModalities:  modalities,
-			SupportedOutputModalities: []string{"text"},
-		})
+		res = append(res, r.catalogModel())
 	}
 	return res
+}
+
+// Apply defaults after aggregation so a missing limit cannot mask a smaller
+// upstream value on another variant.
+func (r rawDevinModel) catalogModel() devinModelJSON {
+	modalities := []string{"text"}
+	if r.Multimodal {
+		modalities = append(modalities, "image")
+	}
+	return devinModelJSON{
+		ID:                        r.UID,
+		Object:                    "model",
+		Type:                      "devin",
+		OwnedBy:                   vendorName(r.VendorID, r.UID),
+		DisplayName:               r.Label,
+		ContextLength:             withDefault(r.ContextLength, 200_000),
+		MaxCompletionTokens:       withDefault(r.MaxCompletionTokens, 64_000),
+		SupportedInputModalities:  modalities,
+		SupportedOutputModalities: []string{"text"},
+	}
 }
 
 var devinCompoundSuffixes = []struct {
@@ -501,21 +570,39 @@ func splitDevinUID(uid string) (string, string) {
 	return uid, ""
 }
 
+func (m rawDevinModel) selectable() bool {
+	// Quick review and internal defaults are not selectable chat models.
+	if m.Disabled || m.DisplayOption == 4 || m.DisplayOption == 6 {
+		return false
+	}
+	// Routers without a harness (e.g. adaptive) require AssignModel before chat.
+	if (m.IsRouter || m.DisplayOption == 3) && !m.HasHarness {
+		return false
+	}
+	// A Fusion pairing names two models, not a single chat UID.
+	return !strings.HasPrefix(m.UID, "fusion-") || strings.Index(m.UID, "-sidekick-") <= len("fusion-")
+}
+
 func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 	type aggEntry struct {
-		baseID        string
-		displayName   string
-		vendorID      uint64
-		contextLength int
-		multimodal    bool
-		levels        map[string]struct{}
+		rawDevinModel
+		levels map[string]struct{}
 	}
 
 	grouped := make(map[string]*aggEntry)
 	var order []string
 
+	seen := make(map[string]bool)
 	for _, r := range raw {
+		if seen[r.UID] || !r.selectable() {
+			continue
+		}
+		seen[r.UID] = true
 		base, level := splitDevinUID(r.UID)
+		// A standalone priority UID is already complete, with no effort suffix.
+		if level == "" && !strings.HasSuffix(base, "-priority") {
+			level = r.EffortTier
+		}
 		if base == "" {
 			base = r.UID
 		}
@@ -532,11 +619,7 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 				}
 			}
 			entry = &aggEntry{
-				baseID:        base,
-				displayName:   cleanDisplayName(r.Label),
-				vendorID:      r.VendorID,
-				contextLength: r.ContextLength,
-				multimodal:    r.Multimodal,
+				rawDevinModel: rawDevinModel{UID: base, Label: r.Label, VendorID: r.VendorID},
 				levels:        initialLevels,
 			}
 			grouped[base] = entry
@@ -544,17 +627,15 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 		}
 
 		if isBase {
-			entry.displayName = cleanDisplayName(r.Label)
+			entry.Label = r.Label
 			if r.VendorID != 0 {
-				entry.vendorID = r.VendorID
+				entry.VendorID = r.VendorID
 			}
 		}
-		if r.Multimodal {
-			entry.multimodal = true
-		}
-		if r.ContextLength > entry.contextLength {
-			entry.contextLength = r.ContextLength
-		}
+		entry.Multimodal = entry.Multimodal || r.Multimodal
+		entry.OneMillionContext = entry.OneMillionContext || r.OneMillionContext
+		entry.ContextLength = max(entry.ContextLength, r.ContextLength)
+		entry.MaxCompletionTokens = max(entry.MaxCompletionTokens, r.MaxCompletionTokens)
 		if level != "" && level != "priority" {
 			entry.levels[level] = struct{}{}
 		}
@@ -563,42 +644,27 @@ func aggregateModels(raw []rawDevinModel) []devinModelJSON {
 	res := make([]devinModelJSON, 0, len(order))
 	for _, id := range order {
 		entry := grouped[id]
-		modalities := []string{"text"}
-		if entry.multimodal {
-			modalities = append(modalities, "image")
+		// SWE-1.6 advertises images but discards them in chat.
+		if id == "swe-1-6" {
+			entry.Multimodal = false
 		}
-
-		var thinking *devinThinkingJSON
+		model := entry.catalogModel()
+		model.DisplayName = cleanDisplayName(entry.Label)
+		if entry.OneMillionContext && !strings.HasSuffix(model.DisplayName, " 1M") {
+			model.DisplayName += " 1M"
+		}
+		if strings.HasSuffix(id, "-lightning") && !strings.HasSuffix(strings.ToLower(model.DisplayName), "lightning") {
+			model.DisplayName = strings.TrimSpace(model.DisplayName + " Lightning")
+		}
 		if len(entry.levels) > 0 {
 			levelsList := make([]string, 0, len(entry.levels))
 			for l := range entry.levels {
 				levelsList = append(levelsList, l)
 			}
 			sortLevels(levelsList)
-			thinking = &devinThinkingJSON{
-				Levels: levelsList,
-			}
+			model.Thinking = &devinThinkingJSON{Levels: levelsList}
 		}
-
-		// Lightning display names strip both the effort word and "Lightning";
-		// re-append it so swe-2-lightning shows as "SWE-2 Lightning".
-		displayName := entry.displayName
-		if strings.HasSuffix(id, "-lightning") && !strings.HasSuffix(strings.ToLower(displayName), "lightning") {
-			displayName = strings.TrimSpace(displayName + " Lightning")
-		}
-
-		res = append(res, devinModelJSON{
-			ID:                        entry.baseID,
-			Object:                    "model",
-			Type:                      "devin",
-			OwnedBy:                   vendorName(entry.vendorID, entry.baseID),
-			DisplayName:               displayName,
-			ContextLength:             entry.contextLength,
-			MaxCompletionTokens:       64000,
-			SupportedInputModalities:  modalities,
-			SupportedOutputModalities: []string{"text"},
-			Thinking:                  thinking,
-		})
+		res = append(res, model)
 	}
 
 	return res
@@ -611,11 +677,11 @@ var devinDisplayNameSuffixes = []string{
 	" Low Thinking", " Medium Thinking", " High Thinking", " XHigh Thinking",
 	" Max Thinking", " No Thinking",
 	" Low", " Medium", " High", " XHigh", " Max", " None", " Minimal",
-	" Thinking", " Fast", " Lightning",
+	" Thinking", " Fast", " Lightning", " Ultrafast",
 }
 
 func cleanDisplayName(label string) string {
-	trimmed := strings.TrimSpace(label)
+	trimmed, oneMillion := strings.CutSuffix(strings.TrimSpace(label), " 1M")
 	for {
 		changed := false
 		for _, s := range devinDisplayNameSuffixes {
@@ -628,6 +694,9 @@ func cleanDisplayName(label string) string {
 		if !changed {
 			break
 		}
+	}
+	if oneMillion {
+		return trimmed + " 1M"
 	}
 	return trimmed
 }

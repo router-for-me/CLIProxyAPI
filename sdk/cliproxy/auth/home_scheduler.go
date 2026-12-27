@@ -37,7 +37,7 @@ func (h *homeSchedulerContinuity) EvaluateSchedulerContinuity(ctx context.Contex
 		RetryRound: homeRetryRoundFromMetadata(metadata), ApplyRetryRoundExclusions: applyRound,
 		ExcludedAuthIDs: homeExcludedAuthIDsFromMetadata(metadata), PinnedAuthID: pinnedAuthIDFromMetadata(metadata),
 	}
-	query.Request.Options.Headers = homeDispatchHeaders(ctx, http.Header(req.Options.Headers))
+	query.Request.Options.Headers = homeDispatchHeadersForSession(ctx, http.Header(req.Options.Headers), req.CanonicalSessionID)
 	query.Request.Options.Metadata = nil
 	query.Request.Candidates = nil
 	response, handled, errEvaluate := h.client.EvaluateSchedulerContinuity(ctx, query)

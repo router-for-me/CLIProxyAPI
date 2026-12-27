@@ -208,6 +208,7 @@ func TestIsRequestFault(t *testing.T) {
 		want   bool
 	}{
 		{name: "bad request status", status: http.StatusBadRequest, err: errors.New("bad request"), want: true},
+		{name: "method not allowed without body", status: http.StatusMethodNotAllowed, want: true},
 		{name: "conflict status", status: http.StatusConflict, err: errors.New("conflict"), want: true},
 		{name: "entity too large status", status: http.StatusRequestEntityTooLarge, err: errors.New("too large"), want: true},
 		{name: "unprocessable status", status: http.StatusUnprocessableEntity, err: errors.New("unprocessable"), want: true},
@@ -397,6 +398,70 @@ func TestIsRequestFault(t *testing.T) {
 			err:    errors.New("devin upstream error (permission_denied): model access is not allowed for this account"),
 			want:   false,
 		},
+		{
+			name:   "cloudflare 1010 signature block is request fault",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "cloudflare 1010 signature block with whitespace and mixed case",
+			status: http.StatusForbidden,
+			err:    errors.New("  Error Code: 1010\r\n"),
+			want:   true,
+		},
+		{
+			name: "cloudflare 1010 signature block from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name: "cloudflare 1010 signature block from responseBodyError",
+			err: responseBodyError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name:   "cloudflare 1010 signature block with stream termination wrapper",
+			status: http.StatusForbidden,
+			err:    errors.New("responses stream terminated after 12ms: error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "plain 403 forbidden remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden"),
+			want:   false,
+		},
+		{
+			name:   "cloudflare 1010 on non-403 status remains non-request fault",
+			status: http.StatusBadGateway,
+			err:    errors.New("error code: 1010"),
+			want:   false,
+		},
+		{
+			name:   "prefix collision error code 10100 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 10100"),
+			want:   false,
+		},
+		{
+			name:   "structured json 403 mentioning error code 1010 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New(`{"error":{"type":"permission_error","code":"insufficient_quota","message":"error code: 1010"}}`),
+			want:   false,
+		},
+		{
+			name:   "unrelated 403 prose containing error code 1010 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("account disabled: error code: 1010"),
+			want:   false,
+		},
 		{name: "quota", status: http.StatusTooManyRequests, err: errors.New("quota")},
 		{name: "transport", status: http.StatusBadGateway, err: errors.New("unexpected EOF")},
 		{name: "invalid JSON body", status: http.StatusBadGateway, err: errors.New(`{"error":`)},
@@ -493,6 +558,88 @@ func TestIsDevinContentPolicyError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsDevinContentPolicyError(tc.status, tc.err); got != tc.want {
 				t.Fatalf("IsDevinContentPolicyError(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsCloudflareSignatureBlock(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		err    error
+		want   bool
+	}{
+		{
+			name:   "plain 403 error code 1010",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "trimmed mixed case",
+			status: http.StatusForbidden,
+			err:    errors.New("  ERROR CODE: 1010\n"),
+			want:   true,
+		},
+		{
+			name: "status derived from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name: "responseBodyProvider payload",
+			err: responseBodyError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name:   "stream wrapper stripped",
+			status: http.StatusForbidden,
+			err:    errors.New("responses stream terminated after 5ms: error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "non-403 status returns false",
+			status: http.StatusBadRequest,
+			err:    errors.New("error code: 1010"),
+			want:   false,
+		},
+		{
+			name:   "nil error returns false",
+			status: http.StatusForbidden,
+			err:    nil,
+			want:   false,
+		},
+		{
+			name:   "prefix collision 10100 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 10100"),
+			want:   false,
+		},
+		{
+			name:   "json payload returns false",
+			status: http.StatusForbidden,
+			err:    errors.New(`{"error":{"message":"error code: 1010"}}`),
+			want:   false,
+		},
+		{
+			name:   "extra prose returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden: error code: 1010"),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsCloudflareSignatureBlock(tc.status, tc.err); got != tc.want {
+				t.Fatalf("IsCloudflareSignatureBlock(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
 			}
 		})
 	}

@@ -564,3 +564,74 @@ func TestAntigravityHttpRequest_SetsHostAndCustomAuthHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityExecutorAccountTrackRedirectGuard(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       "ag-unified-redirect",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"access_token":  "token-unified",
+			"refresh_token": "refresh-unified",
+			"oauth_client":  "unified",
+			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	t.Run("HttpRequest injects Account-Track on trusted v1internal target and strips on untrusted redirect", func(t *testing.T) {
+		exec := NewAntigravityExecutor(&config.Config{})
+		type hop struct {
+			url          string
+			accountTrack string
+		}
+		var hops []hop
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			hops = append(hops, hop{
+				url:          req.URL.String(),
+				accountTrack: req.Header.Get("X-Aicode-Account-Track"),
+			})
+			switch req.URL.String() {
+			case "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"https://cloudcode-pa.googleapis.com/v1internal:generateContent"}},
+					Body:       http.NoBody,
+				}, nil
+			case "https://cloudcode-pa.googleapis.com/v1internal:generateContent":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": {"https://evil.example.com/v1internal:generateContent"}},
+					Body:       http.NoBody,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       http.NoBody,
+				}, nil
+			}
+		}))
+
+		req, errReq := http.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent", http.NoBody)
+		if errReq != nil {
+			t.Fatalf("http.NewRequest() error = %v", errReq)
+		}
+		resp, errDo := exec.HttpRequest(ctx, auth, req)
+		if errDo != nil {
+			t.Fatalf("HttpRequest() error = %v", errDo)
+		}
+		_ = resp.Body.Close()
+
+		if len(hops) != 3 {
+			t.Fatalf("hops = %d, want 3 (%+v)", len(hops), hops)
+		}
+		if hops[0].accountTrack != "consumer" {
+			t.Fatalf("initial hop X-Aicode-Account-Track = %q, want consumer", hops[0].accountTrack)
+		}
+		if hops[1].accountTrack != "consumer" {
+			t.Fatalf("trusted cloudcode redirect hop X-Aicode-Account-Track = %q, want consumer", hops[1].accountTrack)
+		}
+		if hops[2].accountTrack != "" {
+			t.Fatalf("untrusted redirect hop leaked X-Aicode-Account-Track = %q", hops[2].accountTrack)
+		}
+	})
+}

@@ -2,6 +2,7 @@ package registry
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,32 +10,25 @@ import (
 )
 
 func TestCodexConfigurationUpdateCapability(t *testing.T) {
-	// Counterexample: present in every tier without support_configuration_update.
-	const incapableModelID = "gpt-5.6-luna"
 	for _, tier := range []struct {
 		name    string
 		models  func() []*ModelInfo
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
-			byID := make(map[string]*ModelInfo)
-			for _, info := range tier.models() {
-				if info != nil {
-					byID[info.ID] = info
-				}
-			}
-			for _, id := range append([]string{incapableModelID}, tier.capable...) {
-				info := byID[id]
+			models := tier.models()
+			for _, id := range append([]string{"gpt-5.6-luna", "gpt-6-chat-thinking"}, tier.capable...) {
+				info := findStaticModel(models, id)
 				if info == nil {
 					t.Errorf("%s is missing", id)
 					continue
 				}
-				want := id != incapableModelID
+				want := slices.Contains(tier.capable, id)
 				if info.SupportConfigurationUpdate != want {
 					t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
 				}
@@ -48,26 +42,6 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				if strings.Contains(string(raw), "support_configuration_update") || strings.Contains(string(raw), "SupportConfigurationUpdate") {
 					t.Errorf("%s exposed configuration_update capability: %s", id, raw)
 				}
-			}
-		})
-	}
-
-	for _, tt := range []struct {
-		name string
-		raw  string
-		want bool
-	}{
-		{name: "true", raw: `{"id":"test","support_configuration_update":true}`, want: true},
-		{name: "false", raw: `{"id":"test","support_configuration_update":false}`},
-		{name: "absent", raw: `{"id":"test"}`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			info := ModelInfo{SupportConfigurationUpdate: true}
-			if errUnmarshal := json.Unmarshal([]byte(tt.raw), &info); errUnmarshal != nil {
-				t.Fatal(errUnmarshal)
-			}
-			if info.SupportConfigurationUpdate != tt.want {
-				t.Errorf("capability = %v, want %v", info.SupportConfigurationUpdate, tt.want)
 			}
 		})
 	}

@@ -19,9 +19,10 @@ const (
 
 // CloudCodeProbeRequest holds the identity shared by v1internal probes.
 type CloudCodeProbeRequest struct {
-	AccessToken string
-	UserAgent   string
-	ProjectID   string
+	AccessToken  string
+	UserAgent    string
+	ProjectID    string
+	AccountTrack string
 }
 
 // NewRequest builds a Cloud Code probe. An empty endpoint selects the daily
@@ -69,5 +70,6 @@ func (probe CloudCodeProbeRequest) NewRequest(ctx context.Context, path, endpoin
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", ua)
+	ApplyAccountTrackHeader(req.Header, probe.AccountTrack)
 	return req, nil
 }

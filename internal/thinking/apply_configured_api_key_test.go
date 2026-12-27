@@ -222,6 +222,7 @@ func TestCodexPersistentWireEffort(t *testing.T) {
 		{"collapse update", "gpt-6.3-astra", "openai-response", update, false, false, "disabled"},
 		{"suffix wins", "gpt-6.3-astra(high)", "openai-response", baseline, false, false, "high"},
 		{"not a suffix", "gpt-6.3-astra(disabled)", "openai-response", baseline, false, true, ""},
+		{"persistent is not a suffix", "gpt-6.3-astra(persistent)", "openai-response", baseline, false, true, ""},
 		{"unsupported model", "gpt-6.2-astra", "openai-response", baseline, false, true, ""},
 		{"unsupported update", "gpt-6.2-astra", "openai-response", update, true, true, ""},
 		{"not a chat level", "gpt-6.3-astra", "openai", baseline, false, true, ""},

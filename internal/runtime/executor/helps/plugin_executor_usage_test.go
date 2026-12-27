@@ -303,6 +303,43 @@ func TestObservePluginExecutorStreamTTFTCoalescedChunks(t *testing.T) {
 			wantFirstPacket: true,
 		},
 		{
+			name:     "interactions coalesced metadata signature and text delta",
+			protocol: "interactions",
+			provider: "gemini",
+			payload: "event: interaction.created\n" +
+				"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i1\",\"status\":\"in_progress\",\"model\":\"gemini-4-neon\"}}\n\n" +
+				"event: step.delta\n" +
+				"data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_1\"}}\n\n" +
+				"event: step.delta\n" +
+				"data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "gemini-4-neon",
+		},
+		{
+			name:     "interactions-response metadata and thought signature only keeps ttft unset",
+			protocol: "interactions-response",
+			provider: "gemini",
+			payload: "event: interaction.created\n" +
+				"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i1\",\"status\":\"in_progress\"}}\n\n" +
+				"event: step.delta\n" +
+				"data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"sig_1\"}}\n\n",
+			wantTTFT:        false,
+			wantFirstPacket: true,
+		},
+		{
+			name:     "interactions-response coalesced delta and completed updates terminal model",
+			protocol: "interactions-response",
+			provider: "gemini",
+			payload: "event: step.delta\n" +
+				"data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n" +
+				"event: interaction.completed\n" +
+				"data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"status\":\"completed\",\"model\":\"gemini-4-neon-002\"}}\n\n",
+			wantTTFT:          true,
+			wantFirstPacket:   true,
+			wantResponseModel: "gemini-4-neon-002",
+		},
+		{
 			name:     "gemini coalesced usage metadata and text candidate",
 			protocol: "gemini",
 			provider: "gemini",

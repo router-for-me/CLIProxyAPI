@@ -22,8 +22,25 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 			name       string
 			body       string
 			override   bool
+			persistent bool
+			oauth      bool
 			wantEffort string
 		}{
+			{
+				name:       "SDK persistent converts for Codex OAuth",
+				body:       `{"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"},"tools":[{"type":"clock"}],"input":[{"role":"user","content":"hi"}]}`,
+				persistent: true,
+				oauth:      true,
+				wantEffort: "disabled",
+			},
+			{
+				name:       "payload rules run once after SDK conversion",
+				body:       `{"model":"gpt-6.3-astra","reasoning":{"effort":null,"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"},"tools":[{"type":"clock"}],"input":[{"role":"user","content":"hi"}]}`,
+				persistent: true,
+				oauth:      true,
+				override:   true,
+				wantEffort: "none",
+			},
 			{
 				name:       "persistent baseline retains wire effort",
 				body:       `{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`,
@@ -106,12 +123,19 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 					if mode == "compact" {
 						protocol = "openai-response"
 					}
+					models := []config.PayloadModelRule{{Name: model, Protocol: protocol}}
 					cfg.Payload.Override = []config.PayloadRule{{
-						Models: []config.PayloadModelRule{{Name: model, Protocol: protocol}},
+						Models: models,
 						Params: map[string]any{"reasoning.effort": "none"},
 					}}
+					if tc.persistent {
+						cfg.Payload.Filter = []config.PayloadFilterRule{{Models: models, Params: []string{"input.0"}}}
+					}
 				}
 				auth := codexSIWCAuthForUpdateTest(server.URL)
+				if tc.oauth {
+					auth = codexOAuthTestAuth(server.URL)
+				}
 				req := cliproxyexecutor.Request{Model: model, Payload: []byte(tc.body)}
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")}
 				executor := NewCodexExecutor(cfg)
@@ -147,6 +171,21 @@ func TestCodexSIWCNormalizesNativeResponsesEffort(t *testing.T) {
 				select {
 				case body := <-captured:
 					assertCodexSIWCUpdateStripped(t, body, tc.wantEffort)
+					if tc.oauth && (ojson.GetBytes(body, "reasoning.experimental").Exists() || ojson.GetBytes(body, "tools.#(type==\"clock\")").Exists()) {
+						t.Fatal("SDK-only fields reached Codex OAuth")
+					}
+					input := ojson.GetBytes(body, "input")
+					if tc.persistent && mode != "compact" {
+						wantLen := int64(4)
+						if tc.override {
+							wantLen--
+						}
+						if input.Get("#").Int() != wantLen || strings.HasPrefix(input.Get("0.content.0.text").String(), "<persistent_mode>") == tc.override {
+							t.Fatalf("unexpected persistent context after payload rules: %d items", input.Get("#").Int())
+						}
+					} else if strings.Contains(input.Raw, "persistent_mode") {
+						t.Fatal("unexpected mode injection into compact or native request")
+					}
 					if summary := ojson.GetBytes(body, "reasoning.summary").String(); summary != "auto" {
 						t.Fatalf("reasoning.summary = %q, want auto; body=%s", summary, body)
 					}

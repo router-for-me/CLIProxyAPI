@@ -116,8 +116,10 @@ func ObservePluginExecutorStreamTTFT(protocol string, reporter *UsageReporter, p
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "claude":
 		observeFn = ObserveClaudeTokenEvent
-	case "gemini", "antigravity", "interactions", "interactions-response":
+	case "gemini", "antigravity":
 		observeFn = ObserveGeminiTokenEvent
+	case "interactions", "interactions-response":
+		observeFn = ObserveInteractionsTokenEvent
 	case "codex", "openai-response":
 		observeFn = ObserveResponsesTokenEvent
 	default:

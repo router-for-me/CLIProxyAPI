@@ -29,8 +29,17 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 }
 
 func TestMethodNamesAreStable(t *testing.T) {
-	if SchemaVersion != 13 {
-		t.Fatalf("SchemaVersion = %d, want 13", SchemaVersion)
+	if SchemaVersion != 16 {
+		t.Fatalf("SchemaVersion = %d, want 16", SchemaVersion)
+	}
+	if SchemaVersionSessionBindingAdvisor != 14 {
+		t.Fatalf("SchemaVersionSessionBindingAdvisor = %d, want 14", SchemaVersionSessionBindingAdvisor)
+	}
+	if SchemaVersionSessionBindingOutcomeObserver != 15 {
+		t.Fatalf("SchemaVersionSessionBindingOutcomeObserver = %d, want 15", SchemaVersionSessionBindingOutcomeObserver)
+	}
+	if SchemaVersionSessionBindingRestore != 16 {
+		t.Fatalf("SchemaVersionSessionBindingRestore = %d, want 16", SchemaVersionSessionBindingRestore)
 	}
 	if SchemaVersionCompaction != 12 {
 		t.Fatalf("SchemaVersionCompaction = %d, want 12", SchemaVersionCompaction)
@@ -122,6 +131,18 @@ func TestMethodNamesAreStable(t *testing.T) {
 	if MethodSchedulerPickCancel != "scheduler.pick.cancel" {
 		t.Fatalf("MethodSchedulerPickCancel = %q", MethodSchedulerPickCancel)
 	}
+	if MethodSessionBindingOutcome != "session_binding.outcome" {
+		t.Fatalf("MethodSessionBindingOutcome = %q", MethodSessionBindingOutcome)
+	}
+	if MethodSessionBindingRestoreLookup != "session_binding.restore.lookup" {
+		t.Fatalf("MethodSessionBindingRestoreLookup = %q", MethodSessionBindingRestoreLookup)
+	}
+	if MethodSessionBindingRestoreEvent != "session_binding.restore.event" {
+		t.Fatalf("MethodSessionBindingRestoreEvent = %q", MethodSessionBindingRestoreEvent)
+	}
+	if MethodSessionBindingRestoreRelease != "session_binding.restore.release" {
+		t.Fatalf("MethodSessionBindingRestoreRelease = %q", MethodSessionBindingRestoreRelease)
+	}
 	if MethodHostHTTPOperationOpen != "host.http.operation_open" {
 		t.Fatalf("MethodHostHTTPOperationOpen = %q", MethodHostHTTPOperationOpen)
 	}
@@ -148,6 +169,9 @@ func TestMethodNamesAreStable(t *testing.T) {
 	}
 	if MethodHostModelStreamClose != "host.model.stream_close" {
 		t.Fatalf("MethodHostModelStreamClose = %q", MethodHostModelStreamClose)
+	}
+	if MethodHostModelCatalog != "host.model.catalog" {
+		t.Fatalf("MethodHostModelCatalog = %q", MethodHostModelCatalog)
 	}
 	if MethodHostAuthList != "host.auth.list" {
 		t.Fatalf("MethodHostAuthList = %q", MethodHostAuthList)

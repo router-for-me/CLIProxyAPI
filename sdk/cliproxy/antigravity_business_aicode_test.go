@@ -54,7 +54,7 @@ func TestAcquireAntigravityAICodeAccessTokenForBusinessScope(t *testing.T) {
 			antigravityAICodeTokenEndpoint = tokenSrv.URL
 			t.Cleanup(func() { antigravityAICodeTokenEndpoint = origTokenEP })
 
-			token, status, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), "business-scope-"+tc.name, "rt-business", "direct", antigravity.BusinessAICodeScope, "antigravity/2.36.0")
+			token, status, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), "business-scope-"+tc.name, "rt-business", "direct", nil, antigravity.BusinessAICodeScope, "antigravity/2.36.0")
 			if requestedScope != antigravity.BusinessAICodeScope {
 				t.Fatalf("requested scope = %q, want %q", requestedScope, antigravity.BusinessAICodeScope)
 			}
@@ -96,7 +96,7 @@ func TestAcquireAntigravityAICodeAccessTokenIgnoresTokenCachedForAnotherScope(t 
 	if token, status, _ := acquireAntigravityAICodeAccessToken(t.Context(), credKey, "rt-switch", "direct"); token != "consumer-scope-tok" || status != sdkauth.AntigravityProbeStatusSuccess {
 		t.Fatalf("consumer acquire = (%q, %v), want the cached consumer token", token, status)
 	}
-	token, status, errAcquire := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", antigravity.BusinessAICodeScope)
+	token, status, errAcquire := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", nil, antigravity.BusinessAICodeScope)
 	if errAcquire != nil || status != sdkauth.AntigravityProbeStatusSuccess || token != "minted-for-route" {
 		t.Fatalf("business acquire = (%q, %v, %v), want a fresh token", token, status, errAcquire)
 	}
@@ -107,7 +107,7 @@ func TestAcquireAntigravityAICodeAccessTokenIgnoresTokenCachedForAnotherScope(t 
 		t.Fatal("route switch must not start the scope cooldown")
 	}
 	// The business token is reused for the business route.
-	if cached, _, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", antigravity.BusinessAICodeScope); cached != "minted-for-route" || len(requestedScopes) != 1 {
+	if cached, _, _ := acquireAntigravityAICodeAccessTokenForScope(t.Context(), credKey, "rt-switch", "direct", nil, antigravity.BusinessAICodeScope); cached != "minted-for-route" || len(requestedScopes) != 1 {
 		t.Fatalf("second business acquire = %q after %d mints, want the cached business token", cached, len(requestedScopes))
 	}
 }

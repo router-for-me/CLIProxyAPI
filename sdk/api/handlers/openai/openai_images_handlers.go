@@ -21,6 +21,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	log "github.com/sirupsen/logrus"
@@ -65,6 +66,7 @@ type xaiImageResult struct {
 	URL           string
 	RevisedPrompt string
 	MimeType      string
+	OutputFormat  string
 }
 
 type imagesStreamExecutionResult struct {
@@ -337,53 +339,24 @@ func isOpenAICompatImagesModel(model string) bool {
 	if model == "" {
 		return false
 	}
-	info := registry.LookupModelInfo(model)
-	return info != nil && info.Type == registry.OpenAIImageModelType
-}
-
-func isGeminiImageProviderType(modelType string) bool {
-	switch strings.ToLower(strings.TrimSpace(modelType)) {
-	case "gemini", "vertex", "aistudio", "antigravity", "gemini-cli":
-		return true
-	default:
-		return false
+	modelRegistry := registry.GetGlobalRegistry()
+	baseModel := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	candidates := []string{model}
+	if baseModel != "" && baseModel != model {
+		candidates = append(candidates, baseModel)
 	}
-}
-
-func isGeminiGenerateContentImageModelInfo(info *registry.ModelInfo) bool {
-	if info == nil || !isGeminiImageProviderType(info.Type) {
-		return false
-	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "imagen-") {
-		return false
-	}
-	hasImageOutput := false
-	for _, mod := range info.SupportedOutputModalities {
-		if strings.EqualFold(strings.TrimSpace(mod), "image") {
-			hasImageOutput = true
-			break
-		}
-	}
-	if !hasImageOutput {
-		return false
-	}
-	if len(info.SupportedGenerationMethods) > 0 {
-		supportsGenerateContent := false
-		for _, m := range info.SupportedGenerationMethods {
-			if strings.EqualFold(strings.TrimSpace(m), "generateContent") {
-				supportsGenerateContent = true
-				break
+	for _, cand := range candidates {
+		for _, provider := range modelRegistry.GetModelProviders(cand) {
+			if info := modelRegistry.GetModelInfo(cand, provider); info != nil && info.Type == registry.OpenAIImageModelType {
+				return true
 			}
 		}
-		if !supportsGenerateContent {
-			return false
-		}
 	}
-	return true
+	return false
 }
 
 func isGeminiImagesModel(model string) bool {
-	if isCodexImagesToolModel(model) || isXAIImagesModel(model) || isOpenAICompatImagesModel(model) {
+	if isCodexImagesToolModel(model) || isXAIImagesModel(model) {
 		return false
 	}
 	trimmed := strings.TrimSpace(model)
@@ -391,26 +364,10 @@ func isGeminiImagesModel(model string) bool {
 		return false
 	}
 	prefix, base := imagesModelParts(trimmed)
-	parsedFull := thinking.ParseSuffix(trimmed).ModelName
-	parsedBase := thinking.ParseSuffix(base).ModelName
-	candidates := []string{trimmed, parsedFull, base, parsedBase}
-	for _, cand := range candidates {
-		cand = strings.TrimSpace(cand)
-		if cand == "" {
-			continue
-		}
-		var info *registry.ModelInfo
-		if prefix != "" {
-			info = registry.LookupModelInfo(cand, prefix)
-		}
-		if info == nil {
-			info = registry.LookupModelInfo(cand)
-		}
-		if isGeminiGenerateContentImageModelInfo(info) {
-			return true
-		}
+	if prefix != "" && helps.IsGeminiImageProviderType(prefix) {
+		return helps.IsGeminiGenerateContentImageModelForProvider(prefix, trimmed, base)
 	}
-	return false
+	return helps.IsGeminiGenerateContentImageModelForProvider("", trimmed, base)
 }
 
 func rejectUnsupportedImagesModel(c *gin.Context, model string) bool {
@@ -503,9 +460,9 @@ func xaiImagesAspectRatioFromSize(size string, fallback string) string {
 	switch size {
 	case "1024x1024", "2048x2048", "1:1":
 		return "1:1"
-	case "1792x1024", "16:9":
+	case "1792x1024", "1920x1080", "16:9":
 		return "16:9"
-	case "1024x1792", "9:16":
+	case "1024x1792", "1080x1920", "9:16":
 		return "9:16"
 	case "9:20":
 		return "9:20"
@@ -525,7 +482,8 @@ func xaiImagesResolution(raw string, size string, fallback string) string {
 	case "1k", "2k":
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
-	if strings.Contains(strings.ToLower(strings.TrimSpace(size)), "2048") {
+	size = strings.ToLower(strings.TrimSpace(size))
+	if size == "1920x1080" || size == "1080x1920" || strings.Contains(size, "2048") {
 		return "2k"
 	}
 	return fallback
@@ -932,24 +890,9 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 		h.handleXAIImages(c, xaiReq, originalReq, imageModel, responseFormat, "image_generation", stream)
 		return
 	}
-	if isOpenAICompatImagesModel(imageModel) {
+	if isOpenAICompatImagesModel(imageModel) || isGeminiImagesModel(imageModel) {
 		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
 		h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_generation", stream)
-		return
-	}
-	if isGeminiImagesModel(imageModel) {
-		toolJSON, errTool := buildGeminiImagesToolJSON("generate", imageModel, rawJSON, nil, nil)
-		if errTool != nil {
-			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: fmt.Sprintf("Invalid request: %v", errTool),
-					Type:    "invalid_request_error",
-				},
-			})
-			return
-		}
-		responsesReq := buildGeminiImagesResponsesRequest(imageModel, prompt, nil, toolJSON, stream)
-		h.handleGeminiImages(c, responsesReq, imageModel, responseFormat, "image_generation", stream)
 		return
 	}
 
@@ -1109,7 +1052,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		h.handleXAIImages(c, xaiReq, originalReq, imageModel, responseFormat, "image_edit", stream)
 		return
 	}
-	if isOpenAICompatImagesModel(imageModel) {
+	if isOpenAICompatImagesModel(imageModel) || isGeminiImagesModel(imageModel) {
 		compatReq, contentType, errBuild := buildOpenAICompatImagesMultipartRequest(form, imageModel, stream)
 		if errBuild != nil {
 			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
@@ -1122,35 +1065,6 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		}
 		c.Request.Header.Set("Content-Type", contentType)
 		h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_edit", stream)
-		return
-	}
-	if isGeminiImagesModel(imageModel) {
-		var maskDataURL *string
-		if maskFiles := form.File["mask"]; len(maskFiles) > 0 && maskFiles[0] != nil {
-			dataURL, errMask := multipartFileToDataURL(maskFiles[0])
-			if errMask != nil {
-				c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: fmt.Sprintf("Invalid request: %v", errMask),
-						Type:    "invalid_request_error",
-					},
-				})
-				return
-			}
-			maskDataURL = &dataURL
-		}
-		toolJSON, errTool := buildGeminiImagesToolJSON("edit", imageModel, nil, c, maskDataURL)
-		if errTool != nil {
-			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: fmt.Sprintf("Invalid request: %v", errTool),
-					Type:    "invalid_request_error",
-				},
-			})
-			return
-		}
-		responsesReq := buildGeminiImagesResponsesRequest(imageModel, prompt, images, toolJSON, stream)
-		h.handleGeminiImages(c, responsesReq, imageModel, responseFormat, "image_edit", stream)
 		return
 	}
 
@@ -1279,69 +1193,9 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 		h.handleXAIImages(c, xaiReq, originalReq, imageModel, responseFormat, "image_edit", stream)
 		return
 	}
-	if isOpenAICompatImagesModel(imageModel) {
+	if isOpenAICompatImagesModel(imageModel) || isGeminiImagesModel(imageModel) {
 		compatReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
 		h.handleOpenAICompatImages(c, compatReq, imageModel, responseFormat, "image_edit", stream)
-		return
-	}
-	if isGeminiImagesModel(imageModel) {
-		images := collectXAIImagesFromJSON(rawJSON)
-		if len(images) == 0 {
-			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: "Invalid request: images[].image_url is required (file_id is not supported)",
-					Type:    "invalid_request_error",
-				},
-			})
-			return
-		}
-		var maskDataURL *string
-		if maskField := ojson.GetBytesNoCopy(rawJSON, "mask"); maskField.Exists() && maskField.Type != ojson.Null {
-			if maskField.IsObject() && maskField.Get("file_id").Exists() {
-				c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: "Invalid request: mask.file_id is not supported (use mask.image_url instead)",
-						Type:    "invalid_request_error",
-					},
-				})
-				return
-			}
-			var url string
-			if maskField.Type == ojson.String {
-				url = strings.TrimSpace(maskField.String())
-			} else if maskField.IsObject() {
-				imgURL := maskField.Get("image_url")
-				if imgURL.Type == ojson.String {
-					url = strings.TrimSpace(imgURL.String())
-				} else if imgURL.IsObject() {
-					if nested := imgURL.Get("url"); nested.Exists() && nested.Type == ojson.String {
-						url = strings.TrimSpace(nested.String())
-					}
-				}
-			}
-			if url == "" {
-				c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-					Error: handlers.ErrorDetail{
-						Message: "Invalid request: mask.image_url must be a non-empty image URL or data URL",
-						Type:    "invalid_request_error",
-					},
-				})
-				return
-			}
-			maskDataURL = &url
-		}
-		toolJSON, errTool := buildGeminiImagesToolJSON("edit", imageModel, rawJSON, nil, maskDataURL)
-		if errTool != nil {
-			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
-				Error: handlers.ErrorDetail{
-					Message: fmt.Sprintf("Invalid request: %v", errTool),
-					Type:    "invalid_request_error",
-				},
-			})
-			return
-		}
-		responsesReq := buildGeminiImagesResponsesRequest(imageModel, prompt, images, toolJSON, stream)
-		h.handleGeminiImages(c, responsesReq, imageModel, responseFormat, "image_edit", stream)
 		return
 	}
 
@@ -1409,294 +1263,6 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 	h.collectImagesFromResponses(c, responsesReq, responseFormat)
 }
 
-func buildGeminiImagesToolJSON(action, imageModel string, rawJSON []byte, c *gin.Context, maskDataURL *string) ([]byte, error) {
-	toolDoc := ojson.NewDoc([]byte(`{"type":"image_generation","action":""}`))
-	_ = toolDoc.Set("action", action)
-	_ = toolDoc.Set("model", imageModel)
-
-	stringFields := []string{
-		"size", "quality", "background", "output_format", "input_fidelity", "moderation",
-		"aspect_ratio", "image_size", "resolution", "task", "output_mime_type",
-	}
-	intFields := []string{
-		"output_compression", "partial_images", "width", "height", "n",
-	}
-	objectFields := []string{
-		"image_config", "imageConfig", "image_output_options", "imageOutputOptions",
-	}
-
-	if len(rawJSON) > 0 {
-		for _, field := range stringFields {
-			if v := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, field).String()); v != "" {
-				_ = toolDoc.Set(field, v)
-			}
-		}
-		for _, field := range intFields {
-			if v := ojson.GetBytesNoCopy(rawJSON, field); v.Exists() && v.Type == ojson.Number {
-				_ = toolDoc.Set(field, v.Int())
-			}
-		}
-		for _, objField := range objectFields {
-			if v := ojson.GetBytesNoCopy(rawJSON, objField); v.Exists() && v.IsObject() {
-				_ = toolDoc.SetRaw(objField, v.Raw)
-			}
-		}
-	} else if c != nil {
-		for _, field := range stringFields {
-			if v := strings.TrimSpace(c.PostForm(field)); v != "" {
-				_ = toolDoc.Set(field, v)
-			}
-		}
-		for _, field := range intFields {
-			if v := strings.TrimSpace(c.PostForm(field)); v != "" {
-				if parsed := parseIntField(v, 0); parsed > 0 {
-					_ = toolDoc.Set(field, parsed)
-				}
-			}
-		}
-		for _, objField := range objectFields {
-			if rawVal, exists := c.GetPostForm(objField); exists {
-				v := strings.TrimSpace(rawVal)
-				if v == "" || !json.Valid([]byte(v)) || !ojson.Parse(v).IsObject() {
-					return nil, fmt.Errorf("%s must be a valid JSON object", objField)
-				}
-				_ = toolDoc.SetRaw(objField, v)
-			}
-		}
-	}
-
-	if maskDataURL != nil && strings.TrimSpace(*maskDataURL) != "" {
-		_ = toolDoc.Set("input_image_mask.image_url", strings.TrimSpace(*maskDataURL))
-	}
-	return toolDoc.Bytes(), nil
-}
-
-func buildGeminiImagesResponsesRequest(imageModel, prompt string, images []string, toolJSON []byte, stream bool) []byte {
-	reqDoc := ojson.NewDoc([]byte(`{"model":"","stream":false,"store":false,"tool_choice":{"type":"image_generation"}}`))
-	_ = reqDoc.Set("model", strings.TrimSpace(imageModel))
-	_ = reqDoc.Set("stream", stream)
-
-	inputDoc := ojson.NewDoc([]byte(`[{"type":"message","role":"user","content":[{"type":"input_text","text":""}]}]`))
-	_ = inputDoc.Set("0.content.0.text", prompt)
-	contentIndex := 1
-	for _, img := range images {
-		if strings.TrimSpace(img) == "" {
-			continue
-		}
-		_ = inputDoc.Set(fmt.Sprintf("0.content.%d.type", contentIndex), "input_image")
-		_ = inputDoc.Set(fmt.Sprintf("0.content.%d.image_url", contentIndex), img)
-		contentIndex++
-	}
-	_ = reqDoc.SetRawBytes("input", inputDoc.Bytes())
-
-	_ = reqDoc.SetRawBytes("tools", []byte(`[]`))
-	if len(toolJSON) > 0 && json.Valid(toolJSON) {
-		_ = reqDoc.SetRawBytes("tools.-1", toolJSON)
-	}
-	return reqDoc.Bytes()
-}
-
-func (h *OpenAIAPIHandler) handleGeminiImages(c *gin.Context, responsesReq []byte, imageModel, responseFormat, streamPrefix string, stream bool) {
-	if stream {
-		h.streamGeminiImagesFromResponses(c, responsesReq, imageModel, responseFormat, streamPrefix)
-		return
-	}
-	h.collectGeminiImagesFromResponses(c, responsesReq, imageModel, responseFormat)
-}
-
-func (h *OpenAIAPIHandler) collectGeminiImagesFromResponses(c *gin.Context, responsesReq []byte, imageModel, responseFormat string) {
-	c.Header("Content-Type", "application/json")
-
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	cliCtx = h.withImageGenerationEligibility(cliCtx)
-	cliCtx = handlers.WithFinalizedResponseFormatCallback(cliCtx, func(finalizedFormat string) {
-		responseFormat = finalizedFormat
-	})
-	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
-
-	model := strings.TrimSpace(imageModel)
-	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(cliCtx, "openai-response", model, responsesReq, "")
-	stopKeepAlive()
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		if errMsg.Error != nil {
-			cliCancel(errMsg.Error)
-		} else {
-			cliCancel(nil)
-		}
-		return
-	}
-
-	results, createdAt, usageRaw, firstMeta, errExtract := extractImagesFromResponsesObject(resp)
-	if errExtract != nil {
-		h.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errExtract})
-		cliCancel(errExtract)
-		return
-	}
-	if len(results) == 0 {
-		errEmpty := fmt.Errorf("upstream did not return image output")
-		h.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errEmpty})
-		cliCancel(errEmpty)
-		return
-	}
-	out, errBuild := buildImagesAPIResponse(results, createdAt, usageRaw, firstMeta, responseFormat)
-	if errBuild != nil {
-		h.WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: errBuild})
-		cliCancel(errBuild)
-		return
-	}
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(out)
-	cliCancel()
-}
-
-func extractImagesFromResponsesObject(payload []byte) (results []imageCallResult, createdAt int64, usageRaw []byte, firstMeta imageCallResult, err error) {
-	if !json.Valid(payload) {
-		return nil, 0, nil, imageCallResult{}, fmt.Errorf("upstream returned invalid response JSON")
-	}
-	if ojson.GetBytesNoCopy(payload, "type").String() == "response.completed" {
-		return extractImagesFromResponsesCompleted(payload)
-	}
-	createdAt = ojson.GetBytesNoCopy(payload, "created_at").Int()
-	if createdAt <= 0 {
-		createdAt = time.Now().Unix()
-	}
-	output := ojson.GetBytesNoCopy(payload, "output")
-	if output.IsArray() {
-		for _, item := range output.Array() {
-			if item.Get("type").String() != "image_generation_call" {
-				continue
-			}
-			res := strings.TrimSpace(item.Get("result").String())
-			if res == "" {
-				continue
-			}
-			entry := imageCallResult{
-				Result:        strings.Clone(res),
-				RevisedPrompt: strings.Clone(strings.TrimSpace(item.Get("revised_prompt").String())),
-				OutputFormat:  strings.Clone(strings.TrimSpace(item.Get("output_format").String())),
-				Size:          strings.Clone(strings.TrimSpace(item.Get("size").String())),
-				Background:    strings.Clone(strings.TrimSpace(item.Get("background").String())),
-				Quality:       strings.Clone(strings.TrimSpace(item.Get("quality").String())),
-			}
-			if len(results) == 0 {
-				firstMeta = entry
-			}
-			results = append(results, entry)
-		}
-	}
-	if usage := ojson.GetBytesNoCopy(payload, "tool_usage.image_gen"); usage.Exists() && usage.IsObject() {
-		usageRaw = bytes.Clone([]byte(usage.Raw))
-	} else if usage := ojson.GetBytesNoCopy(payload, "usage"); usage.Exists() && usage.IsObject() {
-		usageRaw = bytes.Clone([]byte(usage.Raw))
-	}
-	return results, createdAt, usageRaw, firstMeta, nil
-}
-
-func (h *OpenAIAPIHandler) streamGeminiImagesFromResponses(c *gin.Context, responsesReq []byte, imageModel, responseFormat, streamPrefix string) {
-	flusher, ok := c.Writer.(http.Flusher)
-	if !ok {
-		c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
-			Error: handlers.ErrorDetail{
-				Message: "Streaming not supported",
-				Type:    "server_error",
-			},
-		})
-		return
-	}
-
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	cliCtx = h.withImageGenerationEligibility(cliCtx)
-	cliCtx = handlers.WithFinalizedResponseFormatCallback(cliCtx, func(finalizedFormat string) {
-		responseFormat = finalizedFormat
-	})
-	model := strings.TrimSpace(imageModel)
-	execution, streamStarted, canceled := h.waitImagesStreamExecution(c, flusher, cliCancel, func() imagesStreamExecutionResult {
-		dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamWithAuthManager(cliCtx, "openai-response", model, responsesReq, "")
-		return imagesStreamExecutionResult{Data: dataChan, UpstreamHeaders: upstreamHeaders, Errs: errChan}
-	})
-	if canceled {
-		return
-	}
-	dataChan := execution.Data
-	upstreamHeaders := execution.UpstreamHeaders
-	errChan := execution.Errs
-	rawStopKeepAlive, keepAliveC := h.newImagesPreFirstTokenKeepAliveTicker()
-	stopKeepAlive := func() {
-		if rawStopKeepAlive != nil {
-			rawStopKeepAlive()
-			rawStopKeepAlive = nil
-			keepAliveC = nil
-		}
-	}
-	defer stopKeepAlive()
-
-	writeEvent := func(eventName string, dataJSON []byte) {
-		if strings.TrimSpace(eventName) != "" {
-			_, _ = fmt.Fprintf(c.Writer, "event: %s\n", eventName)
-		}
-		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", string(dataJSON))
-		flusher.Flush()
-	}
-
-	for {
-		select {
-		case <-c.Request.Context().Done():
-			cliCancel(c.Request.Context().Err())
-			return
-		case errMsg, ok := <-errChan:
-			if !ok {
-				errChan = nil
-				continue
-			}
-			if streamStarted {
-				writeImagesStreamErrorEvent(c, errMsg)
-				flusher.Flush()
-			} else {
-				h.WriteErrorResponse(c, errMsg)
-			}
-			if errMsg != nil {
-				cliCancel(errMsg.Error)
-			} else {
-				cliCancel(nil)
-			}
-			return
-		case chunk, ok := <-dataChan:
-			if !ok {
-				stopKeepAlive()
-				if errMsg, hasPendingError := handlers.PendingStreamError(errChan); hasPendingError {
-					if streamStarted {
-						writeImagesStreamErrorEvent(c, errMsg)
-						flusher.Flush()
-					} else {
-						h.WriteErrorResponse(c, errMsg)
-					}
-					cliCancel(errMsg.Error)
-					return
-				}
-				setImagesSSEHeaders(c)
-				handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-				_, _ = c.Writer.Write([]byte("\n"))
-				flusher.Flush()
-				cliCancel(nil)
-				return
-			}
-
-			stopKeepAlive()
-			setImagesSSEHeaders(c)
-			handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-
-			h.forwardImagesStream(cliCtx, c, flusher, func(err error) { cliCancel(err) }, dataChan, errChan, chunk, responseFormat, streamPrefix, writeEvent)
-			return
-		case <-keepAliveC:
-			setImagesSSEHeaders(c)
-			handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-			writeImagesStreamKeepAlive(c, flusher)
-			streamStarted = true
-		}
-	}
-}
-
 func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte) []byte {
 	reqDoc := ojson.NewDoc([]byte(`{"instructions":"","stream":true,"reasoning":{"effort":"medium","summary":"auto"},"parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"model":"","store":false,"tool_choice":{"type":"image_generation"}}`))
 	mainModel := defaultImagesMainModel
@@ -1750,6 +1316,7 @@ func extractXAIImagesResponse(payload []byte) (results []xaiImageResult, created
 				URL:           strings.Clone(strings.TrimSpace(item.Get("url").String())),
 				RevisedPrompt: strings.Clone(strings.TrimSpace(item.Get("revised_prompt").String())),
 				MimeType:      strings.Clone(strings.TrimSpace(item.Get("mime_type").String())),
+				OutputFormat:  strings.Clone(strings.TrimSpace(item.Get("output_format").String())),
 			}
 			if result.MimeType == "" {
 				result.MimeType = strings.Clone(mimeTypeFromOutputFormat(strings.TrimSpace(item.Get("output_format").String())))
@@ -1797,10 +1364,20 @@ func buildImagesAPIResponseFromXAI(payload []byte, responseFormat string) ([]byt
 		} else {
 			_ = itemDoc.Set("url", img.URL)
 		}
+		if img.OutputFormat != "" {
+			_ = itemDoc.Set("output_format", img.OutputFormat)
+			_ = itemDoc.Set("mime_type", mimeTypeFromOutputFormat(img.MimeType))
+		}
 		if img.RevisedPrompt != "" {
 			_ = itemDoc.Set("revised_prompt", img.RevisedPrompt)
 		}
 		_ = outDoc.SetRawBytes("data.-1", itemDoc.Bytes())
+	}
+
+	for _, metaField := range []string{"background", "output_format", "quality", "size"} {
+		if v := strings.TrimSpace(ojson.GetBytesNoCopy(payload, metaField).String()); v != "" {
+			_ = outDoc.Set(metaField, v)
+		}
 	}
 
 	if len(usageRaw) > 0 && json.Valid(usageRaw) {
@@ -2158,8 +1735,13 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 	if len(originalReq) > 0 {
 		cliCtx = handlers.WithOriginalRequest(cliCtx, originalReq)
 	}
+	initialResponseFormat := responseFormat
 	cliCtx = handlers.WithFinalizedResponseFormatCallback(cliCtx, func(finalizedFormat string) {
-		responseFormat = finalizedFormat
+		if trimmed := strings.TrimSpace(finalizedFormat); trimmed != "" {
+			responseFormat = trimmed
+		} else {
+			responseFormat = initialResponseFormat
+		}
 	})
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 

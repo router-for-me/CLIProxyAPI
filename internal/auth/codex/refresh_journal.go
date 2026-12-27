@@ -421,8 +421,11 @@ func cloneIsolatedRefreshTransport(base http.RoundTripper, activeConn *atomic.Po
 		return nil, false
 	}
 	cloned := baseTransport.Clone()
-	// Refresh requests must not reuse stale idle connections from the shared pool.
-	cloned.DisableKeepAlives = true
+	// Refresh requests must not reuse stale idle connections from the shared pool
+	// or retain idle sockets after completion, while keeping DisableKeepAlives false
+	// so HTTP/1.1 requests omit "Connection: close".
+	cloned.MaxIdleConnsPerHost = -1
+	cloned.DisableKeepAlives = false
 
 	// Preserve custom TLS dialers and HTTP/2-only configs verbatim: wrapping a custom
 	// *tls.Conn breaks net/http's ALPN type assertion and counts plaintext rather than
@@ -497,6 +500,20 @@ func isTypedPreConnectRefreshError(err error) bool {
 	return errors.As(err, &opErr) && opErr != nil && opErr.Op == "dial"
 }
 
+type refreshCloseIdleBody struct {
+	io.ReadCloser
+	once      sync.Once
+	closeIdle func()
+}
+
+func (b *refreshCloseIdleBody) Close() error {
+	errClose := b.ReadCloser.Close()
+	if b.closeIdle != nil {
+		b.once.Do(b.closeIdle)
+	}
+	return errClose
+}
+
 // doRefreshRequest forbids 307/308 redirects from silently replaying a POST body
 // and classifies errors that occurred strictly before any request bytes left the
 // process.
@@ -539,10 +556,17 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 	if o != nil && o.httpClient != nil {
 		client = *o.httpClient
 	}
-	if isolated, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
+	var isolated *http.Transport
+	if cloned, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
+		isolated = cloned
 		client.Transport = isolated
-		defer isolated.CloseIdleConnections()
 	}
+	closeIsolated := true
+	defer func() {
+		if closeIsolated && isolated != nil {
+			isolated.CloseIdleConnections()
+		}
+	}()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -555,6 +579,13 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 			}
 		}
 		return nil, &RefreshOutcomeUnknownError{Stage: "transport", Cause: errDo}
+	}
+	if isolated != nil && resp != nil && resp.Body != nil {
+		closeIsolated = false
+		resp.Body = &refreshCloseIdleBody{
+			ReadCloser: resp.Body,
+			closeIdle:  isolated.CloseIdleConnections,
+		}
 	}
 	return resp, nil
 }

@@ -74,12 +74,50 @@ func (h *hookChain) OnAuthUpdated(ctx context.Context, auth *Auth) {
 	}
 }
 
+type streamResultSnapshotKey struct{}
+
+// A reduced stream has no result policy or affinity selector. Only hooks
+// present at handoff that explicitly waived the original body may observe it.
+type streamResultSnapshot struct{ observers []*hookSubscription }
+
+func (h *hookChain) snapshotWithoutOriginal() *streamResultSnapshot {
+	needsBody := func(hook Hook) bool {
+		switch hook := hook.(type) {
+		case NoopHook, *NoopHook:
+			return false
+		case interface{ NeedsOriginalRequestOnResult() bool }:
+			return hook.NeedsOriginalRequestOnResult()
+		default:
+			return true
+		}
+	}
+	if needsBody(h.primary) {
+		return nil
+	}
+	snapshot := &streamResultSnapshot{}
+	if observers := h.observers.Load(); observers != nil {
+		for _, observer := range *observers {
+			if needsBody(observer.hook) {
+				return nil
+			}
+		}
+		snapshot.observers = *observers
+	}
+	return snapshot
+}
+
 func (h *hookChain) OnResult(ctx context.Context, result Result) {
+	h.onResult(ctx, result, nil)
+}
+
+func (h *hookChain) onResult(ctx context.Context, result Result, snapshot *streamResultSnapshot) {
 	observers := h.observers.Load()
 	h.primary.OnResult(ctx, result)
 	if observers != nil {
 		for _, observer := range *observers {
-			observer.hook.OnResult(ctx, result)
+			if snapshot == nil || slices.Contains(snapshot.observers, observer) {
+				observer.hook.OnResult(ctx, result)
+			}
 		}
 	}
 }

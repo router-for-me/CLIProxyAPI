@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -1314,6 +1315,122 @@ func TestQuotaBucketZeroRemainingFractionPreserved(t *testing.T) {
 	}
 }
 
+func TestHostModelCatalogTypes(t *testing.T) {
+	emptyReqData, errMarshalEmpty := json.Marshal(HostModelCatalogRequest{})
+	if errMarshalEmpty != nil {
+		t.Fatalf("marshal empty request: %v", errMarshalEmpty)
+	}
+	if string(emptyReqData) != "{}" {
+		t.Fatalf("marshaled empty request = %s, want {}", string(emptyReqData))
+	}
+
+	req := HostModelCatalogRequest{Model: "claude-sonnet-5-5", Provider: "claude"}
+	reqData, errMarshalReq := json.Marshal(req)
+	if errMarshalReq != nil {
+		t.Fatalf("marshal request: %v", errMarshalReq)
+	}
+	for _, field := range []string{`"model":`, `"provider":`} {
+		if !strings.Contains(string(reqData), field) {
+			t.Fatalf("HostModelCatalogRequest JSON missing %s: %s", field, string(reqData))
+		}
+	}
+	var decodedReq HostModelCatalogRequest
+	if errUnmarshalReq := json.Unmarshal(reqData, &decodedReq); errUnmarshalReq != nil {
+		t.Fatalf("unmarshal request: %v", errUnmarshalReq)
+	}
+	if decodedReq != req {
+		t.Fatalf("decoded request = %#v, want %#v", decodedReq, req)
+	}
+
+	resp := HostModelCatalogResponse{
+		Models: []HostModelCatalogEntry{
+			{
+				ID:                         "claude-sonnet-5-5",
+				Object:                     "model",
+				Created:                    1735689600,
+				OwnedBy:                    "anthropic",
+				Type:                       "claude",
+				DisplayName:                "Claude Sonnet 5.5",
+				Name:                       "models/claude-sonnet-5-5",
+				Version:                    "2026-01",
+				Description:                "Balanced Claude model",
+				InputTokenLimit:            200000,
+				OutputTokenLimit:           64000,
+				SupportedGenerationMethods: []string{"messages"},
+				ContextLength:              200000,
+				MaxContextLength:           250000,
+				MaxCompletionTokens:        64000,
+				SupportedParameters:        []string{"temperature"},
+				SupportedInputModalities:   []string{"TEXT", "IMAGE"},
+				SupportedOutputModalities:  []string{"TEXT"},
+				SupportsWebSearch:          true,
+				SupportsDecisions:          true,
+				Thinking: &HostModelCatalogThinking{
+					Min:            1024,
+					Max:            32768,
+					ZeroAllowed:    true,
+					DynamicAllowed: true,
+					DisableType:    "between_tools",
+					Levels:         []string{"low", "high"},
+					Modes:          []string{"ultra", "persistent"},
+				},
+				UserDefined: true,
+				Providers:   []string{"claude"},
+			},
+		},
+	}
+	respData, errMarshalResp := json.Marshal(resp)
+	if errMarshalResp != nil {
+		t.Fatalf("marshal response: %v", errMarshalResp)
+	}
+	for _, field := range []string{
+		`"models":`,
+		`"id":`,
+		`"object":`,
+		`"owned_by":`,
+		`"display_name":`,
+		`"context_length":`,
+		`"max_context_length":`,
+		`"max_completion_tokens":`,
+		`"supports_web_search":`,
+		`"supports_decisions":`,
+		`"user_defined":`,
+		`"providers":`,
+		`"zero_allowed":`,
+		`"dynamic_allowed":`,
+		`"disable_type":`,
+		`"modes":`,
+	} {
+		if !strings.Contains(string(respData), field) {
+			t.Fatalf("HostModelCatalogResponse JSON missing %s: %s", field, string(respData))
+		}
+	}
+	var decodedResp HostModelCatalogResponse
+	if errUnmarshalResp := json.Unmarshal(respData, &decodedResp); errUnmarshalResp != nil {
+		t.Fatalf("unmarshal response: %v", errUnmarshalResp)
+	}
+	if len(decodedResp.Models) != 1 ||
+		decodedResp.Models[0].ID != "claude-sonnet-5-5" ||
+		decodedResp.Models[0].DisplayName != "Claude Sonnet 5.5" ||
+		decodedResp.Models[0].Thinking == nil ||
+		decodedResp.Models[0].Thinking.DisableType != "between_tools" ||
+		len(decodedResp.Models[0].Thinking.Modes) != 2 ||
+		decodedResp.Models[0].Thinking.Modes[0] != "ultra" ||
+		decodedResp.Models[0].Thinking.Modes[1] != "persistent" ||
+		len(decodedResp.Models[0].Providers) != 1 ||
+		decodedResp.Models[0].Providers[0] != "claude" {
+		t.Fatalf("decoded response = %#v, want %#v", decodedResp, resp)
+	}
+
+	emptyRespData, errMarshalEmptyResp := json.Marshal(HostModelCatalogResponse{Models: []HostModelCatalogEntry{}})
+	if errMarshalEmptyResp != nil {
+		t.Fatalf("marshal empty response: %v", errMarshalEmptyResp)
+	}
+	if string(emptyRespData) != `{"models":[]}` {
+		t.Fatalf(`empty response JSON = %s, want {"models":[]}`, string(emptyRespData))
+	}
+}
+
 func TestHostAuthModelsTypes(t *testing.T) {
 	emptyReqData, errMarshalEmpty := json.Marshal(HostAuthModelsRequest{})
 	if errMarshalEmpty != nil {
@@ -1558,5 +1675,107 @@ func TestUsageMeasurementJSONRoundTripAndExplicitZero(t *testing.T) {
 	}
 	if len(decodedChunk.UsageMeasurements) != 1 || decodedChunk.UsageMeasurements[0].Value == nil || *decodedChunk.UsageMeasurements[0].Value != 0.01 {
 		t.Fatalf("decodedChunk.UsageMeasurements = %+v, want workbuddy.credits=0.01", decodedChunk.UsageMeasurements)
+	}
+}
+
+func TestSessionBindingRestoreTypesJSONRoundTrip(t *testing.T) {
+	startedAt := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	now := startedAt.Add(5 * time.Minute)
+	lastActive := startedAt.Add(-3 * time.Minute)
+	expiresAt := lastActive.Add(time.Hour)
+
+	lookupReq := SessionBindingRestoreLookupRequest{
+		BindingKey:       "sbr1:abc123",
+		SessionKey:       "sbs1:def456",
+		AliasSessionKeys: []string{"sbs1:alias1"},
+		Provider:         "claude",
+		Model:            "claude-sonnet-4-5",
+		AffinityTTL:      time.Hour,
+		HostStartedAt:    startedAt,
+		Now:              now,
+		Candidates: []SchedulerAuthCandidate{
+			{ID: "auth-a", Provider: "claude", Priority: 1},
+			{ID: "auth-b", Provider: "claude", Priority: 2},
+		},
+	}
+	rawReq, errMarshalReq := json.Marshal(lookupReq)
+	if errMarshalReq != nil {
+		t.Fatalf("Marshal(lookupReq) error = %v", errMarshalReq)
+	}
+	var gotReq SessionBindingRestoreLookupRequest
+	if errUnmarshalReq := json.Unmarshal(rawReq, &gotReq); errUnmarshalReq != nil {
+		t.Fatalf("Unmarshal(lookupReq) error = %v", errUnmarshalReq)
+	}
+	if gotReq.BindingKey != lookupReq.BindingKey || gotReq.SessionKey != lookupReq.SessionKey ||
+		gotReq.Provider != lookupReq.Provider || gotReq.AffinityTTL != lookupReq.AffinityTTL ||
+		!gotReq.HostStartedAt.Equal(startedAt) || !gotReq.Now.Equal(now) || len(gotReq.Candidates) != 2 {
+		t.Fatalf("decoded lookupReq = %+v, want %+v", gotReq, lookupReq)
+	}
+
+	lookupResp := SessionBindingRestoreLookupResponse{
+		Handled:      true,
+		AuthID:       "auth-b",
+		LastActiveAt: lastActive,
+		ExpiresAt:    expiresAt,
+		CrossAccount: true,
+	}
+	rawResp, errMarshalResp := json.Marshal(lookupResp)
+	if errMarshalResp != nil {
+		t.Fatalf("Marshal(lookupResp) error = %v", errMarshalResp)
+	}
+	var gotResp SessionBindingRestoreLookupResponse
+	if errUnmarshalResp := json.Unmarshal(rawResp, &gotResp); errUnmarshalResp != nil {
+		t.Fatalf("Unmarshal(lookupResp) error = %v", errUnmarshalResp)
+	}
+	if !gotResp.Handled || gotResp.AuthID != "auth-b" || !gotResp.LastActiveAt.Equal(lastActive) || !gotResp.ExpiresAt.Equal(expiresAt) || !gotResp.CrossAccount {
+		t.Fatalf("decoded lookupResp = %+v, want %+v", gotResp, lookupResp)
+	}
+
+	evt := SessionBindingRestoreEvent{
+		Kind:             SessionBindingRestoreEventRestored,
+		BindingKey:       "sbr1:abc123",
+		SessionKey:       "sbs1:def456",
+		AliasSessionKeys: []string{"sbs1:alias1"},
+		Provider:         "claude",
+		Model:            "claude-sonnet-4-5",
+		AuthID:           "auth-b",
+		AffinityTTL:      time.Hour,
+		ObservedAt:       now,
+		ExpiresAt:        now.Add(time.Hour),
+		HostStartedAt:    startedAt,
+		CrossAccount:     true,
+		Committed:        true,
+		Sequence:         7,
+	}
+	rawEvt, errMarshalEvt := json.Marshal(evt)
+	if errMarshalEvt != nil {
+		t.Fatalf("Marshal(evt) error = %v", errMarshalEvt)
+	}
+	var gotEvt SessionBindingRestoreEvent
+	if errUnmarshalEvt := json.Unmarshal(rawEvt, &gotEvt); errUnmarshalEvt != nil {
+		t.Fatalf("Unmarshal(evt) error = %v", errUnmarshalEvt)
+	}
+	if gotEvt.Kind != SessionBindingRestoreEventRestored || gotEvt.Sequence != 7 || !gotEvt.Committed || !gotEvt.CrossAccount || gotEvt.Model != "claude-sonnet-4-5" || len(gotEvt.AliasSessionKeys) != 1 {
+		t.Fatalf("decoded evt = %+v, want %+v", gotEvt, evt)
+	}
+
+	rel := SessionBindingRestoreReleaseEvent{
+		SessionKeys:   []string{"sbs1:def456"},
+		BindingKeys:   []string{"sbr1:abc123"},
+		AuthID:        "auth-b",
+		ExcludeModels: []string{"claude-opus-4-1"},
+		ReleasedAt:    now,
+		Sequence:      8,
+	}
+	rawRel, errMarshalRel := json.Marshal(rel)
+	if errMarshalRel != nil {
+		t.Fatalf("Marshal(rel) error = %v", errMarshalRel)
+	}
+	var gotRel SessionBindingRestoreReleaseEvent
+	if errUnmarshalRel := json.Unmarshal(rawRel, &gotRel); errUnmarshalRel != nil {
+		t.Fatalf("Unmarshal(rel) error = %v", errUnmarshalRel)
+	}
+	if len(gotRel.SessionKeys) != 1 || gotRel.SessionKeys[0] != "sbs1:def456" || len(gotRel.BindingKeys) != 1 || gotRel.BindingKeys[0] != "sbr1:abc123" || len(gotRel.ExcludeModels) != 1 || gotRel.ExcludeModels[0] != "claude-opus-4-1" || gotRel.AuthID != "auth-b" || gotRel.Sequence != 8 {
+		t.Fatalf("decoded rel = %+v, want %+v", gotRel, rel)
 	}
 }

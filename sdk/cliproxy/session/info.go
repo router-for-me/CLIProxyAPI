@@ -211,7 +211,7 @@ func IsAntigravityPromptCacheKeepalivePayload(raw []byte) bool {
 //  1. X-Claude-Code-Session-Id
 //  2. Claude Code metadata.user_id session
 //  3. Session-Id / Session_id (Codex and compatible clients)
-//  4. X-Http-Session-Id (Antigravity CLI)
+//  4. X-Http-Session-Id / official Antigravity CLI systemInstruction triplet (Antigravity CLI)
 //  5. X-Session-ID / X-Session-Affinity / X-Slot-Session-Id
 //  6. X-Conversation-Id / X-Thread-Id / X-Client-Request-Id
 //  7. Gemini cachedContent
@@ -690,10 +690,25 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		return finalizeSessionInfo(info)
 	}
 
-	// 4. Antigravity CLI (agy) Headers
+	// 4. Antigravity CLI (agy) Headers & systemInstruction triplet (outranks generic headers
+	// when no native labels.cascade_id is present, matching Claude Code body extraction).
 	if sid := sessionHeaderValue(headers, "X-Http-Session-Id"); sid != "" {
 		parentSID := firstSessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-ID")
 		return applyHeaderSessionInfo(info, "agy", "agy:", sid, parentSID, parentCandidate, "main", headers, root, reqRoot, hasNestedReq)
+	}
+	if cascadeID == "" && root.Exists() && !hasBodySessionID(root, reqRoot, hasNestedReq) {
+		if sid := antigravitySystemInstructionSessionIDFromObjects(root, reqRoot, hasNestedReq); sid != "" {
+			parentSID := firstSessionHeaderValue(headers, "X-Parent-Session-ID", "X-Parent-ID")
+			res, okRes := applyHeaderSessionInfo(info, "agy", "agy:", sid, parentSID, parentCandidate, "main", headers, root, reqRoot, hasNestedReq)
+			if okRes && parentSID == "" && res.ParentSessionID != "" && res.IsSubagent &&
+				extractSubagentID(headers, root, reqRoot, hasNestedReq) == "" &&
+				isBodyForkCandidate(root, reqRoot, hasNestedReq) {
+				res.IsFork = true
+				res.IsSubagent = false
+				res.AgentName = "main"
+			}
+			return res, okRes
+		}
 	}
 
 	// 5. OpenCode / Pi Slot / Task / Generic Headers
@@ -913,7 +928,7 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 		}
 
 		// Legacy conversation string paths
-		for _, convPath := range []string{"conversation_id", "conversationId", "chat_id", "chatId", "metadata.conversation_id", "extra_body.conversation_id"} {
+		for _, convPath := range []string{"labels.conversation_id", "conversation_id", "conversationId", "chat_id", "chatId", "metadata.conversation_id", "extra_body.conversation_id"} {
 			cid := normalizedSessionCandidate(root.Get(convPath).String())
 			if cid == "" && hasNestedReq {
 				cid = normalizedSessionCandidate(reqRoot.Get(convPath).String())
@@ -971,6 +986,24 @@ func extractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 
 	return SessionInfo{}, false
+}
+
+func hasBodySessionID(root, reqRoot sessionObject, hasNestedReq bool) bool {
+	for _, path := range []string{
+		"session_id", "sessionId", "sessionID",
+		"child_session_id", "childSessionId",
+		"metadata.session_id", "metadata.sessionId", "metadata.sessionID",
+		"metadata.child_session_id",
+		"extra_body.session_id", "extra_body.sessionId", "extra_body.sessionID",
+	} {
+		if normalizedSessionCandidate(root.Get(path).String()) != "" {
+			return true
+		}
+		if hasNestedReq && normalizedSessionCandidate(reqRoot.Get(path).String()) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isBodyForkCandidate(root, reqRoot sessionObject, hasNestedReq bool) bool {

@@ -14,6 +14,7 @@ type errorEvent struct {
 	Model      string               `json:"model,omitempty"`
 	AuthID     string               `json:"auth_id,omitempty"`
 	AuthIndex  string               `json:"auth_index"`
+	AccountID  string               `json:"account_id,omitempty"`
 	StatusCode int                  `json:"status_code"`
 	Body       string               `json:"body"`
 	Code       string               `json:"code,omitempty"`
@@ -69,6 +70,7 @@ func buildErrorEventPayload(result Result, authSnapshot *Auth) ([]byte, bool) {
 		Model:      strings.TrimSpace(result.Model),
 		AuthID:     strings.TrimSpace(result.AuthID),
 		AuthIndex:  strings.TrimSpace(authSnapshot.Index),
+		AccountID:  errorEventAccountID(result, authSnapshot),
 		StatusCode: errorEventStatusCode(result.Error),
 		Body:       errorEventBody(result.Error),
 		AuthStatus: buildErrorEventAuthStatus(result.Model, authSnapshot),
@@ -82,6 +84,24 @@ func buildErrorEventPayload(result Result, authSnapshot *Auth) ([]byte, bool) {
 		return nil, false
 	}
 	return payload, true
+}
+
+func errorEventAccountID(result Result, authSnapshot *Auth) string {
+	if result.accountIDCaptured {
+		return strings.TrimSpace(result.AccountID)
+	}
+	if trimmed := strings.TrimSpace(result.AccountID); trimmed != "" {
+		return trimmed
+	}
+	return authSnapshot.ConfiguredAccountID()
+}
+
+func (r *Result) captureConfiguredAccountID(auth *Auth) {
+	if r == nil || auth == nil {
+		return
+	}
+	r.AccountID = auth.ConfiguredAccountID()
+	r.accountIDCaptured = true
 }
 
 func buildErrorEventAuthStatus(model string, authSnapshot *Auth) errorEventAuthStatus {

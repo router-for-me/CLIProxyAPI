@@ -38,7 +38,7 @@ func TestAntigravityEnterpriseLoginCredentialRoutesToBusinessAICode(t *testing.T
 				Body:       io.NopCloser(strings.NewReader(body)),
 			}, nil
 		})}
-		project, errProject := antigravity.NewAntigravityAuth(nil, verifyClient).FetchEnterpriseLoginProject(t.Context(), "rt-"+id, "acme-gemini-prod")
+		project, errProject := antigravity.NewAntigravityAuth(nil, verifyClient).FetchEnterpriseLoginProject(t.Context(), "rt-"+id, "", "acme-gemini-prod")
 		if errProject != nil {
 			t.Fatalf("FetchEnterpriseLoginProject error: %v", errProject)
 		}

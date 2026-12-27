@@ -321,15 +321,23 @@ func (s *oauthSessionStore) SetTarget(state string, target oauthRecoveryTarget) 
 }
 
 func (s *oauthSessionStore) MarkAdopted(state string, adoptedVersion, adoptedEpoch uint64) {
+	s.MarkAdoptedWithAuthID(state, "", adoptedVersion, adoptedEpoch)
+}
+
+func (s *oauthSessionStore) MarkAdoptedWithAuthID(state, authID string, adoptedVersion, adoptedEpoch uint64) {
 	state = strings.TrimSpace(state)
 	if state == "" {
 		return
 	}
+	authID = strings.TrimSpace(authID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.sessions[state]
 	if !ok || !session.Completed {
 		return
+	}
+	if authID != "" {
+		session.AuthID = authID
 	}
 	session.Adopted = true
 	session.AdoptedVersion = adoptedVersion

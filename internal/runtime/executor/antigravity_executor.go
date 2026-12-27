@@ -657,10 +657,14 @@ func scrubAntigravityThoughtSignaturesDoc(ctx context.Context, doc *ojson.Doc, a
 }
 
 func sanitizeAntigravityGeminiRequestSignaturesDoc(modelName string, doc *ojson.Doc) {
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(context.Background(), modelName, doc)
+}
+
+func sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx context.Context, modelName string, doc *ojson.Doc) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return
 	}
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "request.contents")
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "request.contents")
 	normalizeAntigravityGeminiFunctionResponseRolesDoc(doc)
 }
 
@@ -1225,6 +1229,12 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 
 	if httpReq.URL != nil {
+		if auth != nil &&
+			strings.EqualFold(httpReq.URL.Scheme, "https") &&
+			antigravity.IsCloudCodeV1InternalHost(httpReq.URL.Hostname()) &&
+			strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
+			antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+		}
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {
 			httpReq.Host = host
 		}

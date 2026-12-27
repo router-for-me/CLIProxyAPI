@@ -2174,12 +2174,13 @@ func newAntigravityAICodeProbeTokenClient(proxyURL string) (*http.Client, func()
 }
 
 func acquireAntigravityAICodeAccessToken(ctx context.Context, credKey, refreshToken, proxyURL string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
-	return acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, antigravity.AICodeScope, userAgents...)
+	return acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, nil, antigravity.AICodeScope, userAgents...)
 }
 
 // acquireAntigravityAICodeAccessTokenForScope mints the downscoped token an
-// AICode route accepts (see antigravity.AICodeTokenScope).
-func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, refreshToken, proxyURL, tokenScope string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
+// AICode route accepts (see antigravity.AICodeTokenScope), using the OAuth
+// client credentials matching metadata.
+func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, refreshToken, proxyURL string, metadata map[string]any, tokenScope string, userAgents ...string) (string, sdkauth.AntigravityProbeStatus, error) {
 	now := antigravityNowFunc()
 	if isAntigravityAICodeScopeCooldown(credKey, now) {
 		return "", sdkauth.AntigravityProbeStatusScopeInsufficient, fmt.Errorf("aicode scope cooldown active")
@@ -2226,7 +2227,7 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 		if len(userAgents) > 0 {
 			ua = userAgents[0]
 		}
-		httpReq, errReq := sdkauth.NewAntigravityAICodeGrantRequestForScope(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, ua, tokenScope)
+		httpReq, errReq := sdkauth.NewAntigravityAICodeGrantRequestForScope(tokenCtx, antigravityAICodeTokenEndpoint, refreshToken, ua, metadata, tokenScope)
 		if errReq != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("create aicode token request: %w", errReq)
 		}
@@ -2358,7 +2359,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
 	// Business AICode rejects the AICode-only token the consumer hosts require.
 	tokenScope := antigravity.AICodeTokenScope(helps.IsAntigravityBusinessAICodeHost(baseURL))
-	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
+	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, auth.Metadata, tokenScope, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2424,7 +2425,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		retried401 = true
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
-		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, tokenScope, tokenUA)
+		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, auth.Metadata, tokenScope, tokenUA)
 		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
 			switch freshStatus {
 			case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2636,6 +2637,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 		v1internalHints, v1internalStatus = sdkauth.FetchAntigravityAvailableModels(ctx, sdkauth.AntigravityModelProbeRequest{
 			HTTPClient: s.antigravitySharedProbeClient(ctx, cfg, auth),
 			BaseURLs:   v1internalURLs, ProxyURL: proxyURL, AccessToken: accessToken, ProjectID: project, UserAgent: userAgent,
+			AccountTrack: antigravity.AccountTrackForMetadata(auth.Metadata),
 		})
 	}
 	explicit := aicodeMode == internalconfig.AntigravityAICodeEndpointModeV1Alpha

@@ -13,15 +13,24 @@ import (
 func ResolveModelInfo(name, modelType string, support *registry.ThinkingSupport) *registry.ModelInfo {
 	trimmedName := strings.TrimSpace(name)
 	baseName := strings.TrimSpace(thinking.ParseSuffix(trimmedName).ModelName)
+	modelType = strings.TrimSpace(modelType)
 	info := registry.LookupStaticModelInfo(baseName)
+	// Claude API keys may qualify a native model with the Anthropic namespace.
+	// Prefer an exact catalog entry and keep the configured upstream ID below.
+	if info == nil && strings.EqualFold(modelType, "claude") {
+		if nativeID, ok := strings.CutPrefix(strings.ToLower(baseName), "anthropic/"); ok && strings.HasPrefix(nativeID, "claude-") {
+			info = registry.LookupStaticModelInfoByChannel(nativeID, "claude")
+		}
+	}
 	if info == nil {
 		info = &registry.ModelInfo{}
 	}
 	info.ID = trimmedName
-	info.Type = strings.TrimSpace(modelType)
+	info.Type = modelType
 	// An endpoint belongs to its provider even when several providers use the same model ID.
 	route := registry.LookupStaticModelInfoByChannel(baseName, info.Type)
 	info.SupportsDecisions = route != nil && route.SupportsDecisions
+	info.SupportConfigurationUpdate = route != nil && route.SupportConfigurationUpdate
 	if support != nil {
 		normalized := NormalizeThinkingSupport(support)
 		// Configured levels replace the catalog entry, but the way a known model

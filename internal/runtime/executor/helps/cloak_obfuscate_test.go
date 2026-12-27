@@ -82,7 +82,7 @@ func TestObfuscateSensitiveWordsDocReplacementsOnlyAndBillingHeaderSkip(t *testi
 
 	doc := ojson.NewDocString(`{
 		"system": [
-			{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli;"},
+			{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli;"},
 			{"type": "text", "text": "Keep anthropic rules and drop secret"}
 		],
 		"messages": [
@@ -92,7 +92,7 @@ func TestObfuscateSensitiveWordsDocReplacementsOnlyAndBillingHeaderSkip(t *testi
 	if !ObfuscateSensitiveWordsDoc(doc, matcher) {
 		t.Fatal("expected ObfuscateSensitiveWordsDoc to modify document")
 	}
-	if gotBilling := doc.Get("system.0.text").String(); gotBilling != "x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli;" {
+	if gotBilling := doc.Get("system.0.text").String(); gotBilling != "x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli;" {
 		t.Fatalf("billing header = %q, want untouched", gotBilling)
 	}
 	if gotSys := doc.Get("system.1.text").String(); gotSys != "Keep provider rules and drop " {

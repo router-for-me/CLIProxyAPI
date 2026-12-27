@@ -306,7 +306,7 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 	t.Run("licensed project", func(t *testing.T) {
 		var seen []string
 		client := newClient(t, `{"licenses":[{"userTier":"enterprise-tier","projectId":"acme-gemini-prod","location":"europe"}]}`, &seen)
-		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", false, selection)
 		if errLogin != nil {
 			t.Fatalf("completeAntigravityLogin error: %v", errLogin)
 		}
@@ -336,7 +336,7 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 	t.Run("no licence saves nothing", func(t *testing.T) {
 		var seen []string
 		client := newClient(t, `{"licenses":[]}`, &seen)
-		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+		record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, client), "auth-code", "http://localhost:51121/oauth-callback", "verifier", false, selection)
 		if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
 			t.Fatalf("completeAntigravityLogin = (%v, %v), want a licence verification error", record, errLogin)
 		}
@@ -351,7 +351,7 @@ func TestCompleteAntigravityLoginEnterpriseVerifiesLicence(t *testing.T) {
 			`{"licenses":[{"userTier":true,"projectId":"acme-gemini-prod"}]}`,
 		} {
 			var seen []string
-			record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, newClient(t, body, &seen)), "auth-code", "http://localhost:51121/oauth-callback", "verifier", selection)
+			record, errLogin := completeAntigravityLogin(t.Context(), antigravity.NewAntigravityAuth(nil, newClient(t, body, &seen)), "auth-code", "http://localhost:51121/oauth-callback", "verifier", false, selection)
 			if errLogin == nil || record != nil || !strings.Contains(errLogin.Error(), "enterprise licence verification failed for project acme-gemini-prod") {
 				t.Fatalf("completeAntigravityLogin(%s) = (%v, %v), want a licence verification error and no record", body, record, errLogin)
 			}

@@ -129,16 +129,13 @@ func ConvertInteractionsResponseToClaudeNonStream(_ context.Context, modelName s
 	if len(contentBlocks) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "content", contentBlocks)
 	}
-	if sawToolCall {
-		_ = outDoc.Set("stop_reason", "tool_use")
-	}
-	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
-	finishReason := firstNonEmpty(interaction.Get("finish_reason").String(), root.Get("finish_reason").String())
-	if status == "incomplete" || finishReason == "length" || finishReason == "max_tokens" {
-		_ = outDoc.Set("stop_reason", "max_tokens")
-	}
+	_ = outDoc.Set("stop_reason", resolveInteractionsClaudeStopReason(root, interaction, sawToolCall))
 	setClaudeUsageFromInteractionsDoc(outDoc, "usage", translatorcommon.InteractionsUsage(root))
 	return outDoc.Bytes()
+}
+
+func ClaudeTokenCount(_ context.Context, count int64) []byte {
+	return translatorcommon.ClaudeInputTokensJSON(count)
 }
 
 func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *interactionsToClaudeStreamState) [][]byte {
@@ -166,8 +163,16 @@ func convertInteractionsEventToClaude(modelName string, rawJSON []byte, st *inte
 	case "step.stop":
 		return interactionsStepStopToClaude(root, st)
 	case "interaction.completed", "finish":
-		return appendClaudeMessageDelta(nil, root, st)
-	case "response.failed", "interaction.failed":
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			root.Get("interaction.status").String(),
+			root.Get("status").String(),
+		)))
+		if status == "failed" || status == "cancelled" {
+			return appendClaudeError(nil, root, st)
+		}
+		out := appendClaudeMessageDelta(nil, root, st)
+		return appendClaudeMessageStop(out, st)
+	case "error", "response.failed", "interaction.failed":
 		return appendClaudeError(nil, root, st)
 	case "done":
 		return appendClaudeMessageStop(nil, st)
@@ -506,19 +511,36 @@ func appendClaudeMessageDelta(out [][]byte, root ojson.Result, st *interactionsT
 	out = appendClaudeCompletedSteps(out, root, st)
 	out = appendClaudeContentBlockStop(out, st)
 	payloadDoc := ojson.NewDocString(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
-	if st.SawToolCall {
-		_ = payloadDoc.Set("delta.stop_reason", "tool_use")
-	}
 	interaction := root.Get("interaction")
-	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
-	finishReason := firstNonEmpty(interaction.Get("finish_reason").String(), root.Get("finish_reason").String())
-	if status == "incomplete" || finishReason == "length" || finishReason == "max_tokens" {
-		_ = payloadDoc.Set("delta.stop_reason", "max_tokens")
-	}
+	_ = payloadDoc.Set("delta.stop_reason", resolveInteractionsClaudeStopReason(root, interaction, st.SawToolCall))
 	setClaudeUsageFromInteractionsDoc(payloadDoc, "usage", translatorcommon.InteractionsUsage(root))
 	out = append(out, translatorcommon.AppendSSEEventBytes(nil, "message_delta", payloadDoc.Bytes(), 3))
 	st.Completed = true
 	return out
+}
+
+func resolveInteractionsClaudeStopReason(root, interaction ojson.Result, sawToolCall bool) string {
+	finishReason := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		interaction.Get("finish_reason").String(),
+		root.Get("finish_reason").String(),
+	)))
+	switch finishReason {
+	case "content_filter", "safety", "recitation", "prohibited_content", "spii", "blocklist", "image_safety", "image_prohibited_content", "malformed_response", "refusal":
+		return "refusal"
+	case "length", "max_tokens", "max_output_tokens":
+		return "max_tokens"
+	}
+	status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		interaction.Get("status").String(),
+		root.Get("status").String(),
+	)))
+	if status == "incomplete" {
+		return "max_tokens"
+	}
+	if sawToolCall {
+		return "tool_use"
+	}
+	return "end_turn"
 }
 
 func appendClaudeMessageStop(out [][]byte, st *interactionsToClaudeStreamState) [][]byte {
@@ -543,47 +565,68 @@ func appendClaudeError(out [][]byte, root ojson.Result, st *interactionsToClaude
 	if !errNode.Exists() {
 		errNode = root.Get("interaction.error")
 	}
-	msg := errNode.Get("message").String()
+	if !errNode.Exists() {
+		errNode = root.Get("interaction.errors.0")
+	}
+	if !errNode.Exists() {
+		errNode = root.Get("errors.0")
+	}
+	msg := strings.TrimSpace(errNode.Get("message").String())
 	if msg == "" {
-		msg = "upstream error occurred"
+		status := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			root.Get("interaction.status").String(),
+			root.Get("status").String(),
+		)))
+		switch status {
+		case "cancelled":
+			msg = "interaction cancelled"
+		case "failed":
+			msg = "interaction failed"
+		default:
+			msg = "upstream error occurred"
+		}
 	}
-	errType := errNode.Get("type").String()
-	if errType == "" {
-		errType = "api_error"
-	}
+	errType := resolveInteractionsClaudeErrorType(errNode)
 	payloadDoc := ojson.NewDocString(`{"type":"error","error":{"type":"","message":""}}`)
 	_ = payloadDoc.Set("error.type", errType)
 	_ = payloadDoc.Set("error.message", msg)
+	st.Done = true
 	return append(out, translatorcommon.AppendSSEEventBytes(nil, "error", payloadDoc.Bytes(), 3))
+}
+
+func resolveInteractionsClaudeErrorType(errNode ojson.Result) string {
+	if errType := strings.TrimSpace(errNode.Get("type").String()); errType != "" {
+		return errType
+	}
+	switch strings.ToLower(strings.TrimSpace(errNode.Get("code").String())) {
+	case "invalid_request", "invalid_request_error", "invalid_argument", "failed_precondition", "out_of_range", "3", "9", "11", "400":
+		return "invalid_request_error"
+	case "unauthenticated", "authentication_error", "16", "401":
+		return "authentication_error"
+	case "billing_error", "402":
+		return "billing_error"
+	case "permission_denied", "permission_error", "7", "403":
+		return "permission_error"
+	case "not_found", "not_found_error", "5", "404":
+		return "not_found_error"
+	case "conflict", "conflict_error", "aborted", "already_exists", "6", "10", "409":
+		return "conflict_error"
+	case "rate_limit_exceeded", "rate_limit_error", "resource_exhausted", "too_many_requests", "8", "429":
+		return "rate_limit_error"
+	case "deadline_exceeded", "timeout", "timeout_error", "4", "408", "504":
+		return "timeout_error"
+	case "unavailable", "overloaded", "overloaded_error", "14", "503", "529":
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
 }
 
 func setClaudeUsageFromInteractionsDoc(doc *ojson.Doc, path string, usage ojson.Result) {
 	if !usage.Exists() {
 		return
 	}
-	outputTokens, hasOutput := firstUsageInt(usage, "output_tokens", "total_output_tokens")
-	if thoughtTokens, hasThought := firstUsageInt(usage, "reasoning_tokens", "total_thought_tokens"); hasThought && thoughtTokens > 0 {
-		addThought := !hasOutput
-		if hasOutput {
-			if totalTokens, hasTotal := firstUsageInt(usage, "total_tokens"); hasTotal && totalTokens > 0 {
-				// Separate reasoning leaves a gap between (input + output) and total_tokens;
-				// inclusive output already satisfies input + output == total_tokens.
-				rawInput, hasRawInput := firstUsageInt(usage, "total_input_tokens", "input_tokens", "prompt_tokens")
-				inNode := usage.Get("input_tokens")
-				inclusive := (hasRawInput && rawInput+outputTokens == totalTokens) ||
-					(inNode.Exists() && inNode.Int()+outputTokens == totalTokens)
-				addThought = !inclusive
-			} else {
-				// Without total_tokens, native Interactions total_output_tokens excludes
-				// total_thought_tokens, whereas OpenAI/Claude-style output_tokens already includes reasoning_tokens.
-				addThought = !usage.Get("output_tokens").Exists()
-			}
-		}
-		if addThought {
-			outputTokens += thoughtTokens
-			hasOutput = true
-		}
-	}
+	outputTokens, hasOutput := translatorcommon.InteractionsOutputTokens(usage)
 	cachedTokens, hasCached := firstUsageInt(usage, "cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "total_cached_tokens")
 	cacheWriteTokens, hasCacheWrite := firstUsageInt(usage, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens")
 

@@ -1,6 +1,7 @@
 package modelconfig
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -22,6 +23,30 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 	}
 }
 
+func TestResolveModelInfoAnthropicQualifiedClaude(t *testing.T) {
+	// Use a known dated variant as well as models that may not be in the catalog yet.
+	for _, id := range []string{"claude-sonnet-5-5-20261001[1m](high)", "claude-opus-5-6", "claude-sonnet-5-6"} {
+		name := "anthropic/" + id
+		got := ResolveModelInfo(name, "claude", nil)
+		want := ResolveModelInfo(id, "claude", nil)
+		if got.ID != name || !reflect.DeepEqual(got.Thinking, want.Thinking) {
+			t.Errorf("resolved %q as %q with thinking %+v, want original ID and %+v", name, got.ID, got.Thinking, want.Thinking)
+		}
+	}
+
+	const name = "anthropic/claude-sonnet-5-5[1m]"
+	configured := &registry.ThinkingSupport{Levels: []string{"high"}}
+	if got := ResolveModelInfo(name, "claude", configured).Thinking; got == nil || !reflect.DeepEqual(got.Levels, configured.Levels) {
+		t.Fatalf("explicit thinking levels lost: %+v", got)
+	}
+	if got := ResolveModelInfo(name, "openai-compatibility", nil); got.Thinking != nil {
+		t.Errorf("unrelated provider inherited Claude thinking: %+v", got.Thinking)
+	}
+	if got := ResolveModelInfo("other/claude-sonnet-5-5[1m]", "claude", nil); got.Thinking != nil {
+		t.Errorf("unrelated namespace inherited Claude thinking: %+v", got.Thinking)
+	}
+}
+
 func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
 	for _, tc := range []struct {
 		provider string
@@ -31,6 +56,25 @@ func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
 		if info.SupportsDecisions != tc.want {
 			t.Errorf("%s supports_decisions = %t, want %t", tc.provider, info.SupportsDecisions, tc.want)
 		}
+	}
+}
+
+func TestCodexEffortUpdatesStayOnCodexRoutes(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{{"codex", true}, {"openai-compatibility", false}, {"xai", false}} {
+		t.Run(tc.provider, func(t *testing.T) {
+			for _, info := range []*registry.ModelInfo{
+				ResolveModelInfo(model+"(max)", tc.provider, nil),
+				registry.LookupModelInfo(model, tc.provider),
+			} {
+				if info == nil || info.Thinking == nil || info.SupportConfigurationUpdate != tc.want {
+					t.Errorf("model = %+v, want thinking with configuration_update=%t", info, tc.want)
+				}
+			}
+		})
 	}
 }
 

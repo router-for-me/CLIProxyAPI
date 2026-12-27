@@ -66,46 +66,50 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method strin
 }
 
 func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
-	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+	return l.LogRequestInput(NonStreamingLogInput{
+		URL:                        url,
+		Method:                     method,
+		RequestHeaders:             requestHeaders,
+		RequestBody:                body,
+		StatusCode:                 statusCode,
+		ResponseHeaders:            responseHeaders,
+		Response:                   response,
+		WebsocketTimeline:          websocketTimeline,
+		WebsocketTimelineSource:    websocketTimelineSource,
+		APIRequest:                 apiRequest,
+		APIRequestSource:           apiRequestSource,
+		APIResponse:                apiResponse,
+		APIResponseSource:          apiResponseSource,
+		APIWebsocketTimeline:       apiWebsocketTimeline,
+		APIWebsocketTimelineSource: apiWebsocketTimelineSource,
+		APIResponseErrors:          apiResponseErrors,
+		Force:                      force,
+		RequestID:                  requestID,
+		RequestTimestamp:           requestTimestamp,
+		APIResponseTimestamp:       apiResponseTimestamp,
+	})
+}
 
-	if !l.enabled && !force {
+// LogRequestInput logs a non-streaming request using structured fields and optional streaming writers.
+func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
+	defer cleanupFileBodySources(input.WebsocketTimelineSource, input.APIRequestSource, input.APIResponseSource, input.APIWebsocketTimelineSource)
+
+	if !l.enabled && !input.Force {
 		return nil
 	}
 
 	if l.homeEnabled && l.enabled {
-		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+		responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
 		if decompressErr != nil {
-			responseToWrite = response
+			responseToWrite = input.Response
 		}
 
 		var buf bytes.Buffer
-		writeErr := l.writeNonStreamingLog(
-			&buf,
-			url,
-			method,
-			requestHeaders,
-			body,
-			"",
-			websocketTimeline,
-			websocketTimelineSource,
-			apiRequest,
-			apiRequestSource,
-			apiResponse,
-			apiResponseSource,
-			apiWebsocketTimeline,
-			apiWebsocketTimelineSource,
-			apiResponseErrors,
-			statusCode,
-			responseHeaders,
-			responseToWrite,
-			decompressErr,
-			requestTimestamp,
-			apiResponseTimestamp,
-		)
+		writeErr := l.writeNonStreamingLogInput(&buf, input, "", responseToWrite, decompressErr)
 		if writeErr != nil {
 			return fmt.Errorf("failed to build request log content: %w", writeErr)
 		}
-		return l.forwardRequestLogToHome(context.Background(), requestHeaders, requestID, buf.String())
+		return l.forwardRequestLogToHome(context.Background(), input.RequestHeaders, input.RequestID, buf.String())
 	}
 
 	// Ensure logs directory exists
@@ -114,27 +118,31 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 	}
 
 	// Generate filename with request ID
-	filename := l.generateFilename(url, requestID)
-	if (force && !l.enabled) || (statusCode >= 400 && statusCode != 499) {
-		filename = l.generateErrorFilename(url, requestID)
+	filename := l.generateFilename(input.URL, input.RequestID)
+	if (input.Force && !l.enabled) || (input.StatusCode >= 400 && input.StatusCode != 499) {
+		filename = l.generateErrorFilename(input.URL, input.RequestID)
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
-	}
-	if requestBodyPath != "" {
-		defer func() {
-			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
-				log.WithError(errRemove).Warn("failed to remove request body temp file")
-			}
-		}()
+	requestBodyPath := ""
+	if input.RequestBodyWriter == nil && len(input.RequestBody) > 0 {
+		var errTemp error
+		requestBodyPath, errTemp = l.writeRequestBodyTempFile(input.RequestBody)
+		if errTemp != nil {
+			log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
+		}
+		if requestBodyPath != "" {
+			defer func() {
+				if errRemove := os.Remove(requestBodyPath); errRemove != nil {
+					log.WithError(errRemove).Warn("failed to remove request body temp file")
+				}
+			}()
+		}
 	}
 
-	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+	responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
 	if decompressErr != nil {
 		// If decompression fails, continue with original response and annotate the log output.
-		responseToWrite = response
+		responseToWrite = input.Response
 	}
 
 	logFile, _, errOpen := createUniqueLogFile(l.logsDir, filename)
@@ -142,29 +150,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
-	writeErr := l.writeNonStreamingLog(
-		logFile,
-		url,
-		method,
-		requestHeaders,
-		body,
-		requestBodyPath,
-		websocketTimeline,
-		websocketTimelineSource,
-		apiRequest,
-		apiRequestSource,
-		apiResponse,
-		apiResponseSource,
-		apiWebsocketTimeline,
-		apiWebsocketTimelineSource,
-		apiResponseErrors,
-		statusCode,
-		responseHeaders,
-		responseToWrite,
-		decompressErr,
-		requestTimestamp,
-		apiResponseTimestamp,
-	)
+	writeErr := l.writeNonStreamingLogInput(logFile, input, requestBodyPath, responseToWrite, decompressErr)
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")
 		if writeErr == nil {
@@ -175,7 +161,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return fmt.Errorf("failed to write log file: %w", writeErr)
 	}
 
-	if force && !l.enabled {
+	if input.Force && !l.enabled {
 		if errCleanup := l.cleanupOldErrorLogs(); errCleanup != nil {
 			log.WithError(errCleanup).Warn("failed to clean up old error logs")
 		}

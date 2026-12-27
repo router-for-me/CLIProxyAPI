@@ -221,6 +221,40 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 	return report, modified
 }
 
+// Anthropic rejects zero-length text blocks. Other Messages gateways own their
+// validation policy, and whitespace-only text is meaningful to callers.
+func stripEmptyAnthropicTextBlocksDoc(doc *ojson.Doc, baseURL string) {
+	if !isAnthropicUpstreamBase(baseURL) {
+		return
+	}
+	messages := doc.Get("messages")
+	if !messages.IsArray() || !strings.Contains(messages.Raw, `""`) {
+		return
+	}
+	// Delete in reverse order so the original message and block indices stay valid.
+	turns := messages.Array()
+	for i := len(turns) - 1; i >= 0; i-- {
+		content := turns[i].Get("content")
+		if !content.IsArray() || !strings.Contains(content.Raw, `""`) {
+			continue
+		}
+		parts := content.Array()
+		var empty []int
+		for j, part := range parts {
+			if part.Get("type").String() == "text" && part.Get("text").Raw == `""` {
+				empty = append(empty, j)
+			}
+		}
+		if len(empty) == len(parts) && len(empty) > 0 && turns[i].Get("role").String() == "assistant" {
+			_ = doc.Delete(fmt.Sprintf("messages.%d", i))
+			continue
+		}
+		for j := len(empty) - 1; j >= 0; j-- {
+			_ = doc.Delete(fmt.Sprintf("messages.%d.content.%d", i, empty[j]))
+		}
+	}
+}
+
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
 // arrays from built-in web_search tools. Some clients (e.g. litellm) emit an
 // empty array instead of omitting the field, and Anthropic rejects it with

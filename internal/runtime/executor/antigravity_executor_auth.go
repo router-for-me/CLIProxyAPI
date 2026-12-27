@@ -705,7 +705,11 @@ func (e *AntigravityExecutor) exchangeAICodeAccessToken(ctx context.Context, aut
 	if len(flagSets) > 0 {
 		flags = flagSets[0]
 	}
-	form := sdkauth.AntigravityAICodeGrantForm(refreshToken)
+	var authMetadata map[string]any
+	if auth != nil {
+		authMetadata = auth.Metadata
+	}
+	form := sdkauth.AntigravityAICodeGrantFormForMetadata(refreshToken, authMetadata)
 	// Business AICode rejects the AICode-only token the consumer hosts require.
 	tokenScope := antigravityAICodeTokenScopeForAuth(auth)
 	form.Set("scope", tokenScope)
@@ -1270,6 +1274,12 @@ func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyau
 
 func antigravityRefreshSingleFlightKey(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, refreshToken string) string {
 	baseKey := "refresh:" + sha256HexTokenFingerprint(refreshToken)
+	if auth != nil && antigravity.IsUnifiedOAuthMetadata(auth.Metadata) {
+		baseKey += "|client:unified"
+		if scope := antigravity.UnifiedRefreshScopeForMetadata(auth.Metadata); scope != "" {
+			baseKey += "|scope:" + sha256HexTokenFingerprint(scope)
+		}
+	}
 	if auth != nil && auth.RegistrationEpoch != 0 {
 		baseKey += fmt.Sprintf("|epoch:%d", auth.RegistrationEpoch)
 	}
@@ -1407,7 +1417,11 @@ func verifyAntigravityHomeRefreshContinuity(expectedGrant, expectedAccessTokenSH
 func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*antigravityTokenRefreshData, error) {
 	client, cleanup := newAntigravityOAuthHTTPClient(ctx, e.cfg, auth, 0)
 	defer cleanup()
-	grant, err := sdkauth.ExchangeAntigravityGrant(ctx, helps.WithAntigravityHTTPClientTrace(client, auth, "oauth_refresh"), refreshToken, antigravityNow)
+	var authMetadata map[string]any
+	if auth != nil {
+		authMetadata = auth.Metadata
+	}
+	grant, err := sdkauth.ExchangeAntigravityGrantForMetadata(ctx, helps.WithAntigravityHTTPClientTrace(client, auth, "oauth_refresh"), refreshToken, authMetadata, antigravityNow)
 	var upstream *sdkauth.AntigravityGrantError
 	if errors.As(err, &upstream) {
 		return nil, newAntigravityOAuthStatusErr(upstream.Status, upstream.Header, upstream.Body, upstream.Error())
@@ -1600,7 +1614,11 @@ func (e *AntigravityExecutor) fetchAntigravityProjectIDWithTier(ctx context.Cont
 	httpClient, cleanup := newAntigravityProjectDiscoveryHTTPClient(acquisitionCtx, e.cfg, auth)
 	defer cleanup()
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, paidTierID, errFetch := antigravity.NewAntigravityAuth(e.cfg, tracedClient).FetchProjectIDWithTier(acquisitionCtx, token)
+	authSvc := antigravity.NewAntigravityAuth(e.cfg, tracedClient)
+	if auth != nil {
+		authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
+	projectID, paidTierID, errFetch := authSvc.FetchProjectIDWithTier(acquisitionCtx, token)
 	if errFetch != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
 		return "", "", errFetch

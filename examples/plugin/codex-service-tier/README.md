@@ -1,5 +1,7 @@
 # Codex Service Tier Plugin
 
+The default build exports both native ABI 1 and 2. New hosts select binary metadata and raw segments. Use `MODE=v2` only after upgrading all hosts. Build from `examples/plugin`; see the [build guide](../README.md).
+
 This plugin is a request normalizer for Codex outbound requests.
 
 When the plugin is enabled and `fast` is set to `true`, it sets the top-level `service_tier` field to `priority` for requests where:

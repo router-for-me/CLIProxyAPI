@@ -36,12 +36,12 @@ func NormalizeLoginAuthMode(raw string) (string, bool) {
 // licence usable with projectID. Enterprise accounts are not onboarded through
 // loadCodeAssist: the project is supplied by the administrator and the licence
 // is read from Business AICode with the downscoped token that host accepts.
-func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refreshToken, projectID string) (LoginProject, error) {
+func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refreshToken, oauthClient, projectID string) (LoginProject, error) {
 	projectID = NormalizeQuotaProjectID(projectID)
 	if !ValidLoginProjectID(projectID) {
 		return LoginProject{}, fmt.Errorf("antigravity: invalid enterprise project ID")
 	}
-	businessToken, errToken := o.exchangeBusinessAICodeAccessToken(ctx, refreshToken)
+	businessToken, errToken := o.exchangeBusinessAICodeAccessToken(ctx, refreshToken, oauthClient)
 	if errToken != nil {
 		return LoginProject{}, errToken
 	}
@@ -59,7 +59,7 @@ func (o *AntigravityAuth) FetchEnterpriseLoginProject(ctx context.Context, refre
 
 // exchangeBusinessAICodeAccessToken exchanges a refresh token for an access
 // token limited to BusinessAICodeScope, the scope Business AICode requires.
-func (o *AntigravityAuth) exchangeBusinessAICodeAccessToken(ctx context.Context, refreshToken string) (string, error) {
+func (o *AntigravityAuth) exchangeBusinessAICodeAccessToken(ctx context.Context, refreshToken, oauthClient string) (string, error) {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return "", fmt.Errorf("antigravity aicode token exchange: missing refresh token")
@@ -67,8 +67,10 @@ func (o *AntigravityAuth) exchangeBusinessAICodeAccessToken(ctx context.Context,
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
-	form.Set("client_id", ClientID)
-	form.Set("client_secret", ClientSecret)
+	// A refresh token is only redeemable by the OAuth client that issued it.
+	clientID, clientSecret := OAuthClientCredentials(map[string]any{OAuthClientMetadataKey: oauthClient})
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("scope", BusinessAICodeScope)
 
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, TokenEndpoint, strings.NewReader(form.Encode()))

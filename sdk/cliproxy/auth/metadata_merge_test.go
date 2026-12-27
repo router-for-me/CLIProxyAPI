@@ -587,6 +587,38 @@ func TestMergeExistingAuthMetadataClaudeDoesNotRestoreStalePlanTier(t *testing.T
 	}
 }
 
+func TestMergeExistingAuthMetadataAntigravityDoesNotRestoreStaleOAuthClient(t *testing.T) {
+	target := &Auth{
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"email":        "user@example.com",
+			"access_token": "new-tok",
+		},
+	}
+	MergeExistingAuthMetadata(target, map[string]any{
+		"oauth_client":  "unified",
+		"unified":       true,
+		"client_id":     "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com",
+		"account_track": "business",
+		"priority":      3,
+	})
+	if _, exists := target.Metadata["oauth_client"]; exists {
+		t.Fatalf("expected stale oauth_client to be skipped on Antigravity relogin, got %#v", target.Metadata["oauth_client"])
+	}
+	if _, exists := target.Metadata["unified"]; exists {
+		t.Fatalf("expected stale unified flag to be skipped on Antigravity relogin, got %#v", target.Metadata["unified"])
+	}
+	if _, exists := target.Metadata["client_id"]; exists {
+		t.Fatalf("expected stale client_id to be skipped on Antigravity relogin, got %#v", target.Metadata["client_id"])
+	}
+	if _, exists := target.Metadata["account_track"]; exists {
+		t.Fatalf("expected stale account_track to be skipped on Antigravity relogin, got %#v", target.Metadata["account_track"])
+	}
+	if target.Metadata["priority"] != 3 {
+		t.Fatalf("expected operator priority preserved, got %#v", target.Metadata["priority"])
+	}
+}
+
 func TestMergeRefreshedAuthPreservesActiveCredentialRetryAfterAndForceCooldown_Issue8711(t *testing.T) {
 	now := time.Now()
 	future := now.Add(10 * time.Minute)

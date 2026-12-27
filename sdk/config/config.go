@@ -135,3 +135,9 @@ func NormalizeOAuthExcludedModels(entries map[string][]string) map[string][]stri
 func DefaultCredentialBaseURL(provider string) string {
 	return internalconfig.DefaultCredentialBaseURL(provider)
 }
+
+// NormalizeRoutingStrategy normalizes a configured routing strategy alias into
+// its canonical name and reports whether the value is supported.
+func NormalizeRoutingStrategy(strategy string) (string, bool) {
+	return internalconfig.NormalizeRoutingStrategy(strategy)
+}

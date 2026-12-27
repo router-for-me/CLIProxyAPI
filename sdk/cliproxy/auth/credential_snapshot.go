@@ -57,11 +57,22 @@ func (s *ModelState) recordNonQuotaFailure(at time.Time, force bool, deadline ti
 
 func releaseModelWrap(s *ModelState, now time.Time) {
 	executed, observed, reset := s.UpdatedAt, s.LastObservedAt, s.QuotaResetAt
+	prevWatermarks := &ModelState{
+		availabilityRecoveredSeq: s.availabilityRecoveredSeq,
+		quotaResetSeq:            s.quotaResetSeq,
+		cooldownExpiredSeq:       s.cooldownExpiredSeq,
+		QuotaResetFenceAt:        s.QuotaResetFenceAt,
+	}
+	wrapCooldownSeq := s.cooldownRecordedSeq
 	if shadow := s.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
 		*s = *shadow.cloneShallow()
 	} else {
 		resetModelState(s, executed)
+		if wrapCooldownSeq > prevWatermarks.quotaResetSeq {
+			prevWatermarks.quotaResetSeq = wrapCooldownSeq
+		}
 	}
+	preserveModelStateRecoveryWatermarks(s, prevWatermarks)
 	s.UpdatedAt, s.LastObservedAt, s.QuotaResetAt = executed, observed, reset
 }
 
@@ -149,6 +160,7 @@ func ResetCredentialQuota(a *Auth, models []string, now time.Time) CredentialQuo
 			continue
 		}
 		state.QuotaResetAt = now
+		state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, now)
 		if s != state {
 			state.NextRetryAfter = a.Quota.NextRecoverAt
 			if isModelStateActiveCooldown(s, now) {
@@ -258,6 +270,7 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 				continue
 			}
 			own.QuotaResetAt = dst.QuotaResetAt
+			preserveModelStateRecoveryWatermarks(own, dst)
 			own.LastObservedAt = laterTime(dst.LastObservedAt, outer.LastObservedAt)
 		}
 		if dst == nil {
@@ -319,6 +332,7 @@ func restoreProjectedModel(a *Auth, record CooldownStateRecord, now time.Time, r
 	restoreCredentialCooldown(a, record, now, refreshed, disabled, true)
 	if updated := existingModelState(a, record.Model); updated != nil && state != nil {
 		updated.UpdatedAt, updated.LastObservedAt, updated.QuotaResetAt = executed, observed, reset
+		preserveModelStateRecoveryWatermarks(updated, state)
 		if record.CredentialQuotaPropagated && record.AccountEventAt.IsZero() {
 			// Older records stored only the time of the enclosing wrap.
 			updated.AccountEventAt = record.UpdatedAt

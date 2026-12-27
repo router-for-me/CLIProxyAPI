@@ -120,15 +120,46 @@ var prefilterSeeds = []string{
 	`{"system":[{"cache_control":{"ttl":"5m"}}],"note":"1h"}`,
 	`{"tools":[{"cache_control":{"ttl":"1h"}}]}`,
 	`{"messages":[{"content":[{"cache_control":{"ttl":1}}]}]}`,
+	`{"model":"claude-opus-5-6","output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]}`,
+	`{"model":"claude-opus-5-6","output_config":{"effort":"high"},"messages":[{"role":"user","content":"<session>snippet</session>"}]}`,
+	`{"messages":[{"role":"sys` + bs + `u0074em","content":"naming a coding session"}]}`,
+	`{"system":[{"cache_control":{"ttl":"1h"}}],"broken":`,
+	`{"model":"a","model":"b","system":[{"type":"text","text":"Return a short title"}],"system":"ignored"}`,
 }
 
 func checkPrefilterEquivalence(t *testing.T, body []byte) {
 	t.Helper()
-	if got, want := isClaudeTitleHelperRequest(body), referenceIsClaudeTitleHelperRequest(body); got != want {
-		t.Fatalf("isClaudeTitleHelperRequest(%q) = %v, reference %v", body, got, want)
+	wantTitle := referenceIsClaudeTitleHelperRequest(body)
+	if got := isClaudeTitleHelperRequest(body); got != wantTitle {
+		t.Fatalf("isClaudeTitleHelperRequest(%q) = %v, reference %v", body, got, wantTitle)
 	}
-	if got, want := ClaudePayloadHas1hTTL(body), referenceClaudePayloadHas1hTTL(body); got != want {
-		t.Fatalf("ClaudePayloadHas1hTTL(%q) = %v, reference %v", body, got, want)
+	want1h := referenceClaudePayloadHas1hTTL(body)
+	if got := ClaudePayloadHas1hTTL(body); got != want1h {
+		t.Fatalf("ClaudePayloadHas1hTTL(%q) = %v, reference %v", body, got, want1h)
+	}
+	summary := ParseClaudeRequestBodySummary(body)
+	if got := summary.Has1hTTL(); got != want1h {
+		t.Fatalf("summary.Has1hTTL(%q) = %v, reference %v", body, got, want1h)
+	}
+	// On malformed JSON, ojson.Result.ForEach and ojson.Get may disagree (e.g.
+	// leading commas like {,"system":...}); on valid JSON every classifier must
+	// match the standalone helpers identically, and malformed inputs must not panic.
+	if ojson.ValidBytes(body) {
+		if got := summary.IsTitleHelper(); got != wantTitle {
+			t.Fatalf("summary.IsTitleHelper(%q) = %v, reference %v", body, got, wantTitle)
+		}
+		if got, want := summary.IsQuotaProbe(), IsClaudeQuotaProbeRequest(body); got != want {
+			t.Fatalf("summary.IsQuotaProbe(%q) = %v, standalone %v", body, got, want)
+		}
+		if got, want := summary.IsProbeOrHelper(), IsClaudeProbeOrHelperRequest(body); got != want {
+			t.Fatalf("summary.IsProbeOrHelper(%q) = %v, standalone %v", body, got, want)
+		}
+		if got, want := summary.IsSubagentBody(), IsClaudeSubagentRequest(nil, body); got != want {
+			t.Fatalf("summary.IsSubagentBody(%q) = %v, standalone %v", body, got, want)
+		}
+	} else {
+		_ = summary.IsProbeOrHelper()
+		_ = summary.IsSubagentBody()
 	}
 }
 

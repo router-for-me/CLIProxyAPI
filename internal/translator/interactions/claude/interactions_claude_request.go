@@ -117,36 +117,8 @@ func copyClaudeThinkingToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 }
 
 func copyClaudeToolChoiceToInteractionsDoc(outDoc *ojson.Doc, toolChoice ojson.Result) {
-	if !toolChoice.Exists() {
-		return
-	}
-	switch toolChoice.Type {
-	case ojson.String:
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			_ = outDoc.Set("generation_config.tool_choice", "none")
-		case "auto":
-			_ = outDoc.Set("generation_config.tool_choice", "auto")
-		case "any", "required":
-			_ = outDoc.Set("generation_config.tool_choice", "required")
-		}
-	case ojson.JSON:
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			_ = outDoc.Set("generation_config.tool_choice", "none")
-		case "auto":
-			_ = outDoc.Set("generation_config.tool_choice", "auto")
-		case "any", "required":
-			_ = outDoc.Set("generation_config.tool_choice", "required")
-		case "tool":
-			name := strings.TrimSpace(toolChoice.Get("name").String())
-			if name != "" {
-				choice := []byte(`{"type":"function","name":""}`)
-				choice, _ = ojson.SetBytes(choice, "name", name)
-				_ = outDoc.SetRawBytes("generation_config.tool_choice", choice)
-			}
-		}
+	if parsed, ok := translatorcommon.ParseInteractionsToolChoice(toolChoice); ok {
+		translatorcommon.SetInteractionsToolChoiceDoc(outDoc, "generation_config.tool_choice", parsed)
 	}
 }
 
@@ -611,6 +583,7 @@ func copyClaudeToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		}
 		if schema := tool.Get("input_schema"); schema.Exists() && schema.IsObject() {
 			_ = itemDoc.SetRaw("parameters", schema.Raw)
+			util.StripDanglingJSONSchemaRefsDoc(itemDoc, "parameters")
 		}
 		toolItems = append(toolItems, itemDoc.Bytes())
 		return true

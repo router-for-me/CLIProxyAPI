@@ -625,7 +625,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 		AuthProvider: auth.Provider,
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(auth.Metadata),
-		Attributes:   cloneStringMap(auth.Attributes),
+		Attributes:   authAttributes(auth),
 		Host:         h.hostConfigSummary(),
 		HTTPClient:   h.newHTTPClient(auth),
 	})

@@ -47,7 +47,7 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 		return nil, nil
 	})}
 
-	project, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "projects/acme-gemini-prod")
+	project, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "", "projects/acme-gemini-prod")
 	if err != nil {
 		t.Fatalf("FetchEnterpriseLoginProject error = %v", err)
 	}
@@ -70,13 +70,45 @@ func TestFetchEnterpriseLoginProjectVerifiesLicenceOnBusinessAICode(t *testing.T
 	}
 }
 
+// A refresh token is only redeemable by the OAuth client that issued it, so the
+// licence check must exchange with the client the login used.
+func TestFetchEnterpriseLoginProjectExchangesWithIssuingOAuthClient(t *testing.T) {
+	for _, tc := range []struct {
+		oauthClient  string
+		wantClientID string
+	}{
+		{"", ClientID},
+		{OAuthClientConsumer, ClientID},
+		{OAuthClientUnified, UnifiedClientID},
+	} {
+		var tokenForm url.Values
+		client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == TokenEndpoint {
+				body, _ := io.ReadAll(req.Body)
+				tokenForm, _ = url.ParseQuery(string(body))
+				return jsonResponse(`{"access_token":"business-token","expires_in":3600,"scope":"` + BusinessAICodeScope + `"}`), nil
+			}
+			return jsonResponse(`{"licenses":[{"userTier":"gcp-ge-plus-tier","projectId":"acme-gemini-prod","location":"europe"}]}`), nil
+		})}
+		if _, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", tc.oauthClient, "acme-gemini-prod"); err != nil {
+			t.Fatalf("FetchEnterpriseLoginProject(oauth client %q) error = %v", tc.oauthClient, err)
+		}
+		if got := tokenForm.Get("client_id"); got != tc.wantClientID {
+			t.Errorf("oauth client %q: token exchange client_id = %q, want %q", tc.oauthClient, got, tc.wantClientID)
+		}
+		if got := tokenForm.Get("scope"); got != BusinessAICodeScope {
+			t.Errorf("oauth client %q: token exchange scope = %q, want %q", tc.oauthClient, got, BusinessAICodeScope)
+		}
+	}
+}
+
 func TestFetchEnterpriseLoginProjectRejectsInvalidProjectBeforeAnyRequest(t *testing.T) {
 	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("unexpected request to %s", req.URL)
 		return nil, nil
 	})}
 	for _, projectID := range []string{"", "default-cli-project", "Acme_Project", "projects/a/b"} {
-		if _, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", projectID); err == nil {
+		if _, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "", projectID); err == nil {
 			t.Errorf("FetchEnterpriseLoginProject(%q) error = nil, want invalid project error", projectID)
 		}
 	}
@@ -116,7 +148,7 @@ func TestFetchEnterpriseLoginProjectFailsClosed(t *testing.T) {
 				resp.Header.Set("Location", "https://example.test/elsewhere")
 				return resp, nil
 			})}
-			_, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "acme-gemini-prod")
+			_, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "", "acme-gemini-prod")
 			if err == nil {
 				t.Fatal("FetchEnterpriseLoginProject error = nil, want failure")
 			}
@@ -147,7 +179,7 @@ func TestFetchEnterpriseLoginProjectRejectsLicenceForAnotherProject(t *testing.T
 				}
 				return jsonResponse(tc.licenceBody), nil
 			})}
-			project, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "project-b")
+			project, err := NewAntigravityAuth(nil, client).FetchEnterpriseLoginProject(t.Context(), "refresh-1", "", "project-b")
 			if err == nil || project != (LoginProject{}) {
 				t.Fatalf("FetchEnterpriseLoginProject = (%+v, %v), want no project and an error", project, err)
 			}

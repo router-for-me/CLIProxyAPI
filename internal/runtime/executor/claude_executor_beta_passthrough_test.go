@@ -187,7 +187,7 @@ func TestClaudePassthroughEntrypoint_ParsesUserAgentWithTrailingFields(t *testin
 		{
 			name:    "user-agent fallback simple entrypoint",
 			body:    []byte(`{}`),
-			headers: http.Header{"User-Agent": {"claude-cli/2.1.321 (external, sdk-cli)"}},
+			headers: http.Header{"User-Agent": {"claude-cli/2.1.351 (external, sdk-cli)"}},
 			want:    "sdk-cli",
 		},
 		{

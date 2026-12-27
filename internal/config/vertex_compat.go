@@ -17,6 +17,9 @@ type VertexCompatKey struct {
 	// Maps to the x-goog-api-key header.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -149,6 +152,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 // NormalizeProviderFields normalizes Vertex routing and model options even
 // when the API key itself is held outside the option tree.
 func (entry *VertexCompatKey) NormalizeProviderFields() {
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
 	entry.Prefix = normalizeModelPrefix(entry.Prefix)
 	entry.BaseURL = strings.TrimSpace(entry.BaseURL)
 	entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)

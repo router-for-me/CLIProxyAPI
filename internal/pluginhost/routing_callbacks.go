@@ -18,6 +18,14 @@ func (h *Host) callHostRoutingResetCooldown(ctx context.Context, request []byte)
 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
 		return nil, fmt.Errorf("decode host routing reset cooldown request: %w", errUnmarshal)
 	}
+	out, err := h.handleHostRoutingResetCooldown(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalRPCResult(out)
+}
+
+func (h *Host) handleHostRoutingResetCooldown(ctx context.Context, req pluginapi.HostRoutingResetCooldownRequest) (any, error) {
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	auth, errGet := h.authByIndex(authIndex)
 	if errGet != nil {
@@ -41,8 +49,8 @@ func (h *Host) callHostRoutingResetCooldown(ctx context.Context, request []byte)
 		"auth_index": updated.Index,
 		"models":     len(models),
 	}).Info("pluginhost: plugin reset credential cooldown")
-	return marshalRPCResult(pluginapi.HostRoutingResetCooldownResponse{
+	return pluginapi.HostRoutingResetCooldownResponse{
 		AuthIndex: updated.Index,
 		Models:    models,
-	})
+	}, nil
 }

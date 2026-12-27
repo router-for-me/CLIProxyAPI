@@ -223,10 +223,13 @@ func EqualCredentialCooldowns(a, b []CooldownStateRecord) bool {
 // SkipsCredentialCooldown reports outcomes that carry diagnostics only.
 func SkipsCredentialCooldown(err *Error) bool { return shouldSkipCredentialCooldown(err) }
 
-// IsRequestScopedFeedback identifies explicitly request-scoped failures and legacy
-// item-not-persisted responses. Hosts can count these without touching credential state.
+// IsRequestScopedFeedback identifies failures hosts can count without changing
+// credential state, including reports from clients that omitted the scope code.
 func IsRequestScopedFeedback(err *Error) bool {
-	return err != nil && (err.IsRequestScoped() || isRequestScopedNotFoundResultError(err))
+	if err == nil || isForceCooldownError(err) {
+		return false
+	}
+	return err.IsRequestScoped() || err.HTTPStatus == http.StatusMethodNotAllowed || isRequestScopedNotFoundResultError(err)
 }
 
 // IsModelSupportFailure reports errors that suspend a model on this credential.

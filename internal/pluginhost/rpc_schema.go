@@ -31,6 +31,9 @@ type rpcCapabilities struct {
 	SchedulerAcrossPriorities                bool                         `json:"scheduler_across_priorities,omitempty"`
 	SchedulerPickCancel                      bool                         `json:"scheduler_pick_cancel,omitempty"`
 	SchedulerContinuity                      bool                         `json:"scheduler_continuity,omitempty"`
+	SessionBindingAdvisor                    bool                         `json:"session_binding_advisor,omitempty"`
+	SessionBindingOutcomeObserver            bool                         `json:"session_binding_outcome_observer,omitempty"`
+	SessionBindingRestorer                   bool                         `json:"session_binding_restorer,omitempty"`
 	ModelRouter                              bool                         `json:"model_router"`
 	Executor                                 bool                         `json:"executor"`
 	ExecutorModelScope                       pluginapi.ExecutorModelScope `json:"executor_model_scope"`
@@ -77,6 +80,7 @@ type rpcIdentifierResponse struct {
 }
 
 type rpcExecutorStreamResponse struct {
+	async             bool
 	Headers           http.Header                     `json:"headers,omitempty"`
 	Chunks            []pluginapi.ExecutorStreamChunk `json:"chunks,omitempty"`
 	Attribution       *pluginapi.UsageAttribution     `json:"attribution,omitempty"`
@@ -279,14 +283,21 @@ func schedulerWantsAcrossPriorities(caps pluginapi.Capabilities) bool {
 }
 
 func schedulerWantsPickCancel(caps pluginapi.Capabilities) bool {
-	if caps.Scheduler == nil {
+	if caps.Scheduler == nil && caps.SessionBindingAdvisor == nil {
 		return false
 	}
 	if caps.SchedulerPickCancel {
 		return true
 	}
-	if opt, ok := caps.Scheduler.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
-		return opt.SchedulerWantsPickCancel()
+	if caps.Scheduler != nil {
+		if opt, ok := caps.Scheduler.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
+			return opt.SchedulerWantsPickCancel()
+		}
+	}
+	if caps.SessionBindingAdvisor != nil {
+		if opt, ok := caps.SessionBindingAdvisor.(interface{ SchedulerWantsPickCancel() bool }); ok && opt != nil {
+			return opt.SchedulerWantsPickCancel()
+		}
 	}
 	return false
 }
@@ -305,6 +316,9 @@ func rpcCapabilitiesFromPlugin(plugin pluginapi.Plugin) rpcCapabilities {
 		SchedulerAcrossPriorities:                schedulerWantsAcrossPriorities(caps),
 		SchedulerPickCancel:                      schedulerWantsPickCancel(caps),
 		SchedulerContinuity:                      caps.SchedulerContinuity != nil,
+		SessionBindingAdvisor:                    caps.SessionBindingAdvisor != nil,
+		SessionBindingOutcomeObserver:            caps.SessionBindingAdvisor != nil && caps.SessionBindingOutcomeObserver != nil,
+		SessionBindingRestorer:                   caps.SessionBindingRestorer != nil,
 		ModelRouter:                              caps.ModelRouter != nil,
 		Executor:                                 caps.Executor != nil,
 		ExecutorModelScope:                       normalizedExecutorModelScope(caps),

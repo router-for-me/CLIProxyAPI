@@ -74,7 +74,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	defer closeAntigravityCallbackServer(srv)
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", port)
-	authURL := authSvc.BuildAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
+	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
 		fmt.Println("Opening browser for antigravity authentication")
@@ -166,7 +166,7 @@ waitForCallback:
 	}
 
 	closeAntigravityCallbackServer(srv)
-	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier, selection)
+	return completeAntigravityLogin(ctx, authSvc, cbRes.Code, redirectURI, pkceCodes.CodeVerifier, true, selection)
 }
 
 // AntigravityAuthModeMetadataKey is the LoginOptions.Metadata key that selects
@@ -268,14 +268,28 @@ func startAntigravityCallbackServer(port int, expectedState string) (*http.Serve
 
 // FetchAntigravityProjectID exposes project discovery for external callers.
 func FetchAntigravityProjectID(ctx context.Context, accessToken string, httpClient *http.Client) (string, error) {
-	projectID, _, errFetch := FetchAntigravityProjectIDWithTier(ctx, accessToken, httpClient)
+	return FetchAntigravityProjectIDForMetadata(ctx, accessToken, nil, httpClient)
+}
+
+// FetchAntigravityProjectIDForMetadata exposes project discovery for external callers,
+// applying metadata-derived headers such as X-Aicode-Account-Track for Unified OAuth tokens.
+func FetchAntigravityProjectIDForMetadata(ctx context.Context, accessToken string, metadata map[string]any, httpClient *http.Client) (string, error) {
+	projectID, _, errFetch := FetchAntigravityProjectIDWithTierForMetadata(ctx, accessToken, metadata, httpClient)
 	return projectID, errFetch
 }
 
 // FetchAntigravityProjectIDWithTier exposes project and paidTier discovery for external callers.
 func FetchAntigravityProjectIDWithTier(ctx context.Context, accessToken string, httpClient *http.Client) (string, string, error) {
+	return FetchAntigravityProjectIDWithTierForMetadata(ctx, accessToken, nil, httpClient)
+}
+
+// FetchAntigravityProjectIDWithTierForMetadata exposes project and paidTier discovery for
+// external callers, applying metadata-derived headers such as X-Aicode-Account-Track for
+// Unified OAuth tokens.
+func FetchAntigravityProjectIDWithTierForMetadata(ctx context.Context, accessToken string, metadata map[string]any, httpClient *http.Client) (string, string, error) {
 	cfg := &config.Config{}
 	authSvc := antigravity.NewAntigravityAuth(cfg, httpClient)
+	authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(metadata))
 	return authSvc.FetchProjectIDWithTier(ctx, accessToken)
 }
 
@@ -289,11 +303,19 @@ type AntigravityTokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
 	Scope        string `json:"scope"`
+	OAuthClient  string `json:"oauth_client,omitempty"`
 }
 
 // AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
 func AntigravityDefaultCallbackURI() string {
 	return fmt.Sprintf("http://localhost:%d/oauth-callback", AntigravityDefaultCallbackPort)
+}
+
+// AntigravityAccountTrack returns the X-Aicode-Account-Track header value required
+// on Cloud Code v1internal requests for Unified OAuth credentials, or empty string
+// for legacy Consumer credentials.
+func AntigravityAccountTrack(metadata map[string]any) string {
+	return antigravity.AccountTrackForMetadata(metadata)
 }
 
 // AntigravityUserAgent returns the canonical User-Agent string used by the Antigravity Hub family.
@@ -350,6 +372,14 @@ func BuildAntigravityAuthURLWithPKCE(state, redirectURI, codeChallenge string) s
 	return authSvc.BuildAuthURLWithPKCE(state, redirectURI, codeChallenge)
 }
 
+// BuildAntigravityUnifiedAuthURLWithPKCE generates the Unified OAuth authorization URL
+// for Antigravity (884354919052 client + flexible-api scope + PKCE S256).
+// If redirectURI is empty, AntigravityDefaultCallbackURI() is used.
+func BuildAntigravityUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
+	authSvc := antigravity.NewAntigravityAuth(nil, nil)
+	return authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge)
+}
+
 // ExchangeAntigravityCode exchanges an authorization code for access and refresh tokens.
 func ExchangeAntigravityCode(ctx context.Context, code, redirectURI string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
 	return ExchangeAntigravityCodeWithPKCE(ctx, code, redirectURI, "", httpClient)
@@ -375,6 +405,31 @@ func ExchangeAntigravityCodeWithPKCE(ctx context.Context, code, redirectURI, cod
 		ExpiresIn:    tokenResp.ExpiresIn,
 		TokenType:    tokenResp.TokenType,
 		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
+	}, nil
+}
+
+// ExchangeAntigravityUnifiedCodeWithPKCE exchanges an authorization code using the Unified
+// Antigravity OAuth client (defaulting redirectURI to AntigravityDefaultCallbackURI()).
+func ExchangeAntigravityUnifiedCodeWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = AntigravityDefaultCallbackURI()
+	}
+	authSvc := antigravity.NewAntigravityAuth(nil, httpClient)
+	tokenResp, errExchange := authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	if errExchange != nil {
+		return nil, errExchange
+	}
+	if tokenResp == nil {
+		return nil, fmt.Errorf("antigravity: empty token response")
+	}
+	return &AntigravityTokenResponse{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: tokenResp.RefreshToken,
+		ExpiresIn:    tokenResp.ExpiresIn,
+		TokenType:    tokenResp.TokenType,
+		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
 	}, nil
 }
 
@@ -416,6 +471,9 @@ func BuildAntigravityAuthWithTier(tokenResp *AntigravityTokenResponse, email, pr
 		metadata["scope"] = scope
 		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
 	}
+	if oauthClient := strings.TrimSpace(tokenResp.OAuthClient); oauthClient != "" {
+		metadata[antigravity.OAuthClientMetadataKey] = oauthClient
+	}
 	paidTierID = strings.TrimSpace(paidTierID)
 	if paidTierID != "" && !strings.EqualFold(paidTierID, "free-tier") {
 		metadata["paid_tier"] = paidTierID
@@ -448,23 +506,47 @@ func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, co
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, antigravityLoginSelection{})
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, false, antigravityLoginSelection{})
 }
 
-func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, selection antigravityLoginSelection) (*coreauth.Auth, error) {
+// CompleteAntigravityUnifiedOAuthWithPKCE performs Unified PKCE-authenticated code exchange,
+// user identity retrieval, and GCP project discovery using an injected HTTP client.
+func CompleteAntigravityUnifiedOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = AntigravityDefaultCallbackURI()
+	}
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, true, antigravityLoginSelection{})
+}
+
+func completeAntigravityUnifiedLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {
+	return completeAntigravityLogin(ctx, authSvc, code, redirectURI, codeVerifier, true, antigravityLoginSelection{})
+}
+
+func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string, unified bool, selection antigravityLoginSelection) (*coreauth.Auth, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, antigravity.OAuthLoginTimeout)
 	defer cancel()
 
-	token, errExchange := authSvc.ExchangeCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	var (
+		token       *antigravity.TokenResponse
+		errExchange error
+	)
+	if unified {
+		token, errExchange = authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	} else {
+		token, errExchange = authSvc.ExchangeCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	}
 	if errExchange != nil {
 		return nil, fmt.Errorf("antigravity: token exchange failed: %w", errExchange)
 	}
 	if token == nil || strings.TrimSpace(token.AccessToken) == "" {
 		return nil, fmt.Errorf("antigravity: token exchange returned empty access token")
 	}
+	authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(map[string]any{
+		antigravity.OAuthClientMetadataKey: token.OAuthClient,
+	}))
 	email, subject, errUserInfo := authSvc.FetchLoginIdentity(ctx, token.AccessToken)
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)
@@ -474,7 +556,7 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 		// Enterprise accounts are not onboarded through loadCodeAssist: the
 		// licence is verified against the project the administrator supplied.
 		var errLicence error
-		project, errLicence = authSvc.FetchEnterpriseLoginProject(ctx, token.RefreshToken, selection.projectID)
+		project, errLicence = authSvc.FetchEnterpriseLoginProject(ctx, token.RefreshToken, token.OAuthClient, selection.projectID)
 		if errLicence != nil {
 			if errCtx := ctx.Err(); errCtx != nil {
 				return nil, errCtx

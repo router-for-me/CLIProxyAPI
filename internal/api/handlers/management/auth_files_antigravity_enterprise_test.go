@@ -35,7 +35,7 @@ func (s *stubAntigravityEnterpriseOAuthService) FetchLoginProject(ctx context.Co
 	return s.stubAntigravityProjectOAuthService.FetchLoginProject(ctx, token)
 }
 
-func (s *stubAntigravityEnterpriseOAuthService) FetchEnterpriseLoginProject(_ context.Context, refreshToken, projectID string) (antigravity.LoginProject, error) {
+func (s *stubAntigravityEnterpriseOAuthService) FetchEnterpriseLoginProject(_ context.Context, refreshToken, _ string, projectID string) (antigravity.LoginProject, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gotRefresh, s.gotProjectID = refreshToken, projectID

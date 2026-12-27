@@ -382,7 +382,7 @@ func TestClaudeExecutor_CloakPrefixMultiBlockStrictExplicitTitleAndErrors_Issue8
 	t.Run("unset cloak.entrypoint preserves custom header-defaults user-agent suffix", func(t *testing.T) {
 		cfg := &config.Config{
 			ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
-				UserAgent: "claude-cli/2.1.321 (external, custom-suffix)",
+				UserAgent: "claude-cli/2.1.351 (external, custom-suffix)",
 			},
 		}
 		auth := directClaudeOAuthAuth()
@@ -394,7 +394,7 @@ func TestClaudeExecutor_CloakPrefixMultiBlockStrictExplicitTitleAndErrors_Issue8
 		if errHdr := applyClaudeHeaders(req, auth, "sk-ant-oat-test", false, nil, body, cfg, http.Header{"User-Agent": {"curl/8.7.1"}}, false, ""); errHdr != nil {
 			t.Fatalf("applyClaudeHeaders() error = %v", errHdr)
 		}
-		if ua := req.Header.Get("User-Agent"); ua != "claude-cli/2.1.321 (external, custom-suffix)" {
+		if ua := req.Header.Get("User-Agent"); ua != "claude-cli/2.1.351 (external, custom-suffix)" {
 			t.Errorf("User-Agent = %q, want unchanged custom header-defaults UA when cloak.entrypoint is unset", ua)
 		}
 
@@ -404,7 +404,7 @@ func TestClaudeExecutor_CloakPrefixMultiBlockStrictExplicitTitleAndErrors_Issue8
 				Cloak: config.ClaudeCloakDefaults{Entrypoint: "cli"},
 			},
 			ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
-				UserAgent: "claude-cli/2.1.321 (external, custom-suffix)",
+				UserAgent: "claude-cli/2.1.351 (external, custom-suffix)",
 			},
 		}
 		reqExplicit, errReq2 := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
@@ -414,8 +414,8 @@ func TestClaudeExecutor_CloakPrefixMultiBlockStrictExplicitTitleAndErrors_Issue8
 		if errHdr := applyClaudeHeaders(reqExplicit, auth, "sk-ant-oat-test", false, nil, body, cfgExplicitCLI, http.Header{"User-Agent": {"curl/8.7.1"}}, false, ""); errHdr != nil {
 			t.Fatalf("applyClaudeHeaders(explicit cli) error = %v", errHdr)
 		}
-		if ua := reqExplicit.Header.Get("User-Agent"); ua != "claude-cli/2.1.321 (external, cli)" {
-			t.Errorf("User-Agent = %q, want %q when cloak.entrypoint is explicitly cli", ua, "claude-cli/2.1.321 (external, cli)")
+		if ua := reqExplicit.Header.Get("User-Agent"); ua != "claude-cli/2.1.351 (external, cli)" {
+			t.Errorf("User-Agent = %q, want %q when cloak.entrypoint is explicitly cli", ua, "claude-cli/2.1.351 (external, cli)")
 		}
 	})
 
@@ -474,15 +474,15 @@ func TestClaudeExecutor_CloakPrefixMultiBlockStrictExplicitTitleAndErrors_Issue8
 			t.Fatalf("NewRequest error: %v", errReq)
 		}
 		nativeHeaders := http.Header{
-			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
+			"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 			"X-App":          {"cli"},
 			"Anthropic-Beta": {"claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12"},
 		}
-		body := []byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=12345;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"hi"}]}`)
+		body := []byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.abc; cc_entrypoint=cli; cch=12345;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}],"messages":[{"role":"user","content":"hi"}]}`)
 		if errHdr := applyClaudeHeaders(nativeReq, auth, "sk-ant-oat-test", false, nil, body, cfg, nativeHeaders, true, ""); errHdr != nil {
 			t.Fatalf("applyClaudeHeaders() error = %v", errHdr)
 		}
-		if ua := nativeReq.Header.Get("User-Agent"); ua != "claude-cli/2.1.321 (external, cli)" {
+		if ua := nativeReq.Header.Get("User-Agent"); ua != "claude-cli/2.1.351 (external, cli)" {
 			t.Errorf("native User-Agent = %q, want unchanged cli UA", ua)
 		}
 		if betas := nativeReq.Header.Get("Anthropic-Beta"); !strings.Contains(betas, claudeRedactThinkingBeta) {
