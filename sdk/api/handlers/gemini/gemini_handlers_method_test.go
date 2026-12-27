@@ -1,6 +1,8 @@
 package gemini
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"net/http"
@@ -77,6 +79,7 @@ type recordingGeminiExecutor struct {
 	id         string
 	lastMethod string
 	lastModel  string
+	lastBody   string
 }
 
 func (e *recordingGeminiExecutor) Identifier() string {
@@ -86,6 +89,7 @@ func (e *recordingGeminiExecutor) Identifier() string {
 func (e *recordingGeminiExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
 	e.lastMethod = "generateContent"
 	e.lastModel = req.Model
+	e.lastBody = string(req.Payload)
 	return coreexecutor.Response{Payload: []byte(`{"candidates":[]}`)}, nil
 }
 
@@ -110,6 +114,62 @@ func (e *recordingGeminiExecutor) CountTokens(_ context.Context, _ *coreauth.Aut
 
 func (e *recordingGeminiExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
 	return nil, errors.New("not implemented")
+}
+
+func TestGeminiGzipRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	executor := &recordingGeminiExecutor{id: "gemini-interactions"}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(executor)
+	auth := &coreauth.Auth{ID: "gzip-test", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(t.Context(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: interactionsAgentAuthSelectionModel}})
+	defer reg.UnregisterClient(auth.ID)
+
+	h := NewGeminiAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router := gin.New()
+	router.Use(func(c *gin.Context) { c.Set(handlers.MaxRequestBodyBytesContextKey, int64(256)) })
+	router.POST("/v1beta/models/*action", h.GeminiHandler)
+	router.POST("/v1beta/interactions", h.Interactions)
+
+	for _, tc := range []struct {
+		name, path, body string
+		wantStatus       int
+	}{
+		{"generateContent", "/v1beta/models/" + interactionsAgentAuthSelectionModel + ":generateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, http.StatusOK},
+		{"interactions", "/v1beta/interactions", `{"agent":"agents/test","input":"hi"}`, http.StatusOK},
+		{"decoded size limit", "/v1beta/interactions", `{"agent":"agents/test","input":"` + strings.Repeat("a", 512) + `"}`, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := gzip.NewWriter(&buf)
+			if _, errWrite := w.Write([]byte(tc.body)); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			if errClose := w.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			executor.lastBody = ""
+			req := httptest.NewRequest(http.MethodPost, tc.path, &buf)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d, body = %s", rec.Code, tc.wantStatus, rec.Body)
+			}
+			if tc.wantStatus == http.StatusOK {
+				if executor.lastBody != tc.body || req.Header.Get("Content-Encoding") != "" {
+					t.Fatalf("executor body = %q, Content-Encoding = %q", executor.lastBody, req.Header.Get("Content-Encoding"))
+				}
+			} else if executor.lastBody != "" {
+				t.Fatal("oversized request reached the executor")
+			}
+		})
+	}
 }
 
 func TestGeminiHandlerSupportsModelIDsContainingColons(t *testing.T) {
