@@ -233,7 +233,9 @@ func liveModelsEnabled(cfg *config.Config, provider string) bool {
 
 // withLiveModels appends the models the provider reported for the credential
 // that the catalog list does not carry. A catalog entry always wins for a model
-// both know, so curated metadata is never replaced.
+// both know, so curated metadata is never replaced. That includes a Codex model
+// another plan's catalog has come to list, or has changed, since it was found:
+// the definition stored with the read gives way to the catalog's current one.
 func (s *Service) withLiveModels(cfg *config.Config, auth *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
 	if s == nil {
 		return models
@@ -252,10 +254,15 @@ func (s *Service) withLiveModels(cfg *config.Config, auth *coreauth.Auth, models
 			known[model.ID] = struct{}{}
 		}
 	}
+	curated := codexCatalogDefinitions(provider)
 	for _, addition := range additions {
-		if _, listed := known[addition.ID]; !listed {
-			models = append(models, registry.CloneModelInfo(addition))
+		if _, listed := known[addition.ID]; listed {
+			continue
 		}
+		if definition := curated[addition.ID]; definition != nil {
+			addition = definition
+		}
+		models = append(models, registry.CloneModelInfo(addition))
 	}
 	return models
 }
@@ -535,16 +542,7 @@ func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []li
 			known[model.ID] = struct{}{}
 		}
 	}
-	otherPlans := make(map[string]*ModelInfo)
-	if provider == "codex" {
-		for _, section := range [][]*ModelInfo{registry.GetCodexProModels(), registry.GetCodexPlusModels(), registry.GetCodexTeamModels(), registry.GetCodexFreeModels()} {
-			for _, model := range section {
-				if _, seen := otherPlans[model.ID]; model != nil && !seen {
-					otherPlans[model.ID] = model
-				}
-			}
-		}
-	}
+	curated := codexCatalogDefinitions(provider)
 	var additions []*ModelInfo
 	for _, model := range discovered {
 		if _, listed := known[model.id]; listed {
@@ -554,7 +552,7 @@ func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []li
 			continue
 		}
 		known[model.id] = struct{}{}
-		if listed := otherPlans[model.id]; listed != nil {
+		if listed := curated[model.id]; listed != nil {
 			additions = append(additions, registry.CloneModelInfo(listed))
 			continue
 		}
@@ -562,6 +560,26 @@ func liveModelAdditionsFor(provider string, auth *coreauth.Auth, discovered []li
 	}
 	sort.Slice(additions, func(i, j int) bool { return additions[i].ID < additions[j].ID })
 	return additions
+}
+
+// codexCatalogDefinitions returns the definition of every model that any Codex
+// plan's catalog lists, by model ID, or nil for another provider.
+func codexCatalogDefinitions(provider string) map[string]*ModelInfo {
+	if provider != "codex" {
+		return nil
+	}
+	definitions := make(map[string]*ModelInfo)
+	for _, section := range [][]*ModelInfo{registry.GetCodexProModels(), registry.GetCodexPlusModels(), registry.GetCodexTeamModels(), registry.GetCodexFreeModels()} {
+		for _, model := range section {
+			if model == nil {
+				continue
+			}
+			if _, seen := definitions[model.ID]; !seen {
+				definitions[model.ID] = model
+			}
+		}
+	}
+	return definitions
 }
 
 // liveModelInfo builds the definition of a model the catalog does not list. It

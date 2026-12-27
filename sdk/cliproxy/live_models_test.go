@@ -482,6 +482,31 @@ func TestSyncLiveModelsKeepsTheCatalogDefinitionOfAnotherPlansModel(t *testing.T
 	}
 }
 
+func TestRegistrationTakesTheCurrentCatalogDefinitionOfAnotherPlansModel(t *testing.T) {
+	paid := paidOnlyCodexModel(t)
+	s := newLiveModelsTestService(liveModelsConfig(false, true))
+	pro := codexOAuthAuth(t.Name()+"-pro", "", "pro-token", "acct-pro", "pro")
+	free := codexOAuthAuth(t.Name()+"-free", "", "free-token", "acct-free", "free")
+
+	// The Free login's read predates the Pro catalog's entry for the model.
+	s.liveModels.set(liveModelKey(free), []*ModelInfo{
+		{ID: paid.ID, DisplayName: "Approximate", ContextLength: 1},
+		{ID: "gpt-zz-unlisted", DisplayName: "Unlisted"},
+	})
+	putAuth(t, s, pro)
+	putAuth(t, s, free)
+
+	if got := registeredLiveModel(free.ID, paid.ID); got == nil || got.DisplayName != paid.DisplayName || got.ContextLength != paid.ContextLength {
+		t.Fatalf("the Free login registered %+v, want the catalog definition %+v", got, paid)
+	}
+	if got := registry.LookupModelInfo(paid.ID, "codex"); got == nil || got.DisplayName != paid.DisplayName || got.ContextLength != paid.ContextLength {
+		t.Fatalf("the shared definition is %+v, want the catalog definition %+v", got, paid)
+	}
+	if got := registeredLiveModel(free.ID, "gpt-zz-unlisted"); got == nil || got.DisplayName != "Unlisted" {
+		t.Fatalf("the model no catalog lists is registered as %+v, want it as it was found", got)
+	}
+}
+
 func TestWithLiveModelsKeepsCatalogEntries(t *testing.T) {
 	s := newLiveModelsTestService(liveModelsConfig(true, false))
 	auth := claudeOAuthAuth("with-live-models", "", "t", "a@example.com")
