@@ -331,6 +331,9 @@ type Options struct {
 	Query url.Values
 	// OriginalRequest preserves the inbound request bytes prior to translation.
 	OriginalRequest []byte
+	// RoutedModel is the model selected by the router before credential-specific
+	// alias or pool resolution. RequestedModelMetadataKey retains the client name.
+	RoutedModel string
 	// SourceFormat identifies the inbound schema.
 	SourceFormat sdktranslator.Format
 	// AntigravityNativeSafetyEnums identifies native AICode numeric safety categories

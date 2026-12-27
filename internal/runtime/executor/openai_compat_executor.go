@@ -156,6 +156,10 @@ func (e *OpenAICompatExecutor) prepareOpenAICompatPayload(ctx context.Context, a
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	if route.NativeResponses {
+		// Same-format translation leaves agent messages untouched.
+		if route.IsCompat {
+			helps.RewriteCodexMultiAgentV2InputDoc(doc, ctx, opts.Headers, e.cfg, true)
+		}
 		helps.SetBoolIfDifferentDoc(doc, "stream", stream)
 	} else {
 		if helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {

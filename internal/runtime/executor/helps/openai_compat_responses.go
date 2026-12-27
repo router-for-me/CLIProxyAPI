@@ -21,6 +21,7 @@ type OpenAICompatRoute struct {
 	Format             sdktranslator.Format
 	Endpoint           string
 	NativeResponses    bool
+	IsCompat           bool
 	unrestrictedEffort bool
 }
 
@@ -31,13 +32,18 @@ func ResolveOpenAICompatRoute(compat *config.OpenAICompatibility, auth *cliproxy
 	}
 	if compat != nil && opts.Alt == "" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse &&
 		cliproxyexecutor.ResponseFormatOrSource(opts) == sdktranslator.FormatOpenAIResponse {
-		requested := cliproxyauth.RewriteModelForAuth(PayloadRequestedModel(opts, req.Model), auth)
-		model := openAICompatResponsesModel(compat.Models, req.Model, requested)
+		routed := strings.TrimSpace(opts.RoutedModel)
+		if routed == "" {
+			// Direct executor calls can bypass the auth manager.
+			routed = PayloadRequestedModel(opts, req.Model)
+		}
+		model := openAICompatResponsesModel(compat.Models, req.Model, cliproxyauth.RewriteModelForAuth(routed, auth))
 		if model != nil && model.NativeResponses {
 			return OpenAICompatRoute{
 				Format:             sdktranslator.FormatOpenAIResponse,
 				Endpoint:           "/responses",
 				NativeResponses:    true,
+				IsCompat:           model.IsCompat,
 				unrestrictedEffort: model.Thinking == nil && !thinking.HasThinkingSuffix(req.Model),
 			}
 		}

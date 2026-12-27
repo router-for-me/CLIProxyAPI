@@ -32,9 +32,9 @@ func RewriteCodexMultiAgentV2Input(ctx context.Context, headers http.Header, pay
 }
 
 // RewriteCodexMultiAgentV2InputDoc converts official Codex multi-agent input into
-// standard Responses API messages in place on doc when multi-agent v2 optimization is enabled.
-func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
-	return multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg)
+// standard Responses API messages when optimization or model compatibility is enabled.
+func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config, isCompat ...bool) bool {
+	return multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg, isCompat...)
 }
 
 // RewriteCodexOrphanDelegationInput converts orphan Codex delegation outputs into

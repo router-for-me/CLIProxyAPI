@@ -423,6 +423,42 @@ func TestOpenAICompatExecutorNativeResponsesNoFallback(t *testing.T) {
 	}
 }
 
+func runNativeResponsesManager(t *testing.T, exec *OpenAICompatExecutor, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.RequestAfterAuthInterceptRequest {
+	t.Helper()
+	auth.ID, auth.Status = t.Name(), cliproxyauth.StatusActive
+	compat := &exec.cfg.OpenAICompatibility[0]
+	compat.BaseURL = auth.Attributes["base_url"]
+	compat.APIKeyEntries = []config.OpenAICompatibilityAPIKey{{APIKey: auth.Attributes["api_key"]}}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(exec.cfg)
+	manager.RegisterExecutor(exec)
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: req.Model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	var intercepted cliproxyexecutor.RequestAfterAuthInterceptRequest
+	opts.RequestAfterAuthInterceptor = func(_ context.Context, r cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+		intercepted = r
+		return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+	}
+	providers := []string{auth.Provider}
+	if opts.Stream {
+		result, err := manager.ExecuteStream(t.Context(), providers, req, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+		}
+	} else if _, err := manager.Execute(t.Context(), providers, req, opts); err != nil {
+		t.Fatal(err)
+	}
+	return intercepted
+}
+
 func TestOpenAICompatExecutorNativeResponsesAfterAuth(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
@@ -445,50 +481,104 @@ func TestOpenAICompatExecutorNativeResponsesAfterAuth(t *testing.T) {
 					_, _ = io.WriteString(w, nativeResponsesReply)
 				}
 			})
-			auth.ID, auth.Status = t.Name(), cliproxyauth.StatusActive
-			compat := &exec.cfg.OpenAICompatibility[0]
-			compat.BaseURL = auth.Attributes["base_url"]
-			compat.APIKeyEntries = []config.OpenAICompatibilityAPIKey{{APIKey: auth.Attributes["api_key"]}}
-			manager := cliproxyauth.NewManager(nil, nil, nil)
-			manager.SetConfig(exec.cfg)
-			manager.RegisterExecutor(exec)
-			registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "mobile"}})
-			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-			if _, errRegister := manager.Register(t.Context(), auth); errRegister != nil {
-				t.Fatal(errRegister)
-			}
 			req := cliproxyexecutor.Request{Model: "mobile", Payload: []byte(`{
 				"model":"mobile","reasoning":{"effort":"low","summary":"auto"},
 				"input":[{"type":"configuration_update","reasoning":{"effort":"medium"}},
 				         {"role":"user","content":"hello"},
 				         {"type":"configuration_update","reasoning":{"effort":"xhigh"}}]
 			}`)}
-			var intercepted translator.Format
 			opts := cliproxyexecutor.Options{
 				SourceFormat: translator.FormatOpenAIResponse, Stream: stream,
-				RequestAfterAuthInterceptor: func(_ context.Context, r cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
-					intercepted = r.ToFormat
-					return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
-				},
 			}
-			providers := []string{auth.Provider}
-			if stream {
-				result, err := manager.ExecuteStream(t.Context(), providers, req, opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for chunk := range result.Chunks {
-					if chunk.Err != nil {
-						t.Fatal(chunk.Err)
-					}
-				}
-			} else if _, err := manager.Execute(t.Context(), providers, req, opts); err != nil {
-				t.Fatal(err)
-			}
-			if intercepted != translator.FormatOpenAIResponse {
-				t.Errorf("after-auth format = %q, want Responses", intercepted)
+			if got := runNativeResponsesManager(t, exec, auth, req, opts).ToFormat; got != translator.FormatOpenAIResponse {
+				t.Errorf("after-auth format = %q, want Responses", got)
 			}
 		})
+	}
+}
+
+func TestOpenAICompatExecutorNativeResponsesRoutedAlias(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("native=%t/stream=%t", native, stream), func(t *testing.T) {
+				path, format := "/v1/chat/completions", translator.FormatOpenAI
+				if native {
+					path, format = "/v1/responses", translator.FormatOpenAIResponse
+				}
+				exec, auth := newNativeResponsesTestExecutor(t, func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					if r.URL.Path != path || ojson.GetBytes(body, "model").String() != "shared" {
+						t.Errorf("upstream = %s %s, want %s for shared", r.URL.Path, body, path)
+					}
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+					}
+					switch {
+					case r.URL.Path == "/v1/responses" && stream:
+						_, _ = io.WriteString(w, nativeResponsesCreated+nativeResponsesCompleted)
+					case r.URL.Path == "/v1/responses":
+						_, _ = io.WriteString(w, nativeResponsesReply)
+					case stream:
+						_, _ = io.WriteString(w, `data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+					default:
+						_, _ = io.WriteString(w, `{"id":"chatcmpl_1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+					}
+				})
+				exec.cfg.OpenAICompatibility[0].Models = []config.OpenAICompatibilityModel{
+					{Name: "shared", Alias: "desktop", NativeResponses: !native},
+					{Name: "shared", Alias: "mobile", NativeResponses: native},
+				}
+				// The model router selected mobile while the caller's model stays in metadata.
+				req := cliproxyexecutor.Request{Model: "mobile", Payload: []byte(`{"model":"public-model","input":"hi"}`)}
+				opts := cliproxyexecutor.Options{
+					Stream: stream, SourceFormat: translator.FormatOpenAIResponse,
+					Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "public-model"},
+				}
+				got := runNativeResponsesManager(t, exec, auth, req, opts)
+				if got.ToFormat != format || got.RequestedModel != "public-model" || got.Model != "shared" {
+					t.Errorf("after auth: format=%s requested=%s upstream=%s", got.ToFormat, got.RequestedModel, got.Model)
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAICompatExecutorNativeResponsesCompatInput(t *testing.T) {
+	const payload = `{"model":"mobile","input":[{"type":"agent_message","author":"sender","recipient":"worker",
+		"internal_chat_message_metadata_passthrough":{"turn_id":"private"},"content":[{"type":"input_text","text":"hello"}]},
+		{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"result"}]}`
+	for _, compat := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("compat=%t/stream=%t", compat, stream), func(t *testing.T) {
+				exec, auth := newNativeResponsesTestExecutor(t, func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					item := ojson.GetBytes(body, "input.0")
+					if r.URL.Path != "/v1/responses" || ojson.GetBytes(body, "input.2.call_id").String() != "call_1" {
+						t.Errorf("unexpected request %s: %s", r.URL.Path, body)
+					}
+					if compat {
+						if item.Get("type").String() != "message" || item.Get("role").String() != "user" ||
+							item.Get("content.0.text").String() != "hello" || item.Get("author").Exists() ||
+							item.Get("recipient").Exists() || item.Get("internal_chat_message_metadata_passthrough").Exists() {
+							t.Errorf("expected portable user message, got %s", item.Raw)
+						}
+					} else if item.Raw != ojson.Get(payload, "input.0").Raw {
+						t.Errorf("compatibility disabled, item changed: %s", item.Raw)
+					}
+					if stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, nativeResponsesCreated+nativeResponsesCompleted)
+					} else {
+						_, _ = io.WriteString(w, nativeResponsesReply)
+					}
+				})
+				exec.cfg.OpenAICompatibility[0].Models[0].IsCompat = compat
+				req := cliproxyexecutor.Request{Model: "mobile", Payload: []byte(payload)}
+				opts := cliproxyexecutor.Options{SourceFormat: translator.FormatOpenAIResponse, Stream: stream}
+				runNativeResponsesManager(t, exec, auth, req, opts)
+			})
+		}
 	}
 }
 
