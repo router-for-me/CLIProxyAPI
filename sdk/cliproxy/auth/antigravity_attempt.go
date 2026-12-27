@@ -116,7 +116,10 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 			defer m.mu.RUnlock()
 			// The source model's scheduler shard may have an older copy of the
 			// target state. Use the live state only for the same credential.
-			if current := m.auths[auth.ID]; current != nil && current.RegistrationEpoch == auth.RegistrationEpoch && current.CredentialVersion == auth.CredentialVersion {
+			if current := m.auths[auth.ID]; current != nil &&
+				current.RegistrationEpoch == auth.RegistrationEpoch &&
+				strings.EqualFold(strings.TrimSpace(current.Provider), strings.TrimSpace(auth.Provider)) &&
+				(current.CredentialVersion == auth.CredentialVersion || sameAntigravityRequestCredential(auth, current, false)) {
 				auth = current
 			}
 		}
@@ -177,6 +180,22 @@ func isNonForcedAntigravityCapacity503ResultError(err *Error) bool {
 		isAntigravityCreditsCapacity503(err)
 }
 
+func isActiveCapacity503ModelState(state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if isNonForcedAntigravityCapacity503ResultError(state.LastError) {
+		return true
+	}
+	// When a refresh strips an overlaying 401 error, LastError becomes nil while
+	// nonAuthNonQuotaCooldownUntil > now with zero/expired non-capacity deadlines
+	// uniquely identifies a surviving non-forced Antigravity capacity 503.
+	return state.LastError == nil &&
+		state.nonAuthNonQuotaCooldownUntil.After(now) &&
+		!state.nonAuthNonCapacityCooldownUntil.After(now) &&
+		!state.nonCapacityCooldownUntil.After(now)
+}
+
 // hasActiveAntigravityCredentialLockout reports whether auth is subject to a
 // credential-wide lockout (disabled, sign-in required, unauthorized failure,
 // credential retry/forced cooldown, credential_quota, active 402, or permanent
@@ -213,7 +232,7 @@ func antigravityCreditsAllowsModelState(auth *Auth, state *ModelState, now time.
 	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) {
 		return false
 	}
-	isCapacity503 := isNonForcedAntigravityCapacity503ResultError(state.LastError)
+	isCapacity503 := isActiveCapacity503ModelState(state, now)
 	if state.nonQuotaCooldownUntil.After(now) && !isCapacity503 {
 		return false
 	}
@@ -252,7 +271,7 @@ func antigravityCreditsAllowsSwitchedModelState(auth *Auth, state *ModelState, n
 	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) {
 		return false
 	}
-	isCapacity503 := isNonForcedAntigravityCapacity503ResultError(state.LastError)
+	isCapacity503 := isActiveCapacity503ModelState(state, now)
 	if state.nonQuotaCooldownUntil.After(now) && !isCapacity503 {
 		return false
 	}
@@ -362,7 +381,7 @@ func antigravityCreditsAllowsTargetQuota(auth *Auth, state *ModelState, now time
 		}
 		return isAntigravityCreditsQuota429(state.LastError, antigravityCreditsRetryHintFromError(state.LastError))
 	}
-	return isNonForcedAntigravityCapacity503ResultError(state.LastError)
+	return isActiveCapacity503ModelState(state, now)
 }
 
 const antigravityCreditsRetryHintKey = "antigravity_credits_retry_hint_ns"

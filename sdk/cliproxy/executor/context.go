@@ -9,6 +9,7 @@ type downstreamWebsocketContextKey struct{}
 type requireUpstreamWebsocketContextKey struct{}
 type upstreamAttemptTrackerContextKey struct{}
 type localWebsocketTurnTrackerContextKey struct{}
+type duplexWebsocketTerminalErrorTrackerContextKey struct{}
 type continuityWaitObserverContextKey struct{}
 
 // ContinuityWaitObserver notifies a downstream transport when a real continuity wait starts and ends.
@@ -24,6 +25,11 @@ type upstreamAttemptTracker struct {
 
 type localWebsocketTurnTracker struct {
 	executed atomic.Bool
+}
+
+type duplexWebsocketTerminalErrorTracker struct {
+	sentSeq     atomic.Uint64
+	terminalSeq atomic.Uint64
 }
 
 // WithDownstreamWebsocket marks the current request as coming from a downstream websocket connection.
@@ -42,6 +48,23 @@ func DownstreamWebsocket(ctx context.Context) bool {
 	raw := ctx.Value(downstreamWebsocketContextKey{})
 	enabled, ok := raw.(bool)
 	return ok && enabled
+}
+
+// WithoutWebsocketTransport returns a child context detached from outer downstream
+// websocket transport state and per-turn attempt/local-turn trackers while preserving
+// cancellation, auth, tracing, and usage values.
+func WithoutWebsocketTransport(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, downstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, requireUpstreamWebsocketContextKey{}, false)
+	ctx = context.WithValue(ctx, websocketInputKey{}, nil)
+	ctx = context.WithValue(ctx, localWebsocketTurnTrackerContextKey{}, nil)
+	ctx = context.WithValue(ctx, duplexWebsocketTerminalErrorTrackerContextKey{}, nil)
+	ctx = context.WithValue(ctx, upstreamAttemptTrackerContextKey{}, nil)
+	ctx = context.WithValue(ctx, continuityWaitObserverContextKey{}, nil)
+	return ctx
 }
 
 // WithRequiredUpstreamWebsocket marks a request whose incremental context is valid only on the current upstream websocket.
@@ -94,7 +117,7 @@ func UpstreamAttempted(ctx context.Context) bool {
 // SetUpstreamAttemptModel records a provider-selected model for this attempt.
 func SetUpstreamAttemptModel(ctx context.Context, model string) {
 	if ctx != nil {
-		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok {
+		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok && tracker != nil {
 			tracker.model.Store(&model)
 		}
 	}
@@ -103,7 +126,7 @@ func SetUpstreamAttemptModel(ctx context.Context, model string) {
 // UpstreamAttemptModel reports the provider-selected model, if any.
 func UpstreamAttemptModel(ctx context.Context) string {
 	if ctx != nil {
-		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok {
+		if tracker, ok := ctx.Value(upstreamAttemptTrackerContextKey{}).(*upstreamAttemptTracker); ok && tracker != nil {
 			if model := tracker.model.Load(); model != nil {
 				return *model
 			}
@@ -155,6 +178,59 @@ func LocalWebsocketTurnExecuted(ctx context.Context) bool {
 	}
 	tracker, ok := ctx.Value(localWebsocketTurnTrackerContextKey{}).(*localWebsocketTurnTracker)
 	return ok && tracker != nil && tracker.executed.Load()
+}
+
+// WithDuplexWebsocketTerminalErrorTracker installs a per-chunk tracker that
+// binds a duplex websocket payload chunk's sequence number to its paired
+// terminal StreamChunk.Err across the data channel.
+func WithDuplexWebsocketTerminalErrorTracker(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, duplexWebsocketTerminalErrorTrackerContextKey{}, &duplexWebsocketTerminalErrorTracker{})
+}
+
+// RecordDuplexWebsocketDataChunk records the 1-based sequence number of each
+// data chunk immediately before it is sent on the stream data channel. When
+// pairedTerminalError is true, that exact sequence number is marked as paired
+// with a terminal StreamChunk.Err.
+func RecordDuplexWebsocketDataChunk(ctx context.Context, pairedTerminalError bool) {
+	if ctx == nil {
+		return
+	}
+	tracker, ok := ctx.Value(duplexWebsocketTerminalErrorTrackerContextKey{}).(*duplexWebsocketTerminalErrorTracker)
+	if !ok || tracker == nil {
+		return
+	}
+	seq := tracker.sentSeq.Add(1)
+	if pairedTerminalError {
+		tracker.terminalSeq.Store(seq)
+	}
+}
+
+// ResetDuplexWebsocketTerminalErrorTracker resets the per-chunk sequence
+// counters before a new auth attempt.
+func ResetDuplexWebsocketTerminalErrorTracker(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	tracker, ok := ctx.Value(duplexWebsocketTerminalErrorTrackerContextKey{}).(*duplexWebsocketTerminalErrorTracker)
+	if !ok || tracker == nil {
+		return
+	}
+	tracker.sentSeq.Store(0)
+	tracker.terminalSeq.Store(0)
+}
+
+// IsDuplexWebsocketTerminalErrorChunk reports whether the 1-based data chunk
+// sequence number chunkSeq was emitted as a payload paired with a terminal
+// StreamChunk.Err.
+func IsDuplexWebsocketTerminalErrorChunk(ctx context.Context, chunkSeq uint64) bool {
+	if ctx == nil || chunkSeq == 0 {
+		return false
+	}
+	tracker, ok := ctx.Value(duplexWebsocketTerminalErrorTrackerContextKey{}).(*duplexWebsocketTerminalErrorTracker)
+	return ok && tracker != nil && tracker.terminalSeq.Load() == chunkSeq
 }
 
 // WithContinuityWaitObserver attaches an observer notified only while a real continuity wait is active.

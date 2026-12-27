@@ -161,11 +161,87 @@ func IsAntigravityContinuationBudgetExhaustedError(statusCode int, body []byte) 
 	return false
 }
 
-// IsNonTerminalAntigravityFinishReason reports whether reason indicates a
-// non-terminal continuation boundary (finishReason == "CONTINUATION") rather
-// than turn completion.
-func IsNonTerminalAntigravityFinishReason(reason string) bool {
+func isAntigravityContinuationFinishReason(reason string) bool {
 	return strings.EqualFold(strings.TrimSpace(reason), "CONTINUATION")
+}
+
+// IsNonTerminalAntigravityFinishReason reports whether reason indicates a
+// non-terminal finish reason ("CONTINUATION", "FINISH_REASON_UNSPECIFIED", or
+// "0") rather than turn completion.
+func IsNonTerminalAntigravityFinishReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "CONTINUATION", "FINISH_REASON_UNSPECIFIED", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalAntigravityFinishReason reports whether reason indicates a
+// terminal candidate finish reason rather than an empty, unspecified, or
+// continuation marker.
+func IsTerminalAntigravityFinishReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" || trimmed == "0" || strings.EqualFold(trimmed, "FINISH_REASON_UNSPECIFIED") {
+		return false
+	}
+	return !IsNonTerminalAntigravityFinishReason(trimmed)
+}
+
+func antigravityCandidateFinishReason(cand ojson.Result) (string, bool) {
+	for _, key := range []string{"finishReason", "finish_reason"} {
+		fr := cand.Get(key)
+		if !fr.Exists() || (fr.Type != ojson.String && fr.Type != ojson.Number) {
+			continue
+		}
+		if fr.Type == ojson.Number {
+			if fr.Float() == 0 {
+				return "0", true
+			}
+			return strings.TrimSpace(fr.String()), true
+		}
+		if trimmed := strings.TrimSpace(fr.String()); trimmed != "" {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+func antigravityCandidatesHaveTerminalFinishReason(candidates ojson.Result) bool {
+	if !candidates.IsArray() {
+		return false
+	}
+	found := false
+	candidates.ForEach(func(_, cand ojson.Result) bool {
+		if !cand.IsObject() {
+			return true
+		}
+		if reason, ok := antigravityCandidateFinishReason(cand); ok && IsTerminalAntigravityFinishReason(reason) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// HasTerminalAntigravityFinishReason reports whether payload contains any
+// candidate under candidates or response.candidates with a terminal
+// finishReason or finish_reason value.
+func HasTerminalAntigravityFinishReason(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	if !root.IsObject() {
+		return false
+	}
+	for _, path := range []string{"candidates", "response.candidates"} {
+		if antigravityCandidatesHaveTerminalFinishReason(root.Get(path)) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractAntigravityRequestContinuationTokenResult(root ojson.Result) string {
@@ -285,10 +361,10 @@ func ExtractAntigravityContinuationToken(payload []byte) (token string, isContin
 		}
 	}
 
-	if IsNonTerminalAntigravityFinishReason(finishReason) {
+	if isAntigravityContinuationFinishReason(finishReason) {
 		return strings.Clone(tok), true
 	}
-	if finishReason != "" {
+	if finishReason != "" && !IsNonTerminalAntigravityFinishReason(finishReason) {
 		return "", false
 	}
 	if tok != "" {
@@ -353,15 +429,16 @@ func nextAntigravityContinuationRequestID(current string) string {
 }
 
 // StripAntigravityIntermediateContinuationPayload removes non-terminal
-// finishReason=="CONTINUATION" and continuationToken from an intermediate leg
-// frame before forwarding to non-native downstream translators so they do not
-// prematurely emit finish_reason or message_stop mid-continuation.
+// finishReason values (such as "CONTINUATION", "FINISH_REASON_UNSPECIFIED", or
+// "0") and continuationToken from an intermediate frame before forwarding to
+// non-native downstream translators so they do not prematurely emit
+// finish_reason or message_stop mid-stream.
 func StripAntigravityIntermediateContinuationPayload(payload []byte) []byte {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return payload
 	}
-	if !bytes.Contains(payload, []byte("CONTINUATION")) &&
-		!bytes.Contains(payload, []byte("continuation")) &&
+	if !bytes.Contains(payload, []byte("finishReason")) &&
+		!bytes.Contains(payload, []byte("finish_reason")) &&
 		!bytes.Contains(payload, []byte("continuationToken")) &&
 		!bytes.Contains(payload, []byte("continuation_token")) {
 		return payload
@@ -427,15 +504,18 @@ func AntigravityContinuationFrameHasContent(payload []byte) bool {
 			continue
 		}
 		for _, part := range parts.Array() {
+			if !part.IsObject() {
+				continue
+			}
 			if part.Get("text").String() != "" ||
 				strings.TrimSpace(part.Get("thoughtSignature").String()) != "" ||
 				strings.TrimSpace(part.Get("thought_signature").String()) != "" ||
-				part.Get("functionCall").Exists() || part.Get("function_call").Exists() ||
-				part.Get("inlineData").Exists() || part.Get("inline_data").Exists() ||
-				part.Get("fileData").Exists() || part.Get("file_data").Exists() ||
-				part.Get("executableCode").Exists() || part.Get("executable_code").Exists() ||
-				part.Get("codeExecutionResult").Exists() || part.Get("code_execution_result").Exists() ||
-				part.Get("audioTranscription").Exists() || part.Get("audio_transcription").Exists() {
+				part.Get("functionCall").IsObject() || part.Get("function_call").IsObject() ||
+				part.Get("inlineData").IsObject() || part.Get("inline_data").IsObject() ||
+				part.Get("fileData").IsObject() || part.Get("file_data").IsObject() ||
+				part.Get("executableCode").IsObject() || part.Get("executable_code").IsObject() ||
+				part.Get("codeExecutionResult").IsObject() || part.Get("code_execution_result").IsObject() ||
+				part.Get("audioTranscription").IsObject() || part.Get("audio_transcription").IsObject() {
 				return true
 			}
 		}
@@ -444,30 +524,49 @@ func AntigravityContinuationFrameHasContent(payload []byte) bool {
 }
 
 // SynthesizeAntigravityMaxTokensPayload replaces finishReason "CONTINUATION"
-// (or missing finishReason) with "MAX_TOKENS" and removes continuationToken
-// when all 32 continuation legs exhaust without a terminal finish.
+// (or missing finishReason) with "MAX_TOKENS", normalizes missing or malformed
+// candidates containers into a single-element array, and drops secondary
+// candidates[1:] when continuation legs exhaust without a terminal finish.
 func SynthesizeAntigravityMaxTokensPayload(lastPayload []byte) []byte {
+	const fallbackPayload = `{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}`
 	trimmed := bytes.TrimSpace(lastPayload)
 	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		doc := ojson.NewDocString(`{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}`)
+		doc := ojson.NewDocString(fallbackPayload)
 		return doc.Bytes()
 	}
 	doc := ojson.NewDoc(trimmed)
+	if !doc.Get("@this").IsObject() {
+		doc = ojson.NewDocString(fallbackPayload)
+		return doc.Bytes()
+	}
 	switch {
 	case doc.Get("response").IsObject():
-		_ = doc.Set("response.candidates.0.finishReason", "MAX_TOKENS")
-		_ = doc.Delete("response.candidates.0.finish_reason")
-		_ = doc.Delete("response.candidates.0.continuationToken")
-		_ = doc.Delete("response.candidates.0.continuation_token")
-	case doc.Get("candidates.0").Exists():
-		_ = doc.Set("candidates.0.finishReason", "MAX_TOKENS")
-		_ = doc.Delete("candidates.0.finish_reason")
-		_ = doc.Delete("candidates.0.continuationToken")
-		_ = doc.Delete("candidates.0.continuation_token")
+		synthesizeAntigravityMaxTokensCandidatesDoc(doc, "response.candidates")
+	case doc.Get("candidates").IsArray() && doc.Get("candidates.0").IsObject():
+		synthesizeAntigravityMaxTokensCandidatesDoc(doc, "candidates")
 	default:
-		_ = doc.Set("response.candidates.0.finishReason", "MAX_TOKENS")
+		_ = doc.Delete("candidates")
+		_ = doc.SetRaw("response", `{"candidates":[{"finishReason":"MAX_TOKENS"}]}`)
 	}
 	return doc.Bytes()
+}
+
+func synthesizeAntigravityMaxTokensCandidatesDoc(doc *ojson.Doc, candidatesPath string) {
+	candidates := doc.Get(candidatesPath)
+	cand0Path := candidatesPath + ".0"
+	if !candidates.IsArray() || !doc.Get(cand0Path).IsObject() {
+		_ = doc.SetRaw(candidatesPath, `[{"finishReason":"MAX_TOKENS"}]`)
+		return
+	}
+	_ = doc.Set(cand0Path+".finishReason", "MAX_TOKENS")
+	_ = doc.Delete(cand0Path + ".finish_reason")
+	_ = doc.Delete(cand0Path + ".continuationToken")
+	_ = doc.Delete(cand0Path + ".continuation_token")
+	if len(candidates.Array()) > 1 {
+		if cand0 := doc.Get(cand0Path); cand0.IsObject() && cand0.Raw != "" {
+			_ = doc.SetRaw(candidatesPath, "["+cand0.Raw+"]")
+		}
+	}
 }
 
 // SynthesizeAntigravityTerminalMaxTokensFrame builds a fresh single-candidate
@@ -805,9 +904,14 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	}
 
 	outDoc := ojson.NewDocString("{}")
-	for _, field := range []string{"project", "userAgent", "requestType", "requestId"} {
-		if v := getFirstWinsAntigravityObjectField(root, field); v.Exists() && v.Type != ojson.Null {
-			_ = outDoc.SetRaw(field, v.Raw)
+	for _, field := range [][2]string{
+		{"project", ""},
+		{"userAgent", "user_agent"},
+		{"requestType", "request_type"},
+		{"requestId", "request_id"},
+	} {
+		if v := resolveCompactAntigravityEnvelopeField(root, field[0], field[1]); v.Exists() {
+			_ = outDoc.SetRaw(field[0], v.Raw)
 		}
 	}
 	if trimmedModel != "" {
@@ -815,12 +919,15 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	} else if v := getFirstWinsAntigravityObjectField(root, "model"); v.Exists() && v.Type == ojson.String {
 		_ = outDoc.Set("model", v.String())
 	}
-	if v := getFirstWinsAntigravityObjectField(root, "enabledCreditTypes"); v.Exists() && v.IsArray() {
+	if v := resolveCompactAntigravityEnvelopeField(root, "enabledCreditTypes", "enabled_credit_types"); v.Exists() && v.IsArray() {
 		_ = outDoc.SetRaw("enabledCreditTypes", v.Raw)
 	}
 	root.ForEach(func(key, value ojson.Result) bool {
 		switch key.Str {
-		case "project", "userAgent", "requestType", "requestId", "model", "enabledCreditTypes",
+		case "project", "userAgent", "user_agent",
+			"requestType", "request_type",
+			"requestId", "request_id",
+			"model", "enabledCreditTypes", "enabled_credit_types",
 			"contents", "tools", "systemInstruction", "system_instruction",
 			"generationConfig", "generation_config",
 			"continuationToken", "continuation_token":
@@ -834,4 +941,23 @@ func BuildCompactAntigravityContinuationPayload(source []byte, modelID string) (
 	})
 	_ = outDoc.Set("request.continuationToken", token)
 	return outDoc.Bytes(), true
+}
+
+func resolveCompactAntigravityEnvelopeField(root ojson.Result, camel, snake string) ojson.Result {
+	camelVal := getFirstWinsAntigravityObjectField(root, camel)
+	var snakeVal ojson.Result
+	if snake != "" {
+		snakeVal = getFirstWinsAntigravityObjectField(root, snake)
+	}
+	if camelVal.Exists() && camelVal.Type != ojson.Null {
+		if camelVal.Type == ojson.String && strings.TrimSpace(camelVal.Str) == "" &&
+			snakeVal.Exists() && snakeVal.Type == ojson.String && strings.TrimSpace(snakeVal.Str) != "" {
+			return snakeVal
+		}
+		return camelVal
+	}
+	if snakeVal.Exists() && snakeVal.Type != ojson.Null {
+		return snakeVal
+	}
+	return ojson.Result{}
 }

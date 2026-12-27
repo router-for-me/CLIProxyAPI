@@ -66,6 +66,37 @@ func TestMetaExecutor_MuseToolsReachUpstream(t *testing.T) {
 	}
 }
 
+func TestMetaExecutor_InlineToolRefsBeforePayload(t *testing.T) {
+	exec := NewMetaExecutor(&config.Config{Payload: config.PayloadConfig{
+		Override: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "muse-*"}},
+			Params: map[string]any{"tools.0.parameters.properties.q.minLength": 2},
+		}},
+	}})
+	req := cliproxyexecutor.Request{Model: "muse-ember-1.1", Payload: []byte(`{"input":"hello","tools":[
+		{"type":"function","name":"lookup","parameters":{"type":"object","definitions":{"q":{"type":"string","minLength":1}},"properties":{"q":{"$ref":"#/definitions/q"}}}},
+		{"type":"namespace","name":"mcp__codex_app","tools":[
+			{"type":"function","name":"request_environment_input","parameters":{
+				"type":"object","properties":{"target":{"$ref":"#/$defs/value"}},
+				"$defs":{"value":{"anyOf":[{"type":"string"},{"type":"array","items":{"$ref":"#/$defs/value"}}]}}
+			}}
+		]}
+	]}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("codex")}
+	prepared, err := exec.prepareResponsesRequest(context.Background(), &cliproxyauth.Auth{}, req, opts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := ojson.GetBytes(prepared.body, "tools.0.parameters")
+	if params.Get("definitions").Exists() || params.Get("properties.q.minLength").Int() != 2 || params.Get("properties.q.type").String() != "string" {
+		t.Fatalf("expected expanded schema with final payload override: %s", params.Raw)
+	}
+	nested := ojson.GetBytes(prepared.body, "tools.1.tools.0.parameters")
+	if nested.Get("$defs").Exists() || nested.Get("properties.target.anyOf.0.type").String() != "string" || !nested.Get("properties.target.anyOf.1.items").IsObject() || nested.Get("properties.target.anyOf.1.items.$ref").Exists() {
+		t.Fatalf("expected expanded schema without recursion: %s", nested.Raw)
+	}
+}
+
 func TestMetaExecutor_MuseToolsPayloadRulesRemainFinal(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, remove := range []bool{false, true} {

@@ -136,6 +136,84 @@ func TestInteractionsAttachmentType(t *testing.T) {
 	}
 }
 
+func TestGeminiPartIsSendable(t *testing.T) {
+	objectKeys := []struct {
+		key string
+		val string
+	}{
+		{"functionCall", `{"name":"f","args":{}}`},
+		{"function_call", `{"name":"f","args":{}}`},
+		{"functionResponse", `{"name":"f","response":{}}`},
+		{"function_response", `{"name":"f","response":{}}`},
+		{"inlineData", `{"mimeType":"image/png","data":"aGk="}`},
+		{"inline_data", `{"mime_type":"image/png","data":"aGk="}`},
+		{"fileData", `{"mimeType":"image/png","fileUri":"gs://b/a.png"}`},
+		{"file_data", `{"mime_type":"image/png","file_uri":"gs://b/a.png"}`},
+		{"executableCode", `{"language":"PYTHON","code":"print(1)"}`},
+		{"executable_code", `{"language":"PYTHON","code":"print(1)"}`},
+		{"codeExecutionResult", `{"outcome":"OUTCOME_OK","output":"1"}`},
+		{"code_execution_result", `{"outcome":"OUTCOME_OK","output":"1"}`},
+	}
+
+	for _, entry := range objectKeys {
+		cases := []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{entry.key + " object standalone", `{"` + entry.key + `":` + entry.val + `}`, true},
+			{entry.key + " object with empty text", `{"text":"","` + entry.key + `":` + entry.val + `}`, true},
+			{entry.key + " object with whitespace text", `{"text":"  \n\t","` + entry.key + `":` + entry.val + `}`, true},
+			{entry.key + " object with null text", `{"text":null,"` + entry.key + `":` + entry.val + `}`, true},
+			{entry.key + " null standalone", `{"` + entry.key + `":null}`, false},
+			{entry.key + " null with empty text", `{"text":"","` + entry.key + `":null}`, false},
+			{entry.key + " string standalone", `{"` + entry.key + `":"invalid"}`, false},
+			{entry.key + " string with empty text", `{"text":"","` + entry.key + `":"invalid"}`, false},
+			{entry.key + " array with empty text", `{"text":"","` + entry.key + `":[]}`, false},
+			{entry.key + " number with empty text", `{"text":"","` + entry.key + `":123}`, false},
+			{entry.key + " bool with empty text", `{"text":"","` + entry.key + `":true}`, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := GeminiPartIsSendable([]byte(tc.raw)); got != tc.want {
+					t.Fatalf("GeminiPartIsSendable(%s) = %v, want %v", tc.raw, got, tc.want)
+				}
+			})
+		}
+	}
+
+	edgeCases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"non-empty text", `{"text":"hi"}`, true},
+		{"padded text", `{"text":"  hi  "}`, true},
+		{"empty text", `{"text":""}`, false},
+		{"whitespace text", `{"text":"  \n\t"}`, false},
+		{"null text", `{"text":null}`, false},
+		{"bool text", `{"text":false}`, false},
+		{"number text", `{"text":0}`, false},
+		{"object text", `{"text":{}}`, false},
+		{"array text", `{"text":[]}`, false},
+		{"empty object", `{}`, false},
+		{"thought metadata only", `{"thought":true}`, false},
+		{"thought signature only", `{"thoughtSignature":"sig"}`, false},
+		{"json null", `null`, false},
+		{"json array", `[]`, false},
+		{"json string", `"plain string"`, false},
+		{"empty bytes", ``, false},
+		{"malformed json", `{invalid`, false},
+	}
+	for _, tc := range edgeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := GeminiPartIsSendable([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("GeminiPartIsSendable(%s) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCountSendableGeminiPartsIgnoresBlankText(t *testing.T) {
 	parts := [][]byte{
 		[]byte(`{"text":""}`),
@@ -146,6 +224,24 @@ func TestCountSendableGeminiPartsIgnoresBlankText(t *testing.T) {
 		[]byte(`{"functionResponse":{"name":"f","response":{}}}`),
 	}
 	if got, want := CountSendableGeminiParts(parts), 4; got != want {
+		t.Fatalf("CountSendableGeminiParts = %d, want %d", got, want)
+	}
+}
+
+func TestCountSendableGeminiPartsHandlesNullAndCodeExecutionParts(t *testing.T) {
+	parts := [][]byte{
+		[]byte(`{"functionCall":null}`),
+		[]byte(`{"text":"","functionCall":null}`),
+		[]byte(`{"text":"","inlineData":null}`),
+		[]byte(`{}`),
+		[]byte(`{"text":"","function_call":{"name":"f","args":{}}}`),
+		[]byte(`{"text":"","function_response":{"name":"f","response":{}}}`),
+		[]byte(`{"text":"","executableCode":{"language":"PYTHON","code":"print(1)"}}`),
+		[]byte(`{"text":"","executable_code":{"language":"PYTHON","code":"print(1)"}}`),
+		[]byte(`{"text":"","codeExecutionResult":{"outcome":"OUTCOME_OK","output":"1"}}`),
+		[]byte(`{"text":"","code_execution_result":{"outcome":"OUTCOME_OK","output":"1"}}`),
+	}
+	if got, want := CountSendableGeminiParts(parts), 6; got != want {
 		t.Fatalf("CountSendableGeminiParts = %d, want %d", got, want)
 	}
 }

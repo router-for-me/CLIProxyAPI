@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -254,7 +253,8 @@ func hostModelExecuteClaude(ctx context.Context, hostCallbackID, execModel strin
 	if stream {
 		return hostModelStreamClaude(ctx, hostCallbackID, execModel, body)
 	}
-	raw, errCall := callHost(pluginabi.MethodHostModelExecute, hostModelExecutionRequest{
+	var resp pluginapi.HostModelExecutionResponse
+	errCall := hostFromContext(ctx).Do(pluginabi.MethodHostModelExecute, hostModelExecutionRequest{
 		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
 			EntryProtocol: "claude",
 			ExitProtocol:  "claude",
@@ -263,13 +263,9 @@ func hostModelExecuteClaude(ctx context.Context, hostCallbackID, execModel strin
 			Body:          body,
 		},
 		HostCallbackID: hostCallbackID,
-	})
+	}, &resp)
 	if errCall != nil {
 		return nil, hostHTTPStatusFromError(errCall), errCall
-	}
-	var resp pluginapi.HostModelExecutionResponse
-	if errDecode := json.Unmarshal(raw, &resp); errDecode != nil {
-		return nil, 0, errDecode
 	}
 	if resp.StatusCode >= 400 {
 		return nil, resp.StatusCode, fmt.Errorf("host model status %d", resp.StatusCode)
@@ -278,7 +274,8 @@ func hostModelExecuteClaude(ctx context.Context, hostCallbackID, execModel strin
 }
 
 func hostModelStreamClaude(ctx context.Context, hostCallbackID, execModel string, body []byte) ([]byte, int, error) {
-	raw, errCall := callHost(pluginabi.MethodHostModelExecuteStream, hostModelExecutionRequest{
+	var resp pluginapi.HostModelStreamResponse
+	errCall := hostFromContext(ctx).Do(pluginabi.MethodHostModelExecuteStream, hostModelExecutionRequest{
 		HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{
 			EntryProtocol: "claude",
 			ExitProtocol:  "claude",
@@ -287,32 +284,25 @@ func hostModelStreamClaude(ctx context.Context, hostCallbackID, execModel string
 			Body:          body,
 		},
 		HostCallbackID: hostCallbackID,
-	})
+	}, &resp)
 	if errCall != nil {
 		return nil, hostHTTPStatusFromError(errCall), errCall
 	}
-	var resp pluginapi.HostModelStreamResponse
-	if errDecode := json.Unmarshal(raw, &resp); errDecode != nil {
-		return nil, 0, errDecode
-	}
 	if resp.StatusCode >= 400 {
-		_ = closeHostModelStream(resp.StreamID)
+		_ = closeHostModelStream(ctx, resp.StreamID)
 		return nil, resp.StatusCode, fmt.Errorf("host model status %d", resp.StatusCode)
 	}
 	if strings.TrimSpace(resp.StreamID) == "" {
 		return nil, 0, fmt.Errorf("host model stream: empty stream_id")
 	}
-	defer func() { _ = closeHostModelStream(resp.StreamID) }()
+	defer func() { _ = closeHostModelStream(ctx, resp.StreamID) }()
 
 	var buf bytes.Buffer
 	for {
-		chunkRaw, errRead := callHost(pluginabi.MethodHostModelStreamRead, pluginapi.HostModelStreamReadRequest{StreamID: resp.StreamID})
+		var chunk pluginapi.HostModelStreamReadResponse
+		errRead := hostFromContext(ctx).Do(pluginabi.MethodHostModelStreamRead, pluginapi.HostModelStreamReadRequest{StreamID: resp.StreamID}, &chunk)
 		if errRead != nil {
 			return nil, hostHTTPStatusFromError(errRead), errRead
-		}
-		var chunk pluginapi.HostModelStreamReadResponse
-		if errDecode := json.Unmarshal(chunkRaw, &chunk); errDecode != nil {
-			return nil, 0, errDecode
 		}
 		if chunk.Error != "" {
 			code := hostHTTPStatusFromError(fmt.Errorf("%s", chunk.Error))
@@ -328,7 +318,7 @@ func hostModelStreamClaude(ctx context.Context, hostCallbackID, execModel string
 	return buf.Bytes(), http.StatusOK, nil
 }
 
-func closeHostModelStream(streamID string) error {
-	_, errCall := callHost(pluginabi.MethodHostModelStreamClose, pluginapi.HostModelStreamCloseRequest{StreamID: streamID})
+func closeHostModelStream(ctx context.Context, streamID string) error {
+	errCall := hostFromContext(ctx).Do(pluginabi.MethodHostModelStreamClose, pluginapi.HostModelStreamCloseRequest{StreamID: streamID}, nil)
 	return errCall
 }

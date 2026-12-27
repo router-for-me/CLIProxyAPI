@@ -273,7 +273,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: create auth directory: %w", err)
 	}
 
-	if handled, errCodex := cliproxyauth.PersistCodexAuthFile(ctx, path, auth); handled {
+	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
 		}
@@ -335,6 +335,7 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 	if err = s.upsertAuthRecord(ctx, relID, path); err != nil {
 		return "", err
 	}
+	auth.CommitCodexRefresh()
 	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
 		remoteDeleted := true
 		if s.db != nil || s.deleteAuthFn != nil {

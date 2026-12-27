@@ -50,14 +50,16 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	req.Payload = prepared.originalPayload
 	selection := prepared.model
 	doc := ojson.NewDoc(prepared.translated)
-	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+	if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 		return cliproxyexecutor.Response{}, errThinking
 	}
 	e.obfuscateSensitiveWordsDoc(doc)
 	helps.PrepareAntigravityClaudeStructuredOutputDoc(selection.ID, doc)
 	antigravitygemini.NormalizeAntigravityRequestDoc(doc)
+	antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(selection.ID, doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 	changedReplay, errReplay := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(ctx, selection.ID, req, opts, doc)
 	if errReplay != nil {
 		return cliproxyexecutor.Response{}, errReplay
@@ -110,13 +112,14 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 
 	helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
+	normalizeAntigravityV1InternalThinkingLevelDoc(doc)
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, to.String(), "request", prepared.originalTranslated, req, opts, baseModel))
 	helps.FinalizePayloadDoc(ctx, doc)
 	if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
 		return cliproxyexecutor.Response{}, errLabels
 	}
 	wireDoc := helps.FrameAntigravityV1InternalCountTokensDoc(doc)
-	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, wireDoc); errOwnership != nil {
+	if errOwnership := validateAntigravityRequestSignatureOwnershipForModel(ctx, wireDoc, selection.ID); errOwnership != nil {
 		return cliproxyexecutor.Response{}, errOwnership
 	}
 	if errProject := validateAntigravityUpstreamProjectDoc(wireDoc); errProject != nil {
@@ -140,6 +143,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -166,6 +170,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	)
 	for {
 		attemptReq := httpReq
+		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 		var errDo error
 		httpResp, errDo = helps.WithAntigravityHTTPClientTrace(httpClient, auth, "count_tokens").Do(attemptReq)
 		if errDo != nil {
@@ -277,24 +282,36 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 
 	logAntigravityUpstreamDiagnostics(auth, statusCode, httpResp.Header, bodyBytes)
-	if statusCode == http.StatusTooManyRequests {
-		if err429 := e.applyAntigravity429StateWithEvictAll(ctx, auth, selection.ID, false, httpResp.Header, bodyBytes, true); err429 != nil {
-			return cliproxyexecutor.Response{}, err429
-		}
-	}
+	_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, bodyBytes)
+	requestOnlyPolicy := policyReqTerm && !policyCredTerm
 	switch statusCode {
-	case http.StatusForbidden:
-		e.applyAntigravityForbiddenState(e.cfg, auth, bodyBytes)
-	case http.StatusPaymentRequired:
-		_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, bodyBytes)
-		if !(policyReqTerm && !policyCredTerm) {
-			if !antigravityCoolingDisabled(auth, e.cfg) {
-				markAntigravityCreditsPermanentlyDisabled(auth)
+	case http.StatusTooManyRequests:
+		if !policyReqTerm {
+			if err429 := e.applyAntigravity429StateWithEvictAll(ctx, auth, selection.ID, false, httpResp.Header, bodyBytes, true); err429 != nil {
+				return cliproxyexecutor.Response{}, err429
 			}
+		} else if policyCredTerm {
+			closeAntigravityAuthIdleTransports(auth)
+		}
+	case http.StatusForbidden:
+		if !requestOnlyPolicy {
+			e.applyAntigravityForbiddenState(e.cfg, auth, bodyBytes)
+		}
+	case http.StatusPaymentRequired:
+		if !policyReqTerm && !antigravityCoolingDisabled(auth, e.cfg) {
+			markAntigravityCreditsPermanentlyDisabled(auth)
+		}
+		if !requestOnlyPolicy {
 			closeAntigravityAuthIdleTransports(auth)
 		}
 	case http.StatusUnauthorized:
-		closeAntigravityAuthIdleTransports(auth)
+		if !requestOnlyPolicy {
+			closeAntigravityAuthIdleTransports(auth)
+		}
+	default:
+		if policyCredTerm {
+			closeAntigravityAuthIdleTransports(auth)
+		}
 	}
 	errStatus := annotateAntigravityUnauthorizedError(
 		newAntigravityStatusErrWithHeaders(statusCode, httpResp.Header, bodyBytes),

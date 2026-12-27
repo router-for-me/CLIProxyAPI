@@ -36,8 +36,11 @@ func ValidateAntigravityGeminiMedia(request ojson.Result) error {
 		return errMedia
 	}
 	instruction := request.Get("systemInstruction")
-	if !instruction.Exists() {
+	if !instruction.IsObject() {
 		instruction = request.Get("system_instruction")
+	}
+	if !instruction.IsObject() {
+		return nil
 	}
 	return validateAntigravityMediaParts(instruction.Get("parts"))
 }
@@ -47,10 +50,10 @@ func validateAntigravityMediaParts(parts ojson.Result) error {
 	visit := func(_, part ojson.Result) bool {
 		for _, fields := range [][2]string{{"inlineData", "inline_data"}, {"fileData", "file_data"}} {
 			media := part.Get(fields[0])
-			if !media.Exists() {
+			if !media.IsObject() {
 				media = part.Get(fields[1])
 			}
-			if media.Exists() {
+			if media.IsObject() {
 				if errValidate := ValidateAntigravityMediaMIMEType(antigravityMediaMIMEType(media)); errValidate != nil {
 					errMedia = errValidate
 					return false

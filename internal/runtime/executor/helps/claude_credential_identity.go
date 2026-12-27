@@ -3,8 +3,11 @@ package helps
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -15,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // ClaudeAgentSessionUUID maps the downstream agent conversation to one stable UUID,
@@ -28,16 +32,206 @@ func ClaudeAgentSessionUUID(headers http.Header, originalPayload, translatedPayl
 // execution metadata, or the stable derived conversation root.
 func ClaudeAgentSessionUUIDForRequest(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
 	if !confirmedClaudeCode {
-		headers = headers.Clone()
-		for key := range headers {
-			if strings.EqualFold(key, "X-Claude-Code-Session-Id") {
-				delete(headers, key)
-			}
-		}
-		originalPayload = withoutClaudeMetadataUserID(originalPayload)
-		translatedPayload = withoutClaudeMetadataUserID(translatedPayload)
+		headers, originalPayload, translatedPayload = stripUnconfirmedClaudeSessionSignals(headers, originalPayload, translatedPayload)
 	}
 	return claudeAgentSessionUUID(headers, originalPayload, translatedPayload, metadataSets...)
+}
+
+// ClaudeAgentSessionUUIDForRequestWithCredential resolves the outbound Claude
+// session UUID for the selected credential. Confirmed native Claude Code
+// callers preserve their native session ID, while unconfirmed callers derive a
+// deterministic RFC 4122 UUIDv4 scoped to both the conversation and the
+// selected credential so different credentials do not share a cloaked
+// session_id upstream.
+func ClaudeAgentSessionUUIDForRequestWithCredential(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, auth *cliproxyauth.Auth, apiKey string, metadataSets ...map[string]any) string {
+	if confirmedClaudeCode {
+		return claudeAgentSessionUUID(headers, originalPayload, translatedPayload, metadataSets...)
+	}
+	headers, originalPayload, translatedPayload = stripUnconfirmedClaudeSessionSignals(headers, originalPayload, translatedPayload)
+	identity := extractClaudeAgentSessionIdentity(headers, originalPayload, translatedPayload, metadataSets...)
+	if identity == "" {
+		return uuid.NewString()
+	}
+	credScope := ClaudeCredentialSessionScope(auth, apiKey)
+	if credScope != "" {
+		stableInput := "cli-proxy-api\x00claude\x00agent-conversation\x00cred\x00" + credScope + "\x00" + identity
+		return claudeDeterministicUUIDv4(stableInput)
+	}
+	stableInput := "cli-proxy-api\x00claude\x00agent-conversation\x00" + identity
+	return claudeDeterministicUUIDv4(stableInput)
+}
+
+const openCodeSessionHeader = "X-Opencode-Session-Id"
+
+// ClaudeDatePinSessionIDForRequest returns the credential-independent session
+// key used locally (and in KV) for session date pinning. It preserves the
+// exact legacy primary identity extraction and SHA-1 UUID derivation so
+// existing persisted date pins (including multi-turn message-hash keys) remain
+// readable across upgrades and credential switches; this identifier is never
+// sent upstream. For non-native OpenCode child requests carrying the parent
+// session in X-Session-Id (or X-Session-Affinity) alongside a distinct
+// x-opencode-session-id header, the date pin is keyed on x-opencode-session-id
+// without changing routing affinity. For unconfirmed callers without a stronger
+// explicit non-Claude session identity that supply a valid Claude session UUID
+// (X-Claude-Code-Session-Id or metadata.user_id), the date pin is keyed on the
+// downstream caller scope plus that canonical UUID so fixed opening preambles
+// and per-request cch hashes cannot flip currentDate mid-session.
+func ClaudeDatePinSessionIDForRequest(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
+	return ClaudeDatePinSessionIDForRequestWithContext(context.Background(), headers, originalPayload, translatedPayload, confirmedClaudeCode, metadataSets...)
+}
+
+// ClaudeDatePinSessionIDForRequestWithContext resolves the local date-pin
+// session key while also falling back to APIKeyFromContext(ctx) when caller
+// scope metadata is not present in metadataSets.
+func ClaudeDatePinSessionIDForRequestWithContext(ctx context.Context, headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
+	rawHeaders := headers
+	rawOriginalPayload := originalPayload
+	rawTranslatedPayload := translatedPayload
+	if !confirmedClaudeCode {
+		headers, originalPayload, translatedPayload = stripUnconfirmedClaudeSessionSignals(headers, originalPayload, translatedPayload)
+	}
+	identity := extractClaudeDatePinSessionIdentity(headers, originalPayload, translatedPayload, confirmedClaudeCode, metadataSets...)
+	if !confirmedClaudeCode && !isStrongExplicitDatePinIdentity(identity) {
+		if claudeUUID, agentID := extractUnconfirmedClaudeSessionDatePinUUID(rawHeaders, rawOriginalPayload, rawTranslatedPayload); claudeUUID != "" {
+			callerScope := resolveClaudeDatePinCallerScope(ctx, metadataSets...)
+			stableInput := "cli-proxy-api\x00claude\x00date-pin\x00unconfirmed-session\x00" + callerScope + "\x00" + claudeUUID
+			if agentID != "" {
+				stableInput += "\x00agent\x00" + agentID
+			}
+			return uuid.NewSHA1(uuid.NameSpaceOID, []byte(stableInput)).String()
+		}
+	}
+	if identity == "" {
+		return ""
+	}
+	if strings.HasPrefix(identity, "claude:") {
+		if parsed, errParse := uuid.Parse(strings.TrimPrefix(identity, "claude:")); errParse == nil {
+			return parsed.String()
+		}
+	}
+	if parsed, errParse := uuid.Parse(identity); errParse == nil {
+		return parsed.String()
+	}
+	stableInput := "cli-proxy-api\x00claude\x00agent-conversation\x00" + identity
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(stableInput)).String()
+}
+
+func isStrongExplicitDatePinIdentity(identity string) bool {
+	if identity == "" {
+		return false
+	}
+	return !strings.HasPrefix(identity, "msg:") &&
+		!strings.HasPrefix(identity, "derived:") &&
+		!strings.HasPrefix(identity, "clientreq:")
+}
+
+func resolveClaudeDatePinCallerScope(ctx context.Context, metadataSets ...map[string]any) string {
+	for _, metadata := range metadataSets {
+		if scope := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey); scope != "" {
+			return scope
+		}
+	}
+	if ctx != nil {
+		if scope := cliproxysession.CallerScope(APIKeyFromContext(ctx)); scope != "" {
+			return scope
+		}
+	}
+	return ""
+}
+
+func normalizeUnconfirmedClaudeDatePinAgentID(raw string) string {
+	agentID := cliproxysession.NormalizeExplicitID(raw)
+	if agentID == "" || agentID == ClaudeCodeMainAgentID {
+		return ""
+	}
+	return agentID
+}
+
+func extractClaudeMetadataAgentID(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	root := util.ParseGJSONBytesNoCopy(payload)
+	if !root.IsObject() {
+		return ""
+	}
+	for _, path := range []string{"metadata.agent_id", "metadata.subagent_id"} {
+		if agentID := cliproxysession.NormalizeExplicitID(root.Get(path).String()); agentID != "" {
+			return agentID
+		}
+	}
+	if !root.Get("contents").Exists() {
+		if reqRoot := root.Get("request"); reqRoot.IsObject() {
+			for _, path := range []string{"metadata.agent_id", "metadata.subagent_id"} {
+				if agentID := cliproxysession.NormalizeExplicitID(reqRoot.Get(path).String()); agentID != "" {
+					return agentID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyClaudeMetadataAgentID(originalPayload, translatedPayload []byte) string {
+	if agentID := extractClaudeMetadataAgentID(originalPayload); agentID != "" {
+		return agentID
+	}
+	if len(translatedPayload) > 0 && !bytes.Equal(originalPayload, translatedPayload) {
+		return extractClaudeMetadataAgentID(translatedPayload)
+	}
+	return ""
+}
+
+func extractUnconfirmedClaudeSessionDatePinUUID(headers http.Header, originalPayload, translatedPayload []byte) (string, string) {
+	headerAgentID := normalizedSessionHeaderValue(headers, ClaudeCodeAgentHeader)
+	if rawHeader := normalizedSessionHeaderValue(headers, ClaudeCodeSessionHeader); rawHeader != "" {
+		if parsed, errParse := uuid.Parse(rawHeader); errParse == nil {
+			agentID := headerAgentID
+			if agentID == "" {
+				agentID = firstNonEmptyClaudeMetadataAgentID(originalPayload, translatedPayload)
+			}
+			if agentID == "" {
+				_, _, agentID = cliproxysession.ClaudeMetadataIdentities(originalPayload)
+				if agentID == "" && len(translatedPayload) > 0 && !bytes.Equal(originalPayload, translatedPayload) {
+					_, _, agentID = cliproxysession.ClaudeMetadataIdentities(translatedPayload)
+				}
+			}
+			return parsed.String(), normalizeUnconfirmedClaudeDatePinAgentID(agentID)
+		}
+	}
+	for _, payload := range [][]byte{originalPayload, translatedPayload} {
+		if len(payload) == 0 {
+			continue
+		}
+		metaSID, _, metaAgentID := cliproxysession.ClaudeMetadataIdentities(payload)
+		if metaSID == "" {
+			continue
+		}
+		if parsed, errParse := uuid.Parse(metaSID); errParse == nil {
+			agentID := metaAgentID
+			if agentID == "" {
+				agentID = headerAgentID
+			}
+			if agentID == "" {
+				agentID = extractClaudeMetadataAgentID(payload)
+			}
+			if agentID == "" {
+				agentID = firstNonEmptyClaudeMetadataAgentID(originalPayload, translatedPayload)
+			}
+			return parsed.String(), normalizeUnconfirmedClaudeDatePinAgentID(agentID)
+		}
+	}
+	return "", ""
+}
+
+func stripUnconfirmedClaudeSessionSignals(headers http.Header, originalPayload, translatedPayload []byte) (http.Header, []byte, []byte) {
+	headers = headers.Clone()
+	for key := range headers {
+		if strings.EqualFold(key, "X-Claude-Code-Session-Id") {
+			delete(headers, key)
+		}
+	}
+	return headers, withoutClaudeMetadataUserID(originalPayload), withoutClaudeMetadataUserID(translatedPayload)
 }
 
 type claudeExecutionMetadataKey struct{}
@@ -66,12 +260,84 @@ func ClaudeRequestHasExecutionMetadata(metadataSets ...map[string]any) bool {
 	return false
 }
 
-func claudeAgentSessionUUID(headers http.Header, originalPayload, translatedPayload []byte, metadataSets ...map[string]any) string {
+func extractClaudeDatePinSessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
+	if !confirmedClaudeCode {
+		if openCodeSID := normalizedSessionHeaderValue(headers, openCodeSessionHeader); openCodeSID != "" {
+			xSessionID := normalizedSessionHeaderValue(headers, "X-Session-ID")
+			xSessionAffinity := ""
+			if xSessionID == "" {
+				xSessionAffinity = normalizedSessionHeaderValue(headers, "X-Session-Affinity")
+			}
+			if openCodeSID != xSessionID && (xSessionID != "" || openCodeSID != xSessionAffinity) {
+				headerKey := "X-Session-Id"
+				if xSessionID == "" && xSessionAffinity != "" {
+					headerKey = "X-Session-Affinity"
+				}
+				if derived := cliproxyauth.ExtractSessionID(http.Header{headerKey: {openCodeSID}}, nil, nil); derived != "" {
+					return derived
+				}
+			}
+		}
+	}
+	return extractClaudeLegacySessionIdentity(headers, originalPayload, translatedPayload, metadataSets...)
+}
+
+func normalizedSessionHeaderValue(headers http.Header, name string) string {
+	if headers == nil {
+		return ""
+	}
+	canonical := http.CanonicalHeaderKey(name)
+	for _, value := range headers[canonical] {
+		if normalized := cliproxysession.NormalizeExplicitID(value); normalized != "" {
+			return normalized
+		}
+	}
+	var fallbackKeys []string
+	for key := range headers {
+		if key != canonical && strings.EqualFold(key, name) {
+			fallbackKeys = append(fallbackKeys, key)
+		}
+	}
+	if len(fallbackKeys) == 0 {
+		return ""
+	}
+	sort.Strings(fallbackKeys)
+	for _, key := range fallbackKeys {
+		for _, value := range headers[key] {
+			if normalized := cliproxysession.NormalizeExplicitID(value); normalized != "" {
+				return normalized
+			}
+		}
+	}
+	return ""
+}
+
+func extractClaudeLegacySessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, metadataSets ...map[string]any) string {
 	metadata := mergeClaudeSessionMetadata(metadataSets...)
 	identity := cliproxyauth.ExtractSessionID(headers, originalPayload, metadata)
 	if identity == "" && len(translatedPayload) > 0 {
 		identity = cliproxyauth.ExtractSessionID(headers, translatedPayload, metadata)
 	}
+	return identity
+}
+
+func extractClaudeAgentSessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, metadataSets ...map[string]any) string {
+	metadata := mergeClaudeSessionMetadata(metadataSets...)
+	primary, fallback := cliproxyauth.ExtractSessionIDs(headers, originalPayload, metadata)
+	if primary == "" && len(translatedPayload) > 0 {
+		primary, fallback = cliproxyauth.ExtractSessionIDs(headers, translatedPayload, metadata)
+	}
+	// When falling back to message-content hashing (no explicit session signal
+	// or derived metadata), anchor on the turn-1 root hash (fallback) so the
+	// outbound session_id does not change after the first assistant reply.
+	if strings.HasPrefix(primary, "msg:") && strings.HasPrefix(fallback, "msg:") {
+		return fallback
+	}
+	return primary
+}
+
+func claudeAgentSessionUUID(headers http.Header, originalPayload, translatedPayload []byte, metadataSets ...map[string]any) string {
+	identity := extractClaudeAgentSessionIdentity(headers, originalPayload, translatedPayload, metadataSets...)
 	if identity == "" {
 		return uuid.NewString()
 	}
@@ -84,7 +350,44 @@ func claudeAgentSessionUUID(headers http.Header, originalPayload, translatedPayl
 		return parsed.String()
 	}
 	stableInput := "cli-proxy-api\x00claude\x00agent-conversation\x00" + identity
-	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(stableInput)).String()
+	return claudeDeterministicUUIDv4(stableInput)
+}
+
+func claudeDeterministicUUIDv4(seed string) string {
+	digest := sha256.Sum256([]byte(seed))
+	digest[6] = (digest[6] & 0x0f) | 0x40 // RFC 4122 Version 4
+	digest[8] = (digest[8] & 0x3f) | 0x80 // RFC 4122 Variant
+	var id uuid.UUID
+	copy(id[:], digest[:16])
+	return id.String()
+}
+
+// ClaudeCredentialSessionScope returns a stable identifier scoping derived
+// Claude session and prompt IDs to the selected credential without rotating on
+// OAuth access-token refresh or lazy device-pool initialization.
+func ClaudeCredentialSessionScope(auth *cliproxyauth.Auth, apiKey string) string {
+	if auth != nil {
+		if id := strings.TrimSpace(auth.ID); id != "" {
+			return "id:" + id
+		}
+		if index := strings.TrimSpace(auth.Index); index != "" {
+			return "index:" + index
+		}
+		if accountUUID := ClaudeCredentialAccountUUID(auth); accountUUID != "" {
+			return "account:" + accountUUID
+		}
+		if deviceIDs := claudeauth.NormalizeDeviceIDPool(claudeauth.ReadDeviceIDPool(&auth.Metadata)); len(deviceIDs) > 0 {
+			return "device:" + deviceIDs[0]
+		}
+		if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+			return "file:" + fileName
+		}
+	}
+	if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
+		sum := sha256.Sum256([]byte(trimmedKey))
+		return "key:" + hex.EncodeToString(sum[:16])
+	}
+	return ""
 }
 
 func withoutClaudeMetadataUserID(payload []byte) []byte {
@@ -949,7 +1252,7 @@ func rebuildClaudeMetadataUserID(existing, deviceID, accountUUID, sessionID stri
 			}
 			switch key {
 			case "device_id", "account_uuid", "session_id":
-			default:
+			case "parent_session_id":
 				extras = append(extras, claudeJSONMember{key: key, value: value})
 			}
 		}

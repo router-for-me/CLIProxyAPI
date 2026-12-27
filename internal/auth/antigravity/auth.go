@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -39,6 +40,7 @@ type TokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
 	Scope        string `json:"scope"`
+	OAuthClient  string `json:"oauth_client,omitempty"`
 }
 
 // userInfo uses Google's OAuth2 v2 userinfo fields, not the OIDC sub/email_verified fields.
@@ -157,6 +159,7 @@ type AntigravityAuth struct {
 	endpointMu             sync.RWMutex
 	endpointURL            string
 	authMode               string
+	accountTrack           string
 	onboardPollIntervalSet bool
 	onboardPollInterval    time.Duration
 	onboardMaxPollAttempts int
@@ -183,6 +186,28 @@ func (o *AntigravityAuth) AuthMode() string {
 	mode := o.authMode
 	o.endpointMu.RUnlock()
 	return mode
+}
+
+// SetAccountTrack records the X-Aicode-Account-Track header value (for example
+// "consumer" for Unified OAuth credentials) applied to outbound Cloud Code v1internal calls.
+func (o *AntigravityAuth) SetAccountTrack(track string) {
+	if o == nil {
+		return
+	}
+	o.endpointMu.Lock()
+	o.accountTrack = strings.TrimSpace(track)
+	o.endpointMu.Unlock()
+}
+
+// AccountTrack returns the configured X-Aicode-Account-Track value, if any.
+func (o *AntigravityAuth) AccountTrack() string {
+	if o == nil {
+		return ""
+	}
+	o.endpointMu.RLock()
+	track := o.accountTrack
+	o.endpointMu.RUnlock()
+	return track
 }
 
 // ValidateAntigravityDynamicEndpointURL validates and normalizes a dynamic
@@ -439,6 +464,8 @@ const (
 // GoogleInBandRPCError represents a Google RPC error envelope extracted from
 // an HTTP response body (either {"error":{...}} or [{"error":{...}}]).
 type GoogleInBandRPCError struct {
+	HasUntypedDenial      bool
+	PolicyApprovalID      string
 	Code                  int
 	Status                string
 	RawStatus             string
@@ -484,17 +511,33 @@ func (e GoogleInBandRPCError) IsScopeInsufficientForHTTPStatus(statusCode int) b
 	}
 }
 
+// IsTOSViolationReason reports whether a google.rpc.ErrorInfo reason (or
+// persisted disabled_reason marker) represents a terminal Antigravity
+// Terms-of-Service violation.
+func IsTOSViolationReason(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "TOS_VIOLATION",
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsStrictAICodeDenialReason reports whether a google.rpc.ErrorInfo reason is a
 // strict terminal/account/policy denial that must stop immediately and never
 // fall back from AICode v1alpha to v1internal or trigger scope cooldown.
 func IsStrictAICodeDenialReason(raw string) bool {
+	if IsTOSViolationReason(raw) {
+		return true
+	}
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "ACCOUNT_SUSPENDED",
 		"SERVICE_SUSPENDED",
 		"USER_SUSPENDED",
 		"ACCOUNT_DISABLED",
 		"USER_DISABLED",
-		"TOS_VIOLATION",
 		"AI_POLICY_REQUIRED",
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI",
@@ -652,197 +695,26 @@ func FormatOAuthErrorBody(body []byte) string {
 // whitespace or leading zeros). Fractional values and values outside
 // [math.MinInt64, math.MaxInt64] return (0, false).
 func ParseExactJSONInt64(res ojson.Result) (int64, bool) {
-	if !res.Exists() || res.Type == ojson.Null {
-		return 0, false
-	}
-	var raw string
-	switch res.Type {
-	case ojson.Number:
-		raw = strings.TrimSpace(res.Raw)
+	return util.ParseExactJSONInt64(res)
+}
+
+func isNonEmptyNonObjectRPCError(errNode ojson.Result) bool {
+	switch errNode.Type {
 	case ojson.String:
-		raw = res.Str
+		return strings.TrimSpace(errNode.Str) != ""
+	case ojson.True:
+		return true
+	case ojson.Number:
+		n, okNum := ParseExactJSONInt64(errNode)
+		return !(okNum && n == 0)
+	case ojson.JSON:
+		return errNode.IsArray() && len(errNode.Array()) > 0
 	default:
-		return 0, false
-	}
-	if !isStrictJSONNumber(raw) {
-		return 0, false
-	}
-	if n, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil {
-		return n, true
-	}
-	return parseExactDecimalInt64(raw)
-}
-
-// isStrictJSONNumber validates s against RFC 8259 JSON number grammar:
-// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-func isStrictJSONNumber(s string) bool {
-	n := len(s)
-	if n == 0 {
 		return false
 	}
-	i := 0
-	if s[i] == '-' {
-		i++
-		if i == n {
-			return false
-		}
-	}
-	if s[i] == '0' {
-		i++
-	} else if s[i] >= '1' && s[i] <= '9' {
-		i++
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	} else {
-		return false
-	}
-	if i < n && s[i] == '.' {
-		i++
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	if i < n && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < n && (s[i] == '+' || s[i] == '-') {
-			i++
-		}
-		if i == n || s[i] < '0' || s[i] > '9' {
-			return false
-		}
-		for i < n && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	}
-	return i == n
 }
 
-func parseExactDecimalInt64(raw string) (int64, bool) {
-	if !strings.ContainsAny(raw, ".eE") {
-		return 0, false
-	}
-	s := raw
-	neg := false
-	if strings.HasPrefix(s, "-") {
-		neg = true
-		s = s[1:]
-	} else if strings.HasPrefix(s, "+") {
-		return 0, false
-	}
-	if s == "" {
-		return 0, false
-	}
-
-	mantissa := s
-	var exp int64
-	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
-		mantissa = s[:idx]
-		expPart := s[idx+1:]
-		if expPart == "" {
-			return 0, false
-		}
-		parsedExp, errExp := strconv.ParseInt(expPart, 10, 64)
-		if errExp != nil {
-			return 0, false
-		}
-		exp = parsedExp
-	}
-
-	intPart := mantissa
-	fracPart := ""
-	if dot := strings.IndexByte(mantissa, '.'); dot >= 0 {
-		if strings.IndexByte(mantissa[dot+1:], '.') >= 0 {
-			return 0, false
-		}
-		intPart = mantissa[:dot]
-		fracPart = mantissa[dot+1:]
-		if intPart == "" || fracPart == "" {
-			return 0, false
-		}
-	}
-	if intPart == "" {
-		return 0, false
-	}
-	for i := 0; i < len(intPart); i++ {
-		if intPart[i] < '0' || intPart[i] > '9' {
-			return 0, false
-		}
-	}
-	for i := 0; i < len(fracPart); i++ {
-		if fracPart[i] < '0' || fracPart[i] > '9' {
-			return 0, false
-		}
-	}
-
-	digits := strings.TrimLeft(intPart+fracPart, "0")
-	if digits == "" {
-		return 0, true
-	}
-
-	fracLen := int64(len(fracPart))
-	if exp < math.MinInt64+fracLen {
-		return 0, false
-	}
-	shift := exp - fracLen
-	if shift < 0 {
-		if shift < -int64(len(digits)) {
-			return 0, false
-		}
-		cut := len(digits) + int(shift)
-		for i := cut; i < len(digits); i++ {
-			if digits[i] != '0' {
-				return 0, false
-			}
-		}
-		digits = digits[:cut]
-		if digits == "" {
-			return 0, true
-		}
-	} else if shift > 0 {
-		if shift > 19 || int64(len(digits))+shift > 19 {
-			return 0, false
-		}
-		digits += strings.Repeat("0", int(shift))
-	}
-
-	if neg {
-		digits = "-" + digits
-	}
-	n, errParse := strconv.ParseInt(digits, 10, 64)
-	if errParse != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
-// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
-// array-wrapped ([{"error":{...}}]) Google RPC error envelope.
-func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-		return GoogleInBandRPCError{}, false
-	}
-	top := ojson.ParseBytes(trimmed)
-	var obj ojson.Result
-	switch {
-	case top.IsObject():
-		obj = top
-	case top.IsArray():
-		arr := top.Array()
-		if len(arr) == 0 || !arr[0].IsObject() {
-			return GoogleInBandRPCError{}, false
-		}
-		obj = arr[0]
-	default:
-		return GoogleInBandRPCError{}, false
-	}
-
-	info := SummarizeGoogleRPCErrorInfo(trimmed)
+func parseGoogleInBandRPCErrorObject(obj ojson.Result, info GoogleRPCErrorInfoSummary, singleObject bool) (GoogleInBandRPCError, bool) {
 	errNode := obj.Get("error")
 	if !errNode.Exists() || errNode.Type == ojson.Null {
 		if respNode := obj.Get("response"); respNode.Exists() && respNode.IsObject() {
@@ -850,14 +722,17 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 		}
 	}
 	if !errNode.Exists() || errNode.Type == ojson.Null {
-		if !obj.Get("details").IsArray() && info.StrictDenialReason == "" {
+		if !obj.Get("details").IsArray() && (!singleObject || info.StrictDenialReason == "") {
 			return GoogleInBandRPCError{}, false
 		}
 		errNode = obj
 	}
 	// A structured denial also takes precedence over an OAuth string envelope.
 	if !errNode.IsObject() && info.StrictDenialReason != "" {
-		return GoogleInBandRPCError{HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
+		if !singleObject && !isNonEmptyNonObjectRPCError(errNode) {
+			return GoogleInBandRPCError{}, false
+		}
+		return GoogleInBandRPCError{HasUntypedDenial: info.HasUntypedDenial, PolicyApprovalID: info.PolicyApprovalID, HasErrorInfo: info.HasErrorInfo, HasStrictDenial: true, StrictDenialReason: info.StrictDenialReason, ErrorInfoReasons: info.Reasons}, true
 	}
 	switch errNode.Type {
 	case ojson.String:
@@ -924,9 +799,14 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	}
 	details := errNode.Get("details")
 	hasDetails := details.IsArray() && len(details.Array()) > 0
-	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !info.HasErrorInfo && !hasNonEmptyRPCErrorFields(errNode) {
-		return GoogleInBandRPCError{}, false
+	if out.Code == 0 && out.Status == "" && out.Message == "" && !hasDetails && !HasNonEmptyGoogleRPCErrorFields(errNode) {
+		hasOwnErrorInfo := info.HasErrorInfo && (singleObject || SummarizeGoogleRPCErrorInfo([]byte(obj.Raw)).HasErrorInfo)
+		if !hasOwnErrorInfo {
+			return GoogleInBandRPCError{}, false
+		}
 	}
+	out.HasUntypedDenial = info.HasUntypedDenial
+	out.PolicyApprovalID = info.PolicyApprovalID
 	out.HasErrorInfo = info.HasErrorInfo
 	out.ErrorInfoReasons = info.Reasons
 	out.HasStrictDenial = info.StrictDenialReason != ""
@@ -944,11 +824,62 @@ func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
 	return out, true
 }
 
-// hasNonEmptyRPCErrorFields reports whether a JSON error object contains at
-// least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
+// ParseGoogleInBandRPCError inspects an HTTP response payload for an object
+// ({"error":{...}}), response-wrapped ({"response":{"error":{...}}}), or
+// array-wrapped ([{"error":{...}}] or [{"candidates":[]},{"error":{...}}])
+// Google RPC error envelope.
+func ParseGoogleInBandRPCError(body []byte) (GoogleInBandRPCError, bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
+		return GoogleInBandRPCError{}, false
+	}
+	top := ojson.ParseBytes(trimmed)
+	info := SummarizeGoogleRPCErrorInfo(trimmed)
+	switch {
+	case top.IsObject():
+		return parseGoogleInBandRPCErrorObject(top, info, true)
+	case top.IsArray():
+		var (
+			matched   GoogleInBandRPCError
+			okMatched bool
+			hasObject bool
+		)
+		top.ForEach(func(_, item ojson.Result) bool {
+			if !item.IsObject() {
+				return true
+			}
+			hasObject = true
+			if parsed, okParsed := parseGoogleInBandRPCErrorObject(item, info, false); okParsed {
+				matched = parsed
+				okMatched = true
+				return false
+			}
+			return true
+		})
+		if okMatched {
+			return matched, true
+		}
+		if hasObject && info.StrictDenialReason != "" {
+			return GoogleInBandRPCError{
+				HasUntypedDenial:   info.HasUntypedDenial,
+				PolicyApprovalID:   info.PolicyApprovalID,
+				HasErrorInfo:       info.HasErrorInfo,
+				HasStrictDenial:    true,
+				StrictDenialReason: info.StrictDenialReason,
+				ErrorInfoReasons:   info.Reasons,
+			}, true
+		}
+		return GoogleInBandRPCError{}, false
+	default:
+		return GoogleInBandRPCError{}, false
+	}
+}
+
+// HasNonEmptyGoogleRPCErrorFields reports whether a JSON error object contains
+// at least one non-null, non-empty field (ignoring proto3 OK code=0) so in-band
 // error envelopes with only non-string or nested fields are still detected as
 // upstream failures without serializing their contents into public summaries.
-func hasNonEmptyRPCErrorFields(errNode ojson.Result) bool {
+func HasNonEmptyGoogleRPCErrorFields(errNode ojson.Result) bool {
 	hasField := false
 	errNode.ForEach(func(k, v ojson.Result) bool {
 		if !v.Exists() || v.Type == ojson.Null {
@@ -1226,13 +1157,27 @@ func (o *AntigravityAuth) BuildAuthURLWithPKCE(state, redirectURI, codeChallenge
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
 	}
+	return buildAntigravityAuthURL(ClientID, strings.Join(Scopes, " "), state, redirectURI, codeChallenge)
+}
+
+// BuildUnifiedAuthURLWithPKCE generates the Unified OAuth authorization URL using
+// UnifiedClientID, FlexibleAPIScope, PKCE S256, and the default loopback callback URI
+// when redirectURI is empty.
+func (o *AntigravityAuth) BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
+	}
+	return buildAntigravityAuthURL(UnifiedClientID, FlexibleAPIScope, state, redirectURI, codeChallenge)
+}
+
+func buildAntigravityAuthURL(clientID, scope, state, redirectURI, codeChallenge string) string {
 	params := url.Values{}
 	params.Set("access_type", "offline")
-	params.Set("client_id", ClientID)
+	params.Set("client_id", clientID)
 	params.Set("prompt", "consent")
 	params.Set("redirect_uri", redirectURI)
 	params.Set("response_type", "code")
-	params.Set("scope", strings.Join(Scopes, " "))
+	params.Set("scope", scope)
 	params.Set("state", state)
 	if trimmedChallenge := strings.TrimSpace(codeChallenge); trimmedChallenge != "" {
 		params.Set("code_challenge", trimmedChallenge)
@@ -1249,36 +1194,120 @@ func (o *AntigravityAuth) ExchangeCodeForTokens(ctx context.Context, code, redir
 // ExchangeCodeForTokensWithPKCE exchanges an authorization code for access and refresh tokens,
 // attaching code_verifier when non-empty.
 func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
+	token, err := o.exchangeCodeForTokensWithClient(ctx, ClientID, ClientSecret, code, redirectURI, codeVerifier)
+	if err != nil {
+		return nil, err
+	}
+	o.SetAccountTrack("")
+	return token, nil
+}
+
+// ExchangeUnifiedCodeForTokensWithPKCE exchanges an authorization code using UnifiedClientID
+// and UnifiedClientSecret. If the initial token response omits or only carries narrow scopes
+// (for example flexible-api or openid/email), it automatically performs a broad refresh so
+// the returned access token carries the full Antigravity scope set required for discovery.
+func (o *AntigravityAuth) ExchangeUnifiedCodeForTokensWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = fmt.Sprintf("http://localhost:%d/oauth-callback", CallbackPort)
+	}
+	token, errExchange := o.exchangeCodeForTokensWithClient(ctx, UnifiedClientID, UnifiedClientSecret, code, redirectURI, codeVerifier)
+	if errExchange != nil {
+		return nil, errExchange
+	}
+	if token == nil {
+		return nil, nil
+	}
+	token.OAuthClient = OAuthClientUnified
+	if refreshToken := strings.TrimSpace(token.RefreshToken); refreshToken != "" &&
+		!HasRequiredAntigravityScopes(token.Scope) {
+		requestedScope := strings.Join(Scopes, " ")
+		refreshed, errRefresh := o.refreshUnifiedTokenWithScope(ctx, refreshToken, requestedScope)
+		if errRefresh != nil {
+			var httpErr *HTTPStatusError
+			if errors.As(errRefresh, &httpErr) && IsUnifiedOAuthScopeRefusal(httpErr.StatusCodeValue, httpErr.Body) {
+				log.Warnf("antigravity unified token refresh: consumer scopes refused (status=%d), retrying with business scopes without auth/aicode", httpErr.StatusCodeValue)
+				requestedScope = strings.Join(UnifiedBusinessScopes, " ")
+				refreshed, errRefresh = o.refreshUnifiedTokenWithScope(ctx, refreshToken, requestedScope)
+			}
+			if errRefresh != nil {
+				return nil, errRefresh
+			}
+		}
+		if refreshed == nil || strings.TrimSpace(refreshed.AccessToken) == "" {
+			return nil, fmt.Errorf("antigravity unified token refresh: returned empty access token")
+		}
+		token.AccessToken = refreshed.AccessToken
+		if strings.TrimSpace(refreshed.RefreshToken) != "" {
+			token.RefreshToken = refreshed.RefreshToken
+		}
+		if refreshed.ExpiresIn > 0 {
+			token.ExpiresIn = refreshed.ExpiresIn
+		}
+		if strings.TrimSpace(refreshed.TokenType) != "" {
+			token.TokenType = refreshed.TokenType
+		}
+		// Per RFC 6749 section 5.1 and agy CLI refreshNamingScopes semantics:
+		// when an explicit scope list was requested and accepted with HTTP 200,
+		// an omitted response scope equals the requested scope set.
+		if grantedScope := strings.TrimSpace(refreshed.Scope); grantedScope != "" {
+			token.Scope = grantedScope
+		} else {
+			token.Scope = requestedScope
+		}
+		if !HasRequiredAntigravityScopes(token.Scope) {
+			log.Warnf("antigravity unified token refresh: response did not return full required scopes (scope=%q)", token.Scope)
+		}
+	}
+	o.SetAccountTrack(AccountTrackConsumer)
+	return token, nil
+}
+
+func (o *AntigravityAuth) exchangeCodeForTokensWithClient(ctx context.Context, clientID, clientSecret, code, redirectURI, codeVerifier string) (*TokenResponse, error) {
 	data := url.Values{}
 	data.Set("code", code)
-	data.Set("client_id", ClientID)
-	data.Set("client_secret", ClientSecret)
+	data.Set("client_id", clientID)
+	data.Set("client_secret", clientSecret)
 	data.Set("redirect_uri", redirectURI)
 	data.Set("grant_type", "authorization_code")
 	if trimmedVerifier := strings.TrimSpace(codeVerifier); trimmedVerifier != "" {
 		data.Set("code_verifier", trimmedVerifier)
 	}
+	return o.postOAuthTokenForm(ctx, data, "antigravity token exchange")
+}
 
+func (o *AntigravityAuth) refreshUnifiedTokenWithScope(ctx context.Context, refreshToken, scope string) (*TokenResponse, error) {
+	data := url.Values{}
+	data.Set("grant_type", "refresh_token")
+	data.Set("refresh_token", refreshToken)
+	data.Set("client_id", UnifiedClientID)
+	data.Set("client_secret", UnifiedClientSecret)
+	if trimmedScope := strings.TrimSpace(scope); trimmedScope != "" {
+		data.Set("scope", trimmedScope)
+	}
+	return o.postOAuthTokenForm(ctx, data, "antigravity unified token refresh")
+}
+
+func (o *AntigravityAuth) postOAuthTokenForm(ctx context.Context, data url.Values, opName string) (*TokenResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenEndpoint, strings.NewReader(data.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("antigravity token exchange: create request: %w", err)
+		return nil, fmt.Errorf("%s: create request: %w", opName, err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
-		return nil, fmt.Errorf("antigravity token exchange: execute request: %w", errDo)
+		return nil, fmt.Errorf("%s: execute request: %w", opName, errDo)
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity token exchange: close body error: %v", errClose)
+			log.Errorf("%s: close body error: %v", opName, errClose)
 		}
 	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		bodyBytes, errRead := io.ReadAll(io.LimitReader(resp.Body, maxAntigravityAuthErrorMessageBytes+1))
 		if errRead != nil {
-			return nil, fmt.Errorf("antigravity token exchange: read response: %w", errRead)
+			return nil, fmt.Errorf("%s: read response: %w", opName, errRead)
 		}
 		detail := ""
 		if len(bodyBytes) > maxAntigravityAuthErrorMessageBytes {
@@ -1286,20 +1315,24 @@ func (o *AntigravityAuth) ExchangeCodeForTokensWithPKCE(ctx context.Context, cod
 		} else {
 			detail = FormatOAuthErrorBody(bodyBytes)
 		}
-		msg := fmt.Sprintf("antigravity token exchange: request failed: status %d", resp.StatusCode)
+		msg := fmt.Sprintf("%s: request failed: status %d", opName, resp.StatusCode)
 		if detail != "" {
-			msg = fmt.Sprintf("antigravity token exchange: request failed: status %d: %s", resp.StatusCode, detail)
+			msg = fmt.Sprintf("%s: request failed: status %d: %s", opName, resp.StatusCode, detail)
 		}
-		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg, RetryAfterValue: retryAfterFromHeaders(resp.Header)}
+		var errBody []byte
+		if len(bodyBytes) <= maxAntigravityAuthErrorMessageBytes {
+			errBody = append([]byte(nil), bodyBytes...)
+		}
+		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg, RetryAfterValue: retryAfterFromHeaders(resp.Header), Body: errBody}
 	}
 
 	body, errRead := readBoundedResponseBody(resp.Body, maxAntigravityAuthResponseBytes)
 	if errRead != nil {
-		return nil, fmt.Errorf("antigravity token exchange: read response: %w", errRead)
+		return nil, fmt.Errorf("%s: read response: %w", opName, errRead)
 	}
 	var token TokenResponse
 	if errDecode := json.Unmarshal(body, &token); errDecode != nil {
-		return nil, fmt.Errorf("antigravity token exchange: invalid token response")
+		return nil, fmt.Errorf("%s: invalid token response", opName)
 	}
 	return &token, nil
 }
@@ -1560,23 +1593,13 @@ func extractAntigravityPaidTierID(loadResp map[string]any) string {
 }
 
 func (o *AntigravityAuth) doLoadCodeAssist(ctx context.Context, accessToken, cloudaicompanionProject string) (map[string]any, error) {
-	userAgent := o.shortUserAgent()
-	doc := ojson.NewDocString("{}")
-	_ = doc.Set("metadata.ideType", "ANTIGRAVITY")
-	_ = doc.Set("mode", LoadCodeAssistModeFullEligibilityCheck)
-	if trimmedProject := NormalizeQuotaProjectID(cloudaicompanionProject); trimmedProject != "" {
-		_ = doc.Set("cloudaicompanionProject", trimmedProject)
-	}
-
-	// Always discover against the fixed endpoint so a broken dynamic endpoint cannot wedge future discovery.
-	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", DailyAPIEndpoint, APIVersion)
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(doc.String()))
+	// Keep initial project discovery independent of any dynamically selected endpoint.
+	req, errReq := (CloudCodeProbeRequest{
+		AccessToken: accessToken, UserAgent: o.shortUserAgent(), ProjectID: cloudaicompanionProject, AccountTrack: o.AccountTrack(),
+	}).NewRequest(ctx, LoadCodeAssistPath, "")
 	if errReq != nil {
 		return nil, fmt.Errorf("create request: %w", errReq)
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
@@ -1759,6 +1782,7 @@ func (o *AntigravityAuth) ClaimBankedQuotaReset(ctx context.Context, accessToken
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", o.shortUserAgent())
+	antigravityhttp.ApplyAccountTrack(req, o.AccountTrack())
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
@@ -1839,7 +1863,7 @@ func (o *AntigravityAuth) onboardUserAtBaseURL(ctx context.Context, accessToken,
 	// Native Hub 2.36.0 OnboardUser (0x142da8be0): POST /v1internal:onboardUser
 	// exactly once, then poll GET /v1internal/<op.Name> until done == true.
 	endpointURL := fmt.Sprintf("%s/%s:onboardUser", baseURL, APIVersion)
-	data, _, fallback, errPost := o.doOnboardOperationRequest(ctx, http.MethodPost, endpointURL, accessToken, userAgent, rawBody)
+	data, _, fallback, errPost := o.doOnboardOperationRequest(ctx, http.MethodPost, baseURL, endpointURL, accessToken, userAgent, rawBody)
 	if errPost != nil {
 		return "", fallback, errPost
 	}
@@ -1868,7 +1892,7 @@ func (o *AntigravityAuth) onboardUserAtBaseURL(ctx context.Context, accessToken,
 			}
 		}
 		log.Debugf("antigravity onboardUser: polling LRO %d/%d", pollAttempt, maxPollAttempts)
-		pollData, _, _, errPoll := o.doOnboardOperationRequest(ctx, http.MethodGet, pollURL, accessToken, userAgent, "")
+		pollData, _, _, errPoll := o.doOnboardOperationRequest(ctx, http.MethodGet, baseURL, pollURL, accessToken, userAgent, "")
 		if errPoll != nil {
 			return "", false, errPoll
 		}
@@ -1886,7 +1910,7 @@ func isOnboardEndpointUnsupportedStatus(statusCode int) bool {
 		statusCode == http.StatusNotImplemented
 }
 
-func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method, targetURL, accessToken, userAgent, rawBody string) (map[string]any, []byte, bool, error) {
+func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method, baseURL, targetURL, accessToken, userAgent, rawBody string) (map[string]any, []byte, bool, error) {
 	var bodyReader io.Reader
 	if method == http.MethodPost {
 		bodyReader = strings.NewReader(rawBody)
@@ -1900,6 +1924,7 @@ func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", userAgent)
+	antigravityhttp.ApplyAccountTrackForEndpoint(req, o.AccountTrack(), baseURL)
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {

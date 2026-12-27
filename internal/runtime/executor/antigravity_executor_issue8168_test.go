@@ -179,9 +179,9 @@ func TestAntigravityHomeRefreshPreservesSignatureCacheScope(t *testing.T) {
 				"expired":       expired,
 			},
 		}
-		grant := antigravitySignatureGrantIdentity(preAuth)
+		grant := preAuth.AntigravitySignatureGrant("").Identity
 		preAuth.Metadata[antigravitySignatureGrantScopeMetadataKey] = grant
-		preAuth.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(preAuth)
+		preAuth.Metadata[antigravitySignatureGrantBindingMetadataKey] = preAuth.AntigravitySignatureGrant("").Binding
 
 		scopeBefore := antigravitySignatureCacheScope(preAuth)
 		const model = "claude-sonnet-4-6"

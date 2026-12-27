@@ -12,6 +12,8 @@ import (
 
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -67,6 +69,119 @@ func adjustExecutionProvidersForEntryProtocol(entryProtocol string, providers []
 		return providers
 	}
 	return excludeExecutionProvider(providers, GeminiInteractions)
+}
+
+func filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel string, providers []string, explicitProvider bool) ([]string, *interfaces.ErrorMessage) {
+	if !strings.EqualFold(strings.TrimSpace(entryProtocol), registry.OpenAIImageModelType) || explicitProvider || len(providers) == 0 {
+		return providers, nil
+	}
+	filtered := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		if isProviderEligibleForOpenAIImage(provider, normalizedModel, originalRequestedModel) {
+			filtered = append(filtered, provider)
+		}
+	}
+	if len(filtered) == 0 {
+		displayModel := strings.TrimSpace(originalRequestedModel)
+		if displayModel == "" {
+			displayModel = strings.TrimSpace(normalizedModel)
+		}
+		return nil, &interfaces.ErrorMessage{
+			StatusCode: http.StatusBadRequest,
+			Error:      fmt.Errorf("model %s does not have an image-capable provider", displayModel),
+		}
+	}
+	return filtered, nil
+}
+
+func isProviderEligibleForOpenAIImage(provider, normalizedModel, originalRequestedModel string) bool {
+	lowerProvider := strings.ToLower(strings.TrimSpace(provider))
+	if lowerProvider == "" {
+		return false
+	}
+	if lowerProvider == "home" {
+		return true
+	}
+	if helps.IsGeminiImageProviderType(lowerProvider) {
+		return helps.IsGeminiGenerateContentImageModelForProvider(lowerProvider, normalizedModel, originalRequestedModel)
+	}
+	if providerHasOpenAIImageModelInfo(lowerProvider, normalizedModel, originalRequestedModel) {
+		return true
+	}
+	switch lowerProvider {
+	case "codex":
+		return isCodexNativeOpenAIImageModel(normalizedModel, originalRequestedModel)
+	case "xai":
+		return isXAINativeOpenAIImageModel(normalizedModel, originalRequestedModel)
+	}
+	if strings.HasPrefix(lowerProvider, "openai-compatible-") || lowerProvider == "openai-compatibility" {
+		return false
+	}
+	switch lowerProvider {
+	case "claude", "kimi", "devin", "meta", "copilot", "gemini-interactions", "google-ultra",
+		"iflow", "qwen", "cline", "kiro", "github-copilot", "musecode":
+		return false
+	}
+	// Custom/test providers that do not declare Type=openai-image remain eligible
+	// only for native OpenAI/xAI image model IDs.
+	return isCodexNativeOpenAIImageModel(normalizedModel, originalRequestedModel) ||
+		isXAINativeOpenAIImageModel(normalizedModel, originalRequestedModel)
+}
+
+func openAIImageBaseModel(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx < len(trimmed)-1 {
+		trimmed = strings.TrimSpace(trimmed[idx+1:])
+	}
+	base := strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)
+	if base != "" {
+		trimmed = base
+	}
+	return strings.ToLower(trimmed)
+}
+
+func isCodexNativeOpenAIImageModel(models ...string) bool {
+	for _, m := range models {
+		switch openAIImageBaseModel(m) {
+		case "gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+			"gpt-image-2.5", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6":
+			return true
+		}
+	}
+	return false
+}
+
+func isXAINativeOpenAIImageModel(models ...string) bool {
+	for _, m := range models {
+		switch openAIImageBaseModel(m) {
+		case "grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0",
+			"grok-imagine-image-pro", "grok-2-image", "grok-2-image-1212":
+			return true
+		}
+	}
+	return false
+}
+
+func providerHasOpenAIImageModelInfo(provider, normalizedModel, originalRequestedModel string) bool {
+	modelRegistry := registry.GetGlobalRegistry()
+	rawCandidates := []string{
+		strings.TrimSpace(normalizedModel),
+		strings.TrimSpace(thinking.ParseSuffix(normalizedModel).ModelName),
+		strings.TrimSpace(originalRequestedModel),
+		strings.TrimSpace(thinking.ParseSuffix(originalRequestedModel).ModelName),
+	}
+	for _, cand := range rawCandidates {
+		if cand == "" {
+			continue
+		}
+		if info := modelRegistry.GetModelInfo(cand, provider); info != nil && info.Type == registry.OpenAIImageModelType {
+			return true
+		}
+	}
+	return false
 }
 
 func supportsNativeInteractionsEntryProtocol(entryProtocol string) bool {
@@ -149,18 +264,17 @@ func (h *BaseAPIHandler) ApplyDecisionsModelCapabilities(c *gin.Context, catalog
 	}
 }
 
-func validateNativeInteractionsExecution(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
+// Check explicit provider constraints before dispatching a routed plugin executor.
+func validateForcedProviderRoute(entryProtocol string, execOptions modelExecutionOptions, routeDecision modelRouteDecision) *interfaces.ErrorMessage {
 	forcedProvider := strings.ToLower(strings.TrimSpace(execOptions.ForcedProvider))
-	if forcedProvider == "" || entryProtocol != Interactions {
+	routeProvider := strings.ToLower(strings.TrimSpace(routeDecision.Provider))
+	if forcedProvider == "" || (routeDecision.ExecutorPluginID == "" && (routeProvider == "" || routeProvider == forcedProvider)) {
 		return nil
 	}
-	if routeDecision.ExecutorPluginID != "" {
+	if entryProtocol == Interactions {
 		return nativeInteractionsExecutionError()
 	}
-	if routeProvider := strings.ToLower(strings.TrimSpace(routeDecision.Provider)); routeProvider != "" && routeProvider != forcedProvider {
-		return nativeInteractionsExecutionError()
-	}
-	return nil
+	return &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("this request requires direct %s execution", forcedProvider)}
 }
 
 func nativeInteractionsExecutionError() *interfaces.ErrorMessage {
@@ -215,27 +329,28 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	return providers, model, errMsg
 }
 
-func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
-	resolvedModelName := modelName
-	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName == "auto" {
-		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-			resolvedModelName = modelName
-		} else {
-			resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
-			if initialSuffix.HasSuffix {
-				resolvedModelName = fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-			} else {
-				resolvedModelName = resolvedBase
-			}
-		}
-	} else {
-		if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-			resolvedModelName = modelName
-		} else {
-			resolvedModelName = util.ResolveAutoModel(modelName)
-		}
+// ResolveRequestedModelName resolves the special "auto" model name while respecting
+// Home-managed routing and any explicitly registered "auto" (or suffixed "auto(...)") route.
+func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
+	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
+		return modelName
 	}
+	initialSuffix := thinking.ParseSuffix(modelName)
+	if initialSuffix.ModelName != "auto" {
+		return modelName
+	}
+	if len(RegisteredModelProviders(modelName, initialSuffix.ModelName)) > 0 {
+		return modelName
+	}
+	resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
+	if initialSuffix.HasSuffix {
+		return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
+	}
+	return resolvedBase
+}
+
+func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
+	resolvedModelName := h.ResolveRequestedModelName(modelName)
 
 	parsed := thinking.ParseSuffix(resolvedModelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
@@ -417,7 +532,7 @@ func modelRoutersEnabled(host PluginModelRouterHost, skipPluginID string) bool {
 	return false
 }
 
-func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, execOptions modelExecutionOptions) modelRouteDecision {
+func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, alt string, execOptions modelExecutionOptions) modelRouteDecision {
 	var decision modelRouteDecision
 	host := h.modelRouterHost()
 	if host == nil || !modelRoutersEnabled(host, execOptions.SkipRouterPluginID) {
@@ -431,6 +546,7 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 		SourceFormat:   handlerType,
 		RequestedModel: modelName,
 		Stream:         stream,
+		Alt:            alt,
 		Headers:        modelExecutionHeaders(ctx, execOptions.Headers),
 		Query:          modelExecutionQuery(ctx, execOptions.Query),
 		Body:           cloneBytes(rawJSON),

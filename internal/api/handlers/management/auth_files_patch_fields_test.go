@@ -3,10 +3,12 @@ package management
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -20,22 +22,6 @@ import (
 	fileauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
-
-func TestSyncAuthFilePriorityAttributeTracksFileSource(t *testing.T) {
-	auth := &coreauth.Auth{
-		Attributes: map[string]string{coreauth.AttributeSourceBackend: coreauth.AuthSourceFile},
-		Metadata:   map[string]any{"priority": float64(1)},
-	}
-	syncAuthFilePriorityAttribute(auth)
-	if auth.Attributes[coreauth.AttributeFilePriority] != "true" {
-		t.Fatal("added file priority not marked as inherited")
-	}
-	delete(auth.Metadata, "priority")
-	syncAuthFilePriorityAttribute(auth)
-	if _, inherited := auth.Attributes[coreauth.AttributeFilePriority]; inherited {
-		t.Fatal("removed file priority still marked as inherited")
-	}
-}
 
 func TestPatchAuthFileFields_MergeHeadersAndDeleteEmptyValues(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
@@ -549,44 +535,6 @@ func TestAuthFileRequestRetryFromJSON(t *testing.T) {
 	}
 }
 
-func TestNormalizeAuthFilePatchFieldsCanonicalizesLegacyRoots(t *testing.T) {
-	fields := map[string]json.RawMessage{
-		"request-retry":             json.RawMessage(`2`),
-		" disable-cooling ":         json.RawMessage(`true`),
-		"fingerprint-profile.value": json.RawMessage(`"x"`),
-		"provider-specific":         json.RawMessage(`"preserved"`),
-	}
-
-	normalized, errNormalize := normalizeAuthFilePatchFields(fields)
-	if errNormalize != nil {
-		t.Fatalf("normalizeAuthFilePatchFields() error = %v", errNormalize)
-	}
-	for _, key := range []string{"request_retry", "disable_cooling", "fingerprint_profile.value", "provider-specific"} {
-		if _, exists := normalized[key]; !exists {
-			t.Fatalf("normalized fields missing %q: %#v", key, normalized)
-		}
-	}
-
-	canonicalWins, errCanonicalWins := normalizeAuthFilePatchFields(map[string]json.RawMessage{
-		"request-retry": json.RawMessage(`2`),
-		"request_retry": json.RawMessage(`3`),
-	})
-	if errCanonicalWins != nil {
-		t.Fatalf("normalizeAuthFilePatchFields() canonical precedence error = %v", errCanonicalWins)
-	}
-	if got := string(canonicalWins["request_retry"]); got != "3" {
-		t.Fatalf("normalized request_retry = %s, want canonical value 3", got)
-	}
-
-	_, errNestedDuplicate := normalizeAuthFilePatchFields(map[string]json.RawMessage{
-		"disable_cooling.value":   json.RawMessage(`true`),
-		"disable_cooling . value": json.RawMessage(`false`),
-	})
-	if errNestedDuplicate == nil {
-		t.Fatal("normalizeAuthFilePatchFields() accepted equivalent nested paths")
-	}
-}
-
 func TestSetSourceAuthFileDisabledNormalizesLegacyMetadata(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.json")
 	if errWrite := os.WriteFile(path, []byte(`{"type":"codex","request-retry":2,"disable-cooling":true}`), 0o600); errWrite != nil {
@@ -617,6 +565,192 @@ func TestSetSourceAuthFileDisabledNormalizesLegacyMetadata(t *testing.T) {
 		if _, exists := persisted[legacy]; exists {
 			t.Fatalf("persisted metadata retained %q: %#v", legacy, persisted)
 		}
+	}
+}
+
+func TestSetSourceAuthFileDisabledReplacesAtomically(t *testing.T) {
+	baseDir := t.TempDir()
+	fileName := "gemini-cli-source.json"
+	path := filepath.Join(baseDir, fileName)
+	initialRaw := []byte(`{"type":"gemini-cli","refresh_token":"keep-refresh-token","disabled":false}`)
+	if errWrite := os.WriteFile(path, initialRaw, 0o600); errWrite != nil {
+		t.Fatalf("seed source auth file: %v", errWrite)
+	}
+
+	var beforeInfo os.FileInfo
+	var oldFile *os.File
+	if runtime.GOOS != "windows" {
+		var errStatBefore error
+		beforeInfo, errStatBefore = os.Stat(path)
+		if errStatBefore != nil {
+			t.Fatalf("stat before disable: %v", errStatBefore)
+		}
+		var errOpenOld error
+		oldFile, errOpenOld = os.Open(path)
+		if errOpenOld != nil {
+			t.Fatalf("open existing source auth file: %v", errOpenOld)
+		}
+		defer func() {
+			if errClose := oldFile.Close(); errClose != nil {
+				t.Errorf("close old file handle: %v", errClose)
+			}
+		}()
+	}
+
+	if errDisable := setSourceAuthFileDisabled(path, true); errDisable != nil {
+		t.Fatalf("setSourceAuthFileDisabled() error = %v", errDisable)
+	}
+
+	afterInfo, errStatAfter := os.Stat(path)
+	if errStatAfter != nil {
+		t.Fatalf("stat after disable: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("setSourceAuthFileDisabled() overwrote existing auth file in place instead of atomic rename")
+		}
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("saved auth file mode = %o, want 0600", gotPerm)
+		}
+		oldContent, errReadOld := io.ReadAll(oldFile)
+		if errReadOld != nil {
+			t.Fatalf("read old file handle: %v", errReadOld)
+		}
+		if string(oldContent) != string(initialRaw) {
+			t.Fatalf("existing file handle saw mutated content %q, want original %q", oldContent, initialRaw)
+		}
+	}
+
+	persistedData, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read persisted auth file: %v", errRead)
+	}
+	var persisted map[string]any
+	if errUnmarshal := json.Unmarshal(persistedData, &persisted); errUnmarshal != nil {
+		t.Fatalf("decode persisted auth file: %v", errUnmarshal)
+	}
+	if got := persisted["refresh_token"]; got != "keep-refresh-token" {
+		t.Fatalf("persisted refresh_token = %#v, want %q", got, "keep-refresh-token")
+	}
+	if got := persisted["disabled"]; got != true {
+		t.Fatalf("persisted disabled = %#v, want true", got)
+	}
+
+	entries, errReadDir := os.ReadDir(baseDir)
+	if errReadDir != nil {
+		t.Fatalf("read base dir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Fatalf("unexpected files left in auth dir: %v", entries)
+	}
+}
+
+func TestSetSourceAuthFileDisabledPreservesSymlinkAndReplacesTargetAtomically(t *testing.T) {
+	sharedDir := t.TempDir()
+	authDir := t.TempDir()
+	targetName := "shared-gemini-cli.json"
+	targetPath := filepath.Join(sharedDir, targetName)
+	linkName := "gemini-cli-link.json"
+	linkPath := filepath.Join(authDir, linkName)
+	initialRaw := []byte(`{"type":"gemini-cli","refresh_token":"keep-shared-refresh","disabled":false}`)
+	if errWrite := os.WriteFile(targetPath, initialRaw, 0o600); errWrite != nil {
+		t.Fatalf("seed shared auth target: %v", errWrite)
+	}
+	if errSymlink := os.Symlink(targetPath, linkPath); errSymlink != nil {
+		t.Skipf("symlinks unavailable: %v", errSymlink)
+	}
+
+	var beforeInfo os.FileInfo
+	var oldFile *os.File
+	if runtime.GOOS != "windows" {
+		var errStatBefore error
+		beforeInfo, errStatBefore = os.Stat(targetPath)
+		if errStatBefore != nil {
+			t.Fatalf("stat target before disable: %v", errStatBefore)
+		}
+		var errOpenOld error
+		oldFile, errOpenOld = os.Open(targetPath)
+		if errOpenOld != nil {
+			t.Fatalf("open existing target file: %v", errOpenOld)
+		}
+		defer func() {
+			if errClose := oldFile.Close(); errClose != nil {
+				t.Errorf("close old target handle: %v", errClose)
+			}
+		}()
+	}
+
+	if errDisable := setSourceAuthFileDisabled(linkPath, true); errDisable != nil {
+		t.Fatalf("setSourceAuthFileDisabled() error = %v", errDisable)
+	}
+
+	linkInfo, errLstat := os.Lstat(linkPath)
+	if errLstat != nil {
+		t.Fatalf("lstat link after disable: %v", errLstat)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink %q was replaced with non-symlink mode %v", linkPath, linkInfo.Mode())
+	}
+	resolvedAfter, errEval := filepath.EvalSymlinks(linkPath)
+	if errEval != nil {
+		t.Fatalf("eval symlink after disable: %v", errEval)
+	}
+	wantTarget, errWantEval := filepath.EvalSymlinks(targetPath)
+	if errWantEval != nil {
+		t.Fatalf("eval expected target: %v", errWantEval)
+	}
+	if resolvedAfter != wantTarget {
+		t.Fatalf("symlink resolves to %q, want %q", resolvedAfter, wantTarget)
+	}
+
+	afterInfo, errStatAfter := os.Stat(targetPath)
+	if errStatAfter != nil {
+		t.Fatalf("stat target after disable: %v", errStatAfter)
+	}
+	if runtime.GOOS != "windows" {
+		if os.SameFile(beforeInfo, afterInfo) {
+			t.Fatalf("setSourceAuthFileDisabled() overwrote symlink target in place instead of atomic rename")
+		}
+		if gotPerm := afterInfo.Mode().Perm(); gotPerm != 0o600 {
+			t.Fatalf("saved target file mode = %o, want 0600", gotPerm)
+		}
+		oldContent, errReadOld := io.ReadAll(oldFile)
+		if errReadOld != nil {
+			t.Fatalf("read old target handle: %v", errReadOld)
+		}
+		if string(oldContent) != string(initialRaw) {
+			t.Fatalf("existing target handle saw mutated content %q, want original %q", oldContent, initialRaw)
+		}
+	}
+
+	persistedData, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		t.Fatalf("read persisted target file: %v", errRead)
+	}
+	var persisted map[string]any
+	if errUnmarshal := json.Unmarshal(persistedData, &persisted); errUnmarshal != nil {
+		t.Fatalf("decode persisted target file: %v", errUnmarshal)
+	}
+	if got := persisted["refresh_token"]; got != "keep-shared-refresh" {
+		t.Fatalf("persisted refresh_token = %#v, want %q", got, "keep-shared-refresh")
+	}
+	if got := persisted["disabled"]; got != true {
+		t.Fatalf("persisted disabled = %#v, want true", got)
+	}
+
+	sharedEntries, errReadShared := os.ReadDir(sharedDir)
+	if errReadShared != nil {
+		t.Fatalf("read shared dir: %v", errReadShared)
+	}
+	if len(sharedEntries) != 1 || sharedEntries[0].Name() != targetName {
+		t.Fatalf("unexpected files left in shared dir: %v", sharedEntries)
+	}
+	authEntries, errReadAuth := os.ReadDir(authDir)
+	if errReadAuth != nil {
+		t.Fatalf("read auth dir: %v", errReadAuth)
+	}
+	if len(authEntries) != 1 || authEntries[0].Name() != linkName {
+		t.Fatalf("unexpected files left in auth dir: %v", authEntries)
 	}
 }
 

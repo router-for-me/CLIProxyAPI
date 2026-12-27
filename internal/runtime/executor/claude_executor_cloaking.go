@@ -97,12 +97,12 @@ func getCloakConfigFromAuth(auth *cliproxyauth.Auth) (cloakMode string, strictMo
 	return cloakMode, strictMode, sensitiveWords, cacheUserID
 }
 
-// getCloakProfileFromAuth reads per-credential cloak entrypoint and inline
-// system-prompt-prefix from auth attributes or metadata. Host file paths are
-// intentionally restricted to trusted local config.yaml entries.
-func getCloakProfileFromAuth(auth *cliproxyauth.Auth) (entrypoint, systemPromptPrefix string) {
+// getCloakProfileFromAuth reads per-credential cloak entrypoint, inline
+// system-prompt-prefix, and cache-ttl from auth attributes or metadata.
+// Host file paths are intentionally restricted to trusted local config.yaml entries.
+func getCloakProfileFromAuth(auth *cliproxyauth.Auth) (entrypoint, systemPromptPrefix, cacheTTL string) {
 	if auth == nil {
-		return "", ""
+		return "", "", ""
 	}
 	lookupRaw := func(key string) string {
 		if auth.Attributes != nil {
@@ -117,7 +117,30 @@ func getCloakProfileFromAuth(auth *cliproxyauth.Auth) (entrypoint, systemPromptP
 	}
 	entrypoint = strings.TrimSpace(lookupRaw("cloak_entrypoint"))
 	systemPromptPrefix = lookupRaw("cloak_system_prompt_prefix")
-	return entrypoint, systemPromptPrefix
+	cacheTTL = strings.TrimSpace(lookupRaw("cloak_cache_ttl"))
+	return entrypoint, systemPromptPrefix, cacheTTL
+}
+
+// getCloakCallerSystemAsReminderFromAuth reads the optional per-credential
+// cloak_caller_system_as_reminder setting from auth attributes or metadata.
+// Returns nil when unset or invalid so global defaults still apply.
+func getCloakCallerSystemAsReminderFromAuth(auth *cliproxyauth.Auth) *bool {
+	if auth == nil {
+		return nil
+	}
+	if auth.Attributes != nil {
+		if raw := strings.TrimSpace(auth.Attributes["cloak_caller_system_as_reminder"]); raw != "" {
+			switch strings.ToLower(raw) {
+			case "true":
+				v := true
+				return &v
+			case "false":
+				v := false
+				return &v
+			}
+		}
+	}
+	return claudeauth.ReadMetadataBoolPtr(&auth.Metadata, "cloak_caller_system_as_reminder")
 }
 
 func getCloakReplacementsFromAuth(auth *cliproxyauth.Auth) map[string]string {
@@ -391,9 +414,62 @@ func isLowerHexString(value string, length int) bool {
 	return true
 }
 
-// rewriteClaudeBillingHeaderVersionDoc aligns an existing x-anthropic-billing-header
-// block's cc_version and fingerprint with targetVersion when stabilize-device-profile
-// pins a confirmed native client to a different software version.
+// rewriteClaudeBillingHeaderIdentityDoc aligns billing identity with the stabilized
+// device profile while preserving already signed headers on unsigned paths.
+func rewriteClaudeBillingHeaderIdentityDoc(doc *ojson.Doc, profile helps.ClaudeDeviceProfile, allowSignedRewrite bool) error {
+	if !allowSignedRewrite {
+		system := doc.Get("system")
+		if system.IsArray() {
+			if claudeBillingRawHasCCHDigits(doc.Get("system.0.text").Raw) || claudeBillingRawHasCCHDigits(doc.Get("system.0.text").String()) {
+				return nil
+			}
+		} else if system.Type == ojson.String && (claudeBillingRawHasCCHDigits(system.Raw) || claudeBillingRawHasCCHDigits(system.String())) {
+			return nil
+		}
+	}
+	entrypoint := profile.Entrypoint()
+	if errRewrite := rewriteClaudeBillingHeaderVersionDoc(doc, profile.Version(), allowSignedRewrite); errRewrite != nil {
+		return errRewrite
+	}
+	if entrypoint == "" {
+		return nil
+	}
+	billing := doc.Get("system.0.text").String()
+	if billing == "" {
+		billing = doc.Get("system").String()
+	}
+	if !strings.HasPrefix(billing, "x-anthropic-billing-header:") {
+		return nil
+	}
+	const marker = "cc_entrypoint="
+	start := strings.Index(billing, marker)
+	if start < 0 {
+		return nil
+	}
+	start += len(marker)
+	end := start
+	for end < len(billing) && billing[end] != ';' && billing[end] != ' ' && billing[end] != '\t' {
+		end++
+	}
+	if strings.TrimSpace(billing[start:end]) == entrypoint {
+		return nil
+	}
+	systemPath := "system.0.text"
+	if doc.Get(systemPath).Type != ojson.String {
+		systemPath = "system"
+	}
+	updatedBilling := billing[:start] + entrypoint + billing[end:]
+	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); existingOrigin != "" && claudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
+		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", claudeTurnOriginForEntrypoint(entrypoint))
+	}
+	if errSet := doc.Set(systemPath, updatedBilling); errSet != nil {
+		return fmt.Errorf("rewrite Claude billing header entrypoint: %w", errSet)
+	}
+	return nil
+}
+
+// rewriteClaudeBillingHeaderVersionDoc aligns an existing billing block's
+// version and fingerprint with targetVersion when device stabilization applies.
 func rewriteClaudeBillingHeaderVersionDoc(doc *ojson.Doc, targetVersion string, allowSignedRewrite bool) error {
 	if doc == nil || strings.TrimSpace(targetVersion) == "" {
 		return nil
@@ -567,8 +643,16 @@ func resolveClaudeContinuityTags(
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
 	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSession(incomingHeaders, payload))
 	sessionID := helps.ClaudeSessionIDFromContext(ctx)
+	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
 	if sessionID == "" && auth != nil {
-		sessionID = helps.ClaudeAgentSessionUUIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
+		apiKey, _ := claudeCreds(auth)
+		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
+		if datePinSessionID == "" {
+			datePinSessionID = helps.ClaudeDatePinSessionIDForRequestWithContext(ctx, incomingHeaders, payload, payload, confirmedClaudeCode)
+		}
+	}
+	if datePinSessionID == "" {
+		datePinSessionID = sessionID
 	}
 	if sessionID == "" || auth == nil {
 		return "", "", helps.ClaudeContinuityContext{}, false
@@ -581,13 +665,13 @@ func resolveClaudeContinuityTags(
 	// The currentDate reminder is pinned to the session on its first request so
 	// a local-midnight flip between requests cannot rewrite it and invalidate
 	// the prompt-cache prefix in front of the whole conversation.
-	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, sessionID)
+	pinnedDate := resolveClaudeSessionPinnedDate(cfg, auth, payload, continuityKey, datePinSessionID)
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageText(payload))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
 		promptID = storedPromptID
 	}
@@ -636,9 +720,17 @@ func resolveClaudeContinuityTagsDoc(
 	hasExecutionMetadata := helps.ClaudeExecutionMetadataFromContext(ctx)
 	hasContinuitySession := hasExecutionMetadata || (confirmedClaudeCode && hasExplicitNativeClaudeSessionDoc(incomingHeaders, doc))
 	sessionID := helps.ClaudeSessionIDFromContext(ctx)
+	datePinSessionID := helps.ClaudeDatePinSessionIDFromContext(ctx)
 	if sessionID == "" && auth != nil {
 		payload := doc.Bytes()
-		sessionID = helps.ClaudeAgentSessionUUIDForRequest(incomingHeaders, payload, payload, confirmedClaudeCode)
+		apiKey, _ := claudeCreds(auth)
+		sessionID = helps.ClaudeAgentSessionUUIDForRequestWithCredential(incomingHeaders, payload, payload, confirmedClaudeCode, auth, apiKey)
+		if datePinSessionID == "" {
+			datePinSessionID = helps.ClaudeDatePinSessionIDForRequestWithContext(ctx, incomingHeaders, payload, payload, confirmedClaudeCode)
+		}
+	}
+	if datePinSessionID == "" {
+		datePinSessionID = sessionID
 	}
 	if sessionID == "" || auth == nil {
 		return "", "", helps.ClaudeContinuityContext{}, false
@@ -648,13 +740,13 @@ func resolveClaudeContinuityTagsDoc(
 	isNewTurn := isClaudeNewPromptTurnDoc(doc)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID, promptIndex, turnIndex, hasPriorCommitted := helps.BeginClaudeContinuityWithCounters(credIdentity, sessionID, isNewTurn, existingPromptID)
 
-	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, sessionID)
+	pinnedDate := resolveClaudeSessionPinnedDateDoc(cfg, auth, doc, continuityKey, datePinSessionID)
 	if existingPromptID != "" {
 		promptID = existingPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
-		promptID = helps.ClaudeDeterministicPromptID("cpa:prompt:" + claudeBillingFingerprintMessageTextDoc(doc))
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
 		promptID = storedPromptID
 	}
@@ -686,6 +778,16 @@ func resolveClaudeContinuityTagsDoc(
 		cCtx.PreviousRequestID = ""
 	}
 	return prevReq, promptID, cCtx, true
+}
+
+// deriveClaudeDeterministicPromptID generates a deterministic RFC 4122 UUIDv4
+// prompt ID scoped to the selected credential, session, and initial user
+// message so one conversation stays cache-stable on one credential while
+// differing across credentials and sessions.
+func deriveClaudeDeterministicPromptID(auth *cliproxyauth.Auth, sessionID, messageText string) string {
+	apiKey, _ := claudeCreds(auth)
+	credScope := helps.ClaudeCredentialSessionScope(auth, apiKey)
+	return helps.ClaudeDeterministicPromptID("cpa:prompt:" + credScope + "\x00" + sessionID + "\x00" + messageText)
 }
 
 func claudeBillingFingerprintMessageText(payload []byte) string {
@@ -813,6 +915,20 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	)
 }
 
+func rewriteClaudeBillingTag(billingText, key, value string) string {
+	needle := key + "="
+	start := strings.Index(billingText, needle)
+	if start < 0 {
+		return billingText
+	}
+	start += len(needle)
+	end := strings.IndexByte(billingText[start:], ';')
+	if end < 0 {
+		end = len(billingText) - start
+	}
+	return billingText[:start] + value + billingText[start+end:]
+}
+
 func extractClaudeBillingTagValue(billingText, key string) string {
 	if !strings.HasPrefix(billingText, "x-anthropic-billing-header:") || key == "" {
 		return ""
@@ -906,7 +1022,7 @@ func completeClaudePassthroughBillingTurnFieldsDoc(
 	if !isSubagent {
 		billingEntrypoint := extractClaudeBillingTagValue(updated, "cc_entrypoint")
 		if billingEntrypoint == "" {
-			billingEntrypoint = defaultEntrypoint
+			billingEntrypoint = strings.TrimSpace(defaultEntrypoint)
 		}
 		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
@@ -1211,12 +1327,12 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 func checkSystemInstructionsWithModeDoc(doc *ojson.Doc, strictMode bool, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
@@ -1257,21 +1373,17 @@ type forwardedClaudeSystemPromptBlock struct {
 }
 
 func buildForwardedSystemBlock(text string, block forwardedClaudeSystemPromptBlock, isExplicit bool) string {
+	if block.RawCC != "" {
+		return `{"type":"text","text":` + marshalJSONStringWithoutHTMLEscape(text) + `,"cache_control":` + block.RawCC + `}`
+	}
 	if isExplicit {
-		if block.RawCC != "" {
-			return `{"type":"text","text":` + marshalJSONStringWithoutHTMLEscape(text) + `,"cache_control":` + block.RawCC + `}`
-		}
 		return buildTextBlock(text, nil)
 	}
 	return buildTextBlock(text, &claudeCodeCacheControl)
 }
 
 func isValidClaudeCacheControl(cc ojson.Result) bool {
-	if !cc.Exists() || cc.Type == ojson.Null || !cc.IsObject() {
-		return false
-	}
-	typ := cc.Get("type")
-	return typ.Type == ojson.String && typ.String() == "ephemeral"
+	return helps.IsValidClaudeCacheControl(cc)
 }
 
 func collectForwardedClaudeSystemPromptBlocksWithCache(system ojson.Result) []forwardedClaudeSystemPromptBlock {
@@ -1388,6 +1500,7 @@ func checkSystemInstructionsWithOptionsDoc(
 		1,
 		false,
 		keepCallerSystemTopLevel,
+		false,
 		systemPromptPrefixBlocks,
 		explicitFlag,
 	)
@@ -1404,6 +1517,7 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 	promptIndex, turnIndex int,
 	includeTurnCounters bool,
 	keepCallerSystemTopLevel bool,
+	callerSystemAsReminder bool,
 	systemPromptPrefixBlocks []string,
 	explicitFlag bool,
 ) bool {
@@ -1456,13 +1570,34 @@ func checkSystemInstructionsWithTurnOptionsDoc(
 		injectClaudeCodeCurrentDateInternalDoc(doc, currentDate, isExplicit)
 		return true
 	}
-	if claudeUsesLegacySystemReminderDoc(doc) {
-		prependClaudeSystemReminderBlocksToFirstUserMessageDoc(doc, forwardedSystemBlocks, isExplicit)
+	if claudeUsesLegacySystemReminderDoc(doc) || callerSystemAsReminder {
+		injectCurrentDateBeforeSystemReminderDoc(doc, currentDate, isExplicit)
+		prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(
+			doc,
+			forwardedSystemBlocks,
+			isExplicit,
+			claudeSystemReminderInsertOptions{
+				preserveCallerCacheControl: callerSystemAsReminder,
+				afterLeadingCurrentDate:    true,
+			},
+		)
+		return true
 	} else if keepCallerSystemTopLevel && claudeMidConversationSystemMessagesAtEndDoc(doc) {
 		for _, block := range forwardedSystemBlocks {
 			systemBlocks = append(systemBlocks, buildForwardedSystemBlock(block.Text, block, isExplicit))
 		}
 		_ = doc.SetRawBytes("system", []byte("["+strings.Join(systemBlocks, ",")+"]"))
+	} else if claudeMidConversationSystemRelocationInvertsTTLDoc(doc, forwardedSystemBlocks, isExplicit) {
+		injectCurrentDateBeforeSystemReminderDoc(doc, currentDate, isExplicit)
+		prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(
+			doc,
+			forwardedSystemBlocks,
+			isExplicit,
+			claudeSystemReminderInsertOptions{
+				afterLeadingCurrentDate: true,
+			},
+		)
+		return true
 	} else {
 		insertClaudeMidConversationSystemBlocksDoc(doc, forwardedSystemBlocks, isExplicit)
 	}
@@ -1482,15 +1617,16 @@ func relocateClaudeSystemPromptForCountTokens(payload []byte, strictMode bool, e
 	return relocateClaudeSystemPromptForCountTokensWithPolicy(payload, strictMode, isExplicit, false)
 }
 
-func relocateClaudeSystemPromptForCountTokensWithPolicy(payload []byte, strictMode, explicitCacheMode, keepCallerSystemTopLevel bool) []byte {
+func relocateClaudeSystemPromptForCountTokensWithPolicy(payload []byte, strictMode, explicitCacheMode, keepCallerSystemTopLevel bool, callerSystemAsReminder ...bool) []byte {
 	doc := ojson.NewDoc(payload)
-	if !relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, strictMode, explicitCacheMode, keepCallerSystemTopLevel) {
+	if !relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc, strictMode, explicitCacheMode, keepCallerSystemTopLevel, callerSystemAsReminder...) {
 		return payload
 	}
 	return doc.Bytes()
 }
 
-func relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc *ojson.Doc, strictMode, explicitCacheMode, keepCallerSystemTopLevel bool) bool {
+func relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc *ojson.Doc, strictMode, explicitCacheMode, keepCallerSystemTopLevel bool, callerSystemAsReminder ...bool) bool {
+	useReminder := len(callerSystemAsReminder) > 0 && callerSystemAsReminder[0]
 	if doc == nil {
 		return false
 	}
@@ -1521,8 +1657,15 @@ func relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc *ojson.Doc, stric
 	if errDelete := doc.Delete("system"); errDelete != nil {
 		return false
 	}
-	if claudeUsesLegacySystemReminderDoc(doc) {
-		prependClaudeSystemReminderBlocksToFirstUserMessageDoc(doc, forwardedSystemBlocks, isExplicit)
+	if claudeUsesLegacySystemReminderDoc(doc) || useReminder {
+		prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(
+			doc,
+			forwardedSystemBlocks,
+			isExplicit,
+			claudeSystemReminderInsertOptions{
+				preserveCallerCacheControl: useReminder,
+			},
+		)
 		return true
 	}
 	if keepCallerSystemTopLevel && claudeMidConversationSystemMessagesAtEndDoc(doc) {
@@ -1531,6 +1674,10 @@ func relocateClaudeSystemPromptForCountTokensWithPolicyDoc(doc *ojson.Doc, stric
 			blocks = append(blocks, buildForwardedSystemBlock(block.Text, block, isExplicit))
 		}
 		_ = doc.SetRawBytes("system", []byte("["+strings.Join(blocks, ",")+"]"))
+		return true
+	}
+	if claudeMidConversationSystemRelocationInvertsTTLDoc(doc, forwardedSystemBlocks, isExplicit) {
+		prependClaudeSystemReminderBlocksToFirstUserMessageDoc(doc, forwardedSystemBlocks, isExplicit)
 		return true
 	}
 	insertClaudeMidConversationSystemBlocksDoc(doc, forwardedSystemBlocks, isExplicit)
@@ -1744,7 +1891,64 @@ func prependClaudeSystemReminderBlocksToFirstUserMessage(payload []byte, blocks 
 	return doc.Bytes()
 }
 
+type claudeSystemReminderInsertOptions struct {
+	preserveCallerCacheControl bool
+	afterLeadingCurrentDate    bool
+}
+
 func prependClaudeSystemReminderBlocksToFirstUserMessageDoc(doc *ojson.Doc, blocks []forwardedClaudeSystemPromptBlock, isExplicit bool) bool {
+	return prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(doc, blocks, isExplicit, claudeSystemReminderInsertOptions{})
+}
+
+// claudeRawBlocksHaveTTLInversion reports whether any 5m-effective cache
+// breakpoint precedes a 1h cache breakpoint in rawBlocks.
+func claudeRawBlocksHaveTTLInversion(rawBlocks []string, isExplicit bool) bool {
+	seen5m := false
+	for _, raw := range rawBlocks {
+		cc := ojson.Parse(raw).Get("cache_control")
+		if !isValidClaudeCacheControl(cc) {
+			continue
+		}
+		ttl := strings.TrimSpace(cc.Get("ttl").String())
+		if ttl == claudeCacheControlTTL1h {
+			if seen5m {
+				return true
+			}
+			continue
+		}
+		if ttl == claudeCacheControlTTL5m || isExplicit {
+			seen5m = true
+		}
+	}
+	return false
+}
+
+func claudeCacheControlJSONEqual(a, b ojson.Result) bool {
+	if !a.IsObject() || !b.IsObject() {
+		return false
+	}
+	aMap := a.Map()
+	bMap := b.Map()
+	if len(aMap) != len(bMap) {
+		return false
+	}
+	for k, av := range aMap {
+		bv, ok := bMap[k]
+		if !ok || av.Type != bv.Type {
+			return false
+		}
+		if av.Type == ojson.String {
+			if av.String() != bv.String() {
+				return false
+			}
+		} else if av.Raw != bv.Raw {
+			return false
+		}
+	}
+	return true
+}
+
+func prependClaudeSystemReminderBlocksToFirstUserMessageWithOptionsDoc(doc *ojson.Doc, blocks []forwardedClaudeSystemPromptBlock, isExplicit bool, opts claudeSystemReminderInsertOptions) bool {
 	if doc == nil || len(blocks) == 0 {
 		return false
 	}
@@ -1753,54 +1957,119 @@ func prependClaudeSystemReminderBlocksToFirstUserMessageDoc(doc *ojson.Doc, bloc
 		return false
 	}
 
+	preserveCC := isExplicit || opts.preserveCallerCacheControl
 	contentPath := fmt.Sprintf("messages.%d.content", firstUserIdx)
 	content := doc.Get(contentPath)
 	if content.IsArray() {
 		contentBlocks := content.Array()
-		existing := make(map[string]int, len(contentBlocks))
-		for _, block := range contentBlocks {
-			if block.Get("type").String() == "text" {
-				existing[block.Get("text").String()]++
-			}
-		}
-
-		reminderBlocks := make([]string, 0, len(blocks))
-		for _, b := range blocks {
-			reminderText := claudeCallerSystemReminder(b.Text)
-			if existing[reminderText] > 0 {
-				existing[reminderText]--
-				continue
-			}
-			if isExplicit && b.RawCC != "" {
-				reminderBlocks = append(reminderBlocks, `{"type":"text","text":`+marshalJSONStringWithoutHTMLEscape(reminderText)+`,"cache_control":`+b.RawCC+`}`)
-			} else {
-				reminderBlocks = append(reminderBlocks, buildTextBlock(reminderText, nil))
-			}
-		}
-		if len(reminderBlocks) == 0 {
-			return false
-		}
-
 		insertAt := 0
 		for insertAt < len(contentBlocks) && contentBlocks[insertAt].Get("type").String() == "tool_result" {
 			insertAt++
 		}
-		rawBlocks := make([]string, 0, len(contentBlocks)+len(reminderBlocks))
-		for idx, block := range contentBlocks {
-			if idx == insertAt {
+		if opts.afterLeadingCurrentDate && insertAt < len(contentBlocks) &&
+			contentBlocks[insertAt].Get("type").String() == "text" &&
+			isClaudeCodeCurrentDateReminder(contentBlocks[insertAt].Get("text").String()) {
+			insertAt++
+		}
+
+		buildBlocks := func(allowCachedDedup bool) ([]string, bool) {
+			updatedRaw := make([]string, len(contentBlocks))
+			existingByText := make(map[string][]int, len(contentBlocks))
+			for idx, block := range contentBlocks {
+				updatedRaw[idx] = block.Raw
+				if block.Get("type").String() == "text" {
+					text := block.Get("text").String()
+					existingByText[text] = append(existingByText[text], idx)
+				}
+			}
+
+			updatedExisting := false
+			reminderBlocks := make([]string, 0, len(blocks))
+			for _, b := range blocks {
+				reminderText := claudeCallerSystemReminder(b.Text)
+				wantCC := b.RawCC != "" && (preserveCC || (b.CacheControl != nil && b.CacheControl.TTL != ""))
+				candidates := existingByText[reminderText]
+
+				matchedPos := -1
+				if !wantCC {
+					if len(candidates) > 0 {
+						matchedPos = 0
+					}
+				} else if allowCachedDedup {
+					targetCC := ojson.Parse(b.RawCC)
+					// Prefer an existing block that already carries an equivalent cache_control.
+					for pos, blockIdx := range candidates {
+						existingCC := contentBlocks[blockIdx].Get("cache_control")
+						if existingCC.Exists() && existingCC.Type != ojson.Null && claudeCacheControlJSONEqual(existingCC, targetCC) {
+							matchedPos = pos
+							break
+						}
+					}
+					// Otherwise upgrade an existing uncached matching block in place; leave
+					// conflicting cache_control blocks untouched and emit a separate block.
+					if matchedPos < 0 {
+						for pos, blockIdx := range candidates {
+							existingCC := contentBlocks[blockIdx].Get("cache_control")
+							if !existingCC.Exists() || existingCC.Type == ojson.Null {
+								blockDoc := ojson.NewDocString(updatedRaw[blockIdx])
+								if errSet := blockDoc.SetRawBytes("cache_control", []byte(b.RawCC)); errSet == nil {
+									updatedRaw[blockIdx] = blockDoc.String()
+									updatedExisting = true
+									matchedPos = pos
+									break
+								}
+							}
+						}
+					}
+				}
+
+				if matchedPos >= 0 {
+					existingByText[reminderText] = append(candidates[:matchedPos], candidates[matchedPos+1:]...)
+					continue
+				}
+
+				if wantCC {
+					reminderBlocks = append(reminderBlocks, `{"type":"text","text":`+marshalJSONStringWithoutHTMLEscape(reminderText)+`,"cache_control":`+b.RawCC+`}`)
+				} else {
+					reminderBlocks = append(reminderBlocks, buildTextBlock(reminderText, nil))
+				}
+			}
+			if len(reminderBlocks) == 0 && !updatedExisting {
+				return nil, false
+			}
+
+			rawBlocks := make([]string, 0, len(updatedRaw)+len(reminderBlocks))
+			for idx, raw := range updatedRaw {
+				if idx == insertAt && len(reminderBlocks) > 0 {
+					rawBlocks = append(rawBlocks, reminderBlocks...)
+				}
+				rawBlocks = append(rawBlocks, raw)
+			}
+			if insertAt == len(updatedRaw) && len(reminderBlocks) > 0 {
 				rawBlocks = append(rawBlocks, reminderBlocks...)
 			}
-			rawBlocks = append(rawBlocks, block.Raw)
+			return rawBlocks, true
 		}
-		if insertAt == len(contentBlocks) {
-			rawBlocks = append(rawBlocks, reminderBlocks...)
+
+		rawBlocks, changed := buildBlocks(true)
+		if !changed {
+			return false
+		}
+		// If deduplicating or upgrading cached blocks in place inverted 5m before 1h
+		// in the final block sequence (for example, A(1h) merged in place behind an
+		// earlier 5m block or behind a newly prepended B(5m)), fall back to emitting
+		// cached reminders together at insertAt in their original caller order.
+		if claudeRawBlocksHaveTTLInversion(rawBlocks, isExplicit) {
+			if fallbackBlocks, fallbackChanged := buildBlocks(false); fallbackChanged && !claudeRawBlocksHaveTTLInversion(fallbackBlocks, isExplicit) {
+				rawBlocks = fallbackBlocks
+			}
 		}
 		return doc.SetRawBytes(contentPath, []byte("["+strings.Join(rawBlocks, ",")+"]")) == nil
 	} else if content.Type == ojson.String {
 		rawBlocks := make([]string, 0, len(blocks)+1)
 		for _, b := range blocks {
 			reminderText := claudeCallerSystemReminder(b.Text)
-			if isExplicit && b.RawCC != "" {
+			if b.RawCC != "" && (preserveCC || (b.CacheControl != nil && b.CacheControl.TTL != "")) {
 				rawBlocks = append(rawBlocks, `{"type":"text","text":`+marshalJSONStringWithoutHTMLEscape(reminderText)+`,"cache_control":`+b.RawCC+`}`)
 			} else {
 				rawBlocks = append(rawBlocks, buildTextBlock(reminderText, nil))
@@ -1902,6 +2171,50 @@ func isClaudeSystemDirectiveMessage(message ojson.Result) bool {
 		content.IsArray() && len(content.Array()) == 0
 }
 
+func isClaudeSystemToolChangeMessage(message ojson.Result) bool {
+	if message.Get("role").String() != "system" {
+		return false
+	}
+	content := message.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts := content.Array()
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part.Get("type").String() {
+		case "tool_addition", "tool_removal":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func claudeMidConversationSystemMessagesAtEndBlocks(messageBlocks []ojson.Result, firstUserIdx int) bool {
+	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
+	if insertAt == len(messageBlocks) || insertAt > firstUserIdx+1 {
+		return true
+	}
+	// Pure tool-change system turns (tool_addition/tool_removal) appended after
+	// the leading user run must not force caller system blocks out of top-level
+	// system[] and break the cached prefix on first-party API keys.
+	idx := insertAt
+	for idx < len(messageBlocks) {
+		msg := messageBlocks[idx]
+		if msg.Get("role").String() == "user" {
+			return true
+		}
+		if !isClaudeSystemToolChangeMessage(msg) && !isClaudeSystemDirectiveMessage(msg) {
+			return false
+		}
+		idx++
+	}
+	return true
+}
+
 func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	firstUserIdx := firstClaudeUserMessageIndex(payload)
 	if firstUserIdx < 0 {
@@ -1912,9 +2225,7 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
@@ -1930,9 +2241,7 @@ func claudeMidConversationSystemMessagesAtEndDoc(doc *ojson.Doc) bool {
 	if !messages.IsArray() {
 		return false
 	}
-	messageBlocks := messages.Array()
-	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
-	return insertAt == len(messageBlocks) || insertAt > firstUserIdx+1
+	return claudeMidConversationSystemMessagesAtEndBlocks(messages.Array(), firstUserIdx)
 }
 
 func insertClaudeMidConversationSystemMessages(payload []byte, texts []string) []byte {
@@ -1970,7 +2279,7 @@ func insertClaudeMidConversationSystemBlocksDoc(doc *ojson.Doc, blocks []forward
 		matches := true
 		for idx, block := range blocks {
 			message := messageBlocks[insertAt+idx]
-			if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+			if !claudeMidSystemMessageMatchesForwardedBlock(message, block, isExplicit) {
 				matches = false
 				break
 			}
@@ -1996,6 +2305,113 @@ func insertClaudeMidConversationSystemBlocksDoc(doc *ojson.Doc, blocks []forward
 		rawMessages = append(rawMessages, systemMessages...)
 	}
 	return doc.SetRawBytes("messages", []byte("["+strings.Join(rawMessages, ",")+"]")) == nil
+}
+
+// claudeMidConversationSystemRelocationInvertsTTLDoc reports whether moving
+// caller system blocks after the leading user turn (insertAt) would invert a
+// valid system(1h) -> leading-user(5m) TTL order. When true, prepending the
+// caller system blocks as <system-reminder> entries before the user text keeps
+// them ahead of the user's 5m breakpoint without rewriting the caller's TTL.
+func claudeMidConversationSystemRelocationInvertsTTLDoc(
+	doc *ojson.Doc,
+	blocks []forwardedClaudeSystemPromptBlock,
+	isExplicit bool,
+) bool {
+	if doc == nil || len(blocks) == 0 {
+		return false
+	}
+	relocatedStartsWith1h := false
+	for _, block := range blocks {
+		if block.CacheControl == nil {
+			continue
+		}
+		if block.CacheControl.TTL == claudeCacheControlTTL5m {
+			break
+		}
+		if block.CacheControl.TTL == claudeCacheControlTTL1h {
+			relocatedStartsWith1h = true
+			break
+		}
+	}
+	if !relocatedStartsWith1h {
+		return false
+	}
+	firstUserIdx := firstClaudeUserMessageIndexDoc(doc)
+	if firstUserIdx < 0 {
+		return false
+	}
+	messages := doc.Get("messages")
+	if !messages.IsArray() {
+		return false
+	}
+	messageBlocks := messages.Array()
+	insertAt := claudeLeadingUserRunEnd(messageBlocks, firstUserIdx)
+	for idx := 0; idx < insertAt && idx < len(messageBlocks); idx++ {
+		content := messageBlocks[idx].Get("content")
+		if !content.IsArray() {
+			continue
+		}
+		found5m := false
+		content.ForEach(func(_, item ojson.Result) bool {
+			cc := item.Get("cache_control")
+			if !isValidClaudeCacheControl(cc) {
+				return true
+			}
+			ttl := strings.TrimSpace(cc.Get("ttl").String())
+			if ttl == claudeCacheControlTTL5m || (isExplicit && ttl != claudeCacheControlTTL1h) {
+				found5m = true
+				return false
+			}
+			return true
+		})
+		if found5m {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeMidSystemMessageMatchesForwardedBlock(message ojson.Result, block forwardedClaudeSystemPromptBlock, isExplicit bool) bool {
+	if message.Get("role").String() != "system" || claudeMessageContentText(message.Get("content")) != block.Text {
+		return false
+	}
+	gotCC, gotHasCC := claudeMessageLastCacheControl(message.Get("content"))
+	if block.RawCC != "" {
+		if !gotHasCC {
+			return false
+		}
+		wantCC := ojson.Parse(block.RawCC)
+		if gotCC.Raw == wantCC.Raw {
+			return true
+		}
+		return len(gotCC.Map()) == len(wantCC.Map()) &&
+			gotCC.Get("type").String() == wantCC.Get("type").String() &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(wantCC.Get("ttl").String()) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == strings.TrimSpace(wantCC.Get("scope").String())
+	}
+	if !isExplicit {
+		if !gotHasCC {
+			return false
+		}
+		return gotCC.Get("type").String() == claudeCodeCacheControl.Type &&
+			strings.TrimSpace(gotCC.Get("ttl").String()) == strings.TrimSpace(claudeCodeCacheControl.TTL) &&
+			strings.TrimSpace(gotCC.Get("scope").String()) == ""
+	}
+	return !gotHasCC
+}
+
+func claudeMessageLastCacheControl(content ojson.Result) (ojson.Result, bool) {
+	if !content.IsArray() {
+		return ojson.Result{}, false
+	}
+	blocks := content.Array()
+	for i := len(blocks) - 1; i >= 0; i-- {
+		cc := blocks[i].Get("cache_control")
+		if isValidClaudeCacheControl(cc) {
+			return cc, true
+		}
+	}
+	return ojson.Result{}, false
 }
 
 func claudeMessageContentText(content ojson.Result) string {
@@ -2320,7 +2736,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		switch {
 		case isClaudeFable51Model(currentModel):
 			wantFallback = "claude-opus-5"
-		case isClaudeOpus55Model(currentModel):
+		case isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel):
 			wantFallback = "claude-opus-4-8"
 		}
 		if doc.Get("fallbacks.0.model").String() != wantFallback {
@@ -2386,7 +2802,7 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 		return changed
 	}
 
-	if isClaudeOpus55Model(currentModel) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
+	if (isClaudeOpus55Model(currentModel) || isClaudeOpus56Model(currentModel)) && !doc.Get("fallbacks").Exists() && !payloadTouchedFallbacks {
 		_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		changed = true
 	}
@@ -2528,6 +2944,48 @@ const claudeCodeCurrentDateReminderPrefix = "<system-reminder>\nAs you answer th
 
 func isClaudeCodeCurrentDateReminder(text string) bool {
 	return strings.HasPrefix(text, claudeCodeCurrentDateReminderPrefix)
+}
+
+// stripLeadingClaudeCodeCurrentDateReminders removes one or more leading
+// currentDate reminder blocks from a raw string user message while preserving
+// any user text that follows the closing tag.
+func stripLeadingClaudeCodeCurrentDateReminders(raw string) (string, bool) {
+	remaining := raw
+	stripped := false
+	const closingTag = "</system-reminder>"
+	for isClaudeCodeCurrentDateReminder(remaining) {
+		endIdx := strings.Index(remaining, closingTag)
+		if endIdx < 0 {
+			return remaining, stripped
+		}
+		stripped = true
+		remaining = strings.TrimLeft(remaining[endIdx+len(closingTag):], "\r\n")
+	}
+	return remaining, stripped
+}
+
+// injectCurrentDateBeforeSystemReminderDoc cleans any leading stale currentDate
+// reminder from a string-form first user message before injecting the canonical
+// date reminder, so caller system prompts inserted afterward are never scanned
+// by date-reminder cleanup and string messages do not retain duplicate dates.
+func injectCurrentDateBeforeSystemReminderDoc(doc *ojson.Doc, date string, isExplicit bool) bool {
+	if doc == nil {
+		return false
+	}
+	if firstUserIdx := firstClaudeUserMessageIndexDoc(doc); firstUserIdx >= 0 {
+		contentPath := fmt.Sprintf("messages.%d.content", firstUserIdx)
+		content := doc.Get(contentPath)
+		if content.Type == ojson.String {
+			if userText, stripped := stripLeadingClaudeCodeCurrentDateReminders(content.String()); stripped {
+				if strings.TrimSpace(userText) == "" {
+					dateBlock := buildTextBlock(claudeCodeCurrentDateReminder(date), nil)
+					return doc.SetRawBytes(contentPath, []byte("["+dateBlock+"]")) == nil
+				}
+				_ = doc.Set(contentPath, userText)
+			}
+		}
+	}
+	return injectClaudeCodeCurrentDateInternalDoc(doc, date, isExplicit)
 }
 
 // claudeCodeCurrentDateReminderDate extracts the YYYY-MM-DD date from a
@@ -2871,10 +3329,14 @@ func reconcileClaudeCodeContextManagementDoc(doc *ojson.Doc, state claudeCodeCon
 }
 
 // withEphemeralCacheControl stamps the native Claude Code default cache marker
-// {"type":"ephemeral"} onto a content block. A 1h ttl is not part of the default
-// shape; upgradeClaudeCacheControlTTL adds it for the credentials native uses it
-// on, after all placement decisions are final.
+// {"type":"ephemeral"} onto a content block unless the block already carries a
+// valid cache_control (preserving explicit caller ttl/scope choices). A 1h ttl
+// is not part of the default shape; upgradeClaudeCacheControlTTL adds it after
+// all placement decisions are final.
 func withEphemeralCacheControl(rawBlock string) string {
+	if isValidClaudeCacheControl(ojson.GetBytesNoCopy([]byte(rawBlock), "cache_control")) {
+		return rawBlock
+	}
 	updated, err := ojson.SetRawBytes([]byte(rawBlock), "cache_control", []byte(`{"type":"ephemeral"}`))
 	if err != nil {
 		return rawBlock
@@ -2901,9 +3363,28 @@ type claudeCloakSettings struct {
 	entrypoint               string
 	systemPromptPrefix       string
 	systemPromptPrefixFile   string
+	cacheTTL                 string
+	callerSystemAsReminder   bool
 }
 
-var invalidClaudeCloakEntrypointWarned sync.Map
+var (
+	invalidClaudeCloakEntrypointWarned sync.Map
+	invalidClaudeCloakCacheTTLWarned   sync.Map
+)
+
+// resolveConfiguredClaudeCloakCacheTTL validates an optional configured cloak
+// cache TTL, returning "" when unset or unrecognized (warning once).
+func resolveConfiguredClaudeCloakCacheTTL(raw string) string {
+	normalized, ok := config.NormalizeClaudeCloakCacheTTL(raw)
+	if !ok {
+		trimmed := strings.TrimSpace(raw)
+		if _, alreadyWarned := invalidClaudeCloakCacheTTLWarned.LoadOrStore(trimmed, struct{}{}); !alreadyWarned {
+			log.Warnf("unrecognized claude cloak cache-ttl %q (supported: %q, %q); falling back to default", trimmed, config.ClaudeCloakCacheTTL5m, config.ClaudeCloakCacheTTL1h)
+		}
+		return ""
+	}
+	return normalized
+}
 
 // resolveConfiguredClaudeCloakEntrypoint validates an optional configured
 // cloak entrypoint, returning "" when unset or unrecognized (warning once).
@@ -3072,7 +3553,8 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 	}
 	cloakCfg := resolveClaudeKeyCloakConfig(cfg, auth)
 	attrMode, attrStrict, attrWords, attrCache := getCloakConfigFromAuth(auth)
-	attrEntrypoint, attrPrefix := getCloakProfileFromAuth(auth)
+	attrEntrypoint, attrPrefix, attrCacheTTL := getCloakProfileFromAuth(auth)
+	attrCallerSystemAsReminder := getCloakCallerSystemAsReminderFromAuth(auth)
 	attrWordsReplace := getCloakReplacementsFromAuth(auth)
 	attrPatternsReplace := getCloakPatternReplacementsFromAuth(auth)
 
@@ -3092,6 +3574,8 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 		settings.entrypoint = cfg.Claude.Cloak.Entrypoint
 		settings.systemPromptPrefix = cfg.Claude.Cloak.SystemPromptPrefix
 		settings.systemPromptPrefixFile = cfg.Claude.Cloak.SystemPromptPrefixFile
+		settings.cacheTTL = cfg.Claude.Cloak.CacheTTL
+		settings.callerSystemAsReminder = cfg.Claude.Cloak.CallerSystemAsReminder
 	}
 	if attrEntrypoint != "" {
 		settings.entrypoint = attrEntrypoint
@@ -3099,6 +3583,12 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 	if strings.TrimSpace(attrPrefix) != "" {
 		settings.systemPromptPrefix = attrPrefix
 		settings.systemPromptPrefixFile = ""
+	}
+	if attrCacheTTL != "" {
+		settings.cacheTTL = attrCacheTTL
+	}
+	if attrCallerSystemAsReminder != nil {
+		settings.callerSystemAsReminder = *attrCallerSystemAsReminder
 	}
 	explicitMode := strings.ToLower(strings.TrimSpace(attrMode))
 	if attrMode != "" {
@@ -3131,11 +3621,18 @@ func resolveClaudeWirePolicy(cfg *config.Config, auth *cliproxyauth.Auth, apiKey
 			settings.systemPromptPrefix = cloakCfg.SystemPromptPrefix
 			settings.systemPromptPrefixFile = strings.TrimSpace(cloakCfg.SystemPromptPrefixFile)
 		}
+		if ttl := strings.TrimSpace(cloakCfg.CacheTTL); ttl != "" {
+			settings.cacheTTL = ttl
+		}
+		if cloakCfg.CallerSystemAsReminder != nil {
+			settings.callerSystemAsReminder = *cloakCfg.CallerSystemAsReminder
+		}
 	}
 	settings.entrypoint = resolveConfiguredClaudeCloakEntrypoint(settings.entrypoint)
+	settings.cacheTTL = resolveConfiguredClaudeCloakCacheTTL(settings.cacheTTL)
 
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != ""
+	cloakConfigured := cloakCfg != nil || attrMode != "" || attrStrict || len(attrWords) > 0 || len(attrWordsReplace) > 0 || len(attrPatternsReplace) > 0 || attrCache || attrEntrypoint != "" || strings.TrimSpace(attrPrefix) != "" || attrCacheTTL != "" || (attrCallerSystemAsReminder != nil && *attrCallerSystemAsReminder)
 	trimmedMode := strings.ToLower(strings.TrimSpace(cloakMode))
 	uncloak := !fp.ProfileClaudeCodeCLI && (explicitMode == "never" || explicitMode == "uncloak")
 	explicitNever := trimmedMode == "never" && !uncloak
@@ -3301,15 +3798,21 @@ func applyCloakingInternalDoc(
 		turnIndex,
 		includeTurnCounters,
 		!policy.OAuth, // OAuth top-level caller prompts trigger Anthropic's third-party classifier (#6432).
+		settings.callerSystemAsReminder,
 		prefixBlocks,
 		isExplicit,
 	)
+	if strings.EqualFold(effectiveEntrypoint, config.ClaudeCloakEntrypointSDKCLI) {
+		if _, errTools := ensureClaudeSDKCLIEmptyToolsDoc(doc); errTools != nil {
+			return false, false, errTools
+		}
+	}
 
 	// Inject cross-model server-side refusal fallbacks only when explicitly
 	// enabled via upstream.claude.server-side-fallback.
 	if settings.serverSideFallback && !isProbeOrHelper && !doc.Get("fallbacks").Exists() {
 		model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
-		if isClaudeOpus55Model(model) {
+		if isClaudeOpus55Model(model) || isClaudeOpus56Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
 		} else if isClaudeFable51Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-5"}]`))
@@ -3345,6 +3848,100 @@ func applyCloakingInternalDoc(
 	return true, true, nil
 }
 
+type claudeTopLevelMember struct {
+	key string
+	raw string
+}
+
+// ensureClaudeSDKCLIEmptyToolsDoc emits `"tools": []` on cloaked sdk-cli
+// Messages requests when the caller omitted `tools`, positioning it right
+// after `system` and before `metadata` to match native Claude Code.
+func ensureClaudeSDKCLIEmptyToolsDoc(doc *ojson.Doc) (bool, error) {
+	if doc == nil || doc.Get("tools").Exists() {
+		return false, nil
+	}
+	root := doc.Get("@this")
+	if !root.IsObject() {
+		return false, nil
+	}
+
+	var members []claudeTopLevelMember
+	seen := make(map[string]struct{}, 12)
+	systemIdx := -1
+	metadataIdx := -1
+	canReorder := true
+	root.ForEach(func(key, val ojson.Result) bool {
+		k := strings.Clone(key.String())
+		if k == "" {
+			canReorder = false
+		} else if _, dup := seen[k]; dup {
+			canReorder = false
+		} else {
+			seen[k] = struct{}{}
+		}
+		idx := len(members)
+		if k == "system" && systemIdx < 0 {
+			systemIdx = idx
+		}
+		if k == "metadata" && metadataIdx < 0 {
+			metadataIdx = idx
+		}
+		members = append(members, claudeTopLevelMember{
+			key: k,
+			raw: val.Raw,
+		})
+		return true
+	})
+
+	// Fast path: system is already last and no metadata precedes it, or the
+	// object has duplicate/empty keys where deleting members could alter
+	// downstream validation (e.g. duplicate metadata rejection).
+	if !canReorder || systemIdx < 0 || (systemIdx == len(members)-1 && metadataIdx < 0) {
+		if errSetTools := doc.SetRawBytes("tools", []byte("[]")); errSetTools != nil {
+			return false, fmt.Errorf("inject empty tools for sdk-cli cloak: %w", errSetTools)
+		}
+		return true, nil
+	}
+
+	type reappendMember struct {
+		key  string
+		path string
+		raw  []byte
+	}
+	reappend := make([]reappendMember, 0, len(members)-systemIdx)
+	if metadataIdx >= 0 && metadataIdx < systemIdx {
+		m := members[metadataIdx]
+		reappend = append(reappend, reappendMember{
+			key:  m.key,
+			path: ":" + ojson.Escape(m.key),
+			raw:  append([]byte(nil), m.raw...),
+		})
+	}
+	for idx := systemIdx + 1; idx < len(members); idx++ {
+		m := members[idx]
+		reappend = append(reappend, reappendMember{
+			key:  m.key,
+			path: ":" + ojson.Escape(m.key),
+			raw:  append([]byte(nil), m.raw...),
+		})
+	}
+
+	for _, m := range reappend {
+		if errDelete := doc.Delete(m.path); errDelete != nil {
+			return false, fmt.Errorf("reorder %q for sdk-cli empty tools: %w", m.key, errDelete)
+		}
+	}
+	if errSetTools := doc.SetRawBytes("tools", []byte("[]")); errSetTools != nil {
+		return false, fmt.Errorf("inject empty tools for sdk-cli cloak: %w", errSetTools)
+	}
+	for _, m := range reappend {
+		if errSetMember := doc.SetRawBytes(m.path, m.raw); errSetMember != nil {
+			return false, fmt.Errorf("restore %q after sdk-cli empty tools: %w", m.key, errSetMember)
+		}
+	}
+	return true, nil
+}
+
 type claudeCacheControl struct {
 	Type  string `json:"type"`
 	TTL   string `json:"ttl,omitempty"`
@@ -3368,8 +3965,12 @@ var claudeCodeCacheControl = claudeCacheControl{
 	Type: "ephemeral",
 }
 
-// claudeCacheControlTTL1h is the only non-default ttl native ever selects.
-const claudeCacheControlTTL1h = "1h"
+// claudeCacheControlTTL5m and claudeCacheControlTTL1h are the explicit Anthropic
+// prompt cache TTL values.
+const (
+	claudeCacheControlTTL5m = "5m"
+	claudeCacheControlTTL1h = "1h"
+)
 
 // ensureCacheControl injects default cache_control breakpoints for translated
 // entrypoints (Responses/Chat/Gemini) after cloaking. Placement follows the
@@ -3611,33 +4212,149 @@ func claudeCacheControlTTLPath(path string) string {
 	return path + ".cache_control.ttl"
 }
 
+func upgradeClaudeCacheControlEntryDoc(doc *ojson.Doc, path string, cacheControl ojson.Result, ttl string) bool {
+	if !cacheControl.IsObject() || cacheControl.Get("ttl").Exists() {
+		return false
+	}
+	blockType := cacheControl.Get("type")
+	if blockType.Type != ojson.String {
+		return false
+	}
+	// Rebuild the object so the native {type, ttl, scope} key order survives
+	// instead of appending ttl after a caller-supplied scope.
+	upgraded := `{"type":` + marshalJSONStringWithoutHTMLEscape(blockType.String()) +
+		`,"ttl":` + marshalJSONStringWithoutHTMLEscape(ttl)
+	if scope := cacheControl.Get("scope"); scope.Exists() {
+		upgraded += `,"scope":` + scope.Raw
+	}
+	upgraded += "}"
+	return doc.SetRawBytes(claudeCacheControlPath(path), []byte(upgraded)) == nil
+}
+
 func upgradeClaudeCacheControlTTLDoc(doc *ojson.Doc, ttl string) bool {
 	if ttl == "" || doc == nil || doc.Len() == 0 {
 		return false
 	}
 	changed := false
 	forEachClaudeCacheControlPathDoc(doc, func(path string, cacheControl ojson.Result) bool {
-		if !cacheControl.IsObject() || cacheControl.Get("ttl").Exists() {
-			return true
-		}
-		blockType := cacheControl.Get("type")
-		if blockType.Type != ojson.String {
-			return true
-		}
-		// Rebuild the object so the native {type, ttl, scope} key order survives
-		// instead of appending ttl after a caller-supplied scope.
-		upgraded := `{"type":` + marshalJSONStringWithoutHTMLEscape(blockType.String()) +
-			`,"ttl":` + marshalJSONStringWithoutHTMLEscape(ttl)
-		if scope := cacheControl.Get("scope"); scope.Exists() {
-			upgraded += `,"scope":` + scope.Raw
-		}
-		upgraded += "}"
-		if errSet := doc.SetRawBytes(claudeCacheControlPath(path), []byte(upgraded)); errSet == nil {
+		if upgradeClaudeCacheControlEntryDoc(doc, path, cacheControl, ttl) {
 			changed = true
 		}
 		return true
 	})
 	return changed
+}
+
+// detectClaudeExplicitCacheTTLsDoc reports whether doc contains any valid
+// cache_control block with an explicit "5m" or "1h" ttl.
+func detectClaudeExplicitCacheTTLsDoc(doc *ojson.Doc) (has5m, has1h bool) {
+	if doc == nil || doc.Len() == 0 {
+		return false, false
+	}
+	forEachClaudeCacheControlPathDoc(doc, func(_ string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		ttl := cc.Get("ttl")
+		if ttl.Type != ojson.String {
+			return true
+		}
+		switch strings.TrimSpace(ttl.String()) {
+		case claudeCacheControlTTL5m:
+			has5m = true
+		case claudeCacheControlTTL1h:
+			has1h = true
+		}
+		return !(has5m && has1h)
+	})
+	return has5m, has1h
+}
+
+// upgradeClaudeCacheControlTTLBeforeLast1hDoc upgrades bare cache_control blocks
+// that precede the last explicit 1h block in evaluation order (tools -> system -> messages),
+// preventing Anthropic's TTL ordering rule from downgrading or rejecting a caller's explicit 1h
+// block when the default pool is 5m.
+func upgradeClaudeCacheControlTTLBeforeLast1hDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	idx := 0
+	last1hIdx := -1
+	forEachClaudeCacheControlPathDoc(doc, func(_ string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		if ttl := cc.Get("ttl"); ttl.Type == ojson.String && strings.TrimSpace(ttl.String()) == claudeCacheControlTTL1h {
+			last1hIdx = idx
+		}
+		idx++
+		return true
+	})
+	if last1hIdx <= 0 {
+		return false
+	}
+	idx = 0
+	changed := false
+	forEachClaudeCacheControlPathDoc(doc, func(path string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		if idx >= last1hIdx {
+			return false
+		}
+		if upgradeClaudeCacheControlEntryDoc(doc, path, cc, claudeCacheControlTTL1h) {
+			changed = true
+		}
+		idx++
+		return true
+	})
+	return changed
+}
+
+// applyClaudeCacheControlTTLPolicyDoc resolves and applies the cache_control TTL
+// policy after breakpoint placement and 4-block limiting have settled.
+// preEvictHas5m and preEvictHas1h capture caller-declared explicit TTLs before
+// enforceCacheControlLimitDoc may evict an early caller breakpoint.
+func applyClaudeCacheControlTTLPolicyDoc(
+	doc *ojson.Doc,
+	cpaOwnsCacheControl bool,
+	cloaked bool,
+	fp claudeFingerprintPolicy,
+	wireSettings claudeCloakSettings,
+	isSubagent, subagent1h, isProbeOrHelper, explicitCacheMode bool,
+	preEvictHas5m, preEvictHas1h bool,
+) {
+	if isProbeOrHelper || (isSubagent && !subagent1h) {
+		if !explicitCacheMode {
+			stripClaudeCacheControlTTLDoc(doc)
+		}
+		return
+	}
+	if !cpaOwnsCacheControl {
+		return
+	}
+	docHas5m, docHas1h := detectClaudeExplicitCacheTTLsDoc(doc)
+	hasExplicit5m := docHas5m || preEvictHas5m
+	hasExplicit1h := docHas1h
+	if hasExplicit5m && !hasExplicit1h && !preEvictHas1h {
+		// Caller explicitly selected 5m without any 1h block; keep synthesized
+		// breakpoints on the 5m pool too so earlier synthetic markers do not bill
+		// the prefix at 1h.
+		return
+	}
+	effectiveCloakCacheTTL := ""
+	if cloaked {
+		effectiveCloakCacheTTL = wireSettings.cacheTTL
+	}
+	default1h := effectiveCloakCacheTTL == config.ClaudeCloakCacheTTL1h ||
+		(effectiveCloakCacheTTL == "" && fp.ProfileClaudeCodeCLI)
+	if default1h {
+		upgradeClaudeCacheControlTTLDoc(doc, claudeCacheControlTTL1h)
+		return
+	}
+	if hasExplicit1h {
+		upgradeClaudeCacheControlTTLBeforeLast1hDoc(doc)
+	}
 }
 
 // stripClaudeCacheControlTTL removes any ttl field from cache_control blocks in payload,
@@ -4536,6 +5253,20 @@ func isExplicitPromptCacheModeContext(ctx context.Context) bool {
 	return v
 }
 
+type claudeBodyCacheFinalizedContextKey struct{}
+
+func withClaudeBodyCacheFinalized(ctx context.Context, finalized bool) context.Context {
+	return context.WithValue(ctx, claudeBodyCacheFinalizedContextKey{}, finalized)
+}
+
+func isClaudeBodyCacheFinalizedContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(claudeBodyCacheFinalizedContextKey{}).(bool)
+	return v
+}
+
 func stripPromptCacheOptions(payload []byte) []byte {
 	doc := ojson.NewDoc(payload)
 	if !stripPromptCacheOptionsDoc(doc) {
@@ -4672,6 +5403,43 @@ func normalizeCacheControlTTLDoc(doc *ojson.Doc) bool {
 			return true
 		}
 		if errDel := doc.Delete(claudeCacheControlTTLPath(path)); errDel == nil {
+			modified = true
+		}
+		return true
+	})
+	return modified
+}
+
+// normalizeCacheControlScopeDoc enforces Anthropic's global cache scope rule:
+// cache_control.scope "global" is valid only when every earlier breakpoint in
+// evaluation order (tools → system → messages) is also global. Cloaking puts
+// its own unscoped breakpoint on the Claude Code identity block and then moves
+// the caller's system blocks after it, so a caller's global scope would be
+// rejected with a 400. Once a non-global breakpoint is seen, later global
+// blocks drop the scope and fall back to the default (organization) scope.
+func normalizeCacheControlScopeDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+
+	seenNarrower := false
+	modified := false
+	forEachClaudeCacheControlPathDoc(doc, func(path string, cc ojson.Result) bool {
+		if !isValidClaudeCacheControl(cc) {
+			return true
+		}
+		if cc.Get("scope").String() != "global" {
+			seenNarrower = true
+			return true
+		}
+		if !seenNarrower {
+			return true
+		}
+		scopePath := "cache_control.scope"
+		if path != "" {
+			scopePath = path + "." + scopePath
+		}
+		if errDel := doc.Delete(scopePath); errDel == nil {
 			modified = true
 		}
 		return true

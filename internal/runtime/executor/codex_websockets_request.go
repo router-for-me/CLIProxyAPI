@@ -3,6 +3,8 @@ package executor
 import (
 	"context"
 	"net/http"
+	"net/textproto"
+	"sort"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -11,7 +13,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -19,6 +20,11 @@ import (
 )
 
 func (e *CodexWebsocketsExecutor) prepareSessionInstructions(ctx context.Context, doc *ojson.Doc, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, sess *codexWebsocketSession, wsURL string, useSIWC bool) (helps.CodexInstructionTurn, error) {
+	// A fresh HTTP-to-WS connection cannot resume a previous socket's response.
+	// Match HTTP cleanup before payload rules so explicit overrides still win.
+	if sess != nil && sess.ephemeral && !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
+		_ = doc.Delete("previous_response_id")
+	}
 	if sess == nil || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
 		return helps.PrepareCodexSessionInstructions(ctx, doc, req, opts, nil, nil, false)
 	}
@@ -58,35 +64,16 @@ func applyCodexPromptCacheHeadersWithContextDoc(ctx context.Context, from sdktra
 	if len(headerSets) > 0 {
 		requestHeaders = headerSets[0]
 	}
-	var cache helps.CodexCache
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
-		modelName := strings.TrimSpace(doc.Get("model").String())
-		if modelName == "" {
-			modelName = thinking.ParseSuffix(req.Model).ModelName
-		}
-		cached, ok, errCache := helps.ClaudeCodePromptCache(ctx, modelName, req.Payload, requestHeaders)
-		if errCache != nil {
-			return nil, false, errCache
-		}
-		if ok {
-			cache = cached
-		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
-		if promptCacheKey := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
-			cache.ID = strings.Clone(promptCacheKey.String())
-		}
+	cacheID, errCache := codexPromptCacheID(ctx, from, req, doc, requestHeaders)
+	if errCache != nil {
+		return nil, false, errCache
 	}
-	if cache.ID == "" {
-		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
-	}
-
 	changed := false
-	if cache.ID != "" {
-		changed = helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
-		setHeaderCasePreserved(headers, "session_id", cache.ID)
-		headers.Set("Conversation_id", cache.ID)
+	if cacheID != "" {
+		changed = helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cacheID)
+		setHeaderCasePreserved(headers, "session_id", cacheID)
+		headers.Set("Conversation_id", cacheID)
 	}
-
 	return headers, changed, nil
 }
 
@@ -135,10 +122,20 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 
 	isAPIKey := codexAuthUsesAPIKey(auth)
 	cfgUserAgent, cfgBetaFeatures := codexHeaderDefaults(cfg, auth)
-	ensureHeaderWithPriority(headers, ginHeaders, "x-codex-beta-features", cfgBetaFeatures, "")
+	if headerValueCaseInsensitive(headers, "x-codex-beta-features") == "" {
+		if val := headerValueCaseInsensitive(ginHeaders, "x-codex-beta-features"); val != "" {
+			headers.Set("x-codex-beta-features", val)
+		} else if cfgBetaFeatures != "" {
+			headers.Set("x-codex-beta-features", cfgBetaFeatures)
+		}
+	}
 	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-state", "")
 	misc.EnsureHeader(headers, ginHeaders, "x-codex-turn-metadata", "")
 	misc.EnsureHeader(headers, ginHeaders, "x-client-request-id", "")
+	misc.EnsureHeader(headers, ginHeaders, "x-codex-window-id", "")
+	misc.EnsureHeader(headers, ginHeaders, "thread-id", "")
+	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude")
+	ensureMultiValueHeader(headers, ginHeaders, "x-codex-exclude-stream-fields")
 	misc.EnsureHeader(headers, ginHeaders, "x-responsesapi-include-timing-metrics", "")
 	misc.EnsureHeader(headers, ginHeaders, "Version", "")
 	if nativeRequest {
@@ -168,7 +165,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 		deleteHeaderCaseInsensitive(headers, "conversation_id")
 		for key, values := range ginHeaders {
 			switch strings.ToLower(key) {
-			case "session-id", "session_id", "conversation_id", "thread-id", "x-codex-routing-hint", "x-codex-window-id":
+			case "session-id", "session_id", "conversation_id", "x-codex-routing-hint":
 				deleteHeaderCaseInsensitive(headers, key)
 				headers[key] = append([]string(nil), values...)
 			}
@@ -349,6 +346,54 @@ func codexHeaderDefaults(cfg *config.Config, auth *cliproxyauth.Auth) (string, s
 		return "", ""
 	}
 	return strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent), strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
+}
+
+// ensureMultiValueHeader copies all non-empty trimmed values for key from source
+// into target under the canonical header name, preserving repeated header lines.
+func ensureMultiValueHeader(target http.Header, source http.Header, key string) {
+	key = strings.TrimSpace(key)
+	if target == nil || source == nil || key == "" {
+		return
+	}
+	canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
+	matchingKeys := make([]string, 0, 1)
+	for existingKey := range source {
+		if strings.EqualFold(existingKey, key) {
+			matchingKeys = append(matchingKeys, existingKey)
+		}
+	}
+	if len(matchingKeys) == 0 {
+		return
+	}
+	if len(matchingKeys) > 1 {
+		sort.Slice(matchingKeys, func(i, j int) bool {
+			if matchingKeys[i] == matchingKeys[j] {
+				return false
+			}
+			if matchingKeys[i] == canonicalKey {
+				return true
+			}
+			if matchingKeys[j] == canonicalKey {
+				return false
+			}
+			return matchingKeys[i] < matchingKeys[j]
+		})
+	}
+	values := make([]string, 0, len(source[matchingKeys[0]]))
+	for _, existingKey := range matchingKeys {
+		for _, raw := range source[existingKey] {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				values = append(values, trimmed)
+			}
+		}
+	}
+	if len(values) == 0 {
+		return
+	}
+	deleteHeaderCaseInsensitive(target, key)
+	for _, val := range values {
+		target.Add(canonicalKey, val)
+	}
 }
 
 func ensureHeaderWithPriority(target http.Header, source http.Header, key, configValue, fallbackValue string) {

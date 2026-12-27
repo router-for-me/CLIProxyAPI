@@ -2508,3 +2508,82 @@ func TestAntigravityAuthErrorRedactsInlineSecretsAndAppealPLT(t *testing.T) {
 		}
 	})
 }
+
+func TestParseGoogleInBandRPCError_MultiElementArray(t *testing.T) {
+	quotaArr := []byte(`[{"candidates":[]},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}]`)
+	gotQuota, okQuota := ParseGoogleInBandRPCError(quotaArr)
+	if !okQuota || gotQuota.Code != 429 || gotQuota.Status != "RESOURCE_EXHAUSTED" || gotQuota.RawStatus != "RESOURCE_EXHAUSTED" || gotQuota.Message != "quota exceeded" {
+		t.Fatalf("ParseGoogleInBandRPCError(arr[1] 429) = (%+v, %v), want code=429 status=RESOURCE_EXHAUSTED message=quota exceeded", gotQuota, okQuota)
+	}
+
+	locArr := []byte(`[{"candidates":[],"error":null},{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}}]`)
+	gotLoc, okLoc := ParseGoogleInBandRPCError(locArr)
+	if !okLoc || gotLoc.Code != 403 || gotLoc.RawStatus != "PERMISSION_DENIED" || !gotLoc.IsLocationNotEligible || gotLoc.DetectedLocation != "CN" {
+		t.Fatalf("ParseGoogleInBandRPCError(arr[1] LOCATION_NOT_ELIGIBLE) = (%+v, %v), want 403 LOCATION_NOT_ELIGIBLE CN", gotLoc, okLoc)
+	}
+
+	tosArr := []byte(`[{"candidates":[]},{"error":{"code":403,"status":"PERMISSION_DENIED","message":"blocked","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}]`)
+	gotTOS, okTOS := ParseGoogleInBandRPCError(tosArr)
+	if !okTOS || gotTOS.Code != 403 || gotTOS.RawStatus != "PERMISSION_DENIED" || gotTOS.Message != "blocked" || !gotTOS.HasStrictDenial || gotTOS.StrictDenialReason != "TOS_VIOLATION" {
+		t.Fatalf("ParseGoogleInBandRPCError(arr[1] TOS_VIOLATION) = (%+v, %v), want 403 PERMISSION_DENIED TOS_VIOLATION", gotTOS, okTOS)
+	}
+
+	zeroThenErrArr := []byte(`[{"error":{"code":0}},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}]`)
+	gotZeroThenErr, okZeroThenErr := ParseGoogleInBandRPCError(zeroThenErrArr)
+	if !okZeroThenErr || gotZeroThenErr.Code != 429 || gotZeroThenErr.RawStatus != "RESOURCE_EXHAUSTED" {
+		t.Fatalf("ParseGoogleInBandRPCError(code 0 then 429) = (%+v, %v), want 429 RESOURCE_EXHAUSTED", gotZeroThenErr, okZeroThenErr)
+	}
+
+	unrelatedDetailsObj := []byte(`{"error":{"code":0},"details":[{"unrelated":1}]}`)
+	if gotUnrelated, okUnrelated := ParseGoogleInBandRPCError(unrelatedDetailsObj); okUnrelated {
+		t.Fatalf("ParseGoogleInBandRPCError(code 0 with unrelated details) = (%+v, true), want false", gotUnrelated)
+	}
+}
+
+func TestContactSupportTOSViolationReasons(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+	}
+
+	for _, reason := range contactSupportReasons {
+		t.Run(reason, func(t *testing.T) {
+			if !IsStrictAICodeDenialReason(reason) {
+				t.Fatalf("IsStrictAICodeDenialReason(%q) = false, want true", reason)
+			}
+			if !IsStrictAICodeDenialReason(" " + strings.ToLower(reason) + " ") {
+				t.Fatalf("IsStrictAICodeDenialReason(normalized %q) = false, want true", reason)
+			}
+
+			if got := (GoogleRPCErrorInfo{Reason: reason}).DenialPriority(); got != 30 {
+				t.Fatalf("DenialPriority(%q) = %d, want 30", reason, got)
+			}
+			if got := (GoogleRPCErrorInfo{Reason: reason, Domain: "aicode.googleapis.com"}).DenialPriority(); got != 31 {
+				t.Fatalf("DenialPriority(%q, aicode) = %d, want 31", reason, got)
+			}
+
+			// Must outrank VALIDATION_REQUIRED (priority 20) and override secondary reasons.
+			mixedBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[` +
+				`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"aicode.googleapis.com"},` +
+				`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}},` +
+				`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"aicode.googleapis.com"},` +
+				`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + reason + `","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/supportAppeal"}}` +
+				`]}}`)
+			summary := SummarizeGoogleRPCErrorInfo(mixedBody)
+			if summary.StrictDenialReason != reason {
+				t.Fatalf("SummarizeGoogleRPCErrorInfo(mixed).StrictDenialReason = %q, want %q", summary.StrictDenialReason, reason)
+			}
+			parsed, okParsed := ParseGoogleInBandRPCError(mixedBody)
+			if !okParsed || !parsed.HasStrictDenial || parsed.StrictDenialReason != reason {
+				t.Fatalf("ParseGoogleInBandRPCError(mixed) = (%+v, %v), want HasStrictDenial=true StrictDenialReason=%q", parsed, okParsed, reason)
+			}
+
+			// Untyped legacy details must still trigger strict denial stop without setting HasErrorInfo.
+			untypedBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"reason":"` + reason + `"}]}}`)
+			parsedUntyped, okUntyped := ParseGoogleInBandRPCError(untypedBody)
+			if !okUntyped || parsedUntyped.HasErrorInfo || !parsedUntyped.HasStrictDenial || parsedUntyped.StrictDenialReason != reason || parsedUntyped.IsScopeInsufficient {
+				t.Fatalf("ParseGoogleInBandRPCError(untyped) = (%+v, %v), want HasErrorInfo=false HasStrictDenial=true StrictDenialReason=%q IsScopeInsufficient=false", parsedUntyped, okUntyped, reason)
+			}
+		})
+	}
+}

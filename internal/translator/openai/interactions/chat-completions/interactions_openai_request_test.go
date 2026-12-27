@@ -254,11 +254,73 @@ func TestConvertOpenAIRequestToInteractionsRenamesConflictingToolChoice(t *testi
 		"tool_choice":{"type":"function","function":{"name":"read_file"}}
 	}`)
 	out, _ := ConvertOpenAIRequestToInteractions("antigravity-preview-05-2026", raw, false)
-	if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice.function.name").String(); got != "external_read_file" {
-		t.Fatalf("generation_config.tool_choice.function.name = %q, want external_read_file. Output: %s", got, string(out))
+	if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice.allowed_tools.mode").String(); got != "any" {
+		t.Fatalf("generation_config.tool_choice.allowed_tools.mode = %q, want any. Output: %s", got, string(out))
+	}
+	if got := ojson.GetBytesNoCopy(out, "generation_config.tool_choice.allowed_tools.tools.0").String(); got != "external_read_file" {
+		t.Fatalf("generation_config.tool_choice.allowed_tools.tools.0 = %q, want external_read_file. Output: %s", got, string(out))
 	}
 	outNonAnti, _ := ConvertOpenAIRequestToInteractions("gemini-3.1-flash-lite", raw, false)
-	if got := ojson.GetBytesNoCopy(outNonAnti, "generation_config.tool_choice.function.name").String(); got != "read_file" {
-		t.Fatalf("gemini tool_choice.function.name = %q, want read_file (no rename). Output: %s", got, string(outNonAnti))
+	if got := ojson.GetBytesNoCopy(outNonAnti, "generation_config.tool_choice.allowed_tools.mode").String(); got != "any" {
+		t.Fatalf("gemini tool_choice.allowed_tools.mode = %q, want any. Output: %s", got, string(outNonAnti))
 	}
+	if got := ojson.GetBytesNoCopy(outNonAnti, "generation_config.tool_choice.allowed_tools.tools.0").String(); got != "read_file" {
+		t.Fatalf("gemini tool_choice.allowed_tools.tools.0 = %q, want read_file (no rename). Output: %s", got, string(outNonAnti))
+	}
+}
+
+func TestOpenAIChatInteractionsToolChoiceOfficialSpec(t *testing.T) {
+	t.Run("OpenAI Chat required and allowed_tools emit official Interactions ToolChoiceConfig", func(t *testing.T) {
+		reqReq := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}`)
+		outReq, err := ConvertOpenAIRequestToInteractions("gemini-4-neon", reqReq, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outReq, "generation_config.tool_choice").String(); got != "any" {
+			t.Fatalf("required -> %q, want any. Output: %s", got, string(outReq))
+		}
+
+		reqAllowed := []byte(`{"model":"antigravity-preview","messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"read_file"}},{"type":"function","function":{"name":"search"}}]}} }`)
+		outAllowed, err := ConvertOpenAIRequestToInteractions("antigravity-preview", reqAllowed, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outAllowed, "generation_config.tool_choice.allowed_tools.mode").String(); got != "auto" {
+			t.Fatalf("allowed_tools.mode = %q, want auto. Output: %s", got, string(outAllowed))
+		}
+		if got := ojson.GetBytesNoCopy(outAllowed, "generation_config.tool_choice.allowed_tools.tools.0").String(); got != "external_read_file" {
+			t.Fatalf("allowed_tools.tools.0 = %q, want external_read_file. Output: %s", got, string(outAllowed))
+		}
+		if got := ojson.GetBytesNoCopy(outAllowed, "generation_config.tool_choice.allowed_tools.tools.1").String(); got != "search" {
+			t.Fatalf("allowed_tools.tools.1 = %q, want search. Output: %s", got, string(outAllowed))
+		}
+	})
+
+	t.Run("Interactions ToolChoiceConfig translates accurately to OpenAI Chat", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			model      string
+			toolChoice string
+			wantRaw    string
+		}{
+			{name: "any", model: "gpt-test", toolChoice: `"any"`, wantRaw: `"required"`},
+			{name: "validated", model: "gpt-test", toolChoice: `"validated"`, wantRaw: `"auto"`},
+			{name: "single any", model: "gpt-test", toolChoice: `{"allowed_tools":{"mode":"any","tools":["lookup"]}}`, wantRaw: `{"type":"function","function":{"name":"lookup"}}`},
+			{name: "single auto stays allowed_tools", model: "gpt-test", toolChoice: `{"allowed_tools":{"mode":"auto","tools":["lookup"]}}`, wantRaw: `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup"}}]}}`},
+			{name: "multi any", model: "gpt-test", toolChoice: `{"allowed_tools":{"mode":"any","tools":["a","b"]}}`, wantRaw: `{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}]}}`},
+			{name: "antigravity reverse un-renames tool name", model: "antigravity-preview", toolChoice: `{"allowed_tools":{"mode":"any","tools":["external_read_file"]}}`, wantRaw: `{"type":"function","function":{"name":"read_file"}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{"model":"` + tc.model + `","input":"hi","generation_config":{"tool_choice":` + tc.toolChoice + `}}`)
+				out, err := ConvertInteractionsRequestToOpenAI(tc.model, raw, false)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantRaw {
+					t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantRaw, string(out))
+				}
+			})
+		}
+	})
 }

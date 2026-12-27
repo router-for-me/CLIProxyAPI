@@ -97,31 +97,13 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 	applyOpenAIResponseFormatToGeminiDoc(outDoc, rawJSON)
 
 	// Map OpenAI modalities -> Gemini generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := ojson.GetBytesNoCopy(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			_ = outDoc.Set("generationConfig.responseModalities", responseMods)
-		}
-	}
+	common.ApplyOpenAIModalitiesToGeminiDoc(outDoc, "generationConfig.responseModalities", ojson.GetBytesNoCopy(rawJSON, "modalities"))
 
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into generationConfig.imageConfig.aspectRatio.
+	// OpenRouter/OpenAI-style image_config support (including Nano Banana 3 parameters)
 	if imgCfg := ojson.GetBytesNoCopy(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == ojson.String {
-			_ = outDoc.Set("generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == ojson.String {
-			_ = outDoc.Set("generationConfig.imageConfig.imageSize", size.Str)
-		}
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := ojson.GetBytesNoCopy(rawJSON, "imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "generationConfig.imageConfig", imgCfgCamel, modelName)
 	}
 
 	// messages -> systemInstruction + contents
@@ -264,7 +246,9 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 								_ = partDoc.Set("functionCall.args.params", functionArgs)
 							}
 						}
-						_ = partDoc.Set("thoughtSignature", openAIToolCallGeminiThoughtSignature(tc))
+						if thoughtSignature := openAIToolCallGeminiThoughtSignature(tc, len(toolCalls) == 0); thoughtSignature != "" {
+							_ = partDoc.Set("thoughtSignature", thoughtSignature)
+						}
 						partItems = append(partItems, partDoc.Bytes())
 						toolCalls = append(toolCalls, assistantToolCall{
 							id:   functionID,
@@ -637,7 +621,7 @@ func geminiContentNode(role string, parts [][]byte) []byte {
 	return contentDoc.Bytes()
 }
 
-func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result) string {
+func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result, isFirstFunctionCall bool) string {
 	for _, path := range []string{
 		"extra_content.google.thought_signature",
 		"function.extra_content.google.thought_signature",
@@ -645,10 +629,21 @@ func openAIToolCallGeminiThoughtSignature(toolCall ojson.Result) string {
 		"thought_signature",
 	} {
 		if signatureResult := toolCall.Get(path); signatureResult.Exists() {
-			return sigcompat.GeminiReplaySignatureOrBypass(signatureResult.String(), sigcompat.SignatureBlockKindGeminiFunctionCall)
+			rawSignature := signatureResult.String()
+			if isFirstFunctionCall {
+				return sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			}
+			decision := sigcompat.DecideSignatureCompatibility(sigcompat.SignatureProviderGemini, rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			if decision.Action == sigcompat.SignatureActionPreserve && !sigcompat.IsGeminiThoughtSignatureBypass(sigcompat.SignaturePayloadWithoutProviderPrefix(rawSignature)) {
+				return decision.NormalizedSignature
+			}
+			return ""
 		}
 	}
-	return geminiFunctionThoughtSignature
+	if isFirstFunctionCall {
+		return geminiFunctionThoughtSignature
+	}
+	return ""
 }
 
 func openAIInputAudioMimeType(audioFormat string) string {

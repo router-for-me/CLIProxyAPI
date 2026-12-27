@@ -1,0 +1,9 @@
+# Native transport checks
+
+Run `check.py --fixtures` on a Unix platform with a native compiler and CGO. The driver does not start the server. The frozen ABI 1 host, current public SDK and local callback stub load each artifact in separate processes. For dual examples, `compare` exercises both exports, checks registration, reconfiguration and representative results, and uses local callbacks instead of contacting upstream services. Model streams cover both explicit and implicit close.
+
+Run `python3 internal/pluginhost/testdata/abi_matrix/bench.py --collect --check --file /tmp/abi-samples.txt`. Run the collector rather than a bare Go benchmark for native accounting: the temporary Go build overlay instruments the actual allocation and copy sites in the host and SDK without changing production code. The C fixture counts its own allocations and copies. The counters cover explicit calls at these boundaries, not allocator overhead, runtime-internal allocations or an external plugin's heap. RSS is the process high-water mark in platform units, not a per-call measurement.
+
+- ABI 1 deliberately echoes the encoded field without decoding it. ABI 2 can reuse a full body. Read, rewrite and two-plugin cases exercise the adapter path with 1 and 8 MiB bodies. `business-B/op` counts the fixture's new rewrite, `transfer-B/op` counts explicit bridge copies and `snapshot-B/op` tracks request snapshots separately.
+- The 1,000-frame case uses one 64 KiB request and 256-byte frames. It records first-frame latency and mean frame time. The reverse case forwards a model read to an active 1 KiB stream emit.
+- Five samples gate Go and combined measured allocation bytes, process CPU and copy budgets. For small calls, repeat with longer runs to separate warm steady-state costs from setup noise. Do not infer production throughput from these microbenchmarks.

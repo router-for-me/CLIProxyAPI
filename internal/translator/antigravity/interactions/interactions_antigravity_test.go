@@ -2606,3 +2606,154 @@ func TestConvertInteractionsRequestToAntigravity_NativeFunctionResponseNormalize
 		})
 	}
 }
+
+func TestConvertInteractionsRequestToAntigravity_ClaudeMergesAdjacentUserTurnsAfterDroppingEmptiedModelTurn(t *testing.T) {
+	inputJSON := []byte(`{
+		"model": "claude-opus-4-6-thinking",
+		"input": [
+			{"type": "user_input", "content": [{"type": "text", "text": "first question"}]},
+			{"type": "thought", "summary": [{"type": "text", "text": "unsigned reasoning"}]},
+			{"type": "user_input", "content": [{"type": "text", "text": "follow up"}]}
+		]
+	}`)
+
+	out, errConvert := ConvertInteractionsRequestToAntigravity("claude-opus-4-6-thinking", inputJSON, false)
+	if errConvert != nil {
+		t.Fatalf("ConvertInteractionsRequestToAntigravity error = %v", errConvert)
+	}
+	contents := ojson.GetBytesNoCopy(out, "request.contents").Array()
+	if len(contents) != 1 {
+		t.Fatalf("contents len = %d, want 1 merged user turn; output=%s", len(contents), string(out))
+	}
+	if gotRole := contents[0].Get("role").String(); gotRole != "user" {
+		t.Fatalf("contents[0].role = %q, want user; output=%s", gotRole, string(out))
+	}
+	parts := contents[0].Get("parts").Array()
+	if len(parts) != 2 || parts[0].Get("text").String() != "first question" || parts[1].Get("text").String() != "follow up" {
+		t.Fatalf("merged parts = %s, want [first question, follow up]; output=%s", contents[0].Get("parts").Raw, string(out))
+	}
+
+	t.Run("trailing_dropped_thought_preserves_prior_function_response_boundary", func(t *testing.T) {
+		input := []byte(`{
+			"model": "claude-opus-4-6-thinking",
+			"input": [
+				{"role": "user", "parts": [{"text": "lookup"}]},
+				{"role": "model", "parts": [{"functionCall": {"name": "lookup", "id": "call_1", "args": {}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "id": "call_1", "response": {"ok": true}}}]},
+				{"role": "user", "parts": [{"text": "supplemental note"}]},
+				{"role": "model", "parts": [{"text": "trailing unsigned thought", "thought": true}]}
+			]
+		}`)
+
+		out2, errConvert2 := ConvertInteractionsRequestToAntigravity("claude-opus-4-6-thinking", input, false)
+		if errConvert2 != nil {
+			t.Fatalf("ConvertInteractionsRequestToAntigravity error = %v", errConvert2)
+		}
+		contents2 := ojson.GetBytesNoCopy(out2, "request.contents").Array()
+		if len(contents2) != 4 {
+			t.Fatalf("contents len = %d, want 4 ([user, model(fc), user(fr), user(note)]); output=%s", len(contents2), string(out2))
+		}
+		if contents2[2].Get("parts.0.functionResponse.id").String() != "call_1" || len(contents2[2].Get("parts").Array()) != 1 {
+			t.Fatalf("functionResponse turn mutated unexpectedly: %s", contents2[2].Raw)
+		}
+		if contents2[3].Get("parts.0.text").String() != "supplemental note" || len(contents2[3].Get("parts").Array()) != 1 {
+			t.Fatalf("supplemental user turn mutated unexpectedly: %s", contents2[3].Raw)
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToAntigravity_OfficialToolChoice(t *testing.T) {
+	declaredTools := `[{"type":"function","name":"alpha","parameters":{"type":"object"}},{"type":"function","name":"beta","parameters":{"type":"object"}}]`
+
+	t.Run("allowed_tools any emits ANY and allowedFunctionNames", func(t *testing.T) {
+		raw := []byte(`{"model":"antigravity-test","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["beta"]}}}}`)
+		out, err := ConvertInteractionsRequestToAntigravity("antigravity-test", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.mode").String(); got != "ANY" {
+			t.Fatalf("mode = %q, want ANY. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.allowedFunctionNames.0").String(); got != "beta" {
+			t.Fatalf("allowedFunctionNames.0 = %q, want beta. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("allowed_tools auto filters functionDeclarations without setting allowedFunctionNames", func(t *testing.T) {
+		raw := []byte(`{"model":"antigravity-test","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["alpha"]}}}}`)
+		out, err := ConvertInteractionsRequestToAntigravity("antigravity-test", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.mode").String(); got != "AUTO" {
+			t.Fatalf("mode = %q, want AUTO. Output: %s", got, string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.allowedFunctionNames").Exists() {
+			t.Fatalf("allowedFunctionNames must not be set with AUTO mode. Output: %s", string(out))
+		}
+		decls := ojson.GetBytesNoCopy(out, "request.tools.0.functionDeclarations").Array()
+		if len(decls) != 1 || decls[0].Get("name").String() != "alpha" {
+			t.Fatalf("functionDeclarations = %v, want only alpha. Output: %s", decls, string(out))
+		}
+	})
+
+	t.Run("allowed_tools auto with zero matches fails closed to NONE and removes tools", func(t *testing.T) {
+		raw := []byte(`{"model":"antigravity-test","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["missing"]}}}}`)
+		out, err := ConvertInteractionsRequestToAntigravity("antigravity-test", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
+			t.Fatalf("mode = %q, want NONE. Output: %s", got, string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "request.tools").Exists() {
+			t.Fatalf("request.tools should be deleted when mode is NONE. Output: %s", string(out))
+		}
+	})
+
+	t.Run("validated preserves VALIDATED mode and allowedFunctionNames", func(t *testing.T) {
+		raw := []byte(`{"model":"antigravity-test","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":{"allowed_tools":{"mode":"validated","tools":["alpha"]}}}}`)
+		out, err := ConvertInteractionsRequestToAntigravity("antigravity-test", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.mode").String(); got != "VALIDATED" {
+			t.Fatalf("mode = %q, want VALIDATED. Output: %s", got, string(out))
+		}
+		if got := ojson.GetBytesNoCopy(out, "request.toolConfig.functionCallingConfig.allowedFunctionNames.0").String(); got != "alpha" {
+			t.Fatalf("allowedFunctionNames.0 = %q, want alpha. Output: %s", got, string(out))
+		}
+	})
+
+	t.Run("allowed_tools builtin whitelist filters separate and combined builtin tools", func(t *testing.T) {
+		rawSeparate := []byte(`{"model":"antigravity-test","input":"hi","tools":[{"type":"google_search"},{"type":"url_context"},{"type":"function","name":"alpha","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["url_context"]}}}}`)
+		outSeparate, err := ConvertInteractionsRequestToAntigravity("antigravity-test", rawSeparate, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outSeparate, "request.tools.#").Int() != 1 || !ojson.GetBytesNoCopy(outSeparate, "request.tools.0.urlContext").Exists() || ojson.GetBytesNoCopy(outSeparate, "request.tools.0.googleSearch").Exists() {
+			t.Fatalf("separate builtin tools not filtered strictly to urlContext: %s", string(outSeparate))
+		}
+
+		rawCombined := []byte(`{"model":"antigravity-test","input":"hi","tools":[{"googleSearch":{},"urlContext":{}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["url_context"]}}}}`)
+		outCombined, err := ConvertInteractionsRequestToAntigravity("antigravity-test", rawCombined, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ojson.GetBytesNoCopy(outCombined, "request.tools.0.urlContext").Exists() || ojson.GetBytesNoCopy(outCombined, "request.tools.0.googleSearch").Exists() {
+			t.Fatalf("combined builtin node leaked disallowed googleSearch: %s", string(outCombined))
+		}
+
+		rawMismatch := []byte(`{"model":"antigravity-test","input":"hi","tools":[{"type":"google_search"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["url_context"]}}}}`)
+		outMismatch, err := ConvertInteractionsRequestToAntigravity("antigravity-test", rawMismatch, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outMismatch, "request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
+			t.Fatalf("mismatched builtin whitelist mode = %q, want NONE. Output: %s", got, string(outMismatch))
+		}
+		if ojson.GetBytesNoCopy(outMismatch, "request.tools").Exists() {
+			t.Fatalf("mismatched builtin whitelist should delete request.tools: %s", string(outMismatch))
+		}
+	})
+}

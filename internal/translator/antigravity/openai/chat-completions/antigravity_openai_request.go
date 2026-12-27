@@ -267,31 +267,13 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 	}
 
 	// Map OpenAI modalities -> Antigravity request.generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := ojson.GetBytesNoCopy(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			_ = outDoc.Set("request.generationConfig.responseModalities", responseMods)
-		}
-	}
+	common.ApplyOpenAIModalitiesToGeminiDoc(outDoc, "request.generationConfig.responseModalities", ojson.GetBytesNoCopy(rawJSON, "modalities"))
 
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into request.generationConfig.imageConfig.aspectRatio.
+	// OpenRouter/OpenAI-style image_config support (including Nano Banana 3 parameters)
 	if imgCfg := ojson.GetBytesNoCopy(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == ojson.String {
-			_ = outDoc.Set("request.generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == ojson.String {
-			_ = outDoc.Set("request.generationConfig.imageConfig.imageSize", size.Str)
-		}
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "request.generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := ojson.GetBytesNoCopy(rawJSON, "imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		common.ApplyOpenAIImageConfigToGeminiDoc(outDoc, "request.generationConfig.imageConfig", imgCfgCamel, modelName)
 	}
 
 	// messages -> systemInstruction + contents
@@ -446,7 +428,9 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 								_ = partDoc.Set("functionCall.args.params", functionArgs)
 							}
 						}
-						_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
+						if len(toolCalls) == 0 {
+							_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
+						}
 						partItems = append(partItems, partDoc.Bytes())
 						toolCalls = append(toolCalls, antigravityOpenAIAssistantToolCall{
 							rawID: rawID,
@@ -465,12 +449,16 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 						_ = partDoc.Set("functionResponse.id", call.id)
 						_ = partDoc.Set("functionResponse.name", call.name)
 						response := "{}"
+						var mediaParts [][]byte
 						if content := responses[index].Get("content"); content.Exists() {
-							response = content.String()
+							response, mediaParts = antigravityOpenAIToolResponseContent(content)
 						}
 						// Keep it as a string instead of parsing it into JSON.
 						// Parsing it as JSON, similar to reading a JSON file with readFile, may trigger an upstream 400 error.
 						_ = partDoc.Set("functionResponse.response.result", response)
+						if len(mediaParts) > 0 {
+							_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
+						}
 						responseParts = append(responseParts, partDoc.Bytes())
 					}
 					if len(responseParts) > 0 {
@@ -618,6 +606,46 @@ func antigravityOpenAITextPart(text string) []byte {
 	part := []byte(`{"text":""}`)
 	part, _ = ojson.SetBytes(part, "text", text)
 	return part
+}
+
+// antigravityOpenAIToolResponseContent splits multimodal array tool content into
+// response text for functionResponse.response and inline media for functionResponse.parts.
+// Only array content containing at least one inlineable base64 image_url is split;
+// all other shapes preserve the plain string form.
+func antigravityOpenAIToolResponseContent(content ojson.Result) (string, [][]byte) {
+	if !content.IsArray() {
+		return content.String(), nil
+	}
+	var media [][]byte
+	var texts []string
+	for _, item := range content.Array() {
+		switch item.Get("type").String() {
+		case "text":
+			if text := item.Get("text").String(); text != "" {
+				texts = append(texts, text)
+			}
+		case "image_url":
+			if mimeType, data, ok := gemini.NormalizeAntigravityOpenAIDataURL(item.Get("image_url.url").String()); ok {
+				if part := gemini.AntigravityInlineDataPart(mimeType, data); part != nil {
+					media = append(media, part)
+					continue
+				}
+			}
+			texts = append(texts, item.Raw)
+		default:
+			if item.Type == ojson.String {
+				if text := item.String(); text != "" {
+					texts = append(texts, text)
+				}
+			} else {
+				texts = append(texts, item.Raw)
+			}
+		}
+	}
+	if len(media) == 0 {
+		return content.String(), nil
+	}
+	return strings.Join(texts, "\n"), media
 }
 
 type antigravityOpenAIAssistantToolCall struct {

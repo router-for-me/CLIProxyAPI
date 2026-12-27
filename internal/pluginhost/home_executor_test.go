@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -617,13 +618,13 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 		status          int
 		delegated       bool
 		refresh         bool
-		wantRecord      bool
 	}{
-		{name: "execute-401", operation: "execute", status: http.StatusUnauthorized, delegated: true, wantRecord: true},
-		{name: "stream-429-after-refresh", operation: "stream", status: http.StatusTooManyRequests, delegated: true, refresh: true, wantRecord: true},
-		{name: "count-401-after-refresh", operation: "count", status: http.StatusUnauthorized, delegated: true, refresh: true, wantRecord: true},
-		{name: "native-429", operation: "execute", status: http.StatusTooManyRequests, wantRecord: true},
-		{name: "other-status", operation: "execute", status: http.StatusServiceUnavailable, delegated: true},
+		{name: "execute-401", operation: "execute", status: http.StatusUnauthorized, delegated: true},
+		{name: "stream-429-after-refresh", operation: "stream", status: http.StatusTooManyRequests, delegated: true, refresh: true},
+		{name: "count-401-after-refresh", operation: "count", status: http.StatusUnauthorized, delegated: true, refresh: true},
+		{name: "native-429", operation: "execute", status: http.StatusTooManyRequests},
+		{name: "discovery-tos", operation: "execute", status: http.StatusForbidden},
+		{name: "discovery-503", operation: "execute", status: http.StatusServiceUnavailable, delegated: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}
@@ -660,7 +661,10 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 			manager.PublishHomeDispatch(&homeExecutorTestDispatcher{payload: homeExecutorDispatchJSON(t, selected, pluginID)}, executionregistry.New(), 1)
 			capture := newTestUsageCapturePlugin("")
 			registerTestUsagePlugin(t, t.Name(), capture)
-			const body = `{"error":{"message":"project discovery rejected"}}`
+			body := `{"error":{"message":"project discovery rejected"}}`
+			if tt.status == http.StatusForbidden {
+				body = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}`
+			}
 			var projectCalls atomic.Int32
 			transport := homeExecutorTestTransport(func(req *http.Request) (*http.Response, error) {
 				if !strings.HasSuffix(req.URL.Path, ":loadCodeAssist") {
@@ -704,17 +708,11 @@ func TestHomeDispatchReportsAntigravityProjectDiscoveryFailure(t *testing.T) {
 					records = append(records, record)
 				}
 			}
-			if !tt.wantRecord {
-				if len(records) != 0 {
-					t.Fatalf("got %d unexpected failure records", len(records))
-				}
-				return
-			}
 			if len(records) != 1 {
 				t.Fatalf("failure records = %d, want 1", len(records))
 			}
 			record := records[0]
-			if !record.Failed || record.Fail.StatusCode != tt.status || record.Fail.Body != body || record.Provider != "antigravity" ||
+			if !record.Failed || !record.Fail.CredentialScope || (tt.status == http.StatusForbidden && record.Fail.Code != "tos_violation") || record.Fail.StatusCode != tt.status || record.Fail.Body != body || record.Provider != "antigravity" ||
 				record.AuthIndex != homePluginIndex || record.AccessTokenSHA256 != coreauth.AccessTokenSHA256(&effective) ||
 				record.Model != homePluginModel || record.Alias != routeModel || record.Generate == nil || *record.Generate {
 				t.Errorf("incorrect project-discovery failure record: %+v", record)
@@ -732,12 +730,20 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					body = `{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
 				}
 				upstreamErr := pluginabi.NewError("upstream_error", body, status)
-				fail := func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+				}))
+				t.Cleanup(upstream.Close)
+				fail := func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorResponse, error) {
+					if _, errDo := request.HTTPClient.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodPost, URL: upstream.URL + "/" + operation}); errDo != nil {
+						return pluginapi.ExecutorResponse{}, errDo
+					}
 					return pluginapi.ExecutorResponse{}, upstreamErr
 				}
 				plugin := &fakeExecutor{identifier: "plugin-native-provider", execute: fail, countTokens: fail,
-					executeStream: func(context.Context, pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
-						return pluginapi.ExecutorStreamResponse{}, upstreamErr
+					executeStream: func(ctx context.Context, request pluginapi.ExecutorRequest) (pluginapi.ExecutorStreamResponse, error) {
+						_, errExecute := fail(ctx, request)
+						return pluginapi.ExecutorStreamResponse{}, errExecute
 					}}
 				host := newHostWithRecords(homeExecutorRecord(plugin, "antigravity"))
 				manager := coreauth.NewManager(nil, nil, nil)
@@ -765,6 +771,9 @@ func TestHomePluginDispatchReportsUpstreamFailure(t *testing.T) {
 					t.Fatalf("error = %v, want upstream status %d", errExecution, status)
 				}
 				record := capture.waitRecord(t, 5*time.Second)
+				if record.UpstreamEndpoint != "POST /"+operation || record.UpstreamOrigin != upstream.URL || record.UpstreamTransport != "http" {
+					t.Errorf("Home failure destination = %+v", record.UpstreamTarget)
+				}
 				if !record.Failed || record.Fail.StatusCode != status || record.Fail.Body != body || record.ExecutorType != "plugin:"+homePluginID ||
 					record.Provider != "antigravity" || record.Model != homePluginModel || record.Alias != homePluginAlias || record.AuthID != homePluginAuth ||
 					record.AuthIndex != homePluginIndex || record.AccessTokenSHA256 != coreauth.AccessTokenSHA256(&auth) || record.Generate == nil || *record.Generate != (operation != "count") {

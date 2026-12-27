@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -620,4 +621,203 @@ func TestIssue8712ExecutionAuthRefreshPreservesActiveCooldowns(t *testing.T) {
 			t.Fatalf("model state not cleared: %+v", ms)
 		}
 	})
+}
+
+func TestDetachExecutionAuthRefresh(t *testing.T) {
+	t.Run("detaches request-scoped lock ownership, version pointer, and callback while preserving manager persistence", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			auth := &Auth{
+				ID:       "cred-detach-8848",
+				Provider: "antigravity",
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "old-tok",
+					"refresh_token": "rt-old",
+				},
+			}
+			registered, errReg := manager.Register(context.Background(), auth)
+			if errReg != nil {
+				t.Fatalf("Register auth: %v", errReg)
+			}
+
+			expectedVersion := registered.CredentialVersion
+			callbackCalled := false
+			parentCtx := manager.withExecutionAuthRefresh(context.Background(), executionAuthRefreshOptions{
+				holdRefreshLock: true,
+				expectedEpoch:   registered.RegistrationEpoch,
+				expectedVersion: &expectedVersion,
+				onAuthUpdated: func(_ *Auth) {
+					callbackCalled = true
+				},
+			})
+			detachedCtx := DetachExecutionAuthRefresh(parentCtx)
+
+			// Hold the per-credential refresh lock to verify the detached coordinator
+			// does not inherit holdRefreshLock: true and must wait for lock release.
+			releaseLock, errLock := manager.lockRefreshContext(context.Background(), registered.ID)
+			if errLock != nil {
+				t.Fatalf("lockRefreshContext: %v", errLock)
+			}
+
+			refreshStarted := make(chan struct{})
+			refreshDone := make(chan error, 1)
+			go func() {
+				_, errRefresh := RefreshExecutionAuth(detachedCtx, registered.Clone(), func(_ context.Context, latest *Auth) (*Auth, error) {
+					close(refreshStarted)
+					out := latest.Clone()
+					out.Metadata["access_token"] = "new-tok"
+					out.Metadata["refresh_token"] = "rt-new"
+					RecordAntigravityOAuthRefresh(latest, out)
+					return out, nil
+				})
+				refreshDone <- errRefresh
+			}()
+
+			synctest.Wait()
+			select {
+			case <-refreshStarted:
+				releaseLock()
+				t.Fatal("detached execution auth refresh bypassed per-credential refresh lock")
+			default:
+			}
+
+			releaseLock()
+			if errRefresh := <-refreshDone; errRefresh != nil {
+				t.Fatalf("detached RefreshExecutionAuth error = %v", errRefresh)
+			}
+			if callbackCalled {
+				t.Fatal("detached RefreshExecutionAuth invoked parent request-scoped onAuthUpdated callback")
+			}
+			if expectedVersion != registered.CredentialVersion {
+				t.Fatalf("detached RefreshExecutionAuth mutated parent expectedVersion = %d, want %d", expectedVersion, registered.CredentialVersion)
+			}
+			got, ok := manager.GetByID(registered.ID)
+			if !ok || got == nil {
+				t.Fatalf("auth %s missing after detached refresh", registered.ID)
+			}
+			if gotTok, _ := got.Metadata["access_token"].(string); gotTok != "new-tok" {
+				t.Fatalf("manager access_token = %q, want new-tok", gotTok)
+			}
+			if gotRT, _ := got.Metadata["refresh_token"].(string); gotRT != "rt-new" {
+				t.Fatalf("manager refresh_token = %q, want rt-new", gotRT)
+			}
+		})
+	})
+
+	t.Run("does not reattach coordinator when executionAuthRefreshContextKey was explicitly cleared", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		parentCtx := manager.withExecutionAuthRefresh(context.Background(), executionAuthRefreshOptions{})
+		clearedCtx := context.WithValue(parentCtx, executionAuthRefreshContextKey{}, nil)
+		detachedCtx := DetachExecutionAuthRefresh(clearedCtx)
+		if fn, ok := detachedCtx.Value(executionAuthRefreshContextKey{}).(executionAuthRefreshHandler); ok && fn != nil {
+			t.Fatal("DetachExecutionAuthRefresh re-attached a cleared coordinator")
+		}
+	})
+
+	t.Run("proactive refreshAuth attaches a detachable coordinator that serializes and persists follow-up refreshes", func(t *testing.T) {
+		store := newMemoryAuthTestStore()
+		manager := NewManager(store, nil, nil)
+
+		bgDone := make(chan error, 1)
+		var seenPrevRT atomic.Value
+		exec := &issue8848ProactiveDetachExecutor{
+			onRefresh: func(ctx context.Context, auth *Auth) (*Auth, error) {
+				out := auth.Clone()
+				out.Metadata["access_token"] = "tok-1"
+				out.Metadata["refresh_token"] = "rt-1"
+				RecordAntigravityOAuthRefresh(auth, out)
+
+				detachedCtx := DetachExecutionAuthRefresh(ctx)
+				go func(authCopy *Auth) {
+					_, errFollowUp := RefreshExecutionAuth(detachedCtx, authCopy, func(_ context.Context, latest *Auth) (*Auth, error) {
+						seenPrevRT.Store(testStringValue(latest.Metadata["refresh_token"]))
+						next := latest.Clone()
+						next.Metadata["access_token"] = "tok-2"
+						next.Metadata["refresh_token"] = "rt-2"
+						RecordAntigravityOAuthRefresh(latest, next)
+						return next, nil
+					})
+					bgDone <- errFollowUp
+				}(out.Clone())
+
+				return out, nil
+			},
+		}
+		manager.RegisterExecutor(exec)
+
+		registered, errReg := manager.Register(context.Background(), &Auth{
+			ID:       "cred-proactive-detach-8848",
+			FileName: "cred-proactive-detach-8848.json",
+			Provider: "antigravity",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"access_token":  "tok-0",
+				"refresh_token": "rt-0",
+				"expired":       time.Now().Add(-10 * time.Minute).Format(time.RFC3339),
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register auth: %v", errReg)
+		}
+
+		manager.refreshAuth(context.Background(), registered.ID)
+
+		if errFollowUp := <-bgDone; errFollowUp != nil {
+			t.Fatalf("detached follow-up RefreshExecutionAuth error = %v", errFollowUp)
+		}
+		if prevRT, _ := seenPrevRT.Load().(string); prevRT != "rt-1" {
+			t.Fatalf("follow-up refresh observed refresh_token = %q, want rt-1", prevRT)
+		}
+
+		gotMgr, okMgr := manager.GetByID(registered.ID)
+		if !okMgr || gotMgr == nil {
+			t.Fatalf("auth %s missing in manager", registered.ID)
+		}
+		if gotRT := testStringValue(gotMgr.Metadata["refresh_token"]); gotRT != "rt-2" {
+			t.Fatalf("manager refresh_token = %q, want rt-2", gotRT)
+		}
+		if gotTok := testStringValue(gotMgr.Metadata["access_token"]); gotTok != "tok-2" {
+			t.Fatalf("manager access_token = %q, want tok-2", gotTok)
+		}
+
+		store.mu.Lock()
+		stored := store.auths[registered.ID].Clone()
+		store.mu.Unlock()
+		if stored == nil {
+			t.Fatalf("auth %s missing in store", registered.ID)
+		}
+		if gotRT := testStringValue(stored.Metadata["refresh_token"]); gotRT != "rt-2" {
+			t.Fatalf("store refresh_token = %q, want rt-2", gotRT)
+		}
+		if gotTok := testStringValue(stored.Metadata["access_token"]); gotTok != "tok-2" {
+			t.Fatalf("store access_token = %q, want tok-2", gotTok)
+		}
+	})
+}
+
+type issue8848ProactiveDetachExecutor struct {
+	onRefresh func(ctx context.Context, auth *Auth) (*Auth, error)
+}
+
+func (e *issue8848ProactiveDetachExecutor) Identifier() string { return "antigravity" }
+
+func (e *issue8848ProactiveDetachExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *issue8848ProactiveDetachExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *issue8848ProactiveDetachExecutor) Refresh(ctx context.Context, auth *Auth) (*Auth, error) {
+	return e.onRefresh(ctx, auth)
+}
+
+func (e *issue8848ProactiveDetachExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *issue8848ProactiveDetachExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
 }

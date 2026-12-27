@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -580,4 +581,188 @@ func TestApplyPatchRegistryNativeNilDoesNotInvokeRecovery(t *testing.T) {
 	if r.TranslateNonStream(context.Background(), FormatOpenAIResponse, FormatOpenAI, "m", nil, nil, []byte(`{"RAW_SECRET":true}`), &param) != nil {
 		t.Fatal("native nonstream nil became raw success")
 	}
+}
+
+func TestModelOnlyStreamRequiresOptInAndNoHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatOpenAIResponse, FormatCodex
+	transform := ResponseTransform{Stream: func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} }}
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) == nil {
+		t.Fatal("missing model-only transform")
+	}
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("plugin hooks require full request bodies")
+	}
+	r.SetPluginHooks(nil)
+	r.Register(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("a replacement transform inherited the previous opt-in")
+	}
+}
+
+func TestModelOnlyNonStreamRequiresOptInAndNoHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatOpenAIResponse, FormatCodex
+	transform := ResponseTransform{
+		Stream:    func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} },
+		NonStream: func(_ context.Context, _ string, _, _, raw []byte, _ *any) []byte { return raw },
+	}
+
+	// Stream-only opt-in must not grant non-stream opt-in.
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if r.ModelOnlyNonStream(to, from) != nil {
+		t.Fatal("RegisterModelOnlyStream must not authorize ModelOnlyNonStream")
+	}
+
+	r.RegisterModelOnlyResponse(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) == nil || r.ModelOnlyNonStream(to, from) == nil {
+		t.Fatal("RegisterModelOnlyResponse must authorize both stream and non-stream")
+	}
+
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.ModelOnlyNonStream(to, from) != nil {
+		t.Fatal("plugin hooks require full request bodies")
+	}
+	if r.ModelOnlyNonStream(from, from) != nil {
+		t.Fatal("plugin hooks must disable same-format identity passthrough")
+	}
+	r.SetPluginHooks(nil)
+
+	// Same-format identity passthrough works without custom transform or hooks.
+	idFn := r.ModelOnlyNonStream(from, from)
+	if idFn == nil {
+		t.Fatal("expected identity passthrough for same format")
+	}
+	var param any
+	if got := idFn(context.Background(), "m", nil, nil, []byte("ok"), &param); string(got) != "ok" {
+		t.Fatalf("identity passthrough returned %q, want ok", got)
+	}
+
+	// Replacing with plain Register revokes opt-in.
+	r.Register(from, to, nil, transform)
+	if r.ModelOnlyNonStream(to, from) != nil {
+		t.Fatal("a replacement transform inherited the previous non-stream opt-in")
+	}
+}
+
+func TestTranslateTokenCount_CallbackCanMutateRegistry(t *testing.T) {
+	const (
+		client   Format = "client"
+		upstream Format = "upstream"
+	)
+
+	t.Run("unregister self", func(t *testing.T) {
+		r := NewRegistry()
+		r.Register(client, upstream, nil, ResponseTransform{
+			TokenCount: func(context.Context, int64) []byte {
+				r.Unregister(client, upstream)
+				return []byte("converted")
+			},
+		})
+
+		done := make(chan []byte, 1)
+		go func() {
+			done <- r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original"))
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+
+		select {
+		case got := <-done:
+			if string(got) != "converted" {
+				t.Fatalf("in-flight TranslateTokenCount = %q, want %q", got, "converted")
+			}
+		case <-timer.C:
+			t.Fatal("TranslateTokenCount blocked when callback called Unregister")
+		}
+
+		if r.HasTokenCountTransformer(upstream, client) {
+			t.Fatal("token count transformer remained registered after Unregister")
+		}
+		if got := r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original")); string(got) != "original" {
+			t.Fatalf("subsequent TranslateTokenCount = %q, want %q", got, "original")
+		}
+	})
+
+	t.Run("register replacement", func(t *testing.T) {
+		r := NewRegistry()
+		r.Register(client, upstream, nil, ResponseTransform{
+			TokenCount: func(context.Context, int64) []byte {
+				r.Register(client, upstream, nil, ResponseTransform{
+					TokenCount: func(context.Context, int64) []byte {
+						return []byte("replacement")
+					},
+				})
+				return []byte("converted")
+			},
+		})
+
+		done := make(chan []byte, 1)
+		go func() {
+			done <- r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original"))
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+
+		select {
+		case got := <-done:
+			if string(got) != "converted" {
+				t.Fatalf("in-flight TranslateTokenCount = %q, want %q", got, "converted")
+			}
+		case <-timer.C:
+			t.Fatal("TranslateTokenCount blocked when callback called Register")
+		}
+
+		if got := r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original")); string(got) != "replacement" {
+			t.Fatalf("subsequent TranslateTokenCount = %q, want %q", got, "replacement")
+		}
+	})
+
+	t.Run("does not hold lock while callback runs", func(t *testing.T) {
+		r := NewRegistry()
+		entered := make(chan struct{})
+		unregistered := make(chan struct{})
+		r.Register(client, upstream, nil, ResponseTransform{
+			TokenCount: func(context.Context, int64) []byte {
+				close(entered)
+				<-unregistered
+				return []byte("converted")
+			},
+		})
+
+		done := make(chan []byte, 1)
+		go func() {
+			done <- r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original"))
+		}()
+
+		<-entered
+
+		mutateDone := make(chan struct{})
+		go func() {
+			r.Unregister(client, upstream)
+			close(mutateDone)
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+
+		select {
+		case <-mutateDone:
+			close(unregistered)
+		case <-timer.C:
+			close(unregistered)
+			t.Fatal("concurrent Unregister blocked while TokenCount callback was running")
+		}
+
+		if got := <-done; string(got) != "converted" {
+			t.Fatalf("in-flight TranslateTokenCount = %q, want %q", got, "converted")
+		}
+		if got := r.TranslateTokenCount(context.Background(), upstream, client, 42, []byte("original")); string(got) != "original" {
+			t.Fatalf("subsequent TranslateTokenCount = %q, want %q", got, "original")
+		}
+	})
 }

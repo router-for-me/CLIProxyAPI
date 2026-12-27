@@ -3,11 +3,87 @@ package helps
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	x "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestCopilotChatReplayConflicts(t *testing.T) {
+	newCopilotTestKV(t)
+	const prefix = `{"model":"m","messages":[{"role":"user","content":"read"}]}`
+	const message = `{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{ \"n\": 1 }"}}]}`
+	opts := x.Options{SourceFormat: tr.FormatClaude, Metadata: map[string]any{x.CanonicalSessionIDMetadataKey: "session"}}
+	for _, mode := range []string{"local", "Home"} {
+		t.Run(mode, func(t *testing.T) {
+			turns := NewCopilotTurnLinks()
+			plan := &CopilotAutoPlan{selection: &copilot.AutoSelection{ExpiresAt: time.Now().Add(time.Hour)}}
+			if mode == "Home" {
+				plan.store = &copilotAutoStore{now: time.Now}
+			}
+			open := func() *CopilotTurnLinks {
+				t.Helper()
+				links, err := turns.ReplayForPlan(t.Context(), plan, "replay")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return links
+			}
+			const issued = `{"n":1}`
+			const echoed = `{ "n": 1 }`
+			for _, tc := range []struct{ args, signature, wantArgs, wantSignature string }{
+				{issued, "first", issued, "first"},
+				{`{"n": 1}`, "first", echoed, "first"},
+				{issued, "conflict", echoed, ""},
+				{issued, "first", echoed, ""},
+			} {
+				writer := open()
+				reply := ojson.NewDocString(`{"choices":[{}]}`)
+				_ = reply.SetRaw("choices.0.message", message)
+				_ = reply.Set("choices.0.message.tool_calls.0.function.arguments", tc.args)
+				_ = reply.Set("choices.0.message.tool_calls.0.extra_content.google.thought_signature", tc.signature)
+				writer.NewChatCapture("account", opts, ojson.Parse(prefix)).Observe(ojson.ParseBytes(reply.Bytes()))
+				if err := writer.FlushReplay(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				plan.replayExisting = true
+				request := ojson.NewDocString(prefix)
+				_ = request.SetRaw("messages.-1", message)
+				open().RestoreChatReplay(request, "account", opts, CopilotTurnInput{})
+				call := request.Get("messages.1.tool_calls.0")
+				if args, sig := call.Get("function.arguments").String(), call.Get("extra_content.google.thought_signature").String(); args != tc.wantArgs || sig != tc.wantSignature {
+					t.Fatalf("after %q / %q: got args %q and signature %q, want %q and %q", tc.args, tc.signature, args, sig, tc.wantArgs, tc.wantSignature)
+				}
+			}
+		})
+	}
+}
+
+func TestCopilotGrokLocalReplayAliasConflict(t *testing.T) {
+	grok := &CopilotGrokResponses{scope: uuid.New(), turns: NewCopilotTurnLinks()}
+	_, err := grok.RestoreStream([]byte(`{"type":"response.output_item.done","item":{"id":"one","type":"reasoning","encrypted_content":"early"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two"} {
+		terminal := ojson.NewDocString(`{"output":[{"type":"reasoning","encrypted_content":"final"}]}`)
+		_ = terminal.Set("output.0.id", id)
+		if errRestore := grok.RestoreResponse(terminal); errRestore != nil {
+			t.Fatal(errRestore)
+		}
+		for _, token := range []string{"early", "final"} {
+			doc := ojson.NewDocString(`{"input":[{"type":"reasoning"}]}`)
+			_ = doc.Set("input.0.encrypted_content", token)
+			grok.restoreReasoning(doc, "input.0", doc.Get("input.0"))
+			if got := doc.Get("input.0.id").String(); id == "one" && got != id || id == "two" && got != "" {
+				t.Fatalf("token %q after terminal item %q restored id %q", token, id, got)
+			}
+		}
+	}
+}
 
 func TestCopilotParallelParentsAcrossRoutes(t *testing.T) {
 	links := NewCopilotTurnLinks()

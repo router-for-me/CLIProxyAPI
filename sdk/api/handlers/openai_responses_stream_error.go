@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 )
 
 type openAIResponsesStreamErrorChunk struct {
@@ -104,6 +105,9 @@ func populateOpenAIResponsesStreamErrorChunkDoc(doc *ojson.Doc, errorPath string
 	}
 
 	code := openAIResponsesStreamErrorCode(status)
+	if status == http.StatusForbidden && (clienterror.IsDevinContentPolicyText(errText) || clienterror.IsCloudflareSignatureBlockText(errText)) {
+		code = "unauthorized_client"
+	}
 	if strings.TrimSpace(code) == "" {
 		code = "unknown_error"
 	}

@@ -1,11 +1,13 @@
 package helps
 
 import (
+	"context"
 	"hash/fnv"
 	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
@@ -33,6 +35,24 @@ func ProviderSessionUUID(provider string, metadataSets ...map[string]any) string
 		}
 	}
 	return DerivedSessionUUID(provider, metadataSets...)
+}
+
+// CodexHeaderSessionUUID scopes explicit generic and OpenCode sessions to the caller.
+// The execution context reflects interceptor changes, including an explicit clear.
+func CodexHeaderSessionUUID(ctx context.Context, metadata map[string]any) string {
+	id := util.SessionIDFromContext(ctx)
+	if !util.HasExplicitSessionID(ctx) {
+		id = metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+	}
+	// Canonical metadata can also contain routing-only identities such as LCP matches.
+	if !strings.HasPrefix(id, "header:") && !strings.HasPrefix(id, "affinity:") {
+		return ""
+	}
+	caller := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
+	if caller == "" {
+		caller = cliproxysession.CallerScope(APIKeyFromContext(ctx))
+	}
+	return stableProviderSessionUUID("codex", "header-session", caller+"\x00"+id)
 }
 
 func stableProviderSessionUUID(provider string, kind string, identityValue string) string {
@@ -76,8 +96,9 @@ func AntigravitySessionIDForAuth(authID string, metadataSets ...map[string]any) 
 
 // ScopeAntigravitySessionIDForAuth deterministically scopes an explicit
 // incoming request.sessionId to a specific credential in Antigravity's signed
-// 64-bit decimal sessionId format. When authID is empty, the trimmed incoming
-// sessionId is returned unchanged.
+// 64-bit decimal sessionId format. When authID is empty, a canonical signed
+// 64-bit decimal sessionId is returned unchanged; any other non-empty value is
+// hashed via HashAntigravitySessionID.
 func ScopeAntigravitySessionIDForAuth(authID, sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -85,9 +106,17 @@ func ScopeAntigravitySessionIDForAuth(authID, sessionID string) string {
 	}
 	authID = strings.TrimSpace(authID)
 	if authID == "" {
-		return sessionID
+		if isCanonicalSignedInt64Decimal(sessionID) {
+			return sessionID
+		}
+		return HashAntigravitySessionID([]byte(sessionID))
 	}
 	return formatAntigravitySessionIDForAuth("explicit-session", authID, sessionID)
+}
+
+func isCanonicalSignedInt64Decimal(value string) bool {
+	n, errParse := strconv.ParseInt(value, 10, 64)
+	return errParse == nil && strconv.FormatInt(n, 10) == value
 }
 
 func formatAntigravitySessionIDForAuth(kind, authID, identityValue string) string {

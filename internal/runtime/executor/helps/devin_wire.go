@@ -617,6 +617,19 @@ func ParseDevinFrame(payload []byte) (DevinFrameResult, error) {
 	return res, nil
 }
 
+// isClaudeCodeSystemPrompt reports whether the system prompt carries
+// Claude Code client identity or billing attribution headers.
+func isClaudeCodeSystemPrompt(lines []string) bool {
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if util.IsClaudeCodeAttributionSystemText(trimmed) ||
+			strings.HasPrefix(trimmed, "You are Claude Code") {
+			return true
+		}
+	}
+	return false
+}
+
 // SanitizeDevinSystemPrompt strips Claude Code attribution and CLI identity headers
 // (referencing Antigravity conventions), and applies configured sensitive-word replacements and obfuscation.
 func SanitizeDevinSystemPrompt(prompt string, matcher *SensitiveWordMatcher) string {
@@ -625,6 +638,7 @@ func SanitizeDevinSystemPrompt(prompt string, matcher *SensitiveWordMatcher) str
 	}
 	normalized := strings.ReplaceAll(prompt, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
+	isClaudeCode := isClaudeCodeSystemPrompt(lines)
 	var kept []string
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -634,7 +648,7 @@ func SanitizeDevinSystemPrompt(prompt string, matcher *SensitiveWordMatcher) str
 		if strings.HasPrefix(trimmed, "You are Claude Code") {
 			continue
 		}
-		if strings.Contains(trimmed, "authorized security testing") || strings.Contains(trimmed, "destructive techniques, DoS attacks") {
+		if isClaudeCode && (strings.Contains(trimmed, "authorized security testing") || strings.Contains(trimmed, "destructive techniques, DoS attacks")) {
 			continue
 		}
 		if strings.Contains(trimmed, "Claude Code is available as a CLI") {

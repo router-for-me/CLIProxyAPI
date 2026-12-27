@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -104,6 +105,79 @@ func runMetaClaudeDisconnect(t *testing.T, upstreamSSE, cancelAfter string) usag
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for usage record")
 		return usage.Record{}
+	}
+}
+
+func TestMetaStream_WebsocketCloseAfterCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deliveryErr error
+		readErr     error
+		wantFailed  bool
+	}{
+		{name: "delivered"},
+		{name: "write failed", deliveryErr: io.ErrClosedPipe, wantFailed: true},
+		{name: "unrelated upstream error", readErr: io.ErrUnexpectedEOF, wantFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &cliproxyauth.Auth{
+				ID: t.Name(), Provider: "meta",
+				Attributes: map[string]string{"api_key": "meta-token", "base_url": "https://meta.example/v1"},
+			}
+			capture := registerIssue8223UsageCapture(t, auth.ID)
+			socketCtx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			ctx, finishDelivery := usage.WithStreamDelivery(cliproxyexecutor.WithDownstreamWebsocket(socketCtx))
+			defer finishDelivery(context.Canceled)
+			ctx = context.WithValue(ctx, "cliproxy.roundtripper", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body := &issue8223CallbackReadCloser{reads: []func([]byte) (int, error){
+					func(p []byte) (int, error) {
+						return copy(p, strings.TrimSuffix(metaTerminalDisconnectCompleted, "\n")), nil
+					},
+					func([]byte) (int, error) {
+						<-r.Context().Done()
+						if tc.readErr != nil {
+							return 0, tc.readErr
+						}
+						return 0, context.Cause(r.Context())
+					},
+				}}
+				return &http.Response{StatusCode: http.StatusOK, Request: r, Body: body}, nil
+			}))
+			result, errExec := NewMetaExecutor(&config.Config{}).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
+				Model:   "muse-wonder-1.0",
+				Payload: []byte(`{"model":"muse-wonder-1.0","input":"hello","stream":true}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Stream: true})
+			if errExec != nil {
+				t.Fatal(errExec)
+			}
+			timeout := time.After(3 * time.Second)
+		drain:
+			for {
+				select {
+				case chunk, ok := <-result.Chunks:
+					if !ok {
+						break drain
+					}
+					if strings.Contains(string(chunk.Payload), `"response.completed"`) {
+						cancel(&websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "done"})
+					}
+				case <-timeout:
+					t.Fatal("timed out waiting for response.completed and stream closure")
+				}
+			}
+			if socketCtx.Err() == nil {
+				t.Fatal("stream ended before response.completed")
+			}
+			finishDelivery(tc.deliveryErr)
+			record := waitIssue8223UsageRecord(t, capture)
+			if record.Failed != tc.wantFailed {
+				t.Fatalf("Failed = %v, want %v; failure = %+v", record.Failed, tc.wantFailed, record.Fail)
+			}
+			if record.Detail.InputTokens != 10 || record.Detail.OutputTokens != 5 {
+				t.Fatalf("reported usage = %+v, want input 10 output 5", record.Detail)
+			}
+		})
 	}
 }
 

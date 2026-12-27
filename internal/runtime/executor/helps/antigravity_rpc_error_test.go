@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -55,6 +56,66 @@ func TestUnwrapGoogleRPCErrorObjectBytes(t *testing.T) {
 			in:   `[{"error":`,
 			want: `[{"error":`,
 		},
+		{
+			name: "multi_element_array_unwraps_error_at_index_1",
+			in:   `[{"candidates":[]},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]`,
+			want: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`,
+		},
+		{
+			name: "multi_element_array_unwraps_response_error_at_index_2",
+			in:   `[{"candidates":[]},{"candidates":[{"index":0}]},{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}}]`,
+			want: `{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}}`,
+		},
+		{
+			name: "null_error_placeholder_at_index_0_does_not_mask_index_1_error",
+			in:   `[{"candidates":[],"error":null},{"error":{"code":403,"status":"PERMISSION_DENIED"}}]`,
+			want: `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`,
+		},
+		{
+			name: "non_object_at_index_0_unwraps_error_object_at_index_1",
+			in:   `[null,{"error":{"code":429}}]`,
+			want: `{"error":{"code":429}}`,
+		},
+		{
+			name: "oauth_string_error_at_index_1",
+			in:   `[{"candidates":[]},{"error":"invalid_scope"}]`,
+			want: `{"error":"invalid_scope"}`,
+		},
+		{
+			name: "multi_element_array_without_error_falls_back_to_index_0",
+			in:   `[{"candidates":[]},{"candidates":[{"index":0}]}]`,
+			want: `{"candidates":[]}`,
+		},
+		{
+			name: "truncated_multi_element_array_preserved_unchanged",
+			in:   `[{"candidates":[]},{"error":{"code":429,"retryDelay":"300`,
+			want: `[{"candidates":[]},{"error":{"code":429,"retryDelay":"300`,
+		},
+		{
+			name: "empty_error_object_at_index_0_does_not_mask_index_1_error",
+			in:   `[{"error":{}},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}]`,
+			want: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`,
+		},
+		{
+			name: "code_zero_error_placeholder_at_index_0_does_not_mask_index_1_error",
+			in:   `[{"error":{"code":0}},{"error":{"code":429,"message":"You exceeded your daily quota"}}]`,
+			want: `{"error":{"code":429,"message":"You exceeded your daily quota"}}`,
+		},
+		{
+			name: "response_code_zero_placeholder_at_index_0_does_not_mask_index_1_response_error",
+			in:   `[{"response":{"error":{"code":"0"}}},{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}}]`,
+			want: `{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}}`,
+		},
+		{
+			name: "truncated_array_missing_closing_bracket_unwraps_complete_error_object",
+			in:   `[{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`,
+			want: `{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`,
+		},
+		{
+			name: "truncated_multi_element_array_missing_closing_bracket_unwraps_complete_index_1_error",
+			in:   `[{"candidates":[]},{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`,
+			want: `{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -64,6 +125,65 @@ func TestUnwrapGoogleRPCErrorObjectBytes(t *testing.T) {
 				t.Fatalf("UnwrapGoogleRPCErrorObjectBytes(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIssue8782MultiElementRPCArrayErrorClassifiers(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+
+	hardQuotaArr := []byte(`[{"candidates":[]},{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your daily quota"}}]`)
+	if !IsAntigravityHardQuotaExhaustedMessage(hardQuotaArr) {
+		t.Fatal("IsAntigravityHardQuotaExhaustedMessage(arr[1] error) = false, want true")
+	}
+
+	scopeMsgArr := []byte(`[{"candidates":[]},{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Request had insufficient authentication scopes: ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}]`)
+	if !IsAICodeInsufficientScopeError(http.StatusForbidden, scopeMsgArr) {
+		t.Fatal("IsAICodeInsufficientScopeError(403, arr[1] unstructured scope error) = false, want true")
+	}
+
+	scopeOAuthArr := []byte(`[{"candidates":[]},{"error":"invalid_scope"}]`)
+	if !IsAICodeInsufficientScopeError(http.StatusBadRequest, scopeOAuthArr) {
+		t.Fatal("IsAICodeInsufficientScopeError(400, arr[1] invalid_scope) = false, want true")
+	}
+
+	incompleteEnvArr := []byte(`[{"candidates":[]},{"error":{"code":400,"status":"UNKNOWN","message":"incomplete envelope: unexpected EOF"}}]`)
+	if !IsAntigravityIncompleteEnvelopeUnexpectedEOF(http.StatusBadRequest, incompleteEnvArr) {
+		t.Fatal("IsAntigravityIncompleteEnvelopeUnexpectedEOF(400, arr[1] error) = false, want true")
+	}
+
+	longDelayArr := []byte(`[{"candidates":[]},{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"300s"}]}}]`)
+	if !ExceedsAntigravityRetryDelayCeiling(nil, longDelayArr, now) {
+		t.Fatal("ExceedsAntigravityRetryDelayCeiling(arr[1] 300s RetryInfo) = false, want true")
+	}
+
+	truncatedDelayArr := []byte(`[{"candidates":[]},{"error":{"code":429,"details":[{"retryDelay":"300`)
+	if !ExceedsAntigravityRetryDelayCeiling(nil, truncatedDelayArr, now) {
+		t.Fatal("ExceedsAntigravityRetryDelayCeiling(truncated arr[1] retryDelay) = false, want true")
+	}
+
+	codeZeroThenHardQuota := []byte(`[{"error":{"code":0}},{"error":{"code":429,"message":"You exceeded your daily quota"}}]`)
+	if !IsAntigravityHardQuotaExhaustedMessage(codeZeroThenHardQuota) {
+		t.Fatal("IsAntigravityHardQuotaExhaustedMessage(code 0 then 429 hard quota) = false, want true")
+	}
+
+	emptyErrThenHardQuota := []byte(`[{"error":{}},{"error":{"code":429,"message":"You exceeded your daily quota"}}]`)
+	if !IsAntigravityHardQuotaExhaustedMessage(emptyErrThenHardQuota) {
+		t.Fatal("IsAntigravityHardQuotaExhaustedMessage(empty error then 429 hard quota) = false, want true")
+	}
+
+	missingBracketFailedPrecond := []byte(`[{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`)
+	if IsAntigravityIncompleteEnvelopeUnexpectedEOF(http.StatusBadRequest, missingBracketFailedPrecond) {
+		t.Fatal("IsAntigravityIncompleteEnvelopeUnexpectedEOF(400, missing ] FAILED_PRECONDITION) = true, want false")
+	}
+
+	missingBracketCandidateThenFailedPrecond := []byte(`[{"candidates":[]},{"error":{"code":9,"status":"FAILED_PRECONDITION","message":"incomplete envelope: unexpected EOF"}}`)
+	if IsAntigravityIncompleteEnvelopeUnexpectedEOF(http.StatusBadRequest, missingBracketCandidateThenFailedPrecond) {
+		t.Fatal("IsAntigravityIncompleteEnvelopeUnexpectedEOF(400, missing ] candidate then FAILED_PRECONDITION) = true, want false")
+	}
+
+	completeShortThenTruncatedDelay := []byte(`[{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"}]}},{"error":{"code":429,"details":[{"retryDelay":"300`)
+	if !ExceedsAntigravityRetryDelayCeiling(nil, completeShortThenTruncatedDelay, now) {
+		t.Fatal("ExceedsAntigravityRetryDelayCeiling(complete short err then truncated retryDelay) = false, want true")
 	}
 }
 
@@ -1365,5 +1485,199 @@ func TestAntigravityAICodeErrorInfoDomainPriority(t *testing.T) {
 	}
 	if IsAntigravityContinuationBudgetExhaustedError(http.StatusBadRequest, []byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens has already been exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`)) {
 		t.Fatal("continuation budget text hid a structured safety refusal")
+	}
+}
+
+func TestIsAntigravityHardQuotaExhaustedMessageFlatDetailsAndCamelCaseMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "flat_details_errorinfo_snake_quota_limit",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quota_limit":"DailyRequestsPerUser"}}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_camel_quotaLimit",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_camel_quotaMetric",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaMetric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}`,
+			want: true,
+		},
+		{
+			name: "array_wrapped_flat_details_quota_failure",
+			body: `[{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier-Daily"}]}]}]`,
+			want: true,
+		},
+		{
+			name: "flat_details_help_link",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[{"url":"https://ai.studio/billing"}]}]}`,
+			want: true,
+		},
+		{
+			name: "flat_details_localized_message",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"You exceeded your quota per day"}]}`,
+			want: true,
+		},
+		{
+			name: "error_details_errorinfo_camel_quotaLimit",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}}`,
+			want: true,
+		},
+		{
+			name: "error_details_errorinfo_camel_quotaMetric",
+			body: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaMetric":"generativelanguage.googleapis.com/generate_content_tokens_per_model_per_user"}}]}}`,
+			want: true,
+		},
+		{
+			name: "response_error_details_errorinfo_camel_quotaLimit",
+			body: `{"response":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"DailyRequestsPerUser"}}]}}}`,
+			want: true,
+		},
+		{
+			name: "flat_details_errorinfo_daily_domain_excluded",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"daily-cloudcode-pa.googleapis.com"}]}`,
+			want: false,
+		},
+		{
+			name: "flat_details_errorinfo_per_minute_camel_quotaLimit_excluded",
+			body: `{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","metadata":{"quotaLimit":"RequestsPerMinutePerUser"}}]}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ojson.ValidBytes([]byte(tc.body)) {
+				t.Fatalf("test fixture must be valid JSON: %s", tc.body)
+			}
+			if got := IsAntigravityHardQuotaExhaustedMessage([]byte(tc.body)); got != tc.want {
+				t.Fatalf("IsAntigravityHardQuotaExhaustedMessage(%s) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractAntigravityAIPolicyRequiredIDNumericAndScalarTypes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "numeric_pa_id_in_error_details",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":123456}}]}}`,
+			want: "123456",
+		},
+		{
+			name: "large_int64_pa_id_in_flat_details",
+			body: `{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":9007199254740993}}]}`,
+			want: "9007199254740993",
+		},
+		{
+			name: "canonical_domain_numeric_pa_id_beats_non_canonical",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","domain":"other.googleapis.com","metadata":{"pa_id":"fallback-id"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","domain":"aicode.googleapis.com","metadata":{"pa_id":424242}}]}}`,
+			want: "424242",
+		},
+		{
+			name: "string_pa_id_trimmed",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":"  pa-777  "}}]}}`,
+			want: "pa-777",
+		},
+		{
+			name: "null_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":null}}]}}`,
+			want: "",
+		},
+		{
+			name: "boolean_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":true}}]}}`,
+			want: "",
+		},
+		{
+			name: "object_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":{"id":"nested"}}}]}}`,
+			want: "",
+		},
+		{
+			name: "array_pa_id_ignored",
+			body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED","metadata":{"pa_id":["a"]}}]}}`,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ojson.ValidBytes([]byte(tc.body)) {
+				t.Fatalf("test fixture must be valid JSON: %s", tc.body)
+			}
+			if got := ExtractAntigravityAIPolicyRequiredID([]byte(tc.body)); got != tc.want {
+				t.Fatalf("ExtractAntigravityAIPolicyRequiredID(%s) = %q, want %q", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseAntigravityPolicyErrorContactSupportTOS(t *testing.T) {
+	contactSupportReasons := []string{
+		"TOS_VIOLATION_CONTACT_SUPPORT",
+		"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
+	}
+
+	for _, targetReason := range contactSupportReasons {
+		t.Run(targetReason, func(t *testing.T) {
+			envelopes := []struct {
+				name string
+				body string
+			}{
+				{
+					name: "object",
+					body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`,
+				},
+				{
+					name: "array_wrapped",
+					body: `[{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}]`,
+				},
+				{
+					name: "response_wrapped",
+					body: `{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}}`,
+				},
+				{
+					name: "top_level_details",
+					body: `{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}`,
+				},
+				{
+					name: "outranks_unsupported_client_and_validation_required",
+					body: `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNSUPPORTED_CLIENT"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`,
+				},
+			}
+			for _, env := range envelopes {
+				reason, credTerm, reqTerm := ParseAntigravityPolicyError([]byte(env.body))
+				if reason != targetReason || !credTerm || !reqTerm {
+					t.Fatalf("ParseAntigravityPolicyError(%s) = (%q,%v,%v), want (%q,true,true)", env.name, reason, credTerm, reqTerm, targetReason)
+				}
+				if gotStrict, okStrict := HasAntigravityStrictDenialErrorInfo([]byte(env.body)); !okStrict || gotStrict != targetReason {
+					t.Fatalf("HasAntigravityStrictDenialErrorInfo(%s) = (%q,%v), want (%q,true)", env.name, gotStrict, okStrict, targetReason)
+				}
+			}
+
+			// Untyped details must not produce typed policy classification.
+			untypedBody := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"` + targetReason + `"}]}}`)
+			if reason, credTerm, reqTerm := ParseAntigravityPolicyError(untypedBody); reason != "" || credTerm || reqTerm {
+				t.Fatalf("ParseAntigravityPolicyError(untyped) = (%q,%v,%v), want empty/false/false", reason, credTerm, reqTerm)
+			}
+
+			// Must override ACCESS_TOKEN_SCOPE_INSUFFICIENT and LOCATION_NOT_ELIGIBLE.
+			scopePaired := []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"aicode.googleapis.com"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"detected_location":"CN"}},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"` + targetReason + `"}]}}`)
+			if gotStrict, okStrict := HasAntigravityStrictDenialErrorInfo(scopePaired); !okStrict || gotStrict != targetReason {
+				t.Fatalf("HasAntigravityStrictDenialErrorInfo(scopePaired) = (%q,%v), want (%q,true)", gotStrict, okStrict, targetReason)
+			}
+			if IsAICodeInsufficientScopeError(http.StatusForbidden, scopePaired) {
+				t.Fatalf("IsAICodeInsufficientScopeError(403, %s paired) = true, want false", targetReason)
+			}
+		})
 	}
 }

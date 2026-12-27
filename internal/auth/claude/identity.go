@@ -5,7 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 const (
@@ -14,13 +15,9 @@ const (
 	claudeDeviceIDByteSize     = 32
 )
 
-// claudeDevicePoolMu guards every concurrent access to a Claude credential's
-// Auth.Metadata map, not just the device pool. A single Auth is shared by all
-// in-flight requests using that credential, and Go maps are not safe for
-// concurrent read/write, so the account-profile and refresh paths have to take
-// the same lock as the pool paths. Reaching into Auth.Metadata directly from a
-// request path is a data race even when the keys differ.
-var claudeDevicePoolMu sync.Mutex
+// Use the same lock as SDK classification: even reads and writes of different
+// keys on a shared credential must be synchronized.
+var claudeDevicePoolMu = &baseauth.MetadataMu
 
 // GenerateDeviceIDPool creates the fixed-size device pool stored with a Claude credential.
 func GenerateDeviceIDPool() ([]string, error) {
@@ -117,11 +114,8 @@ func EnsureDeviceIDPool(metadata map[string]any) ([]string, bool, error) {
 // EnsureDeviceIDPoolFor lazily initializes the metadata map and then ensures the
 // pool, both under the device pool lock.
 //
-// A single *Auth is shared by every concurrent request that selects the same
-// credential, so initializing the map field outside this lock races with the
-// writes below and can abort the process with "concurrent map writes". Callers
-// holding a shared credential must reach the pool through this package rather
-// than touching the map directly.
+// Initializing the map field outside the lock would race with readers of a
+// shared credential, even before the first key is written.
 func EnsureDeviceIDPoolFor(metadata *map[string]any) ([]string, bool, error) {
 	if metadata == nil {
 		return nil, false, fmt.Errorf("ensure Claude device pool: metadata pointer is nil")
@@ -179,8 +173,8 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	if metadata == nil {
 		return ""
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return ""
@@ -189,14 +183,47 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	return value
 }
 
+func parseOptionalMetadataBool(raw any) *bool {
+	switch typed := raw.(type) {
+	case bool:
+		v := typed
+		return &v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true":
+			v := true
+			return &v
+		case "false":
+			v := false
+			return &v
+		}
+	}
+	return nil
+}
+
+// ReadMetadataBoolPtr reads an optional boolean metadata entry (stored as a
+// JSON bool or "true"/"false" string) under the metadata lock.
+func ReadMetadataBoolPtr(metadata *map[string]any, key string) *bool {
+	if metadata == nil {
+		return nil
+	}
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
+
+	if *metadata == nil {
+		return nil
+	}
+	return parseOptionalMetadataBool((*metadata)[key])
+}
+
 // ReadMetadataStringMap reads a map[string]string metadata entry under the metadata
 // lock, copying out string pairs from either map[string]string or map[string]any.
 func ReadMetadataStringMap(metadata *map[string]any, key string) map[string]string {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -371,8 +398,8 @@ func ReadMetadataPatternPairs(metadata *map[string]any, key string) [][2]string 
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -386,8 +413,8 @@ func ReadMetadataHomeCloakPatterns(metadata *map[string]any) [][2]string {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -413,8 +440,8 @@ func ReadMetadataStringSlice(metadata *map[string]any, key string) []string {
 	if metadata == nil {
 		return nil
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return nil
@@ -435,8 +462,8 @@ func ReadMetadataHomeCloak(metadata *map[string]any) (
 	if metadata == nil {
 		return "", false, nil, nil, nil, false
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return "", false, nil, nil, nil, false
@@ -466,35 +493,63 @@ func ReadMetadataHomeCloak(metadata *map[string]any) (
 	return mode, strictMode, sensitiveWords, sensitiveWordsReplace, cacheUserID, true
 }
 
-// ReadMetadataHomeCloakExtensions extracts entrypoint and inline system-prompt-prefix
-// fields from credential_options.cloak under the metadata lock.
+// ReadMetadataHomeCloakExtensions extracts entrypoint, inline system-prompt-prefix,
+// and cache-ttl fields from credential_options.cloak under the metadata lock.
 // File paths (system-prompt-prefix-file) are intentionally not read from remote/Home
 // metadata so credentials cannot instruct the proxy to read arbitrary host files.
-func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, systemPromptPrefix string) {
+func ReadMetadataHomeCloakExtensions(metadata *map[string]any) (entrypoint, systemPromptPrefix, cacheTTL string) {
 	if metadata == nil {
-		return "", ""
+		return "", "", ""
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
-		return "", ""
+		return "", "", ""
 	}
 	opts, ok := (*metadata)["credential_options"].(map[string]any)
 	if !ok || opts == nil {
-		return "", ""
+		return "", "", ""
 	}
 	rawCloak, exists := opts["cloak"]
 	if !exists || rawCloak == nil {
-		return "", ""
+		return "", "", ""
 	}
 	cloakMap, ok := rawCloak.(map[string]any)
 	if !ok {
-		return "", ""
+		return "", "", ""
 	}
 	entrypoint, _ = cloakMap["entrypoint"].(string)
 	systemPromptPrefix, _ = cloakMap["system-prompt-prefix"].(string)
-	return strings.TrimSpace(entrypoint), systemPromptPrefix
+	cacheTTL, _ = cloakMap["cache-ttl"].(string)
+	return strings.TrimSpace(entrypoint), systemPromptPrefix, strings.TrimSpace(cacheTTL)
+}
+
+// ReadMetadataHomeCloakCallerSystemAsReminder extracts the optional
+// credential_options.cloak.caller-system-as-reminder boolean under the metadata lock.
+func ReadMetadataHomeCloakCallerSystemAsReminder(metadata *map[string]any) *bool {
+	if metadata == nil {
+		return nil
+	}
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
+
+	if *metadata == nil {
+		return nil
+	}
+	opts, ok := (*metadata)["credential_options"].(map[string]any)
+	if !ok || opts == nil {
+		return nil
+	}
+	rawCloak, exists := opts["cloak"]
+	if !exists || rawCloak == nil {
+		return nil
+	}
+	cloakMap, ok := rawCloak.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return parseOptionalMetadataBool(cloakMap["caller-system-as-reminder"])
 }
 
 // StoreMetadataString writes a string-valued metadata entry under the metadata

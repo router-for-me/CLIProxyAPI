@@ -1,12 +1,14 @@
 package modelconfig
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 )
 
 func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
@@ -22,6 +24,30 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 	}
 }
 
+func TestResolveModelInfoAnthropicQualifiedClaude(t *testing.T) {
+	// Use a known dated variant as well as models that may not be in the catalog yet.
+	for _, id := range []string{"claude-sonnet-5-5-20261001[1m](high)", "claude-opus-5-6", "claude-sonnet-5-6"} {
+		name := "anthropic/" + id
+		got := ResolveModelInfo(name, "claude", nil)
+		want := ResolveModelInfo(id, "claude", nil)
+		if got.ID != name || !reflect.DeepEqual(got.Thinking, want.Thinking) {
+			t.Errorf("resolved %q as %q with thinking %+v, want original ID and %+v", name, got.ID, got.Thinking, want.Thinking)
+		}
+	}
+
+	const name = "anthropic/claude-sonnet-5-5[1m]"
+	configured := &registry.ThinkingSupport{Levels: []string{"high"}}
+	if got := ResolveModelInfo(name, "claude", configured).Thinking; got == nil || !reflect.DeepEqual(got.Levels, configured.Levels) {
+		t.Fatalf("explicit thinking levels lost: %+v", got)
+	}
+	if got := ResolveModelInfo(name, "openai-compatibility", nil); got.Thinking != nil {
+		t.Errorf("unrelated provider inherited Claude thinking: %+v", got.Thinking)
+	}
+	if got := ResolveModelInfo("other/claude-sonnet-5-5[1m]", "claude", nil); got.Thinking != nil {
+		t.Errorf("unrelated namespace inherited Claude thinking: %+v", got.Thinking)
+	}
+}
+
 func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
 	for _, tc := range []struct {
 		provider string
@@ -34,8 +60,27 @@ func TestResolveModelInfoDecisionsUsesProviderCatalog(t *testing.T) {
 	}
 }
 
+func TestCodexEffortUpdatesStayOnCodexRoutes(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{{"codex", true}, {"openai-compatibility", false}, {"xai", false}} {
+		t.Run(tc.provider, func(t *testing.T) {
+			for _, info := range []*registry.ModelInfo{
+				ResolveModelInfo(model+"(max)", tc.provider, nil),
+				registry.LookupModelInfo(model, tc.provider),
+			} {
+				if info == nil || info.Thinking == nil || info.SupportConfigurationUpdate != tc.want {
+					t.Errorf("model = %+v, want thinking with configuration_update=%t", info, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
-	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}}
+	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}, Modes: []string{" Persistent ", "persistent"}}
 	info := ResolveModelInfo("custom-model", "codex", support)
 	if info == nil || info.Thinking == nil {
 		t.Fatalf("ResolveModelInfo() = %+v, want explicit thinking support", info)
@@ -44,13 +89,17 @@ func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
 		t.Fatalf("normalized levels = %v, want [xhigh high]", got)
 	}
 	support.Levels[0] = "low"
+	support.Modes[0] = "ultra"
+	if got := info.Thinking.Modes; len(got) != 1 || got[0] != "persistent" {
+		t.Fatalf("normalized modes = %v, want [persistent]", got)
+	}
 	if info.Thinking.Levels[0] != "xhigh" {
 		t.Fatal("resolved thinking support shares mutable config storage")
 	}
 }
 
 func TestNormalizeThinkingSupportDerivesSpecialLevelFlags(t *testing.T) {
-	support := NormalizeThinkingSupport(&registry.ThinkingSupport{Levels: []string{"low", "none", "auto"}})
+	support := metadata.NormalizeThinkingSupport(&registry.ThinkingSupport{Levels: []string{"low", "none", "auto"}})
 	if support == nil {
 		t.Fatal("NormalizeThinkingSupport() = nil")
 	}

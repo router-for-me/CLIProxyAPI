@@ -28,6 +28,10 @@ func TestCredentialRefreshPatchChecksPartitionsIndependently(t *testing.T) {
 			before["refresh_token"] = "mutated-before"
 			after["refresh_token"] = "mutated-after"
 			saved := patch.Apply(disk)
+			patch.RecordPersistence(saved)
+			if !patch.Pending() {
+				t.Fatal("a conflicting partition must not be acknowledged to stale clones")
+			}
 			if saved["refresh_token"] != wantOuter || saved["siwc"].(map[string]any)["refresh_token"] != wantSIWC {
 				t.Fatalf("partition version check lost a valid refresh or overwrote a bind: %#v", saved)
 			}

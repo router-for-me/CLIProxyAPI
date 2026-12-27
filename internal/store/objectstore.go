@@ -39,6 +39,11 @@ type ObjectStoreConfig struct {
 	LocalRoot      string
 	UseSSL         bool
 	PathStyle      bool
+	// AllowUnconditional enables single-instance compatibility mode for S3-compatible
+	// backends that do not support conditional PUT headers (If-None-Match / If-Match).
+	// When enabled, config uploads use unconditional PUT and the Codex refresh journal
+	// falls back to a local file journal under the store workspace.
+	AllowUnconditional bool
 }
 
 // ObjectTokenStore persists configuration and authentication metadata using an S3-compatible object storage backend.
@@ -204,7 +209,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: create auth directory: %w", err)
 	}
 
-	if handled, errCodex := cliproxyauth.PersistCodexAuthFile(ctx, path, auth); handled {
+	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
 		}
@@ -262,6 +267,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	if err = s.uploadAuth(ctx, path); err != nil {
 		return "", err
 	}
+	auth.CommitCodexRefresh()
 	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
 		remoteDeleted := true
 		if s.client != nil || s.deleteObjectFn != nil {
@@ -404,7 +410,7 @@ func (s *ObjectTokenStore) readConfigVersion(ctx context.Context) (_ *remoteConf
 	}
 	defer func() { err = errors.Join(err, body.Close()) }()
 	etag, errETag := objectConfigETag(headers.Get("ETag"))
-	if errETag != nil {
+	if errETag != nil && !s.cfg.AllowUnconditional {
 		return nil, errETag
 	}
 	data, errRead := io.ReadAll(body)
@@ -430,11 +436,13 @@ func objectConfigETag(value string) (string, error) {
 
 func (s *ObjectTokenStore) writeConfigVersion(ctx context.Context, previous *remoteConfigVersion, data []byte) (_ *remoteConfigVersion, err error) {
 	headers := make(http.Header)
-	if previous == nil {
-		// The SDK's SetMatchETagExcept quotes the wildcard as a literal ETag.
-		headers.Set("If-None-Match", "*")
-	} else {
-		headers.Set("If-Match", previous.etag)
+	if !s.cfg.AllowUnconditional {
+		if previous == nil {
+			// The SDK's SetMatchETagExcept quotes the wildcard as a literal ETag.
+			headers.Set("If-None-Match", "*")
+		} else {
+			headers.Set("If-Match", previous.etag)
+		}
 	}
 	headers.Set("Content-Type", "application/x-yaml")
 	resp, errDo := s.singleAttemptObjectRequest(ctx, http.MethodPut, s.prefixedKey(objectStoreConfigKey), headers, data)
@@ -443,15 +451,21 @@ func (s *ObjectTokenStore) writeConfigVersion(ctx context.Context, previous *rem
 		return nil, errors.Join(errors.New("config upload outcome unknown"), ctx.Err())
 	}
 	defer func() { err = errors.Join(err, resp.Body.Close()) }()
-	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
+	if !s.cfg.AllowUnconditional && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict) {
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if !s.cfg.AllowUnconditional && resp.StatusCode == http.StatusBadRequest {
+			return nil, fmt.Errorf("config upload returned HTTP %d (backend may not support S3 conditional PUT; for single-instance deployments set OBJECTSTORE_ALLOW_UNCONDITIONAL=true)", resp.StatusCode)
+		}
 		return nil, fmt.Errorf("config upload returned HTTP %d", resp.StatusCode)
 	}
 	// A subsequent GET could return another writer's version, not this PUT's.
 	etag, errETag := objectConfigETag(resp.Header.Get("ETag"))
 	if errETag != nil {
+		if s.cfg.AllowUnconditional {
+			return &remoteConfigVersion{data: data}, nil
+		}
 		return nil, fmt.Errorf("config upload succeeded but the version is unknown: %w", errETag)
 	}
 	return &remoteConfigVersion{data: data, etag: etag}, nil

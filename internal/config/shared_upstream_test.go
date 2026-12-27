@@ -16,7 +16,7 @@ codex: {disable-codex-cloaking: true, stream-bootstrap-buffering: true, stream-b
 claude: {model-level-cooling: true}
 claude-code: {disable-cloaking-model-list: true}
 disable-claude-cloak-mode: true
-claude-header-defaults: {user-agent: client-agent, package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
+claude-header-defaults: {user-agent: client-agent, min-native-version: ' 2.1.321 ', package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
 xai: {inject-x-search: true}
 oauth: {auth-dir: client-auth, auth-auto-refresh-workers: 3, providers: {codex: {header-defaults: {user-agent: oauth-agent, beta-features: oauth-beta}}}}
 api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key, disable-codex-cloaking: false}]}]}
@@ -27,7 +27,7 @@ api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key
     model-level-cooling: true
     disable-cloaking-model-list: true
     disable-claude-cloak-mode: true
-    header-defaults: {user-agent: client-agent, package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
+    header-defaults: {user-agent: client-agent, min-native-version: ' 2.1.321 ', package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
   xai: {inject-x-search: true}
 oauth: {auth-dir: client-auth, auth-auto-refresh-workers: 3, providers: {codex: {header-defaults: {user-agent: oauth-agent, beta-features: oauth-beta}}}}
 api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key, disable-codex-cloaking: false}]}]}
@@ -41,11 +41,11 @@ api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key
       model-level-cooling: true
       claude-code: {disable-cloaking-model-list: true}
       disable-claude-cloak-mode: true
-      header-defaults: {user-agent: client-agent, package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
+      header-defaults: {user-agent: client-agent, min-native-version: ' 2.1.321 ', package-version: 1.2.3, runtime-version: v22.1.0, os: Linux, arch: arm64, timeout: '123', timezone: Asia/Shanghai, stabilize-device-profile: true}
     xai: {inject-x-search: true}
 api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key, disable-codex-cloaking: false}]}]}
 `)
-	expected := []any{"client-auth", 3, true, true, "10s", true, true, true, true, true, true, "client-agent", "1.2.3", "v22.1.0", "Linux", "arm64", "123", "Asia/Shanghai", true, true}
+	expected := []any{"client-auth", 3, true, true, "10s", true, true, true, true, true, true, "client-agent", "2.1.321", "1.2.3", "v22.1.0", "Linux", "arm64", "123", "Asia/Shanghai", true, true}
 	for _, tc := range []struct {
 		name string
 		raw  []byte
@@ -103,7 +103,7 @@ api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key
 							scoped.Codex.DisableCodexCloaking, scoped.Codex.StreamBootstrapBuffering, scoped.Codex.StreamBootstrapTimeout,
 							scoped.Codex.OrphanDelegationCompatibility, scoped.Codex.ModelLevelCooling, scoped.Codex.ResponseSteering,
 							scoped.Claude.ModelLevelCooling, scoped.ClaudeCode.DisableCloakingModelList, scoped.DisableClaudeCloakMode,
-							scoped.ClaudeHeaderDefaults.UserAgent, scoped.ClaudeHeaderDefaults.PackageVersion, scoped.ClaudeHeaderDefaults.RuntimeVersion,
+							scoped.ClaudeHeaderDefaults.UserAgent, scoped.ClaudeHeaderDefaults.MinNativeVersion, scoped.ClaudeHeaderDefaults.PackageVersion, scoped.ClaudeHeaderDefaults.RuntimeVersion,
 							scoped.ClaudeHeaderDefaults.OS, scoped.ClaudeHeaderDefaults.Arch, scoped.ClaudeHeaderDefaults.Timeout, scoped.ClaudeHeaderDefaults.Timezone,
 							scoped.ClaudeHeaderDefaults.StabilizeDeviceProfile != nil && *scoped.ClaudeHeaderDefaults.StabilizeDeviceProfile,
 							scoped.XAI.InjectXSearch,
@@ -116,6 +116,18 @@ api-keys: {codex: [{base-url: https://example.invalid, keys: [{api-key: test-key
 						t.Fatal("OAuth-only headers or explicit key override lost their scope")
 					}
 				}
+			}
+
+			cfg.ClaudeHeaderDefaults.MinNativeVersion = ""
+			if errClear := SaveConfigPreserveComments(path, cfg); errClear != nil {
+				t.Fatal(errClear)
+			}
+			reloaded, errReload := LoadConfig(path)
+			if errReload != nil {
+				t.Fatal(errReload)
+			}
+			if got := reloaded.ClaudeHeaderDefaults.MinNativeVersion; got != "" {
+				t.Fatalf("min-native-version = %q after clearing and reloading, want empty", got)
 			}
 		})
 	}

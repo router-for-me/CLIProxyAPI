@@ -65,7 +65,7 @@ func TestGetModelInfoReturnsClone(t *testing.T) {
 	r.RegisterClient("client-1", "gemini", []*ModelInfo{{
 		ID:          "m1",
 		DisplayName: "Model One",
-		Thinking:    &ThinkingSupport{Min: 1, Max: 2, Levels: []string{"low", "high"}},
+		Thinking:    &ThinkingSupport{Min: 1, Max: 2, Levels: []string{"low", "high"}, Modes: []string{"ultra"}},
 	}})
 
 	first := r.GetModelInfo("m1", "gemini")
@@ -74,10 +74,14 @@ func TestGetModelInfoReturnsClone(t *testing.T) {
 	}
 	first.DisplayName = "mutated"
 	first.Thinking.Levels[0] = "mutated"
+	first.Thinking.Modes[0] = "mutated"
 
 	second := r.GetModelInfo("m1", "gemini")
 	if second.DisplayName != "Model One" {
 		t.Fatalf("expected cloned display name, got %q", second.DisplayName)
+	}
+	if second.Thinking.Modes[0] != "ultra" {
+		t.Fatalf("expected cloned thinking modes, got %v", second.Thinking.Modes)
 	}
 	if second.Thinking == nil || len(second.Thinking.Levels) == 0 || second.Thinking.Levels[0] != "low" {
 		t.Fatalf("expected cloned thinking levels, got %+v", second.Thinking)

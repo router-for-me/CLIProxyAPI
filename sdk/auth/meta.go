@@ -80,6 +80,16 @@ func (a MetaAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *
 		fmt.Printf("(This will timeout in %d seconds if not authorized)\n", deviceCode.ExpiresIn)
 	}
 
+	record, err := CompleteMetaDeviceLogin(ctx, authSvc, deviceCode)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Println("Meta authentication successful")
+	return record, nil
+}
+
+// CompleteMetaDeviceLogin finishes an already registered Meta device authorization.
+func CompleteMetaDeviceLogin(ctx context.Context, authSvc *MetaLogin, deviceCode *MetaDeviceCode) (*coreauth.Auth, error) {
 	bundle, errWait := authSvc.WaitForAuthorization(ctx, deviceCode)
 	if errWait != nil {
 		return nil, fmt.Errorf("meta: %w", errWait)
@@ -145,11 +155,9 @@ func (a MetaAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *
 		attrs["email"] = tokenStorage.Email
 	}
 
-	fmt.Println("Meta authentication successful")
-
 	return &coreauth.Auth{
 		ID:         fileName,
-		Provider:   a.Provider(),
+		Provider:   "meta",
 		FileName:   fileName,
 		Label:      label,
 		Storage:    tokenStorage,

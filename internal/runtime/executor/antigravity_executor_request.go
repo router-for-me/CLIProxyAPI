@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -178,6 +179,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 				return nil
 			}
 		}
+		translateCtx = helps.WithPayloadRequestPath(translateCtx, helps.PayloadRequestPath(opts))
 		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
 		if countTokens {
 			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
@@ -279,6 +281,7 @@ type antigravityBuiltRequest struct {
 	// so same-request fallback on 403/400 ACCESS_TOKEN_SCOPE_INSUFFICIENT applies
 	// v1internal project_id + Claude VALIDATED mode and runs FinalizePayloadDoc
 	// cleanly once on the unconfigured base document.
+	fallbackModelID             string
 	fallbackBaseURL             string
 	fallbackToken               string
 	fallbackUnfinalizedBase     []byte
@@ -322,29 +325,19 @@ func (b antigravityBuiltRequest) canonicalPayload() []byte {
 // enable-inference-traffic-migration, and use-aicode-preprod-endpoint) loaded
 // into selection.
 func resolveAntigravityAICodeTarget(cfg *config.Config, _ *cliproxyauth.Auth, selection cliproxyauth.AntigravityModelSelection) (mode string, useAICode bool, usePreprod bool) {
-	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
-		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
-			if b {
-				return config.AntigravityAICodeEndpointModeV1Alpha, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			}
-			return config.AntigravityAICodeEndpointModeV1Internal, false, false
-		}
-	}
 	if cfg != nil {
-		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
-			switch norm {
-			case config.AntigravityAICodeEndpointModeV1Alpha:
-				return norm, true, selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-			case config.AntigravityAICodeEndpointModeAuto:
-				usePreprod = selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
-				trafficMigration := selection.AICodeTrafficMigrationEnabled ||
-					selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
-				useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
-				return norm, useAICode, usePreprod
-			}
-		}
+		mode = cfg.Antigravity.AICodeEndpointMode
 	}
-	return config.AntigravityAICodeEndpointModeV1Internal, false, false
+	mode = cliproxyauth.ResolveAntigravityAICodeMode(mode)
+	switch mode {
+	case config.AntigravityAICodeEndpointModeV1Alpha:
+		useAICode = true
+	case config.AntigravityAICodeEndpointModeAuto:
+		trafficMigration := selection.AICodeTrafficMigrationEnabled ||
+			selection.AICodeExperimentFlags[cliproxyauth.AntigravityAICodeFlagEnableInferenceTrafficMigration]
+		useAICode = selection.AICodeFlagsLoaded && (selection.AICodeJetskiEnabled || trafficMigration || selection.AICodePreprodEnabled)
+	}
+	return mode, useAICode, useAICode && selection.AICodeFlagsLoaded && selection.AICodePreprodEnabled
 }
 
 func resolveAntigravityAICodeBaseURL(auth *cliproxyauth.Auth) (string, bool) {
@@ -413,6 +406,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -455,12 +449,16 @@ func validateAntigravityUpstreamProjectDoc(doc *ojson.Doc) error {
 // validateAntigravityPostFinalizeRequest rejects invalid projects, labels, and
 // credits without mutating the configured payload.
 func validateAntigravityPostFinalizeRequest(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc) error {
+	return validateAntigravityPostFinalizeRequestForModel(ctx, finalizedDoc, wireDoc, "")
+}
+
+func validateAntigravityPostFinalizeRequestForModel(ctx context.Context, finalizedDoc, wireDoc *ojson.Doc, modelName string) error {
 	// Validate the actual wire representation, or the finalized business payload when framing is deferred.
 	signatureDoc := wireDoc
 	if signatureDoc == nil {
 		signatureDoc = finalizedDoc
 	}
-	if errOwnership := validateAntigravityRequestSignatureOwnership(ctx, signatureDoc); errOwnership != nil {
+	if errOwnership := validateAntigravityRequestSignatureOwnershipForModel(ctx, signatureDoc, modelName); errOwnership != nil {
 		return errOwnership
 	}
 	for _, doc := range []*ojson.Doc{finalizedDoc, wireDoc} {
@@ -533,7 +531,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 	if built.fallbackSuppressPaidCredits {
 		fbWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(fbWireDoc)
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, fbDoc, fbWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, fbDoc, fbWireDoc, built.fallbackModelID); errCredits != nil {
 		return nil, nil, nil, errCredits
 	}
 	fbPayload := helps.SerializeAntigravityPayload(fbWireDoc, fbIsAgent)
@@ -642,7 +640,7 @@ func buildContinuationV1InternalPayload(
 	if contStagedCredits.SuppressedInitialPaidCredits && !helps.AntigravityPayloadExplicitlyOverridesPaidCreditsDoc(ctx, contDoc) {
 		contWireDoc = helps.SuppressAntigravityV1InternalPaidCreditsDoc(contWireDoc)
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, contDoc, contWireDoc); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, contDoc, contWireDoc, modelID); errCredits != nil {
 		return nil, errCredits
 	}
 	return helps.SerializeAntigravityPayload(contWireDoc, legIsAgent), nil
@@ -792,6 +790,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			disableAntigravityPublicCompactionToolExecutionDoc(doc)
 		}
 		if isClaudeModel {
+			antigravitygemini.EnsureAntigravityClaudeFunctionCallIDsDoc(modelName, doc)
 			// Compaction either has no tools or already disables them; do not
 			// synthesize a callable mode before finalizing its payload.
 			if !isAntigravityPublicCompaction(ctx) && !promptStructuredOutput && !antigravityToolChoiceModeIsNoneDoc(doc) {
@@ -848,7 +847,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		businessMode = helps.IsAntigravityBusinessAICodeHost(aicodeBaseURL)
 		experience := helps.AntigravityAICodeExperienceWithSelection(auth, selection)
 		userTier := resolveAntigravityUserTierWithSelection(auth, selection)
-		quotaProject = helps.AntigravityAICodeQuotaProject(auth, reqOpts.headers, projectID)
+		quotaProject = helps.AntigravityAICodeQuotaProject(auth, projectID)
 		businessParent := ""
 		if businessMode {
 			businessParent = helps.FormatAntigravityBusinessParent(quotaProject)
@@ -905,7 +904,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 
 	if !useAICode {
 		v1InternalWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, doc, stagedV1Credits)
-		if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, v1InternalWireDoc); errCredits != nil {
+		if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, doc, v1InternalWireDoc, selection.ID); errCredits != nil {
 			return out, errCredits
 		}
 		v1InternalWirePayload := helps.SerializeAntigravityPayload(v1InternalWireDoc, isAgent)
@@ -939,7 +938,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	aicodeFiltered := helps.PayloadFiltersPath(ctx, "aicode") || helps.PayloadFiltersPath(ctx, "aicode.experience")
 	creditsFiltered := helps.AntigravityPayloadFiltersCredits(ctx)
 	experienceOverridden := helps.PayloadOverridesPath(ctx, "aicode.experience") || helps.PayloadOverridesPath(ctx, "aicode")
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, doc, nil); errCredits != nil {
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, doc, nil, selection.ID); errCredits != nil {
 		return out, errCredits
 	}
 	aicodeDoc, extraHeaders, errFrame := helps.ToAICodeGenerateContentDocWithOptions(doc, helps.AICodeFramingOptions{
@@ -953,7 +952,11 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if errFrame != nil {
 		return out, statusErr{code: http.StatusBadRequest, msg: errFrame.Error()}
 	}
-	if errCredits := validateAntigravityPostFinalizeRequest(ctx, nil, aicodeDoc); errCredits != nil {
+	aicodeFallbackModel := selection.ID
+	if docModel := doc.Get("model"); docModel.Type == ojson.String && strings.TrimSpace(docModel.Str) != "" {
+		aicodeFallbackModel = strings.TrimSpace(docModel.Str)
+	}
+	if errCredits := validateAntigravityPostFinalizeRequestForModel(ctx, nil, aicodeDoc, aicodeFallbackModel); errCredits != nil {
 		return out, errCredits
 	}
 	v1alphaAllowedPaidCredits := helps.AntigravityAICodeDocHasPaidCredits(aicodeDoc)
@@ -980,6 +983,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		canonicalReqPayload:         v1InternalPayload,
 		usingAICode:                 true,
 		aicodeExperimentFlags:       selection.AICodeExperimentFlags,
+		fallbackModelID:             selection.ID,
 		fallbackBaseURL:             ccpaBase,
 		fallbackToken:               token,
 		fallbackUnfinalizedBase:     unfinalizedBase,
@@ -1012,9 +1016,16 @@ func antigravityToolChoiceModeIsValidatedDoc(doc *ojson.Doc) bool {
 	for _, container := range []string{"request.toolConfig", "request.tool_config", "toolConfig", "tool_config"} {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			mode := doc.Get(container + "." + key + ".mode")
-			if (mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "VALIDATED")) ||
-				(mode.Type == ojson.Number && mode.Int() == 4) {
-				return true
+			switch mode.Type {
+			case ojson.String:
+				trimmed := strings.TrimSpace(mode.Str)
+				if strings.EqualFold(trimmed, "VALIDATED") || trimmed == "4" {
+					return true
+				}
+			case ojson.Number:
+				if code, ok := antigravity.ParseExactJSONInt64(mode); ok && code == 4 {
+					return true
+				}
 			}
 		}
 	}
@@ -1032,7 +1043,7 @@ func antigravityThinkingLevelRequiresV1InternalDoc(doc *ojson.Doc) bool {
 		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
 			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
 				val := doc.Get(container + "." + tcKey + "." + levelKey)
-				if !val.Exists() || val.Type == ojson.Null {
+				if !val.Exists() || val.Type == ojson.Null || (val.Type == ojson.String && strings.TrimSpace(val.Str) == "") {
 					continue
 				}
 				return isAntigravityV1InternalOnlyThinkingLevel(val)
@@ -1112,7 +1123,8 @@ func disableAntigravityPublicCompactionToolExecutionDoc(doc *ojson.Doc) {
 
 // antigravityToolChoiceModeIsNoneDoc reports whether the request already sets
 // function calling mode to NONE under either camelCase or snake_case proto-JSON
-// paths, canonicalizing non-canonical casing or surrounding whitespace in place.
+// paths, canonicalizing non-canonical casing, surrounding whitespace, or numeric
+// ProtoJSON enum value 3 in place.
 func antigravityToolChoiceModeIsNoneDoc(doc *ojson.Doc) bool {
 	if doc == nil {
 		return false
@@ -1121,8 +1133,18 @@ func antigravityToolChoiceModeIsNoneDoc(doc *ojson.Doc) bool {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			modePath := container + "." + key + ".mode"
 			mode := doc.Get(modePath)
-			if mode.Type == ojson.String && strings.EqualFold(strings.TrimSpace(mode.String()), "NONE") {
-				if mode.String() != "NONE" {
+			isNone := false
+			switch mode.Type {
+			case ojson.String:
+				trimmed := strings.TrimSpace(mode.Str)
+				isNone = strings.EqualFold(trimmed, "NONE") || trimmed == "3"
+			case ojson.Number:
+				if code, ok := antigravity.ParseExactJSONInt64(mode); ok && code == 3 {
+					isNone = true
+				}
+			}
+			if isNone {
+				if mode.Type != ojson.String || mode.Str != "NONE" {
 					_ = doc.Set(modePath, "NONE")
 				}
 				return true
@@ -1466,23 +1488,57 @@ func sanitizeAntigravityDeclarations(decls ojson.Result, clean func(schemaRaw st
 
 // sanitizeAntigravityDeclaration applies the declaration-level edits that
 // used to run against the whole tools document: parametersJsonSchema is
-// renamed onto parameters first, then every object schema is cleaned in
-// place. Failed edits keep the declaration as-is and are only logged.
+// normalized onto parameters first without overwriting an existing non-null
+// canonical parameters field, then every object schema is cleaned in place.
+// Failed edits keep the declaration as-is and are only logged.
 func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw string, isParameterSchema bool) string) string {
 	declRaw := decl.Raw
-	if decl.Get("parametersJsonSchema").Exists() {
-		renamed, errRename := util.RenameKey(declRaw, "parametersJsonSchema", "parameters")
-		if errRename != nil {
-			log.Debugf("antigravity: failed to rename parametersJsonSchema: %v", errRename)
-		} else {
-			declRaw = renamed
-			decl = ojson.Parse(declRaw)
-		}
-	}
 	var declDoc *ojson.Doc
 	changed := false
+	ensureDeclDoc := func() *ojson.Doc {
+		if declDoc == nil {
+			declDoc = ojson.NewDoc([]byte(declRaw))
+		}
+		return declDoc
+	}
+	deleteParametersJSONSchema := func(d *ojson.Doc) bool {
+		if errDel := d.Delete("parametersJsonSchema"); errDel != nil {
+			log.Debugf("antigravity: failed to delete parametersJsonSchema: %v", errDel)
+			return false
+		}
+		// Fast path handles the single-key case without rebuilding. If duplicate
+		// parametersJsonSchema keys remain, strip them in one linear pass.
+		if d.Get("parametersJsonSchema").Exists() {
+			declDoc = stripAllParametersJSONSchemaMembersDoc(d)
+		}
+		return true
+	}
+
+	if pjs := decl.Get("parametersJsonSchema"); pjs.Exists() {
+		params := decl.Get("parameters")
+		switch {
+		case params.IsObject() || pjs.Type == ojson.Null || (params.Exists() && params.Type != ojson.Null && !pjs.IsObject()):
+			if deleteParametersJSONSchema(ensureDeclDoc()) {
+				changed = true
+			}
+		default:
+			d := ensureDeclDoc()
+			if errSet := d.SetRaw("parameters", pjs.Raw); errSet != nil {
+				log.Debugf("antigravity: failed to rename parametersJsonSchema: %v", errSet)
+			} else {
+				changed = true
+				deleteParametersJSONSchema(d)
+			}
+		}
+	}
+
 	for _, key := range antigravityDeclarationSchemaKeys {
-		schema := decl.Get(key)
+		var schema ojson.Result
+		if declDoc != nil {
+			schema = declDoc.Get(key)
+		} else {
+			schema = decl.Get(key)
+		}
 		if !schema.IsObject() {
 			continue
 		}
@@ -1490,10 +1546,7 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
 		if cleanedSchema == schema.Raw {
 			continue
 		}
-		if declDoc == nil {
-			declDoc = ojson.NewDoc([]byte(declRaw))
-		}
-		if errSet := declDoc.SetRawBytes(key, []byte(cleanedSchema)); errSet != nil {
+		if errSet := ensureDeclDoc().SetRawBytes(key, []byte(cleanedSchema)); errSet != nil {
 			log.Debugf("antigravity: failed to write cleaned schema at %s: %v", key, errSet)
 			continue
 		}
@@ -1503,6 +1556,45 @@ func sanitizeAntigravityDeclaration(decl ojson.Result, clean func(schemaRaw stri
 		return string(declDoc.Bytes())
 	}
 	return declRaw
+}
+
+// stripAllParametersJSONSchemaMembersDoc removes all remaining
+// parametersJsonSchema keys from a declaration object in a single linear pass
+// while preserving first-wins semantics for all other keys.
+func stripAllParametersJSONSchemaMembersDoc(d *ojson.Doc) *ojson.Doc {
+	if d == nil {
+		return nil
+	}
+	root := d.Get("@this")
+	if !root.IsObject() {
+		return d
+	}
+	rebuilt := ojson.NewDocString("{}")
+	seen := make(map[string]struct{}, 8)
+	malformed := false
+	root.ForEach(func(k, v ojson.Result) bool {
+		if k.Str == "parametersJsonSchema" {
+			return true
+		}
+		if _, exists := seen[k.Str]; exists {
+			return true
+		}
+		rawVal := strings.TrimSpace(v.Raw)
+		if rawVal == "" {
+			malformed = true
+			return false
+		}
+		seen[k.Str] = struct{}{}
+		if errSet := rebuilt.SetRaw(":"+ojson.Escape(k.Str), rawVal); errSet != nil {
+			malformed = true
+			return false
+		}
+		return true
+	})
+	if malformed {
+		return d
+	}
+	return rebuilt
 }
 
 // sanitizeAntigravityGenerationSchemas batches every schema edit within one
@@ -1744,18 +1836,12 @@ func withAntigravityUserProjectRedirectGuard(client *http.Client, auth *cliproxy
 	}
 	authMode := helps.AntigravityAuthMode(auth)
 	copied := *client
-	previous := copied.CheckRedirect
+	checkRedirect := antigravityhttp.AccountTrackRedirectPolicy(copied.CheckRedirect)
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req != nil && req.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
 			req.Header.Del("X-Goog-User-Project")
 		}
-		if previous != nil {
-			return previous(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
+		return checkRedirect(req, via)
 	}
 	return &copied
 }
@@ -1811,77 +1897,10 @@ func antigravityAuthID(auth *cliproxyauth.Auth) string {
 }
 
 const (
-	antigravitySignatureGrantScopeMetadataKey       = "cpa_signature_cache_grant"
-	antigravitySignatureGrantBindingMetadataKey     = "cpa_signature_cache_grant_binding"
-	antigravitySignatureGrantHomeBindingMetadataKey = "cpa_signature_cache_grant_home_binding"
+	antigravitySignatureGrantScopeMetadataKey       = cliproxyauth.AntigravitySignatureGrantScopeMetadataKey
+	antigravitySignatureGrantBindingMetadataKey     = cliproxyauth.AntigravitySignatureGrantBindingMetadataKey
+	antigravitySignatureGrantHomeBindingMetadataKey = cliproxyauth.AntigravitySignatureGrantHomeBindingMetadataKey
 )
-
-func antigravitySignatureGrantBinding(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-	refresh := strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token"))
-	access := strings.TrimSpace(metaStringValue(auth.Metadata, "access_token"))
-	if refresh == "" && access == "" {
-		return ""
-	}
-	return antigravityCredentialScope("grant:", refresh+"\x00"+access)
-}
-
-func antigravitySignatureGrantHomeBinding(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Attributes == nil || strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")) != "" {
-		return ""
-	}
-	homeScope := strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute])
-	if homeScope == "" {
-		return ""
-	}
-	return antigravityCredentialScope("home-bind:", homeScope)
-}
-
-func antigravityHasValidSignatureGrant(auth *cliproxyauth.Auth) bool {
-	if auth == nil || auth.Metadata == nil {
-		return false
-	}
-	retained := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey))
-	if retained == "" {
-		return false
-	}
-	tokenBinding := antigravitySignatureGrantBinding(auth)
-	if tokenBinding == "" {
-		return false
-	}
-	binding := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantBindingMetadataKey))
-	if binding != "" && binding == tokenBinding {
-		return true
-	}
-	homeBinding := strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantHomeBindingMetadataKey))
-	if homeBinding != "" {
-		if expected := antigravitySignatureGrantHomeBinding(auth); expected != "" && homeBinding == expected {
-			return true
-		}
-	}
-	return false
-}
-
-func antigravitySignatureGrantIdentity(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	binding := antigravitySignatureGrantBinding(auth)
-	if binding == "" {
-		return ""
-	}
-	if antigravityHasValidSignatureGrant(auth) {
-		return strings.TrimSpace(metaStringValue(auth.Metadata, antigravitySignatureGrantScopeMetadataKey))
-	}
-	if auth.Attributes != nil && strings.TrimSpace(metaStringValue(auth.Metadata, "refresh_token")) == "" {
-		if homeScope := strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute]); homeScope != "" {
-			return antigravityCredentialScope("home-grant:", homeScope)
-		}
-	}
-	return binding
-}
 
 func antigravitySignatureCacheScope(auth *cliproxyauth.Auth) string {
 	if auth == nil {
@@ -1897,7 +1916,7 @@ func antigravitySignatureCacheScope(auth *cliproxyauth.Auth) string {
 			scope = "source:" + source
 		}
 	}
-	grantIdentity := antigravitySignatureGrantIdentity(auth)
+	grantIdentity := auth.AntigravitySignatureGrant("").Identity
 	if grantIdentity == "" {
 		return ""
 	}
@@ -1932,11 +1951,29 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
 	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
-	reqTypeRes := doc.Get("requestType")
 	deleteAllRequestTypes := func() {
-		for doc.Get("requestType").Exists() {
+		for _, key := range []string{"requestType", "request_type"} {
+			for doc.Get(key).Exists() {
+				beforeLen := doc.Len()
+				if errDel := doc.Delete(key); errDel != nil || doc.Len() >= beforeLen {
+					break
+				}
+			}
+		}
+	}
+	reqTypeRes := doc.Get("requestType")
+	if snakeReqType := doc.Get("request_type"); snakeReqType.Exists() {
+		if !reqTypeRes.Exists() ||
+			(reqTypeRes.Type == ojson.String && strings.TrimSpace(reqTypeRes.Str) == "" &&
+				snakeReqType.Type == ojson.String && strings.TrimSpace(snakeReqType.Str) != "") {
+			if snakeReqType.Raw != "" {
+				_ = doc.SetRawBytes("requestType", []byte(snakeReqType.Raw))
+				reqTypeRes = doc.Get("requestType")
+			}
+		}
+		for doc.Get("request_type").Exists() {
 			beforeLen := doc.Len()
-			if errDel := doc.Delete("requestType"); errDel != nil || doc.Len() >= beforeLen {
+			if errDel := doc.Delete("request_type"); errDel != nil || doc.Len() >= beforeLen {
 				break
 			}
 		}
@@ -1994,15 +2031,37 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 
 	switch {
 	case isImageModel:
-		if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-			_ = doc.Set("requestId", generateImageGenRequestID())
+		newRequestID := ""
+		if crossAccountFailover || strings.TrimSpace(doc.Get("requestId").String()) == "" {
+			newRequestID = generateImageGenRequestID()
+			_ = doc.Set("requestId", newRequestID)
 		}
-		if incomingSessionID != "" && authID != "" {
-			_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+		if crossAccountFailover {
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
+		}
+		if incomingSessionID != "" {
+			if authID != "" {
+				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+			} else {
+				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
+			}
 		}
 	case reqType == "web_search":
-		if incomingSessionID != "" && authID != "" {
-			_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+		if incomingSessionID != "" {
+			if authID != "" {
+				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
+			} else {
+				_ = doc.Set("request.sessionId", helps.ScopeAntigravitySessionIDForAuth("", incomingSessionID))
+			}
+		}
+		if crossAccountFailover {
+			wsSessionID := strings.TrimSpace(doc.Get("request.sessionId").String())
+			rotatedReqID := ""
+			if strings.TrimSpace(doc.Get("requestId").String()) != "" || strings.TrimSpace(doc.Get("request_id").String()) != "" {
+				rotatedReqID = generateNonAgentAntigravityRequestID("web_search", wsSessionID, strict)
+				_ = doc.Set("requestId", rotatedReqID)
+			}
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, rotatedReqID)
 		}
 	default:
 		incomingCascadeID := strings.TrimSpace(doc.Get("request.labels.cascade_id").String())
@@ -2021,6 +2080,9 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 			if sessionID == "" {
 				sessionID = incomingCascadeID
 			}
+			if sessionID != "" {
+				sessionID = helps.ScopeAntigravitySessionIDForAuth("", sessionID)
+			}
 		}
 		if sessionID == "" {
 			if strict {
@@ -2030,7 +2092,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				}
 				contents.ForEach(func(_, turn ojson.Result) bool {
 					role := turn.Get("role")
-					if (!role.Exists() || role.String() == "user") && turn.Get("parts").IsArray() {
+					if isAntigravityUserTurnRole(role) && turn.Get("parts").IsArray() {
 						sessionID = helps.HashAntigravitySessionID([]byte(fmt.Sprintf("strict:%q/%s", authID, turn.Get("parts").Raw)))
 						return false
 					}
@@ -2049,6 +2111,10 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
 				}
 			}
+		} else if crossAccountFailover {
+			newRequestID := generateNonAgentAntigravityRequestID(reqType, sessionID, strict)
+			_ = doc.Set("requestId", newRequestID)
+			rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc, newRequestID)
 		} else {
 			if strings.TrimSpace(doc.Get("request.labels.request_id").String()) == "" {
 				if aicodeReqID := strings.TrimSpace(doc.Get("request.labels." + ojson.Escape("X-Aicode-Request-Id")).String()); aicodeReqID != "" {
@@ -2056,15 +2122,7 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 				}
 			}
 			if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-				prefix := reqType
-				if prefix == "" {
-					prefix = "agent"
-				}
-				if strict {
-					_ = doc.Set("requestId", fmt.Sprintf("%s/%s/%d/%s/1", prefix, sessionID, time.Now().UnixMilli(), uuid.NewString()))
-				} else {
-					_ = doc.Set("requestId", prefix+"/"+uuid.NewString())
-				}
+				_ = doc.Set("requestId", generateNonAgentAntigravityRequestID(reqType, sessionID, strict))
 			}
 		}
 	}
@@ -2106,6 +2164,47 @@ func scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSession
 	return helps.ScopeAntigravitySessionIDForAuth(authID, incomingSessionID)
 }
 
+func generateNonAgentAntigravityRequestID(prefix, sessionID string, strict bool) string {
+	if prefix == "" {
+		prefix = "agent"
+	}
+	if strict && sessionID != "" {
+		return fmt.Sprintf("%s/%s/%d/%s/1", prefix, sessionID, time.Now().UnixMilli(), uuid.NewString())
+	}
+	return prefix + "/" + uuid.NewString()
+}
+
+func rotateAntigravityNonAgentFailoverRequestIdentityDoc(doc *ojson.Doc, rotatedReqID string) {
+	if doc == nil {
+		return
+	}
+	for _, aliasPath := range []string{"request_id", "request.requestId", "request.request_id"} {
+		if doc.Get(aliasPath).Exists() {
+			_ = doc.Delete(aliasPath)
+		}
+	}
+	labels := doc.Get("request.labels")
+	if !labels.IsObject() {
+		return
+	}
+	const aicodeReqIDName = "X-Aicode-Request-Id"
+	escapedAICodeReqID := ojson.Escape(aicodeReqIDName)
+	hadAICodeReqID := false
+	if aicodeReqID := labels.Get(escapedAICodeReqID); aicodeReqID.Type == ojson.String {
+		if strings.TrimSpace(aicodeReqID.Str) != "" {
+			hadAICodeReqID = true
+		}
+		_ = doc.Delete("request.labels." + escapedAICodeReqID)
+	}
+	reqIDLabel := labels.Get("request_id")
+	if (reqIDLabel.Type == ojson.String && strings.TrimSpace(reqIDLabel.Str) != "") || hadAICodeReqID {
+		if rotatedReqID == "" {
+			rotatedReqID = uuid.NewString()
+		}
+		_ = doc.Set("request.labels.request_id", rotatedReqID)
+	}
+}
+
 func generateImageGenRequestID() string {
 	return fmt.Sprintf("image_gen/%d/%s/0", time.Now().UnixMilli(), uuid.NewString())
 }
@@ -2123,6 +2222,17 @@ func generateStableSessionID(payload []byte) string {
 		contents = util.GetGJSONBytesNoCopy(payload, "contents")
 	}
 	return generateStableSessionIDFromContents(contents)
+}
+
+func isAntigravityUserTurnRole(role ojson.Result) bool {
+	if !role.Exists() || role.Type == ojson.Null {
+		return true
+	}
+	if role.Type != ojson.String {
+		return false
+	}
+	trimmed := strings.TrimSpace(role.Str)
+	return trimmed == "" || strings.EqualFold(trimmed, "user")
 }
 
 func generateStableSessionIDDoc(doc *ojson.Doc) string {

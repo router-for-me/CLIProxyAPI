@@ -245,6 +245,75 @@ func TestExtractAntigravitySummaryText_ReasoningBeforeMessage(t *testing.T) {
 	}
 }
 
+func TestExtractAntigravitySummaryText_ResponseCandidatesFallback(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "null response.candidates falls back to top-level candidates",
+			payload: `{
+				"response": {"candidates": null},
+				"candidates": [
+					{"content": {"parts": [{"thought": true, "text": "internal"}, {"text": "Top-level summary."}]}}
+				]
+			}`,
+			want: "Top-level summary.",
+		},
+		{
+			name: "non-array response.candidates falls back to top-level candidates",
+			payload: `{
+				"response": {"candidates": {}},
+				"candidates": [
+					{"content": {"parts": [{"text": "Fallback from object."}]}}
+				]
+			}`,
+			want: "Fallback from object.",
+		},
+		{
+			name: "response.candidates array takes precedence over top-level candidates",
+			payload: `{
+				"response": {"candidates": [{"content": {"parts": [{"text": "Nested summary."}]}}]},
+				"candidates": [{"content": {"parts": [{"text": "Top-level summary."}]}}]
+			}`,
+			want: "Nested summary.",
+		},
+		{
+			name:    "null response.candidates without top-level candidates errors",
+			payload: `{"response": {"candidates": null}}`,
+			wantErr: true,
+		},
+		{
+			name: "explicit empty response.candidates array does not fall back",
+			payload: `{
+				"response": {"candidates": []},
+				"candidates": [{"content": {"parts": [{"text": "Top-level summary."}]}}]
+			}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errExtract := ExtractAntigravitySummaryText([]byte(tc.payload))
+			if tc.wantErr {
+				if errExtract == nil {
+					t.Fatalf("expected error, got summary %q", got)
+				}
+				return
+			}
+			if errExtract != nil {
+				t.Fatalf("ExtractAntigravitySummaryText failed: %v", errExtract)
+			}
+			if got != tc.want {
+				t.Fatalf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildAntigravityCompactionResponseAndChunks_ValidJSON(t *testing.T) {
 	respJSON := BuildAntigravityCompactionResponse("gemini-3.7-flash", "cpa-ag-compact-v1:abc", 10, 20, 30)
 	if !json.Valid(respJSON) {

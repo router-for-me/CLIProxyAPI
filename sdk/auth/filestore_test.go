@@ -810,3 +810,25 @@ func TestFileTokenStoreLegacyExtensionlessMigrationAndExactDelete(t *testing.T) 
 		}
 	})
 }
+
+func TestFileStorePluginPrefixPatch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "vendor.json"), []byte(`{"type":"vendor","prefix":"team/project"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := currentPluginAuthParser()
+	t.Cleanup(func() { RegisterPluginAuthParser(previous) })
+	RegisterPluginAuthParser(fileStoreMultiAuthParserFunc(func(_ context.Context, req pluginapi.AuthParseRequest) ([]*cliproxyauth.Auth, bool, error) {
+		return []*cliproxyauth.Auth{{ID: req.FileName, Provider: req.Provider, Metadata: map[string]any{"type": req.Provider}}}, true, nil
+	}))
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	records, err := store.List(t.Context())
+	if err != nil || len(records) != 1 || records[0].Prefix != "team/project" {
+		t.Fatalf("plugin load failed: %v", err)
+	}
+	credentialPatchForTest(t, `{"prefix":"other/project"}`).Apply(records[0])
+	if got := records[0].Prefix; got != "other/project" {
+		t.Errorf("patched prefix=%q, want other/project", got)
+	}
+}

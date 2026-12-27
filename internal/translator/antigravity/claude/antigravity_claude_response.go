@@ -600,7 +600,10 @@ func ConvertAntigravityResponseToClaude(ctx context.Context, _ string, originalR
 	}
 
 	if finishReasonResult := ojson.GetBytesNoCopy(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Type == ojson.String {
-		if finishReason := strings.TrimSpace(finishReasonResult.String()); finishReason != "" {
+		if finishReason := strings.TrimSpace(finishReasonResult.String()); finishReason != "" &&
+			finishReason != "0" &&
+			!strings.EqualFold(finishReason, "FINISH_REASON_UNSPECIFIED") &&
+			!strings.EqualFold(finishReason, "CONTINUATION") {
 			params.HasFinishReason = true
 			params.FinishReason = strings.Clone(finishReason)
 			flushPendingToolInput()

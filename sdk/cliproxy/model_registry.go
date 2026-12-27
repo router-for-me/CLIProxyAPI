@@ -110,8 +110,22 @@ func (f modelRegistrationFence) withAuth(a *coreauth.Auth) modelRegistrationFenc
 }
 
 func (f modelRegistrationFence) publishModels(s *Service, authID, providerKey string, models []*ModelInfo) bool {
+	return f.publishModelsWithCandidates(s, authID, providerKey, models, nil)
+}
+
+func (f modelRegistrationFence) publishModelsWithCandidates(s *Service, authID, providerKey string, models, candidates []*ModelInfo) bool {
 	return f.publishIfCurrent(s, authID, func() bool {
-		return GlobalModelRegistry().RegisterClientIfEpochCurrent(authID, providerKey, f.registryEpoch, models, func() bool { return true })
+		if !registry.GetGlobalRegistry().RegisterClientIfEpochCurrentWithCandidates(authID, providerKey, f.registryEpoch, models, candidates, func() bool { return true }) {
+			return false
+		}
+		if len(models) == 0 {
+			if f.disabled {
+				s.clearAntigravityPublishedSnapshotForDisabledAuth(authID, f.registrationEpoch, f.generation)
+			} else {
+				s.clearAntigravityPublishedSnapshotForAuth(authID, f.registrationEpoch, false)
+			}
+		}
+		return true
 	})
 }
 

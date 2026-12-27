@@ -3,10 +3,15 @@ package auth
 import (
 	"context"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -329,4 +334,459 @@ func TestIsCodexClientUserAgentRecognizesCodexACPAndBypassesSIWC(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManagerExecuteCodexExtraUserAgentsBypassSIWC(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(2 * time.Hour).Format(time.RFC3339)
+
+	cfg, errParse := internalconfig.ParseConfigBytes([]byte("client:\n  codex:\n    extra-user-agents:\n      - orca_desktop\n"))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes error: %v", errParse)
+	}
+
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	var lastUseSIWC bool
+	manager.RegisterExecutor(&recordingSIWCExecutor{
+		id: "codex",
+		onExecute: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			lastUseSIWC = IsCodexUseSIWCForRequest(ctx, auth, opts.Headers)
+			return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+		},
+	})
+
+	auth := &Auth{
+		ID:       "codex-siwc-extra-ua-test",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-token",
+			"expired":      future,
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-token",
+				"expired":      future,
+			},
+		},
+	}
+	registerTestCodexModels(t, auth.ID)
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register error: %v", errReg)
+	}
+
+	cases := []struct {
+		name        string
+		userAgent   string
+		wantUseSIWC bool
+	}{
+		{name: "configured orca_desktop bypasses SIWC", userAgent: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantUseSIWC: false},
+		{name: "built-in codex_cli_rs always bypasses SIWC", userAgent: "codex_cli_rs/0.177.3", wantUseSIWC: false},
+		{name: "unconfigured client still uses SIWC", userAgent: "curl/8.7.1", wantUseSIWC: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errExec := manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: []byte(`{"model":"gpt-5.4","input":"hi"}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FromString("openai-response"),
+				Headers:      http.Header{"User-Agent": []string{tc.userAgent}},
+			})
+			if errExec != nil {
+				t.Fatalf("Execute error: %v", errExec)
+			}
+			if lastUseSIWC != tc.wantUseSIWC {
+				t.Fatalf("IsCodexUseSIWCForRequest(%q) = %v, want %v", tc.userAgent, lastUseSIWC, tc.wantUseSIWC)
+			}
+		})
+	}
+
+	// Verify homeDispatchHeaders synthesizes codex_cli_rs for configured extra UA clients
+	// so remote Home workers also recognize the request as a Codex client.
+	extraCtx := WithCodexExtraUserAgents(context.Background(), cfg.Client.Codex.ExtraUserAgents)
+	extraHeaders := http.Header{"User-Agent": []string{"orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)"}}
+	extraCtx = WithCodexClientRequest(extraCtx, IsCodexClientRequest(extraCtx, extraHeaders))
+	dispatched := homeDispatchHeaders(extraCtx, extraHeaders)
+	if got := dispatched.Get("User-Agent"); got != "codex_cli_rs" {
+		t.Fatalf("homeDispatchHeaders User-Agent for extra UA = %q, want codex_cli_rs", got)
+	}
+	if !IsCodexClientUserAgent("orca_desktop/0.177.3", "orca_desktop") {
+		t.Fatal("IsCodexClientUserAgent did not match configured extra UA")
+	}
+	if !IsCodexClientUserAgent("codex_cli_rs/0.177.3", "orca_desktop") {
+		t.Fatal("IsCodexClientUserAgent lost built-in Codex UA support when extra UAs are configured")
+	}
+}
+
+func TestCodexExtraUserAgentsFromContextReturnsImmutableCopy(t *testing.T) {
+	ctx := WithCodexExtraUserAgents(context.Background(), []string{"orca_desktop", "T3 Code/"})
+	got := CodexExtraUserAgentsFromContext(ctx)
+	if !slices.Equal(got, []string{"orca_desktop", "T3 Code/"}) {
+		t.Fatalf("CodexExtraUserAgentsFromContext = %#v, want [orca_desktop T3 Code/]", got)
+	}
+	got[0] = "mutated"
+	again := CodexExtraUserAgentsFromContext(ctx)
+	if !slices.Equal(again, []string{"orca_desktop", "T3 Code/"}) {
+		t.Fatalf("mutating returned slice modified context snapshot: %#v", again)
+	}
+	emptyCtx := WithCodexExtraUserAgents(context.Background(), nil)
+	preserved := WithCodexExtraUserAgentsIfUnset(emptyCtx, []string{"orca_desktop"})
+	if gotEmpty := CodexExtraUserAgentsFromContext(preserved); len(gotEmpty) != 0 {
+		t.Fatalf("WithCodexExtraUserAgentsIfUnset overwrote explicit empty snapshot: %#v", gotEmpty)
+	}
+}
+
+type headerRecordingHomeDispatcher struct {
+	auths   []Auth
+	headers []http.Header
+}
+
+func (*headerRecordingHomeDispatcher) HeartbeatOK() bool { return true }
+
+func (d *headerRecordingHomeDispatcher) RPopAuth(_ context.Context, _ string, _ string, headers http.Header, count int) ([]byte, error) {
+	d.headers = append(d.headers, headers.Clone())
+	if count < 1 || count > len(d.auths) {
+		return nil, home.ErrAuthNotFound
+	}
+	return json.Marshal(homeAuthDispatchResponse{Auth: d.auths[count-1]})
+}
+
+func (d *headerRecordingHomeDispatcher) RPopAuthWithPolicy(ctx context.Context, model string, sessionID string, headers http.Header, count int, _ string) ([]byte, error) {
+	return d.RPopAuth(ctx, model, sessionID, headers, count)
+}
+
+func (*headerRecordingHomeDispatcher) AbortAmbiguousDispatch() {}
+
+func TestStandaloneSelectionHonorsConfiguredCodexExtraUserAgents(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(2 * time.Hour).Format(time.RFC3339)
+	past := now.Add(-2 * time.Hour).Format(time.RFC3339)
+
+	cfg := &internalconfig.Config{
+		SDKConfig: internalconfig.SDKConfig{
+			Client: internalconfig.ClientConfig{
+				Codex: internalconfig.CodexClientConfig{
+					ExtraUserAgents: []string{"orca_desktop"},
+				},
+			},
+		},
+	}
+
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(&recordingSIWCExecutor{id: "codex"})
+
+	auth := &Auth{
+		ID:       "codex-standalone-select-extra-ua",
+		Provider: "codex",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			AttributeCodexAlphaSearch: "true",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-valid-token",
+			"expired":      future,
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-expired-token",
+				"expired":      past,
+			},
+		},
+	}
+	registerTestCodexModels(t, auth.ID)
+	if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+		t.Fatalf("Register() error = %v", errReg)
+	}
+
+	orcaOpts := cliproxyexecutor.Options{
+		Headers: http.Header{"User-Agent": []string{"orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)"}},
+	}
+	curlOpts := cliproxyexecutor.Options{
+		Headers: http.Header{"User-Agent": []string{"curl/8.7.1"}},
+	}
+
+	if selected, errSel := manager.SelectAuth(context.Background(), "codex", "gpt-5.4", orcaOpts); errSel != nil || selected == nil || selected.ID != auth.ID {
+		t.Fatalf("SelectAuth(orca) = %v, %v; want %s", selected, errSel, auth.ID)
+	}
+	if selected, errSel := manager.SelectAuthByKind(context.Background(), "codex", "", AuthKindOAuth, orcaOpts); errSel != nil || selected == nil || selected.ID != auth.ID {
+		t.Fatalf("SelectAuthByKind(orca) = %v, %v; want %s", selected, errSel, auth.ID)
+	}
+	if selected, errSel := manager.SelectAuthWithCredentialPolicy(context.Background(), "codex", "gpt-5.4", CredentialPolicyCodexAlphaSearchV1, orcaOpts); errSel != nil || selected == nil || selected.ID != auth.ID {
+		t.Fatalf("SelectAuthWithCredentialPolicy(orca) = %v, %v; want %s", selected, errSel, auth.ID)
+	}
+	if selected, errSel := manager.SelectAuthByKind(context.Background(), "codex", "", AuthKindOAuth, curlOpts); errSel == nil || selected != nil {
+		t.Fatalf("SelectAuthByKind(curl) = %v, %v; want error because SIWC token is expired", selected, errSel)
+	}
+
+	// Verify Home standalone selection synthesizes codex_cli_rs User-Agent for configured extra UA
+	// without caller pre-attaching WithCodexClientRequest.
+	homeDispatcher := &headerRecordingHomeDispatcher{
+		auths: []Auth{
+			{
+				ID:         "home-codex-oauth",
+				Provider:   "codex",
+				Attributes: map[string]string{AttributeCodexAlphaSearch: "true"},
+				Metadata:   map[string]any{"type": "codex", "access_token": "outer-valid-token"},
+			},
+		},
+	}
+	homeManager := NewManager(nil, nil, nil)
+	homeCfg := &internalconfig.Config{
+		Home: internalconfig.HomeConfig{Enabled: true},
+		SDKConfig: internalconfig.SDKConfig{
+			Client: internalconfig.ClientConfig{
+				Codex: internalconfig.CodexClientConfig{
+					ExtraUserAgents: []string{"orca_desktop"},
+				},
+			},
+		},
+	}
+	homeManager.SetConfig(homeCfg)
+	homeReg := executionregistry.New()
+	homeManager.PublishHomeDispatch(homeDispatcher, homeReg, 1)
+	homeManager.RegisterExecutor(&recordingSIWCExecutor{id: "codex"})
+
+	selKind, errKind := homeManager.SelectHomeAuthByKind(context.Background(), "codex", "gpt-5.4", AuthKindOAuth, orcaOpts)
+	if errKind != nil || selKind == nil {
+		t.Fatalf("SelectHomeAuthByKind(orca) = %v, %v", selKind, errKind)
+	}
+	selKind.End("done")
+
+	selPolicy, errPolicy := homeManager.SelectHomeAuthWithCredentialPolicy(context.Background(), "codex", "gpt-5.4", CredentialPolicyCodexAlphaSearchV1, orcaOpts)
+	if errPolicy != nil || selPolicy == nil {
+		t.Fatalf("SelectHomeAuthWithCredentialPolicy(orca) = %v, %v", selPolicy, errPolicy)
+	}
+	selPolicy.End("done")
+
+	selCurl, errCurl := homeManager.SelectHomeAuthByKind(context.Background(), "codex", "gpt-5.4", AuthKindOAuth, curlOpts)
+	if errCurl != nil || selCurl == nil {
+		t.Fatalf("SelectHomeAuthByKind(curl) = %v, %v", selCurl, errCurl)
+	}
+	selCurl.End("done")
+
+	if len(homeDispatcher.headers) != 3 {
+		t.Fatalf("recorded home dispatch header count = %d, want 3", len(homeDispatcher.headers))
+	}
+	if got := homeDispatcher.headers[0].Get("User-Agent"); got != "codex_cli_rs" {
+		t.Fatalf("SelectHomeAuthByKind(orca) dispatched User-Agent = %q, want codex_cli_rs", got)
+	}
+	if got := homeDispatcher.headers[1].Get("User-Agent"); got != "codex_cli_rs" {
+		t.Fatalf("SelectHomeAuthWithCredentialPolicy(orca) dispatched User-Agent = %q, want codex_cli_rs", got)
+	}
+	if got := homeDispatcher.headers[2].Get("User-Agent"); got != "curl/8.7.1" {
+		t.Fatalf("SelectHomeAuthByKind(curl) dispatched User-Agent = %q, want curl/8.7.1", got)
+	}
+}
+
+func TestExecuteStreamKeepsCodexExtraUserAgentsSnapshotAcrossHotReload(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(2 * time.Hour).Format(time.RFC3339)
+	orcaUA := "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)"
+
+	cases := []struct {
+		name               string
+		initialExtra       []string
+		reloadedExtra      []string
+		wantRejectedAccess string
+		wantRejectedSIWC   string
+	}{
+		{
+			name:               "empty to configured stays on SIWC partition",
+			initialExtra:       nil,
+			reloadedExtra:      []string{"orca_desktop"},
+			wantRejectedAccess: "siwc-stream-token",
+			wantRejectedSIWC:   "siwc-stream-token",
+		},
+		{
+			name:               "configured to empty stays on outer partition",
+			initialExtra:       []string{"orca_desktop"},
+			reloadedExtra:      nil,
+			wantRejectedAccess: "outer-stream-token",
+			wantRejectedSIWC:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enteredStream := make(chan struct{})
+			reloadDone := make(chan struct{})
+
+			manager := NewManager(nil, nil, nil)
+			manager.SetConfig(&internalconfig.Config{
+				SDKConfig: internalconfig.SDKConfig{
+					Client: internalconfig.ClientConfig{
+						Codex: internalconfig.CodexClientConfig{
+							ExtraUserAgents: tc.initialExtra,
+						},
+					},
+				},
+			})
+			manager.RegisterExecutor(&recordingSIWCExecutor{
+				id: "codex",
+				onStream: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+					close(enteredStream)
+					<-reloadDone
+					ch := make(chan cliproxyexecutor.StreamChunk, 2)
+					ch <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\"}\n\n")}
+					ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}}
+					close(ch)
+					return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+				},
+			})
+
+			authID := "codex-hot-reload-" + tc.name
+			auth := &Auth{
+				ID:       authID,
+				Provider: "codex",
+				Status:   StatusActive,
+				Metadata: map[string]any{
+					"type":         "codex",
+					"access_token": "outer-stream-token",
+					"expired":      future,
+					"use_siwc":     true,
+					"siwc": map[string]any{
+						"access_token": "siwc-stream-token",
+						"expired":      future,
+					},
+				},
+			}
+			registerTestCodexModels(t, auth.ID)
+			if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+				t.Fatalf("Register() error = %v", errReg)
+			}
+
+			doneReload := make(chan struct{})
+			go func() {
+				<-enteredStream
+				manager.SetConfig(&internalconfig.Config{
+					SDKConfig: internalconfig.SDKConfig{
+						Client: internalconfig.ClientConfig{
+							Codex: internalconfig.CodexClientConfig{
+								ExtraUserAgents: tc.reloadedExtra,
+							},
+						},
+					},
+				})
+				close(reloadDone)
+				close(doneReload)
+			}()
+
+			streamRes, errStream := manager.ExecuteStream(
+				context.Background(),
+				[]string{"codex"},
+				cliproxyexecutor.Request{Model: "gpt-5.4", Payload: []byte(`{}`)},
+				cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatOpenAIResponse,
+					Headers:      http.Header{"User-Agent": []string{orcaUA}},
+				},
+			)
+			<-doneReload
+			if errStream != nil {
+				t.Fatalf("ExecuteStream() error = %v", errStream)
+			}
+			var sawErr error
+			for chunk := range streamRes.Chunks {
+				if chunk.Err != nil {
+					sawErr = chunk.Err
+				}
+			}
+			if sawErr == nil {
+				t.Fatal("expected stream 401 error chunk")
+			}
+
+			updated, ok := manager.GetByID(auth.ID)
+			if !ok || updated == nil {
+				t.Fatalf("GetByID(%q) missing", auth.ID)
+			}
+			if updated.RejectedAccessToken != tc.wantRejectedAccess {
+				t.Fatalf("RejectedAccessToken = %q, want %q", updated.RejectedAccessToken, tc.wantRejectedAccess)
+			}
+			if updated.RejectedSIWCAccessToken != tc.wantRejectedSIWC {
+				t.Fatalf("RejectedSIWCAccessToken = %q, want %q", updated.RejectedSIWCAccessToken, tc.wantRejectedSIWC)
+			}
+		})
+	}
+
+	// Verify that when a request already has a snapshotted ExtraUserAgents list and
+	// initial false decision (e.g. original User-Agent was non-Codex), rewriting
+	// opts.Headers to a configured extra UA still keeps stream 401 token rejection
+	// aligned with the outer partition selected by the executor.
+	t.Run("rewritten header aligns stream 401 rejection with outer partition", func(t *testing.T) {
+		manager := NewManager(nil, nil, nil)
+		manager.SetConfig(&internalconfig.Config{
+			SDKConfig: internalconfig.SDKConfig{
+				Client: internalconfig.ClientConfig{
+					Codex: internalconfig.CodexClientConfig{
+						ExtraUserAgents: []string{"orca_desktop"},
+					},
+				},
+			},
+		})
+		var executorSawSIWC bool
+		manager.RegisterExecutor(&recordingSIWCExecutor{
+			id: "codex",
+			onStream: func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+				executorSawSIWC = IsCodexUseSIWCForRequest(ctx, auth, opts.Headers)
+				ch := make(chan cliproxyexecutor.StreamChunk, 2)
+				ch <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.created\"}\n\n")}
+				ch <- cliproxyexecutor.StreamChunk{Err: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}}
+				close(ch)
+				return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+			},
+		})
+
+		auth := &Auth{
+			ID:       "codex-rewritten-header-extra-ua",
+			Provider: "codex",
+			Status:   StatusActive,
+			Metadata: map[string]any{
+				"type":         "codex",
+				"access_token": "outer-rewritten-token",
+				"expired":      future,
+				"use_siwc":     true,
+				"siwc": map[string]any{
+					"access_token": "siwc-rewritten-token",
+					"expired":      future,
+				},
+			},
+		}
+		registerTestCodexModels(t, auth.ID)
+		if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
+			t.Fatalf("Register() error = %v", errReg)
+		}
+
+		baseCtx := WithCodexExtraUserAgents(context.Background(), []string{"orca_desktop"})
+		baseCtx = WithCodexClientRequest(baseCtx, false)
+		streamRes, errStream := manager.ExecuteStream(
+			baseCtx,
+			[]string{"codex"},
+			cliproxyexecutor.Request{Model: "gpt-5.4", Payload: []byte(`{}`)},
+			cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      http.Header{"User-Agent": []string{orcaUA}},
+			},
+		)
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for range streamRes.Chunks {
+		}
+		if executorSawSIWC {
+			t.Fatal("executor saw SIWC = true for rewritten configured extra UA, want false")
+		}
+		updated, ok := manager.GetByID(auth.ID)
+		if !ok || updated == nil {
+			t.Fatalf("GetByID(%q) missing", auth.ID)
+		}
+		if updated.RejectedAccessToken != "outer-rewritten-token" {
+			t.Fatalf("RejectedAccessToken = %q, want outer-rewritten-token", updated.RejectedAccessToken)
+		}
+		if updated.RejectedSIWCAccessToken != "" {
+			t.Fatalf("RejectedSIWCAccessToken = %q, want empty", updated.RejectedSIWCAccessToken)
+		}
+	})
 }

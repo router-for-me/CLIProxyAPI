@@ -247,7 +247,8 @@ func decodeHomeDispatchError(raw []byte) error {
 		result.HTTPStatus = http.StatusNotFound
 	case "model_cooldown":
 		result.HTTPStatus = http.StatusTooManyRequests
-		cooldownErr := &homeDispatchRetryAfterError{cause: result}
+		result.Message = detail.BlockingReasons.Describe(result.Message)
+		cooldownErr := &homeDispatchRetryAfterError{cause: result, CredentialBlockingSummary: detail.BlockingReasons}
 		if detail.RetryAfterMS > 0 {
 			cooldownErr.retryAfter = time.Duration(detail.RetryAfterMS) * time.Millisecond
 		}
@@ -265,7 +266,12 @@ func decodeHomeDispatchError(raw []byte) error {
 		result.HTTPStatus = http.StatusPaymentRequired
 	case "user_period_limit_exceeded":
 		result.HTTPStatus = http.StatusTooManyRequests
-	case "auth_not_found", "auth_unavailable", "refresh_temporarily_unavailable", "home_unavailable",
+	case "auth_not_found", "auth_unavailable":
+		result.HTTPStatus = http.StatusServiceUnavailable
+		if summary := detail.BlockingReasons.BlockingSummary(); summary != "" {
+			return &authUnavailableError{base: result, blockingSummary: summary}
+		}
+	case "refresh_temporarily_unavailable", "home_unavailable",
 		"concurrency_protocol_required", "concurrency_tracker_unavailable", "concurrency_node_unavailable":
 		result.HTTPStatus = http.StatusServiceUnavailable
 	}
@@ -303,6 +309,10 @@ func SafeResponseHeaders(err error) http.Header {
 	var poolCooldown *poolCooldownTerminalError
 	if errors.As(err, &poolCooldown) && poolCooldown != nil {
 		return poolCooldown.SafeResponseHeaders()
+	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return poolRetry.SafeResponseHeaders()
 	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {

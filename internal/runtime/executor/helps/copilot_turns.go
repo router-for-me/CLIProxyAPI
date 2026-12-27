@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -195,6 +196,8 @@ func isCopilotCallOutput(msg ojson.Result) bool {
 	switch msg.Get("type").String() {
 	case "function_call_output", "custom_tool_call_output":
 		return true
+	case util.ResponsesToolSearchOutputType:
+		return util.IsResponsesClientToolSearchItem(msg)
 	}
 	return false
 }
@@ -281,10 +284,9 @@ scan:
 // originating turn. A session can have several pending tool calls or branches;
 // its most recent request is not necessarily the parent of a continuation.
 type CopilotTurnLinks struct {
-	links     *cache.BoundedLRU[uuid.UUID, *copilotTurnLink]
-	replay    *cache.BoundedLRU[uuid.UUID, *copilotReplayEntry]
-	responses *cache.BoundedLRU[uuid.UUID, *copilotResponsesEntry]
-	messages  *cache.BoundedLRU[uuid.UUID, *copilotMessagesEntry]
+	journal *copilotReplayJournal
+	links   *cache.BoundedLRU[uuid.UUID, *copilotTurnLink]
+	replay  map[string]*cache.BoundedLRU[uuid.UUID, *copilotLocalReplay]
 }
 
 type copilotTurnLink struct {
@@ -293,12 +295,11 @@ type copilotTurnLink struct {
 }
 
 func NewCopilotTurnLinks() *CopilotTurnLinks {
-	return &CopilotTurnLinks{
-		responses: cache.NewBoundedLRU[uuid.UUID, *copilotResponsesEntry](512, nil),
-		messages:  cache.NewBoundedLRU[uuid.UUID, *copilotMessagesEntry](512, nil),
-		links:     cache.NewBoundedLRU[uuid.UUID, *copilotTurnLink](4096, nil),
-		replay:    cache.NewBoundedLRU[uuid.UUID, *copilotReplayEntry](512, nil),
+	replay := make(map[string]*cache.BoundedLRU[uuid.UUID, *copilotLocalReplay], 3)
+	for _, kind := range []string{chatReplay, responsesReplay, messagesReplay} {
+		replay[kind] = cache.NewBoundedLRU[uuid.UUID, *copilotLocalReplay](512, nil)
 	}
+	return &CopilotTurnLinks{links: cache.NewBoundedLRU[uuid.UUID, *copilotTurnLink](4096, nil), replay: replay}
 }
 
 type CopilotTurn struct {
@@ -349,59 +350,91 @@ func (c *CopilotTurnLinks) Resolve(authID string, input CopilotTurnInput, opts c
 // A known previous response can cover a cache miss, but cannot override a
 // conflicting or ambiguous call. Without that anchor every ID must resolve.
 func (c *CopilotTurnLinks) turnForCalls(scope, history uuid.UUID, ids []string, previous string) (CopilotTurn, bool) {
-	var parent CopilotTurn
+	turn, err := resolveCopilotParent(history, ids, previous, func(kind, id string, history uuid.UUID) (CopilotTurn, bool, error) {
+		link, ok := c.links.Get(copilotTurnLinkKey(scope, kind, id, history))
+		if !ok {
+			return CopilotTurn{}, false, nil
+		}
+		if link.ambiguous.Load() {
+			return CopilotTurn{}, false, errCopilotTurnAmbiguous
+		}
+		return link.turn, true, nil
+	})
+	return turn, err == nil && turn.interaction != uuid.Nil
+}
+
+func copilotTurnLinkKey(scope uuid.UUID, kind, id string, history uuid.UUID) uuid.UUID {
+	key := uuid.NewSHA1(scope, []byte(kind+id))
+	if history != uuid.Nil {
+		key = uuid.NewSHA1(key, history[:])
+	}
+	return key
+}
+
+// Publish and resolve a call under its branch first, then under the unqualified ID.
+func copilotLinkHistories(kind string, history uuid.UUID) []uuid.UUID {
+	if kind == "call:" && history != uuid.Nil {
+		return []uuid.UUID{history, uuid.Nil}
+	}
+	return []uuid.UUID{uuid.Nil}
+}
+
+func resolveCopilotParent[T comparable](history uuid.UUID, ids []string, previous string, lookup func(string, string, uuid.UUID) (T, bool, error)) (T, error) {
+	var parent, zero T
 	explicit := false
 	if previous != "" {
-		if link, ok := c.links.Get(uuid.NewSHA1(scope, []byte("response:"+previous))); ok {
-			if link.ambiguous.Load() {
-				return CopilotTurn{}, false
-			}
-			parent = link.turn
-			explicit = true
+		var err error
+		if parent, explicit, err = lookup("response:", previous, uuid.Nil); err != nil {
+			return zero, err
 		}
 	}
 	for _, id := range ids {
-		key := uuid.NewSHA1(scope, []byte("call:"+id))
-		var link *copilotTurnLink
-		if history != uuid.Nil {
-			link, _ = c.links.Get(uuid.NewSHA1(key, history[:]))
+		if id == "" {
+			return zero, nil
 		}
-		if link == nil {
-			link, _ = c.links.Get(key)
+		var link T
+		var found bool
+		var err error
+		for _, branch := range copilotLinkHistories("call:", history) {
+			link, found, err = lookup("call:", id, branch)
+			if err != nil {
+				return zero, err
+			}
+			if found {
+				break
+			}
 		}
-		if link == nil && explicit {
+		if !found && explicit {
 			continue
 		}
-		if link == nil || link.ambiguous.Load() || (parent.interaction != uuid.Nil && parent != link.turn) {
-			return CopilotTurn{}, false
+		if !found {
+			return zero, nil
 		}
-		parent = link.turn
+		if parent != zero && parent != link {
+			return zero, errCopilotTurnAmbiguous
+		}
+		parent = link
 	}
-	return parent, parent.interaction != uuid.Nil
+	return parent, nil
 }
 
 // Observe uses the same wire protocol as Resolve, before translating IDs back
 // to the caller. Only opaque, scoped identifiers are retained, never payloads.
 func (c *CopilotTurnLinks) Observe(turn CopilotTurn, format translator.Format, root ojson.Result) bool {
 	var observed bool
-	remember := func(key uuid.UUID) {
-		link := c.links.GetOrAdd(key, func() *copilotTurnLink { return &copilotTurnLink{turn: turn} })
-		if link.turn != turn {
-			link.ambiguous.Store(true)
-		}
-	}
-	bind := func(kind, id string) {
+	copilotOutputIDs(format, root, func(kind, id string) {
 		if id == "" {
 			return
 		}
 		observed = true
-		key := uuid.NewSHA1(turn.scope, []byte(kind+id))
-		if kind == "call:" && turn.history != uuid.Nil {
-			remember(uuid.NewSHA1(key, turn.history[:]))
+		for _, history := range copilotLinkHistories(kind, turn.history) {
+			key := copilotTurnLinkKey(turn.scope, kind, id, history)
+			link := c.links.GetOrAdd(key, func() *copilotTurnLink { return &copilotTurnLink{turn: turn} })
+			if link.turn != turn {
+				link.ambiguous.Store(true)
+			}
 		}
-		remember(key)
-	}
-	copilotOutputIDs(format, root, bind)
+	})
 	return observed
 }
 
@@ -426,7 +459,7 @@ func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(str
 				bind("call:", block.Get("id").String())
 			}
 		}
-	case translator.FormatOpenAIResponse:
+	case translator.FormatOpenAIResponse, translator.FormatCodex:
 		switch root.Get("type").String() {
 		case "response.output_item.added", "response.output_item.done":
 			bind("call:", root.Get("item.call_id").String())
@@ -442,6 +475,13 @@ func copilotOutputIDs(format translator.Format, root ojson.Result, bind func(str
 		for _, item := range root.Get("output").Array() {
 			bind("call:", item.Get("call_id").String())
 			bind("item:", item.Get("id").String())
+		}
+	case translator.FormatGemini:
+		for _, candidate := range root.Get("candidates").Array() {
+			for _, part := range candidate.Get("content.parts").Array() {
+				id, _ := copilotGeminiToolID(translatorcommon.GeminiPartFunctionCall(part))
+				bind("call:", id)
+			}
 		}
 	}
 }

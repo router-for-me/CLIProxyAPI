@@ -7,7 +7,7 @@
       "owned_by": "cognition",
       "display_name": "SWE-2.1",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65536,
       "supportedInputModalities": [
         "text",
         "image"
@@ -32,7 +32,7 @@
       "owned_by": "cognition",
       "display_name": "SWE-2",
       "context_length": 262000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -55,7 +55,7 @@
       "owned_by": "cognition",
       "display_name": "SWE-2 Flash",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text"
       ],
@@ -77,7 +77,32 @@
       "owned_by": "anthropic",
       "display_name": "Claude Fable 5.2",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
+      "id": "claude-opus-5-6",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "anthropic",
+      "display_name": "Claude Opus 5.6",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -102,7 +127,32 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 5.5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
+      "id": "gpt-6-3-astra",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "openai",
+      "display_name": "GPT-6.3 Astra",
+      "context_length": 1050000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -127,7 +177,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6.2 Astra",
       "context_length": 1050000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -152,7 +202,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6 Astra",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -177,7 +227,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6 Sol",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -203,7 +253,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6 Luna",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -229,7 +279,7 @@
       "owned_by": "google",
       "display_name": "Gemini 4 Carbon",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 1000000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -252,7 +302,7 @@
       "owned_by": "moonshot",
       "display_name": "Kimi K3.1 Pro",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text",
         "image"
@@ -274,9 +324,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "zhipu",
-      "display_name": "GLM-5.3",
+      "display_name": "GLM-5.3 1M",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text"
       ],
@@ -292,13 +342,38 @@
       }
     },
     {
+      "id": "claude-sonnet-5-6",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "anthropic",
+      "display_name": "Claude Sonnet 5.6",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
       "id": "claude-sonnet-5-5",
       "object": "model",
       "type": "devin",
       "owned_by": "anthropic",
       "display_name": "Claude Sonnet 5.5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -323,7 +398,7 @@
       "owned_by": "google",
       "display_name": "Gemini 3.8 Flash",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65535,
       "supportedInputModalities": [
         "text",
         "image"
@@ -346,7 +421,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 4.7",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -371,7 +446,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 4.8",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -396,7 +471,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -421,7 +496,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Fable 5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -446,7 +521,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Fable 5.1",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -471,7 +546,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Sonnet 5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -496,7 +571,7 @@
       "owned_by": "anthropic",
       "display_name": "Claude Haiku 5.5",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -521,7 +596,7 @@
       "owned_by": "google",
       "display_name": "Gemini 3.5 Flash",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65535,
       "supportedInputModalities": [
         "text",
         "image"
@@ -545,7 +620,7 @@
       "owned_by": "google",
       "display_name": "Gemini 3.6 Flash",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65535,
       "supportedInputModalities": [
         "text",
         "image"
@@ -569,7 +644,7 @@
       "owned_by": "google",
       "display_name": "Gemini 3.7 Flash",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65535,
       "supportedInputModalities": [
         "text",
         "image"
@@ -592,7 +667,7 @@
       "owned_by": "google",
       "display_name": "Gemini 4 Argon",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 1000000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -615,7 +690,7 @@
       "owned_by": "google",
       "display_name": "Gemini 4 Hydrogen",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 1000000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -639,7 +714,7 @@
       "owned_by": "google",
       "display_name": "Gemini 4 Neon",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 1000000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -657,13 +732,38 @@
       }
     },
     {
+      "id": "gemini-helium",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "google",
+      "display_name": "Gemini Helium",
+      "context_length": 1048576,
+      "max_completion_tokens": 1000000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    {
       "id": "gpt-5-6-sol",
       "object": "model",
       "type": "devin",
       "owned_by": "openai",
       "display_name": "GPT-5.6 Sol",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -689,7 +789,7 @@
       "owned_by": "openai",
       "display_name": "GPT-5.6 Terra",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -715,7 +815,7 @@
       "owned_by": "openai",
       "display_name": "GPT-5.6 Luna",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -741,7 +841,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6.2 Sol",
       "context_length": 1050000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -766,7 +866,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6.1 Sol",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -791,7 +891,7 @@
       "owned_by": "openai",
       "display_name": "GPT-6.1 Terra",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -816,7 +916,7 @@
       "owned_by": "zhipu",
       "display_name": "GLM-5.2",
       "context_length": 200000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text"
       ],
@@ -826,6 +926,7 @@
       "thinking": {
         "levels": [
           "none",
+          "high",
           "max"
         ]
       }
@@ -835,9 +936,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "zhipu",
-      "display_name": "GLM-5.2 High 1M",
+      "display_name": "GLM-5.2 1M",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text"
       ],
@@ -847,6 +948,7 @@
       "thinking": {
         "levels": [
           "none",
+          "high",
           "max"
         ]
       }
@@ -858,7 +960,7 @@
       "owned_by": "xai",
       "display_name": "Grok 4.6",
       "context_length": 500000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 100000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -882,7 +984,7 @@
       "owned_by": "xai",
       "display_name": "Grok 4.7",
       "context_length": 500000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 100000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -906,7 +1008,7 @@
       "owned_by": "devin",
       "display_name": "Muse Wonder",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text",
         "image"
@@ -926,13 +1028,37 @@
       }
     },
     {
+      "id": "ergo-1-0",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "devin",
+      "display_name": "Ergo 1.0",
+      "context_length": 1000000,
+      "max_completion_tokens": 131072,
+      "supportedInputModalities": [
+        "text"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
       "id": "nemotron-3-5-super",
       "object": "model",
       "type": "devin",
       "owned_by": "nvidia",
       "display_name": "Nemotron 3.5 Super",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65536,
       "supportedInputModalities": [
         "text",
         "image"
@@ -955,7 +1081,7 @@
       "owned_by": "nvidia",
       "display_name": "Nemotron 3.5 Lightning",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65536,
       "supportedInputModalities": [
         "text"
       ],
@@ -976,7 +1102,7 @@
       "owned_by": "moonshot",
       "display_name": "Kimi K3",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text",
         "image"
@@ -997,9 +1123,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "zhipu",
-      "display_name": "GLM-5.3 Flash",
+      "display_name": "GLM-5.3 Flash 1M",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1022,7 +1148,7 @@
       "owned_by": "deepseek",
       "display_name": "DeepSeek V4 Flash",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 384000,
       "supportedInputModalities": [
         "text"
       ],
@@ -1041,9 +1167,33 @@
       "object": "model",
       "type": "devin",
       "owned_by": "deepseek",
-      "display_name": "DeepSeek V4.1 Flash",
+      "display_name": "DeepSeek V4.1 Flash 1017",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 384000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    {
+      "id": "deepseek-v4-1-flash-1214",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "deepseek",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "context_length": 1048576,
+      "max_completion_tokens": 384000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1067,7 +1217,7 @@
       "owned_by": "cognition",
       "display_name": "SWE-1.7",
       "context_length": 262000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1077,7 +1227,8 @@
       ],
       "thinking": {
         "levels": [
-          "medium"
+          "medium",
+          "max"
         ]
       }
     },
@@ -1086,9 +1237,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "cognition",
-      "display_name": "SWE-2 Flash Medium Ultrafast Lightning",
+      "display_name": "SWE-2 Flash Lightning",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 131072,
       "supportedInputModalities": [
         "text"
       ],
@@ -1108,9 +1259,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "cognition",
-      "display_name": "SWE-2 Medium Ultrafast Lightning",
+      "display_name": "SWE-2 Lightning",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1133,14 +1284,20 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 4.6",
       "context_length": 200000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "thinking": {
+        "levels": [
+          "none",
+          "high"
+        ]
+      }
     },
     {
       "id": "claude-opus-4-6-1m",
@@ -1149,14 +1306,20 @@
       "owned_by": "anthropic",
       "display_name": "Claude Opus 4.6 1M",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "thinking": {
+        "levels": [
+          "none",
+          "high"
+        ]
+      }
     },
     {
       "id": "gpt-5-4",
@@ -1165,7 +1328,7 @@
       "owned_by": "openai",
       "display_name": "GPT-5.4",
       "context_length": 272000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1190,7 +1353,7 @@
       "owned_by": "openai",
       "display_name": "GPT-5.5",
       "context_length": 272000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1215,7 +1378,7 @@
       "owned_by": "openai",
       "display_name": "GPT-5.4 Mini",
       "context_length": 400000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1239,14 +1402,20 @@
       "owned_by": "anthropic",
       "display_name": "Claude Sonnet 4.6",
       "context_length": 200000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "thinking": {
+        "levels": [
+          "none",
+          "high"
+        ]
+      }
     },
     {
       "id": "claude-sonnet-4-6-1m",
@@ -1255,14 +1424,20 @@
       "owned_by": "anthropic",
       "display_name": "Claude Sonnet 4.6 1M",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
         "text",
         "image"
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "thinking": {
+        "levels": [
+          "none",
+          "high"
+        ]
+      }
     },
     {
       "id": "kimi-k2-6",
@@ -1271,7 +1446,7 @@
       "owned_by": "moonshot",
       "display_name": "Kimi K2.6",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 8192,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1287,7 +1462,7 @@
       "owned_by": "moonshot",
       "display_name": "Kimi K2.7",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 16000,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1303,7 +1478,7 @@
       "owned_by": "nvidia",
       "display_name": "Nemotron 3 Ultra",
       "context_length": 1000000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 32768,
       "supportedInputModalities": [
         "text"
       ],
@@ -1325,10 +1500,9 @@
       "owned_by": "cognition",
       "display_name": "SWE-1.6",
       "context_length": 200000,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 128000,
       "supportedInputModalities": [
-        "text",
-        "image"
+        "text"
       ],
       "supportedOutputModalities": [
         "text"
@@ -1341,7 +1515,7 @@
       "owned_by": "deepseek",
       "display_name": "DeepSeek V4 Pro",
       "context_length": 1048576,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 384000,
       "supportedInputModalities": [
         "text"
       ],
@@ -1360,9 +1534,9 @@
       "object": "model",
       "type": "devin",
       "owned_by": "cognition",
-      "display_name": "SWE-2.1 Ultrafast Lightning",
+      "display_name": "SWE-2.1 Lightning",
       "context_length": 262144,
-      "max_completion_tokens": 64000,
+      "max_completion_tokens": 65536,
       "supportedInputModalities": [
         "text",
         "image"
@@ -1379,6 +1553,22 @@
           "max"
         ]
       }
+    },
+    {
+      "id": "swe-2-1-priority",
+      "object": "model",
+      "type": "devin",
+      "owned_by": "cognition",
+      "display_name": "SWE-2.1 Priority",
+      "context_length": 262144,
+      "max_completion_tokens": 65536,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
     }
   ]
 }

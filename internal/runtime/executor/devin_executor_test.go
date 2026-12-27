@@ -4926,6 +4926,143 @@ func TestStreamDevinFrames_MidStreamTrailerError_EmitsTranslatedFailedEventBefor
 	if !strings.Contains(allPayload, "permission_denied") {
 		t.Fatalf("expected error message in stream payloads, got:\n%s", allPayload)
 	}
+	if !strings.Contains(allPayload, `"code":"403"`) {
+		t.Fatalf("expected non-content-policy MCP 403 trailer to keep code 403, got:\n%s", allPayload)
+	}
+}
+
+func TestStreamDevinFrames_MidStreamContentPolicyTrailerError_EmitsUnauthorizedClient(t *testing.T) {
+	const policyTrailer = `{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."}}`
+
+	cases := []struct {
+		name           string
+		format         sdktranslator.Format
+		origReq        []byte
+		wantSubstrings []string
+	}{
+		{
+			name:    "openai_responses",
+			format:  sdktranslator.FormatOpenAIResponse,
+			origReq: []byte(`{"model":"devin/kimi-k3","stream":true}`),
+			wantSubstrings: []string{
+				"response.failed",
+				`"code":"unauthorized_client"`,
+				`"type":"permission_error"`,
+			},
+		},
+		{
+			name:    "openai_chat_completions",
+			format:  sdktranslator.FormatOpenAI,
+			origReq: []byte(`{"model":"devin/kimi-k3","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+			wantSubstrings: []string{
+				`"code":"unauthorized_client"`,
+				`"type":"permission_error"`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			var f1 []byte
+			f1 = protowire.AppendTag(f1, 3, protowire.BytesType)
+			f1 = protowire.AppendString(f1, "partial answer")
+			buf.Write(helps.WrapConnectEnvelope(f1))
+			buf.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(policyTrailer)))
+
+			e := &DevinExecutor{}
+			out := make(chan cliproxyexecutor.StreamChunk, 20)
+			opts := cliproxyexecutor.Options{
+				SourceFormat:    tc.format,
+				OriginalRequest: tc.origReq,
+			}
+
+			go func() {
+				defer close(out)
+				e.streamDevinFrames(
+					context.Background(),
+					&buf,
+					cliproxyexecutor.Request{Model: "devin/kimi-k3", Payload: opts.OriginalRequest},
+					opts,
+					"kimi-k3",
+					tc.format,
+					nil,
+					out,
+				)
+			}()
+
+			var payloads [][]byte
+			var sawStatus403 bool
+			for chunk := range out {
+				if chunk.Err != nil {
+					type statusCoder interface{ StatusCode() int }
+					if se, ok := chunk.Err.(statusCoder); ok && se.StatusCode() == http.StatusForbidden {
+						sawStatus403 = true
+					}
+					continue
+				}
+				payloads = append(payloads, chunk.Payload)
+			}
+			if !sawStatus403 {
+				t.Fatalf("expected stream error chunk with HTTP 403")
+			}
+			allPayload := string(bytes.Join(payloads, []byte("\n")))
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(allPayload, want) {
+					t.Fatalf("stream payload missing %q; got:\n%s", want, allPayload)
+				}
+			}
+			if strings.Contains(allPayload, `"code":"403"`) || strings.Contains(allPayload, `"code":"insufficient_quota"`) {
+				t.Fatalf("stream payload must not report 403 or insufficient_quota code; got:\n%s", allPayload)
+			}
+		})
+	}
+}
+
+func TestNewDevinStatusErrorForAuth_DirectHTTP403ContentPolicyNormalized(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "connect_json_content_policy_403",
+			status:  http.StatusForbidden,
+			body:    `{"code":"permission_denied","message":"Your request was blocked by our content policy. Please remove sensitive or unsafe content."}`,
+			wantMsg: "devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content.",
+		},
+		{
+			name:    "wrapped_json_content_policy_403",
+			status:  http.StatusForbidden,
+			body:    `{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy."}}`,
+			wantMsg: "devin upstream error (permission_denied): Your request was blocked by our content policy.",
+		},
+		{
+			name:    "connect_json_other_permission_denied_preserved",
+			status:  http.StatusForbidden,
+			body:    `{"code":"permission_denied","message":"model access is not allowed for this account"}`,
+			wantMsg: `{"code":"permission_denied","message":"model access is not allowed for this account"}`,
+		},
+		{
+			name:    "non_403_preserved",
+			status:  http.StatusBadRequest,
+			body:    `{"code":"permission_denied","message":"Your request was blocked by our content policy."}`,
+			wantMsg: `{"code":"permission_denied","message":"Your request was blocked by our content policy."}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newDevinStatusErrorForAuth(tc.status, nil, []byte(tc.body), nil)
+			if got.code != tc.status {
+				t.Fatalf("status = %d, want %d", got.code, tc.status)
+			}
+			if got.msg != tc.wantMsg {
+				t.Fatalf("msg = %q, want %q", got.msg, tc.wantMsg)
+			}
+		})
+	}
 }
 
 func TestDevinApplyPatchExecutorReuse(t *testing.T) {
@@ -5120,4 +5257,49 @@ func TestRegressionIssue6505_DevinClaudeStreamingNoFullInputEstimate(t *testing.
 	t.Run("partially cached prompt (input_tokens positive)", func(t *testing.T) {
 		runTest(t, 10, 0)
 	})
+}
+
+func TestDevinExecutor_ResponsesInputSystemAndDeveloperReachSystemPrompt(t *testing.T) {
+	for _, role := range []string{"system", "developer"} {
+		t.Run(role, func(t *testing.T) {
+			responsesPayload := []byte(`{
+				"model": "devin/swe-2",
+				"stream": false,
+				"input": [
+					{"role": "` + role + `", "content": "MARKER-123: you are a terse assistant."},
+					{"role": "user", "content": "Reply with exactly: OK"}
+				]
+			}`)
+
+			interactionsJSON := sdktranslator.TranslateRequest(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, "devin/swe-2", responsesPayload, false)
+			systemPrompt, prompts, tools, temp, maxTokens, sessionID, cascadeID, _, _ := parseInteractionsPayload(interactionsJSON, responsesPayload)
+
+			wantSys := "MARKER-123: you are a terse assistant."
+			if systemPrompt != wantSys {
+				t.Fatalf("systemPrompt = %q, want %q (interactions: %s)", systemPrompt, wantSys, string(interactionsJSON))
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("len(prompts) = %d, want 1 (%+v)", len(prompts), prompts)
+			}
+			if prompts[0].Source != 1 || prompts[0].Content != "Reply with exactly: OK" {
+				t.Fatalf("prompts[0] = %+v, want user prompt 'Reply with exactly: OK'", prompts[0])
+			}
+
+			logBody := helps.BuildDevinUpstreamLogBody(
+				interactionsJSON,
+				false,
+				"swe-2",
+				systemPrompt,
+				prompts,
+				tools,
+				temp,
+				maxTokens,
+				sessionID,
+				cascadeID,
+			)
+			if !strings.Contains(string(logBody), `"system_prompt": "MARKER-123: you are a terse assistant."`) {
+				t.Fatalf("expected system_prompt in Devin upstream log body: %s", string(logBody))
+			}
+		})
+	}
 }

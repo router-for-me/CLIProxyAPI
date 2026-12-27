@@ -144,6 +144,46 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 	return writeErr
 }
 
+// AppendWriterTo streams w into the current ordered part without buffering the full payload.
+func (s *FileBodySource) AppendWriterTo(w io.WriterTo) (int64, error) {
+	if s == nil {
+		return 0, fmt.Errorf("file body source is nil")
+	}
+	if w == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cleaned {
+		return 0, fmt.Errorf("file body source has been cleaned")
+	}
+	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
+		return 0, errMkdir
+	}
+
+	var file *os.File
+	var errOpen error
+	if len(s.paths) == 0 {
+		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
+		if errOpen == nil {
+			s.paths = append(s.paths, file.Name())
+		}
+	} else {
+		file, errOpen = os.OpenFile(s.paths[len(s.paths)-1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	}
+	if errOpen != nil {
+		return 0, errOpen
+	}
+
+	written, writeErr := w.WriteTo(file)
+	if errClose := file.Close(); errClose != nil {
+		if writeErr == nil {
+			writeErr = errClose
+		}
+	}
+	return written, writeErr
+}
+
 // HasPayload reports whether any detail parts were recorded.
 func (s *FileBodySource) HasPayload() bool {
 	if s == nil {
@@ -171,8 +211,11 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 	if s == nil || w == nil {
 		return 0, nil
 	}
+	return writeFileBodyPathsTo(w, s.Paths())
+}
+
+func writeFileBodyPathsTo(w io.Writer, paths []string) (int64, error) {
 	var totalWritten int64
-	paths := s.Paths()
 	wrote := false
 	for _, path := range paths {
 		file, errOpen := os.Open(path)
@@ -210,8 +253,41 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 
 // Bytes merges all ordered parts into memory.
 func (s *FileBodySource) Bytes() ([]byte, error) {
-	var buf bytes.Buffer
-	if _, errWrite := s.WriteTo(&buf); errWrite != nil {
+	if s == nil {
+		return nil, nil
+	}
+	paths := s.Paths()
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	var totalSize int64
+	existingParts := 0
+	for _, path := range paths {
+		info, errStat := os.Stat(path)
+		if errStat != nil {
+			continue
+		}
+		if info.Size() > 0 {
+			totalSize += info.Size()
+		}
+		existingParts++
+	}
+	if existingParts > 1 {
+		totalSize += int64(existingParts - 1)
+	}
+	var buf *bytes.Buffer
+	if totalSize > 0 {
+		// Reserve bytes.MinRead extra capacity so bytes.Buffer.ReadFrom hits EOF
+		// without triggering a 2x reallocation after reading the final byte.
+		maxInt := int64(int(^uint(0) >> 1))
+		if totalSize <= maxInt-bytes.MinRead {
+			buf = bytes.NewBuffer(make([]byte, 0, int(totalSize)+bytes.MinRead))
+		}
+	}
+	if buf == nil {
+		buf = &bytes.Buffer{}
+	}
+	if _, errWrite := writeFileBodyPathsTo(buf, paths); errWrite != nil {
 		return nil, errWrite
 	}
 	return buf.Bytes(), nil

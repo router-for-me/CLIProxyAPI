@@ -830,14 +830,22 @@ func TestAICodeEndpointRoutingAndFallbackToCCPA(t *testing.T) {
 			t.Fatalf("session_id alias leaked into v1alpha payload: %s", string(seenBodies[0]))
 		}
 
-		// Direct envelope check without authID preserves the literal incoming session_id.
+		// Direct envelope check without authID hashes non-int64 incoming session_id
+		// instead of overwriting it with content-derived session ID, and preserves canonical int64.
 		doc := ojson.NewDocString(`{"session_id":"literal-top-sess-42","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
 		geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}, "proj-1", nil)
-		if got := doc.Get("request.sessionId").String(); got != "literal-top-sess-42" {
-			t.Fatalf("request.sessionId = %q, want literal-top-sess-42 (doc=%s)", got, doc.String())
+		wantHashed := helps.HashAntigravitySessionID([]byte("literal-top-sess-42"))
+		if got := doc.Get("request.sessionId").String(); got != wantHashed {
+			t.Fatalf("request.sessionId = %q, want %q (doc=%s)", got, wantHashed, doc.String())
 		}
 		if doc.Get("session_id").Exists() || doc.Get("request.session_id").Exists() {
 			t.Fatalf("session_id alias was not removed: %s", doc.String())
+		}
+
+		canonicalDoc := ojson.NewDocString(`{"session_id":"-420001","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+		geminiToAntigravityDocForAuth(canonicalDoc, cliproxyauth.AntigravityModelSelection{ID: "gemini-2.5-flash"}, "proj-1", nil)
+		if got := canonicalDoc.Get("request.sessionId").String(); got != "-420001" {
+			t.Fatalf("canonical request.sessionId = %q, want -420001 (doc=%s)", got, canonicalDoc.String())
 		}
 	})
 
@@ -5496,8 +5504,8 @@ func TestAntigravityHomeDispatchedAICodeTokenHandoffCachingAndScopeDenialE2E(t *
 			"cpa_signature_cache_grant_binding": "",
 		},
 	}
-	auth.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(auth)
-	wantGrantA := antigravitySignatureGrantIdentity(auth)
+	auth.Metadata["cpa_signature_cache_grant_binding"] = auth.AntigravitySignatureGrant("").Binding
+	wantGrantA := auth.AntigravitySignatureGrant("").Identity
 	wantHashA := cliproxyauth.AccessTokenSHA256(auth)
 	if wantGrantA != "home-grant-scope-cred-a" || wantHashA == "" {
 		t.Fatalf("unexpected fixture identity: grant=%q hash=%q", wantGrantA, wantHashA)
@@ -6025,8 +6033,8 @@ func TestAntigravityHomeAICodeTokenVerifiedBindingE2E(t *testing.T) {
 			"cpa_signature_cache_grant_binding": "",
 		},
 	}
-	authStamped.Metadata["cpa_signature_cache_grant_binding"] = antigravitySignatureGrantBinding(authStamped)
-	wantGrant := antigravitySignatureGrantIdentity(authStamped)
+	authStamped.Metadata["cpa_signature_cache_grant_binding"] = authStamped.AntigravitySignatureGrant("").Binding
+	wantGrant := authStamped.AntigravitySignatureGrant("").Identity
 	if wantGrant != "grant-scope-stamped-1" {
 		t.Fatalf("unexpected fixture grant identity = %q", wantGrant)
 	}
@@ -6214,7 +6222,7 @@ func TestAntigravityHomePreRequestRefreshGrantVerification(t *testing.T) {
 		}
 		if grantScope != "" {
 			a.Metadata[antigravitySignatureGrantScopeMetadataKey] = grantScope
-			a.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(a)
+			a.Metadata[antigravitySignatureGrantBindingMetadataKey] = a.AntigravitySignatureGrant("").Binding
 		}
 		return a
 	}
@@ -6228,7 +6236,7 @@ func TestAntigravityHomePreRequestRefreshGrantVerification(t *testing.T) {
 		if grantScope != "" {
 			tmp := &cliproxyauth.Auth{Metadata: map[string]any{"access_token": accessToken}}
 			_ = metaDoc.Set(antigravitySignatureGrantScopeMetadataKey, grantScope)
-			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, antigravitySignatureGrantBinding(tmp))
+			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, tmp.AntigravitySignatureGrant("").Binding)
 		}
 		envDoc := ojson.NewDocString("{}")
 		_ = envDoc.Set("auth.id", "home-prereq-ag")
@@ -6667,7 +6675,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		if grantScope != "" {
 			tmp := &cliproxyauth.Auth{Metadata: map[string]any{"access_token": accessToken}}
 			_ = metaDoc.Set(antigravitySignatureGrantScopeMetadataKey, grantScope)
-			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, antigravitySignatureGrantBinding(tmp))
+			_ = metaDoc.Set(antigravitySignatureGrantBindingMetadataKey, tmp.AntigravitySignatureGrant("").Binding)
 		}
 		envDoc := ojson.NewDocString("{}")
 		_ = envDoc.Set("auth.id", "ag-concurrent-replace-home")
@@ -6712,7 +6720,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		},
 	}
 	authA.Metadata[antigravitySignatureGrantScopeMetadataKey] = "grant-G1"
-	authA.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(authA)
+	authA.Metadata[antigravitySignatureGrantBindingMetadataKey] = authA.AntigravitySignatureGrant("").Binding
 
 	registeredA, errReg := manager.Register(context.Background(), authA)
 	if errReg != nil || registeredA == nil {
@@ -6749,7 +6757,7 @@ func TestAntigravityHomeRefreshRejectsConcurrentlyReplacedManagerSnapshot(t *tes
 		"expired":      futureAt,
 	}
 	authB.Metadata[antigravitySignatureGrantScopeMetadataKey] = "grant-G2"
-	authB.Metadata[antigravitySignatureGrantBindingMetadataKey] = antigravitySignatureGrantBinding(authB)
+	authB.Metadata[antigravitySignatureGrantBindingMetadataKey] = authB.AntigravitySignatureGrant("").Binding
 
 	savedB, errUpdate := manager.Update(context.Background(), authB)
 	if errUpdate != nil || savedB == nil {
@@ -7523,8 +7531,8 @@ func TestAICodeV1InternalOnlyThinkingLevelRouting(t *testing.T) {
 				name:     "numeric_5_xhigh",
 				srcFmt:   sdktranslator.FormatAntigravity,
 				payload:  `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":5}}}}`,
-				wantType: ojson.Number,
-				wantRaw:  "5",
+				wantType: ojson.String,
+				wantRaw:  `"XHIGH"`,
 			},
 			{
 				name:     "numeric_string_6_max",
@@ -7537,8 +7545,8 @@ func TestAICodeV1InternalOnlyThinkingLevelRouting(t *testing.T) {
 				name:     "numeric_7_xhigh",
 				srcFmt:   sdktranslator.FormatAntigravity,
 				payload:  `{"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":7}}}}`,
-				wantType: ojson.Number,
-				wantRaw:  "7",
+				wantType: ojson.String,
+				wantRaw:  `"XHIGH"`,
 			},
 		}
 
@@ -8176,4 +8184,172 @@ func TestUpdateAntigravityCreditsBalanceViaAICode_AuthScopeLocationCacheUpdates(
 			t.Fatalf("runIfCurrentTask called %d times on pre-cooled scope, want 0", runCalls.Load())
 		}
 	})
+}
+
+func TestAntigravityAICodeIgnoresInboundUserProjectHeader(t *testing.T) {
+	cases := []struct {
+		name            string
+		attributes      map[string]string
+		metadata        map[string]any
+		expectedURL     string
+		wantHeader      string
+		wantParent      string
+		wantParentExist bool
+	}{
+		{
+			name:        "consumer_project_id_beats_inbound_header",
+			metadata:    map[string]any{"project_id": "acct-b-project"},
+			expectedURL: "https://aicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:  "acct-b-project",
+		},
+		{
+			name:        "consumer_legacy_quotaProject_beats_inbound_header",
+			metadata:    map[string]any{"quotaProject": "projects/acct-b-alias"},
+			expectedURL: "https://aicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:  "acct-b-alias",
+		},
+		{
+			name: "enterprise_businessaicode_project_id_beats_inbound_header",
+			attributes: map[string]string{
+				"base_url":  "https://businessaicode.googleapis.com",
+				"auth_mode": "business_licensed_enterprise",
+			},
+			metadata:        map[string]any{"project_id": "acct-b-biz"},
+			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:      "acct-b-biz",
+			wantParent:      "projects/acct-b-biz",
+			wantParentExist: true,
+		},
+		{
+			name: "paygo_businessaicode_parent_beats_inbound_header",
+			attributes: map[string]string{
+				"base_url":  "https://businessaicode.googleapis.com",
+				"auth_mode": "business_agent_platform_paygo",
+			},
+			metadata:        map[string]any{"project_id": "acct-b-paygo"},
+			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:      "",
+			wantParent:      "projects/acct-b-paygo",
+			wantParentExist: true,
+		},
+		{
+			name:        "consumer_projectless_credential_ignores_inbound_header",
+			metadata:    map[string]any{},
+			expectedURL: "https://aicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:  "",
+		},
+		{
+			name: "businessaicode_projectless_credential_ignores_inbound_header",
+			attributes: map[string]string{
+				"base_url":  "https://businessaicode.googleapis.com",
+				"auth_mode": "business_licensed_enterprise",
+			},
+			metadata:        map[string]any{},
+			expectedURL:     "https://businessaicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:      "",
+			wantParentExist: false,
+		},
+		{
+			name:        "admin_attribute_quota_project_takes_precedence",
+			attributes:  map[string]string{"quota_project": "admin-proj"},
+			metadata:    map[string]any{"project_id": "acct-b-project"},
+			expectedURL: "https://aicode.googleapis.com/v1alpha:generateContent",
+			wantHeader:  "admin-proj",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAntigravityAICodeCaches()
+			t.Cleanup(resetAntigravityAICodeCaches)
+			t.Setenv("USE_AICODE", "")
+			t.Setenv("AICODE_ENDPOINT_URL", "")
+
+			var (
+				mu             sync.Mutex
+				seenUserProj   string
+				seenReqBody    []byte
+				seenTargetCall bool
+			)
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(req.Body)
+				switch req.URL.String() {
+				case "https://oauth2.googleapis.com/token":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"access_token":"downscoped-aicode-tok","expires_in":3600,"scope":"https://www.googleapis.com/auth/aicode"}`)),
+					}, nil
+				case tc.expectedURL:
+					mu.Lock()
+					seenTargetCall = true
+					seenUserProj = req.Header.Get("X-Goog-User-Project")
+					seenReqBody = append([]byte(nil), body...)
+					mu.Unlock()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+					}, nil
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL.String())
+					return nil, nil
+				}
+			})
+
+			meta := map[string]any{
+				"access_token":  "broad-access-tok",
+				"refresh_token": "rt-" + tc.name,
+				"paid_tier":     "g1-pro-tier",
+				"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			}
+			for k, v := range tc.metadata {
+				meta[k] = v
+			}
+			auth := &cliproxyauth.Auth{
+				ID:                "auth-" + tc.name,
+				Provider:          "antigravity",
+				RegistrationEpoch: 1,
+				Attributes:        tc.attributes,
+				Metadata:          meta,
+			}
+
+			exec := NewAntigravityExecutor(&config.Config{
+				Antigravity: config.AntigravityConfig{
+					AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha,
+				},
+			})
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
+			inboundHeaders := http.Header{}
+			inboundHeaders.Set("X-Goog-User-Project", "acct-a-project")
+
+			_, errExec := exec.Execute(ctx, auth, cliproxyexecutor.Request{
+				Model:   "gemini-2.5-flash",
+				Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatGemini,
+				ResponseFormat: sdktranslator.FormatGemini,
+				Headers:        inboundHeaders,
+			})
+			if errExec != nil {
+				t.Fatalf("Execute() error = %v", errExec)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !seenTargetCall {
+				t.Fatalf("expected outbound call to %s", tc.expectedURL)
+			}
+			if seenUserProj != tc.wantHeader {
+				t.Fatalf("X-Goog-User-Project = %q, want %q", seenUserProj, tc.wantHeader)
+			}
+			parentVal := ojson.GetBytesNoCopy(seenReqBody, "parent")
+			if parentVal.Exists() != tc.wantParentExist {
+				t.Fatalf("parent exists = %v (%q), want %v (body=%s)", parentVal.Exists(), parentVal.String(), tc.wantParentExist, string(seenReqBody))
+			}
+			if tc.wantParentExist && parentVal.String() != tc.wantParent {
+				t.Fatalf("parent = %q, want %q", parentVal.String(), tc.wantParent)
+			}
+		})
+	}
 }

@@ -120,6 +120,36 @@ func refreshGrantKey(clientID, token string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(clientID+"\x00"+token)))
 }
 
+// LegacyOuterGrantClaim returns only metadata fences tied to this exact grant.
+func LegacyOuterGrantClaim(metadata map[string]any) string {
+	token, _ := metadata["refresh_token"].(string)
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	outcomes, _ := metadata["codex_refresh_outcomes"].(map[string]any)
+	outer, _ := outcomes["outer"].(map[string]any)
+	key, _ := outer["grant_sha256"].(string)
+	stage, _ := outer["stage"].(string)
+	if stage != "" && key == refreshGrantKey(ClientID, token) {
+		return key
+	}
+	return ""
+}
+
+// PreserveLegacyClaim reserves an ambiguous historic grant while preserving any completed receipt.
+func (o *CodexAuth) PreserveLegacyClaim(ctx context.Context, metadata map[string]any) error {
+	key := LegacyOuterGrantClaim(metadata)
+	if key == "" {
+		return nil
+	}
+	_, err := o.journal(ctx).RefreshClaim(ctx, key)
+	if err != nil {
+		return &RefreshOutcomeUnknownError{Stage: "legacy-claim", Cause: err}
+	}
+	return nil
+}
+
 func (o *CodexAuth) journal(ctx context.Context) RefreshJournal {
 	if journal, ok := ctx.Value(refreshJournalContextKey{}).(RefreshJournal); ok && journal != nil {
 		return journal
@@ -391,8 +421,11 @@ func cloneIsolatedRefreshTransport(base http.RoundTripper, activeConn *atomic.Po
 		return nil, false
 	}
 	cloned := baseTransport.Clone()
-	// Refresh requests must not reuse stale idle connections from the shared pool.
-	cloned.DisableKeepAlives = true
+	// Refresh requests must not reuse stale idle connections from the shared pool
+	// or retain idle sockets after completion, while keeping DisableKeepAlives false
+	// so HTTP/1.1 requests omit "Connection: close".
+	cloned.MaxIdleConnsPerHost = -1
+	cloned.DisableKeepAlives = false
 
 	// Preserve custom TLS dialers and HTTP/2-only configs verbatim: wrapping a custom
 	// *tls.Conn breaks net/http's ALPN type assertion and counts plaintext rather than
@@ -467,6 +500,20 @@ func isTypedPreConnectRefreshError(err error) bool {
 	return errors.As(err, &opErr) && opErr != nil && opErr.Op == "dial"
 }
 
+type refreshCloseIdleBody struct {
+	io.ReadCloser
+	once      sync.Once
+	closeIdle func()
+}
+
+func (b *refreshCloseIdleBody) Close() error {
+	errClose := b.ReadCloser.Close()
+	if b.closeIdle != nil {
+		b.once.Do(b.closeIdle)
+	}
+	return errClose
+}
+
 // doRefreshRequest forbids 307/308 redirects from silently replaying a POST body
 // and classifies errors that occurred strictly before any request bytes left the
 // process.
@@ -509,10 +556,17 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 	if o != nil && o.httpClient != nil {
 		client = *o.httpClient
 	}
-	if isolated, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
+	var isolated *http.Transport
+	if cloned, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
+		isolated = cloned
 		client.Transport = isolated
-		defer isolated.CloseIdleConnections()
 	}
+	closeIsolated := true
+	defer func() {
+		if closeIsolated && isolated != nil {
+			isolated.CloseIdleConnections()
+		}
+	}()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, errDo := client.Do(req)
 	if errDo != nil {
@@ -525,6 +579,13 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 			}
 		}
 		return nil, &RefreshOutcomeUnknownError{Stage: "transport", Cause: errDo}
+	}
+	if isolated != nil && resp != nil && resp.Body != nil {
+		closeIsolated = false
+		resp.Body = &refreshCloseIdleBody{
+			ReadCloser: resp.Body,
+			closeIdle:  isolated.CloseIdleConnections,
+		}
 	}
 	return resp, nil
 }

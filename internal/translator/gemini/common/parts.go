@@ -6,7 +6,10 @@ import "github.com/MoeForge/moego/ojson"
 // detached signatures belonging to a neighboring supported part.
 func HasUnsupportedPartPayload(part ojson.Result, supportedFields ...string) bool {
 	unsupported := false
-	part.ForEach(func(key, _ ojson.Result) bool {
+	part.ForEach(func(key, val ojson.Result) bool {
+		if val.Type == ojson.Null {
+			return true
+		}
 		name := key.String()
 		switch name {
 		case "text", "functionCall", "function_call", "functionResponse", "function_response",

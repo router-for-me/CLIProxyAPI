@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -141,7 +142,7 @@ func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojs
 				changed = true
 			}
 		}
-		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
+		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
 			if item.Get(unsupportedField).Exists() {
 				if errDel := doc.Delete(itemPath + "." + unsupportedField); errDel == nil {
 					changed = true
@@ -171,6 +172,52 @@ func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojs
 		}
 	}
 	return changed, false
+}
+
+// SanitizeGeminiInteractionsToolSchemasDoc strips unresolvable local fragment
+// $ref pointers (and emptied combinator branches / empty $defs containers) from
+// Interactions tool parameter schemas in place while leaving valid schemas
+// (including valid local $ref/$defs) byte-for-byte untouched.
+func SanitizeGeminiInteractionsToolSchemasDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	tools := doc.Get("tools")
+	if !tools.IsArray() {
+		return false
+	}
+	changed := false
+	for idx, tool := range tools.Array() {
+		if !tool.IsObject() {
+			continue
+		}
+		for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+			if params := tool.Get(field); params.Exists() && params.IsObject() {
+				if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s", idx, field)) {
+					changed = true
+				}
+			}
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			decls := tool.Get(declKey)
+			if !decls.IsArray() {
+				continue
+			}
+			for j, decl := range decls.Array() {
+				if !decl.IsObject() {
+					continue
+				}
+				for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+					if params := decl.Get(field); params.Exists() && params.IsObject() {
+						if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s.%d.%s", idx, declKey, j, field)) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
 }
 
 // TranslateGeminiInteractionsRequestBody translates a request payload to FormatInteractions.
@@ -219,20 +266,32 @@ func geminiInteractionsSameByteSlice(a, b []byte) bool {
 
 // ApplyGeminiInteractionsThinking applies thinking/reasoning configuration to the interactions payload.
 func ApplyGeminiInteractionsThinking(body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
+	return ApplyGeminiInteractionsThinkingContext(context.Background(), body, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingContext applies thinking/reasoning configuration
+// while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingContext(ctx context.Context, body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinking(body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingContext(ctx, body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsThinkingDoc applies thinking/reasoning configuration to doc in place.
 func ApplyGeminiInteractionsThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
+	return ApplyGeminiInteractionsThinkingDocContext(context.Background(), doc, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingDocContext applies thinking/reasoning configuration
+// onto doc in place while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingDocContext(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinkingDoc(doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingDocContext(ctx, doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsRevisionHeader sets the default Api-Revision header on outgoing HTTP requests.

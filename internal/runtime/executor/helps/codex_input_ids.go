@@ -3,7 +3,6 @@ package helps
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -50,13 +49,20 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 	if !input.IsArray() {
 		return false
 	}
+	return SanitizeCodexInputItemIDsDocWithItems(doc, input.Array())
+}
 
-	items := input.Array()
+// SanitizeCodexInputItemIDsDocWithItems performs SanitizeCodexInputItemIDsDoc using
+// a caller-supplied parsed input item slice so callers that already inspected or edited
+// nested input items do not re-materialize the entire input array.
+func SanitizeCodexInputItemIDsDocWithItems(doc *ojson.Doc, items []ojson.Result) bool {
+	if doc == nil || doc.Len() == 0 || len(items) == 0 {
+		return false
+	}
+
 	idStates := make(map[string]uint8, len(items))
-	hasDropped := false
 	for _, item := range items {
 		if shouldDropCodexEncryptedReasoningItem(item) {
-			hasDropped = true
 			continue
 		}
 		itemID := item.Get("id")
@@ -81,14 +87,11 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 
 	var mapped map[string]string
 	var collisionMapped map[string]string
-	var dropped map[int]bool
-	if hasDropped {
-		dropped = make(map[int]bool)
-	}
+	var droppedIndices []int
 	changed := false
 	for idx, item := range items {
 		if shouldDropCodexEncryptedReasoningItem(item) {
-			dropped[idx] = true
+			droppedIndices = append(droppedIndices, idx)
 			changed = true
 			continue
 		}
@@ -145,7 +148,7 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 			}
 
 			if id != originalID {
-				if errSet := doc.Set(fmt.Sprintf("input.%d.id", idx), id); errSet == nil {
+				if errSet := doc.Set("input."+strconv.Itoa(idx)+".id", id); errSet == nil {
 					changed = true
 				}
 			}
@@ -154,15 +157,12 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 	if !changed {
 		return false
 	}
-	if hasDropped {
-		updatedItems := doc.Get("input").Array()
-		rebuilt := make([][]byte, 0, len(updatedItems)-len(dropped))
-		for idx, item := range updatedItems {
-			if !dropped[idx] {
-				rebuilt = append(rebuilt, []byte(item.Raw))
+	if len(droppedIndices) > 0 {
+		for i := len(droppedIndices) - 1; i >= 0; i-- {
+			if errDel := doc.Delete("input." + strconv.Itoa(droppedIndices[i])); errDel != nil {
+				return false
 			}
 		}
-		return doc.SetRawBytes("input", JoinRawJSONArray(rebuilt)) == nil
 	}
 	return true
 }

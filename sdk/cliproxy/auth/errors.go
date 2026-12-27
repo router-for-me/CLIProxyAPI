@@ -1,13 +1,16 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 // ErrorCodeRequestScoped identifies failures tied to the current request rather
@@ -60,6 +63,17 @@ const ErrorCodeHomeExecutorPluginUnavailable = "home_executor_plugin_unavailable
 // ErrorCodeAntigravityTOSPoolPaused identifies the local protective 503 error
 // emitted while the Antigravity credential pool is paused after a TOS_VIOLATION.
 const ErrorCodeAntigravityTOSPoolPaused = "antigravity_tos_pool_paused"
+
+// ErrorCodeImageGenerationDisabled marks a local pre-send 404 refusal when a
+// credential disables /v1/images/* generation so the pool can fail over to
+// another eligible credential without cooling down the refusing credential.
+const ErrorCodeImageGenerationDisabled = "image_generation_disabled"
+
+// ErrorCodeAntigravityAICodeScopeMissing marks a local pre-send 403 refusal
+// when a credential explicitly lacks the auth/aicode scope
+// (aicode_scope_granted=false) so the pool can fail over to another eligible
+// credential without falling back to v1internal on the same credential.
+const ErrorCodeAntigravityAICodeScopeMissing = "antigravity_aicode_scope_missing"
 
 // ErrorCodeAlternateTokenUnauthorized identifies a 401 produced by a
 // downscoped/alternate bearer token (such as an Antigravity v1alpha aicode
@@ -285,26 +299,354 @@ func (e *errorWithCause) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.base)
 }
 
+// CredentialBlockingSummary tracks aggregate, account-agnostic blocking reasons
+// across all unavailable candidates when credential selection fails.
+type CredentialBlockingSummary struct {
+	TemporaryOverload int `json:"temporary_overload,omitempty"`
+	QuotaCooldown     int `json:"quota_cooldown,omitempty"`
+	Unauthorized      int `json:"unauthorized,omitempty"`
+	Other             int `json:"other,omitempty"`
+}
+
+// Merge combines disjoint candidate sets without re-evaluating their credentials.
+func (c *CredentialBlockingSummary) Merge(other CredentialBlockingSummary) {
+	if c == nil {
+		return
+	}
+	c.TemporaryOverload += other.TemporaryOverload
+	c.QuotaCooldown += other.QuotaCooldown
+	c.Unauthorized += other.Unauthorized
+	c.Other += other.Other
+}
+
+// RecordCandidate classifies one blocked credential using the server's model
+// and account state. Callers must filter out ineligible candidates first.
+func (c *CredentialBlockingSummary) RecordCandidate(ctx context.Context, candidate *Auth, model string, now time.Time, clientHeaders ...http.Header) {
+	if c == nil || candidate == nil {
+		return
+	}
+	if UsesPublishedCredentialModels(candidate.Provider) {
+		model = resolveAuthModelKeys(candidate, model, candidate.ModelStates, identityModelState).Current
+	}
+	if candidate.Disabled || candidate.Status == StatusDisabled {
+		return
+	}
+	if codexRefreshMissingAccessForRequest(ctx, candidate, clientHeaders...) {
+		c.Other++
+		return
+	}
+	if hasUnauthorizedAuthFailure(candidate) {
+		c.Unauthorized++
+		return
+	}
+	if exp, ok := candidate.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+		c.Other++
+		return
+	}
+
+	if authForce := effectiveAuthForceUntil(candidate); authForce.After(now) && candidate.NextRetryAfter.After(now) {
+		if isActiveAuthForceQuotaCooldown(candidate, model, now) {
+			c.QuotaCooldown++
+			return
+		}
+		if isTemporaryOverloadError(authBlockingError(candidate)) {
+			c.TemporaryOverload++
+			return
+		}
+		c.Other++
+		return
+	}
+
+	if candidate.Quota.Exceeded && candidate.Quota.Reason == "credential_quota" && candidate.Quota.NextRecoverAt.After(now) {
+		if candidate.NextRetryAfter.After(candidate.Quota.NextRecoverAt) && candidate.LastError != nil && !isQuotaCooldownLastError(candidate.LastError) {
+			if isTemporaryOverloadError(authBlockingError(candidate)) {
+				c.TemporaryOverload++
+				return
+			}
+			c.Other++
+			return
+		}
+		c.QuotaCooldown++
+		return
+	}
+
+	if !candidate.credentialRetryAfter.IsZero() && candidate.credentialRetryAfter.After(now) {
+		if isTemporaryOverloadError(authBlockingError(candidate)) {
+			c.TemporaryOverload++
+			return
+		}
+		c.Other++
+		return
+	}
+
+	unavailable := codexRefreshUnavailableForRequest(ctx, candidate, now, clientHeaders...)
+	if unavailable && isOrphanedAuthUnavailable(candidate, now) {
+		unavailable = false
+	}
+
+	if model != "" && len(candidate.ModelStates) > 0 {
+		modelKey := canonicalModelLookupKey(model)
+		var winningState *ModelState
+		var winningReason blockReason
+		var winningNext time.Time
+		matched := false
+		for stateModel, state := range candidate.ModelStates {
+			if state == nil || modelStateLookupKey(candidate, stateModel) != modelKey {
+				continue
+			}
+			matched = true
+			if state.Status == StatusDisabled {
+				return
+			}
+			stateBlocked, reason, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+			if !stateBlocked {
+				continue
+			}
+			if next.IsZero() {
+				winningState = state
+				winningReason = reason
+				winningNext = time.Time{}
+				break
+			}
+			if winningState == nil || next.After(winningNext) || (next.Equal(winningNext) && reason == blockReasonCooldown && winningReason != blockReasonCooldown) {
+				winningState = state
+				winningReason = reason
+				winningNext = next
+			}
+		}
+		if matched {
+			if winningState == nil {
+				return
+			}
+			if isActiveModelStateQuotaCooldown(winningState, now) {
+				c.QuotaCooldown++
+				return
+			}
+			if !winningNext.IsZero() && winningNext.After(now) && isTemporaryOverloadError(modelStateBlockingError(winningState, candidate)) {
+				c.TemporaryOverload++
+				return
+			}
+			c.Other++
+			return
+		}
+	}
+
+	quotaExceeded := candidate.Quota.Exceeded
+	if model == "" && len(candidate.ModelStates) > 0 && candidate.Quota.Reason != "credential_quota" && !unavailable {
+		quotaExceeded = false
+	}
+	authBlocked, _, authNext := availabilityBlock(unavailable, quotaExceeded, candidate.NextRetryAfter, candidate.Quota.NextRecoverAt, now)
+	if !authBlocked {
+		return
+	}
+	if isActiveAuthQuotaCooldown(candidate, quotaExceeded, now) {
+		c.QuotaCooldown++
+		return
+	}
+	if !authNext.IsZero() && authNext.After(now) && isTemporaryOverloadError(authBlockingError(candidate)) {
+		c.TemporaryOverload++
+		return
+	}
+	c.Other++
+}
+
+// BlockingSummary returns an account-independent diagnostic only for mixed causes.
+func (c CredentialBlockingSummary) BlockingSummary() string {
+	if c.MixedReasons() == nil {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if c.TemporaryOverload > 0 {
+		parts = append(parts, fmt.Sprintf("temporary overload (%d)", c.TemporaryOverload))
+	}
+	if c.QuotaCooldown > 0 {
+		parts = append(parts, fmt.Sprintf("quota cooldown (%d)", c.QuotaCooldown))
+	}
+	if c.Unauthorized > 0 {
+		parts = append(parts, fmt.Sprintf("unauthorized (%d)", c.Unauthorized))
+	}
+	if c.Other > 0 {
+		parts = append(parts, fmt.Sprintf("other (%d)", c.Other))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// MixedReasons supplies a structured, optional transport field. Single-cause
+// failures retain the legacy wire representation.
+func (c CredentialBlockingSummary) MixedReasons() *CredentialBlockingSummary {
+	found := false
+	for _, count := range [...]int{c.TemporaryOverload, c.QuotaCooldown, c.Unauthorized, c.Other} {
+		if count > 0 {
+			if found {
+				return &c
+			}
+			found = true
+		}
+	}
+	return nil
+}
+
+// Describe appends a mixed-pool diagnostic without changing a host's error code.
+func (c CredentialBlockingSummary) Describe(message string) string {
+	if summary := c.BlockingSummary(); summary != "" && !strings.Contains(message, summary) {
+		return message + " (blocked: " + summary + ")"
+	}
+	return message
+}
+
+func isActiveAuthForceQuotaCooldown(candidate *Auth, model string, now time.Time) bool {
+	if candidate == nil {
+		return false
+	}
+	if !isQuotaCooldownBlock(candidate, model, now) {
+		return false
+	}
+	if candidate.quotaForceCooldownUntil.After(now) {
+		return true
+	}
+	if candidate.Quota.Exceeded && !isNonQuotaChallengeReason(candidate.Quota.Reason) && candidate.Quota.NextRecoverAt.After(now) {
+		return true
+	}
+	return false
+}
+
+func isActiveModelStateQuotaCooldown(state *ModelState, now time.Time) bool {
+	if state == nil || state.Status == StatusDisabled {
+		return false
+	}
+	if !isModelStateQuotaCooldown(state, now) {
+		return false
+	}
+	if state.quotaForceCooldownUntil.After(now) {
+		return true
+	}
+	if !state.Quota.Exceeded || isNonQuotaChallengeReason(state.Quota.Reason) {
+		return false
+	}
+	if !state.Quota.NextRecoverAt.IsZero() {
+		return state.Quota.NextRecoverAt.After(now)
+	}
+	return state.NextRetryAfter.After(now)
+}
+
+func isActiveAuthQuotaCooldown(candidate *Auth, quotaExceeded bool, now time.Time) bool {
+	if candidate == nil || !quotaExceeded || isNonQuotaChallengeReason(candidate.Quota.Reason) {
+		return false
+	}
+	if candidate.nonQuotaCooldownUntil.After(now) {
+		return false
+	}
+	if !candidate.Quota.NextRecoverAt.IsZero() {
+		if !candidate.Quota.NextRecoverAt.After(now) {
+			return false
+		}
+		if candidate.NextRetryAfter.After(candidate.Quota.NextRecoverAt) && candidate.LastError != nil && !isQuotaCooldownLastError(candidate.LastError) {
+			return false
+		}
+		return true
+	}
+	return candidate.NextRetryAfter.After(now)
+}
+
+func modelStateBlockingError(state *ModelState, candidate *Auth) error {
+	if state != nil {
+		if state.LastError != nil {
+			return state.LastError
+		}
+		if msg := strings.TrimSpace(state.StatusMessage); msg != "" {
+			return errors.New(msg)
+		}
+	}
+	return authBlockingError(candidate)
+}
+
+func authBlockingError(candidate *Auth) error {
+	if candidate == nil {
+		return nil
+	}
+	if candidate.LastError != nil {
+		return candidate.LastError
+	}
+	if msg := strings.TrimSpace(candidate.StatusMessage); msg != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func isTemporaryOverloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(errorCodeFromError(err)))
+	switch code {
+	case "server_is_overloaded", "overloaded_error", "service_unavailable_error", transientRateLimitErrorCode:
+		return true
+	case ErrorCodeAntigravityTOSPoolPaused:
+		return false
+	}
+	status := statusCodeFromError(err)
+	if status == 529 {
+		return true
+	}
+	if status != 0 &&
+		status != http.StatusTooManyRequests &&
+		status != http.StatusInternalServerError &&
+		status != http.StatusBadGateway &&
+		status != http.StatusServiceUnavailable &&
+		status != http.StatusGatewayTimeout {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, signal := range []string{
+		"server_is_overloaded",
+		"overloaded_error",
+		"service_unavailable_error",
+		"model_capacity_exhausted",
+		"overloaded",
+		"at capacity",
+		"no capacity available",
+	} {
+		if strings.Contains(lower, signal) {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep Error's public four-field layout unchanged for downstream unkeyed literals.
 type authUnavailableError struct {
-	cause      error
-	base       *Error
-	retryAfter time.Duration
+	cause           error
+	base            *Error
+	retryAfter      time.Duration
+	blockingSummary string
 }
 
 func newAuthUnavailableError(next, now time.Time) error {
-	return newAuthUnavailableErrorWithCause(next, now, nil)
+	return newAuthUnavailableErrorWithCauseAndSummary(next, now, nil, "")
 }
 
 func newAuthUnavailableErrorWithCause(next, now time.Time, cause error) error {
+	return newAuthUnavailableErrorWithCauseAndSummary(next, now, cause, "")
+}
+
+func newAuthUnavailableErrorWithCauseAndSummary(next, now time.Time, cause error, blockingSummary string) error {
 	err := &Error{Code: "auth_unavailable", Message: "no auth available"}
+	blockingSummary = strings.TrimSpace(blockingSummary)
 	if next.After(now) {
 		err.HTTPStatus = http.StatusServiceUnavailable
 		err.Retryable = true
 		return &authUnavailableError{
-			cause:      cause,
-			base:       err,
-			retryAfter: next.Sub(now),
+			cause:           cause,
+			base:            err,
+			retryAfter:      next.Sub(now),
+			blockingSummary: blockingSummary,
+		}
+	}
+	if blockingSummary != "" {
+		return &authUnavailableError{
+			cause:           cause,
+			base:            err,
+			blockingSummary: blockingSummary,
 		}
 	}
 	if cause != nil {
@@ -313,17 +655,40 @@ func newAuthUnavailableErrorWithCause(next, now time.Time, cause error) error {
 	return err
 }
 
+// AuthUnavailableBlockingSummary returns the mixed blocking reasons attached
+// to a local or Home credential selection error.
+func AuthUnavailableBlockingSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	var unavailable *authUnavailableError
+	if errors.As(err, &unavailable) && unavailable != nil {
+		return strings.TrimSpace(unavailable.blockingSummary)
+	}
+	var summarized interface{ BlockingSummary() string }
+	if errors.As(err, &summarized) {
+		return summarized.BlockingSummary()
+	}
+	return ""
+}
+
 func (e *authUnavailableError) Error() string {
 	if e == nil || e.base == nil {
 		return ""
 	}
 	baseText := e.base.Error()
-	if e.cause == nil {
-		return baseText
+	var parts []string
+	if e.blockingSummary != "" && !strings.Contains(baseText, e.blockingSummary) {
+		parts = append(parts, "blocked: "+e.blockingSummary)
 	}
-	summary := ExtractUpstreamErrorSummary(e.cause.Error())
-	if summary != "" && !strings.Contains(baseText, summary) {
-		return fmt.Sprintf("%s (last upstream error: %s)", baseText, summary)
+	if e.cause != nil {
+		summary := ExtractUpstreamErrorSummary(e.cause.Error())
+		if summary != "" && !strings.Contains(baseText, summary) {
+			parts = append(parts, "last upstream error: "+summary)
+		}
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("%s (%s)", baseText, strings.Join(parts, "; "))
 	}
 	return baseText
 }
@@ -390,15 +755,16 @@ func (e *authUnavailableError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.base)
 }
 
-// WithAuthError retains the trusted deadline when the handler enriches context.
+// WithAuthError retains the trusted deadline and aggregate blocking summary when the handler enriches context.
 func (e *authUnavailableError) WithAuthError(cause *Error) error {
 	if e == nil {
 		return cause
 	}
 	return &authUnavailableError{
-		cause:      e.cause,
-		base:       cause,
-		retryAfter: e.retryAfter,
+		cause:           e.cause,
+		base:            cause,
+		retryAfter:      e.retryAfter,
+		blockingSummary: e.blockingSummary,
 	}
 }
 
@@ -489,6 +855,211 @@ func (e *poolCooldownTerminalError) Headers() http.Header {
 		}
 	}
 	return nil
+}
+
+// poolRetryAfterError wraps a terminal upstream 502/503 failure whose
+// client-visible Retry-After has been reconciled against the credential pool.
+// When deadline is non-zero, SafeResponseHeaders advertises the pool's earliest
+// recovery time instead of the last failed credential's Retry-After.
+// When deadline is zero, HasTrustedRetryDeadline stays true while
+// SafeResponseHeaders returns nil so a single failed credential's Retry-After
+// is suppressed while healthy sibling credentials can serve retries immediately.
+// Unlike poolCooldownTerminalError, it never marks IsModelCooldown().
+type poolRetryAfterError struct {
+	cause    error
+	deadline time.Time
+}
+
+func (e *poolRetryAfterError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *poolRetryAfterError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func (e *poolRetryAfterError) As(target any) bool {
+	if e == nil {
+		return false
+	}
+	if t, ok := target.(**Error); ok {
+		var base *Error
+		if errors.As(e.cause, &base) && base != nil {
+			*t = base
+			return true
+		}
+	}
+	return false
+}
+
+func (e *poolRetryAfterError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return statusCodeFromError(e.cause)
+}
+
+func (e *poolRetryAfterError) RetryAfter() *time.Duration {
+	if e == nil || e.deadline.IsZero() {
+		return nil
+	}
+	remaining := time.Until(e.deadline)
+	if remaining <= 0 {
+		return nil
+	}
+	return &remaining
+}
+
+func (e *poolRetryAfterError) SafeResponseHeaders() http.Header {
+	if e == nil || e.deadline.IsZero() {
+		return nil
+	}
+	return safeRetryAfterHeader(time.Until(e.deadline))
+}
+
+func (e *poolRetryAfterError) Headers() http.Header {
+	if e == nil || e.cause == nil {
+		return nil
+	}
+	for cur := e.cause; cur != nil; cur = errors.Unwrap(cur) {
+		if carrier, ok := cur.(interface{ Headers() http.Header }); ok && carrier != nil {
+			if hdr := carrier.Headers(); len(hdr) > 0 {
+				return hdr
+			}
+		}
+	}
+	return nil
+}
+
+func parseRetryAfterHeaderValue(key, raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	canonical := http.CanonicalHeaderKey(strings.TrimSpace(key))
+	if canonical == "Retry-After-Ms" {
+		if ms, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+		if msFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && msFloat > 0 {
+			return time.Duration(msFloat * float64(time.Millisecond))
+		}
+		return 0
+	}
+	if canonical != "Retry-After" {
+		return 0
+	}
+	if secs, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if secsFloat, errParse := strconv.ParseFloat(raw, 64); errParse == nil && secsFloat > 0 {
+		return time.Duration(secsFloat * float64(time.Second))
+	}
+	if when, errParse := http.ParseTime(raw); errParse == nil && when.After(now) {
+		return when.Sub(now)
+	}
+	return 0
+}
+
+func extractEmbeddedRetryAfterDuration(body string, now time.Time) (time.Duration, bool) {
+	body = strings.TrimSpace(body)
+	if body == "" || !ojson.Valid(body) {
+		return 0, false
+	}
+	var found bool
+	var parsed time.Duration
+	for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
+		headersNode := ojson.Get(body, path)
+		if !headersNode.Exists() || !headersNode.IsObject() {
+			continue
+		}
+		headersNode.ForEach(func(key, value ojson.Result) bool {
+			canonical := http.CanonicalHeaderKey(strings.TrimSpace(key.String()))
+			if canonical != "Retry-After" && canonical != "Retry-After-Ms" {
+				return true
+			}
+			var val string
+			switch value.Type {
+			case ojson.String:
+				val = strings.TrimSpace(value.String())
+			case ojson.Number:
+				val = strings.TrimSpace(value.Raw)
+			default:
+				return true
+			}
+			if val == "" {
+				return true
+			}
+			found = true
+			if d := parseRetryAfterHeaderValue(canonical, val, now); d > 0 && (parsed == 0 || d < parsed) {
+				parsed = d
+			}
+			return true
+		})
+	}
+	return parsed, found
+}
+
+func errorHasRetryAfterSignal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if HasTrustedRetryDeadline(err) {
+		return true
+	}
+	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+		return true
+	}
+	var headerCarrier interface{ Headers() http.Header }
+	if errors.As(err, &headerCarrier) && headerCarrier != nil {
+		if hdr := headerCarrier.Headers(); hdr != nil {
+			if strings.TrimSpace(hdr.Get("Retry-After")) != "" || strings.TrimSpace(hdr.Get("Retry-After-Ms")) != "" {
+				return true
+			}
+		}
+	}
+	body := strings.TrimSpace(err.Error())
+	var responseBody interface{ ResponseBody() []byte }
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	_, found := extractEmbeddedRetryAfterDuration(body, time.Now())
+	return found
+}
+
+func errorRetryAfterHintDuration(err error, now time.Time) time.Duration {
+	if err == nil {
+		return 0
+	}
+	if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+		return *retryAfter
+	}
+	var headerCarrier interface{ Headers() http.Header }
+	if errors.As(err, &headerCarrier) && headerCarrier != nil {
+		if hdr := headerCarrier.Headers(); hdr != nil {
+			if d := parseRetryAfterHeaderValue("Retry-After", hdr.Get("Retry-After"), now); d > 0 {
+				return d
+			}
+			if d := parseRetryAfterHeaderValue("Retry-After-Ms", hdr.Get("Retry-After-Ms"), now); d > 0 {
+				return d
+			}
+		}
+	}
+	body := strings.TrimSpace(err.Error())
+	var responseBody interface{ ResponseBody() []byte }
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	if d, _ := extractEmbeddedRetryAfterDuration(body, now); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // trustedRetryAfterError annotates a terminal upstream rejection whose
@@ -647,6 +1218,10 @@ func HasTrustedRetryDeadline(err error) bool {
 	if errors.As(err, &poolCooldown) && poolCooldown != nil && !poolCooldown.deadline.IsZero() {
 		return true
 	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return true
+	}
 	var trusted *trustedRetryAfterError
 	return errors.As(err, &trusted) && trusted != nil && !trusted.deadline.IsZero()
 }
@@ -661,6 +1236,15 @@ func trustedRetryAfterFromError(err error) *time.Duration {
 	var poolCooldown *poolCooldownTerminalError
 	if errors.As(err, &poolCooldown) && poolCooldown != nil {
 		if remaining := poolCooldown.RetryAfter(); remaining != nil && *remaining > 0 {
+			return remaining
+		}
+	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		if poolRetry.deadline.IsZero() {
+			return nil
+		}
+		if remaining := poolRetry.RetryAfter(); remaining != nil && *remaining > 0 {
 			return remaining
 		}
 	}

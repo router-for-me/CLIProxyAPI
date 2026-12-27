@@ -92,7 +92,7 @@ func TestAntigravityCountTokensRequiresIssuingAccountForUpstreamSignature(t *tes
 	cache.ClearAntigravityCredentialSignatures()
 	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
 	const model = "gemini-3-flash"
-	sig := testGeminiSignaturePayload()
+	sig := issue4959GeminiThoughtSignature()
 	countRequests := make(chan []byte, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -512,4 +512,67 @@ func TestAntigravityReplayHitWithExpiredOwnershipScrubsReplayedSignature(t *test
 			}
 		})
 	}
+}
+
+func TestAntigravityFinalPayloadRejectsGeminiBypassSentinelForClaude(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+
+	var upstreamCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"totalTokens":1}`))
+	}))
+	defer server.Close()
+
+	const model = "claude-sonnet-5-5-high"
+	payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+	opts := cliproxyexecutor.Options{OriginalRequest: payload, SourceFormat: sdktranslator.FormatAntigravity}
+	credential := testAntigravityAuth(server.URL)
+	credential.ID = "claude-sentinel-account"
+	credential.Metadata["project_id"] = "project-claude"
+
+	for _, sentinel := range []string{
+		internalsignature.GeminiSkipThoughtSignatureValidator,
+		internalsignature.GeminiContextEngineeringBypass,
+	} {
+		t.Run(sentinel, func(t *testing.T) {
+			cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "claude-*"}},
+				Params: map[string]any{"contents.0.parts.0.thoughtSignature": sentinel},
+			}}}}
+			exec := NewAntigravityExecutor(cfg)
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			if _, err := exec.CountTokens(t.Context(), credential, req, opts); err == nil {
+				t.Fatalf("CountTokens allowed Gemini bypass sentinel %q for Claude model", sentinel)
+			}
+			if _, err := exec.Execute(t.Context(), credential, req, opts); err == nil {
+				t.Fatalf("Execute allowed Gemini bypass sentinel %q for Claude model", sentinel)
+			}
+		})
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream calls after Claude sentinel rejections, got %d", got)
+	}
+
+	// When payload override rewrites request.model from Claude to Gemini on CountTokens,
+	// the final wire target is Gemini and Gemini bypass sentinels must be allowed.
+	t.Run("countTokens_model_override_to_gemini_allows_sentinel", func(t *testing.T) {
+		cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "claude-*"}},
+			Params: map[string]any{
+				"model":                               "models/gemini-4-carbon-high",
+				"contents.0.parts.0.thoughtSignature": internalsignature.GeminiSkipThoughtSignatureValidator,
+			},
+		}}}}
+		exec := NewAntigravityExecutor(cfg)
+		req := cliproxyexecutor.Request{Model: model, Payload: payload}
+		if _, err := exec.CountTokens(t.Context(), credential, req, opts); err != nil {
+			t.Fatalf("CountTokens with request.model overridden to Gemini rejected Gemini bypass sentinel: %v", err)
+		}
+		if got := upstreamCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 upstream call for Gemini-overridden CountTokens, got %d", got)
+		}
+	})
 }
