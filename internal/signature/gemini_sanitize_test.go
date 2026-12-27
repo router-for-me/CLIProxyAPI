@@ -702,6 +702,77 @@ func TestSanitizeNonVertexGeminiRequestThoughtSignaturesDoc_ReplacesVertexBareTi
 	}
 }
 
+func TestSanitizeVertexGeminiRequestThoughtSignatures_ReplacesWrappedAndPreservesBareTink(t *testing.T) {
+	wrapped := testGeminiThoughtSignatureEnvelope()
+	bare := testGeminiBareTinkSignature(405)
+
+	t.Run("replaces_wrapped_on_first_functionCall_and_drops_on_siblings_and_non_calls", func(t *testing.T) {
+		input := []byte(`{"contents":[` +
+			`{"role":"user","parts":[{"text":"step 1"}]},` +
+			`{"role":"model","parts":[` +
+			`{"text":"thinking","thought":true,"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"src"}},"thoughtSignature":"` + wrapped + `"},` +
+			`{"text":"done","thoughtSignature":"gemini#` + wrapped + `"}` +
+			`]},` +
+			`{"role":"user","parts":[{"functionResponse":{"name":"list_dir","response":{"files":[]}}}]},` +
+			`{"role":"model","parts":[` +
+			`{"function_call":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"` + wrapped + `"}}}` +
+			`]}]}`)
+
+		out := SanitizeVertexGeminiRequestThoughtSignatures(input, "contents")
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("wrapped thought signature should be dropped: %s", out)
+		}
+		if !ojson.GetBytes(out, "contents.1.parts.0.thought").Bool() {
+			t.Fatalf("thought part must stay untouched: %s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("first functionCall signature = %q, want bypass sentinel; out=%s", got, out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.2.thoughtSignature").Exists() {
+			t.Fatalf("sibling functionCall wrapped signature should be dropped: %s", out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.3.thoughtSignature").Exists() {
+			t.Fatalf("prefixed wrapped text signature should be dropped: %s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.3.parts.0.thoughtSignature").String(); got != GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("snake_case function_call signature = %q, want bypass sentinel; out=%s", got, out)
+		}
+		if ojson.GetBytes(out, "contents.3.parts.0.extra_content").Exists() {
+			t.Fatalf("empty extra_content shell should be pruned: %s", out)
+		}
+
+		// Idempotent fast-path: a sanitized payload must not be rewritten again.
+		again := SanitizeVertexGeminiRequestThoughtSignatures(out, "contents")
+		if &again[0] != &out[0] {
+			t.Fatalf("sanitized payload was unexpectedly copied on second pass: %s", again)
+		}
+	})
+
+	t.Run("preserves_vertex_bare_tink_and_server_side_tools", func(t *testing.T) {
+		input := []byte(`{"contents":[` +
+			`{"role":"user","parts":[{"text":"search"}]},` +
+			`{"role":"model","parts":[` +
+			`{"toolCall":{"id":"search_1","toolType":"GOOGLE_SEARCH_WEB"},"thoughtSignature":"` + wrapped + `"},` +
+			`{"functionCall":{"name":"list_dir","args":{"path":"."}},"thoughtSignature":"` + bare + `"},` +
+			`{"text":"summary","thoughtSignature":"` + bare + `"}` +
+			`]}]}`)
+
+		doc := ojson.NewDoc(input)
+		SanitizeVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+		if got := doc.Get("contents.1.parts.0.thoughtSignature").String(); got != wrapped {
+			t.Fatalf("server-side toolCall signature = %q, want untouched %q", got, wrapped)
+		}
+		if got := doc.Get("contents.1.parts.1.thoughtSignature").String(); got != bare {
+			t.Fatalf("bare-Tink functionCall signature = %q, want preserved %q", got, bare)
+		}
+		if got := doc.Get("contents.1.parts.2.thoughtSignature").String(); got != bare {
+			t.Fatalf("bare-Tink text signature = %q, want preserved %q", got, bare)
+		}
+	})
+}
+
 func TestSanitizeGeminiRequestThoughtSignaturesDoc_SnakeCaseFunctionCallAndResponse(t *testing.T) {
 	input := []byte(`{"contents":[` +
 		`{"role":"model","parts":[{"function_call":{"name":"get_weather"},"thoughtSignature":"` + GeminiSkipThoughtSignatureValidator + `"}]},` +
