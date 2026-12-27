@@ -91,6 +91,62 @@ func TestVertexPublication(t *testing.T) {
 	}
 }
 
+func TestAntigravityDeprecatedOrchestratorUsesTargetGrant(t *testing.T) {
+	const oldID = sdkauth.AntigravityOrchestratorProModelID
+	const target = "gemini-4-hydrogen-high"
+	hints, ok := sdkauth.ParseAntigravityModelCapabilityHints([]byte(`{
+		"models": {"gemini-4-hydrogen-high": {"description": "Supported replacement"}},
+		"deprecatedModelIds": {"gemini-pro-orchestrator": {"newModelId": "gemini-4-hydrogen-high"}}
+	}`))
+	if !ok {
+		t.Fatal("invalid catalog")
+	}
+	for _, tc := range []struct {
+		name          string
+		business      bool
+		missingGrant  bool
+		blocked       string
+		excluded      []string
+		wantPublic    bool
+		wantCandidate bool
+	}{
+		{name: "consumer", wantPublic: true, wantCandidate: true},
+		{name: "business", business: true, wantPublic: true, wantCandidate: true},
+		{name: "ungranted static target", business: true, missingGrant: true},
+		{name: "disabled alias", blocked: oldID},
+		{name: "disabled target", blocked: target},
+		{name: "excluded alias", excluded: []string{oldID}, wantCandidate: true},
+		{name: "excluded target", excluded: []string{target}, wantCandidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := hints.Clone()
+			var static []*metadata.ModelInfo
+			if tc.missingGrant {
+				delete(catalog.ModelIDs, target)
+				static = []*metadata.ModelInfo{{ID: target}}
+			}
+			if tc.blocked != "" {
+				catalog.UnavailableModelIDs = map[string]struct{}{tc.blocked: {}}
+			}
+			public, candidates := publication.BuildAntigravityCatalog(static, catalog, publication.AntigravityOptions{
+				Business: tc.business, Excluded: tc.excluded,
+			})
+			isAlias := func(m *metadata.ModelInfo) bool {
+				if m.ID == oldID && m.SourceModelID != target {
+					t.Errorf("alias target = %q, want %q", m.SourceModelID, target)
+				}
+				return m.ID == oldID
+			}
+			if got := slices.ContainsFunc(public, isAlias); got != tc.wantPublic {
+				t.Errorf("public alias = %v, want %v", got, tc.wantPublic)
+			}
+			if got := slices.ContainsFunc(candidates, isAlias); got != tc.wantCandidate {
+				t.Errorf("candidate alias = %v, want %v", got, tc.wantCandidate)
+			}
+		})
+	}
+}
+
 func TestAntigravityStaticAndDeprecatedRoutesWithoutLiveDescriptors(t *testing.T) {
 	const id = sdkauth.AntigravityOrchestratorProModelID
 	static := []*metadata.ModelInfo{{ID: id}}

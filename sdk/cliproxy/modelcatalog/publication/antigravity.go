@@ -282,7 +282,8 @@ func synthesizeAntigravityDeprecatedModelInfos(models []*ModelInfo, hints antigr
 		if normOld == "" {
 			continue
 		}
-		if !hints.allowed(normOld) {
+		// A deprecated ID names a route. Only the resolved target needs a model grant.
+		if _, blocked := hints.UnavailableModelIDs[normOld]; blocked {
 			continue
 		}
 		if _, alreadyPresent := byID[normOld]; alreadyPresent {

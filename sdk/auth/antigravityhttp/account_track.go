@@ -55,9 +55,10 @@ func ApplyAccountTrack(req *http.Request, track string) bool {
 	return ApplyAccountTrackForEndpoint(req, track, "")
 }
 
-// ApplyAccountTrackForEndpoint also permits the exact Cloud Code origin validated
-// by the administrator endpoint resolver. Never infer it from the request or a redirect.
-func ApplyAccountTrackForEndpoint(req *http.Request, track, adminOrigin string) bool {
+// ApplyAccountTrackForEndpoint also permits the exact origin validated by the
+// administrator endpoint resolver or onboarding discovery. Never infer it from
+// the request or a redirect.
+func ApplyAccountTrackForEndpoint(req *http.Request, track, trustedOrigin string) bool {
 	track = strings.TrimSpace(track)
 	if (track != AccountTrackConsumer && track != AccountTrackBusiness) || req == nil ||
 		req.URL == nil || req.Header.Get(AccountTrackHeader) != "" {
@@ -65,8 +66,8 @@ func ApplyAccountTrackForEndpoint(req *http.Request, track, adminOrigin string) 
 	}
 	if !IsTrustedCloudCodeTarget(req.URL, req.Host) {
 		target := req.URL
-		if adminOrigin == "" || target.User != nil || target.Opaque != "" ||
-			!strings.EqualFold(target.Scheme+"://"+target.Host, adminOrigin) ||
+		if trustedOrigin == "" || target.User != nil || target.Opaque != "" ||
+			!strings.EqualFold(target.Scheme+"://"+target.Host, trustedOrigin) ||
 			(req.Host != "" && !strings.EqualFold(req.Host, target.Host)) || !cloudCodePath(target) {
 			return false
 		}
