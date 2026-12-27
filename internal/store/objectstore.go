@@ -210,6 +210,15 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: create auth directory: %w", err)
 	}
 
+	if saved, errEdit := cliproxyauth.SaveRemoteDaybreakEdit(ctx, path, auth, func(data []byte) error {
+		rel, errRel := filepath.Rel(s.authDir, path)
+		if errRel != nil {
+			return errRel
+		}
+		return s.putObject(ctx, objectStoreAuthPrefix+"/"+filepath.ToSlash(rel), data, "application/json")
+	}); saved != "" || errEdit != nil {
+		return saved, errEdit
+	}
 	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex

@@ -41,7 +41,14 @@ func TestCodexDaybreakRemoteSave(t *testing.T) {
 			ctx, root := t.Context(), t.TempDir()
 			dir := filepath.Join(root, "work", "auths")
 			var saved []byte
-			store := codexRemoteTestStore(t, root, dir, backend, func(data []byte) error { saved = data; return nil })
+			var reject func() error
+			store := codexRemoteTestStore(t, root, dir, backend, func(data []byte) error {
+				if reject != nil {
+					return reject()
+				}
+				saved = data
+				return nil
+			})
 			a := &cliproxyauth.Auth{ID: "codex.json", Provider: "codex", Metadata: map[string]any{
 				"type": "codex", "access_token": "original", "refresh_token": "initial",
 			}}
@@ -52,6 +59,22 @@ func TestCodexDaybreakRemoteSave(t *testing.T) {
 			for _, enabled := range []bool{true, false} {
 				edit := cliproxyauth.WithDaybreakPreferenceEdit(ctx, a.Metadata)
 				a.Metadata["daybreak_blue"] = enabled
+				// A watcher can read the mirror while the remote write is in flight.
+				original := string(readSeedTestFile(t, path))
+				remoteErr := errors.New("remote rejected edit")
+				reject = func() error {
+					if string(readSeedTestFile(t, path)) != original {
+						t.Error("uncommitted edit visible to the watcher")
+					}
+					return remoteErr
+				}
+				if _, err := store.Save(edit, a.Clone()); !errors.Is(err, remoteErr) {
+					t.Fatalf("expected remote rejection, got %v", err)
+				}
+				if string(readSeedTestFile(t, path)) != original {
+					t.Fatal("failed save changed the mirror")
+				}
+				reject = nil
 				if _, err := store.Save(edit, a); err != nil {
 					t.Fatal(err)
 				}

@@ -274,6 +274,15 @@ func (s *PostgresStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("postgres store: create auth directory: %w", err)
 	}
 
+	if saved, errEdit := cliproxyauth.SaveRemoteDaybreakEdit(ctx, path, auth, func(data []byte) error {
+		relID, errRel := s.relativeAuthID(path)
+		if errRel != nil {
+			return errRel
+		}
+		return s.persistAuth(ctx, relID, data)
+	}); saved != "" || errEdit != nil {
+		return saved, errEdit
+	}
 	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex

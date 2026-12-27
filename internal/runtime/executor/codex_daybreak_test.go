@@ -589,6 +589,10 @@ func TestCodexDaybreakRequestTransports(t *testing.T) {
 				{name: "specialist_without_discovery", model: "gpt-6-cyber", unknown: true, deny: true},
 				{name: "operator_filter", filter: true},
 				{name: "model_override"},
+				{name: "model_override_raw"},
+				{name: "model_override_conditional", deny: true},
+				{name: "model_override_unmatched", want: "daybreak_blue"},
+				{name: "model_override_eligible", want: "daybreak_blue"},
 				{name: "model_override_standard", explicit: "standard", want: "standard"},
 				{name: "model_override_program", want: "standard"},
 				{name: "model_override_default_program", want: "daybreak_blue"},
@@ -607,10 +611,29 @@ func TestCodexDaybreakRequestTransports(t *testing.T) {
 					}
 					if strings.HasPrefix(tc.name, "model_override") {
 						params := map[string]any{"model": "gpt-6.3-astra"}
-						if tc.name == "model_override_program" {
+						selector := config.PayloadModelRule{Name: "*"}
+						switch tc.name {
+						case "model_override_program":
 							params["access_programs.cyber"] = "standard"
+						case "model_override_eligible":
+							params["model"] = "gpt-5.4"
+						case "model_override_unmatched":
+							selector.Exist = []string{"absent"}
+						case "model_override_conditional":
+							selector.Exist = []string{"input"}
+						case "model_override_raw":
+							params["model"] = `"gpt-6.3-astra"`
 						}
-						cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: params}}
+						rule := config.PayloadRule{Models: []config.PayloadModelRule{selector}, Params: params}
+						if tc.name == "model_override_raw" {
+							cfg.Payload.OverrideRaw = []config.PayloadRule{rule}
+						} else {
+							cfg.Payload.Override = []config.PayloadRule{rule}
+						}
+						cfg.Payload.Filter = []config.PayloadFilterRule{{
+							Models: []config.PayloadModelRule{{Name: "*", NotExist: []string{"access_programs.cyber"}}},
+							Params: []string{"probe_marker"},
+						}}
 					}
 					if strings.HasPrefix(tc.name, "nested_rule") || tc.name == "model_override_default_program" || strings.HasPrefix(tc.name, "chat_standard_with_default") {
 						cfg.Payload.Default = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"access_programs.cyber": "daybreak_blue"}}}
@@ -642,7 +665,7 @@ func TestCodexDaybreakRequestTransports(t *testing.T) {
 					if model == "" {
 						model = "gpt-6-sol"
 					}
-					doc := ojson.NewDocString(`{"input":"Reply with READY","access_programs":{"other":"keep"}}`)
+					doc := ojson.NewDocString(`{"input":"Reply with READY","access_programs":{"other":"keep"},"probe_marker":true}`)
 					_ = doc.Set("model", model)
 					if tc.explicit != "" {
 						_ = doc.Set("access_programs.cyber", tc.explicit)
@@ -680,8 +703,16 @@ func TestCodexDaybreakRequestTransports(t *testing.T) {
 						t.Error("wrong nested credential")
 					}
 					body := upstream.body
-					if strings.HasPrefix(tc.name, "model_override") && ojson.GetBytes(body, "model").String() != "gpt-6.3-astra" {
-						t.Fatal("model override not applied")
+					if strings.HasPrefix(tc.name, "model_override") {
+						wantModel := "gpt-6.3-astra"
+						if tc.name == "model_override_unmatched" {
+							wantModel = model
+						} else if tc.name == "model_override_eligible" {
+							wantModel = "gpt-5.4"
+						}
+						if ojson.GetBytes(body, "model").String() != wantModel || ojson.GetBytes(body, "probe_marker").Exists() != (tc.want != "") {
+							t.Fatal("model override and conditional filter disagree with the transmitted program")
+						}
 					}
 					if got := ojson.GetBytes(body, "access_programs.cyber"); got.String() != tc.want || (tc.want == "" && got.Exists()) {
 						t.Fatalf("access_programs = %s, want cyber=%q", ojson.GetBytes(body, "access_programs").Raw, tc.want)

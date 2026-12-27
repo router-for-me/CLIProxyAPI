@@ -120,6 +120,22 @@ func decodeCodexAuthFile(data []byte) (map[string]any, error) {
 // StageCodexAuthFile writes a local mirror without acknowledging a pending
 // rotation. Remote stores must call CommitCodexRefresh after committing it.
 func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, error) {
+	return stageCodexAuthFile(ctx, path, auth, nil)
+}
+
+// SaveRemoteDaybreakEdit commits a settings edit before replacing the watched
+// credential. An empty path and nil error leave ordinary saves to the store.
+func SaveRemoteDaybreakEdit(ctx context.Context, path string, auth *Auth, commit func([]byte) error) (string, error) {
+	if !isDaybreakPreferenceEdit(ctx) {
+		return "", nil
+	}
+	if _, err := stageCodexAuthFile(ctx, path, auth, commit); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func stageCodexAuthFile(ctx context.Context, path string, auth *Auth, commit func([]byte) error) (bool, error) {
 	editing := isDaybreakPreferenceEdit(ctx)
 	if editing && (!IsCodexAuthRecord(auth) || auth.Metadata == nil) {
 		return true, ErrCodexCredentialChanged
@@ -234,6 +250,9 @@ func StageCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, err
 					auth.Metadata = merged
 				}
 				NormalizeCredentialMetadata(auth.Metadata)
+				if commit != nil {
+					return codex.CommitJSONFileAtomic(path, auth.Metadata, commit)
+				}
 				raw, errMarshal := json.Marshal(auth.Metadata)
 				if errMarshal != nil {
 					return fmt.Errorf("auth filestore: encode Codex credentials: %w", errMarshal)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -66,8 +67,33 @@ func applyCodexDaybreakBlue(doc *ojson.Doc, original []byte, auth *coreauth.Auth
 	return noCodexProgram
 }
 
-func retractIneligibleDaybreakBlue(doc *ojson.Doc, auth *coreauth.Auth) bool {
-	if doc.Get("access_programs.cyber").String() != "daybreak_blue" || auth.DaybreakBlueForModel(doc.Get("model").String(), time.Now()) {
+// Only unconditional overrides have a known destination before the rule pass.
+// Leave payload-dependent decisions to the rules and final catalog validation.
+func retractIneligibleDaybreakBlue(doc *ojson.Doc, auth *coreauth.Auth, rules config.PayloadConfig, protocol, fromProtocol string, headers http.Header, candidates []string) bool {
+	model := doc.Get("model").String()
+	for raw, overrides := range [][]config.PayloadRule{rules.Override, rules.OverrideRaw} {
+		for _, rule := range overrides {
+			value, ok := rule.Params["model"]
+			if !ok {
+				continue
+			}
+			for _, selector := range rule.Models {
+				if len(selector.Match)+len(selector.NotMatch)+len(selector.Exist)+len(selector.NotExist) != 0 ||
+					!payloadModelRuleListMatchesStatic([]config.PayloadModelRule{selector}, protocol, fromProtocol, headers, candidates) {
+					continue
+				}
+				if raw == 1 {
+					if data, valid := payloadRawValue(value); valid {
+						model = ojson.ParseBytes(data).String()
+					}
+				} else {
+					model, _ = value.(string)
+				}
+				break
+			}
+		}
+	}
+	if auth.DaybreakBlueForModel(model, time.Now()) {
 		return false
 	}
 	_ = doc.Delete("access_programs.cyber")

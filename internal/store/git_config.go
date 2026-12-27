@@ -176,19 +176,19 @@ func (s *GitTokenStore) PersistPreparedConfig(ctx context.Context, prepared []by
 
 func (s *GitTokenStore) persistPreparedConfigLocked(ctx context.Context, prepared []byte) (string, error) {
 	upload := &gitConfigUpload{data: prepared}
-	if errPush := s.commitAndPushSnapshotLocked(ctx, "Update config", false, upload, gitConfigPath); errPush != nil {
+	if errPush := s.commitAndPushSnapshotLocked(ctx, "Update config", false, upload, nil, gitConfigPath); errPush != nil {
 		return "", errPush
 	}
 	return upload.hash, nil
 }
 
-func stageGitConfig(repo *git.Repository, data []byte) (bool, error) {
+func stageGitFile(repo *git.Repository, path string, data []byte) (bool, error) {
 	index, errIndex := repo.Storer.Index()
 	if errIndex != nil {
 		return false, errIndex
 	}
 	if data == nil {
-		if _, errRemove := index.Remove(gitConfigPath); errRemove != nil {
+		if _, errRemove := index.Remove(path); errRemove != nil {
 			if errors.Is(errRemove, gitindex.ErrEntryNotFound) {
 				return false, nil
 			}
@@ -211,14 +211,14 @@ func stageGitConfig(repo *git.Repository, data []byte) (bool, error) {
 	if errStore != nil {
 		return false, errStore
 	}
-	entry, errEntry := index.Entry(gitConfigPath)
+	entry, errEntry := index.Entry(path)
 	if errors.Is(errEntry, gitindex.ErrEntryNotFound) {
-		entry, errEntry = index.Add(gitConfigPath)
+		entry, errEntry = index.Add(path)
 	}
 	if errEntry != nil {
 		return false, errEntry
 	}
-	*entry = gitindex.Entry{Name: gitConfigPath, Hash: hash, Mode: filemode.Regular, Size: uint32(len(data))}
+	*entry = gitindex.Entry{Name: path, Hash: hash, Mode: filemode.Regular, Size: uint32(len(data))}
 	return true, repo.Storer.SetIndex(index)
 }
 

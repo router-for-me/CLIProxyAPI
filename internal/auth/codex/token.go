@@ -64,6 +64,12 @@ var syncTempCredentialFile = func(tmpFile *os.File) error {
 
 // WriteJSONFileAtomic writes data as JSON to authFilePath atomically via a temporary file in the same directory.
 func WriteJSONFileAtomic(authFilePath string, data map[string]any) error {
+	return CommitJSONFileAtomic(authFilePath, data, nil)
+}
+
+// CommitJSONFileAtomic prepares the local file before committing the same bytes
+// remotely. Only a successful commit makes the new file visible to the watcher.
+func CommitJSONFileAtomic(authFilePath string, data map[string]any, commit func([]byte) error) error {
 	dir := filepath.Dir(authFilePath)
 	tmpFile, errTmp := os.CreateTemp(dir, filepath.Base(authFilePath)+".tmp.*")
 	if errTmp != nil {
@@ -99,6 +105,11 @@ func WriteJSONFileAtomic(authFilePath string, data map[string]any) error {
 	if errClose := tmpFile.Close(); errClose != nil {
 		log.Errorf("codex token storage: close temp token file error: %v", errClose)
 		return fmt.Errorf("failed to close temp credential file: %w", errClose)
+	}
+	if commit != nil {
+		if errCommit := commit(raw); errCommit != nil {
+			return errCommit
+		}
 	}
 	if errRename := os.Rename(tmpPath, authFilePath); errRename != nil {
 		return fmt.Errorf("failed to replace credential file: %w", errRename)

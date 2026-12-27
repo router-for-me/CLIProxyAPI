@@ -450,6 +450,11 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 			}
 			originalHadEmptyTools := toolsState.known && toolsState.hadEmptyTools
 			autoBlue := hooks.codexProgram != nil && *hooks.codexProgram == automaticDaybreakBlue
+			if autoBlue && retractIneligibleDaybreakBlue(doc, auth, rules, protocol, fromProtocol, headers, candidates) {
+				autoBlue = false
+				*hooks.codexProgram = noCodexProgram
+				mutated = true
+			}
 			userWroteToolChoice := false
 			var userWrittenPaths []string
 			noteRuleWrite := func(resolvedPath string) {
@@ -778,11 +783,6 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 						markTouched(resolvedPath)
 					}
 				}
-			}
-			// A model override can invalidate the automatic program. Never undo a
-			// client selection or a program written by a matching payload rule.
-			if autoBlue && retractIneligibleDaybreakBlue(doc, auth) {
-				mutated = true
 			}
 			// Codex compatibility (#7270/#7384): reconcile only untouched automatic
 			// image tools against the configured reasoning and route. Preserve explicit

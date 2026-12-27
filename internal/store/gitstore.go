@@ -351,6 +351,11 @@ func (s *GitTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (stri
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
 	}
 
+	if saved, errEdit := cliproxyauth.SaveRemoteDaybreakEdit(ctx, path, auth, func(data []byte) error {
+		return s.commitAndPushSnapshotLocked(ctx, "Update auth "+auth.ID, false, nil, data, relPath)
+	}); saved != "" || errEdit != nil {
+		return saved, errEdit
+	}
 	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
@@ -1381,10 +1386,10 @@ func (s *GitTokenStore) commitAndPushInitialLocked(message string, relPaths ...s
 }
 
 func (s *GitTokenStore) commitAndPushWithOptionsLocked(ctx context.Context, message string, allowMissingRemote bool, relPaths ...string) error {
-	return s.commitAndPushSnapshotLocked(ctx, message, allowMissingRemote, nil, relPaths...)
+	return s.commitAndPushSnapshotLocked(ctx, message, allowMissingRemote, nil, nil, relPaths...)
 }
 
-func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message string, allowMissingRemote bool, upload *gitConfigUpload, relPaths ...string) (errResult error) {
+func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message string, allowMissingRemote bool, upload *gitConfigUpload, authData []byte, relPaths ...string) (errResult error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1415,6 +1420,9 @@ func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message
 	}
 	if len(managedPaths) == 0 {
 		return nil
+	}
+	if authData != nil && (len(managedPaths) != 1 || pathsOverlap(managedPaths[0], gitConfigPath)) {
+		return fmt.Errorf("git token store: expected one credential path")
 	}
 	branch, base, errHead := gitHeadBranch(repo)
 	if errHead != nil {
@@ -1481,7 +1489,7 @@ func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message
 			} else if local != nil {
 				data = local.Bytes()
 			}
-			if _, errStage := stageGitConfig(candidateRepo, data); errStage != nil {
+			if _, errStage := stageGitFile(candidateRepo, path, data); errStage != nil {
 				return errStage
 			}
 		case pathsOverlap(path, gitConfigPath):
@@ -1490,6 +1498,12 @@ func (s *GitTokenStore) commitAndPushSnapshotLocked(ctx context.Context, message
 			name := filepath.FromSlash(path)
 			if errParent := gitPathParents(root, name, false); errParent != nil && !errors.Is(errParent, os.ErrNotExist) {
 				return errParent
+			}
+			if authData != nil {
+				if _, errStage := stageGitFile(candidateRepo, path, authData); errStage != nil {
+					return errStage
+				}
+				continue
 			}
 			if errAdd := runtimeconfig.WithConfigFileOpenGate(func() error { _, err := worktree.Add(path); return err }); errAdd != nil && !errors.Is(errAdd, gitindex.ErrEntryNotFound) && !errors.Is(errAdd, os.ErrNotExist) {
 				return fmt.Errorf("git token store: add %s: %w", path, errAdd)
