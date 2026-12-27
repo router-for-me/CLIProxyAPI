@@ -17,7 +17,8 @@ type codexInputAudioRewrite struct {
 
 // NormalizeCodexInputAudio rewrites inline input_audio content parts on raw
 // Codex Responses JSON into the sibling audio_url data URL shape accepted by
-// the ChatGPT Codex backend. It returns body untouched when no rewrite applies.
+// the ChatGPT Codex backend and the public OpenAI Responses API. It returns body
+// untouched when no rewrite applies.
 func NormalizeCodexInputAudio(body []byte) []byte {
 	if len(body) == 0 || !bytes.Contains(body, []byte(`"input_audio"`)) {
 		return body
