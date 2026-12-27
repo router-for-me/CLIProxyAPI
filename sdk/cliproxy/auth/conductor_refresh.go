@@ -1229,6 +1229,11 @@ func devinQuotaObservationRestored(auth, existing *Auth, now time.Time) bool {
 	weeklyRaw, hasWeeklyKey := auth.Quota.Signals["weekly_quota_remaining_percent"]
 	acuRaw, hasACUKey := auth.Quota.Signals["acu_remaining"]
 	dollarsRaw, hasDollarsKey := auth.Quota.Signals["dollars_remaining"]
+	_, hasACULimitKey := auth.Quota.Signals["acu_limit"]
+	_, hasDollarsLimitKey := auth.Quota.Signals["dollars_limit"]
+	if (hasACULimitKey && !hasACUKey) || (hasDollarsLimitKey && !hasDollarsKey) {
+		return false
+	}
 	if !hasDailyKey && !hasWeeklyKey && !hasACUKey && !hasDollarsKey {
 		return false
 	}

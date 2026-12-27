@@ -470,4 +470,69 @@ func TestParseGetUserStatusResponse_PrimaryACUFallbackAndEdgeCases(t *testing.T)
 			}
 		}
 	})
+
+	t.Run("invalid ACU or dollar consumption with positive cap omits remaining balance", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			consumedTag protowire.Number
+			limitTag    protowire.Number
+			prefix      string
+			badValue    float64
+		}{
+			{name: "acu NaN", consumedTag: 19, limitTag: 20, prefix: "acu", badValue: math.NaN()},
+			{name: "acu +Inf", consumedTag: 19, limitTag: 20, prefix: "acu", badValue: math.Inf(1)},
+			{name: "acu negative", consumedTag: 19, limitTag: 20, prefix: "acu", badValue: -5},
+			{name: "dollars NaN", consumedTag: 21, limitTag: 22, prefix: "dollars", badValue: math.NaN()},
+			{name: "dollars -Inf", consumedTag: 21, limitTag: 22, prefix: "dollars", badValue: math.Inf(-1)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var planStatus []byte
+				planStatus = protowire.AppendTag(planStatus, tc.consumedTag, protowire.Fixed64Type)
+				planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(tc.badValue))
+				planStatus = protowire.AppendTag(planStatus, tc.limitTag, protowire.Fixed64Type)
+				planStatus = protowire.AppendFixed64(planStatus, math.Float64bits(200))
+
+				var userStatus []byte
+				userStatus = protowire.AppendTag(userStatus, 13, protowire.BytesType)
+				userStatus = protowire.AppendBytes(userStatus, planStatus)
+
+				var resp []byte
+				resp = protowire.AppendTag(resp, 1, protowire.BytesType)
+				resp = protowire.AppendBytes(resp, userStatus)
+
+				status, err := ParseGetUserStatusResponse(resp)
+				if err != nil {
+					t.Fatalf("ParseGetUserStatusResponse failed: %v", err)
+				}
+				signals := map[string]string{
+					tc.prefix + "_consumed":          "10",
+					tc.prefix + "_remaining":         "190",
+					tc.prefix + "_remaining_percent": "95%",
+				}
+				status.ApplyQuotaSignals(signals)
+				if got := signals[tc.prefix+"_limit"]; got != "200" {
+					t.Errorf("%s_limit = %q, want 200", tc.prefix, got)
+				}
+				for _, suffix := range []string{"_consumed", "_remaining", "_remaining_percent"} {
+					if got, exists := signals[tc.prefix+suffix]; exists {
+						t.Errorf("invalid consumption must omit %s%s, got %q", tc.prefix, suffix, got)
+					}
+				}
+			})
+		}
+
+		// Direct struct construction with NaN consumption must behave identically.
+		direct := &DevinUserStatus{ACUConsumed: math.NaN(), ACULimit: 200}
+		directSignals := map[string]string{"acu_remaining": "200", "acu_remaining_percent": "100%"}
+		direct.ApplyQuotaSignals(directSignals)
+		if directSignals["acu_limit"] != "200" {
+			t.Errorf("direct acu_limit = %q, want 200", directSignals["acu_limit"])
+		}
+		for _, key := range []string{"acu_consumed", "acu_remaining", "acu_remaining_percent"} {
+			if got, exists := directSignals[key]; exists {
+				t.Errorf("direct NaN consumption must omit %q, got %q", key, got)
+			}
+		}
+	})
 }

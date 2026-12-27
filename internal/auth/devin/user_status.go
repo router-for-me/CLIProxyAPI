@@ -48,8 +48,10 @@ type DevinUserStatus struct {
 	PlanStart                   time.Time `json:"plan_start,omitempty"`
 	PlanEnd                     time.Time `json:"plan_end,omitempty"`
 
-	hasDailyQuota  bool
-	hasWeeklyQuota bool
+	hasDailyQuota          bool
+	hasWeeklyQuota         bool
+	invalidACUConsumed     bool
+	invalidDollarsConsumed bool
 }
 
 // EffectiveACULimit returns the positive plan-period ACU cap, falling back to
@@ -113,7 +115,7 @@ func formatDevinQuotaFloat(v float64) string {
 	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 
-func applyUsageBudgetSignals(signals map[string]string, prefix string, active bool, rawUsed, limit float64) {
+func applyUsageBudgetSignals(signals map[string]string, prefix string, active bool, rawUsed float64, invalidUsed bool, limit float64) {
 	consumedKey := prefix + "_consumed"
 	limitKey := prefix + "_limit"
 	remainingKey := prefix + "_remaining"
@@ -125,10 +127,18 @@ func applyUsageBudgetSignals(signals map[string]string, prefix string, active bo
 		delete(signals, percentKey)
 		return
 	}
-	used := rawUsed
-	if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
-		used = 0
+	if invalidUsed || math.IsNaN(rawUsed) || math.IsInf(rawUsed, 0) || rawUsed < 0 {
+		delete(signals, consumedKey)
+		delete(signals, remainingKey)
+		delete(signals, percentKey)
+		if limit > 0 {
+			signals[limitKey] = formatDevinQuotaFloat(limit)
+		} else {
+			delete(signals, limitKey)
+		}
+		return
 	}
+	used := rawUsed
 	signals[consumedKey] = formatDevinQuotaFloat(used)
 	if limit > 0 {
 		remaining := limit - used
@@ -185,8 +195,8 @@ func (s *DevinUserStatus) ApplyQuotaSignals(signals map[string]string) {
 		delete(signals, "weekly_quota_reset_at")
 	}
 
-	applyUsageBudgetSignals(signals, "acu", hasACU, s.ACUConsumed, s.EffectiveACULimit())
-	applyUsageBudgetSignals(signals, "dollars", hasDollars, s.DollarsConsumed, s.EffectiveDollarsLimit())
+	applyUsageBudgetSignals(signals, "acu", hasACU, s.ACUConsumed, s.invalidACUConsumed, s.EffectiveACULimit())
+	applyUsageBudgetSignals(signals, "dollars", hasDollars, s.DollarsConsumed, s.invalidDollarsConsumed, s.EffectiveDollarsLimit())
 
 	if !s.PlanStart.IsZero() {
 		signals["plan_start"] = s.PlanStart.Format(time.RFC3339)
@@ -422,22 +432,48 @@ func parsePlanStatus(data []byte, status *DevinUserStatus, nestedPlan *devinPlan
 			rem = rem[m:]
 
 			f := math.Float64frombits(val)
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				continue
-			}
+			nonFinite := math.IsNaN(f) || math.IsInf(f, 0)
 			switch num {
 			case 19:
-				status.ACUConsumed = f
+				if nonFinite || f < 0 {
+					status.ACUConsumed = 0
+					status.invalidACUConsumed = true
+				} else {
+					status.ACUConsumed = f
+					status.invalidACUConsumed = false
+				}
 			case 20:
-				status.ACULimit = f
+				if nonFinite {
+					status.ACULimit = 0
+				} else {
+					status.ACULimit = f
+				}
 			case 21:
-				status.DollarsConsumed = f
+				if nonFinite || f < 0 {
+					status.DollarsConsumed = 0
+					status.invalidDollarsConsumed = true
+				} else {
+					status.DollarsConsumed = f
+					status.invalidDollarsConsumed = false
+				}
 			case 22:
-				status.DollarsLimit = f
+				if nonFinite {
+					status.DollarsLimit = 0
+				} else {
+					status.DollarsLimit = f
+				}
 			case 23:
-				status.PrimaryACULimit = f
+				if nonFinite {
+					status.PrimaryACULimit = 0
+				} else {
+					status.PrimaryACULimit = f
+				}
 			case 24:
-				status.PrimaryDollarsLimit = f
+				if nonFinite {
+					status.PrimaryDollarsLimit = 0
+				} else {
+					status.PrimaryDollarsLimit = f
+				}
 			}
 
 		default:

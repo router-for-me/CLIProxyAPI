@@ -1774,3 +1774,44 @@ func TestDevinRefresh_DollarsQuotaRestoration(t *testing.T) {
 		t.Fatalf("positive dollars remaining refresh must release credential cooldown, got unavailable=%v quota=%+v", final.Unavailable, final.Quota)
 	}
 }
+
+func TestDevinRefresh_InvalidConsumptionBlocksQuotaRestoration(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	m, auth, model, sibling := devinRefreshAuthFixture(t, "devin-refresh-invalid-consumption")
+	recoverAt := time.Now().Add(24 * time.Hour)
+	base := devinExhaustedAuth(t, m, auth.ID, model, sibling, recoverAt)
+
+	now := time.Now()
+	// ACU-only refresh where invalid consumption omitted acu_remaining while keeping acu_limit.
+	invalidOnly := base.Clone()
+	invalidOnly.Quota.Signals = map[string]string{
+		"acu_limit": "200",
+	}
+	invalidOnly.Quota.ObservedAt = now.Add(-time.Minute)
+	invalidOnly.LastRefreshedAt = now.Add(-time.Minute)
+	if _, err := m.UpdateRefreshedAuth(context.Background(), base, invalidOnly); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (invalid ACU only): %v", err)
+	}
+	afterInvalidOnly, _ := m.GetByID(auth.ID)
+	if !afterInvalidOnly.Quota.Exceeded {
+		t.Fatal("invalid ACU consumption refresh must not release active credential quota cooldown")
+	}
+
+	// Mixed refresh where dollars consumption was invalid (dollars_limit present without dollars_remaining)
+	// must also refuse restoration even when another positive quota signal is present.
+	mixedInvalid := afterInvalidOnly.Clone()
+	mixedInvalid.Quota.Signals = map[string]string{
+		"dollars_limit":                  "10000",
+		"daily_quota_remaining_percent":  "100%",
+		"weekly_quota_remaining_percent": "100%",
+	}
+	mixedInvalid.Quota.ObservedAt = now
+	mixedInvalid.LastRefreshedAt = now
+	if _, err := m.UpdateRefreshedAuth(context.Background(), afterInvalidOnly, mixedInvalid); err != nil {
+		t.Fatalf("UpdateRefreshedAuth (mixed invalid dollars): %v", err)
+	}
+	afterMixed, _ := m.GetByID(auth.ID)
+	if !afterMixed.Quota.Exceeded {
+		t.Fatal("invalid dollars consumption refresh must block quota restoration even with other positive signals")
+	}
+}
