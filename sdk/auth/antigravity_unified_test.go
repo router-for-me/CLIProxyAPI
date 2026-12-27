@@ -228,6 +228,31 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 	}
 }
 
+func TestAntigravityModelProbeAccountTrack(t *testing.T) {
+	const daily = "https://daily-cloudcode-pa.googleapis.com"
+	business := map[string]any{"oauth_client": "unified", "account_track": "business"}
+	for _, tc := range []struct {
+		base     string
+		metadata map[string]any
+		want     string
+	}{
+		{daily, nil, ""},
+		{daily, map[string]any{"oauth_client": "unified"}, "consumer"},
+		{daily, business, "business"},
+		{"https://proxy.example.com", business, ""},
+	} {
+		req, errReq := (AntigravityModelProbeRequest{
+			BaseURLs: []string{tc.base}, AccessToken: "token", AccountTrack: AntigravityAccountTrack(tc.metadata),
+		}).NewRequest(t.Context())
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		if got := req.Header.Get(antigravity.AccountTrackHeader); got != tc.want {
+			t.Errorf("%s: track = %q, want %q", tc.base, got, tc.want)
+		}
+	}
+}
+
 func TestFetchAntigravityProjectIDWithTierForMetadataAccountTrack(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

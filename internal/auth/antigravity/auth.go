@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -1781,7 +1782,7 @@ func (o *AntigravityAuth) ClaimBankedQuotaReset(ctx context.Context, accessToken
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", o.shortUserAgent())
-	ApplyAccountTrackHeader(req.Header, o.AccountTrack())
+	antigravityhttp.ApplyAccountTrack(req, o.AccountTrack())
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
@@ -1923,7 +1924,7 @@ func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", userAgent)
-	ApplyAccountTrackHeader(req.Header, o.AccountTrack())
+	antigravityhttp.ApplyAccountTrack(req, o.AccountTrack())
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {

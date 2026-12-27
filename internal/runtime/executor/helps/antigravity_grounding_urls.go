@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	log "github.com/sirupsen/logrus"
@@ -158,7 +159,7 @@ func resolveAntigravityGroundingURLViaRewriteURIWithClientTrack(ctx context.Cont
 	req.Header.Set("Authorization", "Bearer "+trimmedToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
-	antigravity.ApplyAccountTrackHeader(req.Header, accountTrack)
+	antigravityhttp.ApplyAccountTrack(req, accountTrack)
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {

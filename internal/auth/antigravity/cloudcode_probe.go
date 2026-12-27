@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 )
 
 const (
@@ -70,6 +71,6 @@ func (probe CloudCodeProbeRequest) NewRequest(ctx context.Context, path, endpoin
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", ua)
-	ApplyAccountTrackHeader(req.Header, probe.AccountTrack)
+	antigravityhttp.ApplyAccountTrack(req, probe.AccountTrack)
 	return req, nil
 }

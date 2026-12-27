@@ -577,6 +577,29 @@ func TestAntigravityExecutorAccountTrackRedirectGuard(t *testing.T) {
 		},
 	}
 
+	t.Run("custom Host is checked before automatic injection", func(t *testing.T) {
+		exec := NewAntigravityExecutor(&config.Config{})
+		custom := auth.Clone()
+		custom.Attributes = map[string]string{"header:Host": "proxy.example.com"}
+		ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Host != "proxy.example.com" || req.Header.Get("X-Aicode-Account-Track") != "" {
+				t.Error("automatic Account-Track did not respect the final Host")
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}))
+		req, errReq := http.NewRequest(http.MethodPost, antigravityBaseURLDaily+"/v1internal:generateContent", http.NoBody)
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		resp, errDo := exec.HttpRequest(ctx, custom, req)
+		if errDo != nil {
+			t.Fatal(errDo)
+		}
+		if errClose := resp.Body.Close(); errClose != nil {
+			t.Fatal(errClose)
+		}
+	})
+
 	t.Run("HttpRequest injects Account-Track on trusted v1internal target and strips on untrusted redirect", func(t *testing.T) {
 		exec := NewAntigravityExecutor(&config.Config{})
 		type hop struct {
