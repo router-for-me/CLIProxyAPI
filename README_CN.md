@@ -349,8 +349,4 @@ CLIProxyAPI 的 Rust 移植版，读取相同的 `config.yaml` 和认证文件�
 
 ## 写给所有中国网友的
 
-QQ 群：1081218164
-
-或
-
 Telegram 群：https://t.me/CLIProxyAPI
