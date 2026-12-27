@@ -401,3 +401,71 @@ func TestRegisterModelsForAuth_DevinSWE16SlowIncluded(t *testing.T) {
 		t.Errorf("DisplayName = %q, want 'SWE-1.6 Slow'", foundSlow.DisplayName)
 	}
 }
+
+func TestRegisterModelsForAuth_OpenAICompatibilityUnlistedStaysRoutable(t *testing.T) {
+	service := &Service{
+		cfg: &config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{
+				{
+					Name:    "unlistedprov",
+					BaseURL: "https://example.com/v1",
+					Models: []config.OpenAICompatibilityModel{
+						{Name: "BAAI/bge-m3", Alias: "unlisted-bge", Unlisted: true},
+						{Name: "upstream-chat", Alias: "unlisted-chat"},
+					},
+				},
+			},
+		},
+	}
+	auth := &coreauth.Auth{
+		ID:       "auth-openai-compat-unlisted",
+		Provider: "openai-compatibility",
+		Status:   coreauth.StatusActive,
+		Prefix:   "team",
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"compat_name":  "unlistedprov",
+			"provider_key": "unlistedprov",
+		},
+	}
+
+	modelRegistry := internalregistry.GetGlobalRegistry()
+	modelRegistry.UnregisterClient(auth.ID)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+
+	service.registerModelsForAuth(context.Background(), auth)
+
+	// Routable: plain and prefixed names resolve to the compat provider.
+	for _, id := range []string{"unlisted-bge", "team/unlisted-bge"} {
+		providers := modelRegistry.GetModelProviders(id)
+		if len(providers) != 1 || providers[0] != "unlistedprov" {
+			t.Fatalf("GetModelProviders(%q) = %v, want [unlistedprov]", id, providers)
+		}
+		info := internalregistry.LookupModelInfo(id, "unlistedprov")
+		if info == nil || !info.Unlisted {
+			t.Fatalf("LookupModelInfo(%q) = %+v, want unlisted registration", id, info)
+		}
+	}
+
+	// Not listed anywhere a catalog is built, while the listed sibling is.
+	for _, model := range modelRegistry.GetAvailableModels("openai") {
+		id, _ := model["id"].(string)
+		if id == "unlisted-bge" || id == "team/unlisted-bge" {
+			t.Fatalf("unlisted model %q leaked into /v1/models listing", id)
+		}
+	}
+	for _, model := range modelRegistry.GetAvailableModelInfos() {
+		if model.ID == "unlisted-bge" || model.ID == "team/unlisted-bge" {
+			t.Fatalf("unlisted model %q leaked into GetAvailableModelInfos", model.ID)
+		}
+	}
+	listed := false
+	for _, model := range modelRegistry.GetAvailableModels("openai") {
+		if id, _ := model["id"].(string); id == "unlisted-chat" {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatal("listed sibling unlisted-chat should still be listed")
+	}
+}
