@@ -186,40 +186,8 @@ func (m *Manager) queueRefreshUnschedule(authID string) {
 	loop.remove(authID)
 }
 
-// codexAutoRefreshUnavailable mirrors the executor's local renewal requirements.
-// Runtime evaluators and Home retain control over their own refresh mechanisms.
-func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
-	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || m.HomeEnabled() {
-		return false
-	}
-	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		return false
-	}
-	// Intentionally ignore refreshToken: the local Codex executor only reads refresh_token.
-	if authMetadataString(a, "refresh_token") != "" {
-		return false
-	}
-	_, hasSIWC, _ := CodexSIWCNeedsRefresh(a, now)
-	return !hasSIWC
-}
-
-// claudeRefreshUnavailable mirrors the local Claude executor's renewal requirements.
-// Runtime evaluators and Home retain control over their own refresh mechanisms.
-func (m *Manager) claudeRefreshUnavailable(a *Auth) bool {
-	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "claude") || m.HomeEnabled() {
-		return false
-	}
-	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
-		return false
-	}
-	return authRefreshToken(a) == ""
-}
-
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.claudeRefreshUnavailable(a) || m.shouldSkipAntigravityTOSRefresh(a) {
-		return false
-	}
-	check := m.antigravityRefreshPolicy(a).CredentialCheck(a, now, refreshCheckInterval, true, standaloneRefreshCapabilities(a))
+	check := m.antigravityRefreshPolicy(a).CredentialCheck(a, now, refreshCheckInterval, true, m.refreshCapabilities(a))
 	if check.EvaluateRuntime {
 		return a.Runtime.(RefreshEvaluator).ShouldRefresh(now, a)
 	}
@@ -2140,7 +2108,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if bulk, _ := ctx.Value(bulkForceRefreshContextKey{}).(bool); bulk && m.shouldSkipAntigravityBulkRefresh(auth) {
 		return nil, errBulkRefreshAntigravityPaused
 	}
-	if authDisallowsRefresh(auth) || m.claudeRefreshUnavailable(auth) {
+	if authDisallowsRefresh(auth) || m.refreshCapabilities(auth).claudeRefreshUnavailable(auth) {
 		return nil, errors.New("auth does not support token refresh")
 	}
 	if exec == nil {
@@ -3136,7 +3104,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !authDisallowsRefresh(auth) && !m.claudeRefreshUnavailable(auth) && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && auth.Status != StatusDisabled && !authDisallowsRefresh(auth) && !m.refreshCapabilities(auth).claudeRefreshUnavailable(auth) && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}

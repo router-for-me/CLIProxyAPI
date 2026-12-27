@@ -172,6 +172,11 @@ func (h *Host) ModelsForProvider(provider string) []ModelInfo {
 	return registryModelsToPluginModels(h.inner.ModelsForProvider(provider))
 }
 
+// CanRefreshAuth reports whether a live auth provider matches this credential.
+func (h *Host) CanRefreshAuth(auth *coreauth.Auth) bool {
+	return h != nil && h.inner != nil && h.inner.CanRefreshAuth(auth)
+}
+
 // RefreshAuth lets plugin auth providers refresh a credential.
 func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (*coreauth.Auth, bool, error) {
 	if h == nil || h.inner == nil {
