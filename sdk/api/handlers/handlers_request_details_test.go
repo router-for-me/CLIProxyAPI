@@ -187,7 +187,7 @@ func TestGetRequestDetails_UnknownModelErrorResistsJSONInjection(t *testing.T) {
 	}
 }
 
-func TestGetRequestDetails_ImageModelReturns503(t *testing.T) {
+func TestGetRequestDetails_RejectsImageOnlyModelsAsBadRequest(t *testing.T) {
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
 
 	imageOnlyModels := []string{
@@ -219,8 +219,8 @@ func TestGetRequestDetails_ImageModelReturns503(t *testing.T) {
 			if errMsg == nil {
 				t.Fatalf("expected error for %s, got nil", model)
 			}
-			if errMsg.StatusCode != http.StatusServiceUnavailable {
-				t.Fatalf("unexpected status code: got %d want %d", errMsg.StatusCode, http.StatusServiceUnavailable)
+			if errMsg.StatusCode != http.StatusBadRequest {
+				t.Fatalf("unexpected status code: got %d want %d", errMsg.StatusCode, http.StatusBadRequest)
 			}
 			if errMsg.Error == nil {
 				t.Fatalf("expected error message, got nil")
@@ -230,6 +230,29 @@ func TestGetRequestDetails_ImageModelReturns503(t *testing.T) {
 				t.Fatalf("unexpected error message: %q", msg)
 			}
 		})
+	}
+}
+
+func TestProvidersForExecution_LazyCatalogOnlyOnLookupMiss(t *testing.T) {
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.RefreshMode = "lazy"
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	var lookups []string
+	manager.SetLazyAntigravityCatalogResolver(func(_ context.Context, model string) {
+		lookups = append(lookups, model)
+	})
+	handler := NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+
+	const missing = "missing-model-for-lazy-catalog-test"
+	for _, model := range []string{"test/gpt-image-2(auto)", "test/grok-tts", missing} {
+		_, _, errMsg := handler.providersForExecution(model, model, false, modelRouteDecision{}, modelExecutionOptions{}, t.Context())
+		if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+			t.Fatalf("providersForExecution(%q) error = %+v, want bad request", model, errMsg)
+		}
+	}
+	if !reflect.DeepEqual(lookups, []string{missing}) {
+		t.Fatalf("catalog lookups = %v, want only %q", lookups, missing)
 	}
 }
 
@@ -266,8 +289,8 @@ func TestValidateImageOnlyModel_AllowsImageEndpoints(t *testing.T) {
 			}
 			if errMsg := handler.validateImageOnlyModel(model, false); errMsg == nil {
 				t.Fatalf("validateImageOnlyModel(%q, false) = nil, want image-only error", model)
-			} else if errMsg.StatusCode != http.StatusServiceUnavailable {
-				t.Fatalf("unexpected status code: got %d want %d", errMsg.StatusCode, http.StatusServiceUnavailable)
+			} else if errMsg.StatusCode != http.StatusBadRequest {
+				t.Fatalf("unexpected status code: got %d want %d", errMsg.StatusCode, http.StatusBadRequest)
 			}
 		})
 	}

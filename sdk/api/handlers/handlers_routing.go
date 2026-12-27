@@ -321,12 +321,7 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 		}
 		return []string{routeDecision.Provider}, normalizedModel, nil
 	}
-	providers, model, errMsg := h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
-	if len(requestContexts) > 0 && h != nil && h.AuthManager != nil && errMsg != nil && errMsg.StatusCode == http.StatusBadRequest && len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
-		h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
-		return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel)
-	}
-	return providers, model, errMsg
+	return h.getRequestDetailsWithOptions(modelName, allowImageModel, execOptions.AllowSpeechModel, requestContexts...)
 }
 
 // ResolveRequestedModelName resolves the special "auto" model name while respecting
@@ -349,7 +344,7 @@ func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
 	return resolvedBase
 }
 
-func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
+func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool, requestContexts ...context.Context) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
 	resolvedModelName := h.ResolveRequestedModelName(modelName)
 
 	parsed := thinking.ParseSuffix(resolvedModelName)
@@ -369,6 +364,14 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	providers = RegisteredModelProviders(resolvedModelName, baseModel)
 
 	if len(providers) == 0 {
+		// Retry a catalog miss once. A model on the wrong endpoint also returns
+		// 400, but loading the catalog cannot make that request valid.
+		if len(requestContexts) > 0 && h != nil && h.AuthManager != nil &&
+			len(RegisteredModelProviders(modelName, thinking.ParseSuffix(modelName).ModelName)) == 0 {
+			h.AuthManager.EnsureLazyAntigravityCatalog(requestContexts[0], modelName)
+			return h.getRequestDetailsWithOptions(modelName, allowImageModel, allowSpeechModel)
+		}
+
 		// The client asked for a model this proxy cannot route. Report it as a request
 		// error so streaming clients receive an actionable message instead of a
 		// gateway failure they would keep retrying. 400 is used rather than 404 to keep
@@ -412,7 +415,7 @@ func (h *BaseAPIHandler) validateImageOnlyModel(modelName string, allowImageMode
 	}
 	if isOpenAIImageOnlyModel(baseModel) && !allowImageModel {
 		return &interfaces.ErrorMessage{
-			StatusCode: http.StatusServiceUnavailable,
+			StatusCode: http.StatusBadRequest,
 			Error:      fmt.Errorf("model %s is only supported on /v1/images/generations and /v1/images/edits", routeModelBaseName(baseModel)),
 		}
 	}
