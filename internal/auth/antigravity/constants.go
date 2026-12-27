@@ -2,9 +2,10 @@
 package antigravity
 
 import (
-	"net/http"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 )
 
 // OAuth client credentials and configuration
@@ -22,11 +23,9 @@ const (
 	OAuthClientConsumer    = "consumer"
 	OAuthClientUnified     = "unified"
 
-	// AccountTrackHeader selects the Cloud Code account track (required on v1internal
-	// requests minted by UnifiedClientID to access consumer/workspace accounts).
-	AccountTrackHeader   = "X-Aicode-Account-Track"
-	AccountTrackConsumer = "consumer"
-	AccountTrackBusiness = "business"
+	AccountTrackHeader   = antigravityhttp.AccountTrackHeader
+	AccountTrackConsumer = antigravityhttp.AccountTrackConsumer
+	AccountTrackBusiness = antigravityhttp.AccountTrackBusiness
 )
 
 // IsUnifiedOAuthMetadata reports whether credential metadata belongs to a
@@ -92,33 +91,6 @@ func UnifiedRefreshScopeForMetadata(metadata map[string]any) string {
 		return strings.Join(UnifiedBusinessScopes, " ")
 	}
 	return strings.Join(Scopes, " ")
-}
-
-// ApplyAccountTrackHeader sets X-Aicode-Account-Track on headers when track is
-// non-empty and not already present.
-func ApplyAccountTrackHeader(headers http.Header, track string) {
-	if headers == nil {
-		return
-	}
-	if trimmed := strings.TrimSpace(track); trimmed != "" && headers.Get(AccountTrackHeader) == "" {
-		headers.Set(AccountTrackHeader, trimmed)
-	}
-}
-
-// IsCloudCodeV1InternalHost reports whether host is a trusted Google Cloud Code
-// v1internal endpoint host (such as daily-cloudcode-pa.googleapis.com or cloudcode-pa.googleapis.com).
-func IsCloudCodeV1InternalHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return false
-	}
-	if h == "cloudcode-pa.googleapis.com" {
-		return true
-	}
-	return strings.HasSuffix(h, "-cloudcode-pa.googleapis.com") ||
-		strings.HasSuffix(h, ".cloudcode-pa.googleapis.com") ||
-		strings.HasSuffix(h, "-cloudcode-pa.sandbox.googleapis.com") ||
-		strings.HasSuffix(h, ".cloudcode-pa.sandbox.googleapis.com")
 }
 
 // HasRequiredAntigravityScopes reports whether scope includes both cloud-platform

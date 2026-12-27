@@ -1655,7 +1655,7 @@ func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (ref
 	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
 		return nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
 	}
-	record, authProv := a.host.authProviderCredentialEntryForAuth(auth)
+	record, authProv := a.host.authProviderCredentialEntryForAuth(auth, true)
 	if record == nil || authProv == nil {
 		return auth.Clone(), nil
 	}

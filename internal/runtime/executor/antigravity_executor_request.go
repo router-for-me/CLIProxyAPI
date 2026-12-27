@@ -24,6 +24,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -385,9 +386,6 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
-	if auth != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") && !cliproxyauth.IsAntigravityAICodeHost(fullURL) {
-		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
-	}
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -408,6 +406,7 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if helps.ShouldOmitAntigravityUserProjectHeader(auth, fullURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -1837,25 +1836,12 @@ func withAntigravityUserProjectRedirectGuard(client *http.Client, auth *cliproxy
 	}
 	authMode := helps.AntigravityAuthMode(auth)
 	copied := *client
-	previous := copied.CheckRedirect
+	checkRedirect := antigravityhttp.AccountTrackRedirectPolicy(copied.CheckRedirect)
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req != nil && req.URL != nil {
-			if antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
-				req.Header.Del("X-Goog-User-Project")
-			}
-			if !strings.EqualFold(req.URL.Scheme, "https") ||
-				!antigravity.IsCloudCodeV1InternalHost(req.URL.Hostname()) ||
-				!strings.HasPrefix(req.URL.Path, "/v1internal") {
-				req.Header.Del(antigravity.AccountTrackHeader)
-			}
+		if req != nil && req.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(authMode, req.URL.String()) {
+			req.Header.Del("X-Goog-User-Project")
 		}
-		if previous != nil {
-			return previous(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
+		return checkRedirect(req, via)
 	}
 	return &copied
 }

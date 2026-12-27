@@ -123,6 +123,7 @@ type Host struct {
 	runtimeConfig                      *config.Config
 	authManager                        *coreauth.Manager
 	modelExecutor                      modelExecutor
+	modelCatalogSource                 atomic.Value        // ModelCatalogSource; callbacks can run during plugin reload.
 	modelClientIDs                     map[string]struct{} // Reserved for future use; catalog-only plugins do not populate it.
 	executorModelClientIDs             map[string]struct{}
 	modelProviders                     map[string]string

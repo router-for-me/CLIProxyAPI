@@ -26,6 +26,7 @@ import (
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -1229,12 +1230,6 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
 
 	if httpReq.URL != nil {
-		if auth != nil &&
-			strings.EqualFold(httpReq.URL.Scheme, "https") &&
-			antigravity.IsCloudCodeV1InternalHost(httpReq.URL.Hostname()) &&
-			strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
-			antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
-		}
 		if host := strings.TrimSpace(httpReq.URL.Host); host != "" {
 			httpReq.Host = host
 		}
@@ -1244,6 +1239,9 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	if auth != nil {
+		antigravityhttp.ApplyAccountTrack(httpReq, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 	if httpReq.URL != nil && antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), httpReq.URL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}

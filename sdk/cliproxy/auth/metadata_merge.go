@@ -51,7 +51,7 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				// These describe the current OAuth grant, not operator policy.
 				continue
 			case "antigravity_capability_hints":
-				if granted, known := target.Metadata["aicode_scope_granted"].(bool); known && !granted {
+				if AntigravityAICodeScope(target.Metadata) == AICodeScopeDenied {
 					continue
 				}
 			}

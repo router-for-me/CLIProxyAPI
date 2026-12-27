@@ -51,6 +51,25 @@ func TestAuthProviderDiscovery(t *testing.T) {
 	}
 }
 
+func TestCanRefreshAuthMatchesProviderAndPortalWithoutBinding(t *testing.T) {
+	host := newHostWithRecords(capabilityRecord{
+		id: "auth-plugin",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+			AuthProvider: fakeAuthProvider{identifier: "portal"},
+		}},
+	})
+	if !host.CanRefreshAuth(&coreauth.Auth{Provider: "portal"}) {
+		t.Fatal("direct provider was not matched")
+	}
+	a := &coreauth.Auth{Provider: "claude", Attributes: map[string]string{"oauth_provider": "portal"}}
+	if !host.CanRefreshAuth(a) {
+		t.Fatal("credential-specific portal was not matched")
+	}
+	if host.CanRefreshAuth(&coreauth.Auth{Provider: a.Provider}) {
+		t.Fatal("checking one credential bound its portal to unrelated credentials")
+	}
+}
+
 func TestParseAuthDefaultsProviderFromRequest(t *testing.T) {
 	host := newHostWithRecords(capabilityRecord{
 		id: "auth-plugin",
