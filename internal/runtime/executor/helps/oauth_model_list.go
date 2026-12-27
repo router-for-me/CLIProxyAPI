@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -72,9 +73,13 @@ func NewCodexModelListRequest(ctx context.Context, cfg *config.Config, auth *cli
 
 // FetchModelList sends a model list request through the credential's proxy
 // settings, with the TLS fingerprint the executors use for the provider host,
-// and returns the body of a successful answer. It sets no deadline of its own:
-// the request context ends it.
+// and returns the body of a successful answer. The credential's own header
+// overrides are applied last, as the executors do. It sets no deadline of its
+// own: the request context ends it.
 func FetchModelList(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, req *http.Request) ([]byte, error) {
+	if auth != nil {
+		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
+	}
 	resp, errDo := NewUtlsHTTPClient(ctx, cfg, auth, 0).Do(req)
 	if errDo != nil {
 		return nil, fmt.Errorf("model list request failed: %w", errDo)

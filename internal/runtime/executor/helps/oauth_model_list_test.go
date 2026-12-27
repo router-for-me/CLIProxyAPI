@@ -140,3 +140,50 @@ func TestFetchModelList(t *testing.T) {
 		t.Fatal("fetch from a closed server succeeded")
 	}
 }
+
+func TestFetchModelListAppliesCredentialHeaders(t *testing.T) {
+	var got http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"models":[]}`))
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name        string
+		auth        *cliproxyauth.Auth
+		wantAccount string
+		wantGateway string
+	}{
+		{"overrides", &cliproxyauth.Auth{
+			Metadata: map[string]any{"account_id": "acct-login"},
+			Attributes: map[string]string{
+				"header:Chatgpt-Account-Id": "acct-workspace",
+				"header:X-Gateway-Key":      "gateway-key",
+				"header:X-From-Client":      "$X-Client",
+			},
+		}, "acct-workspace", "gateway-key"},
+		{"no overrides", &cliproxyauth.Auth{Metadata: map[string]any{"account_id": "acct-login"}}, "acct-login", ""},
+		{"no credential", nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, errRequest := NewCodexModelListRequest(context.Background(), nil, tc.auth, server.URL, "codex-token")
+			if errRequest != nil {
+				t.Fatalf("NewCodexModelListRequest() error = %v", errRequest)
+			}
+			if _, errFetch := FetchModelList(context.Background(), nil, tc.auth, req); errFetch != nil {
+				t.Fatalf("FetchModelList() error = %v", errFetch)
+			}
+			for header, want := range map[string]string{
+				"Authorization":      "Bearer codex-token",
+				"Chatgpt-Account-Id": tc.wantAccount,
+				"X-Gateway-Key":      tc.wantGateway,
+				"X-From-Client":      "",
+			} {
+				if value := got.Get(header); value != want {
+					t.Fatalf("%s = %q, want %q", header, value, want)
+				}
+			}
+		})
+	}
+}
