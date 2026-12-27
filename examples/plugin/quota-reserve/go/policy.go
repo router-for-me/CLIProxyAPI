@@ -26,9 +26,9 @@ type config struct {
 }
 
 type window struct {
-	used      float64
-	reset     int64
-	estimated bool
+	used          float64
+	reset         int64
+	earliestReset int64
 }
 
 type account struct {
@@ -78,21 +78,22 @@ func readWindow(u *pluginapi.UsageRecord, prefix string, now int64) window {
 		return window{}
 	}
 	text := h.Get(prefix + resetKey)
-	var reset int64
+	var reset, earliestReset int64
 	if text == "" && u.Provider == "codex" && !u.RequestedAt.IsZero() {
-		// Relative WebSocket resets start at completion, not callback delivery.
 		seconds, errSeconds := strconv.ParseInt(h.Get(prefix+"-Reset-After-Seconds"), 10, 64)
 		if errSeconds != nil || seconds <= 0 || seconds > maxWindowSeconds {
 			return window{}
 		}
 		reset = u.RequestedAt.Add(u.Latency).Unix() + seconds
+		earliestReset = u.RequestedAt.Unix() + seconds
 	} else {
 		reset, err = strconv.ParseInt(text, 10, 64)
+		earliestReset = reset
 	}
-	if err != nil || reset <= now || reset > now+maxWindowSeconds {
+	if err != nil || reset < earliestReset || reset <= now || reset > now+maxWindowSeconds {
 		return window{}
 	}
-	return window{used: used, reset: reset, estimated: text == ""}
+	return window{used: used, reset: reset, earliestReset: earliestReset}
 }
 
 func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
@@ -124,23 +125,17 @@ func (p *policy) observe(u pluginapi.UsageRecord, now int64) {
 	}
 }
 
-// Absolute resets identify windows. Relative resets drift with completion
-// latency, so keep the peak and prefer an exact reset or the earliest estimate.
 func (w *window) merge(sample window, now int64) {
 	if sample.reset == 0 {
 		return
 	}
 	switch {
-	case w.reset <= now:
+	case w.reset <= now || sample.earliestReset > w.reset:
 		*w = sample
-	case w.estimated || sample.estimated:
-		peak := max(w.used, sample.used)
-		if !sample.estimated || (w.estimated && sample.reset < w.reset) {
-			*w = sample
-		}
-		w.used = peak
-	case sample.reset > w.reset || (sample.reset == w.reset && sample.used > w.used):
-		*w = sample
+	case sample.reset >= w.earliestReset:
+		w.earliestReset = max(w.earliestReset, sample.earliestReset)
+		w.reset = min(w.reset, sample.reset)
+		w.used = max(w.used, sample.used)
 	}
 }
 

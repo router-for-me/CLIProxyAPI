@@ -52,7 +52,9 @@ plugins:
 Use `1 <= reserve_percent <= throttle_percent <= 100`. Equal thresholds disable throttling.
 
 **This is not a hard cap.** Each process remembers peak usage per window until
-reset. Relative Codex resets are estimated from completion. Missing observations,
+reset. For relative Codex resets, the plugin adds the reported delay to both
+request start and completion. Overlapping reset ranges share a peak. A later,
+non-overlapping range starts a new window. Missing observations,
 expired windows and restarts allow normal routing. Concurrent requests and delayed
 updates can exceed the reserve. Existing streams continue; model-specific limits
 are not tracked.

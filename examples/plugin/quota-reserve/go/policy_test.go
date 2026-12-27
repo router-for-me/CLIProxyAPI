@@ -143,6 +143,37 @@ func TestCodexRelativeReset(t *testing.T) {
 	}
 }
 
+func TestCodexEstimatedWindowRollover(t *testing.T) {
+	previous := pluginapi.UsageRecord{
+		Provider: "codex", AuthIndex: "shared", RequestedAt: time.Unix(100, 0), Latency: 30 * time.Second,
+		ResponseHeaders: http.Header{
+			"X-Codex-Primary-Used-Percent":        {"90"},
+			"X-Codex-Primary-Reset-After-Seconds": {"400"},
+		},
+	}
+	for _, kind := range []string{"absolute", "relative"} {
+		t.Run(kind, func(t *testing.T) {
+			guard := newPolicy(t)
+			guard.observe(previous, 130)
+			if !guard.admit("shared", "", "before", 499).Terminate {
+				t.Fatal("previous window did not reserve quota")
+			}
+			next := sample("codex", "X-Codex-Primary", "1", 18500)
+			if kind == "relative" {
+				next.RequestedAt = time.Unix(501, 0)
+				next.Latency = time.Second
+				next.ResponseHeaders.Del("X-Codex-Primary-Reset-At")
+				next.ResponseHeaders.Set("X-Codex-Primary-Reset-After-Seconds", "17999")
+			}
+			guard.observe(next, 502)
+			guard.observe(previous, 503)
+			if guard.admit("shared", "", "after", 504).Terminate {
+				t.Fatal("previous peak carried into the new window")
+			}
+		})
+	}
+}
+
 func callPlugin(t *testing.T, p *policy, method string, input any, now int64) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(input)
