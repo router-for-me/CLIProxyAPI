@@ -176,6 +176,11 @@ func (caps RefreshCapabilities) claudeRefreshUnavailable(a *Auth) bool {
 		strings.EqualFold(strings.TrimSpace(a.Provider), "claude") && authRefreshToken(a) == ""
 }
 
+func (caps RefreshCapabilities) codexRefreshUnavailable(a *Auth, now time.Time) bool {
+	return a != nil && !caps.RemoteRenewal && !caps.RuntimeEvaluator &&
+		strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && !a.hasCodexRefreshGrant(now)
+}
+
 // CredentialRefreshCheck separates the next timer from a runtime evaluator,
 // which must only run when the caller actually checks whether work is due.
 type CredentialRefreshCheck struct {
@@ -194,8 +199,7 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 	}
 	// Only resolve plugin routes when the native grant and its projection are absent.
 	missingGrant := caps.claudeRefreshUnavailable(a) && !a.hasRenewalHint(claudeRenewalHintKey) ||
-		!caps.RemoteRenewal && !caps.RuntimeEvaluator && strings.EqualFold(strings.TrimSpace(a.Provider), "codex") &&
-			!a.hasCodexRefreshGrant(now) && !a.hasRenewalHint(codexRenewalHintKey)
+		caps.codexRefreshUnavailable(a, now) && !a.hasRenewalHint(codexRenewalHintKey)
 	if missingGrant && (caps.PluginRenewal == nil || !caps.PluginRenewal.CanRefreshAuth(a)) {
 		return CredentialRefreshCheck{}
 	}
@@ -271,6 +275,11 @@ func codexOuterMissingAccessToken(a *Auth) bool {
 func (m *Manager) refreshCapabilities(a *Auth) RefreshCapabilities {
 	caps := standaloneRefreshCapabilities(a)
 	caps.RemoteRenewal = m.HomeEnabled()
+	if m != nil && !caps.RemoteRenewal && !caps.RuntimeEvaluator && strings.EqualFold(authAttribute(a, AttributePluginOwned), "true") {
+		m.pluginRefresherMu.RLock()
+		caps.PluginRenewal = m.pluginRefresher
+		m.pluginRefresherMu.RUnlock()
+	}
 	return caps
 }
 
