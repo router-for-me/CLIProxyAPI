@@ -151,6 +151,7 @@ type claudeDiagnosticsEntry struct {
 	turnIndex         int
 	hasPrompt         bool
 	pinnedDate        string
+	release           *claudeCodeRelease // see KeepClaudeConversationVersion
 	minimumSequence   uint64
 	committedSequence uint64
 	lastAccess        uint64

@@ -63,6 +63,11 @@ func newClaudeHeaderTestRequest(t *testing.T, incoming http.Header) *http.Reques
 	return req.WithContext(context.WithValue(req.Context(), "gin", ginCtx))
 }
 
+// defaultClaudeUserAgent is the User-Agent sent when header-defaults configures none.
+func defaultClaudeUserAgent() string {
+	return "claude-cli/" + helps.DefaultClaudeVersion(context.Background(), nil) + " (external, cli)"
+}
+
 func assertClaudeFingerprint(t *testing.T, headers http.Header, userAgent, pkgVersion, runtimeVersion, osName, arch string) {
 	t.Helper()
 
@@ -84,7 +89,8 @@ func assertClaudeFingerprint(t *testing.T, headers http.Header, userAgent, pkgVe
 }
 
 func TestApplyClaudeHeaders_FastModeBetaIsConditional(t *testing.T) {
-	baseline := claudeCodeCLIBetas([]byte(`{"model":"claude-opus-5"}`), nil, false)
+	// The request goes to api.anthropic.com with an API key.
+	baseline := withClaudeBetaInCanonicalOrder(claudeCodeCLIBetas([]byte(`{"model":"claude-opus-5"}`), nil, false), claudeCyberVerificationBeta)
 	betasWithoutFastMode := baseline
 	betasWithFastMode := baseline + "," + claudeFastModeBeta
 
@@ -818,7 +824,7 @@ func TestClaudeExecutor_NonClaudeRequestUsesClaudeCode220CLIFingerprint(t *testi
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
 
-	assertClaudeFingerprint(t, seenHeaders, "claude-cli/2.1.354 (external, cli)", "0.128.0", "v26.12.1", "MacOS", "arm64")
+	assertClaudeFingerprint(t, seenHeaders, defaultClaudeUserAgent(), "0.128.0", "v26.12.1", "MacOS", "arm64")
 	if got := seenHeaders.Get("X-App"); got != "cli" {
 		t.Fatalf("X-App = %q, want cli", got)
 	}
@@ -830,8 +836,9 @@ func TestClaudeExecutor_NonClaudeRequestUsesClaudeCode220CLIFingerprint(t *testi
 	if len(system) != 2 {
 		t.Fatalf("system block count = %d, want 2: %s", len(system), seenBody)
 	}
-	if got := system[0].Get("text").String(); got != "x-anthropic-billing-header: cc_version=2.1.354.023; cc_entrypoint=cli;" {
-		t.Fatalf("billing header = %q, want 2.1.354 CLI fingerprint", got)
+	version := helps.DefaultClaudeVersion(context.Background(), nil)
+	if got := system[0].Get("text").String(); got != "x-anthropic-billing-header: cc_version="+version+"."+computeFingerprint("x", version)+"; cc_entrypoint=cli;" {
+		t.Fatalf("billing header = %q, want %s CLI fingerprint", got, version)
 	}
 	if got := system[1].Get("text").String(); got != claudeCodeCLIIdentity {
 		t.Fatalf("system[1].text = %q, want official CLI identity", got)
@@ -1064,7 +1071,7 @@ func TestClaudeExecutor_ConfirmedVSCodeAgentSDKRequestPreservesIdentity(t *testi
 
 	const sessionID = "22222222-3333-4444-8555-666666666666"
 	const userID = `{"device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","account_uuid":"","session_id":"22222222-3333-4444-8555-666666666666"}`
-	const vscodeUA = "claude-cli/2.1.354 (external, claude-vscode, agent-sdk/0.3.220)"
+	vscodeUA := "claude-cli/" + helps.DefaultClaudeVersion(context.Background(), nil) + " (external, claude-vscode, agent-sdk/0.3.220)"
 	const billingHeader = "x-anthropic-billing-header: cc_version=2.1.258.9cb; cc_entrypoint=claude-vscode;"
 	payload := []byte(`{"model":"claude-opus-4-6","system":[{"type":"text","text":` + fmt.Sprintf("%q", billingHeader) + `},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK.","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"vscode-agent-system"}],"messages":[{"role":"user","content":"x"}],"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `}}`)
 	incoming := http.Header{
@@ -1158,7 +1165,7 @@ func TestClaudeExecutor_CopiedVSCodeAgentSDKHeadersWithoutMetadataAreCloaked(t *
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
 
-	if got := seenHeaders.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
+	if got := seenHeaders.Get("User-Agent"); got != defaultClaudeUserAgent() {
 		t.Fatalf("User-Agent = %q, want CLI cloak", got)
 	}
 	if got := ojson.GetBytes(seenBody, "system.#").Int(); got != 3 {
@@ -1212,7 +1219,7 @@ func TestClaudeExecutor_AgentSDKEntrypointWithStrongSignalsUsesCLICloak(t *testi
 		t.Fatalf("Execute() error = %v", errExecute)
 	}
 
-	if got := seenHeaders.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
+	if got := seenHeaders.Get("User-Agent"); got != defaultClaudeUserAgent() {
 		t.Fatalf("User-Agent = %q, want CLI cloak", got)
 	}
 	if got := ojson.GetBytes(seenBody, "system.0.text").String(); !strings.Contains(got, "cc_entrypoint=cli;") {
@@ -9158,7 +9165,7 @@ func TestClaudeExecutor_ExecuteOAuthCustomToolMCPAliasRoundTrip(t *testing.T) {
 	if _, ok := claudeBillingCCHDigitsOffset(upstreamBody); !ok {
 		t.Fatalf("Claude OAuth custom BaseURL body is missing CCH: %s", upstreamBody)
 	}
-	if got := upstreamHeaders.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
+	if got := upstreamHeaders.Get("User-Agent"); got != defaultClaudeUserAgent() {
 		t.Fatalf("Messages User-Agent = %q, want CLI identity", got)
 	}
 	wantBetas := claudeCodeCLIBetas(payload, nil, true)
@@ -9238,7 +9245,7 @@ func TestClaudeExecutor_ExecuteStreamOAuthCustomToolMCPAliasRoundTrip(t *testing
 	if _, ok := claudeBillingCCHDigitsOffset(upstreamBody); !ok {
 		t.Fatalf("streaming Claude OAuth custom BaseURL body is missing CCH: %s", upstreamBody)
 	}
-	if got := upstreamHeaders.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
+	if got := upstreamHeaders.Get("User-Agent"); got != defaultClaudeUserAgent() {
 		t.Fatalf("streaming User-Agent = %q, want CLI identity", got)
 	}
 	wantBetas := claudeCodeCLIBetas(payload, nil, true)

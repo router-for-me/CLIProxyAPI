@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 )
 
 type claudeRefreshHandshakeTimeoutContextKey struct{}
+
+// claudeAPIRequestContextKey marks a request to Claude Code's first-party API. The
+// native client gives those another TLS profile than its OAuth requests.
+type claudeAPIRequestContextKey struct{}
 
 var claudeOAuthRefreshHeaderOrder = []string{
 	"Accept",
@@ -43,6 +48,23 @@ var claudeOAuthInspectHeaderOrder = []string{
 	"Connection",
 }
 
+// claudeModelListHeaderOrder is the order of Claude Code 2.1.358's model list
+// lookup. Its organization and bare-token routes send different subsets of it.
+var claudeModelListHeaderOrder = []string{
+	"Accept",
+	"Content-Type",
+	"User-Agent",
+	"Authorization",
+	"anthropic-version",
+	"anthropic-beta",
+	"anthropic-client-platform",
+	"x-organization-uuid",
+	"If-None-Match",
+	"Accept-Encoding",
+	"Host",
+	"Connection",
+}
+
 // claudeOAuthInspectTargets are the authenticated control-plane GET paths that
 // use claudeOAuthInspectHeaderOrder.
 var claudeOAuthInspectTargets = []string{
@@ -56,6 +78,9 @@ func claudeOAuthRequestHeaderOrder(method, requestTarget string) []string {
 			if strings.HasPrefix(requestTarget, target) {
 				return claudeOAuthInspectHeaderOrder
 			}
+		}
+		if strings.HasSuffix(requestTarget, claudeModelListRoute) {
+			return claudeModelListHeaderOrder
 		}
 	}
 	return claudeOAuthRefreshHeaderOrder
@@ -180,6 +205,19 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 	}
 }
 
+// claudeAPITLSClientHelloSpec is the profile of Claude Code 2.1.358's Axios
+// requests to its first-party API: the OAuth profile, with HTTP/1.1 offered
+// through ALPN right before the signature algorithms.
+func claudeAPITLSClientHelloSpec() *tls.ClientHelloSpec {
+	spec := claudeOAuthTLSClientHelloSpec()
+	index := slices.IndexFunc(spec.Extensions, func(extension tls.TLSExtension) bool {
+		_, isSignatureAlgorithms := extension.(*tls.SignatureAlgorithmsExtension)
+		return isSignatureAlgorithms
+	})
+	spec.Extensions = slices.Insert(spec.Extensions, index, tls.TLSExtension(&tls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}}))
+	return spec
+}
+
 // utlsRoundTripper uses Claude Code's OAuth control-plane TLS and HTTP/1.1
 // profile while retaining net/http proxy, cancellation, response parsing and
 // connection lifecycle semantics.
@@ -237,8 +275,13 @@ func (t *utlsRoundTripper) dialTLSContext(ctx context.Context, network, addr str
 		}
 		return nil, fmt.Errorf("claude oauth tls: split upstream address: %w", errSplit)
 	}
-	tlsConn := tls.UClient(conn, newClaudeOAuthTLSConfig(host, t.sessionCache), tls.HelloCustom)
-	if errPreset := tlsConn.ApplyPreset(claudeOAuthTLSClientHelloSpec()); errPreset != nil {
+	spec, sessionCache := claudeOAuthTLSClientHelloSpec(), t.sessionCache
+	if ctx.Value(claudeAPIRequestContextKey{}) != nil {
+		// The native client never resumes a session on these connections.
+		spec, sessionCache = claudeAPITLSClientHelloSpec(), nil
+	}
+	tlsConn := tls.UClient(conn, newClaudeOAuthTLSConfig(host, sessionCache), tls.HelloCustom)
+	if errPreset := tlsConn.ApplyPreset(spec); errPreset != nil {
 		if errClose := tlsConn.Close(); errClose != nil {
 			log.Debugf("claude oauth tls: close connection after preset failure: %v", errClose)
 		}

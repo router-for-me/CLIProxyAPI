@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -181,21 +182,23 @@ func TestClaude56ThinkingNormalizesBeforeBlockBinding(t *testing.T) {
 }
 
 func TestClaude56DefaultFingerprintBaselineMeets21354(t *testing.T) {
-	if got := helps.DefaultClaudeVersion(nil); got != "2.1.354" {
-		t.Fatalf("DefaultClaudeVersion(nil) = %q, want 2.1.354", got)
+	// Anthropic rejects these models for Claude Code releases before 2.1.354.
+	version := helps.DefaultClaudeVersion(context.Background(), nil)
+	if patch, ok := helps.ParseClaudeCodeVersion(defaultClaudeUserAgent()); !ok || patch < 354 {
+		t.Fatalf("DefaultClaudeVersion() = %q, want 2.1.354 or newer", version)
 	}
 
 	const userText = "hello 5.6"
-	wantFP := computeFingerprint(userText, "2.1.354")
-	wantBillingPrefix := "x-anthropic-billing-header: cc_version=2.1.354." + wantFP + "; cc_entrypoint=cli;"
+	wantFP := computeFingerprint(userText, version)
+	wantBillingPrefix := "x-anthropic-billing-header: cc_version=" + version + "." + wantFP + "; cc_entrypoint=cli;"
 
 	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) {
 			payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"` + userText + `"}]}`)
 			body, headers := runClaudeExecutorCapture(t, nil, "always", false, model, payload)
 
-			if got := headers.Get("User-Agent"); got != "claude-cli/2.1.354 (external, cli)" {
-				t.Fatalf("User-Agent = %q, want claude-cli/2.1.354 (external, cli)", got)
+			if got, want := headers.Get("User-Agent"), defaultClaudeUserAgent(); got != want {
+				t.Fatalf("User-Agent = %q, want %q", got, want)
 			}
 			gotBilling := ojson.GetBytes(body, "system.0.text").String()
 			if !strings.HasPrefix(gotBilling, wantBillingPrefix) {
@@ -204,7 +207,7 @@ func TestClaude56DefaultFingerprintBaselineMeets21354(t *testing.T) {
 		})
 	}
 
-	// Ensure existing native Claude Code 2.1.351 clients remain accepted under the 2.1.354 baseline.
+	// Ensure existing native Claude Code 2.1.351 clients remain accepted under a newer baseline.
 	nativeHeaders := http.Header{
 		"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 		"X-App":          {"cli"},

@@ -861,7 +861,7 @@ func claudeCCHFallbackBillingHeader(ctx context.Context, cfg *config.Config, pay
 	isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, payload)
 	return generateBillingHeader(
 		true,
-		helps.DefaultClaudeVersion(cfg),
+		helps.DefaultClaudeVersion(ctx, cfg),
 		claudeBillingFingerprintMessageText(payload),
 		entrypoint,
 		getWorkloadFromContext(ctx),
@@ -901,7 +901,7 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	}
 	return generateBillingHeaderWithTurn(
 		true,
-		helps.DefaultClaudeVersion(cfg),
+		helps.DefaultClaudeVersion(ctx, cfg),
 		claudeBillingFingerprintMessageTextDoc(doc),
 		entrypoint,
 		getWorkloadFromContext(ctx),
@@ -1327,12 +1327,12 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, helps.DefaultClaudeVersion(context.Background(), nil), "cli", "", keepAtTopLevel)
 }
 
 func checkSystemInstructionsWithModeDoc(doc *ojson.Doc, strictMode bool, keepCallerSystemTopLevel ...bool) bool {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, "2.1.354", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningModeDoc(doc, strictMode, false, helps.DefaultClaudeVersion(context.Background(), nil), "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
@@ -3730,7 +3730,6 @@ func applyCloakingInternalDoc(
 		}
 	}
 
-	billingVersion := helps.DefaultClaudeVersion(cfg)
 	workload := getWorkloadFromContext(ctx)
 
 	isProbeOrHelper := isClaudeProbeOrHelperRequestDoc(doc)
@@ -3756,8 +3755,14 @@ func applyCloakingInternalDoc(
 			if continuityCtx := helps.ClaudeContinuityContextFromContext(ctx); continuityCtx != nil {
 				*continuityCtx = cCtx
 			}
+			if !cchSigning {
+				// A gateway caches the billing header as part of the prompt, which is why it
+				// is unsigned there. A new version must not change it between turns either.
+				helps.KeepClaudeConversationVersion(ctx, cCtx.Key)
+			}
 		}
 	}
+	billingVersion := helps.DefaultClaudeVersion(ctx, cfg)
 	// Without continuity state (probe/helper traffic, or no session identity)
 	// fall back to the per-request date, which is the pre-pinning behaviour.
 	if pinnedDate == "" {

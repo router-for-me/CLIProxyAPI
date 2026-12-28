@@ -75,6 +75,13 @@ func TestServiceStartModelCatalogUpdatersStartsAntigravityVersionUpdaterWithProx
 	restoreXAIURL := helps.OverrideXAINPMRegistryURLForTest(xaiServer.URL)
 	defer restoreXAIURL()
 
+	claudeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("2.1.0"))
+	}))
+	defer claudeServer.Close()
+	restoreClaudeURL := helps.OverrideClaudeCodeVersionURLForTest(claudeServer.URL)
+	defer restoreClaudeURL()
+
 	notified := make(chan struct{}, 4)
 	restoreHook := misc.SetAntigravityVersionRefreshedHookForTest(notified)
 	defer restoreHook()
