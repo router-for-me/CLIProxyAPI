@@ -24,6 +24,7 @@ const (
 	oauthSessionIsWebUIContextKey  = "management.oauth.is_webui"
 	oauthSessionMetadataContextKey = "management.oauth.metadata"
 	oauthSessionTargetContextKey   = "management.oauth.target"
+	oauthSessionOwnerContextKey    = "management.oauth.owner"
 )
 
 func oauthSessionTargetFromContext(c *gin.Context) (oauthRecoveryTarget, bool) {

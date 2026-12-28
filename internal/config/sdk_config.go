@@ -103,6 +103,10 @@ type SDKConfig struct {
 	// APIKeys is a list of keys for authenticating clients to this proxy server.
 	APIKeys []string `yaml:"api-keys" json:"api-keys"`
 
+	// AccessUsers binds client API keys to named users. Requests authenticated with a user's key
+	// only use credentials owned by that user (credential file field "owner").
+	AccessUsers []AccessUser `yaml:"access-users,omitempty" json:"access-users,omitempty"`
+
 	// PassthroughHeaders controls whether upstream response headers are forwarded to downstream clients.
 	// Default is false (disabled).
 	PassthroughHeaders bool `yaml:"passthrough-headers" json:"passthrough-headers"`
@@ -129,6 +133,16 @@ func (c *SDKConfig) EffectiveCooldownStatusCode() int {
 		return http.StatusTooManyRequests
 	}
 	return c.CooldownStatusCode
+}
+
+// AccessUser is a named proxy user with its own client API keys and its own upstream credentials.
+type AccessUser struct {
+	// Name identifies the user and is stored as the "owner" of credentials the user logs in.
+	Name string `yaml:"name" json:"name"`
+	// APIKeys authenticate this user against the proxy API.
+	APIKeys []string `yaml:"api-keys" json:"api-keys"`
+	// AllowShared lets the user fall back to credentials without an owner. Default false.
+	AllowShared bool `yaml:"allow-shared,omitempty" json:"allow-shared,omitempty"`
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS handshake bound

@@ -616,3 +616,22 @@ func TestSaveAntigravityLoginNonFileStoreRejectsListDiskDrift(t *testing.T) {
 		}
 	})
 }
+
+func TestAntigravityLoginDoesNotReuseOtherOwnersCredential(t *testing.T) {
+	const subject = "10001"
+	previous := newAntigravityLoginFixture("user@example.test", subject)
+	previous.ID = "antigravity-user@example.test.json"
+	previous.FileName = previous.ID
+	previous.Metadata[coreauth.MetadataKeyOwner] = "alice"
+	coreauth.ApplyAuthOwnerMetadata(previous)
+	store := &antigravityLoginTestStore{previous: previous}
+	current := newAntigravityLoginFixture("user@example.test", subject)
+	current.ID = "bob-" + current.ID
+	current.FileName = "bob-" + current.FileName
+	current.Metadata[coreauth.MetadataKeyOwner] = "bob"
+	coreauth.ApplyAuthOwnerMetadata(current)
+	record, _, errSave := NewManager(store).saveAntigravityLogin(t.Context(), &config.Config{AuthDir: t.TempDir()}, current, "")
+	if errSave != nil || record.ID == previous.ID || coreauth.AuthOwner(record) != "bob" {
+		t.Fatalf("bob's login reused alice's credential: id=%q err=%v", record.ID, errSave)
+	}
+}
