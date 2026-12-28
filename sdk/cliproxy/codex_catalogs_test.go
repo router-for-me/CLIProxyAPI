@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/store"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
@@ -34,15 +36,22 @@ const codexDirectory = `{"models":[
  {"slug":"gpt-5.6-cyber","visibility":"list"}
 ]}`
 
-type codexCatalogPlugin struct{}
+type codexCatalogPlugin struct {
+	provider string
+	fail     bool
+}
 
-func (codexCatalogPlugin) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
-	claimed := req.Provider == "codex" && ojson.GetBytes(req.RawJSON, "portal").String() == "fixture"
-	return nil, claimed, nil
+func (p codexCatalogPlugin) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (*coreauth.Auth, bool, error) {
+	if req.Provider != "codex" || ojson.GetBytes(req.RawJSON, "portal").String() != "fixture" {
+		return nil, false, nil
+	}
+	if p.fail {
+		return nil, false, errors.New("plugin unavailable")
+	}
+	return &coreauth.Auth{ID: req.FileName, Provider: p.provider, Metadata: map[string]any{"type": p.provider, "access_token": "fixture"}}, true, nil
 }
 
 func TestCodexCatalogStartupRouting(t *testing.T) {
-	sdkauth.RegisterPluginAuthParser(codexCatalogPlugin{})
 	t.Cleanup(func() { sdkauth.RegisterPluginAuthParser(nil) })
 	proxy := func(calls *atomic.Int32) string {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,8 +80,40 @@ func TestCodexCatalogStartupRouting(t *testing.T) {
 		}
 	}
 	m := coreauth.NewManager(mirror, nil, nil)
-	if err := m.Load(t.Context()); err != nil {
-		t.Fatal(err)
+	files := sdkauth.NewFileTokenStore()
+	files.SetBaseDir(mirror.AuthDir())
+	for _, pluginReady := range []bool{false, true} {
+		parser := codexCatalogPlugin{provider: "codex", fail: !pluginReady}
+		sdkauth.RegisterPluginAuthParser(parser)
+		if err := m.Load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		local, errList := files.List(t.Context())
+		if errList != nil {
+			t.Fatal(errList)
+		}
+		watched, errSynthesize := synthesizer.NewFileSynthesizer().Synthesize(&synthesizer.SynthesisContext{
+			AuthDir: mirror.AuthDir(), PluginAuthParser: parser, Config: cfg, Now: time.Now(),
+		})
+		if errSynthesize != nil {
+			t.Fatal(errSynthesize)
+		}
+		for source, records := range map[string][]*coreauth.Auth{"mirror": m.List(), "file": local, "watcher": watched} {
+			byID := make(map[string]*coreauth.Auth)
+			for _, a := range records {
+				byID[a.ID] = a
+			}
+			if !byID["active.json"].CanDiscoverCodexModels(time.Now()) {
+				t.Errorf("%s: plugin decline blocked native discovery", source)
+			}
+			plugin, loaded := byID["plugin.json"]
+			if loaded != pluginReady {
+				t.Errorf("%s: plugin ready=%t, credential loaded=%t", source, pluginReady, loaded)
+			}
+			if loaded && (plugin.CanDiscoverCodexModels(time.Now()) || plugin.UsesCodexCatalog("gpt-6-cyber", false)) {
+				t.Errorf("%s: plugin credential used native catalog", source)
+			}
+		}
 	}
 	r := catalogRefresher{provider: "codex", service: &Service{cfg: cfg, coreManager: m}, states: make(map[string]*catalogState), inFlight: make(map[string]*catalogJob)}
 	r.reconcile(t.Context(), time.Now())
@@ -83,6 +124,144 @@ func TestCodexCatalogStartupRouting(t *testing.T) {
 	a, _ := m.GetByID("active.json")
 	if account.Load() != 1 || global.Load() != 0 || a == nil || a.Attributes["excluded_models"] != "gpt-6-cyber" {
 		t.Fatalf("startup discovery ignored credential settings, account=%d global=%d", account.Load(), global.Load())
+	}
+}
+
+func newFailingCodexWatcher(t *testing.T, cfg *config.Config) *WatcherWrapper {
+	t.Helper()
+	w, err := defaultWatcherFactory(filepath.Join(cfg.AuthDir, "config.yaml"), cfg.AuthDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if errStop := w.Stop(); errStop != nil {
+			t.Error(errStop)
+		}
+	})
+	w.SetConfig(cfg)
+	w.SetPluginAuthParser(codexCatalogPlugin{fail: true})
+	return w
+}
+
+func TestCodexCatalogWatcherStartupFailure(t *testing.T) {
+	for _, provider := range []string{"codex", "vendor"} {
+		t.Run(provider, func(t *testing.T) {
+			testCodexCatalogWatcherStartupFailure(t, provider)
+		})
+	}
+}
+
+func testCodexCatalogWatcherStartupFailure(t *testing.T, provider string) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	path := filepath.Join(cfg.AuthDir, "plugin.json")
+	const data = `{"type":"codex","portal":"fixture","access_token":"test"}`
+	if err := os.Mkdir(filepath.Join(cfg.AuthDir, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"plugin.json":        data,
+		"nested/plugin.json": data,
+		"active.json":        `{"type":"codex","access_token":"test"}`,
+		"config.yaml":        "{}",
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.AuthDir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := sdkauth.NewFileTokenStore()
+	store.SetBaseDir(cfg.AuthDir)
+	m := coreauth.NewManager(store, nil, nil)
+	parser := codexCatalogPlugin{provider: provider}
+	sdkauth.RegisterPluginAuthParser(parser)
+	t.Cleanup(func() { sdkauth.RegisterPluginAuthParser(nil) })
+	if err := m.Load(t.Context()); err != nil || len(m.List()) != 3 {
+		t.Fatalf("initial store load failed: %v", err)
+	}
+	if a, ok := m.GetByID("plugin.json"); !ok || a.Provider != provider || a.Metadata["type"] != provider {
+		t.Fatal("store did not preserve the plugin's provider")
+	}
+	w := newFailingCodexWatcher(t, cfg)
+	s := &Service{cfg: cfg, coreManager: m, watcher: w}
+	queue := make(chan watcher.AuthUpdate, 8)
+	w.seedCodexAuths(m.List())
+	w.SetAuthUpdateQueue(queue)
+	if err := w.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Drain all updates from the initial scan before inspecting the manager.
+	w.DispatchRuntimeAuthUpdate(watcher.AuthUpdate{Action: watcher.AuthUpdateActionDelete, ID: "end-of-scan"})
+	ctx, cancel := context.WithTimeout(coreauth.WithSkipPersist(t.Context()), 5*time.Second)
+	defer cancel()
+	reloading := false
+	for {
+		select {
+		case update := <-queue:
+			if update.ID == "end-of-scan" {
+				neighbor, _ := m.GetByID("active.json")
+				if _, ok := m.GetByID("plugin.json"); ok || len(m.List()) != 2 || !neighbor.CanDiscoverCodexModels(time.Now()) {
+					t.Fatal("startup did not remove only the failed login")
+				}
+				if nested, ok := m.GetByID(filepath.Join("nested", "plugin.json")); !ok || nested.Provider != provider {
+					t.Fatal("startup changed a nested login")
+				}
+				if contents, errRead := os.ReadFile(path); errRead != nil || string(contents) != data {
+					t.Fatal("failed plugin read changed the original file")
+				}
+				reloading = true
+				w.SetPluginAuthParser(parser)
+				if err := os.WriteFile(path, []byte(data+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			s.handleAuthUpdate(ctx, update)
+			t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(update.ID) })
+			if reloading && update.Action == watcher.AuthUpdateActionAdd && update.ID == "plugin.json" {
+				a, ok := m.GetByID(update.ID)
+				if !ok || a.Provider != provider || a.Attributes[coreauth.AttributePluginOwned] != "true" || len(m.List()) != 3 {
+					t.Fatal("successful reload did not restore plugin ownership")
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for watcher updates")
+		}
+	}
+}
+
+func TestCodexCatalogDelayedFileRemoval(t *testing.T) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	w := newFailingCodexWatcher(t, cfg)
+	m := coreauth.NewManager(nil, nil, nil)
+	s := &Service{cfg: cfg, coreManager: m, watcher: w}
+	ctx := coreauth.WithSkipPersist(t.Context())
+	path := filepath.Join(cfg.AuthDir, "replacement.json")
+	old := &coreauth.Auth{ID: "previous.json", Provider: "codex", Attributes: map[string]string{coreauth.AttributePath: path}}
+	s.handleAuthUpdate(ctx, watcher.AuthUpdate{Action: watcher.AuthUpdateActionAdd, ID: old.ID, Auth: old})
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(old.ID) })
+	if len(GlobalModelRegistry().GetModelsForClient(old.ID)) == 0 {
+		t.Fatal("missing original models")
+	}
+	// The file comes back before the service consumes its queued deletion.
+	deletion := watcher.AuthUpdate{Action: watcher.AuthUpdateActionDelete, ID: old.ID}
+	deletion.SetFileRemoval(true)
+	if err := os.WriteFile(path, []byte(`{"type":"codex","portal":"fixture"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.handleAuthUpdate(ctx, deletion)
+	if _, present := m.GetByID(old.ID); present || len(GlobalModelRegistry().GetModelsForClient(old.ID)) != 0 {
+		t.Fatal("failed plugin read retained the previous login or its models")
+	}
+	w.SetPluginAuthParser(codexCatalogPlugin{provider: "codex"})
+	auths, err := w.SnapshotAuthFile(path)
+	if err != nil || len(auths) != 1 {
+		t.Fatalf("reload failed: %v", err)
+	}
+	a := auths[0]
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(a.ID) })
+	s.handleAuthUpdate(ctx, watcher.AuthUpdate{Action: watcher.AuthUpdateActionAdd, ID: a.ID, Auth: a})
+	if current, ok := m.GetByID("replacement.json"); !ok || current.Attributes[coreauth.AttributePluginOwned] != "true" || len(m.List()) != 1 {
+		t.Fatal("reload did not restore only the new plugin login")
 	}
 }
 

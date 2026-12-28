@@ -161,11 +161,16 @@ func (a *Auth) CodexGrantFingerprint(useSIWC bool) string {
 	return AuthGrantFingerprint(a)
 }
 
+// Plugins supply their own model lists, even when the native executor sends the request.
+func (a *Auth) isNativeCodexOAuth() bool {
+	return a != nil && a.Provider == "codex" && a.AuthKind() == AuthKindOAuth &&
+		!IsPluginVirtualAuth(a) && !strings.EqualFold(authAttribute(a, AttributePluginOwned), "true") &&
+		!strings.EqualFold(authAttribute(a, "plugin_oauth_override"), "true")
+}
+
 // CodexOAuthCatalogEnabled identifies the original ChatGPT OAuth grant.
 func (a *Auth) CodexOAuthCatalogEnabled() bool {
-	if a == nil || a.Provider != "codex" || a.Disabled || a.Status == StatusDisabled ||
-		a.AuthKind() != AuthKindOAuth || IsPluginVirtualAuth(a) ||
-		strings.EqualFold(authAttribute(a, AttributePluginOwned), "true") || strings.EqualFold(authAttribute(a, "plugin_oauth_override"), "true") {
+	if !a.isNativeCodexOAuth() || a.Disabled || a.Status == StatusDisabled {
 		return false
 	}
 	// SIWC classifies the request as OAuth even when the outer credential
@@ -261,8 +266,7 @@ func (a *Auth) DaybreakBlueForModel(model string, now time.Time) bool {
 // UsesCodexCatalog identifies requests bound to the account that supplied
 // the directory. Ordinary requests can still use custom credential headers.
 func (a *Auth) UsesCodexCatalog(model string, outerBlue bool) bool {
-	return a != nil && a.Provider == "codex" && a.AuthKind() == AuthKindOAuth &&
-		(codexCyberModel(model) || (outerBlue && a.CodexCatalog != nil))
+	return a.isNativeCodexOAuth() && (codexCyberModel(model) || (outerBlue && a.CodexCatalog != nil))
 }
 
 // CodexCatalogHeadersMatch checks the final headers, including case-preserved
@@ -304,7 +308,7 @@ func (m *Manager) codexModelAllowed(ctx context.Context, a *Auth, model string, 
 		return true
 	}
 	id := thinking.ParseSuffix(model).ModelName
-	if !codexCyberModel(id) || a.AuthKind() != AuthKindOAuth || m.HomeEnabled() {
+	if !a.UsesCodexCatalog(id, false) || m.HomeEnabled() {
 		return true
 	}
 	return !IsCodexUseSIWCForRequest(ctx, a, headers...) && a.ActiveCodexCatalog(now).hasModel(id)

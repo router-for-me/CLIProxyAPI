@@ -189,7 +189,7 @@ func openAIResponsesPolicyFallbackMessage(code string) string {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "bio_policy":
 		return "This content was flagged for possible biological risk."
-	case "cyber_policy", "cyberpolicy", "cyber_policy_violation":
+	case "cyber_policy", "cyber_policy_violation":
 		return "This request has been flagged for possible cybersecurity risk."
 	case "misalignment_policy_violation":
 		return "This request was blocked due to a misalignment policy violation."

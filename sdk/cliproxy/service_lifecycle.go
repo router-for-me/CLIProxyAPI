@@ -226,6 +226,9 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		watcherWrapper.SetConfig(s.currentConfig())
 		s.registerPluginAuthParser()
+		if watcherWrapper.seedCodexAuths != nil && s.coreManager != nil && len(s.pluginHost.AuthProviderIdentifiers()) > 0 {
+			watcherWrapper.seedCodexAuths(s.coreManager.List())
+		}
 
 		watcherCtx, watcherCancel := context.WithCancel(context.Background())
 		s.cfgMu.Lock()

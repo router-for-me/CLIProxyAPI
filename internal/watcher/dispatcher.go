@@ -106,21 +106,17 @@ func (w *Watcher) dispatchPersistedAuthUpdateWithRevision(update *AuthUpdate) (b
 			path = update.Auth.Attributes["source"]
 		}
 	}
-	normalized := w.normalizeAuthPath(path)
-	if normalized == "" {
+	if strings.TrimSpace(path) == "" {
 		return false, 0
 	}
 	clone := update.Auth.Clone()
 	w.clientsMutex.Lock()
-	if w.fileAuthsByPath == nil {
-		w.fileAuthsByPath = make(map[string]map[string]*coreauth.Auth)
+	normalized := w.authFileKeyLocked(path)
+	// Supersede any in-flight read of this file before indexing the upload.
+	if _, observed := w.fileObservations[normalized]; observed {
+		w.fileObservations[normalized]++
 	}
-	pathAuths := w.fileAuthsByPath[normalized]
-	if pathAuths == nil {
-		pathAuths = make(map[string]*coreauth.Auth)
-		w.fileAuthsByPath[normalized] = pathAuths
-	}
-	pathAuths[clone.ID] = nil
+	w.indexAuthPathLocked(normalized, clone.ID)
 	if w.currentAuths == nil {
 		w.currentAuths = make(map[string]*coreauth.Auth)
 	}
@@ -144,6 +140,31 @@ func (w *Watcher) dispatchPersistedAuthUpdateWithRevision(update *AuthUpdate) (b
 	}
 	w.dispatchAuthUpdates(updates)
 	return true, rev
+}
+
+// SeedCodexAuths lets the first plugin scan reconcile logins already loaded
+// by the store, just like a provider reload. The watcher only scans one level.
+func (w *Watcher) SeedCodexAuths(loaded []*coreauth.Auth) {
+	w.clientsMutex.Lock()
+	defer w.clientsMutex.Unlock()
+	dir := w.currentAuthDirLocked()
+	for _, auth := range loaded {
+		if auth == nil {
+			continue
+		}
+		isCodex := coreauth.IsCodexAuthRecord(auth)
+		if auth.PluginFileType != "" {
+			isCodex = strings.EqualFold(auth.PluginFileType, "codex")
+		}
+		path := fileBackedAuthPath(auth)
+		if !isCodex || !strings.EqualFold(filepath.Ext(path), ".json") || !w.isPathInAuthDir(path, dir) {
+			continue
+		}
+		if w.pendingProviderReloadAuths == nil {
+			w.pendingProviderReloadAuths = make(map[string]*coreauth.Auth)
+		}
+		w.pendingProviderReloadAuths[auth.ID] = auth
+	}
 }
 
 func (w *Watcher) refreshAuthState(force bool) {
@@ -180,7 +201,7 @@ func (w *Watcher) refreshAuthState(force bool) {
 	if len(incompleteFiles) > 0 {
 		incompletePaths = make(map[string]struct{}, len(incompleteFiles)*2)
 		for path := range incompleteFiles {
-			normalized := w.normalizeAuthPath(path)
+			normalized := w.authFileKeyLocked(path)
 			if normalized == "" {
 				continue
 			}
@@ -216,7 +237,7 @@ func (w *Watcher) refreshAuthState(force bool) {
 			}
 			target = filepath.Dir(rawPath)
 		}
-		normalized := w.normalizeAuthPath(target)
+		normalized := w.authFileKeyLocked(target)
 		if normalized == "" {
 			return false
 		}
@@ -250,7 +271,7 @@ func (w *Watcher) refreshAuthState(force bool) {
 		if path == "" {
 			path = auth.Attributes[coreauth.AttributeSource]
 		}
-		return w.normalizeAuthPath(path)
+		return w.authFileKeyLocked(path)
 	}
 	// A full scan may finish after a newer file or persisted-auth update. Keep
 	// those concurrent changes, including deletions, instead of publishing stale data.
@@ -392,7 +413,10 @@ func (w *Watcher) indexFileBackedAuthLocked(auth *coreauth.Auth) {
 	if auth == nil || auth.ID == "" {
 		return
 	}
-	normalized := w.normalizeAuthPath(fileBackedAuthPath(auth))
+	w.indexAuthPathLocked(w.authFileKeyLocked(fileBackedAuthPath(auth)), auth.ID)
+}
+
+func (w *Watcher) indexAuthPathLocked(normalized, id string) {
 	if normalized == "" {
 		return
 	}
@@ -404,11 +428,11 @@ func (w *Watcher) indexFileBackedAuthLocked(auth *coreauth.Auth) {
 		pathAuths = make(map[string]*coreauth.Auth)
 		w.fileAuthsByPath[normalized] = pathAuths
 	}
-	pathAuths[auth.ID] = nil
+	pathAuths[id] = nil
 	if abs, errAbs := filepath.Abs(normalized); errAbs == nil {
 		if normalizedAbs := w.normalizeAuthPath(abs); normalizedAbs != "" && normalizedAbs != normalized {
 			if absAuths := w.fileAuthsByPath[normalizedAbs]; absAuths != nil {
-				absAuths[auth.ID] = nil
+				absAuths[id] = nil
 			}
 		}
 	}

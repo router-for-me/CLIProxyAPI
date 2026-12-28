@@ -345,20 +345,39 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	if errWrite := h.writeAuthFileBytesV8(dst, data, needCodexLock); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
-	if errReconcile := h.reconcileV8UploadedAuths(ctx, dst, auths); errReconcile != nil {
+	if errReconcile := h.reconcileV8FileAuths(ctx, dst, auths); errReconcile != nil {
 		return errReconcile
 	}
-	if h.postAuthPersistHook != nil {
-		for _, auth := range auths {
-			if auth == nil {
-				continue
-			}
-			if errHook := h.postAuthPersistHook(ctx, auth); errHook != nil {
-				return fmt.Errorf("post-auth persist hook failed: %w", errHook)
+	if store := h.tokenStoreWithBaseDir(); store != nil {
+		if persister, ok := store.(interface {
+			PersistAuthFiles(context.Context, string, ...string) error
+		}); ok {
+			if errPersist := persister.PersistAuthFiles(ctx, fmt.Sprintf("Upload auth %s", filepath.Base(dst)), dst); errPersist != nil {
+				log.WithError(errPersist).Warnf("failed to persist uploaded auth file %s to backing store", filepath.Base(dst))
 			}
 		}
 	}
+	if errHook := h.invokePostAuthPersistHooks(ctx, auths); errHook != nil {
+		return fmt.Errorf("post-auth persist hook failed: %w", errHook)
+	}
 	return nil
+}
+
+// Reload under the upload lock so a slow parser cannot displace a newer upload.
+// The file already holds the authoritative settings. Only synchronize runtime state.
+func (h *Handler) reloadAuthFileV8(ctx context.Context, path string) error {
+	h.v8AuthUploadMu.Lock()
+	defer h.v8AuthUploadMu.Unlock()
+
+	auths, _, err := h.buildAuthsFromFileDataV8(path, nil)
+	if err != nil && !errors.Is(err, sdkAuth.ErrCodexPluginParse) {
+		return err
+	}
+	// A failed Codex plugin read leaves no usable logins for this file.
+	if err = h.reconcileV8FileAuths(ctx, path, auths); err != nil {
+		return err
+	}
+	return h.invokePostAuthPersistHooks(coreauth.WithSkipPersist(ctx), auths)
 }
 
 func (h *Handler) writeAuthFileBytesV8(dst string, data []byte, lockCodex bool) error {
@@ -957,7 +976,7 @@ func (h *Handler) preserveExistingAuthFields(auth *coreauth.Auth, lastRefresh ti
 	}
 }
 
-func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auths []*coreauth.Auth) error {
+func (h *Handler) reconcileV8FileAuths(ctx context.Context, dst string, auths []*coreauth.Auth) error {
 	if h == nil || h.authManager == nil {
 		return nil
 	}
@@ -982,15 +1001,6 @@ func (h *Handler) reconcileV8UploadedAuths(ctx context.Context, dst string, auth
 		}
 		if h.authMatchesV8SourcePath(existing, dst, resolvedDst) {
 			h.removeAuthAndUnregister(skipPersistCtx, existing.ID)
-		}
-	}
-	if store := h.tokenStoreWithBaseDir(); store != nil {
-		if persister, ok := store.(interface {
-			PersistAuthFiles(context.Context, string, ...string) error
-		}); ok {
-			if errPersist := persister.PersistAuthFiles(ctx, fmt.Sprintf("Upload auth %s", filepath.Base(dst)), dst); errPersist != nil {
-				log.WithError(errPersist).Warnf("failed to persist uploaded auth file %s to backing store", filepath.Base(dst))
-			}
 		}
 	}
 	return nil

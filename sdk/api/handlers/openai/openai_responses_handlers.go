@@ -529,7 +529,7 @@ func responsesSSEPayloadErrorStatus(payload []byte) int {
 		}
 	}
 	switch {
-	case errorCode == "cyber_policy", errorCode == "cyberpolicy",
+	case errorCode == "cyber_policy",
 		errorCode == "cyber_policy_violation",
 		errorCode == "bio_policy",
 		errorCode == "misalignment_policy_violation",

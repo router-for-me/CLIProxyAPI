@@ -106,6 +106,7 @@ type WatcherWrapper struct {
 	stop  func() error
 
 	setConfig                    func(cfg *config.Config)
+	seedCodexAuths               func([]*coreauth.Auth)
 	snapshotAuths                func() []*coreauth.Auth
 	snapshotAuthFile             func(path string) ([]*coreauth.Auth, error)
 	setUpdateQueue               func(queue chan<- watcher.AuthUpdate)

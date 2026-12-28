@@ -194,7 +194,7 @@ func codexTerminalFailureStatus(body []byte) int {
 	errorType := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.type").String()))
 	errorCode := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))
 	switch {
-	case errorCode == "cyber_policy", errorCode == "cyberpolicy",
+	case errorCode == "cyber_policy",
 		errorCode == "cyber_policy_violation",
 		errorCode == "bio_policy",
 		errorCode == "misalignment_policy_violation",
@@ -344,7 +344,7 @@ func codexPolicyFallbackMessage(code string) string {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "bio_policy":
 		return "This content was flagged for possible biological risk."
-	case "cyber_policy", "cyberpolicy", "cyber_policy_violation":
+	case "cyber_policy", "cyber_policy_violation":
 		return "This request has been flagged for possible cybersecurity risk."
 	case "misalignment_policy_violation":
 		return "This request was blocked due to a misalignment policy violation."
@@ -455,17 +455,9 @@ func sanitizeCodexChallenge(payload []byte) []byte {
 // Replace the whole event before logging, observer delivery or downstream
 // forwarding. A challenge can include private fields at any depth.
 func codexChallengeFrame(event []byte) []byte {
-	challenge, ok := codexPolicyRejection(http.StatusBadRequest, event)
-	if !ok {
+	frame := codexPolicyErrorDoc(event, true)
+	if frame == nil {
 		return nil
-	}
-	frame := ojson.NewDocString(challenge.Error())
-	switch helps.CodexResponseEventType(event) {
-	case "response.failed":
-		frame = ojson.NewDocString(`{"type":"response.failed","response":{"status":"failed"}}`)
-		_ = frame.SetRawBytes("response.error", []byte(ojson.Get(challenge.Error(), "error").Raw))
-	default:
-		_ = frame.Set("type", "error")
 	}
 	if status := codexWebsocketErrorStatus(event); status >= 400 && status <= 599 {
 		_ = frame.Set("status", status)
@@ -476,17 +468,38 @@ func codexChallengeFrame(event []byte) []byte {
 // Preserve the policy code even for 401 or authentication_error. Token
 // refresh cannot satisfy a hardware-key challenge.
 func codexPolicyRejection(status int, body []byte) (statusErr, bool) {
-	code := cliproxyauth.CodexPolicyStopCode(statusErr{msg: string(body)})
-	if code == "" {
+	doc := codexPolicyErrorDoc(body, false)
+	if doc == nil {
 		return statusErr{}, false
 	}
-	// Do not relay provider metadata, URLs, or free-form sign-in instructions.
-	doc := ojson.NewDocString(`{"error":{"type":"invalid_request_error","message":"To use Daybreak Blue, re-authenticate this Codex account with your registered hardware key, reconnect, and retry."}}`)
-	if code == cliproxyauth.IncompleteCodexPolicyResponse {
-		_ = doc.Set("error.message", "Codex returned an incomplete policy response.")
-	}
-	_ = doc.Set("error.code", code)
 	return statusErr{code: status, msg: doc.String(), requestScoped: true, requestStop: true}, true
+}
+
+func codexPolicyErrorDoc(body []byte, stream bool) *ojson.Doc {
+	code := cliproxyauth.CodexPolicyStopCode(statusErr{msg: string(body)})
+	if code == "" {
+		return nil
+	}
+	// Do not relay provider metadata, URLs, or free-form sign-in instructions.
+	doc := ojson.NewDocString(`{}`)
+	path := "error"
+	if stream {
+		if helps.CodexResponseEventType(body) == "response.failed" {
+			_ = doc.Set("type", "response.failed")
+			_ = doc.Set("response.status", "failed")
+			path = "response.error"
+		} else {
+			_ = doc.Set("type", "error")
+		}
+	}
+	message := "To use Daybreak Blue, re-authenticate this Codex account with your registered hardware key, reconnect, and retry."
+	if code == cliproxyauth.IncompleteCodexPolicyResponse {
+		message = "Codex returned an incomplete policy response."
+	}
+	_ = doc.Set(path+".type", "invalid_request_error")
+	_ = doc.Set(path+".message", message)
+	_ = doc.Set(path+".code", code)
+	return doc
 }
 
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {

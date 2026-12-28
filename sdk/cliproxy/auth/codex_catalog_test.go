@@ -76,6 +76,25 @@ func TestCodexCatalogPermissions(t *testing.T) {
 	}
 }
 
+func TestCodexCatalogPluginRoutes(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	const model = "gpt-6-cyber"
+	candidates := []string{model + "(high)"}
+	a := &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "synthetic"}}
+	if got := m.filterExecutionModels(a, "alias", candidates, false); len(got) != 0 {
+		t.Fatal("native credential without a catalog routed a specialist model")
+	}
+	for _, key := range []string{AttributePluginOwned, AttributePluginVirtual, "plugin_oauth_override"} {
+		a.Attributes = map[string]string{key: "true"}
+		if got := m.filterExecutionModels(a, "alias", candidates, false); !slices.Equal(got, candidates) {
+			t.Errorf("%s: plugin route was filtered: %v", key, got)
+		}
+		if a.CodexOAuthCatalogEnabled() || a.UsesCodexCatalog(model, false) {
+			t.Errorf("%s: plugin credential used native catalog discovery or validation", key)
+		}
+	}
+}
+
 func testCodexCatalog(t *testing.T, now time.Time) *CodexCatalog {
 	t.Helper()
 	catalog, err := ParseCodexCatalog([]byte(`{"models":[{"slug":"gpt-6-sol","available_access_programs":{"cyber":["daybreak_blue"]}},{"slug":"gpt-6-cyber","visibility":"list"}]}`), now)

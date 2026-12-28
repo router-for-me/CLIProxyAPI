@@ -363,7 +363,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		// A different login or settings edit may have reached disk before the watcher ran.
 		// Adopt its actual settings without writing the rejected edit back.
 		if path := authAttribute(targetAuth, "path"); path != "" {
-			if errReload := h.registerAuthFromFileWithID(coreauth.WithSkipPersist(ctx), path, nil, targetAuth.ID); errReload != nil {
+			if errReload := h.reloadAuthFileV8(ctx, path); errReload != nil {
 				log.Debug("codex: credential unavailable after a conflicting settings save")
 			}
 		}

@@ -15,9 +15,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type daybreakSessionExecutor struct {
@@ -439,6 +441,61 @@ func TestCodexDaybreakDeletedCredential(t *testing.T) {
 	current := f.current()
 	if _, err := os.Stat(f.path); !os.IsNotExist(err) || current.Disabled || current.Metadata["daybreak_blue"] != nil {
 		t.Error("a skipped save recreated the file or published uncommitted fields")
+	}
+}
+
+func TestCodexDaybreakConflictUsesV8Parser(t *testing.T) {
+	const replacement = `{"type":"codex","account_id":"second","access_token":"replacement"}`
+	claimed := pluginapi.AuthData{ID: "claimed", Provider: "codex", Metadata: map[string]any{"access_token": "plugin"}}
+	for _, tc := range []struct {
+		name   string
+		result pluginapi.AuthParseResponse
+		err    error
+		want   string
+	}{
+		{"decline", pluginapi.AuthParseResponse{}, nil, blueFile},
+		{"claim", pluginapi.AuthParseResponse{Handled: true, Auth: claimed}, nil, claimed.ID},
+		{"multiple", pluginapi.AuthParseResponse{Handled: true, Auths: []pluginapi.AuthData{claimed, {ID: "other", Provider: "codex"}}}, nil, "claimed,other"},
+		{"empty", pluginapi.AuthParseResponse{Handled: true}, nil, ""},
+		{"error", pluginapi.AuthParseResponse{}, errors.New("plugin unavailable"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBlueCredential(t, `{"type":"codex","account_id":"first","access_token":"original"}`)
+			f.discover()
+			var synced []string
+			f.handler.SetPostAuthPersistHook(func(_ context.Context, a *coreauth.Auth) error {
+				synced = append(synced, a.ID)
+				return nil
+			})
+			host := pluginhost.New()
+			host.RegisterPluginForTest("fixture", pluginapi.Plugin{Capabilities: pluginapi.Capabilities{AuthProvider: &v8UploadTestAuthProvider{
+				testAuthProvider: testAuthProvider{identifier: "codex"},
+				parseFn: func(context.Context, pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+					if f.handler.v8AuthUploadMu.TryLock() {
+						f.handler.v8AuthUploadMu.Unlock()
+						t.Error("a newer upload could complete during conflict parsing")
+					}
+					return tc.result, tc.err
+				},
+			}}})
+			f.handler.SetPluginHost(host)
+			f.write(replacement)
+			f.request("PATCH", "credentials/fields", `{"name":"eligible.json","daybreak_blue":true}`, 409)
+			if data, err := os.ReadFile(f.path); err != nil || string(data) != replacement {
+				t.Fatal("conflicting save changed the replacement file")
+			}
+			if got := strings.Join(managerAuthIDs(f.manager), ","); got != tc.want {
+				t.Fatalf("reloaded IDs = %q, want %q", got, tc.want)
+			}
+			if got := strings.Join(synced, ","); got != tc.want {
+				t.Errorf("watcher notified for %q, want %q", got, tc.want)
+			}
+			for _, a := range f.manager.List() {
+				if a.CanDiscoverCodexModels(time.Now()) != (tc.name == "decline") || a.CodexCatalog != nil || a.Metadata["daybreak_blue"] != nil {
+					t.Error("reloaded credential has incorrect ownership or inherited the rejected settings")
+				}
+			}
+		})
 	}
 }
 

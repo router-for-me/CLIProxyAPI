@@ -213,6 +213,12 @@ func TestIsRequestFault(t *testing.T) {
 		{name: "entity too large status", status: http.StatusRequestEntityTooLarge, err: errors.New("too large"), want: true},
 		{name: "unprocessable status", status: http.StatusUnprocessableEntity, err: errors.New("unprocessable"), want: true},
 		{
+			name:   "untyped cyberPolicy behind bad gateway",
+			status: http.StatusBadGateway,
+			err:    errors.New(`{"error":{"code":"cyberPolicy","message":"Refused"}}`),
+			want:   false,
+		},
+		{
 			name:   "cyber policy behind bad gateway",
 			status: http.StatusBadGateway,
 			err:    errors.New(`{"error":{"type":"invalid_request","code":"cyber_policy","message":"blocked"}}`),

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestBuildOpenAIResponsesStreamErrorChunk(t *testing.T) {
@@ -375,6 +376,22 @@ func TestBuildOpenAIResponsesStreamErrorChunk_BodyErrorLayoutAndBlankPolicyFallb
 	}
 	if genericChunk.Error["message"] != "content_policy_violation" {
 		t.Fatalf("error.message = %v, want content_policy_violation", genericChunk.Error["message"])
+	}
+
+	for _, body := range []string{
+		`{"code":"cyberPolicy"}`,
+		`{"code":"cyberPolicy","message":"   "}`,
+		`{"error":{"code":"cyberPolicy"}}`,
+		`{"error":{"code":"cyberPolicy","message":"   "}}`,
+	} {
+		legacy := BuildOpenAIResponsesStreamErrorChunk(http.StatusBadGateway, body, 0)
+		if got := ojson.GetBytesNoCopy(legacy, "error.message").String(); got != "cyberPolicy" {
+			t.Errorf("error.message for %s = %q, want cyberPolicy", body, got)
+		}
+		failed := BuildOpenAIResponsesStreamFailedChunk(http.StatusBadGateway, body, 0)
+		if got := ojson.GetBytesNoCopy(failed, "response.error.message").String(); got != "cyberPolicy" {
+			t.Errorf("response.error.message for %s = %q, want cyberPolicy", body, got)
+		}
 	}
 
 	scalarBody := BuildOpenAIResponsesStreamErrorChunk(
