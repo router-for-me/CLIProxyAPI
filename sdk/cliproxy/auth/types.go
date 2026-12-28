@@ -1193,10 +1193,24 @@ func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 		strings.Contains(ua, "codex-tui") ||
 		strings.Contains(ua, "codex_exec") ||
 		strings.Contains(ua, "codex-acp") ||
-		strings.Contains(ua, "codex_acp") {
+		strings.Contains(ua, "codex_acp") ||
+		hasCodexUserAgentProductPrefix(ua, "codex_vscode") {
 		return true
 	}
 	return internalconfig.MatchCodexExtraUserAgent(userAgent, extraUserAgents)
+}
+
+// hasCodexUserAgentProductPrefix reports whether lowerTrimmedUA matches product
+// at a product-token boundary (exact match or followed by '/', ' ', or '\t').
+func hasCodexUserAgentProductPrefix(lowerTrimmedUA, product string) bool {
+	if lowerTrimmedUA == product {
+		return true
+	}
+	if !strings.HasPrefix(lowerTrimmedUA, product) {
+		return false
+	}
+	next := lowerTrimmedUA[len(product)]
+	return next == '/' || next == ' ' || next == '\t'
 }
 
 func headerValueFromHTTPHeader(headers http.Header, name string) string {
