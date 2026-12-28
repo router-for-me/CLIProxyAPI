@@ -858,6 +858,12 @@ func TestConvertGeminiRequestToInteractionsFunctionCall(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(out, "input.0.type").String(); got != "function_call" {
 		t.Fatalf("input.0.type = %q, want function_call", got)
 	}
+	if got := ojson.GetBytesNoCopy(out, "input.0.id").String(); got != "call_1" {
+		t.Fatalf("input.0.id = %q, want call_1; out=%s", got, string(out))
+	}
+	if ojson.GetBytesNoCopy(out, "input.0.call_id").Exists() {
+		t.Fatalf("input.0 must not emit call_id on function_call; out=%s", string(out))
+	}
 	if got := ojson.GetBytesNoCopy(out, "input.0.name").String(); got != "lookup" {
 		t.Fatalf("input.0.name = %q, want lookup", got)
 	}
@@ -4438,6 +4444,263 @@ func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing_Issue9396(t *te
 			ojson.GetBytesNoCopy(backToGemini, "contents.1.parts.0.functionResponse.id").String() != rawID0 ||
 			ojson.GetBytesNoCopy(backToGemini, "contents.1.parts.1.functionResponse.id").String() != "explicit_2" {
 			t.Fatalf("round-trip Gemini IDs mismatch: %s", string(backToGemini))
+		}
+	})
+}
+
+func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing(t *testing.T) {
+	t.Run("parallel_id_less_same_name_and_interleaved_waves_fifo_paired", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "user", "parts": [{"text": "check files"}]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "read_file", "args": {"path": "a.go"}}},
+					{"functionCall": {"name": "search", "args": {"q": "foo"}}},
+					{"functionCall": {"name": "read_file", "args": {"path": "b.go"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "search", "response": {"hits": 2}}},
+					{"functionResponse": {"name": "read_file", "response": {"content": "A"}}},
+					{"functionResponse": {"name": "read_file", "response": {"content": "B"}}}
+				]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "read_file", "args": {"path": "c.go"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "read_file", "response": {"content": "C"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		outRepeat, errRepeat := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errRepeat != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions repeat error: %v", errRepeat)
+		}
+		if string(out) != string(outRepeat) {
+			t.Fatalf("expected deterministic output across runs:\nfirst:  %s\nsecond: %s", string(out), string(outRepeat))
+		}
+
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 9 {
+			t.Fatalf("input len = %d, want 9; out=%s", len(steps), string(out))
+		}
+
+		wantCalls := []struct {
+			idx  int
+			name string
+			id   string
+		}{
+			{1, "read_file", "call_1"},
+			{2, "search", "call_2"},
+			{3, "read_file", "call_3"},
+			{7, "read_file", "call_4"},
+		}
+		for _, tc := range wantCalls {
+			step := steps[tc.idx]
+			if step.Get("type").String() != "function_call" || step.Get("name").String() != tc.name || step.Get("id").String() != tc.id {
+				t.Fatalf("steps[%d] = %s, want function_call name=%q id=%q", tc.idx, step.Raw, tc.name, tc.id)
+			}
+			if step.Get("call_id").Exists() {
+				t.Fatalf("steps[%d] must not include call_id: %s", tc.idx, step.Raw)
+			}
+		}
+
+		wantResults := []struct {
+			idx    int
+			name   string
+			callID string
+		}{
+			{4, "search", "call_2"},
+			{5, "read_file", "call_1"},
+			{6, "read_file", "call_3"},
+			{8, "read_file", "call_4"},
+		}
+		for _, tc := range wantResults {
+			step := steps[tc.idx]
+			if step.Get("type").String() != "function_result" || step.Get("name").String() != tc.name || step.Get("call_id").String() != tc.callID {
+				t.Fatalf("steps[%d] = %s, want function_result name=%q call_id=%q", tc.idx, step.Raw, tc.name, tc.callID)
+			}
+			if step.Get("id").Exists() {
+				t.Fatalf("steps[%d] must not include id: %s", tc.idx, step.Raw)
+			}
+		}
+	})
+
+	t.Run("explicit_call_id_inherited_by_id_less_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"id": "fc_explicit_99", "name": "lookup", "args": {"q": "x"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": true}}}]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 2 {
+			t.Fatalf("input len = %d, want 2; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "fc_explicit_99" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("steps[0] = %s, want id=fc_explicit_99 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "fc_explicit_99" || steps[1].Get("id").Exists() {
+			t.Fatalf("steps[1] = %s, want call_id=fc_explicit_99 without id", steps[1].Raw)
+		}
+	})
+
+	t.Run("mixed_explicit_and_id_less_avoids_synthetic_id_collision_and_out_of_order_explicit_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "first"}}},
+					{"functionCall": {"name": "lookup", "args": {"q": "second"}}},
+					{"functionCall": {"id": "call_2", "name": "lookup", "args": {"q": "third"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "second"}}},
+					{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"which": "first"}}},
+					{"functionResponse": {"callId": "call_2", "response": {"which": "third"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 6 {
+			t.Fatalf("input len = %d, want 6; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[1].Get("id").String() != "call_3" || steps[2].Get("id").String() != "call_2" {
+			t.Fatalf("call IDs = [%q, %q, %q], want [call_1, call_3, call_2]; out=%s",
+				steps[0].Get("id").String(), steps[1].Get("id").String(), steps[2].Get("id").String(), string(out))
+		}
+		if steps[3].Get("call_id").String() != "call_3" || steps[4].Get("call_id").String() != "call_1" || steps[5].Get("call_id").String() != "call_2" {
+			t.Fatalf("result call_ids = [%q, %q, %q], want [call_3, call_1, call_2]; out=%s",
+				steps[3].Get("call_id").String(), steps[4].Get("call_id").String(), steps[5].Get("call_id").String(), string(out))
+		}
+	})
+
+	t.Run("snake_case_blank_ids_and_orphan_response", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"function_call": {"id": "   ", "name": "lookup", "args": {"q": "x"}}}
+				]},
+				{"role": "user", "parts": [
+					{"function_response": {"name": "unrelated_orphan", "response": {"ok": false}}},
+					{"function_response": {"id": "", "name": "lookup", "response": {"ok": true}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 3 {
+			t.Fatalf("input len = %d, want 3; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("steps[0] = %s, want synthesized id=call_1 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "call_2" || steps[1].Get("id").Exists() {
+			t.Fatalf("steps[1] = %s, want fresh orphan call_id=call_2 without stealing lookup", steps[1].Raw)
+		}
+		if steps[2].Get("call_id").String() != "call_1" || steps[2].Get("id").Exists() {
+			t.Fatalf("steps[2] = %s, want paired call_id=call_1", steps[2].Raw)
+		}
+		sanitized := helps.SanitizeGeminiInteractionsUnsupportedInputIDs(out, false)
+		if string(sanitized) != string(out) {
+			t.Fatalf("expected sanitized output to match official schema output verbatim:\ngot:  %s\nwant: %s", string(sanitized), string(out))
+		}
+	})
+
+	t.Run("id_less_call_with_explicit_result_id_binds_and_does_not_poison_next_turn", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"q": "first"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"ok": 1}}}]},
+				{"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"q": "second"}}}]},
+				{"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": 2}}}]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 4 {
+			t.Fatalf("input len = %d, want 4; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_1" || steps[0].Get("call_id").Exists() {
+			t.Fatalf("turn 1 function_call = %s, want id=call_1 without call_id", steps[0].Raw)
+		}
+		if steps[1].Get("call_id").String() != "call_1" || steps[1].Get("id").Exists() {
+			t.Fatalf("turn 1 function_result = %s, want call_id=call_1 without id", steps[1].Raw)
+		}
+		if steps[2].Get("id").String() != "call_2" || steps[2].Get("call_id").Exists() {
+			t.Fatalf("turn 2 function_call = %s, want id=call_2 without call_id", steps[2].Raw)
+		}
+		if steps[3].Get("call_id").String() != "call_2" || steps[3].Get("id").Exists() {
+			t.Fatalf("turn 2 function_result = %s, want call_id=call_2 without id", steps[3].Raw)
+		}
+	})
+
+	t.Run("parallel_id_less_calls_with_mixed_id_less_and_explicit_results", func(t *testing.T) {
+		req := []byte(`{
+			"model": "gemini-3.5-flash",
+			"contents": [
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "lookup", "args": {"q": "first"}}},
+					{"functionCall": {"name": "lookup", "args": {"q": "second"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "first"}}},
+					{"functionResponse": {"id": "call_1", "name": "lookup", "response": {"which": "second"}}}
+				]},
+				{"role": "model", "parts": [
+					{"functionCall": {"name": "lookup", "args": {"q": "third"}}}
+				]},
+				{"role": "user", "parts": [
+					{"functionResponse": {"name": "lookup", "response": {"which": "third"}}}
+				]}
+			]
+		}`)
+
+		out, errConvert := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if errConvert != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", errConvert)
+		}
+		steps := ojson.GetBytesNoCopy(out, "input").Array()
+		if len(steps) != 6 {
+			t.Fatalf("input len = %d, want 6; out=%s", len(steps), string(out))
+		}
+		if steps[0].Get("id").String() != "call_2" || steps[1].Get("id").String() != "call_1" {
+			t.Fatalf("wave 1 call IDs = [%q, %q], want [call_2, call_1]; out=%s",
+				steps[0].Get("id").String(), steps[1].Get("id").String(), string(out))
+		}
+		if steps[2].Get("call_id").String() != "call_2" || steps[3].Get("call_id").String() != "call_1" {
+			t.Fatalf("wave 1 result call_ids = [%q, %q], want [call_2, call_1]; out=%s",
+				steps[2].Get("call_id").String(), steps[3].Get("call_id").String(), string(out))
+		}
+		if steps[4].Get("id").String() != "call_3" || steps[5].Get("call_id").String() != "call_3" {
+			t.Fatalf("turn 2 pair = (%q, %q), want (call_3, call_3); out=%s",
+				steps[4].Get("id").String(), steps[5].Get("call_id").String(), string(out))
 		}
 	})
 }

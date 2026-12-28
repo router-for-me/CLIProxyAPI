@@ -2650,7 +2650,7 @@ func (p *geminiInteractionsToolIDPlan) nextResultCallID() string {
 }
 
 func geminiToolPartExplicitID(obj ojson.Result) string {
-	for _, key := range []string{"id", "call_id"} {
+	for _, key := range []string{"id", "call_id", "callId"} {
 		if v := obj.Get(key); v.Type == ojson.String {
 			if raw := v.String(); strings.TrimSpace(raw) != "" {
 				return raw
