@@ -468,6 +468,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		var pendingFilterPayload []byte
 		var pendingFilterMsg string
+		var pendingPromptBlockMsg string
 		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(false, responseFormat)
 		failZeroOutput := func(finishReason string) bool {
 			streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
@@ -583,16 +584,15 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 				if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
 					streamUsage.ObserveGeminiStream(rawPayload)
-					blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-					helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-					if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-						reporter.PublishFailure(ctx, blockErr)
+					pendingPromptBlockMsg = blockMsg
+					continue
+				}
+				if pendingPromptBlockMsg != "" {
+					if !geminiStreamHasCandidates(rawPayload) {
+						streamUsage.ObserveGeminiStream(rawPayload)
+						continue
 					}
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-					case <-ctx.Done():
-					}
-					return
+					pendingPromptBlockMsg = ""
 				}
 				if len(pendingFilterPayload) > 0 {
 					flushed := pendingFilterPayload
@@ -632,6 +632,18 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			pendingFilterPayload = nil
 			pendingFilterMsg = ""
+		}
+		if pendingPromptBlockMsg != "" && scanner.Err() == nil && ctx.Err() == nil {
+			blockErr := statusErr{code: http.StatusBadGateway, msg: pendingPromptBlockMsg}
+			helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
+			if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
+				reporter.PublishFailure(ctx, blockErr)
+			}
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
+			case <-ctx.Done():
+			}
+			return
 		}
 		if scanner.Err() == nil && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
 			_, action, finishReason := zeroOutputGuard.Finalize()
@@ -812,6 +824,18 @@ func geminiInBandError(payload []byte) (statusErr, bool) {
 	}
 	statusCode := helps.MapGoogleRPCStatusToHTTP(code, status)
 	return newGeminiStatusErr(statusCode, nil, payload), true
+}
+
+func geminiStreamHasCandidates(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	for _, cPath := range []string{"candidates", "response.candidates"} {
+		if candidates := ojson.GetBytesNoCopy(payload, cPath); candidates.IsArray() && len(candidates.Array()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func geminiPromptBlockErrorMessage(payload []byte) (string, bool) {

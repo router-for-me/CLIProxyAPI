@@ -2167,3 +2167,116 @@ func TestGeminiExecutorNativeInteractionsToolSchemasAndPayloadOrder_Issue9166(t 
 		t.Fatalf("valid $ref/$defs schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
 	}
 }
+
+func TestGeminiExecuteStreamPromptBlockHeldUntilCandidatesOrEOF(t *testing.T) {
+	cases := []struct {
+		name           string
+		frames         []string
+		wantErrSubstr  string
+		wantPayloadSub string
+	}{
+		{
+			name: "top_level_prompt_block_cleared_by_candidates",
+			frames: []string{
+				`{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"tentative block"},"usageMetadata":{"promptTokenCount":12,"totalTokenCount":12}}`,
+				`{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered content"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"totalTokenCount":14}}`,
+			},
+			wantPayloadSub: "recovered content",
+		},
+		{
+			name: "wrapped_response_prompt_block_cleared_by_candidates",
+			frames: []string{
+				`{"response":{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}}`,
+				`{"candidates":[{"content":{"role":"model","parts":[{"text":"wrapped ok"}]},"finishReason":"STOP"}]}`,
+			},
+			wantPayloadSub: "wrapped ok",
+		},
+		{
+			name: "prompt_block_then_metadata_only_fails_at_eof",
+			frames: []string{
+				`{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"blocked prompt"},"usageMetadata":{"promptTokenCount":25,"totalTokenCount":25}}`,
+				`{"usageMetadata":{"promptTokenCount":25,"totalTokenCount":25}}`,
+			},
+			wantErrSubstr: "upstream blocked the prompt: SAFETY - blocked prompt",
+		},
+		{
+			name: "prompt_block_then_eof_fails_without_payload",
+			frames: []string{
+				`{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}`,
+			},
+			wantErrSubstr: "upstream blocked the prompt: PROHIBITED_CONTENT",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sse strings.Builder
+			for _, frame := range tc.frames {
+				sse.WriteString("data: ")
+				sse.WriteString(frame)
+				sse.WriteString("\n\n")
+			}
+			body := sse.String()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+
+			exec := NewGeminiExecutor(&config.Config{})
+			auth := &cliproxyauth.Auth{
+				ID:       t.Name(),
+				Provider: "gemini",
+				Attributes: map[string]string{
+					"api_key":  "test-key",
+					"base_url": server.URL,
+				},
+			}
+			res, errStream := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gemini-2.5-flash",
+				Payload: []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat:   sdktranslator.FormatOpenAI,
+				ResponseFormat: sdktranslator.FormatOpenAI,
+			})
+			if errStream != nil {
+				t.Fatalf("ExecuteStream() error = %v", errStream)
+			}
+
+			var payloads strings.Builder
+			var streamErr error
+			for chunk := range res.Chunks {
+				if len(chunk.Payload) > 0 {
+					payloads.Write(chunk.Payload)
+				}
+				if chunk.Err != nil {
+					streamErr = chunk.Err
+				}
+			}
+
+			if tc.wantErrSubstr != "" {
+				if payloads.Len() != 0 {
+					t.Fatalf("expected no payload committed before prompt-block failure, got %q", payloads.String())
+				}
+				if streamErr == nil {
+					t.Fatalf("expected stream error containing %q, got nil", tc.wantErrSubstr)
+				}
+				status, okStatus := streamErr.(interface{ StatusCode() int })
+				if !okStatus || status.StatusCode() != http.StatusBadGateway {
+					t.Fatalf("expected HTTP 502 error, got %T %v", streamErr, streamErr)
+				}
+				if !strings.Contains(streamErr.Error(), tc.wantErrSubstr) {
+					t.Fatalf("stream error = %q, want substring %q", streamErr.Error(), tc.wantErrSubstr)
+				}
+				return
+			}
+
+			if streamErr != nil {
+				t.Fatalf("expected stream to recover after candidate frame, got error: %v", streamErr)
+			}
+			if !strings.Contains(payloads.String(), tc.wantPayloadSub) {
+				t.Fatalf("stream payload = %q, want substring %q", payloads.String(), tc.wantPayloadSub)
+			}
+		})
+	}
+}
