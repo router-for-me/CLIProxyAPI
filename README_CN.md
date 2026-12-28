@@ -106,6 +106,10 @@ PackyCode 为本软件用户提供了特别优惠：使用<a href="https://www.p
 <td width="180"><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
 <td><a href="https://xiu.ai/zh?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_zh">XiuAI</a> 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。</td>
 </tr>
+<tr>
+<td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
+<td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> 是一站式 AI 大模型 API 中转与订阅自动充值平台。一个 API Key 即可无缝接入 GPT、Claude、Gemini、DeepSeek 等热门模型，坚持真实模型、低价无套路、倍率公开透明；同时支持主流 AI 订阅自动充值，<strong>Plus 低至 115 元/月起</strong>，多种支付方式随充随用。<br>👉 专属链接：<a href="https://crab-ai.net/r/CLIPROXYAPI">新用户首充享 10% 专属优惠</a></td>
+</tr>
 </tbody>
 </table>
 
