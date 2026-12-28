@@ -107,20 +107,20 @@ func (e *OpenAICompatExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 // field by field and drops the tier, so without this an upstream silently
 // serves a different tier than the client requested (including ultrafast).
 // Payload configuration still runs afterwards and can override or filter it.
-func preserveOpenAICompatServiceTier(doc *ojson.Doc, originalTranslated, originalPayload []byte, from sdktranslator.Format) []byte {
-	if doc == nil || from != sdktranslator.FormatOpenAIResponse {
-		return originalTranslated
+func preserveOpenAICompatServiceTier(doc, originalDoc *ojson.Doc, originalPayload []byte, from sdktranslator.Format) {
+	if doc == nil || originalDoc == nil || from != sdktranslator.FormatOpenAIResponse {
+		return
 	}
 	tier := ojson.GetBytesNoCopy(originalPayload, "service_tier")
 	if tier.Type != ojson.String || tier.String() == "" {
-		return originalTranslated
+		return
 	}
 	if !doc.Get("service_tier").Exists() {
 		_ = doc.Set("service_tier", tier.String())
 	}
 	// Reflect the explicit tier in the original snapshot too, so payload
 	// default rules do not treat it as unset and overwrite it.
-	return helps.SetStringIfDifferent(originalTranslated, "service_tier", tier.String())
+	helps.SetStringIfDifferentDoc(originalDoc, "service_tier", tier.String())
 }
 
 func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
@@ -182,12 +182,14 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	if err != nil {
 		return resp, err
 	}
-	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
+	originalDoc := ojson.NewDoc(originalTranslated)
+	helps.SetStringIfDifferentDoc(originalDoc, "model", baseModel)
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	if opts.Alt != "responses/compact" {
-		originalTranslated = preserveOpenAICompatServiceTier(doc, originalTranslated, originalPayload, from)
+		preserveOpenAICompatServiceTier(doc, originalDoc, originalPayload, from)
 	}
+	originalTranslated = originalDoc.Bytes()
 
 	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return resp, err
@@ -436,10 +438,12 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
+	originalDoc := ojson.NewDoc(originalTranslated)
+	helps.SetStringIfDifferentDoc(originalDoc, "model", baseModel)
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	originalTranslated = preserveOpenAICompatServiceTier(doc, originalTranslated, originalPayload, from)
+	preserveOpenAICompatServiceTier(doc, originalDoc, originalPayload, from)
+	originalTranslated = originalDoc.Bytes()
 
 	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return nil, err
