@@ -233,6 +233,25 @@ func TestAdditionsInheritWithoutSharing(t *testing.T) {
 	}
 }
 
+func TestAdditionsTakeTheReportedEffortUpdateSupport(t *testing.T) {
+	models, errParse := discovery.ParseCodex([]byte(`{"models":[
+		{"slug":"gpt-9-accepts","supports_reasoning_effort_updates":true},
+		{"slug":"gpt-9-refuses","supports_reasoning_effort_updates":false},
+		{"slug":"gpt-9-unreported"}
+	]}`))
+	if errParse != nil {
+		t.Fatalf("ParseCodex() error = %v", errParse)
+	}
+	for _, inherited := range []bool{true, false} {
+		catalog := discovery.Catalog{Listed: []*discovery.ModelInfo{{ID: "gpt-9", SupportConfigurationUpdate: inherited}}}
+		for _, addition := range discovery.Additions("codex", "", models, catalog) {
+			if want := addition.ID == "gpt-9-accepts"; addition.SupportConfigurationUpdate != want {
+				t.Fatalf("%s beside a model with support %t: support = %t, want %t", addition.ID, inherited, addition.SupportConfigurationUpdate, want)
+			}
+		}
+	}
+}
+
 func TestAdditionsSelectModels(t *testing.T) {
 	listed := &discovery.ModelInfo{ID: "gpt-listed", DisplayName: "Listed"}
 	shared := &discovery.ModelInfo{ID: "gpt-shared", DisplayName: "Shared", SupportedParameters: []string{"tools"}}

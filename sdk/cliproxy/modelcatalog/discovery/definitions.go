@@ -132,6 +132,7 @@ func define(provider string, model Model, listed []*ModelInfo) *ModelInfo {
 		}
 		info.Thinking.Levels = slices.Clone(model.ThinkingLevels)
 	}
+	info.SupportConfigurationUpdate = model.SupportsEffortUpdates
 	if len(model.InputModalities) > 0 {
 		info.SupportedInputModalities = slices.Clone(model.InputModalities)
 	}

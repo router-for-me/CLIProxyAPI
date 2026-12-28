@@ -25,6 +25,8 @@ type Model struct {
 	// Plans names the subscription plans that offer the model. Empty means the
 	// provider does not restrict it.
 	Plans []string
+	// SupportsEffortUpdates reports that the model accepts configuration_update.
+	SupportsEffortUpdates bool
 }
 
 // ParseClaude reads one page of Anthropic's model list. It returns the ID to
@@ -73,12 +75,13 @@ func ParseCodex(body []byte) ([]Model, error) {
 			return true
 		}
 		model := Model{
-			ID:              slug,
-			DisplayName:     strings.TrimSpace(entry.Get("display_name").String()),
-			Description:     strings.TrimSpace(entry.Get("description").String()),
-			ContextLength:   int(entry.Get("context_window").Int()),
-			ThinkingLevels:  stringList(entry.Get("supported_reasoning_levels"), "effort"),
-			InputModalities: stringList(entry.Get("input_modalities"), ""),
+			ID:                    slug,
+			DisplayName:           strings.TrimSpace(entry.Get("display_name").String()),
+			Description:           strings.TrimSpace(entry.Get("description").String()),
+			ContextLength:         int(entry.Get("context_window").Int()),
+			ThinkingLevels:        stringList(entry.Get("supported_reasoning_levels"), "effort"),
+			InputModalities:       stringList(entry.Get("input_modalities"), ""),
+			SupportsEffortUpdates: entry.Get("supports_reasoning_effort_updates").Bool(),
 		}
 		for _, plan := range stringList(entry.Get("available_in_plans"), "") {
 			model.Plans = append(model.Plans, strings.ToLower(plan))
