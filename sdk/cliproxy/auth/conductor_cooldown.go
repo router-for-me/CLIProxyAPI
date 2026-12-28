@@ -1877,7 +1877,9 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
-	if resetSeq := m.currentExecutionSeq(); resetSeq > 0 {
+	resetSeq := m.currentExecutionSeq()
+	clearNonQuotaCooldownsForReset(auth, now, resetSeq)
+	if resetSeq > 0 {
 		if resetSeq > auth.quotaResetSeq {
 			auth.quotaResetSeq = resetSeq
 		}

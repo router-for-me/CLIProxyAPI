@@ -132,3 +132,56 @@ func TestResetQuota_DoesNotAcceptAuthIDOrFileName(t *testing.T) {
 		})
 	}
 }
+
+func TestResetQuota_ClearsNonQuotaErrorCooldown(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{
+		ID:       "reset-nonquota-error-id",
+		FileName: "reset-nonquota-error.json",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+	}
+	authIndex := auth.EnsureIndex()
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("failed to register auth record: %v", errRegister)
+	}
+
+	// Arm a model-level non-quota error cooldown (no Quota.Exceeded set).
+	manager.MarkResult(context.Background(), coreauth.Result{
+		AuthID:   auth.ID,
+		Provider: "codex",
+		Model:    "gpt-6.3-astra",
+		Success:  false,
+		Error:    &coreauth.Error{Code: "service_unavailable", Message: "upstream 503", HTTPStatus: http.StatusServiceUnavailable, Retryable: true},
+	})
+
+	before, _ := manager.GetByID(auth.ID)
+	if views := coreauth.CooldownSnapshotForAuth(before, time.Now()); len(views) == 0 {
+		t.Fatalf("expected non-quota cooldown before ResetQuota, got none")
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/reset", strings.NewReader(`{"auth_index":"`+authIndex+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	ctx.Request = req
+	h.ResetQuota(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d with body %s", http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	updated, ok := manager.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatalf("expected auth record to exist after reset")
+	}
+	if views := coreauth.CooldownSnapshotForAuth(updated, time.Now()); len(views) != 0 {
+		t.Fatalf("expected cooldowns cleared after POST /routing/cooldown/reset, got %+v", views)
+	}
+	if updated.Status != coreauth.StatusActive || updated.StatusMessage != "" || updated.Unavailable || updated.LastError != nil {
+		t.Fatalf("updated auth state = status %q msg %q unavailable %v lastErr %+v", updated.Status, updated.StatusMessage, updated.Unavailable, updated.LastError)
+	}
+}
