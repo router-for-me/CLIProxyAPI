@@ -102,6 +102,27 @@ func (e *OpenAICompatExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 	return httpClient.Do(httpReq)
 }
 
+// preserveOpenAICompatServiceTier copies an explicit Responses service_tier
+// into the translated Chat Completions body. The translator builds that body
+// field by field and drops the tier, so without this an upstream silently
+// serves a different tier than the client requested (including ultrafast).
+// Payload configuration still runs afterwards and can override or filter it.
+func preserveOpenAICompatServiceTier(doc *ojson.Doc, originalTranslated, originalPayload []byte, from sdktranslator.Format) []byte {
+	if doc == nil || from != sdktranslator.FormatOpenAIResponse {
+		return originalTranslated
+	}
+	tier := ojson.GetBytesNoCopy(originalPayload, "service_tier")
+	if tier.Type != ojson.String || tier.String() == "" {
+		return originalTranslated
+	}
+	if !doc.Get("service_tier").Exists() {
+		_ = doc.Set("service_tier", tier.String())
+	}
+	// Reflect the explicit tier in the original snapshot too, so payload
+	// default rules do not treat it as unset and overwrite it.
+	return helps.SetStringIfDifferent(originalTranslated, "service_tier", tier.String())
+}
+
 func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
@@ -164,6 +185,9 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	if opts.Alt != "responses/compact" {
+		originalTranslated = preserveOpenAICompatServiceTier(doc, originalTranslated, originalPayload, from)
+	}
 
 	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return resp, err
@@ -415,6 +439,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	originalTranslated = preserveOpenAICompatServiceTier(doc, originalTranslated, originalPayload, from)
 
 	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return nil, err
