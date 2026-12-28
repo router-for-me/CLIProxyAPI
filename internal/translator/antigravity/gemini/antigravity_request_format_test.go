@@ -234,3 +234,44 @@ func TestNormalizeAntigravityFunctionResponseResultsRewriteAllocs(t *testing.T) 
 		t.Fatalf("rewrite normalizeAntigravityFunctionResponseResultsDoc allocated %.0f objects/op for 64 turns, want <= 800", allocs)
 	}
 }
+
+func TestNormalizeAntigravitySystemInstructionPreservesHTMLCharacters(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantText string
+	}{
+		{
+			name:     "single part with identity and user request tags",
+			input:    `{"request":{"systemInstruction":{"parts":[{"text":"<identity>\nYou are Antigravity & assistant.\n</identity>\n<USER_REQUEST>"}]}}}`,
+			wantText: "<identity>\nYou are Antigravity & assistant.\n</identity>\n<USER_REQUEST>",
+		},
+		{
+			name:     "multiple parts merged with double newline without HTML escaping",
+			input:    `{"request":{"systemInstruction":{"role":"system","parts":[{"text":"<identity>A & B</identity>"},{"text":""},{"text":"Use ` + "`a < b && c > d`" + ` & \"quotes\""}]}}}`,
+			wantText: "<identity>A & B</identity>\n\nUse `a < b && c > d` & \"quotes\"",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ojson.NewDocString(tc.input)
+			NormalizeAntigravityRequestDoc(doc)
+			out := doc.String()
+
+			if strings.Contains(out, `\u003c`) || strings.Contains(out, `\u003e`) || strings.Contains(out, `\u0026`) {
+				t.Fatalf("normalized systemInstruction unexpectedly HTML-escaped <, >, or &: %s", out)
+			}
+			if gotRole := ojson.Get(out, "request.systemInstruction.role").String(); gotRole != "user" {
+				t.Fatalf("systemInstruction.role = %q, want %q", gotRole, "user")
+			}
+			parts := ojson.Get(out, "request.systemInstruction.parts").Array()
+			if len(parts) != 1 {
+				t.Fatalf("len(systemInstruction.parts) = %d, want 1; raw=%s", len(parts), out)
+			}
+			if gotText := parts[0].Get("text").String(); gotText != tc.wantText {
+				t.Fatalf("systemInstruction.parts[0].text = %q, want %q", gotText, tc.wantText)
+			}
+		})
+	}
+}

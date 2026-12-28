@@ -1,6 +1,8 @@
 package gemini
 
 import (
+	"bytes"
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -53,9 +55,33 @@ func normalizeAntigravitySystemInstructionDoc(doc *ojson.Doc, prefix string) {
 		return
 	}
 
-	part := ojson.NewDocString(`{"text":""}`)
-	_ = part.Set("text", strings.Join(texts, "\n\n"))
-	_ = doc.SetRawBytes(instructionPath+".parts", []byte("["+part.String()+"]"))
+	encodedText, err := marshalJSONStringNoEscapeHTML(strings.Join(texts, "\n\n"))
+	if err != nil {
+		return
+	}
+	rawParts := make([]byte, 0, len(`[{"text":`)+len(encodedText)+len(`}]`))
+	rawParts = append(rawParts, `[{"text":`...)
+	rawParts = append(rawParts, encodedText...)
+	rawParts = append(rawParts, `}]`...)
+	_ = doc.SetRawBytes(instructionPath+".parts", rawParts)
+}
+
+// marshalJSONStringNoEscapeHTML encodes a JSON string without Go's default HTML
+// escaping of '<', '>', and '&', matching native Antigravity protojson output
+// where tags like <identity> and <USER_REQUEST> are emitted verbatim.
+func marshalJSONStringNoEscapeHTML(s string) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(len(s) + 2)
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return nil, err
+	}
+	raw := buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	return raw, nil
 }
 
 var antigravityFunctionResponseFields = [...]struct {
