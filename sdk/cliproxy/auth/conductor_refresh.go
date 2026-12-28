@@ -377,6 +377,22 @@ func authLastRefreshTimestamp(a *Auth) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// ApplyLastRefreshMetadata copies a last-refresh timestamp carried in file
+// metadata (or attributes) into LastRefreshedAt when it is newer than the
+// value already on the auth. Loading a credential file must not lose the
+// refresh time the file itself records.
+func ApplyLastRefreshMetadata(a *Auth, metadata map[string]any) {
+	if a == nil {
+		return
+	}
+	if ts, ok := lookupMetadataTime(metadata, "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"); ok && ts.After(a.LastRefreshedAt) {
+		a.LastRefreshedAt = ts
+	}
+	if ts, ok := authLastRefreshTimestamp(a); ok && ts.After(a.LastRefreshedAt) {
+		a.LastRefreshedAt = ts
+	}
+}
+
 func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 	for _, key := range keys {
 		if val, ok := meta[key]; ok {
