@@ -390,10 +390,21 @@ func (a *Auth) SchedulingMetadata() map[string]any {
 	if weight, ok := a.Metadata[AttributeWeight]; ok {
 		out[AttributeWeight] = weight
 	}
-	if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
-		if value, exists := a.Metadata["aicode_scope_granted"]; exists {
-			granted, _ := value.(bool)
-			out["aicode_scope_granted"] = granted
+	switch strings.ToLower(strings.TrimSpace(a.Provider)) {
+	case "claude":
+		if authRefreshToken(a) != "" {
+			out[claudeRenewalHintKey] = renewalHint(true)
+		}
+	case "codex":
+		if a.hasCodexRefreshGrant(time.Now()) {
+			out[codexRenewalHintKey] = renewalHint(true)
+		}
+	case "antigravity":
+		if hasAntigravityTOSViolation(a) {
+			out[antigravityTOSViolationMetaKey] = true
+		}
+		if scope := AntigravityAICodeScope(a.Metadata); scope != AICodeScopeUnknown {
+			out["aicode_scope_granted"] = scope == AICodeScopeGranted
 		}
 		if project := ResolveAntigravityAICodeQuotaProject(a); project != "" {
 			out["quota_project"] = project

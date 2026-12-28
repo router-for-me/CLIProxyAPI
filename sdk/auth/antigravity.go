@@ -226,14 +226,28 @@ func startAntigravityCallbackServer(port int, expectedState string) (*http.Serve
 
 // FetchAntigravityProjectID exposes project discovery for external callers.
 func FetchAntigravityProjectID(ctx context.Context, accessToken string, httpClient *http.Client) (string, error) {
-	projectID, _, errFetch := FetchAntigravityProjectIDWithTier(ctx, accessToken, httpClient)
+	return FetchAntigravityProjectIDForMetadata(ctx, accessToken, nil, httpClient)
+}
+
+// FetchAntigravityProjectIDForMetadata exposes project discovery for external callers,
+// applying metadata-derived headers such as X-Aicode-Account-Track for Unified OAuth tokens.
+func FetchAntigravityProjectIDForMetadata(ctx context.Context, accessToken string, metadata map[string]any, httpClient *http.Client) (string, error) {
+	projectID, _, errFetch := FetchAntigravityProjectIDWithTierForMetadata(ctx, accessToken, metadata, httpClient)
 	return projectID, errFetch
 }
 
 // FetchAntigravityProjectIDWithTier exposes project and paidTier discovery for external callers.
 func FetchAntigravityProjectIDWithTier(ctx context.Context, accessToken string, httpClient *http.Client) (string, string, error) {
+	return FetchAntigravityProjectIDWithTierForMetadata(ctx, accessToken, nil, httpClient)
+}
+
+// FetchAntigravityProjectIDWithTierForMetadata exposes project and paidTier discovery for
+// external callers, applying metadata-derived headers such as X-Aicode-Account-Track for
+// Unified OAuth tokens.
+func FetchAntigravityProjectIDWithTierForMetadata(ctx context.Context, accessToken string, metadata map[string]any, httpClient *http.Client) (string, string, error) {
 	cfg := &config.Config{}
 	authSvc := antigravity.NewAntigravityAuth(cfg, httpClient)
+	authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(metadata))
 	return authSvc.FetchProjectIDWithTier(ctx, accessToken)
 }
 
@@ -488,6 +502,9 @@ func completeAntigravityLogin(ctx context.Context, authSvc *antigravity.Antigrav
 	if token == nil || strings.TrimSpace(token.AccessToken) == "" {
 		return nil, fmt.Errorf("antigravity: token exchange returned empty access token")
 	}
+	authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(map[string]any{
+		antigravity.OAuthClientMetadataKey: token.OAuthClient,
+	}))
 	email, subject, errUserInfo := authSvc.FetchLoginIdentity(ctx, token.AccessToken)
 	if errUserInfo != nil {
 		return nil, fmt.Errorf("antigravity: fetch user info failed: %w", errUserInfo)

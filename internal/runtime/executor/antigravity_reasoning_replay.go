@@ -985,7 +985,10 @@ func clearAntigravityReasoningReplayOnInvalidSignature(ctx context.Context, scop
 		return nil
 	}
 	bodyText := strings.ToLower(string(body))
-	if !strings.Contains(bodyText, "thoughtsignature") && !strings.Contains(bodyText, "thought_signature") && !strings.Contains(bodyText, "signature") {
+	if !strings.Contains(bodyText, "thoughtsignature") &&
+		!strings.Contains(bodyText, "thought_signature") &&
+		!strings.Contains(bodyText, "signature") &&
+		!strings.Contains(bodyText, "does not match with tool call context") {
 		return nil
 	}
 	_, errDelete := internalcache.DeleteAntigravityReasoningReplayItemsIfUnchanged(ctx, scope.modelName, scope.sessionKey, scope.cacheSnapshot)
@@ -2098,8 +2101,18 @@ func antigravityPartHasFunctionResponse(part ojson.Result) bool {
 	return ok
 }
 
+func antigravityPartHasServerSideTool(part ojson.Result) bool {
+	if !part.IsObject() {
+		return false
+	}
+	return part.Get("toolCall").IsObject() ||
+		part.Get("tool_call").IsObject() ||
+		part.Get("toolResponse").IsObject() ||
+		part.Get("tool_response").IsObject()
+}
+
 func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint string) {
-	if _, hasFC := antigravityPartFunctionCall(part); hasFC || antigravityPartHasFunctionResponse(part) {
+	if _, hasFC := antigravityPartFunctionCall(part); hasFC || antigravityPartHasFunctionResponse(part) || antigravityPartHasServerSideTool(part) {
 		return "", ""
 	}
 	text := part.Get("text")
@@ -3293,10 +3306,11 @@ type antigravityPendingThoughtSignature struct {
 }
 
 type antigravityStreamingReplayToolCall struct {
-	call      *translatorcommon.VertexStreamingToolCall
-	partIndex int
-	signature string
-	rawChunks []string
+	call              *translatorcommon.VertexStreamingToolCall
+	partIndex         int
+	signature         string
+	signatureInferred bool
+	rawChunks         []string
 }
 
 type antigravityReasoningReplayAccumulator struct {
@@ -3314,6 +3328,7 @@ type antigravityReasoningReplayAccumulator struct {
 	thoughtText                   strings.Builder
 	visiblePartIndex              int
 	thoughtPartIndex              int
+	serverSideToolBoundary        int
 	lastResponseKind              string
 	pendingSignatures             []antigravityPendingThoughtSignature
 	pendingContinuationToks       []string
@@ -3330,9 +3345,10 @@ func (c *antigravityStreamingReplayToolCall) Clone() *antigravityStreamingReplay
 		return nil
 	}
 	cloned := &antigravityStreamingReplayToolCall{
-		partIndex: c.partIndex,
-		signature: c.signature,
-		rawChunks: append([]string(nil), c.rawChunks...),
+		partIndex:         c.partIndex,
+		signature:         c.signature,
+		signatureInferred: c.signatureInferred,
+		rawChunks:         append([]string(nil), c.rawChunks...),
 	}
 	if c.call != nil {
 		call := translatorcommon.NewVertexStreamingToolCall(c.call.RawName, c.call.Name, c.call.UpstreamID, c.call.ID, c.call.Index)
@@ -3360,6 +3376,7 @@ func (a *antigravityReasoningReplayAccumulator) Clone() *antigravityReasoningRep
 		nextPartIndex:                 a.nextPartIndex,
 		visiblePartIndex:              a.visiblePartIndex,
 		thoughtPartIndex:              a.thoughtPartIndex,
+		serverSideToolBoundary:        a.serverSideToolBoundary,
 		lastResponseKind:              a.lastResponseKind,
 		pendingSignatures:             append([]antigravityPendingThoughtSignature(nil), a.pendingSignatures...),
 		pendingContinuationToks:       append([]string(nil), a.pendingContinuationToks...),
@@ -3500,7 +3517,7 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 				}
 				continue
 			}
-			if antigravityPartHasFunctionResponse(part) || signature == "" {
+			if antigravityPartHasFunctionResponse(part) || antigravityPartHasServerSideTool(part) || signature == "" {
 				continue
 			}
 			targetPart := part
@@ -3520,6 +3537,21 @@ func (i *antigravityReplayRequestIndex) reasoningReplayItemsFromRequest() [][]by
 		}
 	}
 	return items
+}
+
+func (a *antigravityReasoningReplayAccumulator) hasUsedSignature(signature string) bool {
+	if a == nil || signature == "" {
+		return false
+	}
+	if a.activeStreamingFC != nil && a.activeStreamingFC.signature == signature {
+		return true
+	}
+	for _, raw := range a.items {
+		if strings.TrimSpace(ojson.GetBytesNoCopy(raw, "thoughtSignature").String()) == signature {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *antigravityReasoningReplayAccumulator) appendItem(item []byte) {
@@ -3547,6 +3579,7 @@ func (a *antigravityReasoningReplayAccumulator) attachDetachedSignatureToLastFun
 			return false
 		}
 		a.activeStreamingFC.signature = signature
+		a.activeStreamingFC.signatureInferred = true
 		return true
 	}
 	for itemIndex := len(a.items) - 1; itemIndex >= 0; itemIndex-- {
@@ -3600,7 +3633,8 @@ func (a *antigravityReasoningReplayAccumulator) claimPrecedingTurnThoughtSignatu
 		item := util.ParseGJSONBytesNoCopy(a.items[itemIndex])
 		if item.Get("type").String() != "thought_signature" ||
 			int(item.Get("contentIndex").Int()) != a.contentIndex ||
-			item.Get("targetKind").String() != "thought" {
+			item.Get("targetKind").String() != "thought" ||
+			int(item.Get("partIndex").Int()) < a.serverSideToolBoundary {
 			continue
 		}
 		if sig := strings.TrimSpace(item.Get("thoughtSignature").String()); sig != "" {
@@ -3633,6 +3667,39 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			return true
 		}
 		if antigravityPartHasFunctionResponse(part) {
+			return true
+		}
+		if antigravityPartHasServerSideTool(part) {
+			// Server-side toolCall/toolResponse signatures belong exclusively to
+			// those parts; binding them to a neighboring functionCall causes
+			// upstream 400 "Tool type of function_call part does not match with
+			// tool call context" errors on replay.
+			// Do not abort activeStreamingFC here: Vertex streaming can interleave
+			// toolResponse between partialArgs chunks of a functionCall.
+			if a.thoughtText.Len() > 0 {
+				a.flushPendingThoughtSignaturesForKind("thought")
+			}
+			if a.visibleText.Len() > 0 {
+				a.flushPendingThoughtSignaturesForKind("text")
+			}
+			a.thoughtText.Reset()
+			a.visibleText.Reset()
+			if signature != "" && a.activeStreamingFC != nil && a.activeStreamingFC.signatureInferred && a.activeStreamingFC.signature == signature {
+				a.activeStreamingFC.signature = ""
+				a.activeStreamingFC.signatureInferred = false
+			}
+			for _, pending := range a.pendingSignatures {
+				if pending.signature != "" && pending.signature != signature && !a.hasUsedSignature(pending.signature) {
+					delete(a.seenSignatures, pending.signature)
+				}
+			}
+			a.pendingSignatures = nil
+			if signature != "" {
+				a.seenSignatures[signature] = true
+			}
+			a.observedOutput = true
+			a.serverSideToolBoundary = pi + 1
+			a.lastResponseKind = "server_side_tool"
 			return true
 		}
 		if a.activeStreamingFC != nil {
@@ -3708,7 +3775,7 @@ func (a *antigravityReasoningReplayAccumulator) observeResponsePayload(payload [
 			if targetKind == "" {
 				targetKind = a.lastResponseKind
 			}
-			unmatchedDetachedCarrier := signatureOnly && a.lastResponseKind == targetKind && ((targetKind == "text" && a.visibleText.Len() == 0) || (targetKind == "thought" && a.thoughtText.Len() == 0))
+			unmatchedDetachedCarrier := signatureOnly && a.lastResponseKind == targetKind && (targetKind == "server_side_tool" || (targetKind == "text" && a.visibleText.Len() == 0) || (targetKind == "thought" && a.thoughtText.Len() == 0))
 			if unmatchedDetachedCarrier {
 				a.seenSignatures[signature] = true
 			} else if len(a.pendingSignatures)+len(a.items)+1 > internalcache.AntigravityReasoningReplayCacheMaxItemsPerEntry || a.itemBytes+len(signature) > internalcache.AntigravityReasoningReplayCacheMaxBytesPerEntry {
@@ -3933,8 +4000,10 @@ func (a *antigravityReasoningReplayAccumulator) observeFunctionCallPart(pi int, 
 		return
 	}
 	if active := a.activeStreamingFC; active != nil && active.call != nil && active.call.CanContinueWith(fc) {
-		if signature != "" && active.signature == "" {
+		if signature != "" && (active.signature == "" || active.signatureInferred) {
 			active.signature = signature
+			active.signatureInferred = false
+			a.seenSignatures[signature] = true
 		}
 		if upstreamID := strings.TrimSpace(fc.Get("id").String()); upstreamID != "" && active.call.UpstreamID == "" {
 			active.call.UpstreamID = strings.Clone(upstreamID)
@@ -3972,10 +4041,11 @@ func (a *antigravityReasoningReplayAccumulator) observeFunctionCallPart(pi int, 
 			return
 		}
 		active := &antigravityStreamingReplayToolCall{
-			call:      call,
-			partIndex: pi,
-			signature: resolvedSig,
-			rawChunks: []string{strings.Clone(fc.Raw)},
+			call:              call,
+			partIndex:         pi,
+			signature:         resolvedSig,
+			signatureInferred: signature == "" && resolvedSig != "",
+			rawChunks:         []string{strings.Clone(fc.Raw)},
 		}
 		if done {
 			a.flushCompletedStreamingFunctionCall(active)

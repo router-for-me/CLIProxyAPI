@@ -40,46 +40,75 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 				}
 				return toolDoc
 			}
-			declarations := toolResult.Get("function_declarations")
-			if camelDecls := toolResult.Get("functionDeclarations"); camelDecls.Exists() {
-				d := ensureToolDoc()
-				_ = d.SetRaw("function_declarations", camelDecls.Raw)
-				_ = d.Delete("functionDeclarations")
-				declarations = camelDecls
-			}
-
-			if declarations.IsArray() {
+			for _, declCfg := range []struct {
+				declKey        string
+				targetParamKey string
+				altParamKey    string
+			}{
+				{declKey: "functionDeclarations", targetParamKey: "parametersJsonSchema", altParamKey: "parameters_json_schema"},
+				{declKey: "function_declarations", targetParamKey: "parameters_json_schema", altParamKey: "parametersJsonSchema"},
+			} {
+				declarations := toolResult.Get(declCfg.declKey)
+				if !declarations.IsArray() {
+					continue
+				}
 				var declarationItems [][]byte
 				declarationsChanged := false
 				declarations.ForEach(func(_, declarationResult ojson.Result) bool {
-					declaration := []byte(declarationResult.Raw)
-					if parameters := declarationResult.Get("parameters"); parameters.Exists() {
-						normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parameters.Raw)
-						declDoc := ojson.NewDocString(declarationResult.Raw)
-						_ = declDoc.SetRaw("parametersJsonSchema", normalizedParams)
-						_ = declDoc.Delete("parameters")
-						declaration = declDoc.Bytes()
-						declarationsChanged = true
-					} else if parametersJSONSchema := declarationResult.Get("parametersJsonSchema"); parametersJSONSchema.Exists() {
-						if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parametersJSONSchema.Raw); normalizedParams != parametersJSONSchema.Raw {
-							declDoc := ojson.NewDocString(declarationResult.Raw)
-							_ = declDoc.SetRaw("parametersJsonSchema", normalizedParams)
-							declaration = declDoc.Bytes()
-							declarationsChanged = true
+					if !declarationResult.IsObject() {
+						declarationItems = append(declarationItems, []byte(declarationResult.Raw))
+						return true
+					}
+					var declDoc *ojson.Doc
+					ensureDeclDoc := func() *ojson.Doc {
+						if declDoc == nil {
+							declDoc = ojson.NewDocString(declarationResult.Raw)
 						}
-					} else if parametersJSONSchema := declarationResult.Get("parameters_json_schema"); parametersJSONSchema.Exists() {
-						if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parametersJSONSchema.Raw); normalizedParams != parametersJSONSchema.Raw {
-							declDoc := ojson.NewDocString(declarationResult.Raw)
-							_ = declDoc.SetRaw("parameters_json_schema", normalizedParams)
-							declaration = declDoc.Bytes()
-							declarationsChanged = true
+						return declDoc
+					}
+					parameters := declarationResult.Get("parameters")
+					targetJSONSchema := declarationResult.Get(declCfg.targetParamKey)
+					altJSONSchema := declarationResult.Get(declCfg.altParamKey)
+					copiedProto := false
+					if parameters.IsObject() {
+						d := ensureDeclDoc()
+						_ = d.SetRaw(declCfg.targetParamKey, parameters.Raw)
+						_ = d.Delete("parameters")
+						if altJSONSchema.Exists() {
+							_ = d.Delete(declCfg.altParamKey)
+						}
+						util.NormalizeJSONSchemaNumericConstraintsDoc(d, declCfg.targetParamKey)
+						copiedProto = true
+					} else if parameters.Exists() {
+						_ = ensureDeclDoc().Delete("parameters")
+					}
+					if !copiedProto {
+						if targetJSONSchema.IsObject() {
+							if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(targetJSONSchema.Raw); normalizedParams != targetJSONSchema.Raw {
+								_ = ensureDeclDoc().SetRaw(declCfg.targetParamKey, normalizedParams)
+							}
+							if altJSONSchema.Exists() {
+								_ = ensureDeclDoc().Delete(declCfg.altParamKey)
+							}
+						} else if altJSONSchema.IsObject() {
+							if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(altJSONSchema.Raw); normalizedParams != altJSONSchema.Raw {
+								_ = ensureDeclDoc().SetRaw(declCfg.altParamKey, normalizedParams)
+							}
+							if targetJSONSchema.Exists() {
+								_ = ensureDeclDoc().Delete(declCfg.targetParamKey)
+							}
 						}
 					}
-					declarationItems = append(declarationItems, declaration)
+					if declDoc != nil {
+						declarationItems = append(declarationItems, declDoc.Bytes())
+						declarationsChanged = true
+					} else {
+						declarationItems = append(declarationItems, []byte(declarationResult.Raw))
+					}
 					return true
 				})
 				if declarationsChanged {
-					_ = ensureToolDoc().SetRawBytes("function_declarations", translatorcommon.JoinRawArray(declarationItems))
+					_ = ensureToolDoc().SetRawBytes(declCfg.declKey, translatorcommon.JoinRawArray(declarationItems))
 				}
 			}
 			if toolDoc != nil {
@@ -91,7 +120,9 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 			return true
 		})
 		if toolsChanged {
-			rawJSON, _ = ojson.SetRawBytes(rawJSON, "tools", translatorcommon.JoinRawArray(toolItems))
+			rawDoc := ojson.NewDoc(rawJSON)
+			_ = rawDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(toolItems))
+			rawJSON = rawDoc.Bytes()
 		}
 	}
 

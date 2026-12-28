@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"unicode"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -155,6 +157,19 @@ func ResolveAntigravityAICodeBaseURLWithPreprodForAuth(envURL string, auth *clip
 		return antigravity.AICodePreprodAPIEndpoint, true
 	}
 	return antigravity.AICodeAPIEndpoint, false
+}
+
+// ApplyAntigravityAccountTrack allows the configured Cloud Code proxy on the initial
+// upstream request only. Generic HTTP requests and redirects use Google's hosts only.
+func ApplyAntigravityAccountTrack(req *http.Request, auth *cliproxyauth.Auth) {
+	if auth == nil {
+		return
+	}
+	track := antigravity.AccountTrackForMetadata(auth.Metadata)
+	if track == "" {
+		return
+	}
+	antigravityhttp.ApplyAccountTrackForEndpoint(req, track, cliproxyauth.AntigravityAdminModelBaseURL(auth))
 }
 
 // ResolveAntigravityCCPAFallbackBaseURL resolves the v1internal CCPA base URL
