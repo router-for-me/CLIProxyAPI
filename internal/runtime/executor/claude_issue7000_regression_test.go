@@ -471,7 +471,9 @@ func TestClaude56ForcedChoicePropagatesProviderRejection(t *testing.T) {
 					if err != nil {
 						return nil, err
 					}
-					defer req.Body.Close()
+					if errClose := req.Body.Close(); errClose != nil {
+						return nil, errClose
+					}
 					if ojson.GetBytes(body, "model").String() != model || !reflect.DeepEqual(ojson.GetBytes(body, "tool_choice").Value(), ojson.Parse(choice).Value()) {
 						t.Fatal("upstream model or tool choice changed")
 					}
