@@ -643,7 +643,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if isFileSnapshot {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
-			auth.LastRefreshedAt = existing.LastRefreshedAt
+			// A re-login replaces the credential, so its own last_refresh
+			// (hydrated from the file) wins; the previous credential's
+			// refresh time must not be carried over it.
+			if !credChanged && existing.LastRefreshedAt.After(auth.LastRefreshedAt) {
+				auth.LastRefreshedAt = existing.LastRefreshedAt
+			}
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
