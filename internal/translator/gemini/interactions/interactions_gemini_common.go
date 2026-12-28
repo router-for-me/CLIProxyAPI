@@ -2773,7 +2773,52 @@ func buildGeminiInteractionsToolIDPlan(contents ojson.Result) *geminiInteraction
 			}
 		}
 
-		// Pass 3: FIFO match by function name without overwriting conflicting explicit IDs.
+		// canPairIDLess preserves FIFO order while ensuring an (idless, idless) pair
+		// is only consumed when enough name-compatible ID-less entries remain on both
+		// sides to pair all remaining explicit IDs without stranding them.
+		canPairIDLess := func(cName, rName string, namelessFallback bool) bool {
+			var cExp, cIDLess, rExp, rIDLess int
+			for ci, c := range waveCalls {
+				if callMatched[ci] {
+					continue
+				}
+				if namelessFallback {
+					if rName != "" && c.name != "" {
+						continue
+					}
+				} else if c.name != cName {
+					continue
+				}
+				if c.explicitID != "" {
+					cExp++
+				} else {
+					cIDLess++
+				}
+			}
+			for ri, r := range waveResults {
+				if resMatched[ri] {
+					continue
+				}
+				if namelessFallback {
+					if cName != "" && r.name != "" {
+						continue
+					}
+				} else if r.name != rName {
+					continue
+				}
+				if r.explicitID != "" {
+					rExp++
+				} else {
+					rIDLess++
+				}
+			}
+			return cIDLess > rExp && rIDLess > cExp
+		}
+
+		// Pass 3: FIFO match by function name without overwriting conflicting explicit IDs,
+		// deferring (idless, idless) pairs whenever consuming one would strand an explicit ID
+		// (e.g. calls=[missing,"A"] vs results=[missing,"B"]) while preserving FIFO order
+		// when enough ID-less entries remain (e.g. calls=[missing,"A"] vs results=[missing,missing]).
 		for ci, c := range waveCalls {
 			if callMatched[ci] || c.name == "" {
 				continue
@@ -2783,6 +2828,9 @@ func buildGeminiInteractionsToolIDPlan(contents ojson.Result) *geminiInteraction
 					continue
 				}
 				if c.explicitID != "" && r.explicitID != "" {
+					continue
+				}
+				if c.explicitID == "" && r.explicitID == "" && !canPairIDLess(c.name, r.name, false) {
 					continue
 				}
 				pair(ci, ri)
@@ -2804,6 +2852,9 @@ func buildGeminiInteractionsToolIDPlan(contents ojson.Result) *geminiInteraction
 					continue
 				}
 				if c.explicitID != "" && r.explicitID != "" {
+					continue
+				}
+				if c.explicitID == "" && r.explicitID == "" && !canPairIDLess(c.name, r.name, true) {
 					continue
 				}
 				pair(ci, ri)

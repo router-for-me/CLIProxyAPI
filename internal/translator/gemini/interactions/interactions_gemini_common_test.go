@@ -4036,6 +4036,79 @@ func TestConvertGeminiRequestToInteractionsFunctionCallIDPairing_Issue9396(t *te
 		}
 	})
 
+	t.Run("duplicate_name_parallel_mixed_distinct_one_sided_explicit_ids", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","id":"A","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":"for_A"}}},
+				{"functionResponse":{"name":"lookup","id":"B","response":{"v":"for_idless"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call0 != "B" || res1 != "B" || call1 != "A" || res0 != "A" {
+			t.Fatalf("expected one-sided explicit IDs to pair cleanly: calls=(%q,%q) results=(%q,%q); out=%s", call0, call1, res0, res1, string(out))
+		}
+	})
+
+	t.Run("duplicate_name_parallel_preserves_fifo_when_single_side_has_explicit_id", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"lookup","args":{"q":"1"}}},
+				{"functionCall":{"name":"lookup","args":{"q":"2"}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"name":"lookup","response":{"v":1}}},
+				{"functionResponse":{"name":"lookup","id":"ext_2","response":{"v":2}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		call1 := ojson.GetBytesNoCopy(out, "input.1.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.3.call_id").String()
+		if call0 != "call_1" || res0 != "call_1" || call1 != "ext_2" || res1 != "ext_2" {
+			t.Fatalf("expected positional FIFO pairing: calls=(%q,%q) results=(%q,%q); out=%s", call0, call1, res0, res1, string(out))
+		}
+	})
+
+	t.Run("nameless_result_pairs_with_named_idless_call_despite_unrelated_named_explicit_result", func(t *testing.T) {
+		req := []byte(`{"model":"gemini-3.5-flash","contents":[
+			{"role":"model","parts":[
+				{"functionCall":{"name":"tool_a","args":{}}}
+			]},
+			{"role":"user","parts":[
+				{"functionResponse":{"response":{"v":"nameless_match"}}},
+				{"functionResponse":{"name":"tool_b","id":"orphan_b","response":{"v":"unrelated"}}}
+			]}
+		]}`)
+		out, err := ConvertGeminiRequestToInteractions("gemini-3.5-flash", req, false)
+		if err != nil {
+			t.Fatalf("ConvertGeminiRequestToInteractions error: %v", err)
+		}
+		assertStepSchema(t, out)
+		call0 := ojson.GetBytesNoCopy(out, "input.0.id").String()
+		res0 := ojson.GetBytesNoCopy(out, "input.1.call_id").String()
+		res1 := ojson.GetBytesNoCopy(out, "input.2.call_id").String()
+		if call0 != "call_1" || res0 != "call_1" || res1 != "orphan_b" {
+			t.Fatalf("expected nameless result to pair with tool_a without being blocked by tool_b: call0=%q res0=%q res1=%q; out=%s", call0, res0, res1, string(out))
+		}
+	})
+
 	t.Run("duplicate_name_parallel_explicit_result_before_idless_result", func(t *testing.T) {
 		req := []byte(`{"model":"gemini-3.5-flash","contents":[
 			{"role":"model","parts":[
