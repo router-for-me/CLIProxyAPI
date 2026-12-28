@@ -2,7 +2,6 @@ package cliproxy
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -18,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/discovery"
 )
 
 // liveModelRequest is what a fake provider saw of one model list request.
@@ -178,99 +178,6 @@ func liveModelsConfig(claude, codex bool) *internalconfig.Config {
 	return cfg
 }
 
-func TestParseClaudeLiveModels(t *testing.T) {
-	models, next, errParse := parseClaudeLiveModels([]byte(`{"data":[
-		{"type":"model","id":"claude-opus-9-9","display_name":"Claude Opus 9.9","created_at":"2027-01-02T03:04:05Z","max_input_tokens":500000,"max_tokens":64000},
-		{"type":"model","id":"claude-plain-9","created_at":"not a time"},
-		{"type":"model","id":"not-a-claude-model"},
-		{"type":"model","id":""}
-	],"has_more":true,"last_id":"claude-plain-9"}`))
-	if errParse != nil {
-		t.Fatalf("parseClaudeLiveModels() error = %v", errParse)
-	}
-	if next != "claude-plain-9" {
-		t.Fatalf("next page after = %q, want claude-plain-9", next)
-	}
-	if len(models) != 2 {
-		t.Fatalf("models = %+v, want the two Claude models", models)
-	}
-	wantCreated := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC).Unix()
-	if got := models[0]; got.id != "claude-opus-9-9" || got.displayName != "Claude Opus 9.9" || got.created != wantCreated || got.contextLength != 500000 || got.maxCompletionTokens != 64000 {
-		t.Fatalf("model = %+v", got)
-	}
-	if got := models[1]; got.id != "claude-plain-9" || got.created != 0 || got.displayName != "" {
-		t.Fatalf("model without metadata = %+v", got)
-	}
-
-	if models, next, errParse = parseClaudeLiveModels([]byte(`{"data":[],"has_more":false,"last_id":"ignored"}`)); errParse != nil || next != "" || len(models) != 0 {
-		t.Fatalf("last empty page = %+v, %q, %v; want no models and no next page", models, next, errParse)
-	}
-	for name, body := range map[string]string{
-		"more pages without a cursor": `{"data":[],"has_more":true}`,
-		"no data list":                `{"error":{"type":"forbidden"}}`,
-		"data is not a list":          `{"data":{}}`,
-		"not JSON":                    `<html>`,
-		"truncated":                   `{"data":[{"id":"claude-zz-1"},{"id":"claude-zz-2"`,
-	} {
-		if _, _, errParse = parseClaudeLiveModels([]byte(body)); errParse == nil {
-			t.Fatalf("%s: parseClaudeLiveModels accepted %s", name, body)
-		}
-	}
-}
-
-func TestParseCodexLiveModels(t *testing.T) {
-	models, errParse := parseCodexLiveModels([]byte(`{"models":[
-		{"slug":"gpt-9-live","display_name":"GPT-9 Live","description":"Live model","context_window":400000,
-		 "supported_reasoning_levels":[{"effort":"low"},{"effort":""},{"effort":"high"}],"input_modalities":["text","","image"],"available_in_plans":["Pro"," plus ",""]},
-		{"display_name":"no slug"}
-	]}`))
-	if errParse != nil {
-		t.Fatalf("parseCodexLiveModels() error = %v", errParse)
-	}
-	if len(models) != 1 {
-		t.Fatalf("models = %+v, want one model", models)
-	}
-	got := models[0]
-	if got.id != "gpt-9-live" || got.displayName != "GPT-9 Live" || got.description != "Live model" || got.contextLength != 400000 {
-		t.Fatalf("model = %+v", got)
-	}
-	if !slices.Equal(got.thinkingLevels, []string{"low", "high"}) || !slices.Equal(got.inputModalities, []string{"text", "image"}) || !slices.Equal(got.plans, []string{"pro", "plus"}) {
-		t.Fatalf("model lists = %+v", got)
-	}
-	for _, body := range []string{`{"detail":"Unauthorized"}`, `{"models":"none"}`, `not json`} {
-		if _, errParse = parseCodexLiveModels([]byte(body)); errParse == nil {
-			t.Fatalf("parseCodexLiveModels accepted %s", body)
-		}
-	}
-}
-
-func TestLiveModelProvider(t *testing.T) {
-	oauth := map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth}
-	token := map[string]any{"access_token": "token"}
-	for _, tc := range []struct {
-		name string
-		auth *coreauth.Auth
-		want string
-	}{
-		{"claude oauth", &coreauth.Auth{ID: "a", Provider: "claude", Attributes: oauth, Metadata: token}, "claude"},
-		{"codex oauth", &coreauth.Auth{ID: "a", Provider: " Codex ", Attributes: oauth, Metadata: token}, "codex"},
-		{"nil", nil, ""},
-		{"no id", &coreauth.Auth{Provider: "claude", Attributes: oauth, Metadata: token}, ""},
-		{"disabled", &coreauth.Auth{ID: "a", Provider: "claude", Disabled: true, Attributes: oauth, Metadata: token}, ""},
-		{"other provider", &coreauth.Auth{ID: "a", Provider: "gemini", Attributes: oauth, Metadata: token}, ""},
-		{"api key kind", &coreauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindAPIKey}, Metadata: token}, ""},
-		{"api key attribute", &coreauth.Auth{ID: "a", Provider: "claude", Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth, "api_key": "sk-ant"}, Metadata: token}, ""},
-		{"no token", &coreauth.Auth{ID: "a", Provider: "codex", Attributes: oauth, Metadata: map[string]any{"access_token": "  "}}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := liveModelProvider(tc.auth)
-			if got != tc.want || ok != (tc.want != "") {
-				t.Fatalf("liveModelProvider = %q, %v; want %q", got, ok, tc.want)
-			}
-		})
-	}
-}
-
 func TestLiveModelsEnabled(t *testing.T) {
 	home := liveModelsConfig(true, true)
 	home.Home.Enabled = true
@@ -294,103 +201,13 @@ func TestLiveModelsEnabled(t *testing.T) {
 	}
 }
 
-func TestLiveModelKeyFollowsTheLogin(t *testing.T) {
-	base := codexOAuthAuth("key-test", "", "token-1", "acct-1", "pro")
-	key := liveModelKey(base)
-
-	refreshed := base.Clone()
-	refreshed.Metadata["access_token"] = "token-2"
-	if liveModelKey(refreshed) != key {
-		t.Fatal("a token refresh changed the live model key")
-	}
-	for name, change := range map[string]func(*coreauth.Auth){
-		"id":                  func(a *coreauth.Auth) { a.ID = "key-test-2" },
-		"provider":            func(a *coreauth.Auth) { a.Provider = "claude" },
-		"email":               func(a *coreauth.Auth) { a.Metadata["email"] = "other@example.com" },
-		"account":             func(a *coreauth.Auth) { a.Metadata["account_id"] = "acct-2" },
-		"Claude account":      func(a *coreauth.Auth) { a.Metadata["account_uuid"] = "uuid-2" },
-		"Claude organization": func(a *coreauth.Auth) { a.Metadata["organization_uuid"] = "org-2" },
-		"plan":                func(a *coreauth.Auth) { a.Attributes["plan_type"] = "team" },
-	} {
-		changed := base.Clone()
-		change(changed)
-		if liveModelKey(changed) == key {
-			t.Fatalf("changing the %s kept the live model key", name)
-		}
-	}
-	if liveModelKey(nil) != "" {
-		t.Fatal("a nil credential has a live model key")
-	}
-}
-
-func TestClosestCatalogModel(t *testing.T) {
-	older := &ModelInfo{ID: "claude-opus-5-5", Created: 100}
-	newer := &ModelInfo{ID: "claude-opus-5-4", Created: 200}
-	catalog := []*ModelInfo{nil, {ID: "claude-opus-5", Created: 300}, older, newer, {ID: "claude-sonnet-5-5", Created: 400}}
-	if got := closestCatalogModel("claude-opus-5-6", catalog); got != newer {
-		t.Fatalf("closest = %+v, want the newest of the longest shared prefix", got)
-	}
-	if got := closestCatalogModel("claude-opus-5-5-preview", catalog); got != older {
-		t.Fatalf("closest = %+v, want claude-opus-5-5", got)
-	}
-	if got := closestCatalogModel("gpt-9", catalog); got != nil {
-		t.Fatalf("closest = %+v, want none for a name sharing no prefix", got)
-	}
-}
-
-func TestLiveModelInfoInheritsWithoutSharing(t *testing.T) {
-	template := &ModelInfo{
-		ID: "gpt-9", Object: "model", OwnedBy: "openai", Type: "openai", Created: 100,
-		DisplayName: "GPT 9", Name: "models/gpt-9", Version: "gpt-9", Description: "Template.", MetadataModelID: "gpt-9", SourceModelID: "gpt-9",
-		ContextLength: 100, MaxCompletionTokens: 200, SupportedParameters: []string{"tools"},
-		SupportedInputModalities: []string{"text"},
-		Thinking:                 &registry.ThinkingSupport{Levels: []string{"low"}, Modes: []string{"ultra"}},
-	}
-	catalog := []*ModelInfo{template}
-
-	first := liveModelInfo("codex", liveModel{id: "gpt-9-live", displayName: "GPT 9 Live", description: "Live.", created: 500, contextLength: 300, maxCompletionTokens: 400,
-		thinkingLevels: []string{"low", "high"}, inputModalities: []string{"text", "image"}}, catalog)
-	if first.ID != "gpt-9-live" || first.DisplayName != "GPT 9 Live" || first.Description != "Live." || first.Created != 500 || first.ContextLength != 300 || first.MaxCompletionTokens != 400 {
-		t.Fatalf("provider values were not taken: %+v", first)
-	}
-	if first.Name != "" || first.Version != "" || first.MetadataModelID != "" || first.SourceModelID != "" {
-		t.Fatalf("the template's identity leaked into the addition: %+v", first)
-	}
-	if first.OwnedBy != "openai" || first.Type != "openai" || !slices.Equal(first.SupportedParameters, []string{"tools"}) {
-		t.Fatalf("capability metadata was not inherited: %+v", first)
-	}
-	if !slices.Equal(first.Thinking.Levels, []string{"low", "high"}) || !slices.Equal(first.Thinking.Modes, []string{"ultra"}) {
-		t.Fatalf("thinking = %+v, want the provider's levels beside the template's modes", first.Thinking)
-	}
-	if !slices.Equal(first.SupportedInputModalities, []string{"text", "image"}) {
-		t.Fatalf("input modalities = %v", first.SupportedInputModalities)
-	}
-
-	second := liveModelInfo("codex", liveModel{id: "gpt-9-other"}, catalog)
-	if second.DisplayName != "gpt-9-other" || second.Description != "" || second.Created != 100 || second.ContextLength != 100 || second.MaxCompletionTokens != 200 {
-		t.Fatalf("an addition without provider metadata = %+v, want the template's limits and its ID as its name", second)
-	}
-	second.Thinking.Levels[0] = "changed"
-	second.SupportedParameters[0] = "changed"
-	if template.Thinking.Levels[0] != "low" || template.SupportedParameters[0] != "tools" || first.Thinking == second.Thinking {
-		t.Fatal("an addition shares its definition with the catalog model or another addition")
-	}
-
-	for provider, want := range map[string][2]string{"claude": {"anthropic", "claude"}, "codex": {"openai", "openai"}} {
-		bare := liveModelInfo(provider, liveModel{id: "zz-unknown"}, catalog)
-		if bare.OwnedBy != want[0] || bare.Type != want[1] || bare.Object != "model" || bare.DisplayName != "zz-unknown" || bare.Thinking != nil {
-			t.Fatalf("%s addition without a template = %+v", provider, bare)
-		}
-	}
-}
-
-func TestLiveModelAdditionsFor(t *testing.T) {
+func TestLiveModelAdditions(t *testing.T) {
 	knownClaude := registry.GetClaudeModels()[0].ID
-	claude := liveModelAdditionsFor("claude", claudeOAuthAuth("additions", "", "t", "a@example.com"), []liveModel{
-		{id: "claude-zz-live-2"},
-		{id: knownClaude, displayName: "renamed"},
-		{id: "claude-zz-live-1"},
-		{id: "claude-zz-live-1", displayName: "duplicate"},
+	claude := liveModelAdditions("claude", claudeOAuthAuth("additions", "", "t", "a@example.com"), []discovery.Model{
+		{ID: "claude-zz-live-2"},
+		{ID: knownClaude, DisplayName: "renamed"},
+		{ID: "claude-zz-live-1"},
+		{ID: "claude-zz-live-1", DisplayName: "duplicate"},
 	})
 	if len(claude) != 2 || claude[0].ID != "claude-zz-live-1" || claude[1].ID != "claude-zz-live-2" || claude[0].DisplayName != "claude-zz-live-1" {
 		t.Fatalf("claude additions = %+v, want the two unknown models once each, in order", claude)
@@ -400,15 +217,15 @@ func TestLiveModelAdditionsFor(t *testing.T) {
 			t.Fatal("a catalog model was changed")
 		}
 	}
-	if liveModelAdditionsFor("claude", nil, nil) != nil {
+	if liveModelAdditions("claude", nil, nil) != nil {
 		t.Fatal("no discovered models produced additions")
 	}
 
-	discovered := []liveModel{
-		{id: "gpt-zz-pro", plans: []string{"pro"}},
-		{id: "gpt-zz-plus", plans: []string{"plus", "pro"}},
-		{id: "gpt-zz-everyone"},
-		{id: registry.GetCodexFreeModels()[0].ID},
+	discovered := []discovery.Model{
+		{ID: "gpt-zz-pro", Plans: []string{"pro"}},
+		{ID: "gpt-zz-plus", Plans: []string{"plus", "pro"}},
+		{ID: "gpt-zz-everyone"},
+		{ID: registry.GetCodexFreeModels()[0].ID},
 	}
 	ids := func(models []*ModelInfo) []string {
 		var out []string
@@ -417,10 +234,10 @@ func TestLiveModelAdditionsFor(t *testing.T) {
 		}
 		return out
 	}
-	if got := ids(liveModelAdditionsFor("codex", codexOAuthAuth("p", "", "t", "a", "plus"), discovered)); !slices.Equal(got, []string{"gpt-zz-everyone", "gpt-zz-plus"}) {
+	if got := ids(liveModelAdditions("codex", codexOAuthAuth("p", "", "t", "a", "plus"), discovered)); !slices.Equal(got, []string{"gpt-zz-everyone", "gpt-zz-plus"}) {
 		t.Fatalf("plus plan additions = %v", got)
 	}
-	if got := ids(liveModelAdditionsFor("codex", codexOAuthAuth("p", "", "t", "a", ""), discovered)); !slices.Equal(got, []string{"gpt-zz-everyone", "gpt-zz-plus", "gpt-zz-pro"}) {
+	if got := ids(liveModelAdditions("codex", codexOAuthAuth("p", "", "t", "a", ""), discovered)); !slices.Equal(got, []string{"gpt-zz-everyone", "gpt-zz-plus", "gpt-zz-pro"}) {
 		t.Fatalf("additions without a plan = %v", got)
 	}
 }
@@ -442,10 +259,10 @@ func paidOnlyCodexModel(t *testing.T) *ModelInfo {
 	return nil
 }
 
-func TestLiveModelAdditionsForCodexUseAnotherPlansCatalogDefinition(t *testing.T) {
+func TestLiveModelAdditionsCodexUseAnotherPlansCatalogDefinition(t *testing.T) {
 	paid := paidOnlyCodexModel(t)
-	additions := liveModelAdditionsFor("codex", codexOAuthAuth("free", "", "t", "a", "free"), []liveModel{
-		{id: paid.ID, displayName: "Provider Name", description: "Provider description.", contextLength: 1, thinkingLevels: []string{"low"}, inputModalities: []string{"text"}},
+	additions := liveModelAdditions("codex", codexOAuthAuth("free", "", "t", "a", "free"), []discovery.Model{
+		{ID: paid.ID, DisplayName: "Provider Name", Description: "Provider description.", ContextLength: 1, ThinkingLevels: []string{"low"}, InputModalities: []string{"text"}},
 	})
 	if len(additions) != 1 || !reflect.DeepEqual(additions[0], paid) {
 		t.Fatalf("addition = %+v, want the catalog definition %+v unchanged", additions, paid)
@@ -489,7 +306,7 @@ func TestRegistrationTakesTheCurrentCatalogDefinitionOfAnotherPlansModel(t *test
 	free := codexOAuthAuth(t.Name()+"-free", "", "free-token", "acct-free", "free")
 
 	// The Free login's read predates the Pro catalog's entry for the model.
-	s.liveModels.set(liveModelKey(free), []*ModelInfo{
+	s.liveModels.set(discovery.CredentialKey(free), []*ModelInfo{
 		{ID: paid.ID, DisplayName: "Approximate", ContextLength: 1},
 		{ID: "gpt-zz-unlisted", DisplayName: "Unlisted"},
 	})
@@ -511,13 +328,13 @@ func TestWithLiveModelsKeepsCatalogEntries(t *testing.T) {
 	s := newLiveModelsTestService(liveModelsConfig(true, false))
 	auth := claudeOAuthAuth("with-live-models", "", "t", "a@example.com")
 	catalogModel := &ModelInfo{ID: "claude-catalog", DisplayName: "Catalog"}
-	s.liveModels.set(liveModelKey(auth), []*ModelInfo{{ID: "claude-catalog", DisplayName: "Live"}, {ID: "claude-live"}})
+	s.liveModels.set(discovery.CredentialKey(auth), []*ModelInfo{{ID: "claude-catalog", DisplayName: "Live"}, {ID: "claude-live"}})
 
 	models := s.withLiveModels(s.cfg, auth, []*ModelInfo{catalogModel})
 	if len(models) != 2 || models[0] != catalogModel || models[0].DisplayName != "Catalog" || models[1].ID != "claude-live" {
 		t.Fatalf("models = %+v, want the catalog entry kept and the new model appended", models)
 	}
-	if models[1] == s.liveModels.get(liveModelKey(auth))[1] {
+	if models[1] == s.liveModels.get(discovery.CredentialKey(auth))[1] {
 		t.Fatal("the registered model shares the stored definition")
 	}
 	for name, cfg := range map[string]*internalconfig.Config{"setting off": liveModelsConfig(false, true), "nil config": nil} {
@@ -726,14 +543,14 @@ func TestSyncLiveModelsStalledReadHoldsUpOnlyItsCredential(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	s.syncLiveModels(context.Background(), now)
-	waitClosed(t, s.liveModels.readDone(liveModelKey(fastAuth)))
+	waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(fastAuth)))
 	if registeredLiveModel(fastAuth.ID, "claude-zz-fast") == nil {
 		t.Fatal("the fast credential waited for the stalled one")
 	}
 
 	// Due again while the stalled read still runs: only the fast one is read.
 	s.syncLiveModels(context.Background(), now.Add(liveModelSyncInterval))
-	waitClosed(t, s.liveModels.readDone(liveModelKey(fastAuth)))
+	waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(fastAuth)))
 	if got := len(fast.requests("claude-fast")); got != 2 {
 		t.Fatalf("fast credential reads = %d, want 2", got)
 	}
@@ -742,7 +559,7 @@ func TestSyncLiveModelsStalledReadHoldsUpOnlyItsCredential(t *testing.T) {
 	}
 
 	close(release)
-	waitClosed(t, s.liveModels.readDone(liveModelKey(slowAuth)))
+	waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(slowAuth)))
 	if registeredLiveModel(slowAuth.ID, "claude-zz-slow") == nil {
 		t.Fatal("the stalled read's models were not registered once it answered")
 	}
@@ -830,7 +647,7 @@ func TestSyncLiveModelsBindsAdditionsToTheLogin(t *testing.T) {
 	disabled.Disabled, disabled.Status = true, coreauth.StatusDisabled
 	putAuth(t, s, disabled)
 	syncLiveModelsAndWait(t, s, now.Add(3*liveModelSyncTick))
-	if got := s.liveModels.get(liveModelKey(disabled)); len(got) != 0 {
+	if got := s.liveModels.get(discovery.CredentialKey(disabled)); len(got) != 0 {
 		t.Fatalf("a disabled credential kept its additions: %+v", got)
 	}
 	putAuth(t, s, claudeOAuthAuth(id, claude.server.URL, "token-b", "b@example.com"))
@@ -843,7 +660,7 @@ func TestSyncLiveModelsBindsAdditionsToTheLogin(t *testing.T) {
 	}
 
 	// A removed credential loses its additions and schedule.
-	key := liveModelKey(claudeOAuthAuth(id, "", "token-b", "b@example.com"))
+	key := discovery.CredentialKey(claudeOAuthAuth(id, "", "token-b", "b@example.com"))
 	s.applyCoreAuthRemoval(context.Background(), id)
 	syncLiveModelsAndWait(t, s, now.Add(5*liveModelSyncTick))
 	s.liveModels.mu.Lock()
@@ -913,54 +730,15 @@ func TestSyncLiveModelsDiscardsReadsThatFinishLate(t *testing.T) {
 			s.syncLiveModels(context.Background(), time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
 			tc.change(t, s, id, claude.server.URL)
 			close(release)
-			waitClosed(t, s.liveModels.readDone(liveModelKey(first)))
+			waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(first)))
 
 			if registeredLiveModel(id, "claude-zz-late") != nil {
 				t.Fatal("a read that finished after its credential changed was registered")
 			}
-			if got := s.liveModels.get(liveModelKey(first)); len(got) != 0 {
+			if got := s.liveModels.get(discovery.CredentialKey(first)); len(got) != 0 {
 				t.Fatalf("a late read was stored: %+v", got)
 			}
 		})
-	}
-}
-
-func TestFetchLiveModelsClaudePagination(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		respond func(w http.ResponseWriter, r *http.Request)
-		want    string
-	}{
-		{"cursor does not advance", writeBody(`{"data":[{"id":"claude-zz"}],"has_more":true,"last_id":"claude-zz"}`), "did not advance"},
-		{"endless pages", func(w http.ResponseWriter, r *http.Request) {
-			_, _ = fmt.Fprintf(w, `{"data":[],"has_more":true,"last_id":"page-%s"}`, r.URL.Query().Get("after_id"))
-		}, "more than"},
-		{"failed page", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("after_id") != "" {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			_, _ = w.Write([]byte(`{"data":[],"has_more":true,"last_id":"x"}`))
-		}, "502"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := newFakeModelList(t, tc.respond)
-			s := newLiveModelsTestService(liveModelsConfig(true, false))
-			auth := claudeOAuthAuth("pagination", fake.server.URL, "token", "a@example.com")
-			_, errFetch := s.fetchLiveModels(context.Background(), "claude", auth)
-			if errFetch == nil || !strings.Contains(errFetch.Error(), tc.want) {
-				t.Fatalf("fetchLiveModels error = %v, want it to mention %q", errFetch, tc.want)
-			}
-		})
-	}
-	if _, errFetch := newLiveModelsTestService(nil).fetchLiveModels(context.Background(), "gemini", &coreauth.Auth{}); errFetch == nil {
-		t.Fatal("fetchLiveModels read a provider without a model list")
-	}
-	if got := liveModelsEndpoint(&coreauth.Auth{}, liveModelsClaudeBaseURL); got != "https://api.anthropic.com" {
-		t.Fatalf("default endpoint = %q", got)
-	}
-	if got := liveModelsEndpoint(&coreauth.Auth{Attributes: map[string]string{"base_url": " https://gateway.example.com/ "}}, liveModelsClaudeBaseURL); got != "https://gateway.example.com" {
-		t.Fatalf("credential endpoint = %q", got)
 	}
 }
 
