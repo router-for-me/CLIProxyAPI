@@ -699,6 +699,7 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 	if email := strings.TrimSpace(valueAsString(metadata["email"])); email != "" {
 		attr["email"] = email
 	}
+	lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &cliproxyauth.Auth{
 		ID:               rel,
 		Provider:         provider,
@@ -709,12 +710,13 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 		Metadata:         metadata,
 		CreatedAt:        info.ModTime(),
 		UpdatedAt:        info.ModTime(),
-		LastRefreshedAt:  time.Time{},
+		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
 	}
 	if errApply := sdkauth.ApplyStoredAuthMetadata(auth, data); errApply != nil {
 		return nil, errApply
 	}
+	auth.RecordCodexOuterBaseline()
 	return auth, nil
 }
 

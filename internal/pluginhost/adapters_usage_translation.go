@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -840,7 +841,7 @@ func (a *thinkingAdapter) Apply(body []byte, config thinking.ThinkingConfig, mod
 	}()
 	resp, errApply := a.applier.ApplyThinking(context.Background(), pluginapi.ThinkingApplyRequest{
 		Provider: a.provider,
-		Model:    registryModelInfoToPluginModelInfo(modelInfo),
+		Model:    modelmetadata.ToPluginModel(modelInfo),
 		Config: pluginapi.ThinkingConfig{
 			Mode:   config.Mode.String(),
 			Budget: config.Budget,

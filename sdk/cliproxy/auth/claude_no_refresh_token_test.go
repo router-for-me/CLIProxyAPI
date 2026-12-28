@@ -141,6 +141,54 @@ func TestClaudeAutoRefreshRequiresRenewalCredential(t *testing.T) {
 	}
 }
 
+func TestClaudeCredentialCheckSchedulingProjection(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	lead := 4 * time.Hour
+	setRefreshLeadFactory(t, "claude", func() *time.Duration { return &lead })
+	for _, tc := range []struct {
+		name          string
+		token, legacy any
+		want          bool
+	}{
+		{name: "access only"},
+		{name: "blank or malformed", token: " \t", legacy: 42},
+		{name: "renewable", token: "grant", want: true},
+		{name: "legacy fallback", token: " ", legacy: "grant", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := &Auth{Provider: "claude", Metadata: map[string]any{
+				"access_token": "access", "expired": now.Add(time.Hour).Format(time.RFC3339),
+				"refresh_token": tc.token, "refreshToken": tc.legacy,
+				claudeRenewalHintKey: true, // An untrusted file flag is not an SDK projection.
+			}}
+			index := &Auth{Provider: full.Provider, Metadata: full.SchedulingMetadata()}
+			for _, key := range []string{"refresh_token", "refreshToken", "access_token"} {
+				if _, present := index.Metadata[key]; present {
+					t.Fatalf("scheduling projection exposed %s", key)
+				}
+			}
+			for _, view := range []*Auth{full, index.Clone()} {
+				for _, background := range []bool{false, true} {
+					check := (RefreshPolicy{}).CredentialCheck(view, now, time.Minute, background, RefreshCapabilities{})
+					if !check.Next.IsZero() != tc.want {
+						t.Fatalf("background=%v next=%v, want scheduled=%v", background, check.Next, tc.want)
+					}
+				}
+				if !tc.want {
+					view.NextRefreshAfter = now.Add(time.Minute)
+					caps := RefreshCapabilities{RetryBlocked: true, AcquireMissingToken: true, CheckUnknownExpiry: true}
+					if check := (RefreshPolicy{}).CredentialCheck(view, now, time.Minute, true, caps); !check.Next.IsZero() {
+						t.Fatal("backoff rescheduled a non-renewable credential")
+					}
+				}
+			}
+			if !full.HasValidAccessToken(now) {
+				t.Fatal("refresh eligibility changed access-token validity")
+			}
+		})
+	}
+}
+
 func TestClaudeNoRefreshTokenRemovedFromAutoRefreshQueue(t *testing.T) {
 	now := time.Now().UTC()
 	lead := 4 * time.Hour

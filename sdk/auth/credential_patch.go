@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -19,6 +21,57 @@ type CredentialFieldPatch struct {
 	fields   map[string]any
 	roots    map[string]struct{}
 	excluded []string
+}
+
+// HasRoot reports whether this patch explicitly modifies the given top-level field.
+func (p *CredentialFieldPatch) HasRoot(root string) bool {
+	if p == nil || len(p.roots) == 0 {
+		return false
+	}
+	_, ok := p.roots[root]
+	return ok
+}
+
+// TouchesCodexOuterCredential reports whether this patch explicitly modifies any
+// outer Codex credential, expiration, or refresh-timestamp field.
+func (p *CredentialFieldPatch) TouchesCodexOuterCredential() bool {
+	return len(p.ExplicitCodexOuterKeys()) > 0
+}
+
+// ExplicitCodexOuterKeys returns the set of outer Codex credential, expiration,
+// or refresh-timestamp metadata keys explicitly provided by this patch.
+func (p *CredentialFieldPatch) ExplicitCodexOuterKeys() map[string]struct{} {
+	if p == nil || len(p.roots) == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	for root := range p.roots {
+		if codexauth.IsCodexOuterCredentialKey(root) {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[root] = struct{}{}
+		}
+	}
+	return out
+}
+
+// ExplicitRefreshTimestampKeys returns the set of canonical last-refresh metadata
+// keys explicitly provided by this patch.
+func (p *CredentialFieldPatch) ExplicitRefreshTimestampKeys() map[string]struct{} {
+	if p == nil || len(p.roots) == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, key := range baseauth.LastRefreshMetadataKeys {
+		if _, ok := p.roots[key]; ok {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[key] = struct{}{}
+		}
+	}
+	return out
 }
 
 // parseCredentialWeight accepts only JSON integers, including on direct uploads.

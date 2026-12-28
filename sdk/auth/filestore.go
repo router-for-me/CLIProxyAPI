@@ -379,6 +379,16 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 					}
 				}
 				cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+				if auth.LastRefreshedAt.IsZero() {
+					if ts := auth.EffectiveLastRefreshedAt(); !ts.IsZero() {
+						auth.LastRefreshedAt = ts
+					} else if !cliproxyauth.IsPluginVirtualAuth(auth) {
+						if ts, ok := cliproxyauth.LastRefreshTimestampFromMetadata(metadata); ok {
+							auth.LastRefreshedAt = ts
+						}
+					}
+				}
+				auth.RecordCodexOuterBaseline()
 			}
 			return auths, nil
 		}
@@ -395,6 +405,7 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	if p, ok := metadata["proxy_url"].(string); ok {
 		proxyURL = strings.TrimSpace(p)
 	}
+	lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &cliproxyauth.Auth{
 		ID:       id,
 		Provider: provider,
@@ -411,11 +422,8 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		Metadata:         metadata,
 		CreatedAt:        info.ModTime(),
 		UpdatedAt:        info.ModTime(),
-		LastRefreshedAt:  time.Time{},
+		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
-	}
-	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
-		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
 	}
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email
@@ -423,12 +431,19 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	if errApply := ApplyStoredAuthMetadata(auth, nil); errApply != nil {
 		return nil, errApply
 	}
+	auth.RecordCodexOuterBaseline()
 	return []*cliproxyauth.Auth{auth}, nil
 }
 
 // ApplyStoredAuthMetadata initializes a native credential before the watcher
 // starts. Codex discovery already needs the same routing rules as file reloads.
 func ApplyStoredAuthMetadata(auth *cliproxyauth.Auth, raw []byte) error {
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
+	}
 	if strings.EqualFold(auth.Provider, "codex") {
 		// Remote stores load before the watcher. Give the registered parser
 		// the same opportunity to claim the file before native discovery.

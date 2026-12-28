@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -225,6 +227,79 @@ func TestBrowserLoginAntigravityUsesUnifiedClientWithDefaultCallback(t *testing.
 	}
 	if record.Metadata["aicode_scope_granted"] != true {
 		t.Fatalf("aicode_scope_granted = %v, want true", record.Metadata["aicode_scope_granted"])
+	}
+}
+
+func TestAntigravityModelProbeAccountTrack(t *testing.T) {
+	const daily = "https://daily-cloudcode-pa.googleapis.com"
+	business := map[string]any{"oauth_client": "unified", "account_track": "business"}
+	for _, tc := range []struct {
+		base     string
+		metadata map[string]any
+		want     string
+	}{
+		{daily, nil, ""},
+		{daily, map[string]any{"oauth_client": "unified"}, "consumer"},
+		{daily, business, "business"},
+		{"https://proxy.example.com", business, ""},
+		{"https://cloudcode-pa.sandbox.googleapis.com", business, ""},
+		{"https://cloudcode-pa-eu.googleapis.com", business, ""},
+	} {
+		req, errReq := (AntigravityModelProbeRequest{
+			BaseURLs: []string{tc.base}, AccessToken: "token", AccountTrack: AntigravityAccountTrack(tc.metadata),
+		}).NewRequest(t.Context())
+		if errReq != nil {
+			t.Fatal(errReq)
+		}
+		if got := req.Header.Get(antigravity.AccountTrackHeader); got != tc.want {
+			t.Errorf("%s: track = %q, want %q", tc.base, got, tc.want)
+		}
+	}
+}
+
+func TestAntigravityDynamicOnboardingAccountTrack(t *testing.T) {
+	const sandbox = "https://cloudcode-pa.sandbox.googleapis.com"
+	const regional = "https://cloudcode-pa-eu.googleapis.com"
+	unified := map[string]any{"oauth_client": "unified"}
+	for _, tc := range []struct {
+		name, endpoint, wantOrigin string
+		metadata                   map[string]any
+		wantTrack                  string
+	}{
+		{"sandbox", sandbox, sandbox, unified, "consumer"},
+		{"regional", regional, regional, unified, "consumer"},
+		{"business", sandbox + ":443/", sandbox, map[string]any{"oauth_client": "unified", "account_track": "business"}, "business"},
+		{"legacy", regional, regional, nil, ""},
+		{"invalid endpoint", sandbox + ".example.com", antigravity.DailyAPIEndpoint, unified, "consumer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				load := ojson.NewDocString(`{"allowedTiers":[{"id":"free-tier","isDefault":true}]}`)
+				if errSet := load.Set("endpointUrl", tc.endpoint); errSet != nil {
+					t.Fatal(errSet)
+				}
+				steps := []struct{ method, url, body string }{
+					{http.MethodPost, antigravity.DailyAPIEndpoint + "/v1internal:loadCodeAssist", load.String()},
+					{http.MethodPost, tc.wantOrigin + "/v1internal:onboardUser", `{"done":false,"name":"operations/onboard"}`},
+					{http.MethodGet, tc.wantOrigin + "/v1internal/operations/onboard", `{"done":true,"response":{"cloudaicompanionProject":"test-project"}}`},
+				}
+				client := &http.Client{Transport: browserGrantTransport(func(r *http.Request) (*http.Response, error) {
+					if len(steps) == 0 || r.Method != steps[0].method || r.URL.String() != steps[0].url {
+						t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+					}
+					if got := r.Header.Get(antigravity.AccountTrackHeader); got != tc.wantTrack {
+						t.Errorf("%s %s: track = %q, want %q", r.Method, r.URL, got, tc.wantTrack)
+					}
+					body := steps[0].body
+					steps = steps[1:]
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				project, _, errFetch := FetchAntigravityProjectIDWithTierForMetadata(t.Context(), "token", tc.metadata, client)
+				if errFetch != nil || project != "test-project" || len(steps) != 0 {
+					t.Fatalf("project = %q, err = %v, remaining steps = %d", project, errFetch, len(steps))
+				}
+			})
+		})
 	}
 }
 

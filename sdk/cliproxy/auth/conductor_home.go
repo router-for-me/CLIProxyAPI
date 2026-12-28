@@ -179,16 +179,20 @@ type homeDispatchRetryAfterError struct {
 // current Home credential round has been exhausted. The wrapped error retains
 // its status and retry-after metadata for the outer request retry policy.
 type homeRetryRoundExhaustedError struct {
-	cause         error
-	retryAfter    time.Duration
-	hasRetryAfter bool
-	retryNow      bool
-	modelCooldown bool
+	cause            error
+	retryAfter       time.Duration
+	hasRetryAfter    bool
+	retryNow         bool
+	modelCooldown    bool
+	cooldownDeadline time.Time
 }
 
 func (e *homeRetryRoundExhaustedError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
+	}
+	if e.IsModelCooldown() && !e.cooldownDeadline.IsZero() {
+		return rewritePoolCooldownResetBody(e.cause.Error(), e.cooldownDeadline, time.Now())
 	}
 	return e.cause.Error()
 }
@@ -227,6 +231,9 @@ func markHomeRetryRoundExhaustedWithCooldown(err error, retryAfter *time.Duratio
 	if retryAfter != nil {
 		marked.retryAfter = *retryAfter
 		marked.hasRetryAfter = true
+		if modelCooldown && *retryAfter > 0 {
+			marked.cooldownDeadline = time.Now().Add(*retryAfter)
+		}
 	}
 	if upstreamAttempt {
 		return markUpstreamExecutionAttemptWithProvider(marked, upstreamProvider)

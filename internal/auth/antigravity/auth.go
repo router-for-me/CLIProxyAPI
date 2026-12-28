@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -1781,7 +1782,7 @@ func (o *AntigravityAuth) ClaimBankedQuotaReset(ctx context.Context, accessToken
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", o.shortUserAgent())
-	ApplyAccountTrackHeader(req.Header, o.AccountTrack())
+	antigravityhttp.ApplyAccountTrack(req, o.AccountTrack())
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {
@@ -1862,7 +1863,7 @@ func (o *AntigravityAuth) onboardUserAtBaseURL(ctx context.Context, accessToken,
 	// Native Hub 2.36.0 OnboardUser (0x142da8be0): POST /v1internal:onboardUser
 	// exactly once, then poll GET /v1internal/<op.Name> until done == true.
 	endpointURL := fmt.Sprintf("%s/%s:onboardUser", baseURL, APIVersion)
-	data, _, fallback, errPost := o.doOnboardOperationRequest(ctx, http.MethodPost, endpointURL, accessToken, userAgent, rawBody)
+	data, _, fallback, errPost := o.doOnboardOperationRequest(ctx, http.MethodPost, baseURL, endpointURL, accessToken, userAgent, rawBody)
 	if errPost != nil {
 		return "", fallback, errPost
 	}
@@ -1891,7 +1892,7 @@ func (o *AntigravityAuth) onboardUserAtBaseURL(ctx context.Context, accessToken,
 			}
 		}
 		log.Debugf("antigravity onboardUser: polling LRO %d/%d", pollAttempt, maxPollAttempts)
-		pollData, _, _, errPoll := o.doOnboardOperationRequest(ctx, http.MethodGet, pollURL, accessToken, userAgent, "")
+		pollData, _, _, errPoll := o.doOnboardOperationRequest(ctx, http.MethodGet, baseURL, pollURL, accessToken, userAgent, "")
 		if errPoll != nil {
 			return "", false, errPoll
 		}
@@ -1909,7 +1910,7 @@ func isOnboardEndpointUnsupportedStatus(statusCode int) bool {
 		statusCode == http.StatusNotImplemented
 }
 
-func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method, targetURL, accessToken, userAgent, rawBody string) (map[string]any, []byte, bool, error) {
+func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method, baseURL, targetURL, accessToken, userAgent, rawBody string) (map[string]any, []byte, bool, error) {
 	var bodyReader io.Reader
 	if method == http.MethodPost {
 		bodyReader = strings.NewReader(rawBody)
@@ -1923,7 +1924,7 @@ func (o *AntigravityAuth) doOnboardOperationRequest(ctx context.Context, method,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("User-Agent", userAgent)
-	ApplyAccountTrackHeader(req.Header, o.AccountTrack())
+	antigravityhttp.ApplyAccountTrackForEndpoint(req, o.AccountTrack(), baseURL)
 
 	resp, errDo := noRedirectHTTPClient(o.httpClient).Do(req)
 	if errDo != nil {

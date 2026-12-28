@@ -435,7 +435,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support AICode OAuth exchange", credentialScoped: true}
 	}
-	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
+	if cliproxyauth.AntigravityAICodeScope(auth.Metadata) == cliproxyauth.AICodeScopeDenied {
 		return "", statusErr{
 			code:               http.StatusForbidden,
 			msg:                errAICodeScopeMissing.Error(),

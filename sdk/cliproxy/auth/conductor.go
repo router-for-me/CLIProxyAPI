@@ -32,6 +32,13 @@ type ProviderExecutor interface {
 	HttpRequest(ctx context.Context, auth *Auth, req *http.Request) (*http.Response, error)
 }
 
+// PluginAuthRefresher provides a live renewal route for plugin-owned credentials
+// that cannot be renewed by their native executor.
+type PluginAuthRefresher interface {
+	PluginRenewalMatcher
+	RefreshAuth(context.Context, *Auth) (*Auth, bool, error)
+}
+
 // APIKeyConfigExecutor provides an execution-local view without OAuth-only
 // configuration. The registered executor and its shared session state stay intact.
 type APIKeyConfigExecutor interface {
@@ -322,6 +329,10 @@ type Manager struct {
 
 	// Optional HTTP RoundTripper provider injected by host.
 	rtProvider RoundTripperProvider
+
+	// Eligibility checks can already hold mu while reading the plugin route.
+	pluginRefresherMu sync.RWMutex
+	pluginRefresher   PluginAuthRefresher
 
 	// Auto refresh state
 	refreshCancel context.CancelFunc

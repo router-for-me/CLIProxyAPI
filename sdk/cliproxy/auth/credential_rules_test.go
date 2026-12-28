@@ -5,6 +5,38 @@ import (
 	"time"
 )
 
+type pluginRenewalForID string
+
+func (id pluginRenewalForID) CanRefreshAuth(a *Auth) bool { return a.ID == string(id) }
+
+func TestPluginRenewalOnlyExemptsMatchedCredentialsFromNativeGrant(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	caps := RefreshCapabilities{PluginRenewal: pluginRenewalForID("owned")}
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			for _, background := range []bool{true, false} {
+				a := &Auth{ID: "owned", Provider: provider, Metadata: map[string]any{
+					"access_token": "access", "session_cookie": "grant", "refresh_interval_seconds": 60,
+				}}
+				check := func() CredentialRefreshCheck {
+					return (RefreshPolicy{}).CredentialCheck(a, now, time.Minute, background, caps)
+				}
+				if got := check(); !got.Next.Equal(now) || got.EvaluateRuntime {
+					t.Fatalf("plugin renewal not due: %+v", got)
+				}
+				a.NextRefreshAfter = now.Add(time.Minute)
+				if got := check(); !got.Next.Equal(a.NextRefreshAfter) {
+					t.Fatalf("plugin bypassed backoff: %+v", got)
+				}
+				a.ID = "unmatched"
+				if got := check(); !got.Next.IsZero() {
+					t.Fatalf("unmatched credential scheduled: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestResolveAntigravityAICodeMode(t *testing.T) {
 	for _, tc := range []struct{ env, configured, want string }{
 		{" yes ", "v1internal", "v1alpha"}, {"ON", "auto", "v1alpha"},
@@ -143,7 +175,7 @@ func TestSchedulingMetadataKeepsOnlyPolicyFields(t *testing.T) {
 	view := a.SchedulingMetadata()
 	for key := range view {
 		switch key {
-		case AttributeAuthKind, "websockets", "request_retry", "request_scoped_errors", AttributeWeight:
+		case AttributeAuthKind, "websockets", "request_retry", "request_scoped_errors", AttributeWeight, codexRenewalHintKey:
 		default:
 			t.Fatalf("unexpected scheduler field %q", key)
 		}

@@ -106,6 +106,10 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td width="180"><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
 <td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けのマルチモデル API プラットフォームです。ひとつのキーで Claude、GPT、Gemini、DeepSeek などの主要モデルへネイティブ API から接続でき、XiuAI が自社で運用する無検閲オープンソースモデルも利用できます。多くの主力モデルを提供元の公開参考価格より安く、プラットフォーム手数料なしの従量課金で提供します。無料の XIU デスクトップアプリで Claude Code と Codex をワンクリック設定でき、チームでのプロジェクト別予算・利用量管理や、企業の自社ネットワーク内への接続基盤の構築にも対応しています。</td>
 </tr>
+<tr>
+<td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
+<td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> は、AIモデルのAPI中継とサブスクリプション自動チャージを一元提供するプラットフォームです。1つのAPIキーでGPT・Claude・Gemini・DeepSeekなどの主要モデルにシームレス接続。正規モデル・低価格・透明なレートを徹底し、主要AIサブスクの自動チャージにも対応しています（<strong>Plus 月額115元〜</strong>、多様な決済方法に対応）。<br>👉 専用リンク：<a href="https://crab-ai.net/r/CLIPROXYAPI">新規ユーザー初回チャージ 10% OFF</a></td>
+</tr>
 </tbody>
 </table>
 

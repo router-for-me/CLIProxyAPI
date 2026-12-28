@@ -134,9 +134,6 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+prepared.token)
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
-	if auth != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") && !cliproxyauth.IsAntigravityAICodeHost(requestURL.String()) {
-		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
-	}
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -146,6 +143,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), requestURL.String()) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}

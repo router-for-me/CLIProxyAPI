@@ -132,6 +132,10 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}
@@ -332,11 +336,13 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 	errDaybreakUnavailable := errors.New("Daybreak Blue eligibility could not be confirmed for this credential")
 	errDaybreakChanged := errors.New("Daybreak Blue eligibility changed. Reopen the credential settings and try again")
-	saveCtx := ctx
+	modifyCtx, patchIntent := coreauth.WithCodexFieldPatchIntent(ctx)
+	patchIntent.ExplicitRefreshKeys = patch.ExplicitRefreshTimestampKeys()
+	patchIntent.ExplicitOuterKeys = patch.ExplicitCodexOuterKeys()
 	if enableBlue != nil {
-		saveCtx = coreauth.WithDaybreakPreferenceEdit(ctx, targetAuth.Metadata)
+		modifyCtx = coreauth.WithDaybreakPreferenceEdit(modifyCtx, targetAuth.Metadata)
 	}
-	updatedAuth, committed, errModify := h.authManager.Modify(saveCtx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	updatedAuth, committed, errModify := h.authManager.Modify(modifyCtx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
 		if enableBlue != nil {
 			revision := current.ActiveCodexCatalog(time.Now()).BlueRevision()
 			if revision == "" {
@@ -348,9 +354,17 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 				return errDaybreakChanged
 			}
 		}
+		var beforeMeta map[string]any
+		isCodex := strings.EqualFold(strings.TrimSpace(current.Provider), "codex")
+		if isCodex {
+			beforeMeta = coreauth.CloneMetadata(current.Metadata)
+		}
 		patch.Apply(current)
 		if enableBlue != nil && !codex.SameDaybreakOwner(targetAuth.Metadata, current.Metadata) {
 			return errDaybreakUnavailable
+		}
+		if isCodex {
+			patchIntent.ConfigureFromPatch(beforeMeta, current.Metadata, len(patchIntent.ExplicitOuterKeys) > 0)
 		}
 		current.UpdatedAt = time.Now()
 		return nil
@@ -359,7 +373,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		c.JSON(http.StatusPreconditionFailed, gin.H{"error": errModify.Error()})
 		return
 	}
-	if enableBlue != nil && errors.Is(errModify, coreauth.ErrCodexCredentialChanged) {
+	if enableBlue != nil && (errors.Is(errModify, coreauth.ErrCodexCredentialChanged) || errors.Is(errModify, coreauth.ErrCodexAuthKindConflict)) {
 		// A different login or settings edit may have reached disk before the watcher ran.
 		// Adopt its actual settings without writing the rejected edit back.
 		if path := authAttribute(targetAuth, "path"); path != "" {
@@ -375,6 +389,10 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 	if errModify != nil {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
+			return
+		}
 		if enableBlue != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save Daybreak Blue settings"})
 			return
@@ -754,6 +772,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				if auth != nil && (auth.ID == record.ID || len(auths) == 1) {
 					if len(auths) == 1 && strings.TrimSpace(record.ID) != "" {
 						auth.ID = record.ID
+					}
+					if auth.LastRefreshedAt.IsZero() && !record.LastRefreshedAt.IsZero() {
+						auth.LastRefreshedAt = record.LastRefreshedAt
 					}
 					persistedRecord = auth
 					break

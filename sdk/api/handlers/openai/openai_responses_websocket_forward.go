@@ -1468,12 +1468,105 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 	return normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload, errMsg, 0)
 }
 
+// reconcileResponsesWebsocketHeadersObjectDoc reconciles Retry-After and
+// Retry-After-Ms keys inside the JSON headers object at docPath (such as
+// "headers", "body.headers", or "body.error.headers") against trusted.
+// When createIfMissing is true, the headers object is created if trusted
+// contains a retry header; otherwise only existing objects containing
+// retry-after entries are reconciled.
+func reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc *ojson.Doc, payload []byte, docPath string, trusted http.Header, createIfMissing bool) error {
+	retryAfter := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After")
+	retryAfterMs := responsesWebsocketTrustedHeaderValue(trusted, "Retry-After-Ms")
+
+	retryAfterKey := "retry-after"
+	retryAfterMsKey := "retry-after-ms"
+	if docPath == "headers" {
+		retryAfterKey = "Retry-After"
+		retryAfterMsKey = "Retry-After-Ms"
+	}
+
+	headersNode := ojson.GetBytesNoCopy(payload, docPath)
+	if !headersNode.Exists() || !headersNode.IsObject() {
+		if !createIfMissing || (retryAfter == "" && retryAfterMs == "") {
+			return nil
+		}
+		if headersNode.Exists() {
+			if errDel := payloadDoc.Delete(docPath); errDel != nil {
+				return errDel
+			}
+		}
+		if retryAfter != "" {
+			if errSet := payloadDoc.Set(docPath+"."+retryAfterKey, retryAfter); errSet != nil {
+				return errSet
+			}
+		}
+		if retryAfterMs != "" {
+			if errSet := payloadDoc.Set(docPath+"."+retryAfterMsKey, retryAfterMs); errSet != nil {
+				return errSet
+			}
+		}
+		return nil
+	}
+
+	var staleKeys []string
+	remaining := 0
+	headersNode.ForEach(func(key, _ ojson.Result) bool {
+		name := key.String()
+		if isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(strings.TrimSpace(name))) {
+			staleKeys = append(staleKeys, name)
+		} else {
+			remaining++
+		}
+		return true
+	})
+
+	if !createIfMissing && len(staleKeys) == 0 {
+		return nil
+	}
+
+	if remaining == 0 && retryAfter == "" && retryAfterMs == "" {
+		if len(staleKeys) == 0 {
+			return nil
+		}
+		return payloadDoc.Delete(docPath)
+	}
+
+	for _, name := range staleKeys {
+		escaped := strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), ".", `\.`)
+		if errDel := payloadDoc.Delete(docPath + "." + escaped); errDel != nil {
+			return errDel
+		}
+	}
+	if retryAfter != "" {
+		if errSet := payloadDoc.Set(docPath+"."+retryAfterKey, retryAfter); errSet != nil {
+			return errSet
+		}
+	}
+	if retryAfterMs != "" {
+		if errSet := payloadDoc.Set(docPath+"."+retryAfterMsKey, retryAfterMs); errSet != nil {
+			return errSet
+		}
+	}
+	return nil
+}
+
 func normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload []byte, errMsg *interfaces.ErrorMessage, droppedSeq int64) ([]byte, error) {
 	if len(payload) == 0 || !json.Valid(payload) {
 		return payload, nil
 	}
 	adjustedSeq, okSeqShift := shiftedResponsesPayloadSequenceNumber(payload, droppedSeq)
 	isTOS := isResponsesWebsocketTOSViolationError(errMsg)
+	trustedDeadline := false
+	var safeHeaders http.Header
+	var poolResetDeadline time.Time
+	hasPoolReset := false
+	if errMsg != nil && errMsg.Error != nil {
+		trustedDeadline = coreauth.HasTrustedRetryDeadline(errMsg.Error)
+		if trustedDeadline {
+			safeHeaders = coreauth.SafeResponseHeaders(errMsg.Error)
+		}
+		poolResetDeadline, hasPoolReset = coreauth.PoolCooldownResetDeadline(errMsg.Error)
+	}
 	errorNode := ojson.GetBytesNoCopy(payload, "error")
 	var rawErr []byte
 	promotedFromResponse := false
@@ -1485,19 +1578,37 @@ func normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload []byte,
 	} else if isTOS || isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
 		return buildResponsesWebsocketErrorPayload(errMsg)
 	} else {
-		if !okSeqShift {
+		if !okSeqShift && !trustedDeadline && !hasPoolReset {
 			return payload, nil
 		}
 		payloadDoc := ojson.NewDoc(payload)
-		if errSet := payloadDoc.Set("sequence_number", adjustedSeq); errSet != nil {
-			return nil, errSet
+		if hasPoolReset {
+			if _, errReset := coreauth.ReconcilePoolCooldownResetDoc(payloadDoc, poolResetDeadline, time.Now()); errReset != nil {
+				return nil, errReset
+			}
+		}
+		if trustedDeadline {
+			if errHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "headers", safeHeaders, true); errHeaders != nil {
+				return nil, errHeaders
+			}
+			if errBodyHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "body.headers", safeHeaders, false); errBodyHeaders != nil {
+				return nil, errBodyHeaders
+			}
+			if errBodyErrHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "body.error.headers", safeHeaders, false); errBodyErrHeaders != nil {
+				return nil, errBodyErrHeaders
+			}
+		}
+		if okSeqShift {
+			if errSet := payloadDoc.Set("sequence_number", adjustedSeq); errSet != nil {
+				return nil, errSet
+			}
 		}
 		return payloadDoc.Bytes(), nil
 	}
 	needsStatus429 := isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) &&
 		int(ojson.GetBytesNoCopy(payload, "status").Int()) != http.StatusTooManyRequests
 	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
-	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 && !okSeqShift {
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 && !okSeqShift && !trustedDeadline && !hasPoolReset {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
@@ -1543,6 +1654,25 @@ func normalizeResponsesWebsocketTerminalErrorPayloadWithSeqShift(payload []byte,
 		}
 		if errTOS := applyResponsesWebsocketTOSViolationDoc(payloadDoc, errCause, payload, rawErr, ""); errTOS != nil {
 			return nil, errTOS
+		}
+	}
+	if hasPoolReset {
+		if _, errReset := coreauth.ReconcilePoolCooldownResetDoc(payloadDoc, poolResetDeadline, time.Now()); errReset != nil {
+			return nil, errReset
+		}
+	}
+	if trustedDeadline {
+		if errHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "headers", safeHeaders, true); errHeaders != nil {
+			return nil, errHeaders
+		}
+		if errNested := reconcileResponsesWebsocketErrorRetryAfterDoc(payloadDoc, rawErr, safeHeaders); errNested != nil {
+			return nil, errNested
+		}
+		if errBodyHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "body.headers", safeHeaders, false); errBodyHeaders != nil {
+			return nil, errBodyHeaders
+		}
+		if errBodyErrHeaders := reconcileResponsesWebsocketHeadersObjectDoc(payloadDoc, payload, "body.error.headers", safeHeaders, false); errBodyErrHeaders != nil {
+			return nil, errBodyErrHeaders
 		}
 	}
 	if okSeqShift {

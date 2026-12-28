@@ -20,6 +20,7 @@ import (
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -128,12 +129,16 @@ func TestCrossRepoAlignmentServiceKVCapabilitiesAndToken200RPC(t *testing.T) {
 			ID:       "level-only-model",
 			Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high"}},
 		}
-		applyAntigravityFetchedModelCapabilities([]*ModelInfo{budgetModel, levelOnlyModel}, antigravityModelCapabilityHints{
-			modelThinkingLevels: map[string]string{
+		published, _ := publication.BuildAntigravityCatalog([]*ModelInfo{budgetModel, levelOnlyModel}, sdkauth.AntigravityModelCapabilityHints{
+			ModelThinkingLevels: map[string]string{
 				"budget-model":     "max",
 				"level-only-model": "max",
 			},
-		})
+		}, publication.AntigravityOptions{})
+		if len(published) != 2 {
+			t.Fatalf("got %d models", len(published))
+		}
+		budgetModel, levelOnlyModel = published[0], published[1]
 		if len(budgetModel.Thinking.Levels) != 0 || budgetModel.Thinking.Min != 1024 || budgetModel.Thinking.Max != 32768 {
 			t.Fatalf("budget-based Thinking was unexpectedly mutated: %+v", budgetModel.Thinking)
 		}
