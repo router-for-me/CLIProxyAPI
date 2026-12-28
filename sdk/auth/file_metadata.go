@@ -159,6 +159,7 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 		return err
 	}
 	coreauth.ApplyAuthPriorityMetadata(a, metadata)
+	coreauth.ApplyLastRefreshMetadata(a, metadata)
 	syncCredentialBoolAttributes(a, metadata, nil)
 	aliases := ExtractOAuthModelAliasesFromMetadata(metadata)
 	if plugin {
