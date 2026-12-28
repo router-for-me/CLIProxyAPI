@@ -474,6 +474,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"extra_body.parent_id",
 		"extra_body.parent_task_id",
 		"labels.cascade_id",
+		"labels.conversation_id",
 	} {
 		if NormalizeExplicitID(root.Get(path).String()) != "" {
 			return true
@@ -483,6 +484,9 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		}
 	}
 	if ClaudeMetadataSessionID(payload) != "" {
+		return true
+	}
+	if antigravitySystemInstructionSessionIDFromObjects(root, reqRoot, hasNestedReq) != "" {
 		return true
 	}
 	userID := strings.TrimSpace(root.Get("metadata.user_id").String())

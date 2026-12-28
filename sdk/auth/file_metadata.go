@@ -439,6 +439,18 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 	if auth == nil || metadata == nil {
 		return
 	}
+	names := VertexOpenAPIModelNames(metadata)
+	if len(names) == 0 {
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["openapi_models"] = strings.Join(names, ",")
+}
+
+// VertexOpenAPIModelNames reads unique model names from current and legacy credential fields.
+func VertexOpenAPIModelNames(metadata map[string]any) []string {
 	var names []string
 	seen := make(map[string]struct{})
 	add := func(raw string) {
@@ -480,13 +492,7 @@ func applyOpenAPIModelsAttribute(auth *coreauth.Auth, metadata map[string]any) {
 			}
 		}
 	}
-	if len(names) == 0 {
-		return
-	}
-	if auth.Attributes == nil {
-		auth.Attributes = make(map[string]string)
-	}
-	auth.Attributes["openapi_models"] = strings.Join(names, ",")
+	return names
 }
 
 // ExtractExcludedModelsFromMetadata reads per-account excluded models from the OAuth JSON metadata.

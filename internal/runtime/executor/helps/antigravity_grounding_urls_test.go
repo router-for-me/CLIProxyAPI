@@ -103,6 +103,9 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 			sawUA = r.Header.Get("User-Agent")
 			sawProto = r.Proto
 			sawOriginalURI = ojson.GetBytesNoCopy(body, "originalUri").String()
+			if got := r.Header.Get("X-Aicode-Account-Track"); got != "consumer" {
+				t.Errorf("rewriteUri account track = %q, want consumer", got)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"redirectUri":"`+resolvedURL+`"}`)
@@ -126,8 +129,10 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", baseTransport)
 
 		auth := &cliproxyauth.Auth{
-			ID:       "rewrite-uri-auth",
-			Provider: "antigravity",
+			ID:         "rewrite-uri-auth",
+			Provider:   "antigravity",
+			Attributes: map[string]string{"base_url": srv.URL},
+			Metadata:   map[string]any{"oauth_client": "unified"},
 		}
 		input := []byte(`{
 			"response": {
@@ -602,7 +607,7 @@ func TestResolveAntigravityGroundingURLsWithTokenSkipsRewriteURIForAICodeHosts(t
 		t.Fatalf("resolveAntigravityGroundingURLViaRewriteURI(aicode) = %q, want unchanged %q", got, directRedirect)
 	}
 	directClient := NewProxyAwareHTTPClient(directCtx, cfg, nil, 0)
-	if got := resolveAntigravityGroundingURLViaRewriteURIWithClient(directCtx, directClient, "https://businessaicode.googleapis.com", accessToken, wantUA, directRedirect); got != directRedirect {
+	if got := resolveAntigravityGroundingURLViaRewriteURIWithClient(directCtx, directClient, nil, "https://businessaicode.googleapis.com", accessToken, wantUA, directRedirect); got != directRedirect {
 		t.Fatalf("resolveAntigravityGroundingURLViaRewriteURIWithClient(businessaicode) = %q, want unchanged %q", got, directRedirect)
 	}
 	if got := directCalls.Load(); got != 0 {

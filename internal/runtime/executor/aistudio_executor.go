@@ -177,7 +177,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	})
 
 	reporter.StartResponseTTFT()
-	wsResp, err := e.relay.NonStream(ctx, authID, wsReq)
+	wsResp, err := e.relay.NonStream(reporter.Upstream.WithContext(ctx), authID, wsReq)
 	if err != nil {
 		if wsResp != nil {
 			if wsResp.Status > 0 {
@@ -314,7 +314,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			cancelStream()
 		}
 	}()
-	wsStream, err := e.relay.Stream(streamCtx, authID, wsReq)
+	wsStream, err := e.relay.Stream(reporter.Upstream.WithContext(streamCtx), authID, wsReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
