@@ -363,6 +363,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		regEpoch             uint64
 		now                  time.Time
 		cooldownStateChanged bool
+		adoptedRefresh       bool
 	)
 
 	releaseMutation := m.lockAuthMutation(authID)
@@ -431,17 +432,22 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 
 			if globalReg.ClientRegistrationEpoch(authID) == regEpoch {
 				auth.ModelStates = candidateAuth.ModelStates
+				var adoptedCooldown bool
 				if candidateChanged {
 					reconcileAggregatedAuthState(auth, now)
 					auth.Generation++
 					auth.UpdatedAt = now
-					if errPersist := m.persistLocked(context.Background(), auth); errPersist != nil {
+					var errPersist error
+					adoptedRefresh, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), auth)
+					if errPersist != nil {
 						logEntryWithRequestID(ctx).WithField("auth_id", auth.ID).Warnf("failed to persist auth changes during model state reconciliation: %v", errPersist)
 					}
 				}
 				if trackCooldownState {
 					cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-					cooldownStateChanged = candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+					cooldownStateChanged = adoptedCooldown || candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+				} else if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				snapshot = auth.Clone()
 				break
@@ -450,6 +456,9 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adoptedRefresh {
+		m.queueRefreshReschedule(authID)
+	}
 
 	if snapshot == nil {
 		return
@@ -841,10 +850,17 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 		}
 		if item.changed {
 			releaseMutation := m.lockAuthMutation(item.authID)
+			var adopted bool
 			m.mu.Lock()
 			if current, ok := m.auths[item.authID]; ok && current != nil {
-				if errPersist := m.persistLocked(context.Background(), current); errPersist != nil {
+				var adoptedCooldown bool
+				var errPersist error
+				adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), current)
+				if errPersist != nil {
 					logEntryWithRequestID(ctx).WithField("auth_id", current.ID).Warnf("failed to persist auth changes during alias state reconciliation: %v", errPersist)
+				}
+				if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				postNow := time.Now()
 				if m.migrateAuthAliasModelStatesLocked(current, nil, postNow, false) {
@@ -860,6 +876,10 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 			}
 			m.mu.Unlock()
 			releaseMutation()
+			if adopted {
+				m.RefreshSchedulerEntry(item.authID)
+				m.queueRefreshReschedule(item.authID)
+			}
 		}
 	}
 	if cooldownStateChanged {

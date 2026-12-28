@@ -325,7 +325,7 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		if updated.Runtime == nil {
 			updated.Runtime = base.Runtime
 		}
-		updated.LastRefreshedAt = now
+		updated.LastRefreshedAt = refreshedLastRefreshedAt(base, updated, now)
 		updated.NextRefreshAfter = time.Time{}
 		updated.UpdatedAt = now
 		applyPreservedRenewalState(base, updated, updateModeRefresh, now)

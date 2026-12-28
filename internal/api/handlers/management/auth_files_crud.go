@@ -666,7 +666,7 @@ func (h *Handler) registerAuthFromFileWithID(ctx context.Context, path string, d
 		if existing, ok := h.authManager.GetByID(trimmedID); ok && existing != nil {
 			auth.CreatedAt = existing.CreatedAt
 			if !coreauth.CredentialsChanged(existing, auth) {
-				if auth.LastRefreshedAt.IsZero() {
+				if auth.LastRefreshedAt.IsZero() || existing.LastRefreshedAt.After(auth.LastRefreshedAt) {
 					auth.LastRefreshedAt = existing.LastRefreshedAt
 				}
 				auth.NextRefreshAfter = existing.NextRefreshAfter
@@ -744,16 +744,21 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 	}
 	auth.ID = authID
 	auth.FileName = filepath.Base(path)
+	if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+		if auth.Attributes == nil {
+			auth.Attributes = make(map[string]string)
+		}
+		auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+	}
 	if hasLastRefresh {
 		auth.LastRefreshedAt = lastRefresh
 	}
 	if h != nil && h.authManager != nil {
 		if existing, ok := h.authManager.GetByID(authID); ok {
 			auth.CreatedAt = existing.CreatedAt
-			if !coreauth.CredentialsChanged(existing, auth) {
-				if !hasLastRefresh {
-					auth.LastRefreshedAt = existing.LastRefreshedAt
-				}
+			credChanged := coreauth.CredentialsChanged(existing, auth)
+			auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
+			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 			}
 			auth.Runtime = existing.Runtime
@@ -927,6 +932,9 @@ func (h *Handler) buildAuthsFromFileDataV8(path string, data []byte) ([]*coreaut
 		if errWeight := coreauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
 			return nil, nil, fmt.Errorf("%w: %w", errInvalidAuthFile, errWeight)
 		}
+		if resolvedKind := coreauth.ResolveFileAuthKind(auth); resolvedKind != "" {
+			auth.Attributes[coreauth.AttributeAuthKind] = resolvedKind
+		}
 	}
 	auth.ID = authID
 	auth.FileName = defaultFileName
@@ -940,16 +948,19 @@ func (h *Handler) preserveExistingAuthFields(auth *coreauth.Auth, lastRefresh ti
 	if auth == nil {
 		return
 	}
-	if hasLastRefresh {
-		auth.LastRefreshedAt = lastRefresh
+	if auth.LastRefreshedAt.IsZero() {
+		if ts := auth.EffectiveLastRefreshedAt(); !ts.IsZero() {
+			auth.LastRefreshedAt = ts
+		} else if hasLastRefresh && !coreauth.IsPluginVirtualAuth(auth) {
+			auth.LastRefreshedAt = lastRefresh
+		}
 	}
 	if h != nil && h.authManager != nil && strings.TrimSpace(auth.ID) != "" {
 		if existing, ok := h.authManager.GetByID(auth.ID); ok && existing != nil {
 			auth.CreatedAt = existing.CreatedAt
-			if !coreauth.CredentialsChanged(existing, auth) {
-				if !hasLastRefresh {
-					auth.LastRefreshedAt = existing.LastRefreshedAt
-				}
+			credChanged := coreauth.CredentialsChanged(existing, auth)
+			auth.LastRefreshedAt = coreauth.ReconcileLastRefreshedAt(existing, auth, credChanged)
+			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 			}
 			auth.Runtime = existing.Runtime

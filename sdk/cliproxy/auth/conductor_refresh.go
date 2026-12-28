@@ -360,21 +360,26 @@ func authLastRefreshTimestamp(a *Auth) (time.Time, bool) {
 	if a == nil {
 		return time.Time{}, false
 	}
-	if a.Metadata != nil {
-		if ts, ok := lookupMetadataTime(a.Metadata, "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"); ok {
-			return ts, true
-		}
+	if ts, ok := LastRefreshTimestampFromMetadata(a.Metadata); ok {
+		return ts, true
 	}
 	if a.Attributes != nil {
-		for _, key := range []string{"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"} {
+		for _, key := range lastRefreshMetadataKeys {
 			if val := strings.TrimSpace(a.Attributes[key]); val != "" {
-				if ts, ok := parseTimeValue(val); ok {
-					return ts, true
+				if ts, ok := parseTimeValue(val); ok && isValidRefreshTimestamp(ts) {
+					return ts.UTC(), true
 				}
 			}
 		}
 	}
 	return time.Time{}, false
+}
+
+func refreshedLastRefreshedAt(base, updated *Auth, now time.Time) time.Time {
+	if updated != nil && updated.CodexRefreshPatch != nil && !updated.CodexRefreshPatch.UpstreamRefreshed() {
+		return ReconcileLastRefreshedAt(base, updated, updated.CodexRefreshPatch.RefreshedOuter())
+	}
+	return now
 }
 
 func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
@@ -667,11 +672,11 @@ func CredentialsChanged(existing, incoming *Auth) bool {
 	return false
 }
 
-func secretGrantChanged(existing, incoming *Auth) bool {
+func outerSecretGrantChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
-	if authAccessToken(existing) != authAccessToken(incoming) || authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
+	if authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
 		return true
 	}
 	if authRefreshToken(existing) != authRefreshToken(incoming) {
@@ -702,7 +707,27 @@ func secretGrantChanged(existing, incoming *Auth) bool {
 	if incomingKey == "" {
 		incomingKey = authMetadataString(incoming, "api_key")
 	}
-	if existingKey != incomingKey {
+	return existingKey != incomingKey
+}
+
+func outerCredentialsChanged(existing, incoming *Auth) bool {
+	if existing == nil || incoming == nil {
+		return false
+	}
+	if outerSecretGrantChanged(existing, incoming) {
+		return true
+	}
+	return existing.AuthKind() != incoming.AuthKind()
+}
+
+func secretGrantChanged(existing, incoming *Auth) bool {
+	if existing == nil || incoming == nil {
+		return false
+	}
+	if outerSecretGrantChanged(existing, incoming) {
+		return true
+	}
+	if authAccessToken(existing) != authAccessToken(incoming) {
 		return true
 	}
 	if authSIWCTokenField(existing, "access_token") != authSIWCTokenField(incoming, "access_token") ||
@@ -998,6 +1023,34 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			}
 			return
 		}
+		updated.RequiresSignIn = existing.RequiresSignIn
+		updated.RefreshError = cloneError(existing.RefreshError)
+		if rejectedOuterUnchanged {
+			updated.RejectedRefreshToken = existing.RejectedRefreshToken
+		} else {
+			updated.RejectedRefreshToken = ""
+		}
+		if rejectedSIWCUnchanged {
+			updated.RejectedSIWCRefreshToken = existing.RejectedSIWCRefreshToken
+		} else {
+			updated.RejectedSIWCRefreshToken = ""
+		}
+		updated.RenewalWarnedRefreshToken = existing.RenewalWarnedRefreshToken
+		updated.RenewalEventAt = existing.RenewalEventAt
+		updated.AdoptedAt = existing.AdoptedAt
+		if updated.AdoptedAt.IsZero() {
+			updated.AdoptedAt = now
+		}
+		if existing.AdoptedGrantHash != "" {
+			updated.AdoptedGrantHash = existing.AdoptedGrantHash
+		} else {
+			updated.AdoptedGrantHash = AuthGrantFingerprint(updated)
+		}
+		updated.InferenceVerified = existing.InferenceVerified
+		updated.LastInferenceVerifiedAt = existing.LastInferenceVerifiedAt
+		updated.RenewalVerified = existing.RenewalVerified
+		updated.LastRenewalVerifiedAt = existing.LastRenewalVerifiedAt
+		return
 	}
 	updated.RequiresSignIn = existing.RequiresSignIn
 	updated.RefreshError = cloneError(existing.RefreshError)
@@ -1187,7 +1240,7 @@ func DevinQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
 	} else {
 		return time.Time{}, false
 	}
-	since := a.LastRefreshedAt
+	since := a.EffectiveLastRefreshedAt()
 	if since.IsZero() {
 		since = a.Quota.ObservedAt
 	}
@@ -2465,7 +2518,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if updated.Runtime == nil {
 		updated.Runtime = auth.Runtime
 	}
-	updated.LastRefreshedAt = now
+	updated.LastRefreshedAt = refreshedLastRefreshedAt(base, updated, now)
 	updated.NextRefreshAfter = time.Time{}
 	applyPreservedRenewalState(base, updated, updateModeRefresh, now)
 	if authHasUnchangedRejectedRefreshToken(updated) {
@@ -2553,6 +2606,16 @@ func (m *Manager) persistRefreshedTOSViolation(ctx context.Context, id string, b
 	if m == nil || id == "" {
 		return
 	}
+	var adopted, adoptedCooldown bool
+	defer func() {
+		if adopted {
+			m.RefreshSchedulerEntry(id)
+			m.queueRefreshReschedule(id)
+		}
+		if adoptedCooldown {
+			m.persistCooldownStates(context.Background())
+		}
+	}()
 	releaseMutation := m.lockAuthMutation(id)
 	defer releaseMutation()
 	m.mu.Lock()
@@ -2569,7 +2632,9 @@ func (m *Manager) persistRefreshedTOSViolation(ctx context.Context, id string, b
 	}
 	authID := current.ID
 	provider := current.Provider
-	if errPersist := m.persistLocked(context.WithoutCancel(ctx), current); errPersist != nil {
+	var errPersist error
+	adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.WithoutCancel(ctx)), current)
+	if errPersist != nil {
 		diag := internallogging.SafeDiagnosticForLog(errPersist.Error())
 		if diag == "" {
 			diag = internallogging.SafeErrorDiagnostic(errPersist)
@@ -2585,6 +2650,16 @@ func (m *Manager) persistRefreshedClaudeAccountOnHold(ctx context.Context, id st
 	if m == nil || id == "" {
 		return
 	}
+	var adopted, adoptedCooldown bool
+	defer func() {
+		if adopted {
+			m.RefreshSchedulerEntry(id)
+			m.queueRefreshReschedule(id)
+		}
+		if adoptedCooldown {
+			m.persistCooldownStates(context.Background())
+		}
+	}()
 	releaseMutation := m.lockAuthMutation(id)
 	defer releaseMutation()
 	m.mu.Lock()
@@ -2601,7 +2676,9 @@ func (m *Manager) persistRefreshedClaudeAccountOnHold(ctx context.Context, id st
 	}
 	authID := current.ID
 	provider := current.Provider
-	if errPersist := m.persistLocked(context.WithoutCancel(ctx), current); errPersist != nil {
+	var errPersist error
+	adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.WithoutCancel(ctx)), current)
+	if errPersist != nil {
 		diag := internallogging.SafeDiagnosticForLog(errPersist.Error())
 		if diag == "" {
 			diag = internallogging.SafeErrorDiagnostic(errPersist)
