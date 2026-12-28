@@ -126,6 +126,11 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 			updated.Status = StatusActive
 		}
 		now := time.Now()
+		// Reconcile renewal failures against the newly bound grant just as an
+		// ordinary credential replacement does. A replaced SIWC refresh token must
+		// not retain its old sign-in requirement; an unchanged rejected outer grant
+		// must still require recovery.
+		applyPreservedRenewalState(current, updated, updateModeReplace, now)
 		if !updated.Disabled {
 			applyPreservedRejectedTokens(current, updated, false)
 			if updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken {
