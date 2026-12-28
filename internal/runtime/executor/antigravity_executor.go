@@ -310,9 +310,9 @@ func cloneTransportWithHTTP11(base *http.Transport, cfgs ...*config.Config) *htt
 	} else {
 		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
 	}
-	// Native Antigravity sends no ALPN extension. With HTTP/2 disabled above,
-	// an empty NextProtos keeps the wire shape aligned while using HTTP/1.1.
-	clone.TLSClientConfig.NextProtos = nil
+	// Native Antigravity Hub 2.43.0/2.43.1 advertises ALPN ["http/1.1"] on
+	// Cloud Code and AICode endpoints while never negotiating HTTP/2.
+	clone.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	applyAntigravityPoolLimits(clone, cfgs...)
 	return clone
 }

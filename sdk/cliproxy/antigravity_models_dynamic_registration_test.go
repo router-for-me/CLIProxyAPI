@@ -2143,8 +2143,8 @@ func TestNewAntigravityAICodeProbeTokenClientIsolatedWhenDefaultTransportIsCusto
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("TLSClientConfig.NextProtos = %#v, want empty (no ALPN)", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 1 || tr.TLSClientConfig.NextProtos[0] != "http/1.1" {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want [http/1.1]", tr.TLSClientConfig)
 	}
 	if tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() {
 		t.Fatalf("Protocols = %+v, want HTTP/1.1 only", tr.Protocols)
