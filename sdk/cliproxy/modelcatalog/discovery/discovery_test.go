@@ -252,6 +252,33 @@ func TestAdditionsTakeTheReportedEffortUpdateSupport(t *testing.T) {
 	}
 }
 
+func TestAdditionsTakeTheReportedModes(t *testing.T) {
+	models, errParse := discovery.ParseCodex([]byte(`{"models":[
+		{"slug":"gpt-9-a-modes","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"},{"effort":"ultra"},{"effort":"persistent"}]},
+		{"slug":"gpt-9-b-levels","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]},
+		{"slug":"gpt-9-c-only-modes","supported_reasoning_levels":[{"effort":"persistent"}]},
+		{"slug":"gpt-9-d-unreported"}
+	]}`))
+	if errParse != nil {
+		t.Fatalf("ParseCodex() error = %v", errParse)
+	}
+	catalog := discovery.Catalog{Listed: []*discovery.ModelInfo{{ID: "gpt-9", Thinking: &metadata.ThinkingSupport{Levels: []string{"medium"}, Modes: []string{"ultra"}}}}}
+	additions := discovery.Additions("codex", "", models, catalog)
+	if len(additions) != 4 {
+		t.Fatalf("additions = %+v, want four", additions)
+	}
+	for i, want := range []metadata.ThinkingSupport{
+		{Levels: []string{"low", "max"}, Modes: []string{"ultra", "persistent"}},
+		{Levels: []string{"low", "high"}},
+		{Levels: []string{"medium"}, Modes: []string{"persistent"}},
+		{Levels: []string{"medium"}, Modes: []string{"ultra"}},
+	} {
+		if got := additions[i].Thinking; !slices.Equal(got.Levels, want.Levels) || !slices.Equal(got.Modes, want.Modes) {
+			t.Fatalf("%s thinking = %+v, want %+v", additions[i].ID, *got, want)
+		}
+	}
+}
+
 func TestAdditionsSelectModels(t *testing.T) {
 	listed := &discovery.ModelInfo{ID: "gpt-listed", DisplayName: "Listed"}
 	shared := &discovery.ModelInfo{ID: "gpt-shared", DisplayName: "Shared", SupportedParameters: []string{"tools"}}

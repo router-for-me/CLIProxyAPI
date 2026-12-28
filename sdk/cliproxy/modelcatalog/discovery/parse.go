@@ -20,8 +20,11 @@ type Model struct {
 	Created             int64
 	ContextLength       int
 	MaxCompletionTokens int
-	ThinkingLevels      []string
-	InputModalities     []string
+	// ThinkingLevels holds ordered reasoning effort levels, and ThinkingModes
+	// the client work modes Codex lists beside them.
+	ThinkingLevels  []string
+	ThinkingModes   []string
+	InputModalities []string
 	// Plans names the subscription plans that offer the model. Empty means the
 	// provider does not restrict it.
 	Plans []string
@@ -79,9 +82,16 @@ func ParseCodex(body []byte) ([]Model, error) {
 			DisplayName:           strings.TrimSpace(entry.Get("display_name").String()),
 			Description:           strings.TrimSpace(entry.Get("description").String()),
 			ContextLength:         int(entry.Get("context_window").Int()),
-			ThinkingLevels:        stringList(entry.Get("supported_reasoning_levels"), "effort"),
 			InputModalities:       stringList(entry.Get("input_modalities"), ""),
 			SupportsEffortUpdates: entry.Get("supports_reasoning_effort_updates").Bool(),
+		}
+		for _, effort := range stringList(entry.Get("supported_reasoning_levels"), "effort") {
+			switch effort {
+			case "ultra", "persistent":
+				model.ThinkingModes = append(model.ThinkingModes, effort)
+			default:
+				model.ThinkingLevels = append(model.ThinkingLevels, effort)
+			}
 		}
 		for _, plan := range stringList(entry.Get("available_in_plans"), "") {
 			model.Plans = append(model.Plans, strings.ToLower(plan))

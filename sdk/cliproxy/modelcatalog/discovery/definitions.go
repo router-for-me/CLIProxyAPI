@@ -126,11 +126,14 @@ func define(provider string, model Model, listed []*ModelInfo) *ModelInfo {
 	if model.MaxCompletionTokens > 0 {
 		info.MaxCompletionTokens = model.MaxCompletionTokens
 	}
-	if len(model.ThinkingLevels) > 0 {
+	if len(model.ThinkingLevels) > 0 || len(model.ThinkingModes) > 0 {
 		if info.Thinking == nil {
 			info.Thinking = &metadata.ThinkingSupport{}
 		}
-		info.Thinking.Levels = slices.Clone(model.ThinkingLevels)
+		if len(model.ThinkingLevels) > 0 {
+			info.Thinking.Levels = slices.Clone(model.ThinkingLevels)
+		}
+		info.Thinking.Modes = slices.Clone(model.ThinkingModes)
 	}
 	info.SupportConfigurationUpdate = model.SupportsEffortUpdates
 	if len(model.InputModalities) > 0 {
