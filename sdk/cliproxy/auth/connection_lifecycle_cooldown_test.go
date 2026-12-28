@@ -29,6 +29,8 @@ func TestManager_MarkResult_ConnectionLifecycleDoesNotCooldown(t *testing.T) {
 		{name: "websocket 1000", err: &Error{Message: "websocket: close 1000 (normal)"}},
 		{name: "websocket 1001", err: &Error{Message: "websocket: close 1001 (going away)"}},
 		{name: "websocket 1006", err: &Error{Message: "websocket: close 1006 (abnormal closure): unexpected EOF"}},
+		{name: "websocket 1012", err: &Error{Message: "websocket: close 1012"}},
+		{name: "websocket 1012 with reason", err: &Error{Message: "websocket: close 1012 (service restart): server restarting"}},
 		{name: "context canceled", err: &Error{Message: "context canceled"}},
 		{name: "context deadline exceeded", err: &Error{Message: "context deadline exceeded"}},
 		{name: "unexpected EOF", err: &Error{Message: "unexpected EOF"}},
@@ -174,6 +176,7 @@ func TestManager_MarkResult_HTTPStatusWithLifecycleTextStillCooldowns(t *testing
 		{name: "429 context canceled", httpStatus: http.StatusTooManyRequests, message: "context canceled", wantAuth: true},
 		{name: "500 unexpected EOF", httpStatus: http.StatusInternalServerError, message: "unexpected EOF"},
 		{name: "500 websocket 1006 text", httpStatus: http.StatusInternalServerError, message: "websocket: close 1006 (abnormal closure): unexpected EOF"},
+		{name: "500 websocket 1012 text", httpStatus: http.StatusInternalServerError, message: "websocket: close 1012"},
 		{name: "401 http2 force closed", httpStatus: http.StatusUnauthorized, message: "http2: client connection force closed via ClientConn.Close", wantAuth: true},
 		{name: "429 http2 conn closed", httpStatus: http.StatusTooManyRequests, message: "http2: client conn is closed", wantAuth: true},
 		{name: "500 http2 force closed", httpStatus: http.StatusInternalServerError, message: "http2: client connection force closed via ClientConn.Close"},
@@ -278,10 +281,14 @@ func TestResultErrorFromError_ConnectionLifecycleDoesNotBecomeRequestScoped(t *t
 		&websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "normal"},
 		&websocket.CloseError{Code: websocket.CloseGoingAway, Text: "bye"},
 		&websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"},
+		&websocket.CloseError{Code: websocket.CloseServiceRestart},
+		&websocket.CloseError{Code: websocket.CloseServiceRestart, Text: "service restart"},
 		fmt.Errorf("upstream read: %w", &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}),
+		fmt.Errorf("upstream read: %w", &websocket.CloseError{Code: websocket.CloseServiceRestart}),
 		fmt.Errorf("wrap: %w", io.ErrUnexpectedEOF),
 		errors.New("websocket: close 1000 (normal)"),
 		errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"),
+		errors.New("websocket: close 1012"),
 		errors.New("context deadline exceeded"),
 		errors.New("unexpected EOF"),
 		errors.New("http2: client connection force closed via ClientConn.Close"),
@@ -308,6 +315,9 @@ func TestResultErrorFromError_ConnectionLifecycleDoesNotBecomeRequestScoped(t *t
 		if !shouldSkipCredentialCooldown(got) {
 			t.Fatalf("shouldSkipCredentialCooldown(%#v) = false, want true", got)
 		}
+		if !SkipsCredentialCooldown(got) {
+			t.Fatalf("SkipsCredentialCooldown(%#v) = false, want true", got)
+		}
 	}
 }
 
@@ -317,6 +327,7 @@ func TestIsConnectionLifecycleError_StatusBearingErrorsStayCoolable(t *testing.T
 		&statusBearingError{status: http.StatusTooManyRequests, msg: "context canceled"},
 		&statusBearingError{status: http.StatusInternalServerError, msg: "unexpected EOF"},
 		&statusBearingError{status: http.StatusBadGateway, msg: "websocket: close 1006 (abnormal closure): unexpected EOF"},
+		&statusBearingError{status: http.StatusBadGateway, msg: "websocket: close 1012"},
 		&statusBearingError{status: http.StatusUnauthorized, msg: "http2: client connection force closed via ClientConn.Close"},
 		&statusBearingError{status: http.StatusTooManyRequests, msg: "http2: client conn is closed"},
 		&statusBearingError{status: http.StatusInternalServerError, msg: "http2: client connection force closed via ClientConn.Close"},
