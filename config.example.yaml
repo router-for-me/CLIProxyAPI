@@ -233,6 +233,9 @@ routing:
   # When true (default), subagents (child sessions with parent references) inherit and bind
   # to the parent's upstream credential across all providers (Claude, Codex, Antigravity, Gemini),
   # for the same model, maximizing Prompt/KV Cache reuse and minimizing TTFT.
+  # Codex and Antigravity subagents also inherit across models from the session's most
+  # recent selection, if that credential is eligible; Codex sessions likewise keep their
+  # credential across mid-session model switches, independent of this toggle.
   # Guardian reviews (X-Openai-Subagent: guardian) may inherit across models from the
   # parent's most recent selection on the same real provider, if that credential is eligible.
   # This includes mixed-provider pools; result-driven TTL refreshes do not reorder selections.

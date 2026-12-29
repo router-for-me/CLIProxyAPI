@@ -75,12 +75,12 @@ func TestSessionAffinityGuardianParentCredential(t *testing.T) {
 			reviewModel: "codex-auto-review", subagent: "guardian", parentID: "main-thread", fork: true, want: "auth-a",
 		},
 		{
-			name: "ordinary_subagent_stays_model_scoped", provider: "codex", authProvider: "codex",
-			reviewModel: "codex-auto-review", subagent: "collab_spawn", parentID: "main-thread", want: "auth-a",
+			name: "ordinary_subagent_inherits_across_models", provider: "codex", authProvider: "codex",
+			reviewModel: "codex-auto-review", subagent: "collab_spawn", parentID: "main-thread", want: "auth-b",
 		},
 		{
 			name: "review_model_without_guardian_header", provider: "codex", authProvider: "codex",
-			reviewModel: "codex-auto-review", parentID: "main-thread", want: "auth-a",
+			reviewModel: "codex-auto-review", parentID: "main-thread", want: "auth-b",
 		},
 		{
 			name: "guardian_without_parent", provider: "codex", authProvider: "codex",

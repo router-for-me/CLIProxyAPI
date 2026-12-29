@@ -2224,6 +2224,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
+	crossModelProviders := crossModelAffinityProviders(provider, availabilityCandidates, agProviders)
 	preferExactModel := s.hasPerModelRebindNever()
 	commitAdvisorBinding := func(
 		proposed *Auth,
@@ -2243,7 +2244,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		}
 		for attempt := 0; attempt < maxConcurrentBindAttempts; attempt++ {
 			crossAccount := computeCrossAccount(auth, prevAuthID, prevXA)
-			bound, existing, concurrent := tryBindIfUnchanged(auth.ID, crossAccount, replaceableAuthIDs, agProviders, preferExactModel)
+			bound, existing, concurrent := tryBindIfUnchanged(auth.ID, crossAccount, replaceableAuthIDs, crossModelProviders, preferExactModel)
 			if !concurrent {
 				if opts.Metadata != nil && crossAccount {
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
@@ -2269,7 +2270,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				if existingXA && opts.Metadata != nil {
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
-				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, agProviders, preferExactModel)
+				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, crossModelProviders, preferExactModel)
 				entry.Infof("session-affinity: adopted concurrent binding after advisor | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
 				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
 				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true, PropagateSelectionID: canPropagateSelectionID && errReserve == nil && picked != nil})
@@ -2313,7 +2314,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		advice.Finish(opts.Metadata, SessionBindingOutcome{PropagateSelectionID: canPropagateSelectionID})
 		return auth, nil
 	}
-	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
+	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, crossModelProviders, true, preferExactModel)
 	if cacheHit {
 		adopted := adoptCanonicalSessionID(matchedSessionID, matchedAliases)
 		if slices.Contains(matchedAliases, canonicalID) && isAliasAffinityOnlyMatch(adopted, matchedSessionID, canonicalID) {
@@ -2322,7 +2323,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	if !cacheHit {
 		for idx, aliasKey := range aliasKeys {
-			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, agProviders, true, preferExactModel); okAlias {
+			if aliasSessionID, aliasBindingAliases, aliasAuthID, aliasProvider, aliasXA, okAlias := s.explicitAffinityBinding(aliasIDs[idx], aliasKey, callerScope, crossModelProviders, true, preferExactModel); okAlias {
 				cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = aliasAuthID, aliasProvider, aliasXA, true
 				adopted := adoptCanonicalSessionID(aliasSessionID, aliasBindingAliases)
 				if isAliasAffinityOnlyMatch(adopted, aliasSessionID, canonicalID) {
@@ -2473,7 +2474,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
 		}
 		if !fallbackHit {
-			_, _, cachedAuthID, fallbackProvider, fallbackXA, fallbackHit = s.cache.latestSessionBindingWithProvider(fallbackID, agProviders, callerScope)
+			fallbackProviders := agProviders
+			if !isFork && (!isSubagent || s.subagentAffinity) {
+				fallbackProviders = crossModelProviders
+			}
+			_, _, cachedAuthID, fallbackProvider, fallbackXA, fallbackHit = s.cache.latestSessionBindingWithProvider(fallbackID, fallbackProviders, callerScope)
 		}
 		if !fallbackHit && !preferExactModel {
 			cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
@@ -2555,7 +2560,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			if existingXA && opts.Metadata != nil {
 				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 			}
-			bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, nil, agProviders, preferExactModel)
+			bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, nil, crossModelProviders, preferExactModel)
 			entry.Infof("session-affinity: adopted concurrent binding after restore lookup | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
 			picked, errAdopt := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
 			return picked, true, errAdopt
@@ -2597,6 +2602,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		availabilityCandidates = freshAvailability
 		auths = freshAvailability
 		agProviders, isAG = antigravityAffinityProviders(provider, availabilityCandidates)
+		crossModelProviders = crossModelAffinityProviders(provider, availabilityCandidates, agProviders)
 		if ctx != nil {
 			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
 		}
@@ -2666,7 +2672,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 							}
 							if errReserve == nil && picked != nil && selectorCurrent() {
 								crossAccount := mergeReleasedCrossAccount(picked, inheritedCrossAccount || resp.CrossAccount)
-								bound, existing, concurrent, commitEpoch := tryBindIfUnchangedWithEpoch(picked.ID, crossAccount, 0, nil, agProviders, preferExactModel)
+								bound, existing, concurrent, commitEpoch := tryBindIfUnchangedWithEpoch(picked.ID, crossAccount, 0, nil, crossModelProviders, preferExactModel)
 								if !concurrent {
 									if bound {
 										if crossAccount {
@@ -2711,7 +2717,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					}
 					// Lookup did not restore: adopt any concurrent live binding before running
 					// fallback or advisor selection on the refreshed candidate snapshot.
-					if existing, hasConcurrent := peekConcurrentExplicit(nil, agProviders, preferExactModel); hasConcurrent {
+					if existing, hasConcurrent := peekConcurrentExplicit(nil, crossModelProviders, preferExactModel); hasConcurrent {
 						adoptedAuth, resolved, errAdopted := adoptOrHandleConcurrent(existing, nowAfter)
 						if resolved {
 							return adoptedAuth, errAdopted
@@ -3744,6 +3750,33 @@ func antigravityAffinityProvidersForOptions(provider string, auths []*Auth, opts
 		return map[string]struct{}{"antigravity": {}}, true
 	}
 	return nil, false
+}
+
+// crossModelAffinityProviders returns the real providers whose bindings may be
+// inherited across models. Antigravity keeps its existing behavior; Codex
+// sessions additionally stay pinned to one credential across subagent model
+// changes and mid-session model switches (issue #9416), including mixed pools
+// that contain Codex candidates. Other providers remain model-scoped.
+func crossModelAffinityProviders(provider string, auths []*Auth, agProviders map[string]struct{}) map[string]struct{} {
+	providers := make(map[string]struct{}, len(agProviders)+1)
+	for agProvider := range agProviders {
+		providers[agProvider] = struct{}{}
+	}
+	switch canonicalSchedulingProvider(provider) {
+	case "codex":
+		providers["codex"] = struct{}{}
+	case "mixed":
+		for _, candidate := range auths {
+			if candidate != nil && canonicalSchedulingProvider(executorKeyFromAuth(candidate)) == "codex" {
+				providers["codex"] = struct{}{}
+				break
+			}
+		}
+	}
+	if len(providers) == 0 {
+		return nil
+	}
+	return providers
 }
 
 func lcpExactModelNamespace(provider, model string, metadata map[string]any) string {
