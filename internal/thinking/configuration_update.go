@@ -70,6 +70,55 @@ func extractConfigurationUpdateConfigFromItems(items []ojson.Result) ThinkingCon
 	return thinkingConfigFromUpdateEffort(effort)
 }
 
+func extractResponsesUsageItemEffort(item ojson.Result) string {
+	if value := item.Get("reasoning.effort"); value.Type == ojson.String {
+		if normalized := strings.ToLower(strings.TrimSpace(value.String())); normalized != "" {
+			return normalized
+		}
+	}
+	if dl := item.Get("reasoning.experimental.persistent.deadline"); dl.Type == ojson.String {
+		if strings.TrimSpace(dl.String()) != "" {
+			return "persistent"
+		}
+	}
+	return ""
+}
+
+func extractResponsesUsageUpdateConfig(body []byte) ThinkingConfig {
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		return ThinkingConfig{}
+	}
+	return extractResponsesUsageUpdateConfigFromInput(ojson.GetBytesNoCopy(body, "input"))
+}
+
+func extractResponsesUsageUpdateConfigFromInput(input ojson.Result) ThinkingConfig {
+	if !input.IsArray() {
+		return ThinkingConfig{}
+	}
+	var effort string
+	input.ForEach(func(_, item ojson.Result) bool {
+		if item.Get("type").String() == "configuration_update" {
+			if next := extractResponsesUsageItemEffort(item); next != "" {
+				effort = next
+			}
+		}
+		return true
+	})
+	return thinkingConfigFromUpdateEffort(effort)
+}
+
+func extractResponsesUsageUpdateConfigFromItems(items []ojson.Result) ThinkingConfig {
+	var effort string
+	for _, item := range items {
+		if item.Get("type").String() == "configuration_update" {
+			if next := extractResponsesUsageItemEffort(item); next != "" {
+				effort = next
+			}
+		}
+	}
+	return thinkingConfigFromUpdateEffort(effort)
+}
+
 func thinkingConfigFromUpdateEffort(effort string) ThinkingConfig {
 	switch effort {
 	case "":

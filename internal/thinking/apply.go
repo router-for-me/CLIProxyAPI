@@ -940,7 +940,7 @@ func RequestedAntigravityThinkingLevel(body []byte, provider, model string) Thin
 func ExtractReasoningEffort(body []byte, provider, model string) string {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if isResponsesFormat(provider) {
-		if effort := reasoningEffortFromConfig(extractConfigurationUpdateConfig(body)); effort != "" {
+		if effort := reasoningEffortFromConfig(extractResponsesUsageUpdateConfig(body)); effort != "" {
 			return effort
 		}
 	}
@@ -952,9 +952,9 @@ func ExtractReasoningEffort(body []byte, provider, model string) string {
 	if !hasThinkingConfig(config) {
 		switch provider {
 		case "openai-response":
-			config = extractCodexUsageConfig(body)
+			config = extractResponsesUsageConfig(body)
 		case "openai":
-			config = extractCodexUsageConfig(body)
+			config = extractResponsesUsageConfig(body)
 		}
 	}
 	return reasoningEffortFromConfig(config)
@@ -968,7 +968,7 @@ func ExtractTranslatedReasoningEffort(body []byte, provider string) string {
 	if !hasThinkingConfig(config) {
 		switch provider {
 		case "openai", "openai-response":
-			config = extractCodexUsageConfig(body)
+			config = extractResponsesUsageConfig(body)
 			if !hasThinkingConfig(config) {
 				config = extractOpenAIConfig(body)
 			}
@@ -980,7 +980,7 @@ func ExtractTranslatedReasoningEffort(body []byte, provider string) string {
 func extractThinkingConfigForUsage(body []byte, provider string) ThinkingConfig {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex", "xai", "openai-response":
-		return extractCodexUsageConfig(body)
+		return extractResponsesUsageConfig(body)
 	case "claude":
 		if ojson.GetBytesNoCopy(body, "thinking.type").String() == "between_tools" {
 			return ThinkingConfig{Mode: ModeNone, Budget: 0}
@@ -1349,9 +1349,36 @@ func extractCodexUsageConfig(body []byte) ThinkingConfig {
 	return config
 }
 
+func extractResponsesUsageTopLevelConfigFromGetter(get func(string) ojson.Result) ThinkingConfig {
+	if cfg := extractCodexConfigFromGetter(get); hasThinkingConfig(cfg) {
+		return cfg
+	}
+	if dl := get("reasoning.experimental.persistent.deadline"); dl.Type == ojson.String && strings.TrimSpace(dl.String()) != "" {
+		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel("persistent")}
+	}
+	return ThinkingConfig{}
+}
+
+func responsesUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
+	if len(body) == 0 || !ojson.ValidBytes(body) {
+		return ThinkingConfig{}, false
+	}
+	if config := extractResponsesUsageUpdateConfig(body); hasThinkingConfig(config) {
+		return config, true
+	}
+	return extractResponsesUsageTopLevelConfigFromGetter(func(path string) ojson.Result {
+		return ojson.GetBytesNoCopy(body, path)
+	}), false
+}
+
+func extractResponsesUsageConfig(body []byte) ThinkingConfig {
+	config, _ := responsesUsageConfigWithSource(body)
+	return config
+}
+
 // ExtractCodexUsageEffort distinguishes a persistent update from the request baseline.
 func ExtractCodexUsageEffort(body []byte) (effort string, updated bool) {
-	config, updated := codexUsageConfigWithSource(body)
+	config, updated := responsesUsageConfigWithSource(body)
 	return reasoningEffortFromConfig(config), updated
 }
 
@@ -1365,12 +1392,12 @@ func ExtractCodexTranslatedReasoningEffortDoc(doc *ojson.Doc, inputItems []ojson
 	}
 	var cfg ThinkingConfig
 	if inputItems != nil {
-		cfg = extractConfigurationUpdateConfigFromItems(inputItems)
+		cfg = extractResponsesUsageUpdateConfigFromItems(inputItems)
 	} else if scanUpdateEffort != nil {
 		cfg = thinkingConfigFromUpdateEffort(scanUpdateEffort(doc))
 	}
 	if !hasThinkingConfig(cfg) {
-		cfg = extractCodexConfigFromGetter(doc.Get)
+		cfg = extractResponsesUsageTopLevelConfigFromGetter(doc.Get)
 	}
 	if !hasThinkingConfig(cfg) {
 		switch strings.ToLower(strings.TrimSpace(provider)) {

@@ -24,6 +24,38 @@ func TestExtractCodexReasoningEffortWithConfigurationUpdate(t *testing.T) {
 		wantTranslatedEffort string
 	}{
 		{
+			name:                 "openai-response extracts top-level experimental persistent reasoning",
+			provider:             "openai-response",
+			model:                "gpt-6.3-astra",
+			body:                 `{"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}],"input":[{"role":"user","content":"hi"}]}`,
+			wantRequestEffort:    "persistent",
+			wantTranslatedEffort: "persistent",
+		},
+		{
+			name:                 "openai-response extracts configuration_update persistent over top-level baseline effort",
+			provider:             "openai-response",
+			model:                "gpt-6.3-astra",
+			body:                 `{"model":"gpt-6.3-astra","reasoning":{"effort":"medium","summary":"concise"},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":{"add":[{"definition":{"type":"clock"}}]}}]}`,
+			wantRequestEffort:    "persistent",
+			wantTranslatedEffort: "persistent",
+		},
+		{
+			name:                 "configuration_update standard effort after persistent overrides back to standard effort",
+			provider:             "openai-response",
+			model:                "gpt-6.3-astra",
+			body:                 `{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"2026-12-30T10:00:00Z"}}}},{"role":"user","content":"next"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`,
+			wantRequestEffort:    "high",
+			wantTranslatedEffort: "high",
+		},
+		{
+			name:                 "configuration_update persistent with null effort after standard effort reports persistent",
+			provider:             "openai-response",
+			model:                "gpt-6.3-astra",
+			body:                 `{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":null,"experimental":{"persistent":{"deadline":"24h"}}}},{"type":"configuration_update","text":{"format":{"type":"text"}}}]}`,
+			wantRequestEffort:    "persistent",
+			wantTranslatedEffort: "persistent",
+		},
+		{
 			name:                 "codex extracts configuration_update effort over top-level",
 			provider:             "codex",
 			model:                "gpt-6-astra",
@@ -540,5 +572,25 @@ func TestCrossMethodDocMutationsAndThinking(t *testing.T) {
 	out := doc.Bytes()
 	if ojson.GetBytesNoCopy(out, "extra").Exists() {
 		t.Fatalf("expected extra to be deleted in %s", string(out))
+	}
+}
+
+func TestExtractCodexUsageEffortPersistent(t *testing.T) {
+	topLevel := []byte(`{"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]}`)
+	if effort, updated := thinking.ExtractCodexUsageEffort(topLevel); effort != "persistent" || updated {
+		t.Fatalf("ExtractCodexUsageEffort(topLevel) = (%q, %v), want (persistent, false)", effort, updated)
+	}
+	if got := thinking.ExtractCodexTranslatedReasoningEffortDoc(ojson.NewDoc(topLevel), nil, "openai-response", nil); got != "persistent" {
+		t.Fatalf("ExtractCodexTranslatedReasoningEffortDoc(topLevel) = %q, want persistent", got)
+	}
+
+	updateBody := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}]}`)
+	if effort, updated := thinking.ExtractCodexUsageEffort(updateBody); effort != "persistent" || !updated {
+		t.Fatalf("ExtractCodexUsageEffort(updateBody) = (%q, %v), want (persistent, true)", effort, updated)
+	}
+	doc := ojson.NewDoc(updateBody)
+	items := doc.Get("input").Array()
+	if got := thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, items, "openai-response", nil); got != "persistent" {
+		t.Fatalf("ExtractCodexTranslatedReasoningEffortDoc(items) = %q, want persistent", got)
 	}
 }

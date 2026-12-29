@@ -218,6 +218,15 @@ func TestDocJSONScannerEdgeCases(t *testing.T) {
 		if got := docExtractLastConfigurationUpdateEffort(firstEmptyEffort); got != "" {
 			t.Fatalf("first empty effort = %q, want empty", got)
 		}
+
+		persistentDoc := ojson.NewDoc([]byte(`{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":null,"experimental":{"persistent":{"deadline":"24h"}}}},{"type":"configuration_update","text":{"format":{"type":"text"}}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(persistentDoc); got != "persistent" {
+			t.Fatalf("persistent configuration_update = %q, want persistent", got)
+		}
+		persistentToHigh := ojson.NewDoc([]byte(`{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"2026-12-30T10:00:00Z"}}}},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`))
+		if got := docExtractLastConfigurationUpdateEffort(persistentToHigh); got != "high" {
+			t.Fatalf("persistent->high configuration_update = %q, want high", got)
+		}
 	})
 
 	t.Run("additional_tools_kinds", func(t *testing.T) {
