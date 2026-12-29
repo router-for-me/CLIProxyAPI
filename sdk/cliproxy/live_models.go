@@ -79,13 +79,18 @@ func (st *liveModelState) begin(key string, now time.Time) bool {
 	return true
 }
 
-// finish records that the key's read ended and when the key is due again.
+// finish records that the key's read ended and when the key is due again. A
+// zero next leaves the key unscheduled, so it is due at once.
 func (st *liveModelState) finish(key string, next time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if done, ok := st.running[key]; ok {
 		close(done)
 		delete(st.running, key)
+	}
+	if next.IsZero() {
+		delete(st.next, key)
+		return
 	}
 	if st.next == nil {
 		st.next = make(map[string]time.Time)
@@ -259,16 +264,12 @@ func (s *Service) syncLiveModels(ctx context.Context, now time.Time) {
 // readLiveModels reads one credential's model list and re-registers the
 // credential when the models the catalog does not list changed. key is the
 // credential's live model key when the read started. The read counts as
-// running until the registration is done.
+// running until the registration is done. A read whose credential or setting
+// changed meanwhile is discarded and leaves no schedule behind.
 func (s *Service) readLiveModels(ctx context.Context, provider string, auth *coreauth.Auth, key string, now time.Time) {
-	next := now.Add(liveModelSyncInterval)
+	var next time.Time
 	defer func() { s.liveModels.finish(key, next) }()
 	discovered, errFetch := discovery.Fetch(s.coreManager.WithAuthTransport(ctx, auth), s.currentConfig(), auth)
-	if errFetch != nil {
-		next = now.Add(liveModelSyncRetryBackoff)
-		log.WithFields(log.Fields{"provider": provider, "auth_id": auth.ID}).Debugf("live models: read failed, keeping the models found before: %v", errFetch)
-		return
-	}
 
 	// Discovery may have been turned off while the read ran, or the credential
 	// removed, disabled, or replaced; what was read then belongs to no one.
@@ -282,6 +283,12 @@ func (s *Service) readLiveModels(ctx context.Context, provider string, auth *cor
 	if !liveModelsEnabled(s.currentConfig(), provider) {
 		return
 	}
+	if errFetch != nil {
+		next = now.Add(liveModelSyncRetryBackoff)
+		log.WithFields(log.Fields{"provider": provider, "auth_id": auth.ID}).Debugf("live models: read failed, keeping the models found before: %v", errFetch)
+		return
+	}
+	next = now.Add(liveModelSyncInterval)
 	additions := liveModelAdditions(provider, current, discovered)
 	if !s.liveModels.set(key, additions) {
 		return

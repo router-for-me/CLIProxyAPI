@@ -789,29 +789,43 @@ func TestSyncLiveModelsDiscardsReadsThatFinishLate(t *testing.T) {
 			s.cfgMu.Unlock()
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			claude := newFakeModelList(t, func(w http.ResponseWriter, _ *http.Request) {
-				<-release
-				_, _ = w.Write([]byte(`{"data":[{"id":"claude-zz-late"}]}`))
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(tc.name+"/"+http.StatusText(status), func(t *testing.T) {
+				release := make(chan struct{})
+				claude := newFakeModelList(t, func(w http.ResponseWriter, _ *http.Request) {
+					<-release
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"data":[{"id":"claude-zz-late"}]}`))
+				})
+				s := newLiveModelsTestService(liveModelsConfig(true, false))
+				id := t.Name()
+				first := claudeOrganizationAuth(id, claude.server.URL, "token-a", "org-a")
+				putAuth(t, s, first)
+
+				now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+				s.syncLiveModels(context.Background(), now)
+				tc.change(t, s, id, claude.server.URL)
+				close(release)
+				waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(first)))
+
+				if registeredLiveModel(id, "claude-zz-late") != nil {
+					t.Fatal("a read that finished after its credential changed was registered")
+				}
+				if got := s.liveModels.get(discovery.CredentialKey(first)); len(got) != 0 {
+					t.Fatalf("a late read was stored: %+v", got)
+				}
+
+				// The discarded read must not delay the login if it comes back.
+				s.cfgMu.Lock()
+				s.cfg = liveModelsConfig(true, false)
+				s.cfgMu.Unlock()
+				putAuth(t, s, first)
+				syncLiveModelsAndWait(t, s, now.Add(liveModelSyncTick))
+				if got := len(claude.requests("token-a")); got != 2 {
+					t.Fatalf("reads of the restored login = %d, want 2", got)
+				}
 			})
-			s := newLiveModelsTestService(liveModelsConfig(true, false))
-			id := t.Name()
-			first := claudeOrganizationAuth(id, claude.server.URL, "token-a", "org-a")
-			putAuth(t, s, first)
-
-			s.syncLiveModels(context.Background(), time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
-			tc.change(t, s, id, claude.server.URL)
-			close(release)
-			waitClosed(t, s.liveModels.readDone(discovery.CredentialKey(first)))
-
-			if registeredLiveModel(id, "claude-zz-late") != nil {
-				t.Fatal("a read that finished after its credential changed was registered")
-			}
-			if got := s.liveModels.get(discovery.CredentialKey(first)); len(got) != 0 {
-				t.Fatalf("a late read was stored: %+v", got)
-			}
-		})
+		}
 	}
 }
 
