@@ -117,6 +117,11 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		// The file owns this toggle; stale attribute overrides must not mask it
 		// or prevent a later file edit from disabling SIWC.
 		delete(updated.Attributes, "use_siwc")
+		outerChanged := outerCredentialsChanged(current, updated)
+		if outerChanged {
+			clearRefreshTimestampAttributes(updated)
+		}
+		updated.LastRefreshedAt = ReconcileLastRefreshedAt(current, updated, outerChanged)
 		if disabled, ok := disk["disabled"].(bool); ok {
 			updated.Disabled = disabled
 		}
@@ -126,23 +131,10 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 			updated.Status = StatusActive
 		}
 		now := time.Now()
+		if m.reconcileAdoptedAuthGrantStateLocked(current, updated, now) {
+			cooldownChanged = true
+		}
 		if !updated.Disabled {
-			applyPreservedRejectedTokens(current, updated, false)
-			if updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken {
-				updated.RefreshFailures = 0
-				updated.NextRefreshAfter = time.Time{}
-				if hasUnauthorizedAuthFailure(current) ||
-					(updated.LastError != nil && (isUnauthorizedError(updated.LastError) || isInvalidGrantResultError(updated.LastError))) ||
-					(updated.Unavailable && !updated.NextRetryAfter.After(now) && !updated.Quota.NextRecoverAt.After(now)) {
-					updated.Unavailable = false
-					updated.LastError = nil
-					updated.StatusMessage = ""
-					updated.Status = StatusActive
-					updated.NextRetryAfter = time.Time{}
-					cooldownChanged = true
-				}
-				clearUnauthorizedModelStates(updated, now)
-			}
 			// The helper can clear errors while preserving a model quota block.
 			if len(updated.ModelStates) > 0 {
 				cooldownChanged = true

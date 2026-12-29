@@ -985,6 +985,18 @@ func TestForwardResponsesStreamSanitizesPayloadErrorsAndStopsAtFailure(t *testin
 			name:  "top level error fields",
 			frame: "data: {\"code\":\"failed\",\"message\":\"token=payload-secret\"}\n\n",
 		},
+		{
+			name:  "non-filter incomplete with nested error",
+			frame: `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"error":{"code":"failed","message":"token=payload-secret"}}}` + "\n\n",
+		},
+		{
+			name:  "explicit error event overrides content filter details",
+			frame: "event: error\n" + `data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"error":{"code":"cyber","message":"token=payload-secret"}}}` + "\n\n",
+		},
+		{
+			name:  "top-level error overrides content filter details",
+			frame: `data: {"type":"response.incomplete","error":{"code":"failed","message":"token=payload-secret"},"response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"error":{"code":"cyber","message":"blocked"}}}` + "\n\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)

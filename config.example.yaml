@@ -645,16 +645,19 @@ upstream:
     #
     # Shared Claude CLI fingerprint defaults. Update only after measuring a new Claude Code release.
     # Unconfirmed clients use this CLI baseline. Verified native Claude Code CLI, sdk-cli,
-    # sdk-ts, and VSCode requests preserve their measured entrypoint when the Claude Code version is a
-    # patch release in the configured major/minor line at or above this baseline. Older versions
-    # and newer major/minor lines fall back to the baseline until measured. In legacy mode,
-    # timeout is a fallback and
-    # verified native OS/arch values remain client-supplied. When stabilize-device-profile is
+    # sdk-ts, and VSCode requests preserve their measured entrypoint for patches in the baseline's
+    # major/minor line at or above min-native-version. The default minimum is the baseline itself,
+    # except that 2.1.351 and 2.1.354 retain the 2.1.321 minimum for compatibility. Older clients
+    # and other release lines fall back to the baseline. In legacy mode, timeout is a fallback
+    # and verified native OS/arch values remain client-supplied. When stabilize-device-profile is
     # enabled, OS/arch are pinned to the values below and cached profiles remain constrained to
     # the same exact software baseline rather than learning newer client versions (unless the
     # credential resolves to cloak_mode: never, which preserves the confirmed caller's headers).
     # header-defaults:
     #   user-agent: "claude-cli/2.1.354 (external, cli)"
+    #   # Optional inclusive native client minimum, independent of the outbound fingerprint.
+    #   # Use X.Y.Z in the user-agent's major/minor line. Invalid or mismatched values use the default.
+    #   min-native-version: "2.1.321"
     #   package-version: "0.128.0"
     #   runtime-version: "v26.12.1"
     #   os: "MacOS"
@@ -664,6 +667,8 @@ upstream:
     #   stabilize-device-profile: false  # optional, default false; set true to enable per-auth fingerprint pinning
     #   # Additional Claude Code entrypoint labels (beyond built-in cli, sdk-cli, sdk-ts, claude-vscode)
     #   # treated as native Claude Code for passthrough when strong signals match (e.g. T3 Code's "t3-code").
+    #   # Passthrough forwards the client's own cache_control markers instead of cloaking's 1h OAuth upgrade
+    #   # (set CLAUDE_CODE_PROMPT_CACHE_TTL=1h or ENABLE_PROMPT_CACHING_1H=1 in Claude Code for 1h caching).
     #   native-entrypoints: ["t3-code"]
     #   # Advanced operator overrides for exact-parity or gateway lanes. They apply to every Claude
     #   # request, after the per-request derivation above, and can produce a beta set real Claude Code

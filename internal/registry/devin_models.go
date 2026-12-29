@@ -102,13 +102,13 @@ func LookupDevinModel(modelID string) *ModelInfo {
 
 	models := devinModelDefinitions()
 	if model := findStaticModel(models, clean); model != nil {
-		return cloneModelInfo(model)
+		return CloneModelInfo(model)
 	}
 
 	// Fallback: If clean is a thinking variant (e.g. claude-opus-5-low-fast or gpt-6-astra-high),
 	// look up its base model (e.g. claude-opus-5 or gpt-6-astra).
 	if base, _ := splitDevinModelID(clean); base != clean && base != "" {
-		return cloneModelInfo(findStaticModel(models, base))
+		return CloneModelInfo(findStaticModel(models, base))
 	}
 	return nil
 }

@@ -13,13 +13,18 @@ import (
 )
 
 type claudeDiagnosticsRequestState struct {
-	key                 string
-	sequence            uint64
-	promptID            string
-	promptIndex         int
-	turnIndex           int
-	hasCounters         bool
-	skipMessageIDCommit bool
+	key                   string
+	sequence              uint64
+	promptID              string
+	promptIndex           int
+	turnIndex             int
+	hasCounters           bool
+	skipMessageIDCommit   bool
+	requestHash           string
+	sentPreviousMessageID string
+	sentPreviousRequestID string
+	isReplay              bool
+	replayBaseSequence    uint64
 }
 
 func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID string) ([]byte, claudeDiagnosticsRequestState) {
@@ -38,6 +43,11 @@ func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeC
 		state.promptIndex = cCtx.PromptIndex
 		state.turnIndex = cCtx.TurnIndex
 		state.hasCounters = true
+		state.requestHash = cCtx.RequestHash
+		state.sentPreviousMessageID = cCtx.PreviousMessageID
+		state.sentPreviousRequestID = cCtx.PreviousRequestID
+		state.isReplay = cCtx.IsReplay
+		state.replayBaseSequence = cCtx.ReplayBaseSequence
 	}
 	return state
 }
@@ -99,8 +109,23 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
-	if state.hasCounters || state.skipMessageIDCommit {
-		helps.CommitClaudeContinuityWithOptions(state.key, state.sequence, messageID, requestID, state.promptID, state.promptIndex, state.turnIndex, state.hasCounters, !state.skipMessageIDCommit)
+	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay {
+		helps.CommitClaudeContinuityWithRequest(helps.ClaudeContinuityCommitOptions{
+			Key:                   state.key,
+			Sequence:              state.sequence,
+			MessageID:             messageID,
+			RequestID:             requestID,
+			PromptID:              state.promptID,
+			PromptIndex:           state.promptIndex,
+			TurnIndex:             state.turnIndex,
+			CommitCounters:        state.hasCounters,
+			CommitMessageID:       !state.skipMessageIDCommit,
+			RequestHash:           state.requestHash,
+			SentPreviousMessageID: state.sentPreviousMessageID,
+			SentPreviousRequestID: state.sentPreviousRequestID,
+			IsReplay:              state.isReplay,
+			ReplayBaseSequence:    state.replayBaseSequence,
+		})
 		return
 	}
 	helps.CommitClaudeContinuity(state.key, state.sequence, messageID, requestID, state.promptID)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	geminicommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -1093,6 +1094,8 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 			emitDetachedReasoning(signature, geminiResponsesCarrierPrevious, geminiResponsesCarrierText)
 		case geminiResponsesCarrierFunction:
 			emitDetachedReasoning(signature, geminiResponsesCarrierPrevious, geminiResponsesCarrierFunction)
+		case geminiResponsesCarrierUnsupported:
+			return
 		default:
 			emitDetachedReasoning(signature, geminiResponsesCarrierStandalone, geminiResponsesCarrierAny)
 		}
@@ -1240,9 +1243,12 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 			functionCall := part.Get("functionCall")
 			text := part.Get("text")
 			isThought := part.Get("thought").Bool()
+			isUnsupported := geminicommon.HasUnsupportedPartPayload(part, "text", "functionCall", "inlineData", "inline_data")
 
 			var partKind string
 			switch {
+			case isUnsupported:
+				partKind = "unknown"
 			case isThought:
 				partKind = "thought"
 			case functionCall.Exists():
@@ -1291,6 +1297,24 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 				}
 			}
 			st.StreamPartIndex = currentPartIndex
+			if isUnsupported {
+				if st.PendingReasoningSignature != "" {
+					if st.LastSemanticKind == geminiResponsesCarrierText || st.LastSemanticKind == geminiResponsesCarrierFunction {
+						emitTrailingDetachedReasoning(st.PendingReasoningSignature)
+					}
+					st.PendingReasoningSignature = ""
+				}
+				finalizeReasoning()
+				finalizeMessage()
+				if signature != "" {
+					if st.SeenReasoningSignatures == nil {
+						st.SeenReasoningSignatures = make(map[string]bool)
+					}
+					st.SeenReasoningSignatures[signature] = true
+				}
+				st.LastSemanticKind = geminiResponsesCarrierUnsupported
+				return true
+			}
 			streamIndex := st.streamingFunctionIndex(functionCall, explicitPartIndex, continued)
 			isStreamingFuncContinuation := streamIndex >= 0
 			if functionCall.Exists() && !isStreamingFuncContinuation && st.PendingReasoningSignature != "" {
@@ -1357,6 +1381,13 @@ func ConvertGeminiResponseToOpenAIResponses(_ context.Context, modelName string,
 							if pendingSignature != signature {
 								emitTrailingDetachedReasoning(pendingSignature)
 							}
+						}
+						if st.LastSemanticKind == geminiResponsesCarrierUnsupported {
+							if st.SeenReasoningSignatures == nil {
+								st.SeenReasoningSignatures = make(map[string]bool)
+							}
+							st.SeenReasoningSignatures[signature] = true
+							return true
 						}
 						if st.MsgOpened || len(st.FuncDone) > 0 || len(st.WebSearchBufferedDeltas) > 0 {
 							emitTrailingDetachedReasoning(signature)
@@ -2396,6 +2427,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 	}
 	detachedOutputIndex := 0
 	seenDetachedOutputs := make(map[string]bool)
+	unsupportedSignatures := make(map[string]bool)
 	appendDetachedOutput := func(signature, direction, targetKind string) {
 		if signature == "" || seenDetachedOutputs[signature] {
 			return
@@ -2427,6 +2459,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 			}
 			return true
 		})
+		lastPartUnsupported := false
 		parts.ForEach(func(key, p ojson.Result) bool {
 			partIdx := int(key.Int())
 			if pIdx := p.Get("partIndex"); pIdx.Exists() {
@@ -2438,7 +2471,25 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 			if signature == "" {
 				signature = strings.TrimSpace(p.Get("thought_signature").String())
 			}
+			if geminicommon.HasUnsupportedPartPayload(p, "text", "functionCall", "inlineData", "inline_data") {
+				flushReasoningOutput()
+				flushMessageOutput()
+				currentMsgRuneOffset = 0
+				for len(outputOrder) > 0 && outputOrder[len(outputOrder)-1].kind == "detached" {
+					detachedIdx := outputOrder[len(outputOrder)-1].index
+					if detachedIdx < 0 || detachedIdx >= len(detachedReasoningOutputs) || detachedReasoningOutputs[detachedIdx].direction != geminiResponsesCarrierNext {
+						break
+					}
+					outputOrder = outputOrder[:len(outputOrder)-1]
+				}
+				if signature != "" {
+					unsupportedSignatures[signature] = true
+				}
+				lastPartUnsupported = true
+				return true
+			}
 			if p.Get("thought").Bool() {
+				lastPartUnsupported = false
 				flushMessageOutput()
 				currentMsgRuneOffset = 0
 				if signature != "" && reasoningEncrypted != "" && signature != reasoningEncrypted {
@@ -2455,6 +2506,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				return true
 			}
 			if t := p.Get("text"); t.Exists() && t.String() != "" {
+				lastPartUnsupported = false
 				messageSignature := ""
 				if signature != "" {
 					if reasoningText.Len() > 0 && reasoningEncrypted == "" {
@@ -2485,6 +2537,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				return true
 			}
 			if inlineData := p.Get("inlineData"); inlineData.Exists() || p.Get("inline_data").Exists() {
+				lastPartUnsupported = false
 				inline := inlineData
 				if !inline.Exists() {
 					inline = p.Get("inline_data")
@@ -2587,6 +2640,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				return true
 			}
 			if fc := p.Get("functionCall"); fc.Exists() {
+				lastPartUnsupported = false
 				if reasoningText.Len() > 0 && reasoningEncrypted == "" && signature != "" {
 					reasoningEncrypted = signature
 					reasoningDirection = geminiResponsesCarrierNext
@@ -2679,6 +2733,9 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				return true
 			}
 			if signature != "" {
+				if lastPartUnsupported || unsupportedSignatures[signature] {
+					return true
+				}
 				if reasoningText.Len() > 0 {
 					switch {
 					case reasoningEncrypted == "":
@@ -2813,7 +2870,7 @@ func ConvertGeminiResponseToOpenAIResponsesNonStream(_ context.Context, _ string
 				continue
 			}
 			detached := detachedReasoningOutputs[outputItem.index]
-			if !reasoningOutputSignatures[detached.signature] {
+			if !reasoningOutputSignatures[detached.signature] && !unsupportedSignatures[detached.signature] {
 				appendDetachedOutput(detached.signature, detached.direction, detached.targetKind)
 			}
 		case "reasoning":

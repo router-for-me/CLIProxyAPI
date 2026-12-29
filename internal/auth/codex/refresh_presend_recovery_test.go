@@ -12,9 +12,11 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -721,4 +723,321 @@ func TestRefreshCountingConnRejectsZeroBytesWhileWriteInFlight_Issue8582(t *test
 	if tracked.zeroBytesWrittenSince(0) {
 		t.Fatal("zeroBytesWrittenSince returned true after in-flight Write transmitted bytes")
 	}
+}
+
+type closeNotifyingConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newCloseNotifyingConn(conn net.Conn) *closeNotifyingConn {
+	return &closeNotifyingConn{
+		Conn:   conn,
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *closeNotifyingConn) Close() error {
+	errClose := c.Conn.Close()
+	c.once.Do(func() { close(c.closed) })
+	return errClose
+}
+
+func waitConnClosed(t *testing.T, closed <-chan struct{}, label string) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-closed:
+	case <-timer.C:
+		t.Fatalf("%s connection was not closed after refresh completed", label)
+	}
+}
+
+func TestCodexRefreshTransportOmitsConnectionCloseAndClosesSocket_Issue9354(t *testing.T) {
+	resetCodexRefreshGroupForTest()
+	t.Cleanup(resetCodexRefreshGroupForTest)
+
+	t.Run("clone_isolated_transport_disables_idle_pooling_without_connection_close", func(t *testing.T) {
+		cases := []struct {
+			name string
+			base *http.Transport
+		}{
+			{
+				name: "default_transport",
+				base: &http.Transport{},
+			},
+			{
+				name: "base_with_disable_keep_alives",
+				base: &http.Transport{DisableKeepAlives: true},
+			},
+			{
+				name: "custom_dial_tls_transport",
+				base: &http.Transport{
+					DisableKeepAlives: true,
+					DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+						return nil, errors.New("unused")
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var activeConn atomic.Pointer[refreshCountingConn]
+				cloned, okIsolated := cloneIsolatedRefreshTransport(tc.base, &activeConn)
+				if !okIsolated || cloned == nil {
+					t.Fatal("expected isolated *http.Transport clone")
+				}
+				if cloned.DisableKeepAlives {
+					t.Fatal("DisableKeepAlives must be false so HTTP/1.1 refresh requests omit Connection: close")
+				}
+				if cloned.MaxIdleConnsPerHost >= 0 {
+					t.Fatalf("MaxIdleConnsPerHost = %d, want < 0 so refresh sockets are closed immediately after response close", cloned.MaxIdleConnsPerHost)
+				}
+			})
+		}
+	})
+
+	t.Run("http_connect_proxy_outer_and_siwc_omit_connection_close_and_close_sockets", func(t *testing.T) {
+		var mu sync.Mutex
+		type observedReq struct {
+			path       string
+			protoMajor int
+			reqClose   bool
+			connHdrs   []string
+		}
+		var observed []observedReq
+
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			mu.Lock()
+			observed = append(observed, observedReq{
+				path:       req.URL.Path,
+				protoMajor: req.ProtoMajor,
+				reqClose:   req.Close,
+				connHdrs:   append([]string(nil), req.Header.Values("Connection")...),
+			})
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			flusher, hasFlusher := w.(http.Flusher)
+			if strings.Contains(req.URL.Path, "/api/accounts/oauth/token") {
+				_, _ = io.WriteString(w, `{"access_token":"siwc-proxy-access",`)
+				if hasFlusher {
+					flusher.Flush()
+				}
+				_, _ = io.WriteString(w, `"refresh_token":"siwc-proxy-refresh","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"access_token":"outer-proxy-access",`)
+			if hasFlusher {
+				flusher.Flush()
+			}
+			_, _ = io.WriteString(w, `"refresh_token":"outer-proxy-refresh","expires_in":3600}`)
+		}))
+		t.Cleanup(server.Close)
+
+		restoreEndpoint := OverrideSIWCTokenEndpointURLForTest("https://auth.openai.com/api/accounts/oauth/token")
+		t.Cleanup(restoreEndpoint)
+
+		parsedTarget, errParse := url.Parse(server.URL)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+
+		proxyListener, errListen := net.Listen("tcp", "127.0.0.1:0")
+		if errListen != nil {
+			t.Fatal(errListen)
+		}
+		t.Cleanup(func() { closeTestConn(t, proxyListener) })
+
+		var proxyConnects atomic.Int32
+		go func() {
+			for {
+				conn, errAccept := proxyListener.Accept()
+				if errAccept != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { closeTestConn(t, c) }()
+					reader := bufio.NewReader(c)
+					if _, errReadReq := http.ReadRequest(reader); errReadReq != nil {
+						return
+					}
+					proxyConnects.Add(1)
+					upstream, errDial := net.Dial("tcp", parsedTarget.Host)
+					if errDial != nil {
+						return
+					}
+					defer func() { closeTestConn(t, upstream) }()
+					_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(upstream, reader)
+						if tcpConn, okTCP := upstream.(*net.TCPConn); okTCP {
+							_ = tcpConn.CloseWrite()
+						}
+					}()
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(c, upstream)
+						if tcpConn, okTCP := c.(*net.TCPConn); okTCP {
+							_ = tcpConn.CloseWrite()
+						}
+					}()
+					wg.Wait()
+				}(conn)
+			}
+		}()
+
+		proxyURL, errProxyURL := url.Parse("http://" + proxyListener.Addr().String())
+		if errProxyURL != nil {
+			t.Fatal(errProxyURL)
+		}
+
+		var dialedMu sync.Mutex
+		var dialedConns []*closeNotifyingConn
+		clientTransport := server.Client().Transport.(*http.Transport).Clone()
+		clientTransport.TLSClientConfig = clientTransport.TLSClientConfig.Clone()
+		clientTransport.TLSClientConfig.ServerName = "127.0.0.1"
+		clientTransport.Proxy = http.ProxyURL(proxyURL)
+		clientTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var dialer net.Dialer
+			rawConn, errDial := dialer.DialContext(ctx, network, addr)
+			if errDial != nil {
+				return nil, errDial
+			}
+			tracked := newCloseNotifyingConn(rawConn)
+			dialedMu.Lock()
+			dialedConns = append(dialedConns, tracked)
+			dialedMu.Unlock()
+			return tracked, nil
+		}
+		t.Cleanup(clientTransport.CloseIdleConnections)
+
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		auth := NewCodexAuth(cfg)
+		auth.httpClient.Transport = clientTransport
+
+		outerTokens, errOuter := auth.RefreshTokens(context.Background(), "outer-proxy-grant-1")
+		if errOuter != nil || outerTokens == nil || outerTokens.AccessToken != "outer-proxy-access" || outerTokens.RefreshToken != "outer-proxy-refresh" {
+			t.Fatalf("outer RefreshTokens over HTTP proxy failed: tokens=%+v, err=%v", outerTokens, errOuter)
+		}
+		dialedMu.Lock()
+		if len(dialedConns) != 1 {
+			dialedMu.Unlock()
+			t.Fatalf("dialedConns after outer refresh = %d, want 1", len(dialedConns))
+		}
+		firstConn := dialedConns[0]
+		dialedMu.Unlock()
+		waitConnClosed(t, firstConn.closed, "outer refresh #1")
+
+		outerTokens2, errOuter2 := auth.RefreshTokens(context.Background(), "outer-proxy-grant-2")
+		if errOuter2 != nil || outerTokens2 == nil || outerTokens2.AccessToken != "outer-proxy-access" {
+			t.Fatalf("second outer RefreshTokens over HTTP proxy failed: tokens=%+v, err=%v", outerTokens2, errOuter2)
+		}
+		dialedMu.Lock()
+		if len(dialedConns) != 2 {
+			dialedMu.Unlock()
+			t.Fatalf("dialedConns after second outer refresh = %d, want 2 (no idle reuse)", len(dialedConns))
+		}
+		secondConn := dialedConns[1]
+		dialedMu.Unlock()
+		waitConnClosed(t, secondConn.closed, "outer refresh #2")
+
+		siwcTokens, errSIWC := auth.RefreshSIWCTokens(context.Background(), "siwc-proxy-grant", "oaiapp_proxy", "550e8400-e29b-41d4-a716-446655440000")
+		if errSIWC != nil || siwcTokens == nil || siwcTokens.AccessToken != "siwc-proxy-access" || siwcTokens.RefreshToken != "siwc-proxy-refresh" {
+			t.Fatalf("RefreshSIWCTokens over HTTP proxy failed: tokens=%+v, err=%v", siwcTokens, errSIWC)
+		}
+		dialedMu.Lock()
+		if len(dialedConns) != 3 {
+			dialedMu.Unlock()
+			t.Fatalf("dialedConns after SIWC refresh = %d, want 3", len(dialedConns))
+		}
+		thirdConn := dialedConns[2]
+		dialedMu.Unlock()
+		waitConnClosed(t, thirdConn.closed, "SIWC refresh")
+
+		if proxyConnects.Load() != 3 {
+			t.Fatalf("proxy CONNECT attempts = %d, want 3", proxyConnects.Load())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(observed) != 3 {
+			t.Fatalf("observed requests = %d, want 3", len(observed))
+		}
+		for i, reqInfo := range observed {
+			if reqInfo.protoMajor != 1 {
+				t.Fatalf("request %d (%s) ProtoMajor = %d, want 1", i, reqInfo.path, reqInfo.protoMajor)
+			}
+			if reqInfo.reqClose {
+				t.Fatalf("request %d (%s) sent Connection: close (req.Close=true, headers=%v)", i, reqInfo.path, reqInfo.connHdrs)
+			}
+			for _, hdr := range reqInfo.connHdrs {
+				if strings.Contains(strings.ToLower(hdr), "close") {
+					t.Fatalf("request %d (%s) sent Connection header %q containing close", i, reqInfo.path, hdr)
+				}
+			}
+		}
+	})
+
+	t.Run("custom_dial_tls_h2_closes_connection_after_response_body_close", func(t *testing.T) {
+		var observedProto atomic.Int32
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			observedProto.Store(int32(req.ProtoMajor))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"siwc-h2-clean","refresh_token":"siwc-h2-next","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+		}))
+		server.EnableHTTP2 = true
+		server.StartTLS()
+		t.Cleanup(server.Close)
+
+		restoreEndpoint := OverrideSIWCTokenEndpointURLForTest(strings.TrimRight(server.URL, "/") + "/api/accounts/oauth/token")
+		t.Cleanup(restoreEndpoint)
+
+		parsed, errParse := url.Parse(server.URL)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+
+		var trackedRaw atomic.Pointer[closeNotifyingConn]
+		h2Transport := newRedirectedTransport(t, server, nil)
+		h2Transport.DialContext = nil
+		h2Transport.ForceAttemptHTTP2 = true
+		h2Transport.DialTLSContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			rawConn, errDial := dialer.DialContext(ctx, network, parsed.Host)
+			if errDial != nil {
+				return nil, errDial
+			}
+			notifying := newCloseNotifyingConn(rawConn)
+			trackedRaw.Store(notifying)
+			tlsCfg := h2Transport.TLSClientConfig.Clone()
+			tlsCfg.NextProtos = []string{"h2"}
+			tlsConn := tls.Client(notifying, tlsCfg)
+			if errHS := tlsConn.HandshakeContext(ctx); errHS != nil {
+				_ = notifying.Close()
+				return nil, errHS
+			}
+			return tlsConn, nil
+		}
+
+		authH2 := NewCodexAuth(&config.Config{AuthDir: t.TempDir()})
+		authH2.httpClient.Transport = h2Transport
+		tokens, errH2 := authH2.RefreshSIWCTokens(context.Background(), "siwc-h2-cleanup-grant", "oaiapp_h2_clean", "550e8400-e29b-41d4-a716-446655440000")
+		if errH2 != nil || tokens == nil || tokens.AccessToken != "siwc-h2-clean" {
+			t.Fatalf("custom DialTLSContext ALPN h2 refresh failed: tokens=%+v, err=%v", tokens, errH2)
+		}
+		if observedProto.Load() != 2 {
+			t.Fatalf("observed ProtoMajor = %d, want 2", observedProto.Load())
+		}
+		notifying := trackedRaw.Load()
+		if notifying == nil {
+			t.Fatal("expected custom DialTLSContext to dial a connection")
+		}
+		waitConnClosed(t, notifying.closed, "custom DialTLSContext HTTP/2 refresh")
+	})
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 )
 
 const (
@@ -23,6 +24,8 @@ type CloudCodeProbeRequest struct {
 	UserAgent    string
 	ProjectID    string
 	AccountTrack string
+	// AdminBaseURL must come from the administrator's Cloud Code resolver, not the request URL.
+	AdminBaseURL string
 }
 
 // NewRequest builds a Cloud Code probe. An empty endpoint selects the daily
@@ -70,6 +73,6 @@ func (probe CloudCodeProbeRequest) NewRequest(ctx context.Context, path, endpoin
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", ua)
-	ApplyAccountTrackHeader(req.Header, probe.AccountTrack)
+	antigravityhttp.ApplyAccountTrackForEndpoint(req, probe.AccountTrack, probe.AdminBaseURL)
 	return req, nil
 }

@@ -435,7 +435,7 @@ func (e *AntigravityExecutor) ensureAICodeAccessTokenWithRejectedAndFlags(ctx co
 	if auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		return "", statusErr{code: http.StatusUnauthorized, msg: "antigravity: api-key credential does not support AICode OAuth exchange", credentialScoped: true}
 	}
-	if granted, explicit := auth.Metadata["aicode_scope_granted"].(bool); explicit && !granted {
+	if cliproxyauth.AntigravityAICodeScope(auth.Metadata) == cliproxyauth.AICodeScopeDenied {
 		return "", statusErr{
 			code:               http.StatusForbidden,
 			msg:                errAICodeScopeMissing.Error(),
@@ -1237,6 +1237,9 @@ func antigravityRefreshSingleFlightKey(ctx context.Context, cfg *config.Config, 
 	baseKey := "refresh:" + sha256HexTokenFingerprint(refreshToken)
 	if auth != nil && antigravity.IsUnifiedOAuthMetadata(auth.Metadata) {
 		baseKey += "|client:unified"
+		if scope := antigravity.UnifiedRefreshScopeForMetadata(auth.Metadata); scope != "" {
+			baseKey += "|scope:" + sha256HexTokenFingerprint(scope)
+		}
 	}
 	if auth != nil && auth.RegistrationEpoch != 0 {
 		baseKey += fmt.Sprintf("|epoch:%d", auth.RegistrationEpoch)
