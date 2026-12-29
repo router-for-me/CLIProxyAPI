@@ -4069,6 +4069,12 @@ func applyCloakingInternalDoc(
 		}
 	}
 	if !isProbeOrHelper {
+		// Claude Code main turns omit the API-default auto tool choice. Keep
+		// every other shape, including auto with disable_parallel_tool_use,
+		// because removing those fields would change request semantics.
+		if choice := doc.Get("tool_choice"); choice.IsObject() && len(choice.Map()) == 1 && choice.Get("type").Type == ojson.String && choice.Get("type").String() == "auto" {
+			_ = doc.Delete("tool_choice")
+		}
 		applyClaudeCloakThinkingDisplayDoc(doc, false)
 	}
 

@@ -171,9 +171,9 @@ func TestClaudeIssue9360_CloakedTopLevelKeyOrderMatchesNativeAcrossEntrypoints(t
 			sourceFormat: sdktranslator.FormatClaude,
 			payload: func(stream bool) []byte {
 				if stream {
-					return []byte(`{"model":"claude-sonnet-5-5","stop_sequences":["END"],"max_tokens":64,"tool_choice":{"type":"auto"},"tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"}}],"system":"be concise","messages":[{"role":"user","content":"hello 9360"}],"stream":true}`)
+					return []byte(`{"model":"claude-sonnet-5-5","stop_sequences":["END"],"max_tokens":64,"tool_choice":{"type":"auto","disable_parallel_tool_use":false},"tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"}}],"system":"be concise","messages":[{"role":"user","content":"hello 9360"}],"stream":true}`)
 				}
-				return []byte(`{"model":"claude-sonnet-5-5","stop_sequences":["END"],"max_tokens":64,"tool_choice":{"type":"auto"},"tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"}}],"system":"be concise","messages":[{"role":"user","content":"hello 9360"}]}`)
+				return []byte(`{"model":"claude-sonnet-5-5","stop_sequences":["END"],"max_tokens":64,"tool_choice":{"type":"auto","disable_parallel_tool_use":false},"tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"}}],"system":"be concise","messages":[{"role":"user","content":"hello 9360"}]}`)
 			},
 			wantKeys: []string{"model", "messages", "system", "tools", "metadata", "max_tokens", "stop_sequences", "tool_choice", "diagnostics", "stream"},
 		},
