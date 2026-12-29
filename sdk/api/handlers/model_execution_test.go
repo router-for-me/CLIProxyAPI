@@ -42,10 +42,11 @@ type modelExecutionStatusHeaderError struct {
 }
 
 type modelExecutionSkipHost struct {
-	beforeSkip string
-	afterSkip  string
-	respSkip   string
-	streamSkip []string
+	beforeSkip    string
+	afterSkip     string
+	respSkip      string
+	streamSkip    []string
+	historyChunks int
 }
 
 func (h *modelExecutionSkipHost) InterceptRequestBeforeAuth(context.Context, pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
@@ -88,8 +89,14 @@ func (h *modelExecutionSkipHost) InterceptResponseExcept(ctx context.Context, re
 	}
 }
 
+func (*modelExecutionSkipHost) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
+	// Only the originating plugin needs the history window.
+	return skipPluginID != "origin-plugin"
+}
+
 func (h *modelExecutionSkipHost) InterceptStreamChunkExcept(ctx context.Context, req pluginapi.StreamChunkInterceptRequest, skipPluginID string) pluginapi.StreamChunkInterceptResponse {
 	h.streamSkip = append(h.streamSkip, skipPluginID)
+	h.historyChunks += len(req.HistoryChunks)
 	return pluginapi.StreamChunkInterceptResponse{
 		Headers: cloneHeader(req.ResponseHeaders),
 		Body:    cloneBytes(req.Body),
@@ -363,8 +370,9 @@ func TestExecuteModelStreamSkipsOriginatingPluginInterceptors(t *testing.T) {
 	requestBody := []byte(fmt.Sprintf(`{"model":%q,"stream":true}`, model))
 	executor := &modelExecutionCaptureExecutor{
 		stream: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-			chunks := make(chan coreexecutor.StreamChunk, 1)
+			chunks := make(chan coreexecutor.StreamChunk, 2)
 			chunks <- coreexecutor.StreamChunk{Payload: []byte("stream-one")}
+			chunks <- coreexecutor.StreamChunk{Payload: []byte("stream-two")}
 			close(chunks)
 			return &coreexecutor.StreamResult{Chunks: chunks}, nil
 		},
@@ -384,12 +392,18 @@ func TestExecuteModelStreamSkipsOriginatingPluginInterceptors(t *testing.T) {
 	if errMsg != nil {
 		t.Fatalf("ExecuteModelStream() error = %+v", errMsg)
 	}
-	chunk, ok := <-stream.Chunks
-	if !ok {
-		t.Fatal("stream chunks closed before payload")
+	var payload string
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("stream error: %+v", chunk.Err)
+		}
+		payload += string(chunk.Payload)
 	}
-	if string(chunk.Payload) != "stream-one" {
-		t.Fatalf("stream chunk payload = %q, want stream-one", chunk.Payload)
+	if payload != "stream-onestream-two" {
+		t.Fatalf("stream payload = %q, want both chunks", payload)
+	}
+	if skipHost.historyChunks != 0 {
+		t.Fatalf("prepared %d history chunks for a skipped interceptor", skipHost.historyChunks)
 	}
 	if skipHost.beforeSkip != "origin-plugin" || skipHost.afterSkip != "origin-plugin" {
 		t.Fatalf("request skip ids = before:%q after:%q, want origin-plugin", skipHost.beforeSkip, skipHost.afterSkip)

@@ -2283,6 +2283,12 @@ func TestStreamChunkHistoryPolicyBySchemaVersion(t *testing.T) {
 	if !host.StreamChunkPayloadIncludesHistory() {
 		t.Fatal("StreamChunkPayloadIncludesHistory() = false, want true when legacy stream interceptor is active")
 	}
+	if host.StreamChunkPayloadIncludesHistoryExcept(" legacy ") {
+		t.Fatal("history requested when only the modern stream interceptor receives chunks")
+	}
+	if !host.StreamChunkPayloadIncludesHistoryExcept("modern") {
+		t.Fatal("skipping the modern interceptor must preserve the legacy interceptor's history")
+	}
 
 	_ = host.InterceptStreamChunk(context.Background(), pluginapi.StreamChunkInterceptRequest{
 		HistoryChunks: [][]byte{[]byte("first")},

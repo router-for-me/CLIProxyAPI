@@ -318,11 +318,25 @@ func (h *delegatedInterceptorHost) StreamChunkPayloadIncludesRequestBodyExcept(s
 // StreamChunkPayloadIncludesHistory delegates payload policy to the embedder's
 // host with the same default-true semantics.
 func (h *delegatedInterceptorHost) StreamChunkPayloadIncludesHistory() bool {
+	return h.StreamChunkPayloadIncludesHistoryExcept("")
+}
+
+// StreamChunkPayloadIncludesHistoryExcept excludes a plugin only when the
+// primary host can also skip it during stream dispatch.
+func (h *delegatedInterceptorHost) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
 	if h.primary == nil {
 		return false
 	}
+	if skipID := strings.TrimSpace(skipPluginID); skipID != "" && h.primarySupportsStreamSkip() {
+		if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesHistoryExcept(string) bool }); ok {
+			return policy.StreamChunkPayloadIncludesHistoryExcept(skipID)
+		}
+	}
 	if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesHistory() bool }); ok {
 		return policy.StreamChunkPayloadIncludesHistory()
+	}
+	if policy, ok := h.primary.(interface{ StreamChunkPayloadIncludesHistoryExcept(string) bool }); ok {
+		return policy.StreamChunkPayloadIncludesHistoryExcept("")
 	}
 	return true
 }
