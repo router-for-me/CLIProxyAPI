@@ -37,6 +37,45 @@ func TestIssue6193_Sonnet55ToolChangeBeta(t *testing.T) {
 		}
 	}
 
+	sonnet56Variants := []string{
+		"claude-sonnet-5-6",
+		"claude-sonnet-5-6-20261221",
+		"claude-sonnet-5-6[1m]",
+	}
+	for _, model := range sonnet56Variants {
+		betas := claudeCodeCLIBetas([]byte(`{"model":"`+model+`"}`), nil, false)
+		if !strings.Contains(betas, "mid-conversation-tool-changes-2026-07-01") {
+			t.Fatalf("claudeCodeCLIBetas for %s missing mid-conversation-tool-changes-2026-07-01, got: %s", model, betas)
+		}
+		if isClaudeSonnet5Model(model) {
+			t.Fatalf("isClaudeSonnet5Model(%q) = true, want false", model)
+		}
+		if !isClaudeSonnet56Model(model) {
+			t.Fatalf("isClaudeSonnet56Model(%q) = false, want true", model)
+		}
+		if !claudeModelUsesProgressDisplay(model) {
+			t.Fatalf("claudeModelUsesProgressDisplay(%q) = false, want true", model)
+		}
+	}
+
+	opus56Variants := []string{
+		"claude-opus-5-6",
+		"claude-opus-5-6-20261221",
+		"claude-opus-5-6[1m]",
+	}
+	for _, model := range opus56Variants {
+		betas := claudeCodeCLIBetas([]byte(`{"model":"`+model+`"}`), nil, false)
+		if !strings.Contains(betas, "mid-conversation-tool-changes-2026-07-01") {
+			t.Fatalf("claudeCodeCLIBetas for %s missing mid-conversation-tool-changes-2026-07-01, got: %s", model, betas)
+		}
+		if !isClaudeOpus56Model(model) {
+			t.Fatalf("isClaudeOpus56Model(%q) = false, want true", model)
+		}
+		if !claudeModelUsesProgressDisplay(model) {
+			t.Fatalf("claudeModelUsesProgressDisplay(%q) = false, want true", model)
+		}
+	}
+
 	sonnet5Variants := []string{
 		"claude-sonnet-5",
 		"claude-sonnet-5-20260401",

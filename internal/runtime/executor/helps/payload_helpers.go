@@ -217,6 +217,113 @@ type payloadRuleHooks struct {
 	resolveCodexToolName func(string) string
 }
 
+type originalToolsState struct {
+	known         bool
+	hasImageGen   bool
+	hadEmptyTools bool
+}
+
+func inspectOriginalToolsResult(tools ojson.Result) originalToolsState {
+	state := originalToolsState{known: true}
+	if !tools.Exists() || !tools.IsArray() {
+		return state
+	}
+	items := tools.Array()
+	if len(items) == 0 {
+		state.hadEmptyTools = true
+		return state
+	}
+	for _, tool := range items {
+		if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
+			state.hasImageGen = true
+			break
+		}
+	}
+	return state
+}
+
+func inspectOriginalToolsBytes(raw []byte, toolsPath string) originalToolsState {
+	if len(raw) == 0 {
+		return originalToolsState{}
+	}
+	return inspectOriginalToolsResult(ojson.GetBytesNoCopy(raw, toolsPath))
+}
+
+func inspectOriginalToolsDoc(doc *ojson.Doc, toolsPath string) originalToolsState {
+	if doc == nil || doc.Len() == 0 {
+		return originalToolsState{}
+	}
+	return inspectOriginalToolsResult(doc.Get(toolsPath))
+}
+
+func payloadModelRuleListMatchesStatic(entries []config.PayloadModelRule, protocol, fromProtocol string, headers http.Header, candidates []string) bool {
+	if len(entries) == 0 || len(candidates) == 0 {
+		return false
+	}
+	for _, candidate := range candidates {
+		for _, entry := range entries {
+			if payloadModelSelectorMatches(entry, candidate, protocol, fromProtocol, headers) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func payloadRulesMatchStaticSummary(rules config.PayloadConfig, protocol, fromProtocol string, headers http.Header, candidates []string) (hasMatchingAny bool, hasMatchingDefault bool) {
+	if len(candidates) == 0 {
+		return false, false
+	}
+	for i := range rules.Default {
+		if payloadModelRuleListMatchesStatic(rules.Default[i].Models, protocol, fromProtocol, headers, candidates) {
+			hasMatchingAny = true
+			if len(rules.Default[i].Params) > 0 {
+				return true, true
+			}
+		}
+	}
+	for i := range rules.DefaultRaw {
+		if payloadModelRuleListMatchesStatic(rules.DefaultRaw[i].Models, protocol, fromProtocol, headers, candidates) {
+			hasMatchingAny = true
+			if len(rules.DefaultRaw[i].Params) > 0 {
+				return true, true
+			}
+		}
+	}
+	if hasMatchingAny {
+		return true, false
+	}
+	for i := range rules.Override {
+		if payloadModelRuleListMatchesStatic(rules.Override[i].Models, protocol, fromProtocol, headers, candidates) {
+			return true, false
+		}
+	}
+	for i := range rules.OverrideRaw {
+		if payloadModelRuleListMatchesStatic(rules.OverrideRaw[i].Models, protocol, fromProtocol, headers, candidates) {
+			return true, false
+		}
+	}
+	for i := range rules.Replace {
+		if rules.Replace[i].Validate() == nil && payloadModelRuleListMatchesStatic(rules.Replace[i].Models, protocol, fromProtocol, headers, candidates) {
+			return true, false
+		}
+	}
+	for i := range rules.Filter {
+		if payloadModelRuleListMatchesStatic(rules.Filter[i].Models, protocol, fromProtocol, headers, candidates) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func payloadRuleMatchSummary(cfg *config.Config, model, protocol, fromProtocol, requestedModel string, headers http.Header, sourceModelIDs ...string) (hasMatchingAny bool, hasMatchingDefault bool) {
+	if !HasConfiguredPayloadRules(cfg) {
+		return false, false
+	}
+	candidates := payloadModelCandidates(model, requestedModel, sourceModelIDs...)
+	return payloadRulesMatchStaticSummary(cfg.Payload, protocol, fromProtocol, headers, candidates)
+}
+
 // HasConfiguredPayloadRules reports whether cfg defines any payload rule group.
 func HasConfiguredPayloadRules(cfg *config.Config) bool {
 	if cfg == nil {
@@ -231,11 +338,31 @@ func HasConfiguredPayloadRules(cfg *config.Config) bool {
 		len(rules.Filter) != 0
 }
 
+// NeedsOriginalPayloadSnapshot reports whether evaluating payload rules for the
+// given request context may require a full snapshot of the original translated
+// payload (for Default/DefaultRaw existence checks) or only lightweight
+// original tools metadata (for Codex automatic image_generation retraction).
+func NeedsOriginalPayloadSnapshot(cfg *config.Config, executor, model, protocol string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels ...string) (needsFullOriginal bool, needsToolsSnapshot bool) {
+	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, opts.SourceFormat.String(), PayloadRequestedModel(opts, req.Model), opts.Headers, sourceModels...)
+	if !hasMatchingAny {
+		return false, false
+	}
+	if hasMatchingDefault {
+		return true, false
+	}
+	needsTools := isCodexTargetExecutor(executor) && ResolveCodexDisableImageGenerationMode(cfg, auth) == config.DisableImageGenerationOff
+	return false, needsTools
+}
+
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
 	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, originalToolsState{}, requestedModel, requestPath, headers, auth, sourceModelIDs, hooks, trackedPaths...)
+}
+
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, originalTools originalToolsState, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
 	payloadConfigEvaluations.Add(1)
 	touched := make(map[string]bool)
 	if doc == nil || doc.Len() == 0 {
@@ -249,9 +376,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 	modelPath := buildPayloadPath(root, "model")
 	if cfg != nil {
 		rules = cfg.Payload
-		hasPayloadRules = HasConfiguredPayloadRules(cfg)
-		if hasPayloadRules {
+		if HasConfiguredPayloadRules(cfg) {
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
+			hasPayloadRules, _ = payloadRulesMatchStaticSummary(rules, protocol, fromProtocol, headers, candidates)
 		}
 	}
 	extraCodexUAs := codexExtraUserAgents(cfg)
@@ -310,14 +437,17 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *confi
 			toolsPath := buildPayloadPath(root, "tools")
 			toolChoicePath := buildPayloadPath(root, "tool_choice")
 			autoInjectedToolIdx := -1
+			toolsState := originalTools
 			if isCodexTargetExecutor(targetExecutor) &&
-				disableImageGenMode == config.DisableImageGenerationOff &&
-				len(original) > 0 &&
-				!rawToolsContainImageGeneration(original, toolsPath) {
-				autoInjectedToolIdx = findLastImageGenerationToolIndexDoc(doc, toolsPath)
+				disableImageGenMode == config.DisableImageGenerationOff {
+				if !toolsState.known && len(original) > 0 {
+					toolsState = inspectOriginalToolsBytes(original, toolsPath)
+				}
+				if toolsState.known && !toolsState.hasImageGen {
+					autoInjectedToolIdx = findLastImageGenerationToolIndexDoc(doc, toolsPath)
+				}
 			}
-			origTools := ojson.GetBytesNoCopy(original, toolsPath)
-			originalHadEmptyTools := len(original) > 0 && origTools.Exists() && origTools.IsArray() && len(origTools.Array()) == 0
+			originalHadEmptyTools := toolsState.known && toolsState.hadEmptyTools
 			userWroteToolChoice := false
 			var userWrittenPaths []string
 			noteRuleWrite := func(resolvedPath string) {
@@ -670,22 +800,6 @@ func findLastImageGenerationToolIndexDoc(doc *ojson.Doc, toolsPath string) int {
 		}
 	}
 	return -1
-}
-
-func rawToolsContainImageGeneration(raw []byte, toolsPath string) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	tools := ojson.GetBytesNoCopy(raw, toolsPath)
-	if !tools.Exists() || !tools.IsArray() {
-		return false
-	}
-	for _, tool := range tools.Array() {
-		if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
-			return true
-		}
-	}
-	return false
 }
 
 func docToolChoiceSelectsImageGeneration(doc *ojson.Doc, toolChoicePath string) bool {

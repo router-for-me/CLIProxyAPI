@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -98,6 +99,12 @@ func normalizeDevinThinkingLevel(level string) string {
 // requested efforts to supported levels, applies sensible default efforts for thinking models,
 // and ensures bare non-thinking models remain bare.
 func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetTokens int) string {
+	return ResolveDevinChatModelUIDContext(context.Background(), rawModel, thinkingLevel, budgetTokens)
+}
+
+// ResolveDevinChatModelUIDContext resolves a model identifier into a valid
+// upstream Devin chat_model_uid while tagging thinking clamp logs with ctx.
+func ResolveDevinChatModelUIDContext(ctx context.Context, rawModel string, thinkingLevel string, budgetTokens int) string {
 	model := strings.TrimSpace(rawModel)
 	if model == "" {
 		return "swe-2-high"
@@ -163,16 +170,16 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 		modelInfo = registry.LookupDevinModel(lowerBase)
 	}
 	if effort == string(thinking.LevelAuto) {
-		effort = string(thinking.ClampLevel(thinking.LevelMedium, modelInfo, "devin"))
+		effort = string(thinking.ClampLevelContext(ctx, thinking.LevelMedium, modelInfo, "devin"))
 	}
 
 	normalizedUnder := strings.ReplaceAll(canonicalBase, "-", "_")
 	switch normalizedUnder {
 	case "model_gpt_5_2":
-		eff := clampEffort(effort, devinGPT52Model, "low")
+		eff := clampEffort(ctx, effort, devinGPT52Model, "low")
 		return "MODEL_GPT_5_2_" + strings.ToUpper(eff)
 	case "model_google_gemini_3_0_flash":
-		eff := clampEffort(effort, devinGeminiFlashModel, "high")
+		eff := clampEffort(ctx, effort, devinGeminiFlashModel, "high")
 		return "MODEL_GOOGLE_GEMINI_3_0_FLASH_" + strings.ToUpper(eff)
 	case "model_claude_4_5_opus":
 		if effort != "" && effort != "none" {
@@ -189,7 +196,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 	// 7. Special base models that default to bare name unless specific variant requested
 	switch canonicalBase {
 	case "swe-1-7":
-		if thinking.ClampLevel(thinking.ThinkingLevel(effort), modelInfo, "devin") == thinking.LevelMedium {
+		if thinking.ClampLevelContext(ctx, thinking.ThinkingLevel(effort), modelInfo, "devin") == thinking.LevelMedium {
 			return "swe-1-7-medium"
 		}
 		return "swe-1-7"
@@ -243,7 +250,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 			return canonicalBase
 		}
 		defaultEffort := selectDefaultDevinEffort(stem, allowedLevels)
-		clamped := clampEffort(effort, modelInfo, defaultEffort)
+		clamped := clampEffort(ctx, effort, modelInfo, defaultEffort)
 		return stem + "-" + clamped + "-lightning"
 	}
 
@@ -257,14 +264,14 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 	if base, isFast := strings.CutSuffix(rawLevel, "-fast"); isFast {
 		if level, ok := thinking.ParseLevelSuffix(strings.TrimSpace(base)); ok {
 			defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
-			clamped := clampEffort(string(level), modelInfo, defaultEffort)
+			clamped := clampEffort(ctx, string(level), modelInfo, defaultEffort)
 			return canonicalBase + "-" + clamped + "-fast"
 		}
 	}
 
 	// 11. Model has thinking levels: determine default effort and clamp
 	defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
-	clamped := clampEffort(effort, modelInfo, defaultEffort)
+	clamped := clampEffort(ctx, effort, modelInfo, defaultEffort)
 	if effort == "fast" {
 		return canonicalBase + "-" + clamped + "-fast"
 	}
@@ -316,11 +323,11 @@ func selectDefaultDevinEffort(baseModel string, levels []string) string {
 	return levels[0]
 }
 
-func clampEffort(requested string, modelInfo *registry.ModelInfo, defaultEffort string) string {
+func clampEffort(ctx context.Context, requested string, modelInfo *registry.ModelInfo, defaultEffort string) string {
 	if requested == "" {
 		return defaultEffort
 	}
-	clamped := thinking.ClampLevel(thinking.ThinkingLevel(strings.TrimSpace(requested)), modelInfo, "devin")
+	clamped := thinking.ClampLevelContext(ctx, thinking.ThinkingLevel(strings.TrimSpace(requested)), modelInfo, "devin")
 	for _, allowed := range modelInfo.Thinking.Levels {
 		if strings.EqualFold(string(clamped), strings.TrimSpace(allowed)) {
 			return allowed

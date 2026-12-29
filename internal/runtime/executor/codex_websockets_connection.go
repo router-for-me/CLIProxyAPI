@@ -209,6 +209,9 @@ func frameCodexWebsocketRequestBody(body []byte) []byte {
 	if len(body) == 0 {
 		return nil
 	}
+	if current := ojson.GetBytesNoCopy(body, "type"); current.Type == ojson.String && current.Raw == `"response.create"` {
+		return body
+	}
 	wsReqBody, errSet := ojson.SetBytes(body, "type", "response.create")
 	if errSet == nil && len(wsReqBody) > 0 {
 		return wsReqBody

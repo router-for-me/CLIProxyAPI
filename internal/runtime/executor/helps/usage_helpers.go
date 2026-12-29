@@ -32,6 +32,7 @@ import (
 )
 
 type UsageReporter struct {
+	Upstream             *usage.UpstreamObserver
 	requestID            string
 	traceID              string
 	selectionID          string
@@ -138,6 +139,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	}
 	requestScopedCfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
 	reporter := &UsageReporter{
+		Upstream:         new(usage.UpstreamObserver),
 		requestID:        uuid.NewString(),
 		requestScopedCfg: requestScopedCfg,
 		traceID:          traceID,
@@ -473,12 +475,35 @@ func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format stri
 	r.SetTranslatedRequestMetadata(payload, format)
 }
 
+// SetTranslatedCodexRequestMetadataDoc captures post-finalization Codex usage
+// metadata directly from doc without materializing a contiguous byte slice.
+func (r *UsageReporter) SetTranslatedCodexRequestMetadataDoc(doc *ojson.Doc, inputItems []ojson.Result, format string) {
+	if r == nil {
+		return
+	}
+	r.reasoning = thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, inputItems, format, docExtractLastConfigurationUpdateEffort)
+	r.effectiveServiceTier = extractEffectiveServiceTierDoc(doc)
+}
+
 func extractEffectiveServiceTier(payload []byte) string {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return ""
 	}
+	return extractEffectiveServiceTierFromGetter(func(path string) ojson.Result {
+		return ojson.GetBytesNoCopy(payload, path)
+	})
+}
+
+func extractEffectiveServiceTierDoc(doc *ojson.Doc) string {
+	if doc == nil || doc.Len() == 0 {
+		return ""
+	}
+	return extractEffectiveServiceTierFromGetter(doc.Get)
+}
+
+func extractEffectiveServiceTierFromGetter(get func(string) ojson.Result) string {
 	for _, path := range []string{"service_tier", "request.service_tier", "interaction.service_tier"} {
-		if node := ojson.GetBytesNoCopy(payload, path); node.Type == ojson.String {
+		if node := get(path); node.Type == ojson.String {
 			if tier := strings.TrimSpace(node.String()); tier != "" {
 				return strings.Clone(tier)
 			}
@@ -831,6 +856,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		HomeSelection:        r.homeSelection,
 		Provider:             r.provider,
 		BaseURL:              r.baseURL,
+		UpstreamTarget:       r.Upstream.Snapshot(),
 		ExecutorType:         r.executorType,
 		Model:                model,
 		Alias:                r.alias,
@@ -952,6 +978,7 @@ type usageTTFTRoundTripper struct {
 
 func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	t.reporter.Upstream.ObserveHTTP(req)
 	t.reporter.StartResponseTTFT()
 	resp, errRoundTrip := t.base.RoundTrip(req)
 	if errRoundTrip != nil {
@@ -2637,9 +2664,22 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		return nil
 	}
 	root := util.ParseGJSONBytesNoCopy(requestPayload)
+	return parseRequestImageDetailsFromGetter(root.Get)
+}
+
+// ParseRequestImageDetailsDoc extracts requested image parameters directly from a
+// finalized doc without materializing a contiguous byte slice.
+func ParseRequestImageDetailsDoc(doc *ojson.Doc) *usage.ImageDetails {
+	if doc == nil || doc.Len() == 0 {
+		return nil
+	}
+	return parseRequestImageDetailsFromGetter(doc.Get)
+}
+
+func parseRequestImageDetailsFromGetter(get func(string) ojson.Result) *usage.ImageDetails {
 	pick := func(paths ...string) string {
 		for _, p := range paths {
-			if v := root.Get(p); v.Type == ojson.String {
+			if v := get(p); v.Type == ojson.String {
 				if s := cloneTrimmedString(v.String()); s != "" {
 					return s
 				}
@@ -2660,7 +2700,7 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {
-		for _, tool := range root.Get("tools").Array() {
+		for _, tool := range get("tools").Array() {
 			if strings.TrimSpace(tool.Get("type").String()) != "image_generation" {
 				continue
 			}

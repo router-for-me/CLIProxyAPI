@@ -779,8 +779,10 @@ func (e *authUnavailableError) Headers() http.Header {
 // poolCooldownTerminalError wraps a terminal upstream 429 when every eligible
 // candidate credential for the requested model is blocked and at least one is
 // in a timed cooldown. It keeps the upstream error text, body, status, and
-// passthrough headers while marking the error as a model cooldown and exposing
-// the pool's earliest recovery deadline via Retry-After.
+// passthrough headers while marking the error as a model cooldown, exposing
+// the pool's earliest recovery deadline via Retry-After, and reconciling
+// existing numeric JSON reset fields (resets_at / resets_in_seconds) to that
+// pool deadline.
 type poolCooldownTerminalError struct {
 	cause    error
 	deadline time.Time
@@ -790,7 +792,136 @@ func (e *poolCooldownTerminalError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
 	}
-	return e.cause.Error()
+	return rewritePoolCooldownResetBody(e.cause.Error(), e.deadline, time.Now())
+}
+
+func poolCooldownDeadlineUnixSeconds(deadline time.Time) int64 {
+	unix := deadline.Unix()
+	if deadline.Nanosecond() > 0 {
+		unix++
+	}
+	return unix
+}
+
+func isPoolCooldownRootQuotaError(doc *ojson.Doc) bool {
+	if doc == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(doc.Get("type").String()), "usage_limit_reached") ||
+		strings.EqualFold(strings.TrimSpace(doc.Get("error_type").String()), "usage_limit_reached") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(doc.Get("code").String())) {
+	case "usage_limit_reached", "subscription_sharing_usage_limit_exceeded":
+		return true
+	}
+	return false
+}
+
+// PoolCooldownResetDeadline returns the authoritative pool cooldown recovery
+// deadline carried by err when it represents a pool-wide cooldown terminal
+// error (either a Home model_cooldown round exhaustion or a local
+// poolCooldownTerminalError). Precedence matches SafeResponseHeaders.
+func PoolCooldownResetDeadline(err error) (time.Time, bool) {
+	if err == nil {
+		return time.Time{}, false
+	}
+	var homeExhausted *homeRetryRoundExhaustedError
+	if errors.As(err, &homeExhausted) && homeExhausted != nil {
+		if homeExhausted.IsModelCooldown() && !homeExhausted.cooldownDeadline.IsZero() {
+			return homeExhausted.cooldownDeadline, true
+		}
+		return time.Time{}, false
+	}
+	var poolCooldown *poolCooldownTerminalError
+	if errors.As(err, &poolCooldown) && poolCooldown != nil && !poolCooldown.deadline.IsZero() {
+		return poolCooldown.deadline, true
+	}
+	return time.Time{}, false
+}
+
+// ReconcilePoolCooldownResetDoc updates existing numeric resets_at and
+// resets_in_seconds fields on doc (inside error, body.error, response.error,
+// or a quota-typed root object) to reflect deadline relative to now. When a
+// non-zero pool deadline has already elapsed, resets_at preserves that pool
+// timestamp and resets_in_seconds is clamped to 0 rather than resurfacing a
+// stale per-credential wait.
+func ReconcilePoolCooldownResetDoc(doc *ojson.Doc, deadline, now time.Time) (bool, error) {
+	if doc == nil || deadline.IsZero() {
+		return false, nil
+	}
+
+	resetsAt := poolCooldownDeadlineUnixSeconds(deadline)
+	resetsInSeconds := ceilRetryAfterSeconds(deadline.Sub(now))
+	if resetsInSeconds < 0 {
+		resetsInSeconds = 0
+	}
+
+	changed := false
+	rewriteContainer := func(prefix string) error {
+		resetsAtPath := "resets_at"
+		resetsInPath := "resets_in_seconds"
+		if prefix != "" {
+			resetsAtPath = prefix + ".resets_at"
+			resetsInPath = prefix + ".resets_in_seconds"
+		}
+		if node := doc.Get(resetsAtPath); node.Exists() && node.Type == ojson.Number {
+			if errSet := doc.Set(resetsAtPath, resetsAt); errSet != nil {
+				return errSet
+			}
+			changed = true
+		}
+		if node := doc.Get(resetsInPath); node.Exists() && node.Type == ojson.Number {
+			if errSet := doc.Set(resetsInPath, resetsInSeconds); errSet != nil {
+				return errSet
+			}
+			changed = true
+		}
+		return nil
+	}
+
+	for _, container := range []string{"error", "body.error", "response.error"} {
+		if node := doc.Get(container); node.Exists() && node.IsObject() {
+			if errRewrite := rewriteContainer(container); errRewrite != nil {
+				return false, errRewrite
+			}
+		}
+	}
+	if isPoolCooldownRootQuotaError(doc) {
+		if errRewrite := rewriteContainer(""); errRewrite != nil {
+			return false, errRewrite
+		}
+	}
+
+	return changed, nil
+}
+
+// rewritePoolCooldownResetBody updates existing numeric resets_at and
+// resets_in_seconds fields inside JSON error envelopes to reflect the pool's
+// earliest recovery deadline. It never adds missing fields, leaves non-numeric
+// values and unrelated payloads untouched, and falls back to raw verbatim on
+// any parse or write failure.
+func rewritePoolCooldownResetBody(raw string, deadline, now time.Time) string {
+	if deadline.IsZero() {
+		return raw
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return raw
+	}
+	if !strings.Contains(trimmed, `"resets_at"`) && !strings.Contains(trimmed, `"resets_in_seconds"`) {
+		return raw
+	}
+	if !ojson.Valid(trimmed) {
+		return raw
+	}
+
+	doc := ojson.NewDocString(trimmed)
+	changed, errReconcile := ReconcilePoolCooldownResetDoc(doc, deadline, now)
+	if errReconcile != nil || !changed {
+		return raw
+	}
+	return doc.String()
 }
 
 func (e *poolCooldownTerminalError) Unwrap() error {

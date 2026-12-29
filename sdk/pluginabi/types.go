@@ -205,6 +205,7 @@ const (
 	MethodHostModelExecuteStream = "host.model.execute_stream"
 	MethodHostModelStreamRead    = "host.model.stream_read"
 	MethodHostModelStreamClose   = "host.model.stream_close"
+	MethodHostModelCatalog       = "host.model.catalog"
 	MethodHostStreamEmit         = "host.stream.emit"
 	MethodHostStreamClose        = "host.stream.close"
 	MethodHostLog                = "host.log"

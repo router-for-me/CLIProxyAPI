@@ -726,3 +726,222 @@ func TestClaudeCloakedDateReminderOpenCodeChildSessionsDoNotInheritParentPin(t *
 		t.Fatalf("ExtractSessionID(child1) = %q, want header:opencode-parent-1", gotAffinity)
 	}
 }
+
+// TestClaudeCloakedNonNativeEntrypointDatePinStableAfterFirstAssistantText
+// reproduces #9312 (and #6963): an unconfirmed Claude Code caller (for example
+// CLAUDE_CODE_ENTRYPOINT=t3-code or a made-up label) sends X-Claude-Code-Session-Id
+// alongside a fixed opening preamble. Previously, stripping the header fell back
+// to extractMessageHashIDs, which switched from a shared shortHash (pinned to an
+// earlier day in KV) to fullHash right after the first assistant reply containing
+// visible text, rewriting messages[0]'s currentDate and busting the prompt cache.
+func TestClaudeCloakedNonNativeEntrypointDatePinStableAfterFirstAssistantText(t *testing.T) {
+	helps.ResetClaudeDiagnosticsForTest()
+	dbPath := filepath.Join(t.TempDir(), "kv.db")
+	t.Cleanup(func() {
+		homekv.ClearCurrent()
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Errorf("kvstore.ShutdownLocal() cleanup error = %v", errShutdown)
+		}
+		helps.ResetClaudeDiagnosticsForTest()
+	})
+	if errCfg := kvstore.ConfigureLocal(true, dbPath); errCfg != nil {
+		t.Fatalf("kvstore.ConfigureLocal(true, %q) error = %v", dbPath, errCfg)
+	}
+
+	var mockTime time.Time
+	claudeCodeCurrentTimeFunc = func(cfg *config.Config, auth *cliproxyauth.Auth) time.Time {
+		return mockTime
+	}
+	t.Cleanup(func() {
+		claudeCodeCurrentTimeFunc = nil
+	})
+
+	var capturedBodies [][]byte
+	var capturedSessions []string
+	transport := datePinRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		capturedBodies = append(capturedBodies, body)
+		capturedSessions = append(capturedSessions, req.Header.Get("X-Claude-Code-Session-Id"))
+		if ojson.GetBytes(body, "stream").Bool() {
+			sse := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9312_stream\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" +
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+				Request:    req,
+			}, nil
+		}
+		response := `{"id":"msg_9312_nonstream","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(response)),
+			Request:    req,
+		}, nil
+	})
+
+	cfg := &config.Config{}
+	authA := &cliproxyauth.Auth{
+		ID:         "test-9312-oauth-a",
+		Attributes: map[string]string{"api_key": "sk-ant-oat-test-9312-a", "timezone": "UTC"},
+		Metadata: map[string]any{
+			"account_uuid": "11111111-2222-4333-8444-555555555551",
+			claudeauth.ClaudeDeviceIDsMetadataKey: []string{
+				"00000000000000000000000000000000000000000000000000000000000000e1",
+			},
+		},
+	}
+	authB := &cliproxyauth.Auth{
+		ID:         "test-9312-oauth-b",
+		Attributes: map[string]string{"api_key": "sk-ant-oat-test-9312-b", "timezone": "UTC"},
+		Metadata: map[string]any{
+			"account_uuid": "11111111-2222-4333-8444-555555555552",
+			claudeauth.ClaudeDeviceIDsMetadataKey: []string{
+				"00000000000000000000000000000000000000000000000000000000000000e2",
+			},
+		},
+	}
+
+	const fixedContextReminder = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nShared project instructions across conversations.\n</system-reminder>"
+	const fixedMidSystem = "Claude Code mid-conversation system instructions shared across runs."
+	buildPayload := func(entrypoint, cch, sessionUUID, marker string, stream bool, extraTurns string) []byte {
+		userID := fmt.Sprintf(`{\"device_id\":\"%s\",\"account_uuid\":\"11111111-2222-4333-8444-555555555551\",\"session_id\":\"%s\"}`, strings.Repeat("d", 64), sessionUUID)
+		messages := fmt.Sprintf(
+			`[{"role":"user","content":[{"type":"text","text":%q},{"type":"text","text":"Session marker %s. Read step01.txt."}]},{"role":"system","content":[{"type":"text","text":%q}]}%s]`,
+			fixedContextReminder,
+			marker,
+			fixedMidSystem,
+			extraTurns,
+		)
+		return []byte(fmt.Sprintf(
+			`{"model":"claude-opus-5-6","max_tokens":128,"stream":%t,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.354.abc; cc_entrypoint=%s; cch=%s;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Main Claude Code system instructions.","cache_control":{"type":"ephemeral"}}],"messages":%s,"metadata":{"user_id":"%s"}}`,
+			stream,
+			entrypoint,
+			cch,
+			messages,
+			userID,
+		))
+	}
+	buildHeaders := func(entrypoint, sessionUUID string) http.Header {
+		return http.Header{
+			"User-Agent":               {"claude-cli/2.1.354 (external, " + entrypoint + ")"},
+			"Anthropic-Beta":           {"claude-code-20250219,interleaved-thinking-2025-05-14"},
+			"X-App":                    {"cli"},
+			"X-Claude-Code-Session-Id": {sessionUUID},
+		}
+	}
+
+	exec := NewClaudeExecutor(cfg)
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+	runStream := func(auth *cliproxyauth.Auth, payload []byte, opts cliproxyexecutor.Options) {
+		t.Helper()
+		res, errStream := exec.ExecuteStream(ctx, auth, cliproxyexecutor.Request{Model: "claude-opus-5-6", Payload: payload}, opts)
+		if errStream != nil {
+			t.Fatalf("ExecuteStream() error = %v", errStream)
+		}
+		for chunk := range res.Chunks {
+			if chunk.Err != nil {
+				t.Fatalf("ExecuteStream() chunk error = %v", chunk.Err)
+			}
+		}
+	}
+
+	// Day 1: seed a persistent date pin from an earlier t3-code conversation.
+	const day1Session = "aaaaaaaa-1111-4111-8111-111111111111"
+	mockTime = time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	day1Opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers:      buildHeaders("t3-code", day1Session),
+		Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-scope-a"},
+	}
+	runStream(authA, buildPayload("t3-code", "11111", day1Session, "old-day1", true, ""), day1Opts)
+	if got := extractClaudeCloakDate(t, capturedBodies[0]); got != "2026-12-24" {
+		t.Fatalf("day 1 t3-code date = %q, want 2026-12-24", got)
+	}
+
+	// Day 2: new t3-code conversation with a fresh X-Claude-Code-Session-Id.
+	// Turn 1 (no assistant), Turn 2 (tool-only assistant), Turn 3 (first assistant
+	// reply with visible text + tool_use). Every turn must keep 2026-12-25 and
+	// identical messages[0] bytes without reverting to Day 1's shared shortHash pin.
+	const day2Session = "bbbbbbbb-2222-4222-8222-222222222222"
+	mockTime = time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	day2Opts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers:      buildHeaders("t3-code", day2Session),
+		Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-scope-a"},
+	}
+	toolOnlyHistory := `,{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"step01.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"step02.txt"}]}`
+	firstTextHistory := toolOnlyHistory + `,{"role":"assistant","content":[{"type":"text","text":"Reading step02.txt now."},{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"step02.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"step03.txt"}]}`
+
+	runStream(authA, buildPayload("t3-code", "22221", day2Session, "day2-run", true, ""), day2Opts)
+	runStream(authA, buildPayload("t3-code", "22222", day2Session, "day2-run", true, toolOnlyHistory), day2Opts)
+	runStream(authA, buildPayload("t3-code", "22223", day2Session, "day2-run", true, firstTextHistory), day2Opts)
+
+	for i, idx := range []int{1, 2, 3} {
+		if got := extractClaudeCloakDate(t, capturedBodies[idx]); got != "2026-12-25" {
+			t.Fatalf("day 2 t3-code turn %d date = %q, want 2026-12-25", i+1, got)
+		}
+	}
+	msg0Turn1 := ojson.GetBytes(capturedBodies[1], "messages.0").Raw
+	msg0Turn2 := ojson.GetBytes(capturedBodies[2], "messages.0").Raw
+	msg0Turn3 := ojson.GetBytes(capturedBodies[3], "messages.0").Raw
+	if msg0Turn1 != msg0Turn2 || msg0Turn1 != msg0Turn3 {
+		t.Fatalf("messages[0] changed across turns of one cloaked t3-code session:\nturn1=%s\nturn2=%s\nturn3=%s", msg0Turn1, msg0Turn2, msg0Turn3)
+	}
+	// Outbound X-Claude-Code-Session-Id for unconfirmed callers must not pass through raw caller UUID.
+	if capturedSessions[1] == day2Session || capturedSessions[3] == day2Session {
+		t.Fatalf("unconfirmed caller leaked raw X-Claude-Code-Session-Id upstream: %q", capturedSessions[1])
+	}
+
+	// Day 2 with an arbitrary made-up non-native entrypoint (t3-code-untrusted) must
+	// likewise keep 2026-12-25 across the first assistant text reply.
+	const untrustedSession = "cccccccc-3333-4333-8333-333333333333"
+	untrustedOpts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers:      buildHeaders("t3-code-untrusted", untrustedSession),
+		Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-scope-a"},
+	}
+	runStream(authA, buildPayload("t3-code-untrusted", "33331", untrustedSession, "untrusted-run", true, ""), untrustedOpts)
+	runStream(authA, buildPayload("t3-code-untrusted", "33332", untrustedSession, "untrusted-run", true, firstTextHistory), untrustedOpts)
+	if got := extractClaudeCloakDate(t, capturedBodies[4]); got != "2026-12-25" {
+		t.Fatalf("t3-code-untrusted turn 1 date = %q, want 2026-12-25", got)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[5]); got != "2026-12-25" {
+		t.Fatalf("t3-code-untrusted after-text date = %q, want 2026-12-25", got)
+	}
+
+	// Day 3 (after midnight) + credential switch (authA -> authB) + new per-request cch:
+	// day2Session must keep its pinned 2026-12-25 date on non-streaming Execute too.
+	mockTime = time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	if _, errExec := exec.Execute(ctx, authB, cliproxyexecutor.Request{
+		Model:   "claude-opus-5-6",
+		Payload: buildPayload("t3-code", "99999", day2Session, "day2-run", false, firstTextHistory),
+	}, day2Opts); errExec != nil {
+		t.Fatalf("Execute(authB after midnight) error = %v", errExec)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[6]); got != "2026-12-25" {
+		t.Fatalf("day 2 session after midnight + credential switch date = %q, want pinned 2026-12-25", got)
+	}
+
+	// Caller isolation: a different authenticated downstream caller reusing the exact
+	// same X-Claude-Code-Session-Id UUID on Day 3 must NOT inherit caller A's 2026-12-24 pin.
+	otherCallerOpts := cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatClaude,
+		Headers:      buildHeaders("t3-code", day1Session),
+		Metadata:     map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller-scope-b"},
+	}
+	if _, errExec := exec.Execute(ctx, authB, cliproxyexecutor.Request{
+		Model:   "claude-opus-5-6",
+		Payload: buildPayload("t3-code", "88888", day1Session, "other-caller", false, ""),
+	}, otherCallerOpts); errExec != nil {
+		t.Fatalf("Execute(other caller) error = %v", errExec)
+	}
+	if got := extractClaudeCloakDate(t, capturedBodies[7]); got != "2026-12-26" {
+		t.Fatalf("different caller reusing same session UUID got date = %q, want isolated 2026-12-26", got)
+	}
+}

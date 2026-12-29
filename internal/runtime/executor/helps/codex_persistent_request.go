@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,12 @@ func ApplyCodexRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, 
 // while reusing a caller-supplied input items slice to avoid re-materializing
 // doc's input array.
 func ApplyCodexRequestThinkingDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, []ojson.Result, error) {
+	return ApplyCodexRequestThinkingDocWithItemsContext(context.Background(), doc, inputItems, req, opts, to, codexBackend, updatesChanged)
+}
+
+// ApplyCodexRequestThinkingDocWithItemsContext behaves like
+// ApplyCodexRequestThinkingDocWithItems while tagging thinking logs with ctx.
+func ApplyCodexRequestThinkingDocWithItemsContext(ctx context.Context, doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, []ojson.Result, error) {
 	var turn *CodexPersistentTurn
 	if codexBackend && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
 		sdk, updatedItems, errSDK := translateSDKPersistentDocWithItems(doc, inputItems)
@@ -62,7 +69,7 @@ func ApplyCodexRequestThinkingDocWithItems(doc *ojson.Doc, inputItems []ojson.Re
 		}
 	}
 	var errThink error
-	inputItems, errThink = ApplyRequestThinkingDocWithInputItems(doc, inputItems, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
+	inputItems, errThink = ApplyRequestThinkingDocWithInputItemsContext(ctx, doc, inputItems, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
 	if errThink != nil {
 		return nil, inputItems, errThink
 	}

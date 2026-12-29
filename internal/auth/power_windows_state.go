@@ -21,7 +21,74 @@ const (
 	windowsDisplayStateOff    uint32 = 0
 	windowsDisplayStateOn     uint32 = 1
 	windowsDisplayStateDimmed uint32 = 2
+
+	// Win32 WTS session state, current-session sentinel, and client protocol constants.
+	windowsWTSStateActive         uint32 = 0
+	windowsWTSCurrentSession      uint32 = ^uint32(0)
+	windowsWTSProtocolTypeConsole uint16 = 0
 )
+
+type windowsSessionSnapshot struct {
+	sessionID   uint32
+	stationName string
+	state       uint32
+}
+
+func isRemoteWindowsSessionName(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(normalized, "rdp-") || strings.HasPrefix(normalized, "ica-")
+}
+
+// hasActiveRemoteWindowsSession reports whether any active non-console remote
+// interactive session (such as RDP) exists. When session enumeration succeeds,
+// its result is authoritative so disconnected remote sessions are never overridden
+// by process-level session metrics. When enumeration fails, the fallback requires
+// verifying that the current session is actively connected (WTSActive) before
+// accepting remote protocol or SM_REMOTESESSION evidence.
+func hasActiveRemoteWindowsSession(
+	sessions []windowsSessionSnapshot,
+	enumerated bool,
+	queryProtocol func(sessionID uint32) (uint16, bool),
+	queryCurrentConnectState func() (uint32, bool),
+	currentProcessRemote func() bool,
+) bool {
+	if enumerated {
+		for _, session := range sessions {
+			if session.state != windowsWTSStateActive || session.sessionID == 0 {
+				continue
+			}
+			if queryProtocol != nil {
+				if protocol, ok := queryProtocol(session.sessionID); ok {
+					if protocol != windowsWTSProtocolTypeConsole {
+						return true
+					}
+					continue
+				}
+			}
+			if isRemoteWindowsSessionName(session.stationName) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if queryCurrentConnectState == nil {
+		return false
+	}
+	state, okState := queryCurrentConnectState()
+	if !okState || state != windowsWTSStateActive {
+		return false
+	}
+	if queryProtocol != nil {
+		if protocol, okProtocol := queryProtocol(windowsWTSCurrentSession); okProtocol {
+			return protocol != windowsWTSProtocolTypeConsole
+		}
+	}
+	if currentProcessRemote != nil {
+		return currentProcessRemote()
+	}
+	return false
+}
 
 // windowsPowerState tracks Windows suspend/resume and console display transitions
 // to defer single-use OAuth token refreshes during Modern Standby maintenance wakes
@@ -47,7 +114,9 @@ type windowsPowerState struct {
 	nowFunc               func() time.Time
 	settleDelay           time.Duration
 	activityWindow        time.Duration
+	remoteSessionActive   func() bool
 	aoAc                  bool
+	stateEpoch            uint64
 	suspended             bool
 	suspendedAt           time.Time
 	automaticWake         bool
@@ -78,6 +147,12 @@ func (s *windowsPowerState) setAoAc(aoAc bool) {
 	s.mu.Unlock()
 }
 
+func (s *windowsPowerState) setRemoteSessionChecker(fn func() bool) {
+	s.mu.Lock()
+	s.remoteSessionActive = fn
+	s.mu.Unlock()
+}
+
 func (s *windowsPowerState) now() time.Time {
 	if s.nowFunc != nil {
 		return s.nowFunc()
@@ -92,6 +167,7 @@ func (s *windowsPowerState) handleSuspendResume(eventType uint32) {
 	now := s.now()
 	switch eventType {
 	case windowsPBTAPMSuspend:
+		s.stateEpoch++
 		if !s.suspended {
 			s.suspendedAt = now
 		}
@@ -100,12 +176,14 @@ func (s *windowsPowerState) handleSuspendResume(eventType uint32) {
 		s.automaticWakeAt = time.Time{}
 		s.displayOnSinceSuspend = false
 	case windowsPBTAPMResumeAutomatic:
+		s.stateEpoch++
 		s.suspended = false
 		s.suspendedAt = time.Time{}
 		s.lastResumeAt = now
 		// On Modern Standby (AoAc / S0 low-power idle) systems, keep refreshes deferred
 		// across unattended maintenance wakes until interactive wake evidence arrives
-		// (PBT_APMRESUMESUSPEND or a post-suspend active console display event).
+		// (PBT_APMRESUMESUSPEND, a post-suspend active console display event, or an
+		// active remote interactive session).
 		// On non-S0 hosts (desktops/servers/classic S3), apply only the bounded settle
 		// delay so unattended timer/WOL wakes do not starve refreshes indefinitely.
 		if s.aoAc && !s.displayOnSinceSuspend {
@@ -113,6 +191,7 @@ func (s *windowsPowerState) handleSuspendResume(eventType uint32) {
 			s.automaticWakeAt = now
 		}
 	case windowsPBTAPMResumeSuspend:
+		s.stateEpoch++
 		s.suspended = false
 		s.suspendedAt = time.Time{}
 		s.automaticWake = false
@@ -129,6 +208,7 @@ func (s *windowsPowerState) handleDisplayState(state uint32) {
 	defer s.mu.Unlock()
 
 	now := s.now()
+	s.stateEpoch++
 	wasDisplayOff := s.hasDisplayState && !s.displayOn
 	s.hasDisplayState = true
 	displayOn := state != windowsDisplayStateOff
@@ -270,30 +350,30 @@ func (s *windowsPowerState) hasRecentStandbyActivityLocked(label string, now, ga
 	return true
 }
 
-func (s *windowsPowerState) checkReadiness(label string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if label == "" {
-		label = "OAuth"
-	}
-	now := s.now()
+func (s *windowsPowerState) checkStandbyGateLocked(label string, now time.Time) (error, bool, func() bool) {
 	if s.isS0StandbyActiveLocked() {
 		gateSince := s.activeStandbyGateLocked(now)
 		if !s.hasRecentStandbyActivityLocked(label, now, gateSince) {
 			if s.suspended {
-				return fmt.Errorf("%s renewal deferred until interactive Windows wake: system suspended: %w", label, ErrRefreshDeferred)
+				return fmt.Errorf("%s renewal deferred until interactive Windows wake: system suspended: %w", label, ErrRefreshDeferred), false, nil
 			}
 			if s.automaticWake {
-				return fmt.Errorf("%s renewal deferred until interactive Windows wake: automatic wake with display off: %w", label, ErrRefreshDeferred)
+				return fmt.Errorf("%s renewal deferred until interactive Windows wake: automatic wake with display off: %w", label, ErrRefreshDeferred), true, s.remoteSessionActive
 			}
-			return fmt.Errorf("%s renewal deferred until interactive Windows wake: Modern Standby display off: %w", label, ErrRefreshDeferred)
+			return fmt.Errorf("%s renewal deferred until interactive Windows wake: Modern Standby display off: %w", label, ErrRefreshDeferred), true, s.remoteSessionActive
 		}
-	} else if s.suspended {
-		return fmt.Errorf("%s renewal deferred until interactive Windows wake: system suspended: %w", label, ErrRefreshDeferred)
-	} else if s.automaticWake {
-		return fmt.Errorf("%s renewal deferred until interactive Windows wake: automatic wake with display off: %w", label, ErrRefreshDeferred)
+		return nil, false, nil
 	}
+	if s.suspended {
+		return fmt.Errorf("%s renewal deferred until interactive Windows wake: system suspended: %w", label, ErrRefreshDeferred), false, nil
+	}
+	if s.automaticWake {
+		return fmt.Errorf("%s renewal deferred until interactive Windows wake: automatic wake with display off: %w", label, ErrRefreshDeferred), true, s.remoteSessionActive
+	}
+	return nil, false, nil
+}
+
+func (s *windowsPowerState) checkResumeSettleLocked(label string, now time.Time) error {
 	if s.settleDelay > 0 && !s.lastResumeAt.IsZero() {
 		elapsed := now.Sub(s.lastResumeAt)
 		if elapsed >= 0 && elapsed < s.settleDelay {
@@ -303,4 +383,39 @@ func (s *windowsPowerState) checkReadiness(label string) error {
 		s.lastResumeAt = time.Time{}
 	}
 	return nil
+}
+
+func (s *windowsPowerState) checkReadiness(label string) error {
+	if label == "" {
+		label = "OAuth"
+	}
+
+	s.mu.Lock()
+	now := s.now()
+	deferredErr, allowRemoteCheck, probe := s.checkStandbyGateLocked(label, now)
+	if deferredErr == nil {
+		errSettle := s.checkResumeSettleLocked(label, now)
+		s.mu.Unlock()
+		return errSettle
+	}
+	if !allowRemoteCheck || probe == nil {
+		s.mu.Unlock()
+		return deferredErr
+	}
+	epoch := s.stateEpoch
+	s.mu.Unlock()
+
+	if !probe() {
+		return deferredErr
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now = s.now()
+	recheckErr, stillAllowRemote, _ := s.checkStandbyGateLocked(label, now)
+	if recheckErr != nil && (!stillAllowRemote || s.stateEpoch != epoch) {
+		return recheckErr
+	}
+	return s.checkResumeSettleLocked(label, now)
 }

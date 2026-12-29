@@ -13,7 +13,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const deviceNotifyCallback = 2
+const (
+	deviceNotifyCallback   = 2
+	wtsCurrentServerHandle = 0
+	wtsConnectState        = 8
+	wtsClientProtocolType  = 16
+	smRemoteSession        = 0x1000
+)
 
 // guidConsoleDisplayState is Win32 GUID_CONSOLE_DISPLAY_STATE ({6FE69556-704A-47A0-8F24-C28D936FDA47}).
 var guidConsoleDisplayState = windows.GUID{
@@ -80,6 +86,12 @@ var (
 	procGetPwrCapabilities                     = modPowrprof.NewProc("GetPwrCapabilities")
 	procPowerRegisterSuspendResumeNotification = modPowrprof.NewProc("PowerRegisterSuspendResumeNotification")
 	procPowerSettingRegisterNotification       = modPowrprof.NewProc("PowerSettingRegisterNotification")
+	modWtsapi32                                = windows.NewLazySystemDLL("wtsapi32.dll")
+	procWTSEnumerateSessionsW                  = modWtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSFreeMemory                          = modWtsapi32.NewProc("WTSFreeMemory")
+	procWTSQuerySessionInformationW            = modWtsapi32.NewProc("WTSQuerySessionInformationW")
+	modUser32                                  = windows.NewLazySystemDLL("user32.dll")
+	procGetSystemMetrics                       = modUser32.NewProc("GetSystemMetrics")
 
 	defaultWindowsPowerState = newWindowsPowerState(time.Now, defaultWindowsResumeSettleDelay, false)
 
@@ -108,9 +120,114 @@ func detectWindowsAoAc() bool {
 	return caps.AoAc != 0
 }
 
+func enumerateWindowsSessions() ([]windowsSessionSnapshot, bool) {
+	if errFind := procWTSEnumerateSessionsW.Find(); errFind != nil {
+		return nil, false
+	}
+	if errFind := procWTSFreeMemory.Find(); errFind != nil {
+		return nil, false
+	}
+	var rawSessions *windows.WTS_SESSION_INFO
+	var count uint32
+	if errEnum := windows.WTSEnumerateSessions(windows.Handle(wtsCurrentServerHandle), 0, 1, &rawSessions, &count); errEnum != nil {
+		log.Debugf("windows power monitor: WTSEnumerateSessions failed: %v", errEnum)
+		return nil, false
+	}
+	if rawSessions != nil {
+		defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(rawSessions)))
+	}
+	if rawSessions == nil || count == 0 {
+		return nil, true
+	}
+	entries := unsafe.Slice(rawSessions, int(count))
+	snapshots := make([]windowsSessionSnapshot, 0, len(entries))
+	for _, entry := range entries {
+		snapshots = append(snapshots, windowsSessionSnapshot{
+			sessionID:   entry.SessionID,
+			stationName: windows.UTF16PtrToString(entry.WindowStationName),
+			state:       entry.State,
+		})
+	}
+	return snapshots, true
+}
+
+func queryWindowsSessionProtocolType(sessionID uint32) (uint16, bool) {
+	if errFind := procWTSQuerySessionInformationW.Find(); errFind != nil {
+		return 0, false
+	}
+	if errFind := procWTSFreeMemory.Find(); errFind != nil {
+		return 0, false
+	}
+	var protocolPtr *uint16
+	var bytesReturned uint32
+	r1, _, _ := procWTSQuerySessionInformationW.Call(
+		uintptr(wtsCurrentServerHandle),
+		uintptr(sessionID),
+		uintptr(wtsClientProtocolType),
+		uintptr(unsafe.Pointer(&protocolPtr)),
+		uintptr(unsafe.Pointer(&bytesReturned)),
+	)
+	if protocolPtr != nil {
+		defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(protocolPtr)))
+	}
+	if r1 == 0 || protocolPtr == nil || bytesReturned < uint32(unsafe.Sizeof(uint16(0))) {
+		return 0, false
+	}
+	return *protocolPtr, true
+}
+
+func detectWindowsCurrentProcessRemoteSession() bool {
+	if errFind := procGetSystemMetrics.Find(); errFind != nil {
+		return false
+	}
+	r1, _, _ := procGetSystemMetrics.Call(uintptr(smRemoteSession))
+	return r1 != 0
+}
+
+func queryWindowsSessionConnectState(sessionID uint32) (uint32, bool) {
+	if errFind := procWTSQuerySessionInformationW.Find(); errFind != nil {
+		return 0, false
+	}
+	if errFind := procWTSFreeMemory.Find(); errFind != nil {
+		return 0, false
+	}
+	var statePtr *uint32
+	var bytesReturned uint32
+	r1, _, _ := procWTSQuerySessionInformationW.Call(
+		uintptr(wtsCurrentServerHandle),
+		uintptr(sessionID),
+		uintptr(wtsConnectState),
+		uintptr(unsafe.Pointer(&statePtr)),
+		uintptr(unsafe.Pointer(&bytesReturned)),
+	)
+	if statePtr != nil {
+		defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(statePtr)))
+	}
+	if r1 == 0 || statePtr == nil || bytesReturned < uint32(unsafe.Sizeof(uint32(0))) {
+		return 0, false
+	}
+	return *statePtr, true
+}
+
+func queryWindowsCurrentSessionConnectState() (uint32, bool) {
+	return queryWindowsSessionConnectState(windowsWTSCurrentSession)
+}
+
+func detectWindowsActiveRemoteSession() bool {
+	sessions, enumerated := enumerateWindowsSessions()
+	return hasActiveRemoteWindowsSession(
+		sessions,
+		enumerated,
+		queryWindowsSessionProtocolType,
+		queryWindowsCurrentSessionConnectState,
+		detectWindowsCurrentProcessRemoteSession,
+	)
+}
+
 func initWindowsPowerMonitor() {
 	windowsPowerMonitorOnce.Do(func() {
 		defaultWindowsPowerState.setAoAc(detectWindowsAoAc())
+		defaultWindowsPowerState.setRemoteSessionChecker(detectWindowsActiveRemoteSession)
 
 		if errFind := procPowerRegisterSuspendResumeNotification.Find(); errFind != nil {
 			log.Debugf("windows power monitor: PowerRegisterSuspendResumeNotification unavailable: %v", errFind)
@@ -179,6 +296,9 @@ func checkWindowsRefreshReadinessWithState(ctx context.Context, state *windowsPo
 	if ctx != nil {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return errCtx
+		}
+		if ShouldSkipRefreshReadiness(ctx) {
+			return nil
 		}
 	}
 	if state == nil {

@@ -224,13 +224,184 @@ func (m *Manager) lockAuthMutationWithPersistCancel(ctx context.Context, id stri
 // published object to Store.Save: readers and runtime-only writers remain live
 // during I/O. Only the store's delta is merged back, preserving intervening edits.
 func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
+	_, _, err := m.persistLockedWithAdoption(ctx, auth)
+	return err
+}
+
+// persistLockedWithAdoption persists auth like persistLocked and additionally
+// reconciles credential version, refresh timestamp, rejection/renewal flags, and
+// auth-grant cooldown state when Store.Save adopts newer disk credentials.
+// Callers must schedule refresh and persist cooldown changes after unlocking m.mu
+// when adopted / cooldownChanged are true.
+func (m *Manager) persistLockedWithAdoption(ctx context.Context, auth *Auth) (bool, bool, error) {
 	before := auth.Clone()
 	saved := auth.Clone()
 	m.mu.Unlock()
 	err := m.persist(ctx, saved)
 	m.mu.Lock()
 	mergeAuthSaveDelta(auth, before, saved, true)
-	return err
+	if saved.codexOuterBaseline != "" {
+		auth.codexOuterBaseline = saved.codexOuterBaseline
+	}
+	adopted, cooldownChanged := m.reconcileAdoptedCredentialsAfterPersistLocked(before, auth, time.Now())
+	return adopted, cooldownChanged, err
+}
+
+func (m *Manager) reconcileAdoptedCredentialsAfterPersistLocked(before, auth *Auth, now time.Time) (bool, bool) {
+	if before == nil || auth == nil || !CredentialsChanged(before, auth) {
+		return false, false
+	}
+	if auth.RegistrationEpoch != 0 && m.authEpochs[auth.ID] != auth.RegistrationEpoch {
+		return false, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if outerCredentialsChanged(before, auth) {
+		clearRefreshTimestampAttributes(auth)
+		auth.LastRefreshedAt = ReconcileLastRefreshedAt(before, auth, true)
+	}
+	auth.CredentialVersion = max(auth.CredentialVersion, before.CredentialVersion, 1) + 1
+	auth.Generation = max(auth.Generation, before.Generation) + 1
+	cooldownChanged := m.reconcileAdoptedAuthGrantStateLocked(before, auth, now)
+	if m.deferredRefreshLog != nil && auth.ID != "" {
+		delete(m.deferredRefreshLog, auth.ID)
+	}
+	if auth.ID != "" && m.auths[auth.ID] == auth {
+		m.notifyAuthChangeLocked(auth.ID)
+	}
+	return true, cooldownChanged
+}
+
+// mergeAdoptedGrantPrior merges the latest runtime auth state (existing) with
+// partition-scoped rejection and renewal flags already computed and preserved on
+// adoptedAuth before save, ensuring a partial refresh failure on one partition is
+// never wiped when the other partition adopts rotated disk credentials.
+func mergeAdoptedGrantPrior(existing, adoptedAuth *Auth) *Auth {
+	if existing == nil {
+		return adoptedAuth.Clone()
+	}
+	prior := existing.Clone()
+	if adoptedAuth == nil {
+		return prior
+	}
+	adoptedOuterRT := authRefreshToken(adoptedAuth)
+	if adoptedAuth.RejectedRefreshToken != "" && (prior.RejectedRefreshToken == "" || adoptedAuth.RejectedRefreshToken == adoptedOuterRT) {
+		prior.RejectedRefreshToken = adoptedAuth.RejectedRefreshToken
+		if adoptedAuth.RequiresSignIn {
+			prior.RequiresSignIn = true
+			if adoptedAuth.RefreshError != nil {
+				prior.RefreshError = cloneError(adoptedAuth.RefreshError)
+			}
+		}
+	}
+	adoptedSIWCRT := authSIWCTokenField(adoptedAuth, "refresh_token")
+	if adoptedAuth.RejectedSIWCRefreshToken != "" && (prior.RejectedSIWCRefreshToken == "" || adoptedAuth.RejectedSIWCRefreshToken == adoptedSIWCRT) {
+		prior.RejectedSIWCRefreshToken = adoptedAuth.RejectedSIWCRefreshToken
+		if adoptedAuth.RequiresSignIn {
+			prior.RequiresSignIn = true
+			if adoptedAuth.RefreshError != nil {
+				prior.RefreshError = cloneError(adoptedAuth.RefreshError)
+			}
+		}
+	}
+	adoptedOuterAT := authOuterAccessToken(adoptedAuth)
+	if adoptedAuth.RejectedAccessToken != "" && (prior.RejectedAccessToken == "" || adoptedAuth.RejectedAccessToken == adoptedOuterAT || adoptedAuth.RejectedAccessToken == authAccessToken(adoptedAuth)) {
+		prior.RejectedAccessToken = adoptedAuth.RejectedAccessToken
+	}
+	adoptedSIWCAT := authSIWCTokenField(adoptedAuth, "access_token")
+	if adoptedAuth.RejectedSIWCAccessToken != "" && (prior.RejectedSIWCAccessToken == "" || adoptedAuth.RejectedSIWCAccessToken == adoptedSIWCAT) {
+		prior.RejectedSIWCAccessToken = adoptedAuth.RejectedSIWCAccessToken
+	}
+	if !prior.RequiresSignIn && adoptedAuth.RequiresSignIn {
+		prior.RequiresSignIn = true
+		if prior.RefreshError == nil {
+			prior.RefreshError = cloneError(adoptedAuth.RefreshError)
+		}
+	}
+	if prior.RenewalEventAt.IsZero() && !adoptedAuth.RenewalEventAt.IsZero() {
+		prior.RenewalEventAt = adoptedAuth.RenewalEventAt
+	}
+	if prior.RenewalWarnedRefreshToken == "" && adoptedAuth.RenewalWarnedRefreshToken != "" {
+		prior.RenewalWarnedRefreshToken = adoptedAuth.RenewalWarnedRefreshToken
+	}
+	return prior
+}
+
+// reconcileAdoptedAuthGrantStateLocked reconciles rejection flags, renewal state,
+// refresh backoff, and auth-grant cooldowns when disk credentials replace prior
+// credentials during persistence, while preserving independent quota blocks and
+// unchanged rejected refresh tokens.
+func (m *Manager) reconcileAdoptedAuthGrantStateLocked(prior, auth *Auth, now time.Time) bool {
+	if prior == nil || auth == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cooldownChanged := false
+	applyPreservedRejectedTokens(prior, auth, false)
+	applyPreservedRenewalState(prior, auth, updateModeReplace, now)
+	if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
+		auth.RefreshFailures = 0
+		if authHasUnchangedRejectedRefreshToken(auth) {
+			if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.After(now) {
+				auth.NextRefreshAfter = exp
+			} else {
+				auth.NextRefreshAfter = time.Time{}
+			}
+		} else {
+			auth.NextRefreshAfter = time.Time{}
+		}
+		if !auth.Disabled && auth.Status != StatusDisabled {
+			canServeWithAccessToken := !auth.RequiresSignIn || auth.HasValidAccessToken(now)
+			if canServeWithAccessToken {
+				preserveNonAuth := authRefreshToken(prior) != "" && authRefreshToken(prior) == authRefreshToken(auth)
+				if reconcileAuthGrantCooldownAfterRefresh(auth, prior, preserveNonAuth, now) {
+					cooldownChanged = true
+					if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+						auth.availabilityRecoveredSeq = seq
+					}
+				} else if !auth.Quota.NextRecoverAt.After(now) && auth.Unavailable && !auth.NextRetryAfter.After(now) && !auth.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(auth).After(now) {
+					hadExpiredDeadline := !auth.Quota.NextRecoverAt.IsZero() || !auth.NextRetryAfter.IsZero() || !auth.credentialRetryAfter.IsZero() || !auth.forceCooldownUntil.IsZero()
+					if hadExpiredDeadline {
+						promoteExpiredAuthCooldownWatermarks(auth, now)
+					}
+					auth.Unavailable = false
+					auth.NextRetryAfter = time.Time{}
+					auth.cooldownRecordedSeq = 0
+					auth.forceCooldownUntil = time.Time{}
+					auth.quotaForceCooldownUntil = time.Time{}
+					auth.credentialRetryAfter = time.Time{}
+					auth.authCredentialRebindUntil = time.Time{}
+					auth.nonAuthCredentialRetryAfter = time.Time{}
+					auth.nonAuthCredentialLastError = nil
+					auth.nonAuthCredentialRebindUntil = time.Time{}
+					auth.nonQuotaCooldownUntil = time.Time{}
+					auth.LastError = nil
+					auth.StatusMessage = ""
+					auth.Status = StatusActive
+					if !hadExpiredDeadline {
+						if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+							auth.availabilityRecoveredSeq = seq
+						}
+					}
+					cooldownChanged = true
+				}
+				if resumed := clearUnauthorizedModelStates(auth, now); len(resumed) > 0 {
+					cooldownChanged = true
+					if seq := m.currentExecutionSeq(); seq > 0 {
+						for _, model := range resumed {
+							if state := auth.ModelStates[model]; state != nil && seq > state.availabilityRecoveredSeq {
+								state.availabilityRecoveredSeq = seq
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return cooldownChanged
 }
 
 // mergeAuthSaveDelta handles all exported value fields, not a store-specific
@@ -435,7 +606,7 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		updated.Metadata = make(map[string]any)
 	}
 	updated.Metadata[key] = value
-	errPersist := m.persistLocked(persistCtx, updated)
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(persistCtx), updated)
 	if errPersist != nil {
 		if !preempted.Load() {
 			log.WithFields(log.Fields{"auth_id": updated.ID, "credential": updated.ID, "provider": updated.Provider}).Warnf("failed to persist metadata for auth %s (%s): %v", updated.Provider, updated.ID, errPersist)
@@ -458,9 +629,33 @@ func (m *Manager) PersistMetadataEntry(ctx context.Context, id string, expectedE
 		return false, false
 	}
 	mergeAuthSaveDelta(updated, existingBeforeSave, current, false)
-	preserveManagerOwnedRuntimeState(updated, current)
+	if adopted {
+		if current.CredentialVersion >= updated.CredentialVersion {
+			updated.CredentialVersion = current.CredentialVersion + 1
+		}
+		if current.Generation >= updated.Generation {
+			updated.Generation = current.Generation + 1
+		}
+		if m.reconcileAdoptedAuthGrantStateLocked(current, updated, time.Now()) {
+			adoptedCooldown = true
+		}
+	} else {
+		preserveManagerOwnedRuntimeState(updated, current)
+	}
 	m.auths[id] = updated.Clone()
+	if adopted {
+		m.notifyAuthChangeLocked(id)
+	}
 	m.mu.Unlock()
+	releaseSaveGate()
+	releaseMutation()
+	if adopted {
+		m.RefreshSchedulerEntry(id)
+		m.queueRefreshReschedule(id)
+	}
+	if adoptedCooldown {
+		m.persistCooldownStates(context.Background())
+	}
 	return true, false
 }
 

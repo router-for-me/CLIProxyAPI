@@ -305,6 +305,7 @@ pub enum HostMethod {
     HContextDone = 20,
     HContextWait = 21,
     HRoutingResetCooldown = 22,
+    HModelCatalog = 23,
 }
 impl HostMethod {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -336,6 +337,7 @@ impl HostMethod {
             Self::HContextDone => "H_CONTEXT_DONE",
             Self::HContextWait => "H_CONTEXT_WAIT",
             Self::HRoutingResetCooldown => "H_ROUTING_RESET_COOLDOWN",
+            Self::HModelCatalog => "H_MODEL_CATALOG",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -364,6 +366,7 @@ impl HostMethod {
             "H_CONTEXT_DONE" => Some(Self::HContextDone),
             "H_CONTEXT_WAIT" => Some(Self::HContextWait),
             "H_ROUTING_RESET_COOLDOWN" => Some(Self::HRoutingResetCooldown),
+            "H_MODEL_CATALOG" => Some(Self::HModelCatalog),
             _ => None,
         }
     }

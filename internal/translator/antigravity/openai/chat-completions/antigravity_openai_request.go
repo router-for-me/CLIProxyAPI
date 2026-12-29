@@ -428,7 +428,9 @@ func convertOpenAIRequestToAntigravityChat(modelName string, inputRawJSON []byte
 								_ = partDoc.Set("functionCall.args.params", functionArgs)
 							}
 						}
-						_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
+						if len(toolCalls) == 0 {
+							_ = partDoc.Set("thoughtSignature", antigravityFunctionThoughtSignature)
+						}
 						partItems = append(partItems, partDoc.Bytes())
 						toolCalls = append(toolCalls, antigravityOpenAIAssistantToolCall{
 							rawID: rawID,

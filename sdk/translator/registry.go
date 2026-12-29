@@ -12,7 +12,8 @@ import (
 
 type registeredResponse struct {
 	ResponseTransform
-	modelOnly bool
+	modelOnly          bool
+	modelOnlyNonStream bool
 }
 
 // Registry manages translation functions across schemas.
@@ -62,6 +63,13 @@ func (r *Registry) Register(from, to Format, request RequestTransform, response 
 // to receive nil request bodies when given the resolved request model.
 func (r *Registry) RegisterModelOnlyStream(from, to Format, request RequestTransform, response ResponseTransform) {
 	r.register(from, to, request, registeredResponse{ResponseTransform: response, modelOnly: true})
+}
+
+// RegisterModelOnlyResponse is like Register, but permits both stream and
+// non-stream response transforms to receive nil request bodies when given the
+// resolved request model.
+func (r *Registry) RegisterModelOnlyResponse(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response, modelOnly: true, modelOnlyNonStream: true})
 }
 
 func (r *Registry) register(from, to Format, request RequestTransform, response registeredResponse) {
@@ -500,6 +508,33 @@ func (r *Registry) ModelOnlyStream(from, to Format) ResponseStreamTransform {
 	return transform.Stream
 }
 
+// ModelOnlyNonStream snapshots a non-stream response translator that needs no
+// request buffers, or an identity passthrough when from == to with no custom
+// transform or plugin hooks registered. Never pass reduced input to a custom
+// transform or a hook registered mid-request.
+func (r *Registry) ModelOnlyNonStream(from, to Format) ResponseNonStreamTransform {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.pluginHooksLocked() != nil {
+		return nil
+	}
+	transform := r.responses[to][from]
+	if transform.NonStream != nil {
+		if !transform.modelOnlyNonStream {
+			return nil
+		}
+		return transform.NonStream
+	}
+	if from == to {
+		return passthroughNonStreamResponse
+	}
+	return nil
+}
+
+func passthroughNonStreamResponse(_ context.Context, _ string, _, _, rawJSON []byte, _ *any) []byte {
+	return rawJSON
+}
+
 // TranslateStream applies the registered streaming response translator.
 func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	r.mu.RLock()
@@ -582,12 +617,14 @@ func translationToolInputFailed(param *any) bool {
 // TranslateTokenCount applies the registered token count response translator.
 func (r *Registry) TranslateTokenCount(ctx context.Context, from, to Format, count int64, rawJSON []byte) []byte {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
+	var tokenCount ResponseTokenCountTransform
 	if byTarget, ok := r.responses[to]; ok {
-		if fn, isOk := byTarget[from]; isOk && fn.TokenCount != nil {
-			return fn.TokenCount(ctx, count)
-		}
+		tokenCount = byTarget[from].TokenCount
+	}
+	r.mu.RUnlock()
+
+	if tokenCount != nil {
+		return tokenCount(ctx, count)
 	}
 	return rawJSON
 }

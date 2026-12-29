@@ -84,6 +84,7 @@ enum HostMethod {
     H_CONTEXT_DONE = 20;
     H_CONTEXT_WAIT = 21;
     H_ROUTING_RESET_COOLDOWN = 22;
+    H_MODEL_CATALOG = 23;
 }
 
 // Byte fields refer to the current frame, never to an earlier call.

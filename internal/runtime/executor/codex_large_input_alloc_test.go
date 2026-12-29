@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -822,6 +823,297 @@ func BenchmarkCodexResponsesEndToEndPrep_AlreadyNormalized_8MiBImage(b *testing.
 			b.Fatalf("Execute: %v", errExec)
 		}
 	}
+}
+
+func TestCodexResponsesPayloadRulesAvoidExtraFullBodyAllocations(t *testing.T) {
+	const imageBytes = 4 << 20
+	const maxSingleSerializationBytes = 6 << 20
+
+	drainStream := func(t *testing.T, res *cliproxyexecutor.StreamResult) {
+		t.Helper()
+		if res == nil || res.Chunks == nil {
+			return
+		}
+		for range res.Chunks {
+		}
+	}
+
+	t.Run("stream_unrelated_override_matches_baseline_and_single_serialization", func(t *testing.T) {
+		payload := makeCodexNormalizedLargeImagePayload(imageBytes)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9242-unrelated"}},
+		}
+
+		var baselineBody []byte
+		baselineServer := newCodexMockSSEServer(func(b []byte) { baselineBody = b })
+		defer baselineServer.Close()
+		baselineExec := NewCodexExecutor(&config.Config{})
+		srBase, errBase := baselineExec.ExecuteStream(context.Background(), newCodexSignatureTestAuth(baselineServer.URL), req, opts)
+		if errBase != nil {
+			t.Fatalf("baseline ExecuteStream: %v", errBase)
+		}
+		drainStream(t, srBase)
+
+		cfgUnrelated := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "not-this-model"}},
+					Params: map[string]any{"audit_flag": true},
+				}},
+			},
+		}
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+		execUnrelated := NewCodexExecutor(cfgUnrelated)
+		srUnrelated, errUnrelated := execUnrelated.ExecuteStream(context.Background(), newCodexSignatureTestAuth(captureServer.URL), req, opts)
+		if errUnrelated != nil {
+			t.Fatalf("unrelated override ExecuteStream: %v", errUnrelated)
+		}
+		drainStream(t, srUnrelated)
+
+		if !bytes.Equal(gotBody, baselineBody) {
+			t.Fatalf("unrelated override upstream body differed from baseline (got %d bytes, want %d bytes)", len(gotBody), len(baselineBody))
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				sr, errBench := execUnrelated.ExecuteStream(context.Background(), benchAuth, req, opts)
+				if errBench != nil {
+					b.Fatalf("ExecuteStream: %v", errBench)
+				}
+				if sr != nil && sr.Chunks != nil {
+					for range sr.Chunks {
+					}
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("unrelated override 4 MiB ExecuteStream allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("stream_matching_override_applies_rule_and_single_serialization", func(t *testing.T) {
+		payload := makeCodexNormalizedLargeImagePayload(imageBytes)
+		cfgMatching := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-5.4"}},
+					Params: map[string]any{"audit_flag": true},
+				}},
+			},
+		}
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+		execMatching := NewCodexExecutor(cfgMatching)
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9242-matching"}},
+		}
+		srMatch, errMatch := execMatching.ExecuteStream(context.Background(), newCodexSignatureTestAuth(captureServer.URL), req, opts)
+		if errMatch != nil {
+			t.Fatalf("matching override ExecuteStream: %v", errMatch)
+		}
+		drainStream(t, srMatch)
+
+		if !ojson.GetBytesNoCopy(gotBody, "audit_flag").Bool() {
+			t.Fatalf("expected audit_flag=true in upstream body")
+		}
+		if gotLen := len(ojson.GetBytesNoCopy(gotBody, "input.0.content.0.image_url").String()); gotLen != len("data:image/png;base64,")+imageBytes {
+			t.Fatalf("image_url len = %d, want %d", gotLen, len("data:image/png;base64,")+imageBytes)
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				sr, errBench := execMatching.ExecuteStream(context.Background(), benchAuth, req, opts)
+				if errBench != nil {
+					b.Fatalf("ExecuteStream: %v", errBench)
+				}
+				if sr != nil && sr.Chunks != nil {
+					for range sr.Chunks {
+					}
+				}
+			}
+		})
+		if res.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("matching override 4 MiB ExecuteStream allocated %d B/op, want <= %d (single full-body serialization)", res.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("stream_matching_override_preserves_auto_image_gen_retraction", func(t *testing.T) {
+		cfg := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-6-astra"}},
+					Params: map[string]any{"reasoning.effort": "medium"},
+				}},
+			},
+		}
+
+		// Auto-injected image_generation must be retracted when reasoning.effort override makes it incompatible.
+		var gotAutoBody []byte
+		autoServer := newCodexMockSSEServer(func(b []byte) { gotAutoBody = b })
+		defer autoServer.Close()
+		payloadNoTools := []byte(`{"model":"gpt-6-astra","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+		exec := NewCodexExecutor(cfg)
+		srAuto, errAuto := exec.ExecuteStream(context.Background(), newCodexSignatureTestAuth(autoServer.URL), cliproxyexecutor.Request{
+			Model:   "gpt-6-astra",
+			Payload: payloadNoTools,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payloadNoTools,
+			Headers:         http.Header{"Session-Id": {"sess-9242-retract"}},
+		})
+		if errAuto != nil {
+			t.Fatalf("ExecuteStream auto retraction: %v", errAuto)
+		}
+		drainStream(t, srAuto)
+		if ojson.GetBytesNoCopy(gotAutoBody, "tools").Exists() {
+			t.Fatalf("expected auto-injected image_generation tool to be retracted, got tools=%s", ojson.GetBytesNoCopy(gotAutoBody, "tools").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(gotAutoBody, "reasoning.effort").String(); got != "medium" {
+			t.Fatalf("reasoning.effort = %q, want medium", got)
+		}
+
+		// Caller-provided image_generation tool must stay intact under the same override.
+		var gotCallerBody []byte
+		callerServer := newCodexMockSSEServer(func(b []byte) { gotCallerBody = b })
+		defer callerServer.Close()
+		payloadWithTool := []byte(`{"model":"gpt-6-astra","stream":true,"store":false,"tools":[{"type":"image_generation"}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+		srCaller, errCaller := exec.ExecuteStream(context.Background(), newCodexSignatureTestAuth(callerServer.URL), cliproxyexecutor.Request{
+			Model:   "gpt-6-astra",
+			Payload: payloadWithTool,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payloadWithTool,
+			Headers:         http.Header{"Session-Id": {"sess-9242-keep"}},
+		})
+		if errCaller != nil {
+			t.Fatalf("ExecuteStream caller tool keep: %v", errCaller)
+		}
+		drainStream(t, srCaller)
+		if gotType := ojson.GetBytesNoCopy(gotCallerBody, "tools.0.type").String(); gotType != "image_generation" {
+			t.Fatalf("expected caller image_generation tool to remain, got tools=%s", ojson.GetBytesNoCopy(gotCallerBody, "tools").Raw)
+		}
+
+		// When OriginalRequest differs from Payload and carries an empty tools array,
+		// retracting the auto-injected tool must still preserve tools:[].
+		var gotDiffOrigBody []byte
+		diffOrigServer := newCodexMockSSEServer(func(b []byte) { gotDiffOrigBody = b })
+		defer diffOrigServer.Close()
+		origEmptyTools := []byte(`{"model":"gpt-6-astra","stream":true,"store":false,"tools":[],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+		srDiffOrig, errDiffOrig := exec.ExecuteStream(context.Background(), newCodexSignatureTestAuth(diffOrigServer.URL), cliproxyexecutor.Request{
+			Model:   "gpt-6-astra",
+			Payload: payloadNoTools,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: origEmptyTools,
+			Headers:         http.Header{"Session-Id": {"sess-9242-diff-orig"}},
+		})
+		if errDiffOrig != nil {
+			t.Fatalf("ExecuteStream differing OriginalRequest: %v", errDiffOrig)
+		}
+		drainStream(t, srDiffOrig)
+		if tools := ojson.GetBytesNoCopy(gotDiffOrigBody, "tools"); !tools.Exists() || !tools.IsArray() || len(tools.Array()) != 0 {
+			t.Fatalf("expected empty tools array from OriginalRequest to remain after retraction, got tools=%s", tools.Raw)
+		}
+	})
+
+	t.Run("execute_and_websocket_unrelated_override_single_serialization", func(t *testing.T) {
+		payload := makeCodexNormalizedLargeImagePayload(imageBytes)
+		cfgUnrelated := &config.Config{
+			Payload: config.PayloadConfig{
+				Override: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "not-this-model"}},
+					Params: map[string]any{"audit_flag": true},
+				}},
+			},
+		}
+		req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+		opts := cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9242-paths"}},
+		}
+
+		benchServer := newCodexMockSSEServer(nil)
+		defer benchServer.Close()
+		benchAuth := newCodexSignatureTestAuth(benchServer.URL)
+		exec := NewCodexExecutor(cfgUnrelated)
+		resExec := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := exec.Execute(context.Background(), benchAuth, req, opts); errBench != nil {
+					b.Fatalf("Execute: %v", errBench)
+				}
+			}
+		})
+		if resExec.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("unrelated override 4 MiB Execute allocated %d B/op, want <= %d", resExec.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+
+		wsExec := NewCodexWebsocketsExecutor(cfgUnrelated)
+		wsAuth := newCodexSignatureTestAuth("https://api.openai.com/v1")
+		resWS := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, errBench := wsExec.prepareCodexWebsocketStream(context.Background(), wsAuth, req, opts); errBench != nil {
+					b.Fatalf("prepareCodexWebsocketStream: %v", errBench)
+				}
+			}
+		})
+		if resWS.AllocedBytesPerOp() > maxSingleSerializationBytes {
+			t.Fatalf("unrelated override 4 MiB prepareCodexWebsocketStream allocated %d B/op, want <= %d", resWS.AllocedBytesPerOp(), maxSingleSerializationBytes)
+		}
+	})
+
+	t.Run("stream_matching_default_preserves_original_value_semantics", func(t *testing.T) {
+		cfgDefault := &config.Config{
+			Payload: config.PayloadConfig{
+				Default: []config.PayloadRule{{
+					Models: []config.PayloadModelRule{{Name: "gpt-5.4"}},
+					Params: map[string]any{"service_tier": "priority", "parallel_tool_calls": false},
+				}},
+			},
+		}
+		var gotBody []byte
+		captureServer := newCodexMockSSEServer(func(b []byte) { gotBody = b })
+		defer captureServer.Close()
+		payload := []byte(`{"model":"gpt-5.4","stream":true,"store":false,"parallel_tool_calls":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+		exec := NewCodexExecutor(cfgDefault)
+		sr, errStream := exec.ExecuteStream(context.Background(), newCodexSignatureTestAuth(captureServer.URL), cliproxyexecutor.Request{
+			Model:   "gpt-5.4",
+			Payload: payload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatOpenAIResponse,
+			OriginalRequest: payload,
+			Headers:         http.Header{"Session-Id": {"sess-9242-default"}},
+		})
+		if errStream != nil {
+			t.Fatalf("ExecuteStream matching default: %v", errStream)
+		}
+		drainStream(t, sr)
+		if got := ojson.GetBytesNoCopy(gotBody, "service_tier").String(); got != "priority" {
+			t.Fatalf("service_tier = %q, want priority", got)
+		}
+		if !ojson.GetBytesNoCopy(gotBody, "parallel_tool_calls").Bool() {
+			t.Fatalf("expected original parallel_tool_calls=true to be preserved over default")
+		}
+	})
 }
 
 func BenchmarkCodexResponsesEndToEndPrep_Minimal_8MiBImage(b *testing.B) {

@@ -7,7 +7,7 @@ import (
 )
 
 func init() {
-	sdktranslator.Default().RegisterModelOnlyStream(
+	sdktranslator.Default().RegisterModelOnlyResponse(
 		sdktranslator.FromString(OpenaiResponse),
 		sdktranslator.FromString(Codex),
 		ConvertOpenAIResponsesRequestToCodex,

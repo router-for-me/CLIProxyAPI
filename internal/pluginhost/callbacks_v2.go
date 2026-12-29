@@ -103,6 +103,8 @@ func (h *Host) dispatchCallback(ctx context.Context, key wire.Key, req any) (any
 		return h.handleHostContextWait(ctx, *req.(*pluginapi.HostContextWaitRequest))
 	case 22:
 		return h.handleHostRoutingResetCooldown(ctx, *req.(*pluginapi.HostRoutingResetCooldownRequest))
+	case 23:
+		return h.handleHostModelCatalog(ctx, *req.(*pluginapi.HostModelCatalogRequest))
 	}
 	return nil, wire.ErrInvalid
 }

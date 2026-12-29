@@ -124,7 +124,7 @@ type ClaudeConfig struct {
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
 	// ServerSideFallback opts cloaked Claude requests into Anthropic server-side
-	// refusal fallback injection (claude-opus-5-5 -> claude-opus-4-8 and
+	// refusal fallback injection (claude-opus-5-5/5-6 -> claude-opus-4-8 and
 	// claude-fable-5-1 -> claude-opus-5) when the request body does not already
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
@@ -200,16 +200,16 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 }
 
 // ClaudeHeaderDefaults configures the measured Claude Code software baseline.
-// Verified native requests preserve their entrypoint and software shape only when their
-// Claude Code, package, and runtime versions exactly match this baseline; unmeasured
-// versions use the configured values. Timeout remains a fallback. Stabilized profiles
-// also pin OS and Arch and never learn newer software versions automatically.
+// MinNativeVersion overrides the native client floor within the UserAgent's major/minor
+// line without changing the outbound baseline. Stabilized profiles pin software, OS,
+// and Arch to the configured values. Timeout remains a fallback.
 // NativeEntrypoints extends the built-in native Claude Code entrypoint allowlist.
 // AnthropicBetaStrip and AnthropicBetaAppend are exact-name operator overrides applied
 // to the final Anthropic-Beta set; InjectDiagnostics and ClientRequestID tune the
 // first-party Claude Code CLI request shape.
 type ClaudeHeaderDefaults struct {
 	UserAgent              string   `yaml:"user-agent" json:"user-agent"`
+	MinNativeVersion       string   `yaml:"min-native-version" json:"min-native-version,omitempty"`
 	PackageVersion         string   `yaml:"package-version" json:"package-version"`
 	RuntimeVersion         string   `yaml:"runtime-version" json:"runtime-version"`
 	OS                     string   `yaml:"os" json:"os"`

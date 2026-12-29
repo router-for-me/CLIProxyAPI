@@ -178,3 +178,177 @@ func TestConvertOpenAIResponsesRequestToGemini_UnknownAliasDoesNotLeakForeignSig
 		t.Fatalf("unknown alias model must not preserve incompatible foreign signature: %s", translated)
 	}
 }
+
+func TestGeminiResponsesServerSideToolSignatureNotEmittedOrReboundToFunctionCall(t *testing.T) {
+	makeGeminiSig := func(tag string) string {
+		inner := protowire.AppendTag(nil, 1, protowire.BytesType)
+		inner = protowire.AppendBytes(inner, []byte(tag))
+		outer := protowire.AppendTag(nil, 2, protowire.BytesType)
+		outer = protowire.AppendBytes(outer, inner)
+		return base64.StdEncoding.EncodeToString(outer)
+	}
+	toolCallSig := makeGeminiSig("11111111-1111-4111-8111-111111111111")
+	toolRespSig := makeGeminiSig("22222222-2222-4222-8222-222222222222")
+	detachedSig := makeGeminiSig("33333333-3333-4333-8333-333333333333")
+
+	t.Run("nonstream_toolCall_and_toolResponse_do_not_emit_detached_carriers_or_bind_functionCall", func(t *testing.T) {
+		upstream := []byte(`{"candidates":[{"content":{"role":"model","parts":[` +
+			`{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["latest linux kernel"]}},"thoughtSignature":"` + toolCallSig + `"},` +
+			`{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}},` +
+			`{"toolResponse":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","response":{"results":[]}},"thoughtSignature":"` + toolRespSig + `"}` +
+			`]},"finishReason":"STOP"}],"responseId":"resp_9372_nonstream"}`)
+
+		resp := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", []byte(`{"model":"gemini-4-neon"}`), nil, upstream, nil)
+		outputs := ojson.GetBytesNoCopy(resp, "output").Array()
+		clientItems := make([]string, 0, len(outputs)+1)
+		for _, item := range outputs {
+			if item.Get("type").String() == "reasoning" {
+				t.Fatalf("server-side tool signatures must not emit detached reasoning carrier: %s", resp)
+			}
+			clientItems = append(clientItems, item.Raw)
+		}
+		if len(clientItems) != 1 || ojson.Parse(clientItems[0]).Get("type").String() != "function_call" {
+			t.Fatalf("unexpected Turn 1 output items: %s", resp)
+		}
+
+		clientItems = append(clientItems, `{"type":"function_call_output","call_id":"call_687","output":"6.8.0"}`)
+		turn2Req := []byte(`{"model":"gemini-4-neon","input":[` + strings.Join(clientItems, ",") + `]}`)
+		translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-4-neon", turn2Req, false)
+		gotSig := ojson.GetBytesNoCopy(translated, "contents.0.parts.0.thoughtSignature").String()
+		if gotSig != geminiResponsesThoughtSignature {
+			t.Fatalf("replayed functionCall thoughtSignature = %q, want bypass %q; translated=%s", gotSig, geminiResponsesThoughtSignature, translated)
+		}
+	})
+
+	t.Run("stream_with_preceding_thought_and_server_side_tool_does_not_bind_tool_signature_to_functionCall", func(t *testing.T) {
+		chunks := []string{
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"planning"}]}}],"responseId":"resp_9372_stream"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["latest linux kernel"]}},"thoughtSignature":"` + toolCallSig + `"}]}}],"responseId":"resp_9372_stream"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}}]}}],"responseId":"resp_9372_stream"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"toolResponse":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","response":{"results":[]}},"thoughtSignature":"` + toolRespSig + `"},{"text":"","thoughtSignature":"` + detachedSig + `"}]},"finishReason":"STOP"}],"responseId":"resp_9372_stream"}`,
+			"[DONE]",
+		}
+		var state any
+		var completed ojson.Result
+		for _, rawChunk := range chunks {
+			for _, out := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-4-neon", []byte(`{"model":"gemini-4-neon"}`), nil, []byte(rawChunk), &state) {
+				ev, data := parseSSEEvent(t, out)
+				if ev == "response.completed" {
+					completed = data
+				}
+			}
+		}
+		if !completed.Exists() {
+			t.Fatal("expected response.completed event")
+		}
+		outputs := completed.Get("response.output").Array()
+		clientItems := make([]string, 0, len(outputs)+1)
+		for _, item := range outputs {
+			if item.Get("type").String() == "reasoning" && item.Get("encrypted_content").String() != "" {
+				t.Fatalf("server-side tool signature leaked into reasoning item encrypted_content: %s", item.Raw)
+			}
+			clientItems = append(clientItems, item.Raw)
+		}
+		clientItems = append(clientItems, `{"type":"function_call_output","call_id":"call_687","output":"6.8.0"}`)
+		turn2Req := []byte(`{"model":"gemini-4-neon","input":[` + strings.Join(clientItems, ",") + `]}`)
+		translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-4-neon", turn2Req, false)
+		var fcPart ojson.Result
+		ojson.GetBytesNoCopy(translated, "contents").ForEach(func(_, content ojson.Result) bool {
+			content.Get("parts").ForEach(func(_, part ojson.Result) bool {
+				if part.Get("functionCall").Exists() {
+					fcPart = part
+					return false
+				}
+				return true
+			})
+			return !fcPart.Exists()
+		})
+		if !fcPart.Exists() {
+			t.Fatalf("expected functionCall in translated request: %s", translated)
+		}
+		if gotSig := fcPart.Get("thoughtSignature").String(); gotSig != geminiResponsesThoughtSignature {
+			t.Fatalf("replayed functionCall thoughtSignature = %q, want bypass %q; translated=%s", gotSig, geminiResponsesThoughtSignature, translated)
+		}
+	})
+
+	t.Run("stream_leading_toolCall_followed_by_detached_signature_does_not_bind_functionCall", func(t *testing.T) {
+		chunks := []string{
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}},"thoughtSignature":"` + toolCallSig + `"}]}}],"responseId":"resp_9372_stream_lead"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"` + detachedSig + `"}]}}],"responseId":"resp_9372_stream_lead"}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}}]},"finishReason":"STOP"}],"responseId":"resp_9372_stream_lead"}`,
+			"[DONE]",
+		}
+		var state any
+		var completed ojson.Result
+		for _, rawChunk := range chunks {
+			for _, out := range ConvertGeminiResponseToOpenAIResponses(context.Background(), "gemini-4-neon", []byte(`{"model":"gemini-4-neon"}`), nil, []byte(rawChunk), &state) {
+				ev, data := parseSSEEvent(t, out)
+				if ev == "response.completed" {
+					completed = data
+				}
+			}
+		}
+		if !completed.Exists() {
+			t.Fatal("expected response.completed event")
+		}
+		for _, item := range completed.Get("response.output").Array() {
+			if item.Get("type").String() == "reasoning" {
+				t.Fatalf("post-toolCall detached signature must not emit reasoning carrier: %s", item.Raw)
+			}
+		}
+	})
+
+	t.Run("nonstream_leading_detached_or_duplicate_tool_signature_does_not_rebind_functionCall", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			parts string
+		}{
+			{
+				name: "same_leading_sig_before_toolCall",
+				parts: `{"text":"","thoughtSignature":"` + toolCallSig + `"},` +
+					`{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}},"thoughtSignature":"` + toolCallSig + `"},` +
+					`{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}}`,
+			},
+			{
+				name: "distinct_leading_sig_before_toolCall",
+				parts: `{"text":"","thoughtSignature":"` + detachedSig + `"},` +
+					`{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}},"thoughtSignature":"` + toolCallSig + `"},` +
+					`{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}}`,
+			},
+			{
+				name: "duplicate_toolCall_sig_after_functionCall",
+				parts: `{"toolCall":{"id":"call_744","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}},"thoughtSignature":"` + toolCallSig + `"},` +
+					`{"functionCall":{"name":"shell","args":{"cmd":"uname -r"},"id":"call_687"}},` +
+					`{"text":"","thoughtSignature":"` + toolCallSig + `"}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := []byte(`{"candidates":[{"content":{"role":"model","parts":[` + tc.parts + `]},"finishReason":"STOP"}],"responseId":"resp_9372_` + tc.name + `"}`)
+				resp := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", []byte(`{"model":"gemini-4-neon"}`), nil, upstream, nil)
+				outputs := ojson.GetBytesNoCopy(resp, "output").Array()
+				clientItems := make([]string, 0, len(outputs)+1)
+				for _, item := range outputs {
+					if item.Get("type").String() == "reasoning" {
+						t.Fatalf("unexpected reasoning carrier in Turn 1 output: %s", resp)
+					}
+					clientItems = append(clientItems, item.Raw)
+				}
+				clientItems = append(clientItems, `{"type":"function_call_output","call_id":"call_687","output":"6.8.0"}`)
+				turn2Req := []byte(`{"model":"gemini-4-neon","input":[` + strings.Join(clientItems, ",") + `]}`)
+				translated, _ := ConvertOpenAIResponsesRequestToGemini("gemini-4-neon", turn2Req, false)
+				gotSig := ojson.GetBytesNoCopy(translated, "contents.0.parts.0.thoughtSignature").String()
+				if gotSig != geminiResponsesThoughtSignature {
+					t.Fatalf("replayed functionCall thoughtSignature = %q, want bypass %q; translated=%s", gotSig, geminiResponsesThoughtSignature, translated)
+				}
+			})
+		}
+	})
+
+	t.Run("null_server_side_tool_field_does_not_drop_supported_text_part", func(t *testing.T) {
+		upstream := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"visible","toolCall":null}]},"finishReason":"STOP"}],"responseId":"resp_9372_null"}`)
+		resp := ConvertGeminiResponseToOpenAIResponsesNonStream(context.Background(), "gemini-4-neon", []byte(`{"model":"gemini-4-neon"}`), nil, upstream, nil)
+		if got := ojson.GetBytesNoCopy(resp, "output.0.content.0.text").String(); got != "visible" {
+			t.Fatalf("output text = %q, want visible; resp=%s", got, resp)
+		}
+	})
+}

@@ -37,14 +37,18 @@ func (e *lifetimeCodexExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 	return e.ProviderExecutor.ExecuteStream(ctx, auth, req, opts)
 }
 
-// bytes.Reader.WriteTo exposes the actual wire buffer, not a readback copy.
+// WriteTo exposes the actual wire backing span without a readback copy.
 type wireBodyProbe struct {
 	weak.Pointer[byte]
-	size int
+	size    int
+	largest int
 }
 
 func (p *wireBodyProbe) Write(b []byte) (int, error) {
-	p.Pointer, p.size = weak.Make(&b[0]), len(b)
+	p.size += len(b)
+	if len(b) > p.largest {
+		p.Pointer, p.largest = weak.Make(&b[0]), len(b)
+	}
 	return len(b), nil
 }
 
@@ -160,8 +164,8 @@ func testCodexStreamLifetime(t *testing.T, buffered, useHTTP2 bool) {
 		t.Fatalf("missing probe: original=%d upstream=%d", len(original), len(upstream))
 	}
 	raw, wire := <-original, <-upstream
-	if wire.size < imageBytes || !capture.HasRequests() {
-		t.Fatalf("wire bytes=%d, captured=%v", wire.size, capture.HasRequests())
+	if wire.size < imageBytes || wire.largest < imageBytes || !capture.HasRequests() {
+		t.Fatalf("wire bytes=%d largest=%d, captured=%v", wire.size, wire.largest, capture.HasRequests())
 	}
 	runtime.GC()
 	runtime.GC()

@@ -280,7 +280,7 @@ func TestResolveClaudeDeviceProfileRequiredHomeSeparatesVSCodeAgentSDKFromCLI(t 
 	if errCLI != nil {
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() CLI error = %v", errCLI)
 	}
-	vscodeUA := "claude-cli/2.1.351 (external, claude-vscode, agent-sdk/0.3.220)"
+	vscodeUA := "claude-cli/2.1.354 (external, claude-vscode, agent-sdk/0.3.220)"
 	vscodeProfile, errVSCode := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", claudeDeviceHeaders(vscodeUA), nil)
 	if errVSCode != nil {
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() VSCode error = %v", errVSCode)
@@ -362,7 +362,7 @@ func TestResolveClaudeDeviceProfilePreservesConfirmedClientAtBaselineVersion(t *
 	client := newFakeClaudeDeviceProfileKVClient()
 	useFakeClaudeDeviceProfileKVClient(t, client, false, nil)
 	auth := &cliproxyauth.Auth{ID: "auth-baseline-entrypoint"}
-	headers := claudeDeviceHeaders("claude-cli/2.1.351 (external, cli)")
+	headers := claudeDeviceHeaders("claude-cli/2.1.354 (external, cli)")
 	headers.Set("X-Stainless-Package-Version", "0.128.0")
 	headers.Set("X-Stainless-Runtime-Version", "v26.12.1")
 
@@ -370,7 +370,7 @@ func TestResolveClaudeDeviceProfilePreservesConfirmedClientAtBaselineVersion(t *
 	if errProfile != nil {
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() error = %v", errProfile)
 	}
-	if profile.UserAgent != "claude-cli/2.1.351 (external, cli)" {
+	if profile.UserAgent != "claude-cli/2.1.354 (external, cli)" {
 		t.Fatalf("UserAgent = %q, want confirmed cli entrypoint preserved", profile.UserAgent)
 	}
 	if profile.PackageVersion != "0.128.0" || profile.RuntimeVersion != "v26.12.1" {
@@ -384,7 +384,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 	useFakeClaudeDeviceProfileKVClient(t, client, false, nil)
 	auth := &cliproxyauth.Auth{ID: "auth-subclient-isolation"}
 
-	cliHeaders := claudeDeviceHeaders("claude-cli/2.1.351 (external, cli)")
+	cliHeaders := claudeDeviceHeaders("claude-cli/2.1.354 (external, cli)")
 	cliHeaders.Set("X-Stainless-Package-Version", "0.128.0")
 	cliHeaders.Set("X-Stainless-Runtime-Version", "v26.12.1")
 	cliProfile, errCLI := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", cliHeaders, nil)
@@ -392,7 +392,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() CLI error = %v", errCLI)
 	}
 
-	vscodeUA := "claude-cli/2.1.351 (external, claude-vscode, agent-sdk/0.3.220)"
+	vscodeUA := "claude-cli/2.1.354 (external, claude-vscode, agent-sdk/0.3.220)"
 	vscodeHeaders := claudeDeviceHeaders(vscodeUA)
 	vscodeHeaders.Set("X-Stainless-Package-Version", "0.128.0")
 	vscodeHeaders.Set("X-Stainless-Runtime-Version", "v26.12.1")
@@ -401,7 +401,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() VSCode error = %v", errVSCode)
 	}
 
-	sdkTSUA := "claude-cli/2.1.351 (external, sdk-ts, agent-sdk/0.3.220)"
+	sdkTSUA := "claude-cli/2.1.354 (external, sdk-ts, agent-sdk/0.3.220)"
 	sdkTSHeaders := claudeDeviceHeaders(sdkTSUA)
 	sdkTSHeaders.Set("X-Stainless-Package-Version", "0.128.0")
 	sdkTSHeaders.Set("X-Stainless-Runtime-Version", "v26.12.1")
@@ -415,7 +415,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 			NativeEntrypoints: []string{"t3-code", "custom-ide"},
 		},
 	}
-	t3CodeUA := "claude-cli/2.1.351 (external, t3-code, agent-sdk/0.3.276)"
+	t3CodeUA := "claude-cli/2.1.354 (external, t3-code, agent-sdk/0.3.276)"
 	t3CodeHeaders := claudeDeviceHeaders(t3CodeUA)
 	t3CodeHeaders.Set("X-Stainless-Package-Version", "0.128.0")
 	t3CodeHeaders.Set("X-Stainless-Runtime-Version", "v26.12.1")
@@ -424,7 +424,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() t3-code error = %v", errT3Code)
 	}
 
-	customIDEUA := "claude-cli/2.1.351 (external, custom-ide, agent-sdk/0.3.276)"
+	customIDEUA := "claude-cli/2.1.354 (external, custom-ide, agent-sdk/0.3.276)"
 	customIDEHeaders := claudeDeviceHeaders(customIDEUA)
 	customIDEHeaders.Set("X-Stainless-Package-Version", "0.128.0")
 	customIDEHeaders.Set("X-Stainless-Runtime-Version", "v26.12.1")
@@ -433,7 +433,7 @@ func TestResolveClaudeDeviceProfileSeparatesVSCodeAgentSDKFromCLI(t *testing.T) 
 		t.Fatalf("ResolveClaudeDeviceProfileRequired() custom-ide error = %v", errCustomIDE)
 	}
 
-	if cliProfile.UserAgent != "claude-cli/2.1.351 (external, cli)" {
+	if cliProfile.UserAgent != "claude-cli/2.1.354 (external, cli)" {
 		t.Fatalf("CLI UserAgent = %q, want CLI profile", cliProfile.UserAgent)
 	}
 	if vscodeProfile.UserAgent != vscodeUA {
@@ -494,7 +494,7 @@ func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing
 			useFakeClaudeDeviceProfileKVClient(t, client, homeMode, nil)
 			auth := &cliproxyauth.Auth{ID: "auth-subclient-newer-" + name}
 
-			cliAgentSDKUA := "claude-cli/2.1.351 (external, cli, agent-sdk/0.3.220)"
+			cliAgentSDKUA := "claude-cli/2.1.354 (external, cli, agent-sdk/0.3.220)"
 			cliProfile, errCLI := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", claudeDeviceHeaders(cliAgentSDKUA), nil)
 			if errCLI != nil {
 				t.Fatalf("ResolveClaudeDeviceProfileRequired(cli) error = %v", errCLI)
@@ -530,11 +530,121 @@ func TestResolveClaudeDeviceProfileNewerSubclientDoesNotReadCLIBucket(t *testing
 					if sdkProfile.UserAgent != defaultClaudeFingerprintUserAgent {
 						t.Fatalf("sdk-cli (%s) fallback UserAgent = %q, want clean baseline %q without cli agent-sdk", headerCase.label, sdkProfile.UserAgent, defaultClaudeFingerprintUserAgent)
 					}
-					if sdkProfile.Version() != "2.1.351" {
-						t.Fatalf("sdkProfile.Version() = %q, want 2.1.351", sdkProfile.Version())
+					if sdkProfile.Version() != "2.1.354" {
+						t.Fatalf("sdkProfile.Version() = %q, want 2.1.354", sdkProfile.Version())
 					}
 				})
 			}
 		})
+	}
+}
+
+func TestClaudeMinNativeVersion(t *testing.T) {
+	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
+	for _, tc := range []struct {
+		name, baseline, minimum, client string
+		want                            bool
+	}{
+		{"custom baseline unchanged by default", "2.1.352", "", "2.1.351", false},
+		{"older stable client", "2.1.352", " 2.1.321 ", "2.1.351", true},
+		{"inclusive minimum", "2.1.352", "2.1.345", "2.1.345", true},
+		{"below minimum", "2.1.352", "2.1.345", "2.1.344", false},
+		{"newer patch", "2.1.352", "2.1.345", "2.1.355", true},
+		{"override built-in exception", "2.1.354", "2.1.345", "2.1.332", false},
+		{"minimum above baseline", "2.1.352", "2.1.353", "2.1.352", false},
+		{"different client minor", "2.1.352", "2.1.321", "2.2.351", false},
+		{"different client major", "2.1.352", "2.1.321", "3.1.351", false},
+		{"different minimum line", "2.1.352", "2.0.321", "2.1.351", false},
+		{"minimum cannot switch release lines", "2.1.352", "2.0.321", "2.0.351", false},
+		{"malformed minimum", "2.1.352", "2.1.-1", "2.1.351", false},
+		{"invalid minimum keeps compatibility", "2.1.351", "bad", "2.1.321", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.ParseConfigBytes([]byte(`upstream:
+  claude:
+    header-defaults:
+      user-agent: "claude-cli/` + tc.baseline + ` (external, cli)"
+      min-native-version: "` + tc.minimum + `"
+`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			headers := confirmedClaudeCodeHeaders()
+			headers.Set("User-Agent", "claude-cli/"+tc.client+" (external, cli)")
+			detection := DetectClaudeCodeRequest(headers, payload, false, cfg)
+			if detection.UserAgent != tc.want || detection.Confirmed != tc.want {
+				t.Fatalf("client %s with baseline %s and minimum %q: UserAgent=%v Confirmed=%v, want %v", tc.client, tc.baseline, tc.minimum, detection.UserAgent, detection.Confirmed, tc.want)
+			}
+			headers.Del("X-App")
+			if DetectClaudeCodeRequest(headers, payload, false, cfg).Confirmed {
+				t.Fatal("a version match must not bypass the other native signals")
+			}
+		})
+	}
+}
+
+func TestClaudeMinNativeVersionStabilizedProfile(t *testing.T) {
+	for _, tc := range []struct {
+		minimum, client, wantSDK string
+	}{
+		{"2.1.345", "2.1.345", "0.3.220"},
+		{"2.1.345", "2.1.344", ""},
+		{"2.1.353", "2.1.353", "0.3.220"},
+		{"2.1.353", "2.1.352", ""},
+	} {
+		cfg, err := config.ParseConfigBytes([]byte(`upstream:
+  claude:
+    header-defaults:
+      user-agent: "claude-cli/2.1.352 (external, cli)"
+      min-native-version: "` + tc.minimum + `"
+      stabilize-device-profile: true
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"local", "home"} {
+			t.Run(mode+"/"+tc.client, func(t *testing.T) {
+				ResetClaudeDeviceProfileCache()
+				t.Cleanup(ResetClaudeDeviceProfileCache)
+				useFakeClaudeDeviceProfileKVClient(t, newFakeClaudeDeviceProfileKVClient(), mode == "home", nil)
+				headers := claudeDeviceHeaders("claude-cli/" + tc.client + " (external, cli, agent-sdk/0.3.220)")
+				profile, errResolve := ResolveClaudeDeviceProfileRequired(t.Context(), nil, "issue-9273", headers, cfg)
+				if errResolve != nil {
+					t.Fatal(errResolve)
+				}
+				_, sdk := parseClaudeCodeUserAgentDetails(profile.UserAgent)
+				if profile.Version() != "2.1.352" || sdk != tc.wantSDK {
+					t.Fatalf("profile = %q, want pinned 2.1.352 with agent-sdk %q", profile.UserAgent, tc.wantSDK)
+				}
+			})
+		}
+	}
+}
+
+func TestExplicit351BaselinePreserves321CompatibilityFloor(t *testing.T) {
+	cfg := &config.Config{
+		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			UserAgent: "claude-cli/2.1.351 (external, cli)",
+		},
+	}
+
+	nativeHeaders := http.Header{
+		"User-Agent":     {"claude-cli/2.1.331 (external, cli)"},
+		"X-App":          {"cli"},
+		"Anthropic-Beta": {"claude-code-20250219"},
+	}
+	nativePayload := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"}}`)
+	if det := DetectClaudeCodeRequest(nativeHeaders, nativePayload, false, cfg); !det.Confirmed {
+		t.Fatalf("DetectClaudeCodeRequest(2.1.331 with explicit 2.1.351 baseline) confirmed = false, want true")
+	}
+
+	baseline := defaultClaudeDeviceProfile(cfg)
+	candidate := defaultClaudeDeviceProfile(&config.Config{
+		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			UserAgent: "claude-cli/2.1.331 (external, cli)",
+		},
+	})
+	if !plausibleClaudeDeviceProfileBaseline(candidate, baseline, cfg) {
+		t.Fatalf("plausibleClaudeDeviceProfileBaseline(2.1.331, 2.1.351) = false, want true")
 	}
 }

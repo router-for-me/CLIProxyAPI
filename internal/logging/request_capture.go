@@ -3,7 +3,9 @@ package logging
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -145,6 +147,35 @@ func (a *deferredResponseAttempt) hasContent() bool {
 	return a.status > 0 || a.headersRecorded || a.headersTruncated || a.bodyHasContent || a.bodyTruncated || a.hasError
 }
 
+type deferredAPIRequestItem struct {
+	build    DeferredAPIRequest
+	renderer DeferredAPIRequestRenderer
+}
+
+func (i deferredAPIRequestItem) isValid() bool {
+	return i.renderer != nil || i.build != nil
+}
+
+func (i deferredAPIRequestItem) asCallback() DeferredAPIRequest {
+	if i.build != nil {
+		return i.build
+	}
+	if i.renderer != nil {
+		return i.renderer.Render
+	}
+	return nil
+}
+
+func (i deferredAPIRequestItem) render() []byte {
+	if i.renderer != nil {
+		return i.renderer.Render()
+	}
+	if i.build != nil {
+		return i.build()
+	}
+	return nil
+}
+
 // DeferredAPICapture retains bounded upstream request and response details for
 // a single HTTP request while full request logging is disabled. Full logging also
 // uses this holder for bounded local diagnostics. All operations are synchronized
@@ -152,7 +183,7 @@ func (a *deferredResponseAttempt) hasContent() bool {
 // cannot race with Finalize or leak into a reused Gin context.
 type DeferredAPICapture struct {
 	mu                   sync.Mutex
-	requests             []DeferredAPIRequest
+	requests             []deferredAPIRequestItem
 	requestBytes         int
 	attempts             []*deferredResponseAttempt
 	omittedAttempts      int
@@ -197,7 +228,98 @@ func (c *DeferredAPICapture) IsClosed() bool {
 // RecordRequest stores a deferred upstream request builder within MaxDeferredAPIRequestBodyBytes
 // and opens the paired upstream response attempt slot.
 func (c *DeferredAPICapture) RecordRequest(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool) {
-	return c.recordRequest(body, false, build)
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemWithReplace(body, false, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{build: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
+// RecordRequestRenderer stores a streamable deferred upstream request renderer within
+// MaxDeferredAPIRequestBodyBytes and opens the paired upstream response attempt slot.
+func (c *DeferredAPICapture) RecordRequestRenderer(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemWithReplace(body, false, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
+// RecordRequestRendererFromWriterTo captures at most MaxDeferredAPIRequestBodyBytes
+// directly from bodyWriter without materializing the full upstream body.
+func (c *DeferredAPICapture) RecordRequestRendererFromWriterTo(bodyLen int, bodyWriter io.WriterTo, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemFromSource(false, func(remaining int) ([]byte, bool, bool) {
+		return captureBoundedWriterTo(bodyLen, bodyWriter, remaining)
+	}, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
+var errCaptureLimitReached = errors.New("deferred capture body limit reached")
+
+type boundedCaptureWriter struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (w *boundedCaptureWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	rem := w.limit - len(w.buf)
+	if rem <= 0 {
+		w.truncated = true
+		return 0, errCaptureLimitReached
+	}
+	if len(p) > rem {
+		w.buf = append(w.buf, p[:rem]...)
+		w.truncated = true
+		return rem, errCaptureLimitReached
+	}
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+func captureBoundedWriterTo(bodyLen int, bodyWriter io.WriterTo, limit int) (capturedBody []byte, bodyEmpty bool, bodyTruncated bool) {
+	if bodyWriter == nil || bodyLen == 0 {
+		return nil, true, false
+	}
+	if limit <= 0 {
+		if bodyLen > 0 {
+			return nil, false, true
+		}
+		w := boundedCaptureWriter{limit: 0}
+		_, _ = bodyWriter.WriteTo(&w)
+		if w.truncated {
+			return nil, false, true
+		}
+		return nil, true, false
+	}
+	capHint := 0
+	if bodyLen > 0 {
+		capHint = bodyLen
+		if capHint > limit {
+			capHint = limit
+		}
+	}
+	w := boundedCaptureWriter{
+		buf:   make([]byte, 0, capHint),
+		limit: limit,
+	}
+	_, _ = bodyWriter.WriteTo(&w)
+	if len(w.buf) == 0 && !w.truncated {
+		return nil, true, false
+	}
+	return w.buf, false, w.truncated
 }
 
 // RecordOrReplacePendingRequest replaces the trailing request builder when its paired
@@ -205,23 +327,45 @@ func (c *DeferredAPICapture) RecordRequest(body []byte, build func(index int, ca
 // request is immediately rejected during its HTTP upgrade handshake), or appends a new
 // request attempt otherwise.
 func (c *DeferredAPICapture) RecordOrReplacePendingRequest(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool, bool) {
-	fn, bytesUsed, replaced, ok := c.recordRequestWithReplace(body, true, build)
-	return fn, bytesUsed, replaced, ok
-}
-
-func (c *DeferredAPICapture) recordRequest(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool) {
-	fn, bytesUsed, _, ok := c.recordRequestWithReplace(body, replacePending, build)
-	return fn, bytesUsed, ok
-}
-
-func (c *DeferredAPICapture) recordRequestWithReplace(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool, bool) {
-	if c == nil || build == nil {
+	if build == nil {
 		return nil, 0, false, false
+	}
+	item, bytesUsed, replaced, ok := c.recordRequestItemWithReplace(body, true, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{build: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, replaced, ok
+}
+
+// RecordOrReplacePendingRequestRenderer replaces the trailing request renderer when its paired
+// response attempt has recorded no response details yet, or appends a new request attempt otherwise.
+func (c *DeferredAPICapture) RecordOrReplacePendingRequestRenderer(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool, bool) {
+	if build == nil {
+		return nil, 0, false, false
+	}
+	item, bytesUsed, replaced, ok := c.recordRequestItemWithReplace(body, true, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, replaced, ok
+}
+
+func (c *DeferredAPICapture) recordRequestItemWithReplace(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem) (deferredAPIRequestItem, int, bool, bool) {
+	return c.recordRequestItemFromSource(replacePending, func(remaining int) ([]byte, bool, bool) {
+		captureLength := len(body)
+		if captureLength > remaining {
+			captureLength = remaining
+		}
+		return bytes.Clone(body[:captureLength]), len(body) == 0, captureLength < len(body)
+	}, build)
+}
+
+func (c *DeferredAPICapture) recordRequestItemFromSource(replacePending bool, captureFn func(remaining int) (capturedBody []byte, bodyEmpty, bodyTruncated bool), build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem) (deferredAPIRequestItem, int, bool, bool) {
+	if c == nil || build == nil || captureFn == nil {
+		return deferredAPIRequestItem{}, 0, false, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, 0, false, false
+		return deferredAPIRequestItem{}, 0, false, false
 	}
 	if replacePending && c.omittedAttempts == 0 && len(c.attempts) > 0 && len(c.requests) == len(c.attempts) {
 		lastAttempt := c.attempts[len(c.attempts)-1]
@@ -235,42 +379,32 @@ func (c *DeferredAPICapture) recordRequestWithReplace(body []byte, replacePendin
 			if remaining < 0 {
 				remaining = 0
 			}
-			captureLength := len(body)
-			if captureLength > remaining {
-				captureLength = remaining
-			}
-			capturedBody := bytes.Clone(body[:captureLength])
-			bodyEmpty := len(body) == 0
-			bodyTruncated := captureLength < len(body)
+			capturedBody, bodyEmpty, bodyTruncated := captureFn(remaining)
+			captureLength := len(capturedBody)
 			c.requestBytes += captureLength
 			lastAttempt.requestBodyBytes = captureLength
-			fn := build(lastAttempt.index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
-			c.requests[len(c.requests)-1] = fn
-			return fn, c.requestBytes, true, true
+			item := build(lastAttempt.index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+			c.requests[len(c.requests)-1] = item
+			return item, c.requestBytes, true, true
 		}
 	}
 	index := len(c.requests) + 1
 	if len(c.requests) >= MaxDeferredAPIResponseAttempts {
 		c.startAttemptLocked(index, 0)
-		return nil, c.requestBytes, false, false
+		return deferredAPIRequestItem{}, c.requestBytes, false, false
 	}
 	capturedAt := time.Now()
 	remaining := MaxDeferredAPIRequestBodyBytes - c.requestBytes
 	if remaining < 0 {
 		remaining = 0
 	}
-	captureLength := len(body)
-	if captureLength > remaining {
-		captureLength = remaining
-	}
-	capturedBody := bytes.Clone(body[:captureLength])
-	bodyEmpty := len(body) == 0
-	bodyTruncated := captureLength < len(body)
+	capturedBody, bodyEmpty, bodyTruncated := captureFn(remaining)
+	captureLength := len(capturedBody)
 	c.requestBytes += captureLength
-	fn := build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
-	c.requests = append(c.requests, fn)
+	item := build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	c.requests = append(c.requests, item)
 	c.startAttemptLocked(index, captureLength)
-	return fn, c.requestBytes, false, true
+	return item, c.requestBytes, false, true
 }
 
 // HasRequests reports whether any deferred upstream requests were captured.
@@ -289,7 +423,7 @@ func (c *DeferredAPICapture) RenderAPIRequests() []byte {
 		return nil
 	}
 	c.mu.Lock()
-	requests := append([]DeferredAPIRequest(nil), c.requests...)
+	requests := append([]deferredAPIRequestItem(nil), c.requests...)
 	omitted := c.omittedAttempts
 	closed := c.closed
 	c.mu.Unlock()
@@ -299,20 +433,101 @@ func (c *DeferredAPICapture) RenderAPIRequests() []byte {
 	return renderDeferredAPIRequests(requests, omitted)
 }
 
-func renderDeferredAPIRequests(requests []DeferredAPIRequest, omitted int) []byte {
+// APIRequestsWriter returns an io.WriterTo snapshot that streams all captured upstream
+// request sections without allocating intermediate per-attempt or concatenated buffers.
+func (c *DeferredAPICapture) APIRequestsWriter() io.WriterTo {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	requests := append([]deferredAPIRequestItem(nil), c.requests...)
+	omitted := c.omittedAttempts
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || len(requests) == 0 {
+		return nil
+	}
+	hasWritable := omitted > 0
+	for _, item := range requests {
+		if item.isValid() {
+			hasWritable = true
+			break
+		}
+	}
+	if !hasWritable {
+		return nil
+	}
+	return &deferredAPIRequestsWriter{
+		requests: requests,
+		omitted:  omitted,
+	}
+}
+
+// WriteAPIRequestsTo streams all captured upstream request sections directly to w.
+func (c *DeferredAPICapture) WriteAPIRequestsTo(w io.Writer) (int64, error) {
+	writer := c.APIRequestsWriter()
+	if writer == nil || w == nil {
+		return 0, nil
+	}
+	return writer.WriteTo(w)
+}
+
+type deferredAPIRequestsWriter struct {
+	requests []deferredAPIRequestItem
+	omitted  int
+}
+
+func (d *deferredAPIRequestsWriter) WriteTo(w io.Writer) (int64, error) {
+	if d == nil || w == nil {
+		return 0, nil
+	}
+	var total int64
+	for _, item := range d.requests {
+		if item.renderer != nil {
+			n, errWrite := item.renderer.WriteTo(w)
+			total += n
+			if errWrite != nil {
+				return total, errWrite
+			}
+			continue
+		}
+		if item.build == nil {
+			continue
+		}
+		chunk := item.build()
+		if len(chunk) == 0 {
+			continue
+		}
+		n, errWrite := w.Write(chunk)
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
+	}
+	if d.omitted > 0 {
+		n, errWrite := io.WriteString(w, fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", d.omitted))
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
+	}
+	return total, nil
+}
+
+func renderDeferredAPIRequests(requests []deferredAPIRequestItem, omitted int) []byte {
 	if len(requests) == 1 && omitted == 0 {
-		if requests[0] == nil {
+		if !requests[0].isValid() {
 			return nil
 		}
-		return requests[0]()
+		return requests[0].render()
 	}
 	chunks := make([][]byte, 0, len(requests))
 	totalLen := 0
-	for _, buildRequest := range requests {
-		if buildRequest == nil {
+	for _, item := range requests {
+		if !item.isValid() {
 			continue
 		}
-		chunk := buildRequest()
+		chunk := item.render()
 		if len(chunk) == 0 {
 			continue
 		}

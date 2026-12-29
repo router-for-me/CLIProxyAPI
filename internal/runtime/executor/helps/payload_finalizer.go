@@ -35,16 +35,17 @@ type payloadDocProbe struct {
 	overriddenPaths []string
 	filteredPaths   []string
 	trackRules      bool
+	mutated         bool
 }
 
 // FinalizeDoc applies the finalizer to doc in place without probing custom wrappers.
 func (f PayloadFinalizer) FinalizeDoc(doc *ojson.Doc) {
-	_, _, _ = f.finalizeDocTracked(doc, false)
+	_, _, _, _ = f.finalizeDocTracked(doc, false)
 }
 
-func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool) (string, []string, []string) {
+func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool) (string, []string, []string, bool) {
 	if f == nil || doc == nil {
-		return "", nil, nil
+		return "", nil, nil, false
 	}
 	if ptr := payloadFinalizerKeyPtr(f); ptr != 0 && ptr == builtinFinalizerCodePtr.Load() {
 		var probeBuf [1]byte
@@ -53,12 +54,12 @@ func (f PayloadFinalizer) finalizeDocTracked(doc *ojson.Doc, trackRules bool) (s
 		payloadDocProbes.Store(key, probe)
 		_ = f(probeBuf[:0])
 		if _, remaining := payloadDocProbes.LoadAndDelete(key); !remaining {
-			return probe.root, probe.overriddenPaths, probe.filteredPaths
+			return probe.root, probe.overriddenPaths, probe.filteredPaths, probe.mutated
 		}
 	}
 	updated := f(doc.Bytes())
 	*doc = *ojson.NewDoc(updated)
-	return "", nil, nil
+	return "", nil, nil, true
 }
 
 // NewPayloadFinalizer snapshots matching context before built-in request mutations.
@@ -67,22 +68,45 @@ func NewPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 	if len(auths) > 0 {
 		auth = auths[0]
 	}
-	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, req, opts, auth, nil)
+	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, nil, req, opts, auth, nil)
+}
+
+// NewPayloadFinalizerWithOriginalDoc behaves like NewPayloadFinalizer, but when
+// original is empty and no full original snapshot is needed, it inspects
+// originalDoc synchronously for lightweight original tools metadata without
+// serializing the document.
+func NewPayloadFinalizerWithOriginalDoc(cfg *config.Config, executor, model, protocol, root string, original []byte, originalDoc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auths ...*cliproxyauth.Auth) PayloadFinalizer {
+	var auth *cliproxyauth.Auth
+	if len(auths) > 0 {
+		auth = auths[0]
+	}
+	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, originalDoc, req, opts, auth, nil)
 }
 
 // NewPayloadFinalizerWithSourceModels includes intermediate resolved model IDs
 // when a provider makes a second model selection after alias resolution.
 func NewPayloadFinalizerWithSourceModels(cfg *config.Config, executor, model, protocol, root string, original []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, sourceModels ...string) PayloadFinalizer {
-	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, req, opts, nil, append([]string(nil), sourceModels...))
+	return newPayloadFinalizer(cfg, executor, model, protocol, root, original, nil, req, opts, nil, append([]string(nil), sourceModels...))
 }
 
-func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root string, original []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels []string) PayloadFinalizer {
+func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root string, original []byte, originalDoc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth, sourceModels []string) PayloadFinalizer {
 	requestedModel := PayloadRequestedModel(opts, req.Model)
 	requestPath := PayloadRequestPath(opts)
 	headers := opts.Headers.Clone()
+	hasMatchingAny, hasMatchingDefault := payloadRuleMatchSummary(cfg, model, protocol, opts.SourceFormat.String(), requestedModel, headers, sourceModels...)
 	var source []byte
-	if HasConfiguredPayloadRules(cfg) {
+	var toolsState originalToolsState
+	if hasMatchingDefault {
 		source = append([]byte(nil), original...)
+	} else if hasMatchingAny &&
+		isCodexTargetExecutor(executor) &&
+		ResolveCodexDisableImageGenerationMode(cfg, auth) == config.DisableImageGenerationOff {
+		toolsPath := buildPayloadPath(root, "tools")
+		if len(original) > 0 {
+			toolsState = inspectOriginalToolsBytes(original, toolsPath)
+		} else if originalDoc != nil && originalDoc.Len() > 0 {
+			toolsState = inspectOriginalToolsDoc(originalDoc, toolsPath)
+		}
 	}
 	var formatCallback func(string)
 	if opts.Metadata != nil {
@@ -103,7 +127,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 							probe.filteredPaths = append(probe.filteredPaths, filteredPath)
 						}
 					}
-					applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, executor, model, protocol, opts.SourceFormat.String(), root, probe.doc, source, requestedModel, requestPath, headers, auth, sourceModels, hooks)
+					_, probe.mutated = applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, executor, model, protocol, opts.SourceFormat.String(), root, probe.doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, hooks)
 					if formatCallback != nil {
 						formatCallback(strings.Clone(strings.TrimSpace(probe.doc.Get(buildPayloadPath(root, "response_format")).String())))
 					}
@@ -112,7 +136,7 @@ func newPayloadFinalizer(cfg *config.Config, executor, model, protocol, root str
 			}
 		}
 		doc := ojson.NewDoc(body)
-		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, requestedModel, requestPath, headers, auth, sourceModels)
+		_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cfg, executor, model, protocol, opts.SourceFormat.String(), root, doc, source, toolsState, requestedModel, requestPath, headers, auth, sourceModels, payloadRuleHooks{})
 		out := body
 		if mutated {
 			out = doc.Bytes()
@@ -134,6 +158,7 @@ type payloadFinalizerState struct {
 	root            string
 	overriddenPaths []string
 	filteredPaths   []string
+	mutated         bool
 }
 
 // WithPayloadFinalizer carries the final barrier through shared request builders.
@@ -160,13 +185,30 @@ func FinalizePayloadDoc(ctx context.Context, doc *ojson.Doc) {
 		return
 	}
 	if state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState); ok && state != nil && state.finalize != nil {
-		root, overriddenPaths, filteredPaths := state.finalize.finalizeDocTracked(doc, true)
+		root, overriddenPaths, filteredPaths, mutated := state.finalize.finalizeDocTracked(doc, true)
 		state.mu.Lock()
 		state.root = root
 		state.overriddenPaths = overriddenPaths
 		state.filteredPaths = filteredPaths
+		state.mutated = mutated
 		state.mu.Unlock()
 	}
+}
+
+// PayloadFinalizerMutated reports whether the most recent FinalizePayloadDoc call
+// on ctx modified the document.
+func PayloadFinalizerMutated(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	state, ok := ctx.Value(payloadFinalizerKey{}).(*payloadFinalizerState)
+	if !ok || state == nil {
+		return false
+	}
+	state.mu.RLock()
+	mutated := state.mutated
+	state.mu.RUnlock()
+	return mutated
 }
 
 func payloadFinalizerPathsMatch(ctx context.Context, path string, selectOverride bool, includeAncestors bool) bool {

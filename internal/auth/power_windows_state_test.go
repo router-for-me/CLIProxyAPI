@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -424,4 +425,279 @@ func TestWindowsPowerState_InteractiveWakeSettleDelayStillAppliesAfterActivity(t
 	if errReady := state.checkReadiness("Claude"); errReady != nil {
 		t.Fatalf("interactive wake +15s checkReadiness() = %v, want nil", errReady)
 	}
+}
+
+func TestSkipRefreshReadinessContext(t *testing.T) {
+	if ShouldSkipRefreshReadiness(nil) {
+		t.Fatal("ShouldSkipRefreshReadiness(nil) = true, want false")
+	}
+	if ShouldSkipRefreshReadiness(context.Background()) {
+		t.Fatal("ShouldSkipRefreshReadiness(Background) = true, want false")
+	}
+	if !ShouldSkipRefreshReadiness(WithSkipRefreshReadiness(nil)) {
+		t.Fatal("ShouldSkipRefreshReadiness(WithSkipRefreshReadiness(nil)) = false, want true")
+	}
+	if !ShouldSkipRefreshReadiness(WithSkipRefreshReadiness(context.Background())) {
+		t.Fatal("ShouldSkipRefreshReadiness(WithSkipRefreshReadiness(Background)) = false, want true")
+	}
+}
+
+func TestHasActiveRemoteWindowsSession(t *testing.T) {
+	const (
+		stateDisconnected uint32 = 4
+		stateListen       uint32 = 6
+		protocolRDP       uint16 = 2
+	)
+
+	cases := []struct {
+		name                     string
+		sessions                 []windowsSessionSnapshot
+		enumerated               bool
+		queryProtocol            func(uint32) (uint16, bool)
+		queryCurrentConnectState func() (uint32, bool)
+		currentProcessRemote     func() bool
+		want                     bool
+	}{
+		{
+			name:       "console_and_services_and_rdp_listener_only",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 0, stationName: "Services", state: windowsWTSStateActive},
+				{sessionID: 1, stationName: "Console", state: windowsWTSStateActive},
+				{sessionID: 65536, stationName: "RDP-Tcp", state: stateListen},
+			},
+			queryProtocol: func(id uint32) (uint16, bool) {
+				if id == 1 {
+					return windowsWTSProtocolTypeConsole, true
+				}
+				return 0, false
+			},
+			currentProcessRemote: func() bool { return false },
+			want:                 false,
+		},
+		{
+			name:       "disconnected_rdp_session_not_overridden_by_process_remote_metric",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 1, stationName: "RDP-Tcp#0", state: stateDisconnected},
+			},
+			queryProtocol:            func(uint32) (uint16, bool) { return protocolRDP, true },
+			queryCurrentConnectState: func() (uint32, bool) { return windowsWTSStateActive, true },
+			currentProcessRemote:     func() bool { return true },
+			want:                     false,
+		},
+		{
+			name:       "active_rdp_session_by_protocol",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 0, stationName: "Services", state: stateDisconnected},
+				{sessionID: 2, stationName: "RDP-Tcp#0", state: windowsWTSStateActive},
+			},
+			queryProtocol: func(id uint32) (uint16, bool) {
+				if id == 2 {
+					return protocolRDP, true
+				}
+				return windowsWTSProtocolTypeConsole, true
+			},
+			currentProcessRemote: func() bool { return false },
+			want:                 true,
+		},
+		{
+			name:       "authoritative_console_protocol_does_not_fallback_to_name",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 1, stationName: "RDP-Tcp#0", state: windowsWTSStateActive},
+			},
+			queryProtocol:        func(uint32) (uint16, bool) { return windowsWTSProtocolTypeConsole, true },
+			currentProcessRemote: func() bool { return true },
+			want:                 false,
+		},
+		{
+			name:       "protocol_query_unavailable_falls_back_to_rdp_station_name",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 1, stationName: "Console", state: windowsWTSStateActive},
+				{sessionID: 2, stationName: "RDP-Tcp#0", state: windowsWTSStateActive},
+			},
+			queryProtocol:        func(uint32) (uint16, bool) { return 0, false },
+			currentProcessRemote: func() bool { return false },
+			want:                 true,
+		},
+		{
+			name:       "protocol_query_unavailable_rejects_console_and_services",
+			enumerated: true,
+			sessions: []windowsSessionSnapshot{
+				{sessionID: 0, stationName: "RDP-Tcp#0", state: windowsWTSStateActive},
+				{sessionID: 1, stationName: "Console", state: windowsWTSStateActive},
+			},
+			queryProtocol:        func(uint32) (uint16, bool) { return 0, false },
+			currentProcessRemote: func() bool { return true },
+			want:                 false,
+		},
+		{
+			name:                     "enumeration_failed_rejects_disconnected_current_session_even_when_remote_metric_true",
+			enumerated:               false,
+			sessions:                 nil,
+			queryProtocol:            func(uint32) (uint16, bool) { return protocolRDP, true },
+			queryCurrentConnectState: func() (uint32, bool) { return stateDisconnected, true },
+			currentProcessRemote:     func() bool { return true },
+			want:                     false,
+		},
+		{
+			name:                     "enumeration_failed_rejects_unknown_current_connect_state",
+			enumerated:               false,
+			sessions:                 nil,
+			queryProtocol:            func(uint32) (uint16, bool) { return protocolRDP, true },
+			queryCurrentConnectState: func() (uint32, bool) { return 0, false },
+			currentProcessRemote:     func() bool { return true },
+			want:                     false,
+		},
+		{
+			name:                     "enumeration_failed_rejects_active_console_current_session",
+			enumerated:               false,
+			sessions:                 nil,
+			queryProtocol:            func(uint32) (uint16, bool) { return windowsWTSProtocolTypeConsole, true },
+			queryCurrentConnectState: func() (uint32, bool) { return windowsWTSStateActive, true },
+			currentProcessRemote:     func() bool { return true },
+			want:                     false,
+		},
+		{
+			name:                     "enumeration_failed_accepts_active_rdp_current_session_by_protocol",
+			enumerated:               false,
+			sessions:                 nil,
+			queryProtocol:            func(id uint32) (uint16, bool) { return protocolRDP, id == windowsWTSCurrentSession },
+			queryCurrentConnectState: func() (uint32, bool) { return windowsWTSStateActive, true },
+			currentProcessRemote:     func() bool { return false },
+			want:                     true,
+		},
+		{
+			name:                     "enumeration_failed_accepts_active_current_session_via_remote_metric_when_protocol_unavailable",
+			enumerated:               false,
+			sessions:                 nil,
+			queryProtocol:            func(uint32) (uint16, bool) { return 0, false },
+			queryCurrentConnectState: func() (uint32, bool) { return windowsWTSStateActive, true },
+			currentProcessRemote:     func() bool { return true },
+			want:                     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasActiveRemoteWindowsSession(tc.sessions, tc.enumerated, tc.queryProtocol, tc.queryCurrentConnectState, tc.currentProcessRemote); got != tc.want {
+				t.Fatalf("hasActiveRemoteWindowsSession() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWindowsPowerState_S0DisplayOffActiveRemoteSessionAllowsRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	remoteActive := false
+	probes := 0
+	state.setRemoteSessionChecker(func() bool {
+		probes++
+		return remoteActive
+	})
+
+	// S0 RDP-only host: physical console display is permanently off.
+	state.handleDisplayState(windowsDisplayStateOff)
+	if errDark := state.checkReadiness("Claude"); !errors.Is(errDark, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off without remote session checkReadiness() = %v, want ErrRefreshDeferred", errDark)
+	}
+	if probes != 1 {
+		t.Fatalf("remote session probes = %d, want 1", probes)
+	}
+
+	// Active RDP session unblocks renewal for both Claude and Codex without requiring prior traffic.
+	remoteActive = true
+	if errClaude := state.checkReadiness("Claude"); errClaude != nil {
+		t.Fatalf("S0 display off with active RDP checkReadiness(Claude) = %v, want nil", errClaude)
+	}
+	if errCodex := state.checkReadiness("Codex"); errCodex != nil {
+		t.Fatalf("S0 display off with active RDP checkReadiness(Codex) = %v, want nil", errCodex)
+	}
+
+	// Disconnecting RDP immediately restores Modern Standby deferral protection.
+	remoteActive = false
+	if errDisconnected := state.checkReadiness("Claude"); !errors.Is(errDisconnected, ErrRefreshDeferred) {
+		t.Fatalf("S0 display off after RDP disconnect checkReadiness() = %v, want ErrRefreshDeferred", errDisconnected)
+	}
+
+	// Reconnecting RDP unblocks renewal again (including credentials that expired while disconnected).
+	remoteActive = true
+	if errReconnected := state.checkReadiness("Claude"); errReconnected != nil {
+		t.Fatalf("S0 display off after RDP reconnect checkReadiness() = %v, want nil", errReconnected)
+	}
+}
+
+func TestWindowsPowerState_RemoteSessionHonorsSuspendAndResumeSettle(t *testing.T) {
+	now := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+
+	remoteActive := true
+	state.setRemoteSessionChecker(func() bool { return remoteActive })
+
+	// System actively suspending must stay deferred even if RDP has not yet timed out to Disconnected.
+	state.handleDisplayState(windowsDisplayStateOff)
+	state.handleSuspendResume(windowsPBTAPMSuspend)
+	if errSusp := state.checkReadiness("Claude"); !errors.Is(errSusp, ErrRefreshDeferred) || !strings.Contains(errSusp.Error(), "system suspended") {
+		t.Fatalf("suspended with active RDP checkReadiness() = %v, want system suspended ErrRefreshDeferred", errSusp)
+	}
+
+	// Remote wake delivers PBT_APMRESUMEAUTOMATIC with console display still off:
+	// honor the post-resume network settle window, then allow renewal while RDP is active.
+	now = now.Add(5 * time.Hour)
+	state.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+	if errSettle := state.checkReadiness("Claude"); !errors.Is(errSettle, ErrRefreshDeferred) || !strings.Contains(errSettle.Error(), "network settles") {
+		t.Fatalf("automatic wake +0s with active RDP checkReadiness() = %v, want settle ErrRefreshDeferred", errSettle)
+	}
+	now = now.Add(14 * time.Second)
+	if errSettle := state.checkReadiness("Claude"); !errors.Is(errSettle, ErrRefreshDeferred) || !strings.Contains(errSettle.Error(), "network settles") {
+		t.Fatalf("automatic wake +14s with active RDP checkReadiness() = %v, want settle ErrRefreshDeferred", errSettle)
+	}
+	now = now.Add(1 * time.Second)
+	if errReady := state.checkReadiness("Claude"); errReady != nil {
+		t.Fatalf("automatic wake +15s with active RDP checkReadiness() = %v, want nil", errReady)
+	}
+
+	// Once RDP disconnects, automaticWake/display-off protection resumes.
+	remoteActive = false
+	if errDeferred := state.checkReadiness("Claude"); !errors.Is(errDeferred, ErrRefreshDeferred) {
+		t.Fatalf("after RDP disconnect checkReadiness() = %v, want ErrRefreshDeferred", errDeferred)
+	}
+}
+
+func TestWindowsPowerState_RemoteSessionProbeRevalidatesAfterConcurrentPowerChange(t *testing.T) {
+	t.Run("concurrent_suspend_during_probe_stays_deferred", func(t *testing.T) {
+		now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+		state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+		state.handleDisplayState(windowsDisplayStateOff)
+		// Invoking handleSuspendResume inside the probe also verifies the probe runs without holding state.mu.
+		state.setRemoteSessionChecker(func() bool {
+			state.handleSuspendResume(windowsPBTAPMSuspend)
+			return true
+		})
+
+		if errSusp := state.checkReadiness("Claude"); !errors.Is(errSusp, ErrRefreshDeferred) || !strings.Contains(errSusp.Error(), "system suspended") {
+			t.Fatalf("checkReadiness() after concurrent suspend = %v, want system suspended ErrRefreshDeferred", errSusp)
+		}
+	})
+
+	t.Run("concurrent_suspend_and_automatic_resume_invalidates_stale_probe", func(t *testing.T) {
+		now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+		state := newWindowsPowerState(func() time.Time { return now }, 15*time.Second, true)
+		state.handleDisplayState(windowsDisplayStateOff)
+		state.setRemoteSessionChecker(func() bool {
+			state.handleSuspendResume(windowsPBTAPMSuspend)
+			now = now.Add(1 * time.Hour)
+			state.handleSuspendResume(windowsPBTAPMResumeAutomatic)
+			return true
+		})
+
+		if errStale := state.checkReadiness("Claude"); !errors.Is(errStale, ErrRefreshDeferred) {
+			t.Fatalf("checkReadiness() after concurrent power cycle = %v, want ErrRefreshDeferred", errStale)
+		}
+	})
 }

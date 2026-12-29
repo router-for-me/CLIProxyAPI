@@ -1114,7 +1114,7 @@ func modelListInterceptorMetadata(c *gin.Context) map[string]any {
 		}
 		meta[key] = value
 	}
-	if callerScope := requestCallerScope(c); callerScope != "" {
+	if callerScope := RequestCallerScope(c); callerScope != "" {
 		setMeta(coreexecutor.CallerScopeMetadataKey, callerScope)
 	}
 	if provider, ok := c.Get("accessProvider"); ok {
