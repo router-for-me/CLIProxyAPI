@@ -130,6 +130,45 @@ The embedded server calls this automatically for built‑in providers; for custo
   ```
 - For raw HTTP flows, implement `PrepareRequest` and/or call `Manager.InjectCredentials(req, authID)` to set headers.
 
+### Amazon Bedrock profiles
+
+To use an AWS shared profile, configure an OpenAI-compatible group in the
+standalone server. The process must have access to the named profile. For IAM
+Identity Center, sign in to that profile before running the proxy.
+
+```yaml
+api-keys:
+  openai-compatibility:
+    - name: bedrock
+      base-url: https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1
+      bedrock-profile: my-profile
+      keys: []
+      models:
+        - name: "openai.gpt-oss-20b-1:0"
+          alias: managed-chat
+```
+
+Send a chat request to `managed-chat`. The AWS SDK resolves the profile,
+refreshes temporary credentials and signs the final request in the endpoint's
+region. Leave the key list empty and omit authentication and signing headers.
+For an existing Bedrock API key, keep using the usual `keys` list and omit
+`bedrock-profile`.
+
+Use a [Chat Completions model](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html)
+available at the chosen endpoint. Each group uses one regional base URL.
+
+| Base URL | Example model | Inference permissions |
+| --- | --- | --- |
+| `https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1` | `openai.gpt-oss-20b-1:0` | `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` for streaming |
+| `https://bedrock-mantle.us-east-1.api.aws/v1` | `openai.gpt-oss-20b` | `bedrock-mantle:CreateInference` |
+| `https://bedrock-mantle.us-east-1.api.aws/openai/v1` | `openai.gpt-5.4` with `use-max-completion-tokens: true` | `bedrock-mantle:CreateInference` |
+
+The SDK exposes `sdk/cliproxy/credentials/bedrock.NewProfile`. Reuse the
+profile across requests and pass the final serialized body to `Profile.Do`.
+It signs only POST requests to the group's Chat Completions URL and refuses
+redirects. Home credentials, generic HTTP requests, image generation and
+direct `/responses/compact` calls cannot use local profiles.
+
 ## Testing Tips
 
 - Enable request logging: Management API GET/PUT `/v0/management/request-log`

@@ -1473,6 +1473,9 @@ type OpenAICompatibility struct {
 	// BaseURL is the base URL for the external OpenAI-compatible API endpoint.
 	BaseURL string `yaml:"base-url" json:"base-url"`
 
+	// BedrockProfile selects a local AWS shared profile instead of API keys for this group.
+	BedrockProfile string `yaml:"bedrock-profile,omitempty" json:"bedrock-profile,omitempty"`
+
 	// APIKeyEntries defines API keys with optional per-key proxy configuration.
 	APIKeyEntries []OpenAICompatibilityAPIKey `yaml:"api-key-entries,omitempty" json:"api-key-entries,omitempty"`
 

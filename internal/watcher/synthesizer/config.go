@@ -97,6 +97,10 @@ func (s *ConfigSynthesizer) ConfigCredentials(ctx *SynthesisContext) ([]ConfigCr
 		return nil, fmt.Errorf("synthesize config API key auths: %w", errValidate)
 	}
 
+	if errValidate := ctx.Config.ValidateBedrockProfiles(); errValidate != nil {
+		return nil, fmt.Errorf("synthesize config API key auths: %w", errValidate)
+	}
+
 	// Gemini API Keys
 	out = append(out, s.synthesizeGeminiKeys(ctx)...)
 	// Native Interactions API Keys
@@ -434,6 +438,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			effectivePool := openAICompatConnectionPool(compat, nil)
 			idKind := fmt.Sprintf("openai-compatibility:%s", providerName)
 			idParts := []string{base}
+			if compat.BedrockProfile != "" {
+				idParts = append(idParts, "bedrock-profile:"+compat.BedrockProfile)
+			}
 			if poolID := config.FormatConnectionPoolDedupID(effectivePool); poolID != "" {
 				idParts = append(idParts, poolID)
 			}
@@ -453,6 +460,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			addRequestScopedErrorsToMetadata(compat.RequestScopedErrors, metadata)
 			if compat.Priority != 0 {
 				attrs["priority"] = strconv.Itoa(compat.Priority)
+			}
+			if compat.BedrockProfile != "" {
+				attrs["bedrock_profile"] = compat.BedrockProfile
 			}
 			credentials.ApplyAccountID(compat.AccountID, attrs)
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
