@@ -16,10 +16,10 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
-
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	devinauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/devin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -31,6 +31,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // DevinExecutor executes requests against the Codeium/Devin Connect-RPC backend.
@@ -237,10 +238,16 @@ func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req
 // Execute performs non-streaming execution against the Devin backend.
 func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
-	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
+		baseModel := thinking.ParseSuffix(req.Model).ModelName
+		decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+		}
+	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
@@ -288,10 +295,11 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return resp, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return resp, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	interactionsJSON, respLog, errConsume := consumeDevinFramesToInteractionsForAuth(httpResp.Body, req.Model, chatModelUID, auth, helps.ApplyPatchOriginalRequest(req, opts))
+	errConsume = e.modelScopedQuotaError(errConsume)
 	if respLog != nil || len(interactionsJSON) > 0 {
 		logRespBody := helps.BuildDevinUpstreamResponseLogBody(respLog, interactionsJSON)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, logRespBody)
@@ -364,8 +372,8 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 // ExecuteStream performs streaming execution against the Devin backend.
 func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "devin"); errExpand != nil {
-		return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
+		return nil, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeDevinResponsesCompactionStream(ctx, auth, req, opts)
@@ -410,7 +418,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		return nil, newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth)
+		return nil, e.applyDevinQuotaScope(newDevinStatusErrorForAuth(httpResp.StatusCode, httpResp.Header, errData, auth))
 	}
 
 	out := make(chan cliproxyexecutor.StreamChunk)
@@ -485,7 +493,7 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 		}
 	}
 
-	chatModelUID := helps.ResolveDevinChatModelUID(req.Model, thinkingLevel, budgetTokens)
+	chatModelUID := helps.ResolveDevinChatModelUIDContext(ctx, req.Model, thinkingLevel, budgetTokens)
 
 	helps.RestoreDevinToolCallIDs(prompts)
 	matcher := e.getSensitiveWordMatcher()
@@ -748,10 +756,22 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 
 	// Keep tools and block-oriented content queued for late or split thought signatures.
 	// OpenAI text can stream independently, but must not overtake queued tools.
+	// Block-oriented formats (such as Claude /v1/messages) release queued actions and stream
+	// subsequent content immediately once the active thought step's signature is complete.
 	streamContentEarly := responseFormat == sdktranslator.FormatOpenAI || responseFormat == sdktranslator.FormatOpenAIResponse
 	var pendingActions []func() bool
 	var deferredThoughtStops []int
 	responseThoughtSignatures := make(map[int]string)
+	var currentThoughtSig bytes.Buffer
+	thoughtHasSignature := false
+	thoughtSignatureType := ""
+	thoughtSignatureComplete := false
+	resetThoughtSignatureState := func() {
+		currentThoughtSig.Reset()
+		thoughtHasSignature = false
+		thoughtSignatureType = ""
+		thoughtSignatureComplete = false
+	}
 
 	flushPendingActions := func() bool {
 		if thoughtStarted {
@@ -760,6 +780,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				return false
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		for _, action := range pendingActions {
@@ -795,6 +816,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				}
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		if toolCallCount > 0 {
@@ -817,11 +839,16 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 	emitToolCall := func(tc helps.DevinToolCallDelta, diagKey int) bool {
 		tc.ID = helps.EncodeDevinToolCallID(tc.ID)
 		if thoughtStarted {
-			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stepIndex)
+			stopIdx := thoughtStepIndex
+			if stopIdx < 0 {
+				stopIdx = stepIndex
+			}
+			stopEvent, _ := ojson.SetBytes([]byte(`{"event_type":"step.stop","index":0}`), "index", stopIdx)
 			if !emitInteractionsEvent(stopEvent) {
 				return false
 			}
 			thoughtStarted = false
+			resetThoughtSignatureState()
 			stepIndex++
 		}
 		if contentStarted {
@@ -1096,7 +1123,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						return
 					}
 				}
-				trailerErr := devinTrailerStatusError(code, errTrailer.Error(), auth)
+				trailerErr := e.applyDevinQuotaScope(devinTrailerStatusError(code, errTrailer.Error(), auth))
 				publishDevinUsageFailure(ctx, reporter, finalUsage, trailerErr)
 				log.Warnf("devin executor: trailer error (%d): %v", code, errTrailer)
 				helps.RecordAPIResponseError(ctx, e.cfg, trailerErr)
@@ -1104,7 +1131,12 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if createdSent {
 					failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":""}}`))
 					_ = failedDoc.Set("error.message", errTrailer.Error())
-					_ = failedDoc.Set("error.code", fmt.Sprintf("%d", code))
+					if clienterror.IsDevinContentPolicyError(code, errTrailer) {
+						_ = failedDoc.Set("error.code", "unauthorized_client")
+						_ = failedDoc.Set("error.type", "permission_error")
+					} else {
+						_ = failedDoc.Set("error.code", fmt.Sprintf("%d", code))
+					}
 					_ = emitInteractionsEvent(failedDoc.Bytes())
 				}
 				emitStreamError(trailerErr)
@@ -1209,6 +1241,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 						return
 					}
 					thoughtStarted = true
+					resetThoughtSignatureState()
 				}
 				deltaDoc := ojson.NewDoc([]byte(`{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","text":"","content":{"type":"text","text":""}}}`))
 				_ = deltaDoc.Set("index", thoughtStepIndex)
@@ -1240,6 +1273,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 					return
 				}
 				thoughtStarted = true
+				resetThoughtSignatureState()
 			}
 			targetIdx := thoughtStepIndex
 			if targetIdx < 0 {
@@ -1262,12 +1296,30 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			if !emitInteractionsEvent(sigDoc.Bytes()) {
 				return
 			}
+			if thoughtStarted && len(frameRes.DeltaSignature) > 0 {
+				currentThoughtSig.Write(frameRes.DeltaSignature)
+				thoughtHasSignature = true
+			}
+		}
+
+		if thoughtStarted {
+			if frameRes.DeltaSignatureType != "" {
+				thoughtSignatureType = frameRes.DeltaSignatureType
+			}
+			if thoughtHasSignature && isCompleteDevinThoughtSignature(currentThoughtSig.String(), thoughtSignatureType) {
+				thoughtSignatureComplete = true
+			}
+			if !streamContentEarly && thoughtSignatureComplete && len(pendingActions) > 0 {
+				if !flushPendingActions() {
+					return
+				}
+			}
 		}
 
 		// Emit tool call deltas
 		for _, tc := range frameRes.ToolCallDeltas {
 			diagKey := patchDiagnostics.ObserveDelta(tc)
-			if thoughtStarted {
+			if thoughtStarted && (streamContentEarly || !thoughtSignatureComplete || len(pendingActions) > 0) {
 				capturedTC := tc
 				capturedKey := diagKey
 				pendingActions = append(pendingActions, func() bool {
@@ -1285,7 +1337,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 			accumulatedContent.WriteString(frameRes.ContentText)
 			chunk := contentBuf.Feed([]byte(frameRes.ContentText))
 			if chunk != "" {
-				if thoughtStarted && (!streamContentEarly || len(pendingActions) > 0) {
+				if thoughtStarted && ((!streamContentEarly && !thoughtSignatureComplete) || len(pendingActions) > 0) {
 					capturedChunk := chunk
 					pendingActions = append(pendingActions, func() bool {
 						return emitContentChunk(capturedChunk)
@@ -2753,6 +2805,78 @@ func supplementImagesFromOriginal(original []byte, prompts []helps.DevinPrompt) 
 	}
 }
 
+func isCompleteDevinThoughtSignature(raw, sigType string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	switch strings.TrimSpace(sigType) {
+	case "anthropic":
+		return isCompleteClaudeThoughtSignature(s)
+	case "openai":
+		return internalsignature.IsDevinOpenAIReasoningSignature(s)
+	case "gemini":
+		return internalsignature.DetectSignatureProvider(s) == internalsignature.SignatureProviderGemini
+	case "sealed":
+		return isCompleteDevinSealedSignature(s)
+	default:
+		return isCompleteClaudeThoughtSignature(s) ||
+			internalsignature.IsDevinOpenAIReasoningSignature(s) ||
+			isCompleteDevinSealedSignature(s)
+	}
+}
+
+func isCompleteDevinSealedSignature(raw string) bool {
+	const prefix = "sealed.v1."
+	return strings.HasPrefix(raw, prefix) && len(raw) > len(prefix)
+}
+
+func isCompleteClaudeThoughtSignature(raw string) bool {
+	if !internalsignature.IsValidClaudeCAISSignature(raw) &&
+		!internalsignature.IsValidClaudeThinkingSignature(raw, internalsignature.ClaudeSignatureValidationOptions{Strict: true}) {
+		return false
+	}
+	return hasClaudeSignatureTopLevelTrailer(raw)
+}
+
+func hasClaudeSignatureTopLevelTrailer(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	if s == "" {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(decoded) == 0 {
+		return false
+	}
+	if s[0] == 'R' || s[0] == 'Q' {
+		decoded, err = base64.StdEncoding.DecodeString(string(decoded))
+		if err != nil || len(decoded) == 0 {
+			return false
+		}
+	}
+	hasTrailer := false
+	pos := 0
+	for pos < len(decoded) {
+		num, typ, n := protowire.ConsumeTag(decoded[pos:])
+		if n < 0 {
+			return false
+		}
+		pos += n
+		m := protowire.ConsumeFieldValue(num, typ, decoded[pos:])
+		if m < 0 {
+			return false
+		}
+		if num == 3 && typ == protowire.VarintType {
+			hasTrailer = true
+		}
+		pos += m
+	}
+	return hasTrailer
+}
+
 func parseSignatureBytes(sigStr string) ([]byte, string) {
 	s := strings.TrimSpace(sigStr)
 	if s == "" {
@@ -3077,6 +3201,39 @@ func publishDevinUsageFailure(ctx context.Context, reporter *helps.UsageReporter
 	reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(usageDoc.Bytes()), err)
 }
 
+func (e *DevinExecutor) modelLevelCooling() bool {
+	return e != nil && e.cfg != nil && e.cfg.Devin.ModelLevelCooling
+}
+
+// applyDevinQuotaScope demotes daily/weekly usage quota errors from credential
+// scope to model scope when devin.model-level-cooling is enabled, while keeping
+// the reset-based RetryAfter so metered models still wait for the quota reset.
+func (e *DevinExecutor) applyDevinQuotaScope(err statusErr) statusErr {
+	if !e.modelLevelCooling() || !err.credentialScoped {
+		return err
+	}
+	if err.code != http.StatusTooManyRequests || helps.DevinUsageQuotaExhaustionPeriod(err.msg) == helps.DevinQuotaPeriodNone {
+		return err
+	}
+	err.credentialScoped = false
+	return err
+}
+
+func (e *DevinExecutor) modelScopedQuotaError(err error) error {
+	if !e.modelLevelCooling() || err == nil {
+		return err
+	}
+	var se statusErr
+	if !errors.As(err, &se) {
+		return err
+	}
+	scoped := e.applyDevinQuotaScope(se)
+	if scoped.credentialScoped == se.credentialScoped {
+		return err
+	}
+	return scoped
+}
+
 // devinTrailerStatusError builds the scheduling view of a Connect trailer
 // error. Explicit account-wide daily/weekly usage quota exhaustion (issue
 // #6690) is credential-scoped and, when auth carries a valid observed reset
@@ -3113,11 +3270,51 @@ func newDevinStatusError(code int, headers http.Header, body []byte) statusErr {
 	return newDevinStatusErrorForAuth(code, headers, body, nil)
 }
 
+// formatDevinDirectContentPolicyError normalizes a direct HTTP 403 content-policy
+// rejection from Devin into the canonical Devin upstream error text so downstream
+// handlers consistently map it to HTTP 403 with code "unauthorized_client".
+func formatDevinDirectContentPolicyError(body []byte) (string, bool) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return "", false
+	}
+	if ojson.Valid(trimmed) {
+		root := ojson.Parse(trimmed)
+		if root.IsObject() {
+			errObj := root
+			if nested := root.Get("error"); nested.IsObject() {
+				errObj = nested
+			}
+			errCode := strings.TrimSpace(errObj.Get("code").String())
+			errMsg := strings.TrimSpace(errObj.Get("message").String())
+			if strings.EqualFold(errCode, "permission_denied") &&
+				strings.Contains(strings.ToLower(errMsg), "blocked by our content policy") {
+				return fmt.Sprintf("devin upstream error (%s): %s", errCode, errMsg), true
+			}
+		}
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.Contains(lower, "permission_denied") || !strings.Contains(lower, "blocked by our content policy") {
+		return "", false
+	}
+	if clienterror.IsDevinContentPolicyText(trimmed) {
+		return trimmed, true
+	}
+	return fmt.Sprintf("devin upstream error (permission_denied): %s", trimmed), true
+}
+
 // newDevinStatusErrorForAuth builds the scheduling view of a direct HTTP
 // (non-trailer) upstream failure. Daily/weekly quota exhaustion becomes
 // credential-scoped and, when auth is known, retries at the observed reset.
 func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth *cliproxyauth.Auth) statusErr {
-	err := statusErr{code: code, msg: string(body)}
+	msg := string(body)
+	if code == http.StatusForbidden {
+		if formatted, ok := formatDevinDirectContentPolicyError(body); ok {
+			msg = formatted
+		}
+	}
+	err := statusErr{code: code, msg: msg}
 	if code == http.StatusTooManyRequests && headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
 			if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {
@@ -3141,16 +3338,8 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		return "", helps.DevinDefaultBaseURL, ""
 	}
 	baseURL = helps.DevinDefaultBaseURL
+	apiKey = cliproxyauth.DevinSessionToken(auth)
 	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["api_key"]); v != "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["session_token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
 		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
 			baseURL = v
 		}
@@ -3159,12 +3348,6 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		}
 	}
 	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["api_key"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
-		if v, ok := auth.Metadata["session_token"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
 		if v, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(v) != "" && baseURL == helps.DevinDefaultBaseURL {
 			baseURL = strings.TrimSpace(v)
 		}

@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -72,6 +73,8 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	RefusalCode       string
+	RefusalMessage    string
 	FallbackModel     string
 	Fallbacks         translatorcommon.ClaudeFallbackChain
 	// usage aggregation
@@ -429,6 +432,39 @@ func (e responsesRequestEcho) applyDoc(doc *ojson.Doc, prefix string) {
 	}
 }
 
+// resolveToolWinner resolves a Claude tool name to its winning Responses
+// tool descriptor, falling back to a unique namespace child match when the
+// upstream model emits an unqualified child name (e.g. "exec" for
+// "functions__exec").
+func (st *claudeToResponsesState) resolveToolWinner(name string) (responsesToolDescriptor, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return responsesToolDescriptor{}, false
+	}
+	identity := st.ToolNames.identity(name)
+	if d, ok := st.ToolWinners[identity]; ok {
+		return d, true
+	}
+	if d, ok := uniqueNamespaceChildWinner(st.ToolWinners, identity); ok {
+		return d, true
+	}
+	return responsesToolDescriptor{}, false
+}
+
+// resolvedToolIdentity returns the canonical Responses tool identity for name,
+// mapping a unique unqualified namespace child name to its winning qualified
+// declaration name so equivalent bare/qualified updates compare equal.
+func (st *claudeToResponsesState) resolvedToolIdentity(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	if d, ok := st.resolveToolWinner(trimmed); ok {
+		return d.name
+	}
+	return st.ToolNames.identity(trimmed)
+}
+
 // applyFunctionCallNamespaceFieldsDoc resolves a function call's (name,
 // namespace) from the winners and tool names built once for this stream,
 // matching splitResponsesQualifiedFunctionCallFromRequest without
@@ -439,7 +475,7 @@ func (st *claudeToResponsesState) applyFunctionCallNamespaceFieldsDoc(doc *ojson
 	if qualifiedName != "" {
 		identity := st.ToolNames.identity(qualifiedName)
 		name = identity
-		if descriptor, ok := st.ToolWinners[identity]; ok && !descriptor.direct {
+		if descriptor, ok := st.resolveToolWinner(qualifiedName); ok && !descriptor.direct {
 			name, namespace = descriptor.childName, descriptor.namespace
 		}
 	}
@@ -514,14 +550,15 @@ func (st *claudeToResponsesState) finalizeWebSearchWithStatus(item *claudeRespon
 // isApplyPatch consults the original request's winning declaration, not the
 // sanitized upstream name or a discarded declaration with the same name.
 func (st *claudeToResponsesState) isApplyPatch(name string) bool {
-	d, ok := st.ToolWinners[st.ToolNames.identity(name)]
+	d, ok := st.resolveToolWinner(name)
 	return ok && d.toolType == "custom" && applypatch.IsCustomTool(d.tool)
 }
 
 // isToolSearch reports whether a Claude tool name maps to the client
 // tool_search declaration.
 func (st *claudeToResponsesState) isToolSearch(name string) bool {
-	return st.ToolWinners[st.ToolNames.identity(name)].clientSearch
+	d, _ := st.resolveToolWinner(name)
+	return d.clientSearch
 }
 
 // validateApplyPatchSnapshots permits equivalent JSON spellings but never
@@ -588,7 +625,7 @@ func (st *claudeToResponsesState) emitFuncItem(idx int, force bool, nextSeq func
 		callID = fmt.Sprintf("call_%s_%d", st.ResponseID, idx)
 		st.FuncCallIDs[idx] = callID
 	}
-	d := st.ToolWinners[st.ToolNames.identity(name)]
+	d, _ := st.resolveToolWinner(name)
 	st.FuncCustom[idx] = d.toolType == "custom"
 	outputIndex := st.functionOutputIndex(idx)
 	if st.isToolSearch(name) {
@@ -872,14 +909,24 @@ func (st *claudeToResponsesState) finalizeAssistantMessageWithStatus(status stri
 	return out
 }
 
-func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToResponsesState {
+func newClaudeToResponsesState(requestJSON []byte, toolSearch, inlineAdditionalTools bool) *claudeToResponsesState {
 	root := util.ParseGJSONBytesNoCopy(bytes.Clone(requestJSON))
-	winners := responsesToolWinners(root, toolSearch)
+	var winners map[string]responsesToolDescriptor
+	var toolNames claudeToolNames
+	if inlineAdditionalTools {
+		descriptors := responsesToolDescriptors(root, toolSearch)
+		firstConversationIdx := responsesFirstConversationItemIndex(root)
+		winners = responsesActiveToolWinnersForRequest(root, descriptors, firstConversationIdx)
+		toolNames = buildClaudeToolNames(root, toolSearch)
+	} else {
+		winners = responsesToolWinners(root, toolSearch)
+		toolNames = buildClaudeToolNamesWithWinners(root, winners, toolSearch)
+	}
 	return &claudeToResponsesState{
 		ToolSearch:              toolSearch,
 		RequestEcho:             extractResponsesRequestEcho(root),
 		ToolWinners:             winners,
-		ToolNames:               buildClaudeToolNamesWithWinners(root, winners, toolSearch),
+		ToolNames:               toolNames,
 		ApplyPatchCalls:         make(map[string]*translatorcommon.ApplyPatchCallState),
 		FuncItemAdded:           make(map[int]bool),
 		FuncArgsSent:            make(map[int]int),
@@ -902,7 +949,7 @@ func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToRes
 // ConvertClaudeResponseToOpenAIResponses converts Claude SSE to OpenAI Responses SSE events.
 func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
-		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx))
+		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	}
 	st := (*param).(*claudeToResponsesState)
 	if st.ToolInputError() != nil || st.CompletedEmitted {
@@ -946,6 +993,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningIndex = -1
 			st.ReasoningItems = nil
 			st.StopReason = ""
+			st.RefusalCode, st.RefusalMessage = "", ""
 			st.FallbackModel = ""
 			st.Fallbacks.Reset()
 			st.ApplyPatchCalls = make(map[string]*translatorcommon.ApplyPatchCallState)
@@ -1099,7 +1147,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				st.FuncIdentityConflicts[idx] = true
 			}
 			if st.isApplyPatch(oldName) || st.isApplyPatch(name) {
-				if st.FuncIdentityConflicts[idx] || (name != "" && oldName != "" && st.ToolNames.identity(name) != st.ToolNames.identity(oldName)) {
+				if st.FuncIdentityConflicts[idx] || (name != "" && oldName != "" && st.resolvedToolIdentity(name) != st.resolvedToolIdentity(oldName)) {
 					return append(out, st.failToolInput(fmt.Errorf("conflicting apply_patch call identity"), nextSeq)...)
 				}
 			}
@@ -1272,6 +1320,12 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		st.Usage.Merge(usage)
 		if stopReason := root.Get("delta.stop_reason"); stopReason.Exists() {
 			st.StopReason = strings.Clone(stopReason.String())
+			st.RefusalCode, st.RefusalMessage = "", ""
+			if strings.EqualFold(strings.TrimSpace(st.StopReason), "refusal") {
+				details := root.Get("delta.stop_details")
+				st.RefusalCode = strings.Clone(strings.TrimSpace(details.Get("category").Str))
+				st.RefusalMessage = strings.Clone(strings.TrimSpace(details.Get("explanation").Str))
+			}
 		}
 		defaultFrom := st.RequestEcho.model
 		if defaultFrom == "" {
@@ -1320,6 +1374,10 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		_ = completedDoc.Set("response.status", responseStatus)
 		if len(incompleteDetails) > 0 {
 			_ = completedDoc.SetRawBytes("response.incomplete_details", incompleteDetails)
+		}
+		if st.RefusalCode != "" || st.RefusalMessage != "" {
+			_ = completedDoc.Set("response.error.code", cmp.Or(st.RefusalCode, "refusal"))
+			_ = completedDoc.Set("response.error.message", cmp.Or(st.RefusalMessage, "Claude refused the request."))
 		}
 		if claudeStopReasonPauseTurn(st.StopReason) {
 			_ = completedDoc.Set("response.end_turn", false)
@@ -1627,7 +1685,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 	}
 
 	reqBytes := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx))
+	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	if param != nil {
 		*param = st
 	}
@@ -1762,7 +1820,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 				itemType := "function_call"
 				if st.isToolSearch(cb.Get("name").String()) {
 					itemType = "tool_search_call"
-				} else if st.ToolWinners[st.ToolNames.identity(cb.Get("name").String())].toolType == "custom" {
+				} else if d, ok := st.resolveToolWinner(cb.Get("name").String()); ok && d.toolType == "custom" {
 					itemType = "custom_tool_call"
 				}
 				item := blockToItem[idx]
@@ -1774,7 +1832,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 					st.FuncIdentityConflicts[idx] = true
 				}
 				if st.isApplyPatch(item.name) || st.isApplyPatch(name) {
-					if st.FuncIdentityConflicts[idx] || (name != "" && item.name != "" && st.ToolNames.identity(name) != st.ToolNames.identity(item.name)) {
+					if st.FuncIdentityConflicts[idx] || (name != "" && item.name != "" && st.resolvedToolIdentity(name) != st.resolvedToolIdentity(item.name)) {
 						st.SetToolInputError(fmt.Errorf("conflicting apply_patch call identity"))
 						return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
 					}

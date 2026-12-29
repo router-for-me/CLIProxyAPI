@@ -82,7 +82,7 @@ func isEmptyClaudeThinkingPlaceholder(part ojson.Result) bool {
 }
 
 func claudeThinkingBlockText(part ojson.Result) string {
-	if text := part.Get("text"); text.Exists() && text.Type == ojson.String {
+	if text := part.Get("text"); text.Exists() && text.Type == ojson.String && strings.TrimSpace(text.String()) != "" {
 		return text.String()
 	}
 
@@ -94,7 +94,7 @@ func claudeThinkingBlockText(part ojson.Result) string {
 		return thinkingField.String()
 	}
 	if thinkingField.IsObject() {
-		if inner := thinkingField.Get("text"); inner.Exists() && inner.Type == ojson.String {
+		if inner := thinkingField.Get("text"); inner.Exists() && inner.Type == ojson.String && strings.TrimSpace(inner.String()) != "" {
 			return inner.String()
 		}
 		if inner := thinkingField.Get("thinking"); inner.Exists() && inner.Type == ojson.String {

@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	antigravityclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/claude"
 	translatorgeminigemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/gemini"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -1260,7 +1261,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	)
 	headers := http.Header{"X-Claude-Code-Session-Id": []string{"claude-attribution-session"}}
 
-	turn1Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=11111; cc_prompt_id=prompt-1;"},{"type":"text","text":"You are Claude Code."}],"thinking":{"type":"enabled"}}`)
+	turn1Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=11111; cc_prompt_id=prompt-1;"},{"type":"text","text":"You are Claude Code."}],"thinking":{"type":"enabled"}}`)
 	turn1Doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"first prompt"}]}]}`)
 	scope1, replayReq1, _, errPrepare1 := prepareGeminiTopLevelReasoningReplayPayloadDoc(
 		context.Background(),
@@ -1277,7 +1278,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	accumulator1.Commit(context.Background())
 
 	// Next prompt updates per-request cch and cc_prompt_id in the attribution system block.
-	turn2Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]},{"role":"assistant","content":[{"type":"text","text":"first reply"}]},{"role":"user","content":[{"type":"text","text":"second prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=22222; cc_prompt_id=prompt-2;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled"}}`)
+	turn2Original := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]},{"role":"assistant","content":[{"type":"text","text":"first reply"}]},{"role":"user","content":[{"type":"text","text":"second prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=22222; cc_prompt_id=prompt-2;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"enabled"}}`)
 	turn2Doc := ojson.NewDocString(`{"contents":[{"role":"user","parts":[{"text":"first prompt"}]},{"role":"model","parts":[{"text":"first reply"}]},{"role":"user","parts":[{"text":"second prompt"}]}]}`)
 	scope2, _, changed2, errPrepare2 := prepareGeminiTopLevelReasoningReplayPayloadDoc(
 		context.Background(),
@@ -1313,7 +1314,7 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 	}
 
 	// Auxiliary requests with different non-attribution system prompts must remain separated.
-	titleOriginal := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=cli; cch=33333; cc_prompt_id=prompt-3;"},{"type":"text","text":"Generate a concise title that summarizes this session."}]}`)
+	titleOriginal := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"first prompt"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cc_entrypoint=cli; cch=33333; cc_prompt_id=prompt-3;"},{"type":"text","text":"Generate a concise title that summarizes this session."}]}`)
 	titleScope := antigravityReasoningReplayScopeFromRequest(
 		context.Background(),
 		model,
@@ -1327,12 +1328,12 @@ func TestAntigravityReasoningReplayIgnoresClaudeCodeAttributionSystemBlock(t *te
 }
 
 func TestAntigravityClaudeReplaySystemLaneAttributionEdgeCases(t *testing.T) {
-	stringOnly := []byte(`{"system":"x-anthropic-billing-header: cc_version=2.1.321; cch=11111;"}`)
+	stringOnly := []byte(`{"system":"x-anthropic-billing-header: cc_version=2.1.351; cch=11111;"}`)
 	if lane := antigravityClaudeReplaySystemLane(stringOnly); lane != "" {
 		t.Fatalf("attribution-only string system lane = %q, want empty", lane)
 	}
 
-	arrayOnly := []byte(`{"system":[{"type":"text","text":"  x-anthropic-billing-header: cc_version=2.1.321; cch=11111;"}]}`)
+	arrayOnly := []byte(`{"system":[{"type":"text","text":"  x-anthropic-billing-header: cc_version=2.1.351; cch=11111;"}]}`)
 	if lane := antigravityClaudeReplaySystemLane(arrayOnly); lane != "" {
 		t.Fatalf("attribution-only array system lane = %q, want empty", lane)
 	}
@@ -1342,8 +1343,8 @@ func TestAntigravityClaudeReplaySystemLaneAttributionEdgeCases(t *testing.T) {
 		t.Fatal("non-attribution string system lane = empty, want non-empty hash")
 	}
 
-	withAttrA := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cch=aaaaa; cc_prompt_id=p1;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}]}`)
-	withAttrB := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321; cch=bbbbb; cc_prompt_id=p2;"},{"type":"text","text":"You are Claude Code."}]}`)
+	withAttrA := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cch=aaaaa; cc_prompt_id=p1;"},{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}]}`)
+	withAttrB := []byte(`{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351; cch=bbbbb; cc_prompt_id=p2;"},{"type":"text","text":"You are Claude Code."}]}`)
 	withoutAttr := []byte(`{"system":[{"type":"text","text":"You are Claude Code."}]}`)
 	laneA := antigravityClaudeReplaySystemLane(withAttrA)
 	laneB := antigravityClaudeReplaySystemLane(withAttrB)
@@ -1574,7 +1575,7 @@ func TestPrepareAntigravityGeminiReasoningReplayRepairsParallelCompactedUnknownR
 
 func TestAntigravityFunctionCallMatchesReplayItemOnlyIgnoresDeclaredDefaults(t *testing.T) {
 	item := ojson.Parse(`{"name":"Edit","args":{"path":"/tmp/a"}}`)
-	schemas := map[string]any{"Edit": map[string]any{"type": "object", "properties": map[string]any{"replace_all": map[string]any{"type": "boolean", "default": false}}}}
+	schemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"Edit","input_schema":{"type":"object","properties":{"replace_all":{"type":"boolean","default":false}}}}]}`))
 	declaredDefault := ojson.Parse(`{"name":"Edit","args":{"path":"/tmp/a","replace_all":false}}`)
 	if !antigravityFunctionCallMatchesReplayItem(declaredDefault, item, schemas) {
 		t.Fatal("declared schema default should be semantically equivalent")
@@ -1624,6 +1625,80 @@ func TestPrepareAntigravityGeminiReasoningReplayRestoresClaudeToolProvenanceWith
 	}
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(out); errPairing != nil {
 		t.Fatalf("restored history is invalid: %v", errPairing)
+	}
+}
+
+func TestAntigravityReplayRestoresClientNamedClaudeFallbackID(t *testing.T) {
+	const model = "gemini-3.6-flash-high"
+	const signature = "EsMTCsATARFNMg/XNVix5lDpkKaHR7Xg"
+	original := []byte(`{"tools":[{"name":"123name","input_schema":{"type":"object","properties":{"all":{"type":"boolean","default":false}}}}],"messages":[{"role":"user","content":"edit"}]}`)
+	upstream := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"_123name","args":{}}}]},"finishReason":"STOP"}]}}`)
+	claude := antigravityclaude.ConvertAntigravityResponseToClaudeNonStream(t.Context(), model, original, []byte(`{"model":"gemini-3.6-flash-high"}`), upstream, nil)
+	tool := ojson.GetBytes(claude, "content.0")
+	id := tool.Get("id").String()
+	if tool.Get("name").String() != "123name" || !strings.HasPrefix(id, "123name-") {
+		t.Fatalf("unexpected fallback tool: %s", claude)
+	}
+
+	next := ojson.NewDoc(original)
+	_ = next.Set("messages.1.role", "assistant")
+	_ = next.SetRaw("messages.1.content.0", tool.Raw)
+	_ = next.Set("messages.1.content.0.input.all", false)
+	_ = next.Set("messages.2.role", "user")
+	_ = next.Set("messages.2.content.0.type", "tool_result")
+	_ = next.Set("messages.2.content.0.tool_use_id", id)
+	_ = next.Set("messages.2.content.0.content", "ok")
+	request := next.Bytes()
+	payload, err := antigravityclaude.ConvertClaudeRequestToAntigravity(model, request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := ojson.GetBytes(upstream, "response.candidates.0.content.parts.0.functionCall")
+	item := buildAntigravityFunctionCallPartItem(1, 0, 0, fc, signature)
+	schemas := antigravityReplayToolSchemasFromRequests(request)
+	out, _ := applyAntigravityReasoningReplayItems(payload, [][]byte{item}, schemas)
+	part := ojson.GetBytes(out, "request.contents.1.parts.0")
+	if part.Get("functionCall.name").String() != "_123name" || part.Get("functionCall.id").String() != id ||
+		part.Get("functionCall.args.all").Exists() || part.Get("thoughtSignature").String() != signature ||
+		ojson.GetBytes(out, "request.contents.2.parts.0.functionResponse.id").String() != id {
+		t.Fatalf("failed to restore ID-less call with client-facing prefix: %s", out)
+	}
+
+	// The normalized Gemini name is not an alternative Claude ID prefix.
+	other := ojson.NewDoc(payload)
+	_ = other.Set("request.contents.1.parts.0.functionCall.id", "_123name-other")
+	_ = other.Set("request.contents.2.parts.0.functionResponse.id", "_123name-other")
+	otherPayload := other.Bytes()
+	if got, changed := applyAntigravityReasoningReplayItems(otherPayload, [][]byte{item}, schemas); changed || !bytes.Equal(got, otherPayload) {
+		t.Fatalf("unrelated ID accepted via the Gemini name: %s", got)
+	}
+}
+
+func TestGeminiReplayPreservesParallelClaudeCallsAcrossRetry(t *testing.T) {
+	payload := []byte(`{"request":{"contents":[
+		{"role":"user","parts":[{"text":"edit"}]},
+		{"role":"model","parts":[
+			{"functionCall":{"id":"call_current","name":"Edit","args":{"path":"a","replace_all":false}}},
+			{"functionCall":{"id":"call_second","name":"Edit","args":{"path":"b"}}},
+			{"functionCall":{"id":"call_third","name":"Edit","args":{"path":"c"}}}]},
+		{"role":"user","parts":[
+			{"functionResponse":{"id":"call_current","name":"Edit","response":{"result":"a"}}},
+			{"functionResponse":{"id":"call_second","name":"Edit","response":{"result":"b"}}},
+			{"functionResponse":{"id":"call_third","name":"Edit","response":{"result":"c"}}}]}
+	]}}`)
+	schemas := antigravityReplayToolSchemasFromRequests([]byte(`{"tools":[{"name":"Edit","input_schema":{"type":"object","properties":{"replace_all":{"type":"boolean","default":false}}}}]}`))
+	stale := []byte(`{"type":"function_call_part","contentIndex":1,"partIndex":0,"targetOccurrence":0,"name":"Edit","call_id":"call_previous","args":{"path":"a"},"thoughtSignature":"previous-attempt-signature"}`)
+	current := []byte(`{"type":"function_call_part","contentIndex":1,"partIndex":1,"name":"Edit","call_id":"call_second","args":{"path":"b"},"thoughtSignature":"current-attempt-signature"}`)
+	out, _ := applyAntigravityReasoningReplayItems(payload, [][]byte{stale, current}, schemas)
+	first := ojson.GetBytes(out, "request.contents.1.parts.0")
+	if first.Get("functionCall.id").String() != "call_current" || first.Get("functionCall.args.replace_all").Raw != "false" || first.Get("thoughtSignature").Exists() {
+		t.Fatalf("stale replay changed the current call: %s", first.Raw)
+	}
+	if got := ojson.GetBytes(out, "request.contents.2.parts.0.functionResponse.id").String(); got != "call_current" {
+		t.Fatalf("first response ID = %q", got)
+	}
+	if got := ojson.GetBytes(out, "request.contents.1.parts.1.thoughtSignature").String(); got != "current-attempt-signature" {
+		t.Fatalf("matching sibling signature = %q", got)
 	}
 }
 
@@ -3171,7 +3246,7 @@ func TestAntigravityReasoningReplay_PrunesEmptyExtraContentShell(t *testing.T) {
 	t.Run("sequential_restore_function_call_prunes_empty_extra_content", func(t *testing.T) {
 		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"lookup","args":{"q":"go"}},"extra_content":{"google":{"thought_signature":"sig-fc"}}},{"text":"dup","extra_content":{"google":{"thought_signature":"sig-fc"}}}]}]}}`)
 		item := ojson.Parse(`{"type":"function_call_part","call_id":"call-1","name":"lookup","args":{"q":"go"},"thoughtSignature":"sig-fc"}`)
-		out, changed := restoreAntigravityNativeFunctionCallReplay(payload, 0, 0, item, false, true)
+		out, changed := restoreAntigravityNativeFunctionCallReplay(payload, 0, 0, item, "", true)
 		if !changed {
 			t.Fatal("expected restoreAntigravityNativeFunctionCallReplay to report change")
 		}
@@ -3395,4 +3470,254 @@ func TestPrepareGeminiTopLevelReasoningReplayPayloadDoc_AcceptsGroupedSplitFunct
 			})
 		}
 	})
+}
+
+func TestCountTokensAllowsUnpairedSingleFunctionResponseTurn(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	const model = "gemini-4-neon"
+	topLevelPayload := []byte(`{
+		"contents": [
+			{
+				"role": "user",
+				"parts": [
+					{"functionResponse": {"name": "read_file", "id": "read_file__call_1", "response": {"result": "hello"}}},
+					{"inlineData": {"mimeType": "image/png", "data": "AA=="}}
+				]
+			}
+		]
+	}`)
+
+	t.Run("top_level_count_tokens_helper_passes_through", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: topLevelPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		changed, err := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil {
+			t.Fatalf("prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc returned error: %v", err)
+		}
+		if changed {
+			t.Fatalf("expected unchanged payload for unpaired countTokens fragment")
+		}
+		out := doc.Bytes()
+		if got := ojson.GetBytesNoCopy(out, "contents.0.role").String(); got != "user" {
+			t.Fatalf("contents[0].role = %q, want user", got)
+		}
+		if got := ojson.GetBytesNoCopy(out, "contents.0.parts.0.functionResponse.id").String(); got != "read_file__call_1" {
+			t.Fatalf("functionResponse.id = %q, want read_file__call_1", got)
+		}
+		if !ojson.GetBytesNoCopy(out, "contents.0.parts.1.inlineData").Exists() {
+			t.Fatalf("expected inlineData part to be preserved: %s", out)
+		}
+	})
+
+	t.Run("top_level_action_metadata_count_tokens_passes_through", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{
+			Model:    model,
+			Payload:  topLevelPayload,
+			Metadata: map[string]any{"action": "countTokens"},
+		}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, replayReq, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil || changed || len(replayReq) != 0 {
+			t.Fatalf("prepareGeminiTopLevelReasoningReplayPayloadDoc(countTokens) = len(replayReq):%d changed:%v err:%v", len(replayReq), changed, err)
+		}
+	})
+
+	t.Run("antigravity_count_tokens_helper_passes_through_without_mutating_role", func(t *testing.T) {
+		wrappedPayload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","id":"read_file__call_1","response":{"result":"hello"}}}]}]}}`)
+		doc := ojson.NewDoc(wrappedPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: wrappedPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		changed, err := prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err != nil {
+			t.Fatalf("prepareAntigravityGeminiCountTokensReasoningReplayPayloadDoc returned error: %v", err)
+		}
+		if changed {
+			t.Fatalf("expected unchanged payload for unpaired antigravity countTokens fragment")
+		}
+		if got := doc.Get("request.contents.0.role").String(); got != "user" {
+			t.Fatalf("request.contents[0].role = %q, want user", got)
+		}
+	})
+
+	t.Run("generate_content_still_rejects_unpaired_function_response", func(t *testing.T) {
+		doc := ojson.NewDoc(topLevelPayload)
+		req := cliproxyexecutor.Request{Model: model, Payload: topLevelPayload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, _, _, err := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if err == nil || !strings.Contains(err.Error(), "functionResponse without preceding functionCall") {
+			t.Fatalf("generateContent expected pairing rejection, got: %v", err)
+		}
+	})
+}
+
+func TestPrepareGeminiTopLevelReasoningReplay_SanitizeReplayPairingWithNullToolFields(t *testing.T) {
+	internalcache.ClearAntigravityReasoningReplayCache()
+	t.Cleanup(internalcache.ClearAntigravityReasoningReplayCache)
+
+	model := "gemini-3-flash"
+
+	t.Run("camel_case_sanitize_replay_pairing_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"functionResponse":null},{"text":"checking","functionCall":null},{"functionCall":{"id":"call-1","name":"get_weather","args":{}},"functionResponse":null}]},{"role":"user","parts":[{"functionCall":null,"functionResponse":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}`)
+		doc := ojson.NewDoc(payload)
+
+		internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+
+		req := cliproxyexecutor.Request{Model: model, Payload: doc.Bytes()}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}
+		_, _, _, errReplay := prepareGeminiTopLevelReasoningReplayPayloadDoc(context.Background(), model, req, opts, doc)
+		if errReplay != nil {
+			t.Fatalf("prepareGeminiTopLevelReasoningReplayPayloadDoc returned error: %v", errReplay)
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if ojson.GetBytes(out, "contents.1.parts.1.thoughtSignature").Exists() {
+			t.Fatalf("leading text part with null functionCall must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "contents.1.parts.2.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first functionCall thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+		if errSig := internalsignature.ValidateGeminiThoughtSignatures(out, internalsignature.GeminiThoughtSignatureValidationOptions{AllowBypassSentinel: true}); errSig != nil {
+			t.Fatalf("ValidateGeminiThoughtSignatures failed: %v; out=%s", errSig, out)
+		}
+	})
+
+	t.Run("snake_case_replay_repair_places_signature_only_on_real_first_call", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"check weather"}]},{"role":"model","parts":[{"text":"plan","thought":true,"functionCall":null,"function_call":null},{"function_call":{"id":"call-1","name":"get_weather","args":{}}}]},{"role":"user","parts":[{"function_response":{"id":"call-1","name":"get_weather","response":{"temp":20}}}]}]}}`)
+		doc := ojson.NewDoc(payload)
+
+		if !antigravityRepairUnsignedFirstFunctionCallsDoc(doc) {
+			t.Fatalf("expected antigravityRepairUnsignedFirstFunctionCallsDoc to repair unsigned snake_case function_call")
+		}
+
+		out := doc.Bytes()
+		if ojson.GetBytes(out, "request.contents.1.parts.0.thoughtSignature").Exists() {
+			t.Fatalf("leading thought part with null functionCall/function_call must not carry thoughtSignature; out=%s", out)
+		}
+		if got := ojson.GetBytes(out, "request.contents.1.parts.1.thoughtSignature").String(); got != internalsignature.GeminiSkipThoughtSignatureValidator {
+			t.Fatalf("real first snake_case function_call thoughtSignature = %q, want %q; out=%s", got, internalsignature.GeminiSkipThoughtSignatureValidator, out)
+		}
+		if errPair := internalsignature.ValidateGeminiFunctionCallPairing(out); errPair != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing failed: %v; out=%s", errPair, out)
+		}
+	})
+}
+
+func TestAntigravityFormatCarriesNativeThoughtSignaturesIncludesAntigravity(t *testing.T) {
+	if !antigravityFormatCarriesNativeThoughtSignatures(sdktranslator.FormatAntigravity) {
+		t.Fatal("antigravityFormatCarriesNativeThoughtSignatures(FormatAntigravity) = false, want true")
+	}
+	payload := []byte(`{"sessionId":"sess-ag-sym","request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+	req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: payload}
+	symOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatAntigravity,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, symOpts, payload); scope.valid() {
+		t.Fatalf("symmetric FormatAntigravity must skip replay scope, got %+v", scope)
+	}
+	asymOpts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatAntigravity,
+	}
+	if scope := antigravityReasoningReplayScopeFromRequest(context.Background(), "gemini-3-flash", req, asymOpts, payload); !scope.valid() {
+		t.Fatal("asymmetric FormatOpenAI -> FormatAntigravity must retain replay scope")
+	}
+}
+
+func TestAntigravityReplayContextEngineeringBypassNotTreatedAsNativeSignature(t *testing.T) {
+	for _, sig := range []string{
+		internalsignature.GeminiContextEngineeringBypass,
+		"google#" + internalsignature.GeminiContextEngineeringBypass,
+	} {
+		if antigravityHasNativeThoughtSignature(sig) {
+			t.Fatalf("antigravityHasNativeThoughtSignature(%q) = true, want false", sig)
+		}
+	}
+}
+
+func TestAntigravityApplyThoughtSignatureClearsExtraContentVariants(t *testing.T) {
+	const replaySig = "replayed-native-signature-8819-123456"
+	cases := []struct {
+		name       string
+		partJSON   string
+		wrapperKey string
+		keepPath   string
+	}{
+		{
+			name:       "snake_case_extra_content_pruned",
+			partJSON:   `{"text":"answer","extra_content":{"google":{"thought_signature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extra_content",
+		},
+		{
+			name:       "camel_case_extraContent_pruned",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"context_engineering_is_the_way_to_go"}}}`,
+			wrapperKey: "extraContent",
+		},
+		{
+			name:       "camel_case_extraContent_preserves_sibling",
+			partJSON:   `{"text":"answer","extraContent":{"google":{"thoughtSignature":"skip_thought_signature_validator","keep":"yes"}}}`,
+			wrapperKey: "extraContent",
+			keepPath:   "extraContent.google.keep",
+		},
+	}
+
+	item := []byte(`{"type":"thought_signature","thoughtSignature":"` + replaySig + `","contentIndex":0,"partIndex":0}`)
+	for _, tc := range cases {
+		t.Run("batch_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			batch := newAntigravityReplayBatch(newAntigravityReplayRequestIndex(payload))
+			if !batch.applyThoughtSignature(ojson.ParseBytes(item)) {
+				t.Fatal("batch.applyThoughtSignature() = false, want true")
+			}
+			out, ok := batch.build(payload)
+			if !ok {
+				t.Fatal("batch.build() = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+
+		t.Run("sequential_"+tc.name, func(t *testing.T) {
+			payload := []byte(`{"request":{"contents":[{"role":"model","parts":[` + tc.partJSON + `]}]}}`)
+			index := newAntigravityReplayRequestIndex(payload)
+			out, changed := insertAntigravityReasoningReplayItemsWithSchemas(index, payload, [][]byte{item}, nil)
+			if !changed {
+				t.Fatal("insertAntigravityReasoningReplayItemsWithSchemas() changed = false, want true")
+			}
+			p0 := ojson.GetBytesNoCopy(out, "request.contents.0.parts.0")
+			if p0.Get("thoughtSignature").String() != replaySig {
+				t.Fatalf("thoughtSignature = %q, want %q; part=%s", p0.Get("thoughtSignature").String(), replaySig, p0.Raw)
+			}
+			if p0.Get("extra_content.google.thought_signature").Exists() || p0.Get("extraContent.google.thoughtSignature").Exists() {
+				t.Fatalf("nested thought signature left behind: %s", p0.Raw)
+			}
+			if tc.keepPath == "" && p0.Get(tc.wrapperKey).Exists() {
+				t.Fatalf("empty %s wrapper left behind: %s", tc.wrapperKey, p0.Raw)
+			}
+			if tc.keepPath != "" && p0.Get(tc.keepPath).String() != "yes" {
+				t.Fatalf("sibling %s lost: %s", tc.keepPath, p0.Raw)
+			}
+		})
+	}
 }

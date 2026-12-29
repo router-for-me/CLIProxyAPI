@@ -163,7 +163,7 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	tests := []struct {
 		name         string
 		output       string
-		imageIndex   int
+		inlineIndex  int
 		expectedURL  string
 		expectedText string
 		detail       string
@@ -171,17 +171,18 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 		{
 			name:         "Codex input image",
 			output:       `[{"type":"input_text","text":"Captured screenshot."},{"detail":"original","image_url":"data:image/png;base64,AA==","type":"input_image"}]`,
-			imageIndex:   1,
+			inlineIndex:  1,
 			expectedURL:  "data:image/png;base64,AA==",
 			expectedText: "Captured screenshot.",
 			detail:       "high",
 		},
 		{
-			name:        "OpenAI image URL",
-			output:      `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"high"}}]`,
-			imageIndex:  0,
-			expectedURL: "https://example.com/generated.png",
-			detail:      "high",
+			name:         "OpenAI image URL",
+			output:       `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"high"}}]`,
+			inlineIndex:  0,
+			expectedURL:  "https://example.com/generated.png",
+			expectedText: responsesToolResultImagePlaceholder,
+			detail:       "high",
 		},
 	}
 
@@ -195,15 +196,25 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			}`, tt.output))
 
 			out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-			content := ojson.GetBytesNoCopy(out, "messages.1.content")
-			if !content.IsArray() {
-				t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+			toolContent := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if toolContent.Type != ojson.String {
+				t.Fatalf("expected tool content string, got %s; output=%s", toolContent.Raw, out)
 			}
-			parts := content.Array()
-			if len(parts) <= tt.imageIndex {
-				t.Fatalf("expected image part at index %d, got %s", tt.imageIndex, content.Raw)
+			if got := toolContent.String(); got != tt.expectedText {
+				t.Fatalf("tool content = %q, want %q; output=%s", got, tt.expectedText, out)
 			}
-			imagePart := parts[tt.imageIndex]
+			relayMsg := ojson.GetBytesNoCopy(out, "messages.2")
+			if relayMsg.Get("role").String() != "user" {
+				t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+			}
+			parts := relayMsg.Get("content").Array()
+			if len(parts) != 2 {
+				t.Fatalf("expected 2 relayed user parts, got %d; content=%s", len(parts), relayMsg.Get("content").Raw)
+			}
+			if got := parts[0].Get("text").String(); got != responsesToolResultImageRelayNotice {
+				t.Fatalf("relay notice = %q, want %q", got, responsesToolResultImageRelayNotice)
+			}
+			imagePart := parts[1]
 			if got := imagePart.Get("type").String(); got != "image_url" {
 				t.Fatalf("image type = %q, want image_url; part=%s", got, imagePart.Raw)
 			}
@@ -213,13 +224,19 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			if got := imagePart.Get("image_url.detail").String(); got != tt.detail {
 				t.Fatalf("image detail = %q, want %q; part=%s", got, tt.detail, imagePart.Raw)
 			}
-			if tt.expectedText != "" {
-				if got := parts[0].Get("type").String(); got != "text" {
-					t.Fatalf("text type = %q, want text; part=%s", got, parts[0].Raw)
-				}
-				if got := parts[0].Get("text").String(); got != tt.expectedText {
-					t.Fatalf("text = %q, want %q; part=%s", got, tt.expectedText, parts[0].Raw)
-				}
+
+			// Inline tool media mode (Copilot) keeps image_url on the tool message.
+			inlineOut, _ := convertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false, true)
+			inlineContent := ojson.GetBytesNoCopy(inlineOut, "messages.1.content")
+			if !inlineContent.IsArray() {
+				t.Fatalf("expected inline tool content array, got %s; output=%s", inlineContent.Raw, inlineOut)
+			}
+			inlineParts := inlineContent.Array()
+			if len(inlineParts) <= tt.inlineIndex {
+				t.Fatalf("expected inline image part at index %d, got %s", tt.inlineIndex, inlineContent.Raw)
+			}
+			if got := inlineParts[tt.inlineIndex].Get("image_url.url").String(); got != tt.expectedURL {
+				t.Fatalf("inline image URL = %q, want %q", got, tt.expectedURL)
 			}
 		})
 	}
@@ -234,18 +251,31 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("kimi-k3", raw, false)
-	content := ojson.GetBytesNoCopy(out, "messages.1.content")
-	if !content.IsArray() {
-		t.Fatalf("expected custom tool content array, got %s; output=%s", content.Raw, out)
+	toolContent := ojson.GetBytesNoCopy(out, "messages.1.content")
+	if toolContent.Type != ojson.String || toolContent.String() != responsesToolResultImagePlaceholder {
+		t.Fatalf("expected custom tool content placeholder string, got %s; output=%s", toolContent.Raw, out)
 	}
-	if got := content.Get("0.type").String(); got != "image_url" {
+	relayMsg := ojson.GetBytesNoCopy(out, "messages.2")
+	if relayMsg.Get("role").String() != "user" {
+		t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+	}
+	if got := relayMsg.Get("content.0.text").String(); got != responsesToolResultImageRelayNotice {
+		t.Fatalf("relay notice = %q, want %q; output=%s", got, responsesToolResultImageRelayNotice, out)
+	}
+	if got := relayMsg.Get("content.1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.url").String(); got != "data:image/png;base64,AA==" {
+	if got := relayMsg.Get("content.1.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q, want data URL; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.detail").String(); got != "high" {
+	if got := relayMsg.Get("content.1.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high; output=%s", got, out)
+	}
+
+	inlineOut, _ := convertOpenAIResponsesRequestToOpenAIChatCompletions("kimi-k3", raw, false, true)
+	inlineContent := ojson.GetBytesNoCopy(inlineOut, "messages.1.content")
+	if !inlineContent.IsArray() || inlineContent.Get("0.type").String() != "image_url" {
+		t.Fatalf("expected inline custom tool image array, got %s; output=%s", inlineContent.Raw, inlineOut)
 	}
 }
 
@@ -297,18 +327,31 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ConvertsStructured
 	}`)
 
 	out, _ := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-	content := ojson.GetBytesNoCopy(out, "messages.1.content")
-	if !content.IsArray() {
-		t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+	toolContent := ojson.GetBytesNoCopy(out, "messages.1.content")
+	if toolContent.Type != ojson.String || toolContent.String() != "Captured screenshot." {
+		t.Fatalf("expected text-only tool content string, got %s; output=%s", toolContent.Raw, out)
 	}
-	if got := content.Get("1.type").String(); got != "image_url" {
+	relayMsg := ojson.GetBytesNoCopy(out, "messages.2")
+	if relayMsg.Get("role").String() != "user" {
+		t.Fatalf("messages.2.role = %q, want user; output=%s", relayMsg.Get("role").String(), out)
+	}
+	if got := relayMsg.Get("content.0.text").String(); got != responsesToolResultImageRelayNotice {
+		t.Fatalf("relay notice = %q, want %q; output=%s", got, responsesToolResultImageRelayNotice, out)
+	}
+	if got := relayMsg.Get("content.1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
 	}
-	if got := content.Get("1.image_url.url").String(); got != "data:image/png;base64,AA==" {
+	if got := relayMsg.Get("content.1.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q, want data URL; output=%s", got, out)
 	}
-	if got := content.Get("1.image_url.detail").String(); got != "high" {
+	if got := relayMsg.Get("content.1.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high; output=%s", got, out)
+	}
+
+	inlineOut, _ := convertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false, true)
+	inlineContent := ojson.GetBytesNoCopy(inlineOut, "messages.1.content")
+	if !inlineContent.IsArray() || inlineContent.Get("1.type").String() != "image_url" || inlineContent.Get("1.image_url.detail").String() != "high" {
+		t.Fatalf("expected inline tool content array with image_url, got %s; output=%s", inlineContent.Raw, inlineOut)
 	}
 }
 
@@ -2705,17 +2748,20 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("expected follow-up user message, got %s; out=%s", userMsg.Raw, out)
 		}
 		content := userMsg.Get("content")
-		if !content.IsArray() || content.Get("#").Int() != 1 {
-			t.Fatalf("expected 1-part user content array, got %s; out=%s", content.Raw, out)
+		if !content.IsArray() || content.Get("#").Int() != 2 {
+			t.Fatalf("expected 2-part user content array (notice + file), got %s; out=%s", content.Raw, out)
 		}
-		if got := content.Get("0.type").String(); got != "file" {
-			t.Fatalf("part 0 type = %q, want file; out=%s", got, out)
+		if got := content.Get("0.text").String(); got != responsesToolResultDocumentRelayNotice {
+			t.Fatalf("part 0 text = %q, want %q; out=%s", got, responsesToolResultDocumentRelayNotice, out)
 		}
-		if got := content.Get("0.file.file_data").String(); got != "data:application/pdf;base64,JVBERi0xLjQK" {
-			t.Fatalf("part 0 file.file_data = %q; out=%s", got, out)
+		if got := content.Get("1.type").String(); got != "file" {
+			t.Fatalf("part 1 type = %q, want file; out=%s", got, out)
 		}
-		if got := content.Get("0.file.filename").String(); got != "report.pdf" {
-			t.Fatalf("part 0 file.filename = %q, want report.pdf; out=%s", got, out)
+		if got := content.Get("1.file.file_data").String(); got != "data:application/pdf;base64,JVBERi0xLjQK" {
+			t.Fatalf("part 1 file.file_data = %q; out=%s", got, out)
+		}
+		if got := content.Get("1.file.filename").String(); got != "report.pdf" {
+			t.Fatalf("part 1 file.filename = %q, want report.pdf; out=%s", got, out)
 		}
 	})
 
@@ -2743,7 +2789,12 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("messages.2.role = %q, want tool; out=%s", got, out)
 		}
 		userMsg := ojson.GetBytesNoCopy(out, "messages.3")
-		if userMsg.Get("role").String() != "user" || userMsg.Get("content.0.type").String() != "file" || userMsg.Get("content.0.file.file_id").String() != "file-123" {
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.#").Int() != 3 ||
+			userMsg.Get("content.0.text").String() != responsesToolResultDocumentRelayNotice ||
+			userMsg.Get("content.1.text").String() != "Tool call call_1:" ||
+			userMsg.Get("content.2.type").String() != "file" ||
+			userMsg.Get("content.2.file.file_id").String() != "file-123" {
 			t.Fatalf("unexpected relayed user file message: %s; out=%s", userMsg.Raw, out)
 		}
 	})
@@ -2763,19 +2814,25 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("unexpected error: %v", err)
 		}
 		pdfTool := ojson.GetBytesNoCopy(out, "messages.1")
-		if pdfTool.Get("role").String() != "tool" || pdfTool.Get("content").Type != ojson.String {
-			t.Fatalf("expected string content on pdf tool message, got %s; out=%s", pdfTool.Raw, out)
+		if pdfTool.Get("role").String() != "tool" || pdfTool.Get("content").String() != responsesToolResultDocumentPlaceholder {
+			t.Fatalf("expected document placeholder string on pdf tool message, got %s; out=%s", pdfTool.Raw, out)
 		}
 		pdfUser := ojson.GetBytesNoCopy(out, "messages.2")
-		if pdfUser.Get("role").String() != "user" || pdfUser.Get("content.0.type").String() != "file" || pdfUser.Get("content.0.file.file_id").String() != "file-123" {
+		if pdfUser.Get("role").String() != "user" ||
+			pdfUser.Get("content.0.text").String() != responsesToolResultDocumentRelayNotice ||
+			pdfUser.Get("content.1.type").String() != "file" ||
+			pdfUser.Get("content.1.file.file_id").String() != "file-123" {
 			t.Fatalf("unexpected pdf user content: %s; out=%s", pdfUser.Raw, out)
 		}
 		imgTool := ojson.GetBytesNoCopy(out, "messages.4")
-		if imgTool.Get("role").String() != "tool" || imgTool.Get("content").Type != ojson.String {
-			t.Fatalf("expected string content on image tool message, got %s; out=%s", imgTool.Raw, out)
+		if imgTool.Get("role").String() != "tool" || imgTool.Get("content").String() != responsesToolResultImagePlaceholder {
+			t.Fatalf("expected image placeholder string on image tool message, got %s; out=%s", imgTool.Raw, out)
 		}
 		imgUser := ojson.GetBytesNoCopy(out, "messages.5")
-		if imgUser.Get("role").String() != "user" || imgUser.Get("content.0.type").String() != "image_url" || imgUser.Get("content.0.image_url.url").String() != "data:image/png;base64,AA==" {
+		if imgUser.Get("role").String() != "user" ||
+			imgUser.Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+			imgUser.Get("content.1.type").String() != "image_url" ||
+			imgUser.Get("content.1.image_url.url").String() != "data:image/png;base64,AA==" {
 			t.Fatalf("unexpected image user content: %s; out=%s", imgUser.Raw, out)
 		}
 	})
@@ -2801,8 +2858,250 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			t.Fatalf("expected text-only tool message, got %s; out=%s", toolMsg.Raw, out)
 		}
 		userMsg := ojson.GetBytesNoCopy(out, "messages.2")
-		if userMsg.Get("role").String() != "user" || userMsg.Get("content.#").Int() != 2 || userMsg.Get("content.0.type").String() != "file" || userMsg.Get("content.1.type").String() != "image_url" {
-			t.Fatalf("expected relayed user message with file and image_url, got %s; out=%s", userMsg.Raw, out)
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.#").Int() != 3 ||
+			userMsg.Get("content.0.text").String() != responsesToolResultMediaRelayNotice ||
+			userMsg.Get("content.1.type").String() != "file" ||
+			userMsg.Get("content.2.type").String() != "image_url" {
+			t.Fatalf("expected relayed user message with notice, file, and image_url, got %s; out=%s", userMsg.Raw, out)
+		}
+	})
+
+	t.Run("merges relayed tool images into following text-only user message", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			userMsg string
+		}{
+			{
+				name:    "array text user message",
+				userMsg: `{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What color is the car?"}]}`,
+			},
+			{
+				name:    "string user message",
+				userMsg: `{"type": "message", "role": "user", "content": "What color is the car?"}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{
+					"model": "gpt-5",
+					"input": [
+						{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+						{"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]},
+						` + tc.userMsg + `
+					]
+				}`)
+				out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 3 {
+					t.Fatalf("messages count = %d, want 3 (assistant, tool, merged user); out=%s", got, out)
+				}
+				toolMsg := ojson.GetBytesNoCopy(out, "messages.1")
+				if toolMsg.Get("role").String() != "tool" || toolMsg.Get("content").String() != responsesToolResultImagePlaceholder {
+					t.Fatalf("toolMsg = %s, want image placeholder", toolMsg.Raw)
+				}
+				userMsg := ojson.GetBytesNoCopy(out, "messages.2")
+				if userMsg.Get("role").String() != "user" ||
+					userMsg.Get("content.#").Int() != 3 ||
+					userMsg.Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+					userMsg.Get("content.1.image_url.url").String() != "data:image/png;base64,AA==" ||
+					userMsg.Get("content.2.text").String() != "What color is the car?" {
+					t.Fatalf("merged userMsg = %s; out=%s", userMsg.Raw, out)
+				}
+			})
+		}
+	})
+
+	t.Run("does not merge relayed tool images into following user message containing user images", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]},
+				{"type": "message", "role": "user", "content": [
+					{"type": "input_text", "text": "Compare with mine"},
+					{"type": "input_image", "image_url": "data:image/png;base64,BB=="}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 4 {
+			t.Fatalf("messages count = %d, want 4 (assistant, tool, relay user, real user); out=%s", got, out)
+		}
+		relayMsg := ojson.GetBytesNoCopy(out, "messages.2")
+		if relayMsg.Get("role").String() != "user" ||
+			relayMsg.Get("content.#").Int() != 2 ||
+			relayMsg.Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+			relayMsg.Get("content.1.image_url.url").String() != "data:image/png;base64,AA==" {
+			t.Fatalf("relayMsg = %s; out=%s", relayMsg.Raw, out)
+		}
+		userMsg := ojson.GetBytesNoCopy(out, "messages.3")
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.#").Int() != 2 ||
+			userMsg.Get("content.0.text").String() != "Compare with mine" ||
+			userMsg.Get("content.1.image_url.url").String() != "data:image/png;base64,BB==" {
+			t.Fatalf("userMsg = %s; out=%s", userMsg.Raw, out)
+		}
+	})
+
+	t.Run("historical multi-turn and orphan tool outputs never emit image_url in tool role", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_1", "output": [
+					{"type": "input_text", "text": "   "},
+					{"type": "input_image", "image_url": "data:image/png;base64,AQ=="}
+				]},
+				{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checked first image."}]},
+				{"type": "function_call", "call_id": "call_2", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_2", "output": [{"type": "input_image", "image_url": "data:image/png;base64,Ag=="}]},
+				{"type": "function_call_output", "call_id": "orphan_3", "output": [{"type": "input_image", "image_url": "data:image/png;base64,Aw=="}]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		messages := ojson.GetBytesNoCopy(out, "messages").Array()
+		if len(messages) != 7 {
+			t.Fatalf("messages count = %d, want 7; out=%s", len(messages), out)
+		}
+		for i, msg := range messages {
+			if msg.Get("role").String() == "tool" {
+				if msg.Get("content").Type != ojson.String || strings.Contains(msg.Raw, "image_url") {
+					t.Fatalf("messages.%d (role=tool) must be text-only: %s", i, msg.Raw)
+				}
+			}
+		}
+		if messages[1].Get("content").String() != responsesToolResultImagePlaceholder {
+			t.Fatalf("whitespace-only text beside image should use placeholder, got %q", messages[1].Get("content").String())
+		}
+		if messages[2].Get("role").String() != "user" || messages[2].Get("content.1.image_url.url").String() != "data:image/png;base64,AQ==" {
+			t.Fatalf("messages.2 = %s, want relayed first image before assistant turn", messages[2].Raw)
+		}
+		if messages[3].Get("role").String() != "assistant" || messages[3].Get("tool_calls.0.id").String() != "call_2" {
+			t.Fatalf("messages.3 = %s, want assistant with call_2", messages[3].Raw)
+		}
+		if messages[5].Get("role").String() != "user" || messages[5].Get("content.1.image_url.url").String() != "data:image/png;base64,Ag==" {
+			t.Fatalf("messages.5 = %s, want relayed second image before orphan output", messages[5].Raw)
+		}
+		if messages[6].Get("role").String() != "user" || messages[6].Get("content.0.image_url.url").String() != "data:image/png;base64,Aw==" {
+			t.Fatalf("messages.6 = %s, want orphan image as user message", messages[6].Raw)
+		}
+	})
+
+	t.Run("does not merge relayed tool media into following user message containing user file", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_1", "name": "inspect", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_1", "output": [
+					{"type": "input_text", "text": "Attached PDF and image"},
+					{"type": "input_file", "file_id": "tool-pdf", "filename": "tool.pdf"},
+					{"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+				]},
+				{"type": "message", "role": "user", "content": [
+					{"type": "input_text", "text": "Compare with my PDF"},
+					{"type": "input_file", "file_id": "user-pdf", "filename": "user.pdf"}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 4 {
+			t.Fatalf("messages count = %d, want 4 (assistant, tool, relay user, real user); out=%s", got, out)
+		}
+		relayMsg := ojson.GetBytesNoCopy(out, "messages.2")
+		if relayMsg.Get("role").String() != "user" ||
+			relayMsg.Get("content.#").Int() != 3 ||
+			relayMsg.Get("content.0.text").String() != responsesToolResultMediaRelayNotice ||
+			relayMsg.Get("content.1.file.file_id").String() != "tool-pdf" ||
+			relayMsg.Get("content.2.image_url.url").String() != "data:image/png;base64,AA==" {
+			t.Fatalf("relayMsg = %s; out=%s", relayMsg.Raw, out)
+		}
+		userMsg := ojson.GetBytesNoCopy(out, "messages.3")
+		if userMsg.Get("role").String() != "user" ||
+			userMsg.Get("content.#").Int() != 2 ||
+			userMsg.Get("content.0.text").String() != "Compare with my PDF" ||
+			userMsg.Get("content.1.file.file_id").String() != "user-pdf" {
+			t.Fatalf("userMsg = %s; out=%s", userMsg.Raw, out)
+		}
+	})
+
+	t.Run("interleaved user reminder before tool output aligns tool before relay and merges cleanly", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_a", "name": "view_image", "arguments": "{}"},
+				{"type": "message", "role": "user", "content": "reminder"},
+				{"type": "function_call_output", "call_id": "call_a", "output": [
+					{"type": "input_text", "text": "captured"},
+					{"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+				]}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		messages := ojson.GetBytesNoCopy(out, "messages").Array()
+		if len(messages) != 3 {
+			t.Fatalf("messages count = %d, want 3 (assistant, tool, merged user); out=%s", len(messages), out)
+		}
+		if messages[1].Get("role").String() != "tool" || messages[1].Get("tool_call_id").String() != "call_a" || messages[1].Get("content").String() != "captured" {
+			t.Fatalf("messages.1 = %s, want tool call_a", messages[1].Raw)
+		}
+		if messages[2].Get("role").String() != "user" ||
+			messages[2].Get("content.#").Int() != 3 ||
+			messages[2].Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+			messages[2].Get("content.1.image_url.url").String() != "data:image/png;base64,AA==" ||
+			messages[2].Get("content.2.text").String() != "reminder" {
+			t.Fatalf("messages.2 = %s, want merged relay + reminder", messages[2].Raw)
+		}
+	})
+
+	t.Run("interleaved user reminder between parallel tool outputs preserves multi-call attribution after alignment", func(t *testing.T) {
+		raw := []byte(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call", "call_id": "call_a", "name": "view_image", "arguments": "{}"},
+				{"type": "function_call", "call_id": "call_b", "name": "ping", "arguments": "{}"},
+				{"type": "function_call_output", "call_id": "call_a", "output": [
+					{"type": "input_text", "text": "captured"},
+					{"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+				]},
+				{"type": "message", "role": "user", "content": "reminder"},
+				{"type": "function_call_output", "call_id": "call_b", "output": "ok"}
+			]
+		}`)
+		out, err := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		messages := ojson.GetBytesNoCopy(out, "messages").Array()
+		if len(messages) != 4 {
+			t.Fatalf("messages count = %d, want 4 (assistant, tool a, tool b, merged user); out=%s", len(messages), out)
+		}
+		if messages[1].Get("role").String() != "tool" || messages[1].Get("tool_call_id").String() != "call_a" {
+			t.Fatalf("messages.1 = %s, want tool call_a", messages[1].Raw)
+		}
+		if messages[2].Get("role").String() != "tool" || messages[2].Get("tool_call_id").String() != "call_b" {
+			t.Fatalf("messages.2 = %s, want tool call_b", messages[2].Raw)
+		}
+		if messages[3].Get("role").String() != "user" ||
+			messages[3].Get("content.#").Int() != 4 ||
+			messages[3].Get("content.0.text").String() != responsesToolResultImageRelayNotice ||
+			messages[3].Get("content.1.text").String() != "Tool call call_a:" ||
+			messages[3].Get("content.2.image_url.url").String() != "data:image/png;base64,AA==" ||
+			messages[3].Get("content.3.text").String() != "reminder" {
+			t.Fatalf("messages.3 = %s, want attributed relay + reminder", messages[3].Raw)
 		}
 	})
 
@@ -2848,4 +3147,195 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ToolOutputFilesAnd
 			})
 		}
 	})
+}
+
+func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_PreservesJSONStringToolOutputsAsText(t *testing.T) {
+	jsonOutputs := []struct {
+		name   string
+		output string
+	}{
+		{
+			name:   "directory listing array with file and dir",
+			output: `[{"type":"file","name":".gitignore","path":".gitignore","size":194},{"type":"dir","name":"src","path":"src"}]`,
+		},
+		{
+			name:   "audio object record",
+			output: `{"type":"audio","title":"Intro","duration":215}`,
+		},
+		{
+			name:   "video object record",
+			output: `{"type":"video","title":"Clip","duration":42}`,
+		},
+		{
+			name:   "file record with file_id",
+			output: `{"type":"file","file_id":"file-abc","filename":"notes.txt"}`,
+		},
+		{
+			name:   "single input_image object record",
+			output: `{"type":"input_image","image_url":"https://example.com/photo.png"}`,
+		},
+		{
+			name:   "array with file_id record",
+			output: `[{"type":"file","file_id":"file-abc","filename":"notes.txt"}]`,
+		},
+		{
+			name:   "mixed array with valid image and unknown type",
+			output: `[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"dir","name":"src"}]`,
+		},
+		{
+			name:   "mixed array with valid image and non-object element",
+			output: `[{"type":"input_image","image_url":"data:image/png;base64,AA=="},"extra"]`,
+		},
+		{
+			name:   "non-URL image string",
+			output: `[{"type":"input_image","image_url":"not an image URL"}]`,
+		},
+		{
+			name:   "opaque non-URL image filename",
+			output: `[{"type":"input_image","image_url":"avatar.png"}]`,
+		},
+		{
+			name:   "hostless https URL",
+			output: `[{"type":"input_image","image_url":"https://:443/image.png"}]`,
+		},
+		{
+			name:   "non-image data URL",
+			output: `[{"type":"image_url","image_url":{"url":"data:text/plain;base64,SGVsbG8="}}]`,
+		},
+		{
+			name:   "unsupported explicit input_image detail",
+			output: `[{"type":"input_image","image_url":"https://example.com/generated.png","detail":"medium"}]`,
+		},
+		{
+			name:   "unsupported explicit image_url detail",
+			output: `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"medium"}}]`,
+		},
+		{
+			name:   "leading non-JSON NBSP whitespace before image array",
+			output: "\u00a0" + `[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]`,
+		},
+	}
+
+	for _, tc := range jsonOutputs {
+		t.Run("function_call_output/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "function_call", "call_id": "call_1", "name": "inspect", "arguments": "{}"},
+					{"type": "function_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2 (no relayed user message); out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+
+		t.Run("custom_tool_call_output/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "custom_tool_call", "call_id": "call_1", "name": "inspect", "input": "{}"},
+					{"type": "custom_tool_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2 (no relayed user message); out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("custom tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+
+		t.Run("inline_tool_media/"+tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{
+				"model": "gpt-5",
+				"input": [
+					{"type": "function_call", "call_id": "call_1", "name": "inspect", "arguments": "{}"},
+					{"type": "function_call_output", "call_id": "call_1", "output": %q}
+				]
+			}`, tc.output))
+
+			out, errConvert := convertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false, true)
+			if errConvert != nil {
+				t.Fatalf("unexpected error: %v", errConvert)
+			}
+			if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+				t.Fatalf("messages count = %d, want 2; out=%s", got, out)
+			}
+			content := ojson.GetBytesNoCopy(out, "messages.1.content")
+			if content.Type != ojson.String || content.String() != tc.output {
+				t.Fatalf("inline tool content = %s (type=%v), want string %q; out=%s", content.Raw, content.Type, tc.output, out)
+			}
+		})
+	}
+
+	t.Run("standalone orphan string tool outputs stay plain text", func(t *testing.T) {
+		listing := `[{"type":"file","name":".gitignore","path":".gitignore","size":194},{"type":"dir","name":"src","path":"src"}]`
+		fileRec := `{"type":"file","file_id":"file-abc","filename":"notes.txt"}`
+		raw := []byte(fmt.Sprintf(`{
+			"model": "gpt-5",
+			"input": [
+				{"type": "function_call_output", "call_id": "orphan_1", "output": %q},
+				{"type": "custom_tool_call_output", "call_id": "orphan_2", "output": %q}
+			]
+		}`, listing, fileRec))
+
+		out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", raw, false)
+		if errConvert != nil {
+			t.Fatalf("unexpected error: %v", errConvert)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.#").Int(); got != 2 {
+			t.Fatalf("messages count = %d, want 2; out=%s", got, out)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.0.content"); got.Type != ojson.String || got.String() != listing {
+			t.Fatalf("messages.0.content = %s (type=%v), want string %q", got.Raw, got.Type, listing)
+		}
+		if got := ojson.GetBytesNoCopy(out, "messages.1.content"); got.Type != ojson.String || got.String() != fileRec {
+			t.Fatalf("messages.1.content = %s (type=%v), want string %q", got.Raw, got.Type, fileRec)
+		}
+	})
+}
+
+func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_CustomGrammarToolPreservesFormatInDescription(t *testing.T) {
+	req := []byte(`{
+		"model": "gpt-5",
+		"tools": [
+			{"type": "custom", "name": "codemode", "description": "Execute code.", "format": {"type": "grammar", "syntax": "lark", "definition": "start: CODE"}},
+			{"type": "custom", "name": "plain_custom", "description": "Plain custom tool."}
+		],
+		"input": "run it"
+	}`)
+	out, errConvert := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-5", req, false)
+	if errConvert != nil {
+		t.Fatalf("unexpected error: %v", errConvert)
+	}
+	codemode := ojson.GetBytesNoCopy(out, "tools.0.function")
+	desc := codemode.Get("description").String()
+	for _, want := range []string{"Execute code.", "JSON object", "Input grammar (lark):", "start: CODE"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("chat codemode description = %q, want substring %q", desc, want)
+		}
+	}
+	if codemode.Get("parameters.properties.input.type").String() != "string" {
+		t.Fatalf("chat codemode parameters = %s", codemode.Get("parameters").Raw)
+	}
+	plain := ojson.GetBytesNoCopy(out, "tools.1.function")
+	if got := plain.Get("description").String(); got != "Plain custom tool." {
+		t.Errorf("chat plain custom description = %q, want %q", got, "Plain custom tool.")
+	}
 }

@@ -2,6 +2,7 @@ package home
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -19,9 +20,11 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
@@ -48,6 +51,7 @@ const (
 	homeSubscriptionReceiveTimeout            = 3 * time.Second
 	credentialConcurrencyNodeHeartbeatTimeout = 20 * time.Second
 	redisChannelCluster                       = "cluster"
+	clientHeartbeatV1                         = "home-heartbeat/1"
 )
 
 const pluginSyncUnsupportedErrorType = "plugin_sync_unsupported"
@@ -89,14 +93,16 @@ func IsAmbiguousDispatchError(err error) bool {
 var errClusterDiscoveryTransport = errors.New("home cluster discovery transport failed")
 
 var (
-	ErrDisabled              = errors.New("home client disabled")
-	ErrNotConnected          = errors.New("home not connected")
-	ErrEmptyResponse         = errors.New("home returned empty response")
-	ErrAuthNotFound          = errors.New("home auth not found")
-	ErrConfigNotFound        = errors.New("home config not found")
-	ErrModelsNotFound        = errors.New("home models not found")
-	ErrPluginSyncUnsupported = errors.New("home plugin sync is unsupported")
-	ErrDispatchFenced        = errors.New("home auth dispatch is fenced")
+	ErrDisabled                                 = errors.New("home client disabled")
+	ErrNotConnected                             = errors.New("home not connected")
+	ErrEmptyResponse                            = errors.New("home returned empty response")
+	ErrAuthNotFound                             = errors.New("home auth not found")
+	ErrConfigNotFound                           = errors.New("home config not found")
+	ErrModelsNotFound                           = errors.New("home models not found")
+	ErrPluginSyncUnsupported                    = errors.New("home plugin sync is unsupported")
+	ErrDispatchFenced                           = errors.New("home auth dispatch is fenced")
+	ErrAntigravityAICodeScopeInsufficient       = errors.New("home: antigravity credential missing auth/aicode scope")
+	ErrAntigravityAICodePolicyDenied      error = aicodePolicyDeniedError{}
 	// ErrCompareAndSwapUnsupported reports that this Home predates the CAS command.
 	ErrCompareAndSwapUnsupported = kvstore.ErrCompareAndSwapUnsupported
 )
@@ -191,6 +197,8 @@ type Client struct {
 	releaseReady bool
 
 	schedulerProtocol atomic.Int64
+	clientHeartbeat   atomic.Bool
+	decisions         atomic.Bool
 	heartbeatOK       atomic.Bool
 	dispatchFenced    atomic.Bool
 	releaseFenced     atomic.Bool
@@ -845,9 +853,11 @@ func (c *Client) refreshClusterNodes(ctx context.Context) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clusterNodes = nodes
-	// Discovery alone does not establish recovery or reset reconnect failures.
-	// Keep planned handoffs pinned here; repeated failures may still trigger failover.
-	if c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
+	// The disconnected Home may now look least loaded. Keep the chosen target
+	// through the subscription and command probe. Repeated failures can still switch it.
+	state := recoveryState(c.recoveryState.Load())
+	if state == recoveryStateSwitching || state == recoveryStateSwitchingTakeover ||
+		c.balance.moving || c.balance.returning || c.heartbeatOK.Load() {
 		return false, nil
 	}
 	node, ok := c.chooseClusterNodeLocked(nodes, false, rand.Float64())
@@ -909,6 +919,7 @@ func (c *Client) switchToNodeLocked(node clusterNode) bool {
 		return false
 	}
 	c.releaseReady = false
+	c.decisions.Store(false)
 	c.homeCfg.Host = host
 	c.homeCfg.Port = node.Port
 	if !c.recoveryState.CompareAndSwap(uint32(recoveryStateStable), uint32(recoveryStateSwitching)) {
@@ -981,15 +992,6 @@ func (c *Client) markSubscriptionTimeout() {
 	}
 }
 
-func (c *Client) resetReconnectFailures() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.reconnectFailures = 0
-	c.mu.Unlock()
-}
-
 func (c *Client) GetConfig(ctx context.Context) ([]byte, error) {
 	if errRefresh := c.refreshBestClusterNode(ctx); errors.Is(errRefresh, errClusterDiscoveryTransport) {
 		return nil, errRefresh
@@ -1023,6 +1025,10 @@ func (c *Client) GetModels(ctx context.Context, headers http.Header, query url.V
 		Type:    "models",
 		Headers: headersToLowerMap(headers),
 		Query:   queryToLowerMap(query),
+	}
+	if query.Has("client_version") {
+		// Match the HTTP handler's first value when the parameter is repeated.
+		req.Query["client_version"] = query.Get("client_version")
 	}
 	keyBytes, err := json.Marshal(&req)
 	if err != nil {
@@ -1154,7 +1160,7 @@ func (c *Client) KVCompareAndSwap(ctx context.Context, key string, expected []by
 	if errCAS != nil {
 		if isHomeCommandUnsupported(errCAS) {
 			if c.casUnsupported.CompareAndSwap(false, true) {
-				log.Warnf("home kv: this Home does not implement the CAS command; Antigravity and Codex reasoning replay are disabled until Home is upgraded")
+				log.Warn("home kv: upgrade Home to enable CAS-backed state for reasoning replay and Copilot Fusion continuations")
 			}
 			return false, ErrCompareAndSwapUnsupported
 		}
@@ -1345,6 +1351,36 @@ func newAuthDispatchRequest(requestedModel string, sessionID string, parentSessi
 	}
 }
 
+const maxDispatchSessionAliases = 8
+
+func normalizeDispatchSessionAliases(aliases []string, sessionID string, parentSessionID string) []string {
+	if len(aliases) == 0 {
+		return nil
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	seen := make(map[string]struct{}, len(aliases))
+	out := make([]string, 0, min(len(aliases), maxDispatchSessionAliases))
+	for _, raw := range aliases {
+		alias := strings.TrimSpace(raw)
+		if alias == "" || alias == sessionID || alias == parentSessionID {
+			continue
+		}
+		if _, exists := seen[alias]; exists {
+			continue
+		}
+		seen[alias] = struct{}{}
+		out = append(out, alias)
+		if len(out) >= maxDispatchSessionAliases {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func newAuthDispatchRequestWithRetryRound(requestedModel string, sessionID string, parentSessionID string, headers http.Header, count int, credentialPolicy string, retryRound int, excludedAuthIDs *[]string, pinnedAuthID string) authDispatchRequest {
 	req := newAuthDispatchRequest(requestedModel, sessionID, parentSessionID, headers, count, credentialPolicy, excludedAuthIDs, pinnedAuthID)
 	if retryRound < 0 {
@@ -1420,6 +1456,9 @@ func (c *Client) rPopAuth(ctx context.Context, requestedModel string, sessionID 
 		req.SchedulerContext = &input
 	}
 	req.ExecutorPlugins, _ = ctx.Value(executorPluginsContextKey{}).(map[string][]string)
+	if aliases, ok := ctx.Value(sessionAliasesContextKey{}).([]string); ok && len(aliases) > 0 {
+		req.SessionAliases = normalizeDispatchSessionAliases(aliases, req.SessionID, req.ParentSessionID)
+	}
 	keyBytes, errMarshal := json.Marshal(&req)
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -1500,6 +1539,159 @@ func (c *Client) GetRefreshAuth(ctx context.Context, authIndex string, accessTok
 		return nil, ErrEmptyResponse
 	}
 	return raw, nil
+}
+
+type aicodePolicyDeniedError struct{}
+
+func (aicodePolicyDeniedError) Error() string {
+	return "home: antigravity aicode token denied by upstream policy"
+}
+func (aicodePolicyDeniedError) StatusCode() int       { return http.StatusForbidden }
+func (aicodePolicyDeniedError) IsRequestScoped() bool { return true }
+func (aicodePolicyDeniedError) IsRequestStop() bool   { return true }
+
+func isUnsupportedAICodeTokenError(errType, errMsg string) bool {
+	if strings.EqualFold(strings.TrimSpace(errType), "unsupported_type") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	return strings.Contains(lower, "unsupported type") || strings.Contains(lower, "unsupported_type")
+}
+
+func matchHomeAICodeVerifiedBinding(top ojson.Result, field, expected string) bool {
+	expected = strings.TrimSpace(expected)
+	if expected == "" {
+		return false
+	}
+	node := top.Get(field)
+	if !node.Exists() || node.Type != ojson.String {
+		return false
+	}
+	actual := strings.TrimSpace(node.String())
+	if actual == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
+}
+
+// GetAntigravityAICodeToken requests an on-demand downscoped auth/aicode access
+// token for authIndex over the authenticated Home RESP command channel.
+func (c *Client) GetAntigravityAICodeToken(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	return c.GetAntigravityAICodeTokenWithForceRefresh(ctx, authIndex, grantScope, observedAccessTokenSHA256, "")
+}
+
+// GetAntigravityAICodeTokenWithForceRefresh requests an on-demand downscoped
+// auth/aicode access token and optionally passes the SHA-256 fingerprint of a
+// rejected aicode token with force_refresh=true so updated Home servers evict
+// the matching cached token and re-mint (older servers ignore the extra fields).
+func (c *Client) GetAntigravityAICodeTokenWithForceRefresh(ctx context.Context, authIndex, grantScope, observedAccessTokenSHA256, rejectedAICodeTokenSHA256 string) (accessToken string, expiresIn int, err error) {
+	cmd, errClient := c.commandClient()
+	if errClient != nil {
+		return "", 0, errClient
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	if authIndex == "" {
+		return "", 0, fmt.Errorf("home: auth_index is empty")
+	}
+	grantScope = strings.TrimSpace(grantScope)
+	observedAccessTokenSHA256 = strings.TrimSpace(observedAccessTokenSHA256)
+	rejectedAICodeTokenSHA256 = strings.TrimSpace(rejectedAICodeTokenSHA256)
+	if grantScope == "" && observedAccessTokenSHA256 == "" {
+		return "", 0, ErrAuthNotFound
+	}
+	req := aicodeTokenRequest{
+		Type:                      "aicode-token",
+		AuthIndex:                 authIndex,
+		GrantScope:                grantScope,
+		ObservedAccessTokenSHA256: observedAccessTokenSHA256,
+		RejectedAICodeTokenSHA256: rejectedAICodeTokenSHA256,
+		ForceRefresh:              rejectedAICodeTokenSHA256 != "",
+	}
+	keyBytes, errMarshal := json.Marshal(&req)
+	if errMarshal != nil {
+		return "", 0, errMarshal
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	raw, errGet := boundedAICodeTokenGET(ctx, cmd.Options(), string(keyBytes))
+	if errors.Is(errGet, redis.Nil) {
+		return "", 0, ErrAuthNotFound
+	}
+	if errGet != nil {
+		if isUnsupportedAICodeTokenError("", errGet.Error()) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		return "", 0, errGet
+	}
+	if len(raw) == 0 {
+		return "", 0, ErrEmptyResponse
+	}
+	if len(raw) > maxHomeAICodeTokenResponseBytes {
+		return "", 0, errHomeAICodeTokenResponseLimit
+	}
+	if !ojson.ValidBytes(raw) {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	top := ojson.ParseBytes(raw)
+	if !top.IsObject() {
+		return "", 0, fmt.Errorf("home: invalid aicode-token JSON response")
+	}
+	if errNode := top.Get("error"); errNode.Exists() && errNode.Type != ojson.Null {
+		var errType, errMsg string
+		if errNode.IsObject() {
+			errType = strings.TrimSpace(errNode.Get("type").String())
+			if errType == "" {
+				errType = strings.TrimSpace(errNode.Get("code").String())
+			}
+			errMsg = strings.TrimSpace(errNode.Get("message").String())
+		} else {
+			errMsg = strings.TrimSpace(errNode.String())
+		}
+		switch strings.ToLower(errType) {
+		case "scope_insufficient", "unsupported_type":
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		case "invalid_aicode_token":
+			return "", 0, antigravity.ErrInvalidAICodeToken
+		case "aicode_policy_denied":
+			return "", 0, ErrAntigravityAICodePolicyDenied
+		case "auth_not_found", "auth_mismatch":
+			return "", 0, ErrAuthNotFound
+		}
+		if isUnsupportedAICodeTokenError(errType, errMsg) {
+			return "", 0, ErrAntigravityAICodeScopeInsufficient
+		}
+		if errType != "" && errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error (%s): %s", errType, errMsg)
+		}
+		if errType != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errType)
+		}
+		if errMsg != "" {
+			return "", 0, fmt.Errorf("home aicode-token error: %s", errMsg)
+		}
+		return "", 0, fmt.Errorf("home aicode-token error")
+	}
+
+	// Verify credential binding BEFORE validating scope/token fields so an
+	// unverified or mismatched response for another credential returns
+	// ErrAuthNotFound without poisoning the caller's 1h scope cooldown.
+	if grantScope != "" {
+		if !matchHomeAICodeVerifiedBinding(top, "verified_grant_scope", grantScope) {
+			return "", 0, ErrAuthNotFound
+		}
+	} else if !matchHomeAICodeVerifiedBinding(top, "verified_access_token_sha256", observedAccessTokenSHA256) {
+		return "", 0, ErrAuthNotFound
+	}
+	token, expires, errGrant := antigravity.ParseAICodeTokenGrant(raw)
+	if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
+		return "", 0, ErrAntigravityAICodeScopeInsufficient
+	}
+	if errGrant != nil {
+		return "", 0, fmt.Errorf("home: %w", errGrant)
+	}
+	return token, int(min(expires, antigravity.AICodeTokenMaxTTLSeconds)), nil
 }
 
 func (c *Client) LPushUsage(ctx context.Context, payload []byte) error {
@@ -1948,13 +2140,27 @@ func (c *Client) markMembershipTakeoverEligible() {
 
 func (c *Client) rebuildCommandPoolAndProbe(ctx context.Context) error {
 	c.promoteSubscription()
-	if errPing := c.Ping(ctx); errPing != nil {
-		return errPing
+	command, errClient := c.commandClient()
+	if errClient != nil {
+		return errClient
 	}
-	c.mu.Lock()
+	// Cancellation alone may not interrupt a Redis read. Only the unproven
+	// command pool belongs to this probe; leave it alone after promotion.
+	stop := context.AfterFunc(ctx, func() { _ = command.Close() })
+	defer stop()
+	return command.Ping(ctx).Err()
+}
+
+// Only a successful probe on the acknowledged subscription can clear
+// takeover and reconnect failures. The caller serializes this with fencing.
+func (c *Client) activateSubscriptionLocked(sub *redis.Client) error {
+	if sub == nil || c.sub != sub || c.dispatchFenced.Load() || c.releaseFenced.Load() {
+		return ErrDispatchFenced
+	}
 	c.releaseReady = true
 	c.recoveryState.Store(uint32(recoveryStateStable))
-	c.mu.Unlock()
+	c.reconnectFailures = 0
+	c.heartbeatOK.Store(true)
 	return nil
 }
 
@@ -2040,7 +2246,15 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		return c.endConfigSubscriberLifetime(errSubClient)
 	}
 	args, receiveTimeout := c.subscriptionParameters()
-	pubsub := sub.Subscribe(ctx, args...)
+	// Negotiate once for this socket. Later config pushes must not change its
+	// heartbeat mode, or the membership arguments used for takeover.
+	heartbeatPayload := ""
+	subscribeArgs := args
+	if c.clientHeartbeat.Load() {
+		heartbeatPayload = clientHeartbeatV1
+		subscribeArgs = append(subscribeArgs, heartbeatPayload)
+	}
+	pubsub := sub.Subscribe(ctx, subscribeArgs...)
 	if pubsub == nil {
 		if ctx.Err() == nil {
 			c.markReconnectFailure("subscribe")
@@ -2054,21 +2268,14 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(errACK, pubsub, "failed ACK")
 	}
-	heartbeatStarted := time.Now()
+	firstDeadline := time.Now().Add(receiveTimeout)
 	// A protocol-one ACK means Home already committed this membership. Preserve it if the command probe fails.
 	if len(args) > 1 {
 		c.markMembershipTakeoverEligible()
 	}
 
-	if errProbe := c.rebuildCommandPoolAndProbe(ctx); errProbe != nil {
-		if ctx.Err() == nil {
-			c.markReconnectFailure("command probe")
-		}
-		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
-	}
-	c.resetReconnectFailures()
-	c.heartbeatOK.Store(true)
-	// Reception must keep monitoring silence while the consumer performs migration RPCs.
+	// Membership is live at ACK. Keep renewing it while the independent
+	// command pool connects, without publishing the client as ready yet.
 	receiveCtx, cancelReceive := context.WithCancelCause(ctx)
 	events := make(chan any, 16)
 	receiveDone := make(chan struct{})
@@ -2078,7 +2285,13 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 	}
 	sampler := &clusterRTTSampler{history: c.latency, node: clusterNode{IP: c.homeCfg.Host, Port: c.homeCfg.Port}}
 	c.mu.Unlock()
+	// Serialize fencing and the last accepted deadline with probe completion.
+	// Never hold this lock across network I/O or consumer callbacks.
+	var livenessMu sync.Mutex
+	deadline := firstDeadline
 	failReceive := func(errReceive error) {
+		livenessMu.Lock()
+		defer livenessMu.Unlock()
 		if !errors.Is(context.Cause(receiveCtx), ErrRebalanceRequested) {
 			if ctx.Err() == nil {
 				if c.heartbeatOK.Load() {
@@ -2092,25 +2305,77 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		c.heartbeatOK.Store(false)
 		cancelReceive(errReceive)
 	}
-	stopReceive := context.AfterFunc(receiveCtx, func() { _ = pubsub.Close() })
-	latencyDone := make(chan struct{})
-	go func() {
-		defer close(latencyDone)
-		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
-			failReceive(errLatency)
+	stopReceive := context.AfterFunc(receiveCtx, func() {
+		// Close this lifetime's dedicated Redis pool before PubSub.Close:
+		// the pool can interrupt a blocked PING without taking the PubSub mutex.
+		c.mu.Lock()
+		owned := c.sub == sub
+		if owned {
+			c.sub = nil
 		}
-	}()
+		c.mu.Unlock()
+		if owned {
+			_ = sub.Close()
+		}
+		_ = pubsub.Close()
+	})
+	// PubSub.Ping holds the same mutex ReceiveTimeout needs before it can
+	// return. Fence independently even when a socket write owns that mutex.
+	watchdog := time.NewTimer(time.Until(firstDeadline))
+	defer watchdog.Stop()
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		select {
+		case <-receiveCtx.Done():
+		case <-watchdog.C:
+			if receiveCtx.Err() == nil {
+				failReceive(os.ErrDeadlineExceeded)
+			}
+		}
+	})
+	if heartbeatPayload != "" {
+		workers.Go(func() {
+			// A telemetry RPC or config callback can block for longer than a heartbeat.
+			interval := min(time.Second, max(time.Millisecond, receiveTimeout/3))
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for receiveCtx.Err() == nil {
+				if errPing := pubsub.Ping(receiveCtx, heartbeatPayload); errPing != nil {
+					failReceive(fmt.Errorf("Home subscription heartbeat PING: %w", errPing))
+					return
+				}
+				select {
+				case <-receiveCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
 	go func() {
 		defer close(receiveDone)
-		lastHeartbeat := heartbeatStarted
 		for {
-			_, timeout := c.subscriptionParameters()
-			event, errReceive := receiveSubscriptionEvent(receiveCtx, pubsub, sampler, lastHeartbeat.Add(timeout))
+			event, errReceive := receiveSubscriptionEvent(receiveCtx, pubsub, sampler, deadline)
 			if errReceive == nil {
 				// Only a persisted heartbeat PONG renews liveness. Config, cluster traffic,
 				// and RTT echoes cannot extend the deadline while the consumer is busy.
-				if pong, ok := event.(*redis.Pong); ok && pong != nil && pong.Payload == "" {
-					lastHeartbeat = time.Now()
+				if pong, ok := event.(*redis.Pong); ok {
+					if pong != nil && pong.Payload == heartbeatPayload {
+						livenessMu.Lock()
+						now := time.Now()
+						next := now.Add(receiveTimeout)
+						active := now.Before(deadline) && watchdog.Reset(time.Until(next))
+						if active {
+							deadline = next
+						}
+						livenessMu.Unlock()
+						if !active {
+							// A late PONG cannot revive an expired subscription.
+							failReceive(os.ErrDeadlineExceeded)
+							return
+						}
+					}
+					continue
 				}
 				select {
 				case events <- event:
@@ -2131,7 +2396,7 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		stopReceive()
 		_ = pubsub.Close()
 		<-receiveDone
-		<-latencyDone
+		workers.Wait()
 		sampler.expire(time.Now(), true)
 	}()
 	endReceiveFailure := func(err error) error {
@@ -2151,6 +2416,31 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 		}
 		return c.endConfigSubscriberLifetimeWithSubscription(err, pubsub, "subscription failure")
 	}
+	errProbe := c.rebuildCommandPoolAndProbe(receiveCtx)
+	c.mu.Lock()
+	livenessMu.Lock()
+	expired := !time.Now().Before(deadline)
+	if errProbe == nil && receiveCtx.Err() == nil && !expired {
+		errProbe = c.activateSubscriptionLocked(sub)
+	}
+	livenessMu.Unlock()
+	c.mu.Unlock()
+	if expired {
+		failReceive(os.ErrDeadlineExceeded)
+	}
+	if receiveCtx.Err() != nil {
+		return endReceiveFailure(context.Cause(receiveCtx))
+	}
+	if errProbe != nil {
+		cancelReceive(errProbe)
+		c.markReconnectFailure("command probe")
+		return c.endConfigSubscriberLifetimeWithSubscription(errProbe, pubsub, "fresh command probe failure")
+	}
+	workers.Go(func() {
+		if errLatency := c.runClusterLatency(receiveCtx, pubsub, sampler); errLatency != nil {
+			failReceive(errLatency)
+		}
+	})
 	if errFinish := c.finishClusterRebalance(receiveCtx); errFinish != nil || receiveCtx.Err() != nil {
 		return endReceiveFailure(errFinish)
 	}
@@ -2185,10 +2475,6 @@ func (c *Client) RunConfigSubscriberLifetime(ctx context.Context, onConfig func(
 					return endReceiveFailure(errApply)
 				}
 				log.Warn("failed to apply config update from home control center, ignoring")
-			}
-		case *redis.Pong:
-			if msg != nil && msg.Payload == "" {
-				c.resetReconnectFailures()
 			}
 		default:
 			log.Debugf("home subscription returned unsupported message type %T", event)

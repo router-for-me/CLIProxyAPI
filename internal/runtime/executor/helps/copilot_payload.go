@@ -23,9 +23,10 @@ func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to strin
 		return false
 	}
 	var models []string
-	matches := func(entries []config.PayloadModelRule, paths iter.Seq[string]) bool {
+	matches := func(entries []config.PayloadModelRule, paths iter.Seq[string], targetMatch func(path, field string) bool) bool {
 		for path := range paths {
-			if !slices.ContainsFunc(fields, func(field string) bool { return payloadRuleTargetsPath(strings.TrimSpace(path), field) }) {
+			trimmed := strings.TrimSpace(path)
+			if !slices.ContainsFunc(fields, func(field string) bool { return targetMatch(trimmed, field) }) {
 				continue
 			}
 			if models == nil {
@@ -44,22 +45,34 @@ func CopilotPayloadMayWrite(cfg *config.Config, model, requested, from, to strin
 	p := &cfg.Payload
 	for _, rules := range [][]config.PayloadRule{p.Default, p.DefaultRaw, p.Override, p.OverrideRaw} {
 		for _, rule := range rules {
-			if matches(rule.Models, maps.Keys(rule.Params)) {
+			if matches(rule.Models, maps.Keys(rule.Params), payloadRuleTargetsPath) {
 				return true
 			}
 		}
 	}
 	for _, rule := range p.Replace {
-		if matches(rule.Models, slices.Values(rule.Target.Paths)) {
+		if matches(rule.Models, slices.Values(rule.Target.Paths), payloadReplacePathMayTarget) {
 			return true
 		}
 	}
 	for _, rule := range p.Filter {
-		if matches(rule.Models, slices.Values(rule.Params)) {
+		if matches(rule.Models, slices.Values(rule.Params), payloadRuleTargetsPath) {
 			return true
 		}
 	}
 	return false
+}
+
+// ApplyCopilotPayloadConfigDoc applies user payload configuration on doc for a
+// Copilot request while resolving flattened Grok tool names during Codex tool
+// integer normalization when grok is non-nil.
+func ApplyCopilotPayloadConfigDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, grok *CopilotGrokResponses, sourceModelIDs ...string) bool {
+	var hooks payloadRuleHooks
+	if grok != nil {
+		hooks.resolveCodexToolName = grok.CanonicalToolName
+	}
+	_, mutated := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs, hooks)
+	return mutated
 }
 
 // Only move a leading prompt known to have been converted into developer input.

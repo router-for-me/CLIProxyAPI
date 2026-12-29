@@ -8,6 +8,7 @@ import (
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -18,6 +19,7 @@ const (
 )
 
 type claudeOAuthProfileFetcher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error)
+type claudeOAuthTokenRefresher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error)
 
 func (e *ClaudeExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
 	apiKey, _ := claudeCreds(auth)
@@ -126,6 +128,7 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", profile.Account.Email)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", profile.Organization.UUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", profile.Organization.Name)
+	sdkauth.SyncClaudePlanMetadata(auth, profile.Organization.OrganizationType, profile.Organization.RateLimitTier, true)
 	claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 	return auth, nil
 }
@@ -154,29 +157,5 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if auth == nil {
 		return nil, fmt.Errorf("claude executor: auth is nil")
 	}
-	refreshToken := claudeauth.ReadMetadataString(&auth.Metadata, "refresh_token")
-	if refreshToken == "" {
-		refreshToken = claudeauth.ReadMetadataString(&auth.Metadata, "refreshToken")
-	}
-	if refreshToken == "" {
-		return auth, nil
-	}
-	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
-	if err != nil {
-		return nil, err
-	}
-	claudeauth.EnsureMetadataMap(&auth.Metadata)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
-	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
-	// Profile fields are optional when token rotation succeeds but the follow-up
-	// profile lookup fails. Never erase the previously resolved credential identity.
-	claudeauth.StoreMetadataString(&auth.Metadata, "email", td.Email)
-	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", td.AccountUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
-	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
-	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
-	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
-	return auth, nil
+	return sdkauth.RefreshClaude(ctx, e.cfg, auth, nil, e.oauthTokenRefresher)
 }

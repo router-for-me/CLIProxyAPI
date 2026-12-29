@@ -30,6 +30,56 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_ScopesVertexBareTink(t *t
 	}
 }
 
+func TestSanitizeVertexGeminiInteractionsUnsupportedInputIDs_DropsWrappedAndKeepsBareTink(t *testing.T) {
+	const wrappedSig = "EjQKMgEMOdbHO0Gd+c9Mxk4ELwPGbpCEcp2mFfYYLix2UVtBH3fL8GECc4+JITVnHF4qZDsA"
+	bareSig := testVertexBareTinkInteractionsSignature()
+
+	body := []byte(`{"input":[` +
+		`{"type":"thought","signature":"` + bareSig + `"},` +
+		`{"type":"thought","signature":"` + wrappedSig + `"},` +
+		`{"type":"thought","thought_signature":"gemini#` + wrappedSig + `"},` +
+		`{"role":"model","content":[` +
+		`{"type":"thought","id":"th_bare","thoughtSignature":"` + bareSig + `"},` +
+		`{"type":"thought","thoughtSignature":"` + wrappedSig + `"},` +
+		`{"type":"text","id":"txt_1","text":"answer"}` +
+		`]}]}`)
+
+	googleVertex := SanitizeVertexGeminiInteractionsUnsupportedInputIDs(body)
+	items := ojson.GetBytes(googleVertex, "input").Array()
+	if len(items) != 2 {
+		t.Fatalf("Google Vertex Interactions input len = %d, want 2; body=%s", len(items), googleVertex)
+	}
+	if got := items[0].Get("signature").String(); got != bareSig {
+		t.Fatalf("top-level thought signature = %q, want bare-Tink %q; body=%s", got, bareSig, googleVertex)
+	}
+	nested := items[1].Get("content").Array()
+	if len(nested) != 2 {
+		t.Fatalf("nested content len = %d, want 2; body=%s", len(nested), googleVertex)
+	}
+	if got := nested[0].Get("signature").String(); got != bareSig {
+		t.Fatalf("nested thought signature = %q, want bare-Tink %q; body=%s", got, bareSig, googleVertex)
+	}
+	if nested[0].Get("id").Exists() || nested[0].Get("thoughtSignature").Exists() {
+		t.Fatalf("nested bare-Tink thought unsupported fields must be stripped; body=%s", googleVertex)
+	}
+	if nested[1].Get("text").String() != "answer" || nested[1].Get("id").Exists() {
+		t.Fatalf("nested text part = %s, want answer without id", nested[1].Raw)
+	}
+
+	// Relay mode (allowVertexBareTink=true, rejectProtobufField2=false) keeps both envelopes.
+	relay := SanitizeGeminiInteractionsUnsupportedInputIDs(body, true)
+	relayItems := ojson.GetBytes(relay, "input").Array()
+	if len(relayItems) != 4 {
+		t.Fatalf("relay Interactions input len = %d, want 4; body=%s", len(relayItems), relay)
+	}
+	if got := relayItems[1].Get("signature").String(); got != wrappedSig {
+		t.Fatalf("relay wrapped thought signature = %q, want %q", got, wrappedSig)
+	}
+	if got := relayItems[2].Get("signature").String(); got != wrappedSig {
+		t.Fatalf("relay prefixed wrapped thought signature = %q, want normalized %q", got, wrappedSig)
+	}
+}
+
 func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *testing.T) {
 	const validGeminiThoughtSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
 
@@ -95,7 +145,7 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 
 	t.Run("validates nested thought parts drops invalid ones and strips unsupported fields", func(t *testing.T) {
 		body := []byte(`{"input":[{"role":"model","content":[` +
-			`{"type":"thought","id":"th_1","text":"internal","content":[{"type":"text","text":"legacy"}],"thought_signature":"` + validGeminiThoughtSig + `","summary":[{"type":"text","text":"kept summary"}]},` +
+			`{"type":"thought","id":"th_1","text":"internal","signature_type":"gemini","content":[{"type":"text","text":"legacy"}],"thought_signature":"` + validGeminiThoughtSig + `","summary":[{"type":"text","text":"kept summary"}]},` +
 			`{"type":"thought","signature":"not-a-valid-gemini-signature"},` +
 			`{"type":"thought","signature":"skip_thought_signature_validator"},` +
 			`{"type":"text","id":"txt_2","text":"answer"}` +
@@ -115,7 +165,7 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 		if summary := parts[0].Get("summary.0.text").String(); summary != "kept summary" {
 			t.Fatalf("parts[0].summary.0.text = %q, want kept summary; body=%s", summary, got)
 		}
-		for _, field := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
+		for _, field := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
 			if parts[0].Get(field).Exists() {
 				t.Fatalf("nested thought unsupported field %q must be stripped; body=%s", field, got)
 			}
@@ -216,4 +266,27 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *tes
 			t.Fatalf("input.2.content.0.call_id must be stripped; body=%s", got)
 		}
 	})
+}
+
+func TestSanitizeGeminiInteractionsToolSchemasDoc_Issue9166(t *testing.T) {
+	validSchema := `{"type":"object","properties":{"item":{"$ref":"#/$defs/Item"}},"$defs":{"Item":{"type":"string"}}}`
+	raw := []byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"broken","parameters":{"type":"object","properties":{},"oneOf":[{"$ref":"#/$defs/__schema0"}],"$defs":{}}},{"type":"function","name":"valid","parameters":` + validSchema + `}]}`)
+
+	doc := ojson.NewDoc(raw)
+	if !SanitizeGeminiInteractionsToolSchemasDoc(doc) {
+		t.Fatalf("expected dangling schema to trigger sanitization")
+	}
+	out := doc.Bytes()
+	broken := ojson.GetBytesNoCopy(out, "tools.0.parameters")
+	if broken.Get("oneOf").Exists() || broken.Get("$defs").Exists() || broken.Get("type").String() != "object" {
+		t.Fatalf("broken tool schema not sanitized: %s", broken.Raw)
+	}
+	if got := ojson.GetBytesNoCopy(out, "tools.1.parameters").Raw; got != validSchema {
+		t.Fatalf("valid tool schema mutated:\ngot:  %s\nwant: %s", got, validSchema)
+	}
+
+	cleanDoc := ojson.NewDoc([]byte(`{"model":"gemini-3.8-flash","input":"hi","tools":[{"type":"function","name":"valid","parameters":` + validSchema + `}]}`))
+	if SanitizeGeminiInteractionsToolSchemasDoc(cleanDoc) {
+		t.Fatalf("expected valid schema to be a no-op")
+	}
 }

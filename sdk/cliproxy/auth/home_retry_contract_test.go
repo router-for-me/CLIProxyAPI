@@ -1648,3 +1648,67 @@ func TestHomeRetryRoundUsesAuthoritativeZeroAggregate(t *testing.T) {
 		})
 	}
 }
+
+func TestHomeRetryRoundExhaustedModelCooldownMarker(t *testing.T) {
+	tests := []struct {
+		name             string
+		failure          error
+		exhaustedPayload string
+		wantCooldown     bool
+	}{
+		{
+			name:             "429_followed_by_home_model_cooldown",
+			failure:          retryContractRateLimitError{retryAfter: 1500 * time.Millisecond},
+			exhaustedPayload: `{"error":{"type":"model_cooldown","message":"remaining Home credentials are cooling down","retryable":true,"retry_after_ms":5000}}`,
+			wantCooldown:     true,
+		},
+		{
+			name:             "429_followed_by_home_auth_unavailable",
+			failure:          retryContractRateLimitError{retryAfter: 1500 * time.Millisecond},
+			exhaustedPayload: `{"error":{"type":"auth_unavailable","message":"no credentials available"}}`,
+			wantCooldown:     false,
+		},
+		{
+			name:             "401_followed_by_home_model_cooldown",
+			failure:          &Error{HTTPStatus: http.StatusUnauthorized, Message: "invalid credential"},
+			exhaustedPayload: `{"error":{"type":"model_cooldown","message":"remaining Home credentials are cooling down","retryable":true,"retry_after_ms":5000}}`,
+			wantCooldown:     false,
+		},
+	}
+	for _, tc := range tests {
+		for _, stream := range []bool{false, true} {
+			mode := "nonstream"
+			if stream {
+				mode = "stream"
+			}
+			t.Run(tc.name+"_"+mode, func(t *testing.T) {
+				dispatcher := &retryContractHomeDispatcher{
+					authIDs:          []string{"home-retry-a"},
+					exhaustedPayload: []byte(tc.exhaustedPayload),
+				}
+				executor := &retryContractHomeExecutor{
+					failAll: true,
+					failure: tc.failure,
+				}
+				manager := NewManager(nil, nil, nil)
+				manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+				manager.SetRetryConfig(0, time.Second, 2)
+				manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+				manager.RegisterExecutor(executor)
+
+				retryLimit := -1
+				var errExecute error
+				if stream {
+					_, errExecute = manager.executeStreamMixedOnce(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, cliproxyexecutor.Options{Stream: true}, 2, &retryLimit, 0, 0)
+				} else {
+					_, errExecute = manager.executeHomeOnce(context.Background(), []string{"home-retry-contract"}, cliproxyexecutor.Request{Model: "gpt"}, cliproxyexecutor.Options{}, false, 2, &retryLimit)
+				}
+				var marker interface{ IsModelCooldown() bool }
+				gotCooldown := errors.As(errExecute, &marker) && marker != nil && marker.IsModelCooldown()
+				if gotCooldown != tc.wantCooldown {
+					t.Fatalf("IsModelCooldown() = %t, want %t (err=%T %v)", gotCooldown, tc.wantCooldown, errExecute, errExecute)
+				}
+			})
+		}
+	}
+}

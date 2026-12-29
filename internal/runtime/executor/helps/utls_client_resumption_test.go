@@ -57,6 +57,8 @@ func newResumptionTestCertificateAt(t *testing.T, now time.Time) gotls.Certifica
 // inference ClientHello can actually resume: the spec places pre_shared_key
 // after the padding extension, so a malformed ordering or padding interaction
 // would surface here as a handshake failure rather than a silent regression.
+// The server also offers X25519MLKEM768 (Go's default), so this covers the
+// hybrid key exchange end to end.
 func TestClaudeCodeTLSSessionResumptionCompletesHandshake(t *testing.T) {
 	certificate := newResumptionTestCertificate(t)
 	roots := x509.NewCertPool()
@@ -98,7 +100,7 @@ func TestClaudeCodeTLSSessionResumptionCompletesHandshake(t *testing.T) {
 	}()
 
 	sessionCache := tls.NewLRUClientSessionCache(claudeCodeSessionCacheCapacity)
-	dial := func(round int) (resumed bool, helloLength int) {
+	dial := func(round int) (resumed bool, helloRaw []byte) {
 		raw, errDial := net.Dial("tcp", listener.Addr().String())
 		if errDial != nil {
 			t.Fatalf("round %d dial: %v", round, errDial)
@@ -118,26 +120,41 @@ func TestClaudeCodeTLSSessionResumptionCompletesHandshake(t *testing.T) {
 		if errHandshake := conn.Handshake(); errHandshake != nil {
 			t.Fatalf("round %d handshake: %v", round, errHandshake)
 		}
-		helloLength = len(conn.HandshakeState.Hello.Raw)
+		helloRaw = append([]byte(nil), conn.HandshakeState.Hello.Raw...)
+		if serverHello := conn.HandshakeState.ServerHello; serverHello == nil || serverHello.ServerShare.Group != tls.X25519MLKEM768 {
+			t.Fatalf("round %d server did not select X25519MLKEM768", round)
+		}
 		if _, errRead := conn.Read(make([]byte, 8)); errRead != nil && !errors.Is(errRead, io.EOF) {
 			t.Fatalf("round %d read: %v", round, errRead)
 		}
 		_, _ = conn.Write([]byte("bye\n"))
-		return conn.ConnectionState().DidResume, helloLength
+		return conn.ConnectionState().DidResume, helloRaw
 	}
 
-	firstResumed, firstLength := dial(1)
+	firstResumed, firstHello := dial(1)
 	if firstResumed {
 		t.Fatal("first handshake reported resumption without a cached session")
 	}
-	secondResumed, secondLength := dial(2)
+	secondResumed, secondHello := dial(2)
 	if !secondResumed {
 		t.Fatal("second handshake did not resume, so the session cache is not effective")
 	}
 
-	// The padding extension absorbs the pre_shared_key bytes, so a resumed
-	// ClientHello keeps the same BoringSSL padding boundary as a fresh one.
-	if firstLength != secondLength {
-		t.Fatalf("resumed ClientHello length = %d, want %d to match the fresh handshake", secondLength, firstLength)
+	// BoringSSL pads only a ClientHello of 256 to 511 bytes. Both hellos are
+	// larger because of the X25519MLKEM768 key share, so neither is padded and
+	// only the resumed one ends with a pre_shared_key extension.
+	for round, hello := range [][]byte{firstHello, secondHello} {
+		record := append([]byte{22, 3, 1, byte(len(hello) >> 8), byte(len(hello))}, hello...)
+		extensions := parseClientHelloExtensionLengths(t, record)
+		for _, extension := range extensions {
+			if extension[0] == 21 {
+				t.Fatalf("round %d ClientHello carries a padding extension of %d bytes, want none", round+1, extension[1])
+			}
+		}
+		resumedHello := round == 1
+		endsWithPSK := extensions[len(extensions)-1][0] == 41
+		if endsWithPSK != resumedHello {
+			t.Fatalf("round %d ends with pre_shared_key = %t, want %t", round+1, endsWithPSK, resumedHello)
+		}
 	}
 }

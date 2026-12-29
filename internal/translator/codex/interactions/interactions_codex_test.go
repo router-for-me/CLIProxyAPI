@@ -121,6 +121,42 @@ func TestConvertInteractionsRequestToCodexGenerationConfigAliasPriority(t *testi
 	}
 }
 
+func TestConvertInteractionsRequestToCodexServiceTierNormalization(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		want       string
+		wantExists bool
+	}{
+		{name: "top level ultrafast preserved", input: `{"input":"hi","service_tier":"ultrafast"}`, want: "ultrafast", wantExists: true},
+		{name: "generation_config fast maps to priority", input: `{"input":"hi","generation_config":{"service_tier":"fast"}}`, want: "priority", wantExists: true},
+		{name: "generation_config ultrafast trimmed", input: `{"input":"hi","generation_config":{"service_tier":"  ULTRAFAST  "}}`, want: "ultrafast", wantExists: true},
+		{name: "generation_config invalid dropped", input: `{"input":"hi","generation_config":{"service_tier":"default"}}`},
+		{name: "generation_config non string dropped", input: `{"input":"hi","generation_config":{"service_tier":123}}`},
+		{name: "invalid snake falls through to camel", input: `{"input":"hi","generation_config":{"service_tier":"default","serviceTier":"ultrafast"}}`, want: "ultrafast", wantExists: true},
+		{name: "top level wins over generation_config", input: `{"input":"hi","service_tier":"ultrafast","generation_config":{"service_tier":"fast"}}`, want: "ultrafast", wantExists: true},
+		{name: "invalid generation_config does not block top level", input: `{"input":"hi","service_tier":"ultrafast","generation_config":{"service_tier":"bogus"}}`, want: "ultrafast", wantExists: true},
+		{name: "invalid top level falls through to generation_config", input: `{"input":"hi","service_tier":"bogus","generation_config":{"service_tier":"fast"}}`, want: "priority", wantExists: true},
+		{name: "camelCase generationConfig honored", input: `{"input":"hi","generationConfig":{"serviceTier":"ultrafast"}}`, want: "ultrafast", wantExists: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, errConvert := ConvertInteractionsRequestToCodex("codex-test", []byte(tt.input), false)
+			if errConvert != nil {
+				t.Fatalf("ConvertInteractionsRequestToCodex() error = %v", errConvert)
+			}
+			tier := ojson.GetBytesNoCopy(out, "service_tier")
+			if tier.Exists() != tt.wantExists {
+				t.Fatalf("service_tier exists = %v, want %v; output=%s", tier.Exists(), tt.wantExists, out)
+			}
+			if tt.wantExists && tier.String() != tt.want {
+				t.Fatalf("service_tier = %q, want %q; output=%s", tier.String(), tt.want, out)
+			}
+		})
+	}
+}
+
 func TestConvertInteractionsRequestToCodexWithToolMessagesDirect(t *testing.T) {
 	out, errConvert := ConvertInteractionsRequestToCodex("codex-test", []byte(`{"model":"codex-test","system_instruction":"be brief","input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]},{"type":"thought","content":[{"type":"text","text":"thinking"}]},{"type":"function_call","name":"lookup","call_id":"call_1","arguments":{"q":"x"}},{"type":"function_result","name":"lookup","call_id":"call_1","result":{"ok":true}}],"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}`), false)
 	if errConvert != nil {
@@ -722,6 +758,301 @@ func TestConvertCodexResponseToInteractions_RefusalStreamAndNonStream(t *testing
 		out := ConvertCodexResponseToInteractionsNonStream(ctx, "muse-ember-1.0", nil, nil, raw, nil)
 		if got := ojson.GetBytesNoCopy(out, "steps.0.content.0.text").String(); got != refusalText {
 			t.Fatalf("nonstream fallback text = %q, want %q; body=%s", got, refusalText, out)
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToCodex_ExcludesNamedBuiltins(t *testing.T) {
+	t.Run("named mcp_server and client tool_search are not converted to Codex functions", func(t *testing.T) {
+		payload := []byte(`{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"tool_search","execution":"client","name":"find_tools","description":"search tools","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(out, "tools").Exists() {
+			t.Fatalf("named built-in tools must not leak into Codex tools: %s", string(out))
+		}
+		if ojson.GetBytesNoCopy(out, "tool_choice").Exists() {
+			t.Fatalf("tool_choice must not default to auto when only unsupported built-in tools exist: %s", string(out))
+		}
+	})
+
+	t.Run("whitelist referencing only excluded built-ins fails closed to none", func(t *testing.T) {
+		payload := []byte(`{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"tool_search","execution":"client","name":"find_tools"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["my_mcp","find_tools"]}}}}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tools.#").Int(); got != 1 || ojson.GetBytesNoCopy(out, "tools.0.name").String() != "lookup" {
+			t.Fatalf("tools = %s, want only [lookup]", ojson.GetBytesNoCopy(out, "tools").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("tool_choice = %s, want none when whitelist only references excluded built-ins", got)
+		}
+	})
+
+	t.Run("bare any fails closed when all tools are filtered out", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			payload    string
+			wantChoice string
+			wantTools  int64
+		}{
+			{
+				name:       "only named mcp_server with any",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"weather_service","url":"https://example.com/mcp"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"none"`,
+				wantTools:  0,
+			},
+			{
+				name:       "only client tool_search with any",
+				payload:    `{"input":"hi","tools":[{"type":"tool_search","execution":"client","name":"find_tools"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"none"`,
+				wantTools:  0,
+			},
+			{
+				name:       "named mcp_server plus valid function with any stays required",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"weather_service","url":"https://example.com/mcp"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  1,
+			},
+			{
+				name:       "no tools with any keeps existing required behavior",
+				payload:    `{"input":"hi","generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  0,
+			},
+			{
+				name:       "unnamed server tool_search stays hosted",
+				payload:    `{"input":"hi","tools":[{"type":"tool_search","execution":"server"}],"generation_config":{"tool_choice":"any"}}`,
+				wantChoice: `"required"`,
+				wantTools:  1,
+			},
+			{
+				name:       "whitelist mixing excluded builtin and valid function keeps only valid function",
+				payload:    `{"input":"hi","tools":[{"type":"mcp_server","name":"my_mcp","url":"https://example.com/mcp"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["my_mcp","lookup"]}}}}`,
+				wantChoice: `{"type":"function","name":"lookup"}`,
+				wantTools:  1,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+				if err != nil {
+					t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "tools.#").Int(); got != tc.wantTools {
+					t.Fatalf("tools len = %d, want %d. Output: %s", got, tc.wantTools, string(out))
+				}
+				if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+					t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+				}
+			})
+		}
+	})
+}
+
+func TestConvertInteractionsRequestToCodex_OfficialToolChoice(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    string
+		wantChoice string
+	}{
+		{
+			name:       "any maps to required",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":"any"}}`,
+			wantChoice: `"required"`,
+		},
+		{
+			name:       "validated degrades to auto",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":"validated"}}`,
+			wantChoice: `"auto"`,
+		},
+		{
+			name:       "single any maps to Responses function choice",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["lookup"]}}}}`,
+			wantChoice: `{"type":"function","name":"lookup"}`,
+		},
+		{
+			name:       "single auto maps to allowed_tools auto",
+			payload:    `{"input":"hi","generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["lookup"]}}}}`,
+			wantChoice: `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"lookup"}]}`,
+		},
+		{
+			name:       "top-level multi any maps to allowed_tools required",
+			payload:    `{"input":"hi","tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}],"tool_choice":{"allowed_tools":{"mode":"any","tools":["a","b"]}}}`,
+			wantChoice: `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+			if err != nil {
+				t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+				t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+			}
+		})
+	}
+
+	t.Run("long mcp tool name is shortened consistently in tools and tool_choice", func(t *testing.T) {
+		longName := "mcp__very_long_server_namespace_prefix_exceeding_sixty_four_bytes__run_action"
+		wantName := shortenCodexToolNameIfNeeded(longName)
+		payload := []byte(`{"input":"hi","tools":[{"type":"function","name":"` + longName + `","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["` + longName + `"]}}}}`)
+		out, err := ConvertInteractionsRequestToCodex("codex-test", payload, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tool_choice.name").String(); got != wantName {
+			t.Fatalf("tool_choice.name = %q, want %q. Output: %s", got, wantName, string(out))
+		}
+	})
+
+	t.Run("native hosted tool types are preserved instead of wrapped as functions", func(t *testing.T) {
+		// Direct hosted-tool choice
+		payloadDirect := []byte(`{"input":"hi","tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"}}`)
+		outDirect, err := ConvertInteractionsRequestToCodex("codex-test", payloadDirect, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outDirect, "tool_choice").Raw; got != `{"type":"web_search"}` {
+			t.Fatalf("direct hosted tool_choice = %s, want web_search selector. Output: %s", got, string(outDirect))
+		}
+
+		// allowed_tools with hosted tool (required single -> direct hosted choice)
+		payloadAllowedSingle := []byte(`{"input":"hi","tools":[{"type":"web_search"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`)
+		outAllowedSingle, err := ConvertInteractionsRequestToCodex("codex-test", payloadAllowedSingle, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outAllowedSingle, "tool_choice").Raw; got != `{"type":"web_search"}` {
+			t.Fatalf("allowed single hosted tool_choice = %s, want web_search selector. Output: %s", got, string(outAllowedSingle))
+		}
+
+		// allowed_tools mixing hosted tool + declared function preserves BOTH tools and tool_choice
+		payloadMixed := []byte(`{"input":"hi","tools":[{"type":"web_search","search_context_size":"low"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["web_search","lookup"]}}}}`)
+		outMixed, err := ConvertInteractionsRequestToCodex("codex-test", payloadMixed, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		toolsArr := ojson.GetBytesNoCopy(outMixed, "tools").Array()
+		if len(toolsArr) != 2 || toolsArr[0].Get("type").String() != "web_search" || toolsArr[0].Get("search_context_size").String() != "low" || toolsArr[1].Get("type").String() != "function" || toolsArr[1].Get("name").String() != "lookup" {
+			t.Fatalf("mixed hosted+function tools = %s, want [web_search, lookup]", ojson.GetBytesNoCopy(outMixed, "tools").Raw)
+		}
+		wantMixed := `{"type":"allowed_tools","mode":"auto","tools":[{"type":"web_search"},{"type":"function","name":"lookup"}]}`
+		if got := ojson.GetBytesNoCopy(outMixed, "tool_choice").Raw; got != wantMixed {
+			t.Fatalf("mixed hosted+function tool_choice = %s, want %s. Output: %s", got, wantMixed, string(outMixed))
+		}
+
+		// Google-only Interactions built-in (google_search) mixed with function must not leak into Codex tools or tool_choice
+		payloadGoogleMixed := []byte(`{"input":"hi","tools":[{"type":"google_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)
+		outGoogleMixed, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleMixed, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		googleTools := ojson.GetBytesNoCopy(outGoogleMixed, "tools").Array()
+		if len(googleTools) != 1 || googleTools[0].Get("type").String() != "function" || googleTools[0].Get("name").String() != "lookup" {
+			t.Fatalf("google_search leaked into Codex tools = %s, want only [lookup]", ojson.GetBytesNoCopy(outGoogleMixed, "tools").Raw)
+		}
+
+		// Whitelist referencing only Google-only built-in fails closed to none in Codex
+		payloadGoogleOnlyChoice := []byte(`{"input":"hi","tools":[{"type":"google_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"auto","tools":["google_search"]}}}}`)
+		outGoogleOnlyChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleOnlyChoice, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("google_search-only whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyChoice))
+		}
+
+		// Pure Google-only built-in declaration without tool_choice must not fall back to raw tools
+		payloadGoogleOnlyNoChoice := []byte(`{"input":"Search today's news","tools":[{"type":"google_search"}]}`)
+		outGoogleOnlyNoChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyNoChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outGoogleOnlyNoChoice, "tools").Exists() {
+			t.Fatalf("pure google_search declaration must not leak into Codex tools: %s", string(outGoogleOnlyNoChoice))
+		}
+
+		// Pure Google-only built-in declaration with allowed_tools must omit tools and fail closed to none
+		payloadGoogleOnlyWithChoice := []byte(`{"input":"Search today's news","tools":[{"type":"google_search"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["google_search"]}}}}`)
+		outGoogleOnlyWithChoice, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleOnlyWithChoice, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outGoogleOnlyWithChoice, "tools").Exists() {
+			t.Fatalf("pure google_search declaration with whitelist must not leak into Codex tools: %s", string(outGoogleOnlyWithChoice))
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleOnlyWithChoice, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("pure google_search whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleOnlyWithChoice))
+		}
+
+		// Google FileSearch (file_search_store_names) must NOT be passed through to Codex, while OpenAI FileSearch (vector_store_ids) IS preserved.
+		payloadGoogleFS := []byte(`{"input":"find doc","tools":[{"type":"file_search","file_search_store_names":["fileSearchStores/s1"]},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["file_search"]}}}}`)
+		outGoogleFS, err := ConvertInteractionsRequestToCodex("codex-test", payloadGoogleFS, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		fsTools := ojson.GetBytesNoCopy(outGoogleFS, "tools").Array()
+		if len(fsTools) != 1 || fsTools[0].Get("name").String() != "lookup" {
+			t.Fatalf("Google file_search leaked into Codex tools = %s, want only [lookup]", ojson.GetBytesNoCopy(outGoogleFS, "tools").Raw)
+		}
+		if got := ojson.GetBytesNoCopy(outGoogleFS, "tool_choice").Raw; got != `"none"` {
+			t.Fatalf("Google file_search whitelist tool_choice = %s, want none. Output: %s", got, string(outGoogleFS))
+		}
+
+		payloadOpenAIFS := []byte(`{"input":"find doc","tools":[{"type":"file_search","vector_store_ids":["vs_123"]}],"tool_choice":{"type":"file_search"}}`)
+		outOpenAIFS, err := ConvertInteractionsRequestToCodex("codex-test", payloadOpenAIFS, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+		}
+		if ojson.GetBytesNoCopy(outOpenAIFS, "tools.0.type").String() != "file_search" || ojson.GetBytesNoCopy(outOpenAIFS, "tools.0.vector_store_ids.0").String() != "vs_123" {
+			t.Fatalf("OpenAI file_search was not preserved: %s", string(outOpenAIFS))
+		}
+		if got := ojson.GetBytesNoCopy(outOpenAIFS, "tool_choice").Raw; got != `{"type":"file_search"}` {
+			t.Fatalf("OpenAI file_search tool_choice = %s, want file_search selector", got)
+		}
+	})
+
+	t.Run("generation_config.tool_choice takes precedence over top-level fallback", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			payload    string
+			wantChoice string
+		}{
+			{
+				name:       "generation_config.tool_choice beats top-level tool_choice",
+				payload:    `{"input":"hi","generation_config":{"tool_choice":"none"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"none"`,
+			},
+			{
+				name:       "generation_config.toolChoice camelCase honored over top-level",
+				payload:    `{"input":"hi","generation_config":{"toolChoice":"none"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"none"`,
+			},
+			{
+				name:       "generationConfig.tool_choice honored over top-level",
+				payload:    `{"input":"hi","generationConfig":{"tool_choice":"validated"},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"auto"`,
+			},
+			{
+				name:       "top-level tool_choice remains fallback when generation_config omits it",
+				payload:    `{"input":"hi","generation_config":{"max_output_tokens":16},"tool_choice":"any","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+				wantChoice: `"required"`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := ConvertInteractionsRequestToCodex("codex-test", []byte(tc.payload), false)
+				if err != nil {
+					t.Fatalf("ConvertInteractionsRequestToCodex error: %v", err)
+				}
+				if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantChoice {
+					t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantChoice, string(out))
+				}
+			})
 		}
 	})
 }

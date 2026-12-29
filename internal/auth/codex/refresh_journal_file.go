@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,26 +30,31 @@ func (j *FileRefreshJournal) path(key string) (string, error) {
 
 func (j *FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
 	if errContext := ctx.Err(); errContext != nil {
-		return false, errContext
+		return false, &RefreshPreSendError{Stage: "claim", Cause: errContext}
 	}
 	path, errPath := j.path(key)
 	if errPath != nil {
-		return false, errPath
+		return false, &RefreshPreSendError{Stage: "claim", Cause: errPath}
 	}
 	if errMkdir := os.MkdirAll(filepath.Dir(path), 0o700); errMkdir != nil {
-		return false, errMkdir
+		return false, &RefreshPreSendError{Stage: "claim", Cause: errMkdir}
 	}
 	if errMkdir := os.Mkdir(path, 0o700); errMkdir != nil {
 		if errors.Is(errMkdir, os.ErrExist) {
 			return false, nil
 		}
-		return false, errMkdir
+		return false, classifyClaimMkdirError(errMkdir)
 	}
 	if errSync := syncRefreshClaimDirectories(path); errSync != nil {
 		if errRemove := os.Remove(path); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
 			log.Warnf("remove unsynced refresh claim: %v", errRemove)
+			return false, errors.Join(errSync, errRemove)
 		}
-		return false, errSync
+		if errParentSync := syncRefreshDirectory(filepath.Dir(path)); errParentSync != nil {
+			log.Warnf("sync parent after removing unsynced refresh claim: %v", errParentSync)
+			return false, errors.Join(errSync, errParentSync)
+		}
+		return false, &RefreshPreSendError{Stage: "claim", Cause: errSync}
 	}
 	return true, nil
 }
@@ -126,10 +132,27 @@ func (j *FileRefreshJournal) RefreshRelease(ctx context.Context, key string) err
 	return syncRefreshDirectory(filepath.Dir(path))
 }
 
+// refreshClaimDirectSyncs counts the claim, the journal directory, and the auth
+// directory, which must always be synced directly.
+const refreshClaimDirectSyncs = 3
+
 // Sync every directory entry that can have been created by MkdirAll before
 // permitting an exchange. Canonicalize symlinks so newly-created target
 // ancestors, rather than just the spelling of the configured path, are durable.
+// Above the auth directory, walking stops at filesystem mount boundaries and,
+// where supported by the platform, an ancestor on the same filesystem that
+// denies directory open permission is made durable via syncfs through the last
+// opened directory.
 func syncRefreshClaimDirectories(path string) error {
+	return syncRefreshClaimDirectoriesWith(path, syncRefreshDirectory, refreshDirectoryDevice, syncRefreshFilesystem)
+}
+
+func syncRefreshClaimDirectoriesWith(
+	path string,
+	syncDir func(string) error,
+	statDev func(string) (uint64, bool, error),
+	syncFS func(opened, denied string) error,
+) error {
 	canonical, errCanonical := filepath.EvalSymlinks(path)
 	if errCanonical != nil {
 		return errCanonical
@@ -138,9 +161,38 @@ func syncRefreshClaimDirectories(path string) error {
 	if errAbs != nil {
 		return errAbs
 	}
-	for {
-		if errSync := syncRefreshDirectory(dir); errSync != nil {
-			return errSync
+	opened := ""
+	var baseDev uint64
+	var hasBaseDev bool
+	for synced := 0; ; synced++ {
+		if synced >= refreshClaimDirectSyncs && hasBaseDev {
+			dirDev, hasDirDev, errDev := statDev(dir)
+			if errDev != nil {
+				return errDev
+			}
+			if hasDirDev && dirDev != baseDev {
+				return nil
+			}
+		}
+		if errSync := syncDir(dir); errSync == nil {
+			opened = dir
+			if synced == refreshClaimDirectSyncs-1 {
+				dev, ok, errDev := statDev(dir)
+				if errDev != nil {
+					return errDev
+				}
+				baseDev, hasBaseDev = dev, ok
+			}
+		} else {
+			var errPath *fs.PathError
+			if synced < refreshClaimDirectSyncs || opened == "" || !errors.As(errSync, &errPath) ||
+				errPath.Op != "open" || !errors.Is(errSync, fs.ErrPermission) {
+				return errSync
+			}
+			if errFilesystem := syncFS(opened, dir); errFilesystem != nil {
+				return errors.Join(errSync, errFilesystem)
+			}
+			return nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -148,6 +200,23 @@ func syncRefreshClaimDirectories(path string) error {
 		}
 		dir = parent
 	}
+}
+
+func classifyClaimMkdirError(err error) error {
+	if isDefiniteClaimMkdirPreSendError(err) {
+		return &RefreshPreSendError{Stage: "claim", Cause: err}
+	}
+	return err
+}
+
+func isDefiniteClaimMkdirPreSendError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) {
+		return true
+	}
+	return isPlatformDefiniteClaimMkdirPreSendError(err)
 }
 
 func syncRefreshDirectory(path string) error {

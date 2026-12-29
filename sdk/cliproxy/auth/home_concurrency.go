@@ -247,7 +247,8 @@ func decodeHomeDispatchError(raw []byte) error {
 		result.HTTPStatus = http.StatusNotFound
 	case "model_cooldown":
 		result.HTTPStatus = http.StatusTooManyRequests
-		cooldownErr := &homeDispatchRetryAfterError{cause: result}
+		result.Message = detail.BlockingReasons.Describe(result.Message)
+		cooldownErr := &homeDispatchRetryAfterError{cause: result, CredentialBlockingSummary: detail.BlockingReasons}
 		if detail.RetryAfterMS > 0 {
 			cooldownErr.retryAfter = time.Duration(detail.RetryAfterMS) * time.Millisecond
 		}
@@ -265,7 +266,12 @@ func decodeHomeDispatchError(raw []byte) error {
 		result.HTTPStatus = http.StatusPaymentRequired
 	case "user_period_limit_exceeded":
 		result.HTTPStatus = http.StatusTooManyRequests
-	case "auth_not_found", "auth_unavailable", "refresh_temporarily_unavailable", "home_unavailable",
+	case "auth_not_found", "auth_unavailable":
+		result.HTTPStatus = http.StatusServiceUnavailable
+		if summary := detail.BlockingReasons.BlockingSummary(); summary != "" {
+			return &authUnavailableError{base: result, blockingSummary: summary}
+		}
+	case "refresh_temporarily_unavailable", "home_unavailable",
 		"concurrency_protocol_required", "concurrency_tracker_unavailable", "concurrency_node_unavailable":
 		result.HTTPStatus = http.StatusServiceUnavailable
 	}
@@ -293,6 +299,13 @@ func SafeResponseHeaders(err error) http.Header {
 	// a per-attempt trusted annotation deeper in the chain must not replace it.
 	var exhausted *homeRetryRoundExhaustedError
 	if errors.As(err, &exhausted) && exhausted != nil {
+		if exhausted.IsModelCooldown() && !exhausted.cooldownDeadline.IsZero() {
+			remaining := time.Until(exhausted.cooldownDeadline)
+			if remaining <= 0 {
+				return nil
+			}
+			return safeRetryAfterHeader(remaining)
+		}
 		// A nil aggregate means immediate or no aggregate hint; the last
 		// attempt's positive hint must not replace that decision.
 		if retryAfter := exhausted.RetryAfter(); retryAfter != nil {
@@ -303,6 +316,10 @@ func SafeResponseHeaders(err error) http.Header {
 	var poolCooldown *poolCooldownTerminalError
 	if errors.As(err, &poolCooldown) && poolCooldown != nil {
 		return poolCooldown.SafeResponseHeaders()
+	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return poolRetry.SafeResponseHeaders()
 	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {
@@ -337,9 +354,9 @@ func SafeResponseHeaders(err error) http.Header {
 	return nil
 }
 
-func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
+func ceilRetryAfterSeconds(retryAfter time.Duration) int64 {
 	if retryAfter <= 0 {
-		return nil
+		return 0
 	}
 	seconds := int64(retryAfter / time.Second)
 	if retryAfter%time.Second != 0 {
@@ -347,6 +364,14 @@ func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
 	}
 	if seconds < 1 {
 		seconds = 1
+	}
+	return seconds
+}
+
+func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
+	seconds := ceilRetryAfterSeconds(retryAfter)
+	if seconds <= 0 {
+		return nil
 	}
 	return http.Header{"Retry-After": []string{strconv.FormatInt(seconds, 10)}}
 }

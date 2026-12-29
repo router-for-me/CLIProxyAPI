@@ -496,6 +496,84 @@ func TestManagerLogin_MultipleOrganizationsSharingEmailCoexist(t *testing.T) {
 	}
 }
 
+func TestManagerLogin_ClaudeReloginDoesNotRestoreStalePlanMetadata(t *testing.T) {
+	authDir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(authDir)
+
+	fileName := claudeauth.CredentialFileName("relogin@example.com", "org-1", "account-1")
+	firstRecord := &coreauth.Auth{
+		ID:       fileName,
+		FileName: fileName,
+		Provider: "claude",
+		Storage: &claudeauth.ClaudeTokenStorage{
+			Type:             "claude",
+			Email:            "relogin@example.com",
+			AccountUUID:      "account-1",
+			OrganizationUUID: "org-1",
+			OrganizationType: "claude_max",
+			RateLimitTier:    "default_claude_max_20x",
+			AccessToken:      "token-first",
+		},
+		Metadata: map[string]any{
+			"type":              "claude",
+			"email":             "relogin@example.com",
+			"account_uuid":      "account-1",
+			"organization_uuid": "org-1",
+			"organization_type": "claude_max",
+			"rate_limit_tier":   "default_claude_max_20x",
+			"prefix":            "team",
+		},
+	}
+	mgrFirst := NewManager(store, &dummyAuthenticator{provider: "claude", record: firstRecord})
+	savedPath, _, errFirst := mgrFirst.Login(context.Background(), "claude", &config.Config{AuthDir: authDir}, nil)
+	if errFirst != nil || savedPath == nil {
+		t.Fatalf("first Login error = %v, record = %#v", errFirst, savedPath)
+	}
+
+	secondRecord := &coreauth.Auth{
+		ID:       fileName,
+		FileName: fileName,
+		Provider: "claude",
+		Storage: &claudeauth.ClaudeTokenStorage{
+			Type:             "claude",
+			Email:            "relogin@example.com",
+			AccountUUID:      "account-1",
+			OrganizationUUID: "org-1",
+			AccessToken:      "token-second",
+		},
+		Metadata: map[string]any{
+			"type":              "claude",
+			"email":             "relogin@example.com",
+			"account_uuid":      "account-1",
+			"organization_uuid": "org-1",
+		},
+	}
+	mgrSecond := NewManager(store, &dummyAuthenticator{provider: "claude", record: secondRecord})
+	_, secondPath, errSecond := mgrSecond.Login(context.Background(), "claude", &config.Config{AuthDir: authDir}, nil)
+	if errSecond != nil {
+		t.Fatalf("second Login error = %v", errSecond)
+	}
+
+	raw, errRead := os.ReadFile(secondPath)
+	if errRead != nil {
+		t.Fatalf("ReadFile(%s) error = %v", secondPath, errRead)
+	}
+	var persisted map[string]any
+	if errUnmarshal := json.Unmarshal(raw, &persisted); errUnmarshal != nil {
+		t.Fatalf("Unmarshal persisted credential error = %v", errUnmarshal)
+	}
+	if persisted["prefix"] != "team" {
+		t.Fatalf("expected operator prefix preserved, got %#v", persisted["prefix"])
+	}
+	if _, exists := persisted["organization_type"]; exists {
+		t.Fatalf("second login resurrected stale organization_type: %#v", persisted["organization_type"])
+	}
+	if _, exists := persisted["rate_limit_tier"]; exists {
+		t.Fatalf("second login resurrected stale rate_limit_tier: %#v", persisted["rate_limit_tier"])
+	}
+}
+
 func TestManagerLogin_MigratesMatchingLegacyXAICredential(t *testing.T) {
 	authDir := t.TempDir()
 	legacyFileName := "xai-a-b@example.com.json"

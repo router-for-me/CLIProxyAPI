@@ -5,8 +5,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
 
@@ -47,9 +49,9 @@ func IsAntigravityCreditsHintFresh(hint AntigravityCreditsHint, now time.Time) b
 	return hint.Known && !hint.UpdatedAt.IsZero() && now.Sub(hint.UpdatedAt) < AntigravityCreditsHintRefreshInterval
 }
 
-type antigravityCreditsHintCacheScope struct {
-	authID string
-	scope  string
+type antigravityLocalCreditsHint struct {
+	scope string
+	hint  AntigravityCreditsHint
 }
 
 type antigravityCreditsHintScopeState struct {
@@ -61,8 +63,9 @@ type antigravityCreditsHintScopeState struct {
 }
 
 var (
-	antigravityCreditsHintByAuth       sync.Map
-	antigravityCreditsHintCurrentScope sync.Map
+	antigravityCreditsHintByAuth       = cache.NewBoundedLRU[string, *atomic.Pointer[antigravityLocalCreditsHint]](4096, nil)
+	antigravityCreditsHintCurrentScope = cache.NewBoundedLRU[string, *antigravityCreditsHintScopeState](4096, nil)
+	antigravityCreditsNow              = time.Now
 )
 
 // SetAntigravityCreditsHint updates the latest known AI credits state for an auth registration.
@@ -114,7 +117,7 @@ func ClearAntigravityCreditsUnavailableHintForAuthChecked(auth *Auth, clearFresh
 	if err != nil || !ok || !hint.Known || hint.Available {
 		return false
 	}
-	if clearFresh || !IsAntigravityCreditsHintFresh(hint, time.Now()) {
+	if clearFresh || !IsAntigravityCreditsHintFresh(hint, antigravityCreditsNow()) {
 		return setAntigravityCreditsHint(auth.ID, AntigravityCreditsHint{}, scope)
 	}
 	return false
@@ -126,12 +129,15 @@ func setAntigravityCreditsHint(authID string, hint AntigravityCreditsHint, scope
 		return false
 	}
 	if hint.UpdatedAt.IsZero() {
-		hint.UpdatedAt = time.Now()
+		hint.UpdatedAt = antigravityCreditsNow()
 	}
 	if _, homeMode, _ := homekv.CurrentKVClient(); homeMode {
 		return homekv.KVSetJSONBestEffort(context.Background(), antigravityCreditsHintKey(authID, scope), hint, 30*time.Minute)
 	}
-	antigravityCreditsHintByAuth.Store(newAntigravityCreditsHintCacheScope(authID, scope), hint)
+	entry := antigravityCreditsHintByAuth.GetOrAdd(authID, func() *atomic.Pointer[antigravityLocalCreditsHint] {
+		return &atomic.Pointer[antigravityLocalCreditsHint]{}
+	})
+	entry.Store(&antigravityLocalCreditsHint{scope: scope, hint: hint})
 	return true
 }
 
@@ -173,22 +179,20 @@ func getAntigravityCreditsHintRequired(ctx context.Context, authID, scope string
 	if authID == "" {
 		return AntigravityCreditsHint{}, false, nil
 	}
-	key := newAntigravityCreditsHintCacheScope(authID, scope)
 	var homeHint AntigravityCreditsHint
 	homeMode, found, errGet := homekv.KVGetJSONRequired(ctx, antigravityCreditsHintKey(authID, scope), &homeHint)
 	if homeMode {
 		return homeHint, found, errGet
 	}
-	value, ok := antigravityCreditsHintByAuth.Load(key)
+	value, ok := antigravityCreditsHintByAuth.Get(authID)
 	if !ok {
 		return AntigravityCreditsHint{}, false, nil
 	}
-	hint, ok := value.(AntigravityCreditsHint)
-	if !ok {
-		antigravityCreditsHintByAuth.Delete(key)
+	hint := value.Load()
+	if hint == nil || hint.scope != scope {
 		return AntigravityCreditsHint{}, false, nil
 	}
-	return hint, true, nil
+	return hint.hint, true, nil
 }
 
 // HasKnownAntigravityCreditsHint reports whether credits state has been discovered for an auth registration.
@@ -220,6 +224,9 @@ func AntigravityCreditsScope(auth *Auth) string {
 		return antigravityCreditsRegistrationScope(auth.RegistrationEpoch)
 	}
 	if _, homeMode, _ := homekv.CurrentKVClient(); !homeMode {
+		if identity := AntigravityAuthGrantFingerprint(auth); identity != "" {
+			return "credential:" + identity
+		}
 		return ""
 	}
 	email := authMetadataString(auth, "email")
@@ -245,13 +252,12 @@ func lockAntigravityCreditsHintIDScope(authID, scope string, registrationEpoch u
 	if authID == "" {
 		return noop, false
 	}
-	value, _ := antigravityCreditsHintCurrentScope.LoadOrStore(authID, &antigravityCreditsHintScopeState{})
-	state, okState := value.(*antigravityCreditsHintScopeState)
-	if !okState || state == nil {
-		antigravityCreditsHintCurrentScope.Delete(authID)
-		return lockAntigravityCreditsHintIDScope(authID, scope, registrationEpoch, createdAt, updatedAt)
-	}
+	state := antigravityCreditsHintCurrentScope.GetOrAdd(authID, func() *antigravityCreditsHintScopeState { return &antigravityCreditsHintScopeState{} })
 	state.mu.Lock()
+	if current, exists := antigravityCreditsHintCurrentScope.Peek(authID); !exists || current != state {
+		state.mu.Unlock()
+		return noop, false
+	}
 	if state.scope != "" && state.scope != scope {
 		if state.registrationEpoch > registrationEpoch || (state.registrationEpoch == registrationEpoch && state.createdAt.After(createdAt)) || (state.registrationEpoch == registrationEpoch && state.createdAt.Equal(createdAt) && state.updatedAt.After(updatedAt)) {
 			state.mu.Unlock()
@@ -259,29 +265,32 @@ func lockAntigravityCreditsHintIDScope(authID, scope string, registrationEpoch u
 		}
 	}
 	if state.scope != scope {
+		antigravityCreditsHintByAuth.Delete(authID)
 		state.registrationEpoch = registrationEpoch
 		state.createdAt = createdAt
 		state.updatedAt = updatedAt
 		state.scope = scope
-		antigravityCreditsHintByAuth.Range(func(key, _ any) bool {
-			if scoped, ok := key.(antigravityCreditsHintCacheScope); ok && scoped.authID == authID && scoped.scope != scope {
-				antigravityCreditsHintByAuth.Delete(key)
-			}
-			if legacy, ok := key.(string); ok && legacy == authID {
-				antigravityCreditsHintByAuth.Delete(key)
-			}
-			return true
-		})
 	}
 	return state.mu.Unlock, true
 }
 
-func newAntigravityCreditsHintCacheScope(authID, scope string) any {
-	authID = strings.TrimSpace(authID)
-	if scope == "" {
-		return authID
+// EvictAntigravityCreditsHint destroys the local hints for a removed credential.
+// Home owns its remote hint lifetime independently.
+func EvictAntigravityCreditsHint(authID string) {
+	if _, homeMode, _ := homekv.CurrentKVClient(); homeMode {
+		return
 	}
-	return antigravityCreditsHintCacheScope{authID: authID, scope: scope}
+
+	authID = strings.TrimSpace(authID)
+	if state, ok := antigravityCreditsHintCurrentScope.Peek(authID); ok {
+		state.mu.Lock()
+		if current, exists := antigravityCreditsHintCurrentScope.Peek(authID); exists && current == state {
+			antigravityCreditsHintByAuth.Delete(authID)
+			antigravityCreditsHintCurrentScope.Delete(authID)
+		}
+		state.mu.Unlock()
+	}
+	antigravityCreditsHintByAuth.Delete(authID)
 }
 
 // AntigravityCreditsHintKVKey returns the Home KV key for an auth instance's credits hint.
@@ -300,6 +309,28 @@ func antigravityCreditsHintKey(authID string, scope ...string) string {
 	return base + ":" + strings.ReplaceAll(scope[0], ":", "-")
 }
 
+// IsAntigravityAnthropicModel reports whether model identifies an Anthropic
+// model in Antigravity Hub 2.36.0 (claude, fable-*, opus-*, sonnet-*, haiku-*).
+func IsAntigravityAnthropicModel(model string) bool {
+	base := strings.ToLower(strings.TrimSpace(model))
+	if base == "" {
+		return false
+	}
+	if strings.Contains(base, "claude") ||
+		strings.HasPrefix(base, "anthropic/") ||
+		strings.Contains(base, "/anthropic/") {
+		return true
+	}
+	name := base
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		name = base[idx+1:]
+	}
+	return strings.HasPrefix(name, "fable-") ||
+		strings.HasPrefix(name, "opus-") ||
+		strings.HasPrefix(name, "sonnet-") ||
+		strings.HasPrefix(name, "haiku-")
+}
+
 func antigravityCreditsAvailableForModel(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
@@ -307,7 +338,7 @@ func antigravityCreditsAvailableForModel(auth *Auth, model string) bool {
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return false
 	}
-	if !strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude") {
+	if !IsAntigravityAnthropicModel(model) {
 		return false
 	}
 	hint, ok := GetAntigravityCreditsHintForAuth(auth)

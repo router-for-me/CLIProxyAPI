@@ -118,3 +118,141 @@ func TestMerklePrefixMatcher_LookupSession_ConflictingTrajectories(t *testing.T)
 		t.Fatalf("expected conflicting auths %v, got %v", expected, authIDs)
 	}
 }
+
+func TestMerklePrefixMatcher_PeekSession_ReadOnlyDoesNotDeleteExpired(t *testing.T) {
+	mockNow := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+		TTL:     10 * time.Minute,
+		NowFunc: func() time.Time { return mockNow },
+	})
+
+	ns := "lcp:v1::antigravity::*::caller"
+	bindRes1 := matcher.BindFingerprintsWithResult(ns, []string{"t1"}, 1, "auth-expired")
+	sessionID := bindRes1.SessionID
+	mockNow = mockNow.Add(5 * time.Minute)
+	_ = matcher.BindFingerprintsWithResult(ns, []string{"t1", "t2"}, 1, "auth-live")
+
+	matcher.mu.Lock()
+	nsObj := matcher.groups[ns]
+	group1 := nsObj.groups[sequenceKey([]string{"t1"})]
+	group2 := nsObj.groups[sequenceKey([]string{"t1", "t2"})]
+	group1.expiresAt = mockNow.Add(-time.Minute)
+	opsBefore := matcher.operations
+	groupCountBefore := matcher.groupCount
+	exp2Before := group2.expiresAt
+	acc2Before := group2.lastAccessNumber
+	matcher.mu.Unlock()
+
+	authIDs, nsOut, ok := matcher.PeekSession(sessionID)
+	if !ok || nsOut != ns || !reflect.DeepEqual(authIDs, []string{"auth-live"}) {
+		t.Fatalf("PeekSession() = (%v, %q, %v), want ([auth-live], %q, true)", authIDs, nsOut, ok, ns)
+	}
+
+	matcher.mu.Lock()
+	if nsObj.groups[sequenceKey([]string{"t1"})] == nil {
+		matcher.mu.Unlock()
+		t.Fatal("PeekSession unexpectedly deleted expired group1")
+	}
+	if matcher.operations != opsBefore || matcher.groupCount != groupCountBefore {
+		matcher.mu.Unlock()
+		t.Fatalf("PeekSession mutated matcher counters: ops=%d/%d groupCount=%d/%d", matcher.operations, opsBefore, matcher.groupCount, groupCountBefore)
+	}
+	if !group2.expiresAt.Equal(exp2Before) || group2.lastAccessNumber != acc2Before {
+		matcher.mu.Unlock()
+		t.Fatal("PeekSession mutated active group2 TTL or accessNumber")
+	}
+	matcher.mu.Unlock()
+
+	mockNow = mockNow.Add(15 * time.Minute)
+	if expiredIDs, _, okExpired := matcher.PeekSession(sessionID); okExpired || len(expiredIDs) != 0 {
+		t.Fatalf("PeekSession() after full expiry = (%v, %v), want empty/false", expiredIDs, okExpired)
+	}
+	matcher.mu.Lock()
+	if len(nsObj.groups) != 2 {
+		matcher.mu.Unlock()
+		t.Fatalf("PeekSession deleted expired entries: len(groups)=%d, want 2", len(nsObj.groups))
+	}
+	matcher.mu.Unlock()
+}
+
+func TestMerklePrefixMatcher_PeekLatestSessionBinding_PrefersLatestAndRejectsTie(t *testing.T) {
+	t.Run("prefers latest non-pending auth over lexicographically smaller earlier auth", func(t *testing.T) {
+		mockNow := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+		matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+			TTL:     10 * time.Minute,
+			NowFunc: func() time.Time { return mockNow },
+		})
+
+		ns := "lcp:v1::antigravity::*::caller"
+		bind1 := matcher.BindFingerprintsWithResult(ns, []string{"t1"}, 1, "auth-a")
+		sessionID := bind1.SessionID
+		mockNow = mockNow.Add(1 * time.Minute)
+		bind2 := matcher.BindFingerprintsWithResult(ns, []string{"t1", "t2"}, 1, "auth-z")
+		if bind2.SessionID != sessionID {
+			t.Fatalf("expected shared sessionID, got %q != %q", bind2.SessionID, sessionID)
+		}
+
+		// Both prefixes are live and unexpired; auth-z is strictly newer than auth-a.
+		binding, ok := matcher.PeekLatestSessionBinding(sessionID)
+		if !ok || binding.Ambiguous {
+			t.Fatalf("PeekLatestSessionBinding() = (%+v, %v), want ok=true ambiguous=false", binding, ok)
+		}
+		if binding.AuthID != "auth-z" || !binding.CrossAccount {
+			t.Fatalf("PeekLatestSessionBinding() = %+v, want AuthID=auth-z CrossAccount=true", binding)
+		}
+
+		ordered, nsOut, okPeek := matcher.PeekSession(sessionID)
+		if !okPeek || nsOut != ns || !reflect.DeepEqual(ordered, []string{"auth-z", "auth-a"}) {
+			t.Fatalf("PeekSession() = (%v, %q, %v), want ([auth-z auth-a], %q, true)", ordered, nsOut, okPeek, ns)
+		}
+	})
+
+	t.Run("rejects exact recency and expiry tie as ambiguous", func(t *testing.T) {
+		mockNow := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+		matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+			TTL:     10 * time.Minute,
+			NowFunc: func() time.Time { return mockNow },
+		})
+
+		ns := "lcp:v1::antigravity::*::caller-tie"
+		bind1 := matcher.BindFingerprintsWithResult(ns, []string{"t1"}, 1, "auth-a")
+		sessionID := bind1.SessionID
+
+		matcher.mu.Lock()
+		nsObj := matcher.groups[ns]
+		group1 := nsObj.groups[sequenceKey([]string{"t1"})]
+		group2 := &lcpGroup{
+			key:              sequenceKey([]string{"t1", "t2"}),
+			namespace:        ns,
+			authID:           "auth-z",
+			sessionID:        sessionID,
+			minPrefixLength:  1,
+			fingerprints:     []string{"t1", "t2"},
+			prefixKeys:       rollingPrefixKeys([]string{"t1", "t2"}),
+			expiresAt:        group1.expiresAt,
+			lastAccessNumber: group1.lastAccessNumber,
+		}
+		matcher.addGroupLocked(group2)
+		group2.lastAccessNumber = group1.lastAccessNumber
+		matcher.mu.Unlock()
+
+		binding, ok := matcher.PeekLatestSessionBinding(sessionID)
+		if ok || !binding.Ambiguous {
+			t.Fatalf("PeekLatestSessionBinding() on tie = (%+v, %v), want Ambiguous=true ok=false", binding, ok)
+		}
+	})
+
+	t.Run("ignores home-pending only session", func(t *testing.T) {
+		mockNow := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+		matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+			TTL:     10 * time.Minute,
+			NowFunc: func() time.Time { return mockNow },
+		})
+		ns := "lcp:v1::antigravity::*::caller-pending"
+		pending := matcher.BindFingerprintsWithResult(ns, []string{"t1"}, 1, "home-pending")
+		binding, ok := matcher.PeekLatestSessionBinding(pending.SessionID)
+		if ok || binding.Ambiguous {
+			t.Fatalf("PeekLatestSessionBinding() for home-pending = (%+v, %v), want ok=false ambiguous=false", binding, ok)
+		}
+	})
+}

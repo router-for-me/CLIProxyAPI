@@ -193,3 +193,32 @@ func TestWriteFileAtomic_EmptyPathReturnsError(t *testing.T) {
 		t.Fatal("WriteFileAtomic() with empty path succeeded, want error")
 	}
 }
+
+func TestWriteFileAtomic_SupportsMaxLengthFilename(t *testing.T) {
+	tempDir := t.TempDir()
+	fileName := strings.Repeat("a", 250) + ".json"
+	targetPath := filepath.Join(tempDir, fileName)
+	if errSeed := os.WriteFile(targetPath, []byte(`{"refresh_token":"old"}`), 0o600); errSeed != nil {
+		t.Skipf("filesystem does not support 255-byte filename: %v", errSeed)
+	}
+
+	payload := []byte(`{"refresh_token":"new"}`)
+	if errWrite := WriteFileAtomic(targetPath, payload, 0o600); errWrite != nil {
+		t.Fatalf("WriteFileAtomic() error = %v", errWrite)
+	}
+
+	savedRaw, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		t.Fatalf("read max-length target: %v", errRead)
+	}
+	if string(savedRaw) != string(payload) {
+		t.Fatalf("max-length target content = %q, want %q", savedRaw, payload)
+	}
+	entries, errReadDir := os.ReadDir(tempDir)
+	if errReadDir != nil {
+		t.Fatalf("read dir: %v", errReadDir)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Fatalf("unexpected files in dir: %v", entries)
+	}
+}

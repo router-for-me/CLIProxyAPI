@@ -2,6 +2,21 @@
 
 本目录包含 CLIProxyAPI C ABI 的标准动态库插件示例。
 
+## 原生 ABI 选择
+
+22 组、52 个实现默认同时导出新旧入口。宿主优先使用 `cliproxy_plugin_init_v2`，只有该符号不存在时才选择旧入口，失败不会通过旧入口重放。CLIProxyAPI 和 CLIProxyAPIHome 混合升级时发布双入口工件，全部加载节点升级后再使用纯新版；分发协议和工件版本不负责选择 ABI。
+
+新版的请求、结果、错误和宿主回调均使用 [Protobuf 元数据](../../sdk/pluginabi/v2/contract.proto) 和独立原始段，不把正文写入 JSON 信封。同步只读借用在原生调用返回时失效。异步任务应事先复制所需数据，只保留实例客户端、流与回调标识及自有数据。返回前同步答复一次。异步流必须显式选择 ASYNC，仅独立生产者可以在第一次发送或关闭时等待激活，发起调用的同步栈不得等待。错误通过结构化字段传递状态、作用域及重试信息，后文的 JSON 信封仅适用于 ABI 1。
+
+构建需要 Go 1.26.10+、CGO、C 编译器、CMake、Rust/Cargo 和静态 protobuf-c 1.5.2，非标准安装路径可设置 `CMAKE_PREFIX_PATH`。生成还需 Python 3 与 protoc。在仓库根目录执行：
+
+    make -C examples/plugin build MODE=dual GROUP=all
+    make -C examples/plugin build MODE=v2 GROUP=simple
+    make -C examples/plugin check
+    python3 examples/plugin/scripts/generate_examples.py --check
+
+可选分组为 generated、simple、special、streams 和 all。默认输出到 `bin/`，纯新版输出到 `bin/v2/`，分别使用 Go 标签 `cpa_v2_only`、CMake 选项 `CPA_V2_ONLY` 和 Rust 特性 `v2-only`。本地原生检查使用 Unix 测试宿主，不启动服务。固定示例由 `scripts/generate_examples.py` 离线编译元数据，动态骨架由 `scripts/generate_simple.py` 生成，见 `simple/`。
+
 ## 目录布局
 
 - `simple/`：声明全部支持能力的完整骨架示例。
@@ -117,9 +132,9 @@ plugins:
   - `404` -> HTTP 404，`type: "invalid_request_error"`，`code: "model_not_found"`
   - `>=500` -> HTTP 5xx，`type: "server_error"`，`code: "internal_server_error"`
 - **注意**：非流式执行（`executor.execute`）和流式执行（`executor.execute_stream`）两处报错路径均需要设置 `http_status`，以保证异常分类行为一致。
-- 原生动态库插件通过 C ABI 交换序列化的 JSON 缓冲区通信，因此状态码必须编码到序列化的 JSON 信封中（例如使用 `pluginabi.NewErrorEnvelope` 或自定义带 `http_status` 字段的信封结构体）。Go 语言原生的 error 对象无法跨越 C ABI 边界传递。
+- 旧版动态库插件通过 ABI 1 交换序列化的 JSON 缓冲区通信，因此状态码必须编码到序列化的 JSON 信封中（例如使用 `pluginabi.NewErrorEnvelope` 或自定义带 `http_status` 字段的信封结构体）。Go 语言原生的 error 对象无法跨越 C ABI 边界传递。
 
-Go 语言编写的插件可导入 `github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi` 并直接使用 `pluginabi.NewErrorEnvelope(code, message, httpStatus)`：
+Go 语言编写的插件可导入 `github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi` 并直接使用 `pluginabi.NewErrorEnvelope(code, message, httpStatus)`：
 
 ```go
 // 推荐方式：直接使用 sdk/pluginabi 构造错误信封

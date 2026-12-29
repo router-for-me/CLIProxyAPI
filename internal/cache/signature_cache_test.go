@@ -9,6 +9,7 @@ import (
 	"time"
 
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -49,6 +50,11 @@ func (c *fakeSignatureKVClient) KVSet(_ context.Context, key string, value []byt
 	c.lastSetTTL = opts.EX
 	if c.setErr != nil {
 		return false, c.setErr
+	}
+	if opts.NX {
+		if _, exists := c.values[key]; exists {
+			return false, nil
+		}
 	}
 	c.values[key] = append([]byte(nil), value...)
 	return true, nil
@@ -595,5 +601,90 @@ func TestSignatureBypassStrictMode_LogsAtDebugLevel(t *testing.T) {
 	}
 	if !strings.Contains(output, "basic mode (R/E + 0x12)") {
 		t.Fatalf("expected debug output for basic bypass mode, got: %q", output)
+	}
+}
+
+func TestGetModelGroup_AnthropicAliases(t *testing.T) {
+	for _, model := range []string{
+		"claude-sonnet-5-5",
+		"fable-1-high",
+		"Fable-5-5-XHigh",
+		"models/fable-5-1",
+		"opus-4-6",
+		"sonnet-4-6",
+		"haiku-4-5",
+		"anthropic/custom-model",
+	} {
+		if got := GetModelGroup(model); got != "claude" {
+			t.Errorf("GetModelGroup(%q) = %q, want claude", model, got)
+		}
+	}
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{model: "gemini-4-carbon-high", want: "gemini"},
+		{model: "gpt-5", want: "gpt"},
+		{model: "my-opus-model", want: "my-opus-model"},
+		{model: "fable", want: "fable"},
+	} {
+		if got := GetModelGroup(tc.model); got != tc.want {
+			t.Errorf("GetModelGroup(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestGetModelGroup_NamespacedParityWithSignatureProvider(t *testing.T) {
+	cases := []struct {
+		model        string
+		wantGroup    string
+		wantProvider internalsignature.SignatureProvider
+	}{
+		// Routing/vendor namespace prefixes and colon qualifiers must not override the trailing model family.
+		{model: "gemini-router/opus-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/sonnet-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/haiku-4-5", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/fable-1-high", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/claude-sonnet-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "provider:opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router:opus-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "provider/gemini-3-flash:high", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-router/gemini-3-flash:high", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "gpt-router/gemini-2.5-pro", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "openai-proxy/gemini-3-pro-preview", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-router/gemini-2.5-flash", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "gemini-router/opus-4-6", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gemini-router/fable-5-1", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gemini-router/codex-mini", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/codex-mini:high", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "claude-router/gpt-5", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/gpt-5.1", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		// Non-Claude/Gemini/GPT trailing families keep their own cache key without falling back to the outer prefix.
+		{model: "openai-compatible/muse-spark-1.3", wantGroup: "openai-compatible/muse-spark-1.3", wantProvider: internalsignature.SignatureProviderMeta},
+		{model: "gemini-router/grok-4", wantGroup: "gemini-router/grok-4", wantProvider: internalsignature.SignatureProviderGrok},
+		// Full-string fallback when the trailing segment does not name an explicit family.
+		{model: "anthropic/custom-model", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "anthropic/custom-model:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "publishers/anthropic/models/custom", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/anthropic/custom-model", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		{model: "gpt-router/custom-model", wantGroup: "gpt", wantProvider: internalsignature.SignatureProviderGPT},
+		{model: "gemini-router/custom-model", wantGroup: "gemini", wantProvider: internalsignature.SignatureProviderGemini},
+		{model: "claude-sonnet-4-6:thinking", wantGroup: "claude", wantProvider: internalsignature.SignatureProviderClaude},
+		// Unrecognized models fall through cleanly without cross-family false positives.
+		{model: "router/my-opus-model", wantGroup: "router/my-opus-model", wantProvider: internalsignature.SignatureProviderUnknown},
+		{model: "router/fable", wantGroup: "router/fable", wantProvider: internalsignature.SignatureProviderUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			if gotGroup := GetModelGroup(tc.model); gotGroup != tc.wantGroup {
+				t.Errorf("GetModelGroup(%q) = %q, want %q", tc.model, gotGroup, tc.wantGroup)
+			}
+			if gotProvider := internalsignature.SignatureProviderFromModelName(tc.model); gotProvider != tc.wantProvider {
+				t.Errorf("SignatureProviderFromModelName(%q) = %q, want %q", tc.model, gotProvider, tc.wantProvider)
+			}
+		})
 	}
 }

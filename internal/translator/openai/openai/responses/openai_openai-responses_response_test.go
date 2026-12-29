@@ -2534,3 +2534,378 @@ func TestConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream_ContentP
 		}
 	})
 }
+
+func TestConvertOpenAIChatCompletionsResponseToOpenAIResponses_EarlyFinishReasonContinuesToolCall(t *testing.T) {
+	t.Parallel()
+
+	request := []byte(`{"model":"compatible-model","input":"fixture","stream":true,"tools":[{"type":"function","name":"probe","parameters":{"type":"object","properties":{"model":{"type":"string"}}}}]}`)
+
+	collectStream := func(t *testing.T, chunks []string) ([]string, []ojson.Result, any) {
+		t.Helper()
+		var param any
+		var names []string
+		var events []ojson.Result
+		lastSeq := int64(0)
+		for _, line := range chunks {
+			for _, outChunk := range ConvertOpenAIChatCompletionsResponseToOpenAIResponses(context.Background(), "compatible-model", request, request, []byte(line), &param) {
+				name, data := parseOpenAIResponsesSSEEvent(t, outChunk)
+				seq := data.Get("sequence_number").Int()
+				if seq <= lastSeq {
+					t.Fatalf("non-monotonic sequence_number %d after %d on event %s", seq, lastSeq, name)
+				}
+				lastSeq = seq
+				names = append(names, name)
+				events = append(events, data)
+			}
+		}
+		return names, events, param
+	}
+
+	assertCallLifecycle := func(t *testing.T, names []string, events []ojson.Result, wantCallID, wantArgs string, wantDeltas []string) ojson.Result {
+		t.Helper()
+		itemID := "fc_" + wantCallID
+		var gotDeltas []string
+		var argsDone, itemDone, completed ojson.Result
+		argsDoneSeen := false
+		itemDoneSeen := false
+		for i, name := range names {
+			data := events[i]
+			switch name {
+			case "response.function_call_arguments.delta":
+				if data.Get("item_id").String() != itemID {
+					continue
+				}
+				if argsDoneSeen || itemDoneSeen {
+					t.Fatalf("argument delta %q arrived after done event (argsDone=%v itemDone=%v); events=%v", data.Get("delta").String(), argsDoneSeen, itemDoneSeen, names)
+				}
+				gotDeltas = append(gotDeltas, data.Get("delta").String())
+			case "response.function_call_arguments.done":
+				if data.Get("item_id").String() != itemID {
+					continue
+				}
+				if argsDoneSeen {
+					t.Fatalf("duplicate response.function_call_arguments.done for %s", itemID)
+				}
+				argsDoneSeen = true
+				argsDone = data
+			case "response.output_item.done":
+				if data.Get("item.type").String() != "function_call" || data.Get("item.call_id").String() != wantCallID {
+					continue
+				}
+				if itemDoneSeen {
+					t.Fatalf("duplicate response.output_item.done for %s", wantCallID)
+				}
+				itemDoneSeen = true
+				itemDone = data
+			case "response.completed":
+				completed = data
+			}
+		}
+		if !argsDoneSeen || !itemDoneSeen || !completed.Exists() {
+			t.Fatalf("missing terminal events: argsDone=%v itemDone=%v completed=%v; events=%v", argsDoneSeen, itemDoneSeen, completed.Exists(), names)
+		}
+		if strings.Join(gotDeltas, "|") != strings.Join(wantDeltas, "|") {
+			t.Fatalf("argument deltas = %v, want %v", gotDeltas, wantDeltas)
+		}
+		if got := argsDone.Get("arguments").String(); got != wantArgs {
+			t.Fatalf("function_call_arguments.done arguments = %q, want %q", got, wantArgs)
+		}
+		if got := itemDone.Get("item.arguments").String(); got != wantArgs {
+			t.Fatalf("output_item.done item.arguments = %q, want %q", got, wantArgs)
+		}
+		var completedItem ojson.Result
+		completed.Get("response.output").ForEach(func(_, item ojson.Result) bool {
+			if item.Get("type").String() == "function_call" && item.Get("call_id").String() == wantCallID {
+				completedItem = item
+				return false
+			}
+			return true
+		})
+		if !completedItem.Exists() {
+			t.Fatalf("missing function_call %s in response.completed: %s", wantCallID, completed.Raw)
+		}
+		if got := completedItem.Get("arguments").String(); got != wantArgs {
+			t.Fatalf("response.completed arguments = %q, want %q", got, wantArgs)
+		}
+		return completed
+	}
+
+	t.Run("exact issue 9195 repro with repeated finish_reason", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		completed := assertCallLifecycle(t, names, events, "call_1", `{"model":"x"}`, []string{"{", `"model":"x"}`})
+		if got := completed.Get("response.usage.total_tokens").Int(); got != 8 {
+			t.Fatalf("response.usage.total_tokens = %d, want 8", got)
+		}
+	})
+
+	t.Run("early finish_reason continued with null finish_reason before DONE", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"model\":\"x\"}"}}]},"finish_reason":null}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		assertCallLifecycle(t, names, events, "call_1", `{"model":"x"}`, []string{"{", `"model":"x"}`})
+	})
+
+	t.Run("late argument delta after empty-argument finalized call is ignored", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":""}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		assertCallLifecycle(t, names, events, "call_1", "{}", nil)
+	})
+
+	t.Run("late argument delta after already-completed valid call is ignored", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-4","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-4","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"extra\":1}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		assertCallLifecycle(t, names, events, "call_1", `{"model":"x"}`, []string{`{"model":"x"}`})
+	})
+
+	t.Run("zero-argument tool call agrees across done and completed and supports clean EOF", func(t *testing.T) {
+		var param any
+		chunk1 := `data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_empty","function":{"name":"probe","arguments":""}}]},"finish_reason":"tool_calls"}]}`
+		var names []string
+		var events []ojson.Result
+		for _, outChunk := range ConvertOpenAIChatCompletionsResponseToOpenAIResponses(context.Background(), "compatible-model", request, request, []byte(chunk1), &param) {
+			name, data := parseOpenAIResponsesSSEEvent(t, outChunk)
+			names = append(names, name)
+			events = append(events, data)
+		}
+		fin, ok := param.(interface{ CanFinalizeResponseStream() bool })
+		if !ok || !fin.CanFinalizeResponseStream() {
+			t.Fatalf("expected CanFinalizeResponseStream() == true for empty-argument tool call after finish_reason=tool_calls")
+		}
+		doneOut := ConvertOpenAIChatCompletionsResponseToOpenAIResponses(context.Background(), "compatible-model", request, request, []byte("data: [DONE]"), &param)
+		if len(doneOut) != 1 {
+			t.Fatalf("expected [DONE] to emit only response.completed after zero-arg finish_reason, got %d events", len(doneOut))
+		}
+		for _, outChunk := range doneOut {
+			name, data := parseOpenAIResponsesSSEEvent(t, outChunk)
+			names = append(names, name)
+			events = append(events, data)
+		}
+		assertCallLifecycle(t, names, events, "call_empty", "{}", nil)
+	})
+
+	t.Run("early finish_reason with incomplete JSON is not finalizable on EOF", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`,
+		}
+		_, _, param := collectStream(t, chunks)
+		fin, ok := param.(interface{ CanFinalizeResponseStream() bool })
+		if !ok || fin.CanFinalizeResponseStream() {
+			t.Fatalf("expected CanFinalizeResponseStream() == false when tool arguments are incomplete JSON")
+		}
+	})
+
+	t.Run("multi-choice stop does not prematurely finalize other choice tool call", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null},{"index":1,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_choice1","type":"function","function":{"name":"probe","arguments":""}}]},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		assertCallLifecycle(t, names, events, "call_choice1", `{"model":"x"}`, []string{`{"model":"x"}`})
+	})
+
+	t.Run("early finish_reason on partial JSON apply_patch continues cleanly", func(t *testing.T) {
+		patchReq := []byte(applyPatchChatRequest)
+		chunks := []string{
+			`data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_patch","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"*** End Patch\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		var param any
+		var inputDeltas strings.Builder
+		var inputDone, itemDone, completed ojson.Result
+		doneSeen := false
+		for _, line := range chunks {
+			for _, outChunk := range ConvertOpenAIChatCompletionsResponseToOpenAIResponses(context.Background(), "compatible-model", patchReq, nil, []byte(line), &param) {
+				name, data := parseOpenAIResponsesSSEEvent(t, outChunk)
+				switch name {
+				case "response.custom_tool_call_input.delta":
+					if doneSeen {
+						t.Fatalf("custom_tool_call_input.delta arrived after done event: %s", data.Raw)
+					}
+					inputDeltas.WriteString(data.Get("delta").String())
+				case "response.custom_tool_call_input.done":
+					doneSeen = true
+					inputDone = data
+				case "response.output_item.done":
+					doneSeen = true
+					itemDone = data
+				case "response.completed":
+					completed = data
+				case "response.failed":
+					t.Fatalf("unexpected response.failed: %s", data.Raw)
+				}
+			}
+		}
+		const wantInput = "*** Begin Patch\n*** End Patch"
+		if inputDeltas.String() != wantInput || inputDone.Get("input").String() != wantInput || itemDone.Get("item.input").String() != wantInput || completed.Get("response.output.0.input").String() != wantInput {
+			t.Fatalf("apply_patch mismatch: deltas=%q inputDone=%q itemDone=%q completed=%q", inputDeltas.String(), inputDone.Get("input").String(), itemDone.Get("item.input").String(), completed.Get("response.output.0.input").String())
+		}
+	})
+
+	t.Run("early finish_reason with incomplete JSON followed by DONE does not complete", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-9","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, _, _ := collectStream(t, chunks)
+		for _, name := range names {
+			switch name {
+			case "response.function_call_arguments.done", "response.output_item.done", "response.completed":
+				t.Fatalf("incomplete JSON tool call must not emit %s on [DONE]; events=%v", name, names)
+			}
+		}
+	})
+
+	t.Run("multi-choice length then tool_calls preserves response.incomplete and per-choice statuses", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-10","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_trunc","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"length"},{"index":1,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_ok","function":{"name":"probe","arguments":"{\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		itemDoneStatus := map[string]string{}
+		var incompleteEvt ojson.Result
+		for i, name := range names {
+			switch name {
+			case "response.completed":
+				t.Fatalf("stream with truncated choice emitted response.completed: %s", events[i].Raw)
+			case "response.output_item.done":
+				itemDoneStatus[events[i].Get("item.call_id").String()] = events[i].Get("item.status").String()
+			case "response.incomplete":
+				incompleteEvt = events[i]
+			}
+		}
+		if !incompleteEvt.Exists() || incompleteEvt.Get("response.incomplete_details.reason").String() != "max_output_tokens" {
+			t.Fatalf("expected response.incomplete(max_output_tokens), got %s", incompleteEvt.Raw)
+		}
+		if itemDoneStatus["call_trunc"] != "incomplete" || itemDoneStatus["call_ok"] != "completed" {
+			t.Fatalf("unexpected output_item.done statuses: %v", itemDoneStatus)
+		}
+		finalStatus := map[string]string{}
+		incompleteEvt.Get("response.output").ForEach(func(_, item ojson.Result) bool {
+			finalStatus[item.Get("call_id").String()] = item.Get("status").String()
+			return true
+		})
+		if finalStatus["call_trunc"] != "incomplete" || finalStatus["call_ok"] != "completed" {
+			t.Fatalf("unexpected response.incomplete output statuses: %v", finalStatus)
+		}
+	})
+
+	t.Run("multi-choice stop then length across chunks preserves per-choice statuses", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":"stop"},{"index":1,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_trunc","function":{"name":"probe","arguments":"{"}}]},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":1,"delta":{},"finish_reason":"length"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		var msgDoneStatus, toolDoneStatus string
+		var incompleteEvt ojson.Result
+		for i, name := range names {
+			switch name {
+			case "response.completed":
+				t.Fatalf("stream with truncated choice emitted response.completed: %s", events[i].Raw)
+			case "response.output_item.done":
+				if events[i].Get("item.type").String() == "message" {
+					msgDoneStatus = events[i].Get("item.status").String()
+				} else if events[i].Get("item.call_id").String() == "call_trunc" {
+					toolDoneStatus = events[i].Get("item.status").String()
+				}
+			case "response.incomplete":
+				incompleteEvt = events[i]
+			}
+		}
+		if msgDoneStatus != "completed" || toolDoneStatus != "incomplete" {
+			t.Fatalf("output_item.done statuses: msg=%q tool=%q", msgDoneStatus, toolDoneStatus)
+		}
+		if !incompleteEvt.Exists() || incompleteEvt.Get("response.incomplete_details.reason").String() != "max_output_tokens" {
+			t.Fatalf("expected response.incomplete(max_output_tokens), got %s", incompleteEvt.Raw)
+		}
+		if got := incompleteEvt.Get("response.output.0.status").String(); got != "completed" {
+			t.Fatalf("message status in response.incomplete = %q, want completed", got)
+		}
+		if got := incompleteEvt.Get("response.output.1.status").String(); got != "incomplete" {
+			t.Fatalf("tool status in response.incomplete = %q, want incomplete", got)
+		}
+	})
+
+	t.Run("duplicate normal finish_reason after length preserves incomplete and ignores late delta", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":"length"}]}`,
+			`data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"model\":\"x\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		doneSeen := false
+		var incompleteEvt ojson.Result
+		for i, name := range names {
+			switch name {
+			case "response.function_call_arguments.delta":
+				if doneSeen {
+					t.Fatalf("argument delta arrived after done: %s", events[i].Raw)
+				}
+			case "response.function_call_arguments.done", "response.output_item.done":
+				doneSeen = true
+			case "response.completed":
+				t.Fatalf("truncated stream was overwritten to response.completed: %s", events[i].Raw)
+			case "response.incomplete":
+				incompleteEvt = events[i]
+			}
+		}
+		if !incompleteEvt.Exists() || incompleteEvt.Get("response.output.0.arguments").String() != "{" || incompleteEvt.Get("response.output.0.status").String() != "incomplete" {
+			t.Fatalf("unexpected response.incomplete: %s", incompleteEvt.Raw)
+		}
+	})
+
+	t.Run("multi-choice length on choice 0 does not pollute unfinished choice 1 tool call", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":"length"},{"index":1,"delta":{"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"call_choice1","function":{"name":"probe","arguments":"{"}}]},"finish_reason":null}]}`,
+			`data: [DONE]`,
+		}
+		names, events, _ := collectStream(t, chunks)
+		for i, name := range names {
+			switch name {
+			case "response.completed", "response.incomplete":
+				t.Fatalf("unfinished choice 1 tool call should block terminal event %s: %s", name, events[i].Raw)
+			case "response.output_item.done":
+				if events[i].Get("item.call_id").String() == "call_choice1" {
+					t.Fatalf("choice 1 unfinished tool call inherited choice 0 truncation: %s", events[i].Raw)
+				}
+			}
+		}
+	})
+
+	t.Run("unpublished incomplete tool call without identity or finish_reason blocks DONE completion", func(t *testing.T) {
+		chunks := []string{
+			`data: {"id":"chatcmpl-14","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl-14","object":"chat.completion.chunk","created":1,"model":"compatible-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]},"finish_reason":null}]}`,
+			`data: [DONE]`,
+		}
+		names, events, param := collectStream(t, chunks)
+		for i, name := range names {
+			if name == "response.completed" || name == "response.incomplete" {
+				t.Fatalf("unpublished incomplete tool call must block %s: %s", name, events[i].Raw)
+			}
+		}
+		fin, ok := param.(interface{ CanFinalizeResponseStream() bool })
+		if !ok || fin.CanFinalizeResponseStream() {
+			t.Fatalf("expected CanFinalizeResponseStream() == false for unpublished incomplete tool call")
+		}
+	})
+}

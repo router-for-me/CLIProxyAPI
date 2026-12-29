@@ -27,9 +27,7 @@ than bcrypt's 72-byte limit still fail startup.
   lock. The destination must already exist. On `ErrConfigFileChanged`, discard
   the prepared change or re-evaluate it against a fresh read; do not blindly retry
   the same replacement. The result describes the committed bytes, so there is no
-  need to reopen the file to compute an ETag. CAS rejects a replacement that
-  removes an identifying plaintext management setting but leaves a copy of its
-  value. Callers still own general validation of the replacement.
+  need to reopen the file to compute an ETag. Callers own general validation of the replacement.
 - `CreateConfigFile(path string, data []byte) error` publishes complete bytes at
   a missing path. It returns `ErrConfigFileChanged` if another writer created it.
 - `RemoveConfigFileCAS(path string, expected *ConfigFileSnapshot) error` removes
@@ -41,18 +39,11 @@ than bcrypt's 72-byte limit still fail startup.
   existing configured ID in a replacement document if the workflow requires the
   deployment to retain that identity. Optional standby returns `(nil, "", nil)`.
 - `PrepareConfigFileForUploadWithOptional(path string, optional bool) ([]byte, error)`
-  performs startup rewrites and validates the snapshot for upload. Candidates
-  come from both management secret paths in every document, including shadowed
-  merge definitions. The check looks for substrings in the complete YAML source
-  and decoded scalars, including aliases, escaped and binary values, and
-  environment expansions. Only recognized management setting names, bcrypt
-  values at those paths, and YAML nulls are exempt where their source spelling
-  can be identified. The check fails closed: even a coincidental match for a
-  short key in other text can block upload or a save that would remove the only
-  identifying setting. Use a longer unique key and remove conflicting copies
-  before retrying. Startup retains that identifying setting if it cannot safely
-  hash it on disk, so later uploads still reject the plaintext. Validation
-  cannot identify unrelated secrets without an original plaintext candidate.
+  performs startup rewrites and validates the snapshot for upload.
+  Only `management.secret-key` and `remote-management.secret-key` are checked
+  for plaintext in every document, including shadowed merge definitions.
+  Other fields and comments may contain identical text and are uploaded as
+  written. Keep sensitive values out of these locations.
   Upload exactly the returned bytes; do not re-read the file after verification.
   `(nil, nil)` is optional standby and must not be uploaded. A required rewrite
   on a read-only file is an error.

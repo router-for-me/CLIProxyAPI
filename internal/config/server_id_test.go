@@ -253,13 +253,9 @@ func TestServerIDRejectsCrossDocumentAlias(t *testing.T) {
 }
 
 func TestPrepareConfigUploadVerifiesEntireStream(t *testing.T) {
-	t.Setenv("SERVER_ID_TEST_SECRET", uploadTestPlaintextSecret)
 	for name, raw := range map[string]string{
 		"later legacy secret": "port: 8317\n---\nremote-management: {secret-key: wrong-to-upload}\n",
 		"later v8 secret":     "port: 8317\n---\nmanagement: {secret-key: wrong-to-upload}\n",
-		"copy in later doc":   "management: {secret-key: " + uploadTestPlaintextSecret + "}\n---\nextra: " + uploadTestPlaintextSecret + "\n",
-		"expanded later copy": "management: {secret-key: '${SERVER_ID_TEST_SECRET}'}\n---\nextra: " + uploadTestPlaintextSecret + "\n",
-		"expression later":    "management: {secret-key: " + uploadTestPlaintextSecret + "}\n---\nextra: '${SERVER_ID_TEST_SECRET}'\n",
 		"invalid later key":   "port: 8317\n---\nmanagement: {secret-key: [wrong-to-upload]}\n",
 		"shadowed merge":      "default: &m {management: {secret-key: wrong-to-upload}}\n<<: *m\nmanagement: {secret-key: ''}\n",
 	} {

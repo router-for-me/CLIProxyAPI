@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 func resetControllerForTest(t *testing.T) {
@@ -212,5 +214,131 @@ func TestControllerHelpersWithLocalBoltStore(t *testing.T) {
 	var afterDel payload
 	if _, foundAfterDel := KVGetJSONBestEffort(ctx, "cpa:test:json", &afterDel); foundAfterDel {
 		t.Fatalf("KVGetJSONBestEffort() found deleted key")
+	}
+}
+
+func TestControllerConfigureLocalReconfiguresOnOptionsChange(t *testing.T) {
+	dir := t.TempDir()
+	resetControllerForTest(t)
+
+	dbPath := filepath.Join(dir, "kv-opts.db")
+	if errCfg := ConfigureLocal(true, dbPath); errCfg != nil {
+		t.Fatalf("ConfigureLocal(default) error = %v", errCfg)
+	}
+	c1, _, err1 := CurrentKVClient()
+	if err1 != nil || c1 == nil {
+		t.Fatalf("CurrentKVClient(1) = %v, %v", c1, err1)
+	}
+	b1 := c1.(*BoltStore)
+	if b1.SyncMode() != config.KVStoreSyncModeSync || b1.TTLRefreshThreshold() != 0 {
+		t.Fatalf("b1 config = mode:%q threshold:%v", b1.SyncMode(), b1.TTLRefreshThreshold())
+	}
+
+	// Changing sync-interval while staying in sync mode reuses the same instance.
+	if errSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithSyncInterval(15*time.Second)); errSame != nil {
+		t.Fatalf("ConfigureLocal(same effective options) error = %v", errSame)
+	}
+	cSame, _, _ := CurrentKVClient()
+	if cSame != b1 {
+		t.Fatalf("expected same *BoltStore when sync-interval changed in sync mode")
+	}
+
+	// Switching to periodic mode on the same path closes old store and opens new store.
+	if errPeriodic := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(3*time.Second), WithTTLRefreshThreshold(0.5)); errPeriodic != nil {
+		t.Fatalf("ConfigureLocal(periodic) error = %v", errPeriodic)
+	}
+	c2, _, err2 := CurrentKVClient()
+	if err2 != nil || c2 == nil || c2 == b1 {
+		t.Fatalf("expected new *BoltStore after mode change, got %v (err=%v)", c2, err2)
+	}
+	b2 := c2.(*BoltStore)
+	if b2.SyncMode() != config.KVStoreSyncModePeriodic || b2.SyncInterval() != 3*time.Second || b2.TTLRefreshThreshold() != 0.5 {
+		t.Fatalf("b2 config = mode:%q interval:%v threshold:%v", b2.SyncMode(), b2.SyncInterval(), b2.TTLRefreshThreshold())
+	}
+
+	// Re-applying identical periodic options reuses b2.
+	if errPeriodicSame := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(3*time.Second), WithTTLRefreshThreshold(0.5)); errPeriodicSame != nil {
+		t.Fatalf("ConfigureLocal(periodic same) error = %v", errPeriodicSame)
+	}
+	c2Again, _, _ := CurrentKVClient()
+	if c2Again != b2 {
+		t.Fatalf("expected identical periodic options to reuse *BoltStore")
+	}
+
+	// Changing sync-interval in periodic mode reopens with the new interval.
+	if errInterval := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(10*time.Second), WithTTLRefreshThreshold(0.5)); errInterval != nil {
+		t.Fatalf("ConfigureLocal(periodic new interval) error = %v", errInterval)
+	}
+	c3, _, _ := CurrentKVClient()
+	if c3 == b2 || c3.(*BoltStore).SyncInterval() != 10*time.Second {
+		t.Fatalf("expected new *BoltStore with 10s interval, got %v", c3)
+	}
+}
+
+func TestControllerConfigureLocalSamePathReconfigureFailureRestoresPrevious(t *testing.T) {
+	dir := t.TempDir()
+	resetControllerForTest(t)
+
+	origOpen := openBoltStoreFunc
+	t.Cleanup(func() {
+		controllerMu.Lock()
+		openBoltStoreFunc = origOpen
+		controllerMu.Unlock()
+	})
+
+	dbPath := filepath.Join(dir, "kv-rollback.db")
+	if errInit := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModeSync), WithTTLRefreshThreshold(0.25)); errInit != nil {
+		t.Fatalf("ConfigureLocal(init) error = %v", errInit)
+	}
+	ctx := context.Background()
+	c1, _, errC1 := CurrentKVClient()
+	if errC1 != nil || c1 == nil {
+		t.Fatalf("CurrentKVClient(init) = %v, %v", c1, errC1)
+	}
+	if _, errSet := c1.KVSet(ctx, "k", []byte("before"), KVSetOptions{}); errSet != nil {
+		t.Fatalf("KVSet(before) error = %v", errSet)
+	}
+
+	// Fail only the new periodic open; rollback open with previous options succeeds.
+	injectedErr := errors.New("injected periodic open failure")
+	controllerMu.Lock()
+	openBoltStoreFunc = func(path string, opts ...BoltStoreOption) (*BoltStore, error) {
+		cfg := resolveBoltStoreConfig(opts...)
+		if cfg.syncMode == config.KVStoreSyncModePeriodic {
+			return nil, injectedErr
+		}
+		return origOpen(path, opts...)
+	}
+	controllerMu.Unlock()
+
+	errReconf := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(5*time.Second))
+	if !errors.Is(errReconf, injectedErr) {
+		t.Fatalf("ConfigureLocal(failing periodic) error = %v, want %v", errReconf, injectedErr)
+	}
+
+	// Previous working options must be restored so KV operations remain available.
+	cRestored, active, errRestored := CurrentKVClient()
+	if errRestored != nil || !active || cRestored == nil {
+		t.Fatalf("CurrentKVClient(after failed reconfigure) = %v, %v, %v; want healthy restored store", cRestored, active, errRestored)
+	}
+	boltRestored := cRestored.(*BoltStore)
+	if boltRestored.SyncMode() != config.KVStoreSyncModeSync || boltRestored.TTLRefreshThreshold() != 0.25 {
+		t.Fatalf("restored BoltStore = mode:%q threshold:%v, want sync/0.25", boltRestored.SyncMode(), boltRestored.TTLRefreshThreshold())
+	}
+	got, found, errGet := cRestored.KVGet(ctx, "k")
+	if errGet != nil || !found || string(got) != "before" {
+		t.Fatalf("KVGet(k) after rollback = %q, %v, %v; want before, true, nil", got, found, errGet)
+	}
+
+	// Once the transient failure clears, re-applying periodic mode must actually reopen (not treat periodic as already applied).
+	controllerMu.Lock()
+	openBoltStoreFunc = origOpen
+	controllerMu.Unlock()
+	if errRetry := ConfigureLocal(true, dbPath, WithSyncMode(config.KVStoreSyncModePeriodic), WithSyncInterval(5*time.Second)); errRetry != nil {
+		t.Fatalf("ConfigureLocal(retry periodic) error = %v", errRetry)
+	}
+	cPeriodic, _, errPeriodic := CurrentKVClient()
+	if errPeriodic != nil || cPeriodic.(*BoltStore).SyncMode() != config.KVStoreSyncModePeriodic {
+		t.Fatalf("CurrentKVClient(after retry) = %v, %v; want periodic", cPeriodic, errPeriodic)
 	}
 }

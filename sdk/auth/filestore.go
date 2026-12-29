@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -82,6 +83,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 		return "", fmt.Errorf("auth filestore: %w", errWeight)
 	}
 
+	origFileName := strings.TrimSpace(auth.FileName)
 	path, err := s.resolveAuthPath(auth)
 	if err != nil {
 		return "", err
@@ -101,6 +103,12 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if binding, _ := auth.Metadata[antigravity.LoginAccountBindingKey].(string); binding != "" && cliproxyauth.HasAuthCreationIntent(ctx) {
+		if errOwner := checkAntigravityFileLoginSave(ctx, path, binding, auth); errOwner != nil {
+			return "", errOwner
+		}
+	}
 
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("auth filestore: create dir failed: %w", err)
@@ -156,11 +164,70 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 	auth.Attributes[cliproxyauth.AttributeSource] = path
 	auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
 
-	if strings.TrimSpace(auth.FileName) == "" {
-		auth.FileName = auth.ID
+	baseDir := s.baseDirSnapshot()
+	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, baseDir, origFileName); legacyPath != "" {
+		_ = os.Remove(legacyPath)
+	}
+
+	if fileName := strings.TrimSpace(auth.FileName); fileName == "" {
+		auth.FileName = cliproxyauth.ResolvePersistedAuthFileName(path, baseDir, auth.ID)
+	} else if !filepath.IsAbs(fileName) && strings.HasSuffix(strings.ToLower(path), ".json") && !strings.HasSuffix(strings.ToLower(fileName), ".json") {
+		auth.FileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 	}
 
 	return path, nil
+}
+
+// checkAntigravityFileLoginSave runs under the store's save lock to recheck any
+// legacy identity proof against the credential being replaced.
+func checkAntigravityFileLoginSave(ctx context.Context, path, binding string, auth *cliproxyauth.Auth) error {
+	if proof, ok := ctx.Value(antigravityLegacyProofKey{}).(antigravityLegacyProof); ok {
+		existing, errRead := antigravity.ReadLoginCredentialFile(path)
+		existingBinding, hasBinding := existing[antigravity.LoginAccountBindingKey]
+		if errRead != nil || existing == nil || proof.id != auth.ID || proof.accessToken == "" ||
+			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
+			cliproxyauth.AntigravityAccessToken(&cliproxyauth.Auth{Metadata: existing}) != proof.accessToken ||
+			(hasBinding && existingBinding != "") ||
+			!matchesAntigravitySnapshot(existing, proof.snapshotJSON) {
+			return errAntigravityLoginRecovery
+		}
+		return nil
+	}
+	if expected, ok := ctx.Value(antigravityExpectedSnapshotKey{}).(antigravityExpectedSnapshot); ok {
+		existing, errRead := antigravity.ReadLoginCredentialFile(path)
+		if errRead != nil || existing == nil || expected.id != auth.ID ||
+			!strings.EqualFold(metadataStringValue(existing, "type"), "antigravity") ||
+			metadataStringValue(existing, antigravity.LoginAccountBindingKey) != binding ||
+			!matchesAntigravitySnapshot(existing, expected.snapshotJSON) {
+			return errAntigravityLoginRecovery
+		}
+		return nil
+	}
+	isCanonical := filepath.Base(path) == "antigravity-"+binding+".json"
+	if isCanonical {
+		// Ordinary login paths that save directly must not fork an email-named
+		// credential. Targeted recovery saves to the selected file instead.
+		if legacy := antigravity.CredentialFileName(metadataStringValue(auth.Metadata, "email")); legacy != "" {
+			if _, errStat := os.Lstat(filepath.Join(filepath.Dir(path), legacy)); !os.IsNotExist(errStat) {
+				return errAntigravityLoginRecovery
+			}
+		}
+	}
+	// Keep targeted recovery compatibility on the direct store path. Managed
+	// ordinary logins must have a matching binding or independently proven bearer.
+	managed, _ := ctx.Value(antigravityManagedSaveKey{}).(bool)
+	return antigravity.CheckLoginCredentialFile(path, auth.Metadata, !managed && !isCanonical)
+}
+
+func matchesAntigravitySnapshot(existing map[string]any, snapshotJSON []byte) bool {
+	if len(snapshotJSON) == 0 {
+		return true
+	}
+	var expected any
+	if errUnmarshal := json.Unmarshal(snapshotJSON, &expected); errUnmarshal != nil {
+		return false
+	}
+	return deepEqualJSON(existing, expected)
 }
 
 // List enumerates all auth JSON files under the configured directory.
@@ -212,14 +279,14 @@ func (s *FileTokenStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {
-	if strings.ContainsRune(id, os.PathSeparator) || filepath.IsAbs(id) {
-		return id, nil
+	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
+	if err != nil {
+		return "", fmt.Errorf("auth filestore: %w", err)
 	}
-	dir := s.baseDirSnapshot()
-	if dir == "" {
-		return "", fmt.Errorf("auth filestore: directory not configured")
+	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" {
+		return exactPath, nil
 	}
-	return filepath.Join(dir, id), nil
+	return fallbackJSONPath, nil
 }
 
 func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Auth, error) {
@@ -276,6 +343,9 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				auth.Attributes[cliproxyauth.AttributePath] = path
 				auth.Attributes[cliproxyauth.AttributeSource] = path
 				auth.Attributes[cliproxyauth.AttributeSourceBackend] = cliproxyauth.AuthSourceFile
+				auth.Attributes[cliproxyauth.AttributePluginOwned] = "true"
+				cliproxyauth.InheritFileAuthKind(auth, metadata)
+				normalizePluginFileStoreAuthKind(auth)
 				if disabled {
 					auth.Disabled = true
 					auth.Status = cliproxyauth.StatusDisabled
@@ -287,8 +357,8 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 				if p, ok := metadata["proxy_url"].(string); ok && auth.ProxyURL == "" {
 					auth.ProxyURL = strings.TrimSpace(p)
 				}
-				if pref, ok := metadata["prefix"].(string); ok && auth.Prefix == "" {
-					auth.Prefix = strings.Trim(strings.TrimSpace(pref), "/")
+				if auth.Prefix == "" {
+					auth.Prefix = credentialPrefix(metadata, true)
 				}
 				if errWeight := cliproxyauth.ApplyAuthWeightMetadata(auth, metadata); errWeight != nil {
 					return nil, errWeight
@@ -300,6 +370,16 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 					}
 				}
 				cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+				if auth.LastRefreshedAt.IsZero() {
+					if ts := auth.EffectiveLastRefreshedAt(); !ts.IsZero() {
+						auth.LastRefreshedAt = ts
+					} else if !cliproxyauth.IsPluginVirtualAuth(auth) {
+						if ts, ok := cliproxyauth.LastRefreshTimestampFromMetadata(metadata); ok {
+							auth.LastRefreshedAt = ts
+						}
+					}
+				}
+				auth.RecordCodexOuterBaseline()
 			}
 			return auths, nil
 		}
@@ -321,20 +401,13 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	if p, ok := metadata["proxy_url"].(string); ok {
 		proxyURL = strings.TrimSpace(p)
 	}
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
+	lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &cliproxyauth.Auth{
 		ID:       id,
 		Provider: provider,
 		FileName: id,
 		Label:    s.labelFor(metadata),
-		Prefix:   prefix,
+		Prefix:   credentialPrefix(metadata, false),
 		ProxyURL: proxyURL,
 		Status:   status,
 		Disabled: disabled,
@@ -346,13 +419,17 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 		Metadata:         metadata,
 		CreatedAt:        info.ModTime(),
 		UpdatedAt:        info.ModTime(),
-		LastRefreshedAt:  time.Time{},
+		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
 	}
 	if email, ok := metadata["email"].(string); ok && email != "" {
 		auth.Attributes["email"] = email
 	}
 	cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
+	auth.RecordCodexOuterBaseline()
 	return []*cliproxyauth.Auth{auth}, nil
 }
 
@@ -376,6 +453,15 @@ func parsePluginAuthFile(parser PluginAuthParser, req pluginapi.AuthParseRequest
 		return nil, handled, errParse
 	}
 	return []*cliproxyauth.Auth{auth}, true, nil
+}
+
+func normalizePluginFileStoreAuthKind(auth *cliproxyauth.Auth) {
+	if auth == nil || auth.Attributes == nil {
+		return
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
+	}
 }
 
 func compactPluginAuths(auths []*cliproxyauth.Auth) []*cliproxyauth.Auth {
@@ -419,6 +505,7 @@ func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error
 		}
 	}
 	if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
+		fileName = cliproxyauth.EnsureAuthJSONFileName(fileName)
 		if filepath.IsAbs(fileName) {
 			return fileName, nil
 		}
@@ -427,17 +514,19 @@ func (s *FileTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, error
 		}
 		return fileName, nil
 	}
-	if auth.ID == "" {
+	id := strings.TrimSpace(auth.ID)
+	if id == "" {
 		return "", fmt.Errorf("auth filestore: missing id")
 	}
-	if filepath.IsAbs(auth.ID) {
-		return auth.ID, nil
+	id = cliproxyauth.EnsureAuthJSONFileName(id)
+	if filepath.IsAbs(id) {
+		return id, nil
 	}
 	dir := s.baseDirSnapshot()
 	if dir == "" {
 		return "", fmt.Errorf("auth filestore: directory not configured")
 	}
-	return filepath.Join(dir, auth.ID), nil
+	return filepath.Join(dir, id), nil
 }
 
 func (s *FileTokenStore) labelFor(metadata map[string]any) string {

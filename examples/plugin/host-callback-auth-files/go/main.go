@@ -57,8 +57,9 @@ import "C"
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/internal/bridge"
 	"html"
 	"net/http"
 	"net/url"
@@ -134,8 +135,7 @@ type authOpOptions struct {
 
 func main() {}
 
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func initLegacy(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
@@ -182,21 +182,32 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 func cliproxyPluginShutdown() {}
 
 func handleMethod(method string, request []byte) ([]byte, error) {
+	v, err := dispatch(method, bridge.Request{Raw: request})
+	if e, ok := err.(*pluginabi.Error); ok {
+		return errorEnvelope(e.Code, e.Message), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(v)
+}
+
+func dispatch(method string, request bridge.Request) (any, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
-		return okEnvelope(pluginRegistration())
+		return pluginRegistration(), nil
 	case pluginabi.MethodManagementRegister:
-		return okEnvelope(managementRegistration{
+		return managementRegistration{
 			Resources: []managementResource{{
 				Path:        resourcePath,
 				Menu:        "Host Auth Files",
 				Description: "Lists auth files and demonstrates host.auth list/get/runtime/save callbacks.",
 			}},
-		})
+		}, nil
 	case pluginabi.MethodManagementHandle:
 		return handleManagement(request)
 	default:
-		return errorEnvelope("unknown_method", "unknown method: "+method), nil
+		return nil, pluginabi.NewError("unknown_method", "unknown method: "+method)
 	}
 }
 
@@ -217,25 +228,25 @@ func pluginRegistration() registration {
 	}
 }
 
-func handleManagement(raw []byte) ([]byte, error) {
+func handleManagement(raw bridge.Request) (any, error) {
 	var req managementRequest
-	if len(raw) > 0 {
-		if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
+	if raw.Present() {
+		if errUnmarshal := raw.Decode(&req); errUnmarshal != nil {
 			return nil, fmt.Errorf("decode management request: %w", errUnmarshal)
 		}
 	}
 	opts, errOptions := optionsFromManagementRequest(req)
 	if errOptions != nil {
 		page := renderPage(opts, nil, errOptions.Error())
-		return okEnvelope(htmlResponse(http.StatusBadRequest, page))
+		return htmlResponse(http.StatusBadRequest, page), nil
 	}
-	result, errRun := runAuthOp(opts)
+	result, errRun := runAuthOp(raw.Host(callHost), opts)
 	if errRun != nil {
 		page := renderPage(opts, nil, errRun.Error())
-		return okEnvelope(htmlResponse(http.StatusOK, page))
+		return htmlResponse(http.StatusOK, page), nil
 	}
 	page := renderPage(opts, result, "")
-	return okEnvelope(htmlResponse(http.StatusOK, page))
+	return htmlResponse(http.StatusOK, page), nil
 }
 
 func optionsFromManagementRequest(req managementRequest) (authOpOptions, error) {
@@ -290,20 +301,20 @@ func applyQueryAuthOptions(opts *authOpOptions, query url.Values) error {
 	return nil
 }
 
-func runAuthOp(opts authOpOptions) (any, error) {
+func runAuthOp(host bridge.Host, opts authOpOptions) (any, error) {
 	switch opts.Op {
 	case "list", "":
-		return callHostAuthList()
+		return callHostAuthList(host)
 	case "get":
 		if opts.AuthIndex == "" {
 			return nil, fmt.Errorf("auth_index is required for op=get")
 		}
-		return callHostAuthGet(opts.AuthIndex)
+		return callHostAuthGet(host, opts.AuthIndex)
 	case "runtime", "get_runtime":
 		if opts.AuthIndex == "" {
 			return nil, fmt.Errorf("auth_index is required for op=runtime")
 		}
-		return callHostAuthGetRuntime(opts.AuthIndex)
+		return callHostAuthGetRuntime(host, opts.AuthIndex)
 	case "save":
 		if opts.Name == "" {
 			return nil, fmt.Errorf("name is required for op=save")
@@ -311,61 +322,37 @@ func runAuthOp(opts authOpOptions) (any, error) {
 		if len(opts.JSON) == 0 {
 			return nil, fmt.Errorf("json is required for op=save")
 		}
-		return callHostAuthSave(opts.Name, opts.JSON)
+		return callHostAuthSave(host, opts.Name, opts.JSON)
 	default:
 		return nil, fmt.Errorf("unknown op %q: use list, get, runtime, or save", opts.Op)
 	}
 }
 
-func callHostAuthList() (authListResponse, error) {
-	result, errCall := callHost(pluginabi.MethodHostAuthList, map[string]any{})
-	if errCall != nil {
-		return authListResponse{}, errCall
-	}
-	var resp authListResponse
-	if errUnmarshal := json.Unmarshal(result, &resp); errUnmarshal != nil {
-		return authListResponse{}, fmt.Errorf("decode host.auth.list result: %w", errUnmarshal)
-	}
-	return resp, nil
+func callHostAuthList(host bridge.Host) (authListResponse, error) {
+	var out authListResponse
+	err := host.Do(pluginabi.MethodHostAuthList, map[string]any{}, &out)
+	return out, err
 }
 
-func callHostAuthGet(authIndex string) (pluginapi.HostAuthGetResponse, error) {
-	result, errCall := callHost(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: authIndex})
-	if errCall != nil {
-		return pluginapi.HostAuthGetResponse{}, errCall
-	}
-	var resp pluginapi.HostAuthGetResponse
-	if errUnmarshal := json.Unmarshal(result, &resp); errUnmarshal != nil {
-		return pluginapi.HostAuthGetResponse{}, fmt.Errorf("decode host.auth.get result: %w", errUnmarshal)
-	}
-	return resp, nil
+func callHostAuthGet(host bridge.Host, authIndex string) (pluginapi.HostAuthGetResponse, error) {
+	var out pluginapi.HostAuthGetResponse
+	err := host.Do(pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: authIndex}, &out)
+	return out, err
 }
 
-func callHostAuthGetRuntime(authIndex string) (pluginapi.HostAuthGetRuntimeResponse, error) {
-	result, errCall := callHost(pluginabi.MethodHostAuthGetRuntime, pluginapi.HostAuthGetRequest{AuthIndex: authIndex})
-	if errCall != nil {
-		return pluginapi.HostAuthGetRuntimeResponse{}, errCall
-	}
-	var resp pluginapi.HostAuthGetRuntimeResponse
-	if errUnmarshal := json.Unmarshal(result, &resp); errUnmarshal != nil {
-		return pluginapi.HostAuthGetRuntimeResponse{}, fmt.Errorf("decode host.auth.get_runtime result: %w", errUnmarshal)
-	}
-	return resp, nil
+func callHostAuthGetRuntime(host bridge.Host, authIndex string) (pluginapi.HostAuthGetRuntimeResponse, error) {
+	var out pluginapi.HostAuthGetRuntimeResponse
+	err := host.Do(pluginabi.MethodHostAuthGetRuntime, pluginapi.HostAuthGetRequest{AuthIndex: authIndex}, &out)
+	return out, err
 }
 
-func callHostAuthSave(name string, rawJSON json.RawMessage) (pluginapi.HostAuthSaveResponse, error) {
-	result, errCall := callHost(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
+func callHostAuthSave(host bridge.Host, name string, rawJSON json.RawMessage) (pluginapi.HostAuthSaveResponse, error) {
+	var out pluginapi.HostAuthSaveResponse
+	err := host.Do(pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
 		Name: name,
 		JSON: rawJSON,
-	})
-	if errCall != nil {
-		return pluginapi.HostAuthSaveResponse{}, errCall
-	}
-	var resp pluginapi.HostAuthSaveResponse
-	if errUnmarshal := json.Unmarshal(result, &resp); errUnmarshal != nil {
-		return pluginapi.HostAuthSaveResponse{}, fmt.Errorf("decode host.auth.save result: %w", errUnmarshal)
-	}
-	return resp, nil
+	}, &out)
+	return out, err
 }
 
 func callHost(method string, payload any) (json.RawMessage, error) {
@@ -528,4 +515,8 @@ func cloneValues(values url.Values) url.Values {
 		cloned[key] = append([]string(nil), items...)
 	}
 	return cloned
+}
+
+func legacyInit(host, plugin unsafe.Pointer) int {
+	return int(initLegacy((*C.cliproxy_host_api)(host), (*C.cliproxy_plugin_api)(plugin)))
 }

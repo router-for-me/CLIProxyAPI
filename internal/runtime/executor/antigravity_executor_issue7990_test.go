@@ -67,7 +67,7 @@ func TestAntigravityIssue7990ExecuteStreamRejectsHTTP200WithoutSSEJSON(t *testin
 			if statusError.ErrorCode() != cliproxyauth.ErrorCodeTransientTransport {
 				t.Fatalf("ExecuteStream() error code = %q, want %q", statusError.ErrorCode(), cliproxyauth.ErrorCodeTransientTransport)
 			}
-			if _, loaded := antigravityCreditsFailureByAuth.Load(auth.ID); !loaded {
+			if _, loaded := antigravityCreditsFailureByAuth.Load(antigravityCreditsTestCacheKey(auth)); !loaded {
 				t.Fatal("invalid upstream response cleared prior credits failure state")
 			}
 		})

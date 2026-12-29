@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 // codexUsageLimitExecutor refuses every request the way the Codex backend does
@@ -69,21 +70,34 @@ func codexUsageLimitCooldown(t *testing.T) error {
 	return errCooldown
 }
 
-// A Codex-backed Messages request keeps Anthropic's rate_limit_error type and its
-// reset hint, even though the cooldown carries Codex fields.
-func TestClaudeCooldownAfterCodexUsageLimitKeepsRateLimitError(t *testing.T) {
+// A Codex-backed Messages request keeps Anthropic's error type for the configured
+// cooldown status and its retry hint, even though the cooldown carries Codex fields.
+func TestClaudeCooldownAfterCodexUsageLimitKeepsAnthropicErrorType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	errCooldown := codexUsageLimitCooldown(t)
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-	NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{}).WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, Error: errCooldown})
+	for _, tt := range []struct {
+		name       string
+		statusCode int
+		wantStatus int
+		wantType   string
+	}{
+		{name: "default status", wantStatus: http.StatusTooManyRequests, wantType: "rate_limit_error"},
+		{name: "configured 529", statusCode: 529, wantStatus: 529, wantType: "overloaded_error"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{CooldownStatusCode: tt.statusCode}, nil)
+			NewClaudeCodeAPIHandler(base).WriteErrorResponse(c, &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, Error: errCooldown})
 
-	body := ojson.ParseBytes(recorder.Body.Bytes())
-	if got := body.Get("error.type").String(); got != "rate_limit_error" {
-		t.Fatalf("error.type = %q, want rate_limit_error; body = %s", got, recorder.Body.String())
-	}
-	if message := body.Get("error.message").String(); !strings.Contains(message, "reset after ") {
-		t.Fatalf("error.message = %q, want the reset hint", message)
+			body := ojson.ParseBytes(recorder.Body.Bytes())
+			if got := body.Get("error.type").String(); recorder.Code != tt.wantStatus || got != tt.wantType {
+				t.Fatalf("status = %d, error.type = %q, want %d %s; body = %s", recorder.Code, got, tt.wantStatus, tt.wantType, recorder.Body.String())
+			}
+			if message := body.Get("error.message").String(); !strings.Contains(message, "(retry after ") {
+				t.Fatalf("error.message = %q, want the retry hint", message)
+			}
+		})
 	}
 }

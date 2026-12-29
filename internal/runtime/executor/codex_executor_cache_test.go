@@ -11,8 +11,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -92,6 +95,98 @@ func TestCodexExecutorCacheHelper_UsesDerivedSessionUUID(t *testing.T) {
 	}
 	if _, errParse := uuid.Parse(expectedKey); errParse != nil {
 		t.Fatalf("derived prompt cache key %q is not a UUID: %v", expectedKey, errParse)
+	}
+}
+
+func TestCodexPromptCacheHeaderSessions(t *testing.T) {
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatClaude} {
+		for _, header := range []string{"X-Session-Id", "X-Session-Affinity"} {
+			t.Run(from.String()+"/"+header, func(t *testing.T) {
+				cacheKey := func(ctx context.Context, id string) string {
+					t.Helper()
+					req, opts := session.Enrich(cliproxyexecutor.Request{
+						Model:   "gpt-6.3-astra",
+						Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`),
+					}, cliproxyexecutor.Options{SourceFormat: from, Headers: http.Header{header: {id}}})
+					raw := []byte(`{"model":"gpt-6.3-astra","stream":true}`)
+					httpReq, body, err := (&CodexExecutor{}).cacheHelper(ctx, from, "https://example.com/responses", req, raw, nil, opts.Headers)
+					if err != nil {
+						t.Fatal(err)
+					}
+					key := ojson.GetBytes(body, "prompt_cache_key").String()
+					if _, errParse := uuid.Parse(key); errParse != nil || httpReq.Header.Get("Session-Id") != key {
+						t.Fatalf("want matching cache UUID, got prompt_cache_key=%q Session-Id=%q", key, httpReq.Header.Get("Session-Id"))
+					}
+					wsBody, wsHeaders, errWS := applyCodexPromptCacheHeadersWithContext(ctx, from, req, raw, opts.Headers)
+					if errWS != nil {
+						t.Fatal(errWS)
+					}
+					if ojson.GetBytes(wsBody, "prompt_cache_key").String() != key || headerValueCaseInsensitive(wsHeaders, "session_id") != key {
+						t.Fatalf("WebSocket body and session_id must match HTTP cache key %q", key)
+					}
+					return key
+				}
+				ctx := t.Context()
+				first := cacheKey(ctx, "ses_one")
+				if first != cacheKey(ctx, "ses_one") || first == cacheKey(ctx, "ses_two") {
+					t.Fatal("keyless requests must have stable, distinct per-session cache keys")
+				}
+				caller := usage.WithAPIKey(ctx, "caller-a")
+				key := cacheKey(caller, "ses_one")
+				if key == cacheKey(caller, "ses_two") || key == cacheKey(usage.WithAPIKey(ctx, "caller-b"), "ses_one") {
+					t.Fatal("cache keys must isolate both sessions and callers")
+				}
+			})
+		}
+	}
+}
+
+func TestCodexPromptCacheHeaderSessionPrecedence(t *testing.T) {
+	ctx := t.Context()
+	headers := http.Header{"X-Session-Id": {"ses_one"}}
+	req, _ := session.Enrich(cliproxyexecutor.Request{Model: "gpt-6.3-astra", Payload: []byte(`{"prompt_cache_key":"explicit"}`)}, cliproxyexecutor.Options{Headers: headers})
+	for _, from := range []sdktranslator.Format{sdktranslator.FormatOpenAI, sdktranslator.FormatClaude} {
+		if got, err := codexPromptCacheID(ctx, from, req, nil, headers); err != nil || got != "explicit" {
+			t.Fatalf("%s explicit cache key lost: key=%q err=%v", from, got, err)
+		}
+	}
+	req.Payload = nil
+	claudeHeaders := http.Header{helps.ClaudeCodeSessionHeader: {"claude-session"}}
+	want, errClaude := codexPromptCacheID(ctx, sdktranslator.FormatClaude, cliproxyexecutor.Request{Model: req.Model}, nil, claudeHeaders)
+	if errClaude != nil || want == "" {
+		t.Fatalf("missing Claude Code cache key: %v", errClaude)
+	}
+	claudeHeaders.Set("X-Session-Id", "ses_one")
+	if got, err := codexPromptCacheID(ctx, sdktranslator.FormatClaude, req, nil, claudeHeaders); err != nil || got != want {
+		t.Fatalf("Claude Code identity lost: key=%q err=%v", got, err)
+	}
+	for _, id := range []string{"", "lcp:v1:route", "user:shared", "clientreq:turn"} {
+		if got, err := codexPromptCacheID(util.WithSessionID(ctx, id), sdktranslator.FormatOpenAI, req, nil, nil); err != nil || got != "" {
+			t.Fatalf("cleared or non-session identity %q must not generate a cache key: key=%q err=%v", id, got, err)
+		}
+	}
+	if got, err := codexPromptCacheID(ctx, sdktranslator.FormatOpenAIResponse, req, nil, headers); err != nil || got != "" {
+		t.Fatalf("unexpected Responses cache key: key=%q err=%v", got, err)
+	}
+}
+
+func TestCodexPromptCacheHeaderSessionBeforePayloadRules(t *testing.T) {
+	req := cliproxyexecutor.Request{Model: "gpt-6.3-astra"}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Headers: http.Header{"X-Session-Id": {"ses_example"}}}
+	ctx := helps.EnsureSessionContext(t.Context(), opts, req.Payload)
+	calls := 0
+	ctx = helps.WithPayloadFinalizer(ctx, func(raw []byte) []byte {
+		calls++
+		doc := ojson.NewDoc(raw)
+		if doc.Get("prompt_cache_key").String() == "" {
+			t.Fatal("payload rules did not see the generated cache key")
+		}
+		_ = doc.Delete("prompt_cache_key")
+		return doc.Bytes()
+	})
+	_, body, err := (&CodexExecutor{}).cacheHelper(ctx, opts.SourceFormat, "https://example.com/responses", req, []byte(`{"model":"gpt-6.3-astra"}`), nil, opts.Headers)
+	if err != nil || calls != 1 || ojson.GetBytes(body, "prompt_cache_key").Exists() {
+		t.Fatalf("payload filter must run once and remain final: calls=%d body=%s err=%v", calls, body, err)
 	}
 }
 

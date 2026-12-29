@@ -302,7 +302,7 @@ func TestAntigravityIssue7881_ExecuteStreamMidStreamCancelDoesNotCommitReplay(t 
 	for range stream.Chunks {
 	}
 
-	items, found, errGet := internalcache.GetAntigravityReasoningReplayItemsRequired(context.Background(), model, "responses:"+sessionID)
+	items, found, errGet := internalcache.GetAntigravityReasoningReplayItemsRequired(context.Background(), model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID))
 	if errGet != nil {
 		t.Fatalf("KV read error = %v", errGet)
 	}
@@ -367,7 +367,7 @@ func TestAntigravityIssue7881_ExecuteStreamUpstreamCanceledWithLiveCallerCtxDoes
 		t.Fatal("expected stream to surface read error when upstream returns context.Canceled with live caller ctx")
 	}
 
-	items, found, errGet := internalcache.GetAntigravityReasoningReplayItemsRequired(context.Background(), model, "responses:"+sessionID)
+	items, found, errGet := internalcache.GetAntigravityReasoningReplayItemsRequired(context.Background(), model, testAntigravityScopedReplayKey(auth, "responses:"+sessionID))
 	if errGet != nil {
 		t.Fatalf("KV read error = %v", errGet)
 	}

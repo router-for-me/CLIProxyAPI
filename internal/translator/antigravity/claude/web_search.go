@@ -2,7 +2,9 @@ package claude
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -265,23 +267,11 @@ func antigravityTextContent(root ojson.Result) string {
 	return textBuilder.String()
 }
 
-func antigravityUsageTokens(root ojson.Result) (int64, int64) {
-	usage := root.Get("response.usageMetadata")
-	if !usage.Exists() {
-		usage = root.Get("usageMetadata")
+func antigravityResponseUsageMetadata(root ojson.Result) ojson.Result {
+	if usage := root.Get("response.usageMetadata"); usage.IsObject() {
+		return usage
 	}
-	inputTokens := usage.Get("promptTokenCount").Int()
-	outputTokens := usage.Get("candidatesTokenCount").Int() + usage.Get("thoughtsTokenCount").Int()
-	if outputTokens == 0 {
-		totalTokens := usage.Get("totalTokenCount").Int()
-		if totalTokens > 0 {
-			outputTokens = totalTokens - inputTokens
-			if outputTokens < 0 {
-				outputTokens = 0
-			}
-		}
-	}
-	return inputTokens, outputTokens
+	return root.Get("usageMetadata")
 }
 
 func webSearchQueryFromGrounding(groundingMetadata ojson.Result) string {
@@ -375,6 +365,9 @@ func parseWebSearchGroundingSupports(groundingMetadata ojson.Result) []webSearch
 		}
 		supports = append(supports, parsed)
 	}
+	sort.SliceStable(supports, func(i, j int) bool {
+		return supports[i].StartIndex < supports[j].StartIndex
+	})
 	return supports
 }
 
@@ -388,50 +381,31 @@ func buildWebSearchCitedTextBlocks(textContent string, supports []webSearchGroun
 
 	textBytes := []byte(textContent)
 	blocks := make([]webSearchCitedTextBlock, 0, len(supports)+1)
-	lastEnd := int64(0)
+	lastEnd := 0
+	limit := int64(len(textBytes))
 	for _, support := range supports {
-		if support.EndIndex <= lastEnd {
+		start := int(min(max(support.StartIndex, 0), limit))
+		end := int(min(max(support.EndIndex, 0), limit))
+		if end <= start || end <= lastEnd {
 			continue
 		}
-		if support.StartIndex > lastEnd {
-			start := int(lastEnd)
-			end := min(int(support.StartIndex), len(textBytes))
-			if start < end {
-				blocks = append(blocks, webSearchCitedTextBlock{Text: string(textBytes[start:end])})
-			}
+		if start > lastEnd {
+			blocks = append(blocks, webSearchCitedTextBlock{Text: string(textBytes[lastEnd:start])})
 		}
-
-		citedStart := support.StartIndex
-		if citedStart < lastEnd {
-			citedStart = lastEnd
-		}
-		citedText := ""
-		if citedStart < support.EndIndex {
-			start := min(int(citedStart), len(textBytes))
-			end := min(int(support.EndIndex), len(textBytes))
-			if start < end {
-				citedText = string(textBytes[start:end])
-			}
-		}
-		if citedText != "" && len(support.ChunkURLs) > 0 {
-			citation := map[string]any{
+		citedText := string(textBytes[max(start, lastEnd):end])
+		block := webSearchCitedTextBlock{Text: citedText}
+		if len(support.ChunkURLs) > 0 {
+			block.Citations = []map[string]any{{
 				"type":       "web_search_result_location",
 				"cited_text": citedText,
 				"url":        support.ChunkURLs[0],
 				"title":      support.ChunkTitle,
-			}
-			blocks = append(blocks, webSearchCitedTextBlock{
-				Text:      citedText,
-				Citations: []map[string]any{citation},
-			})
-		} else if citedText != "" {
-			blocks = append(blocks, webSearchCitedTextBlock{Text: citedText})
+			}}
 		}
-		if support.EndIndex > lastEnd {
-			lastEnd = support.EndIndex
-		}
+		blocks = append(blocks, block)
+		lastEnd = end
 	}
-	if int(lastEnd) < len(textBytes) {
+	if lastEnd < len(textBytes) {
 		blocks = append(blocks, webSearchCitedTextBlock{Text: string(textBytes[lastEnd:])})
 	}
 	return blocks
@@ -532,6 +506,8 @@ func splitRunesForWebSearch(text string, chunkSize int) []string {
 	return chunks
 }
 
+var claudeWebSearchToolUseIDCounter atomic.Uint64
+
 func newClaudeWebSearchToolUseID() string {
-	return fmt.Sprintf("srvtoolu_%d", time.Now().UnixNano())
+	return fmt.Sprintf("srvtoolu_%d_%d", time.Now().UnixNano(), claudeWebSearchToolUseIDCounter.Add(1))
 }

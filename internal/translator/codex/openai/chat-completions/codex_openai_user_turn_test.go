@@ -11,14 +11,16 @@ import (
 )
 
 const (
-	userTurnFileID     = `{"type":"file","file":{"file_id":"file-1"}}`
-	userTurnFileURL    = `{"type":"file","file":{"file_url":"https://example.test/a.pdf","filename":"a.pdf"}}`
-	userTurnEmptyFile  = `{"type":"file","file":{"filename":"a.pdf"}}`
-	userTurnEmptyAudio = `{"type":"input_audio","input_audio":{"format":"wav"}}`
-	userTurnText       = `{"type":"text","text":"keep me"}`
-	userTurnEmptyText  = `{"type":"text","text":""}`
-	userTurnInline     = `{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}}`
-	userTurnAudio      = `{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}`
+	userTurnFileID      = `{"type":"file","file":{"file_id":"file-1"}}`
+	userTurnFileURL     = `{"type":"file","file":{"file_url":"https://example.test/a.pdf","filename":"a.pdf"}}`
+	userTurnEmptyFile   = `{"type":"file","file":{"filename":"a.pdf"}}`
+	userTurnEmptyAudio  = `{"type":"input_audio","input_audio":{"format":"wav"}}`
+	userTurnText        = `{"type":"text","text":"keep me"}`
+	userTurnEmptyText   = `{"type":"text","text":""}`
+	userTurnInline      = `{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}}`
+	userTurnAudio       = `{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}`
+	userTurnInlineVideo = `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXBtcDQy"}}`
+	userTurnRemoteVideo = `{"type":"video_url","video_url":{"url":"https://example.test/clip.mp4"}}`
 )
 
 func TestConvertOpenAIRequestToCodex_RefusesAnyEmptiedUserTurn(t *testing.T) {
@@ -125,6 +127,64 @@ func TestConvertOpenAIRequestToCodex_AudioAfterHistoryStaysAudio(t *testing.T) {
 	part := ojson.GetBytesNoCopy(body, "input.2.content.0")
 	if part.Get("type").String() != "input_audio" || part.Get("input_audio.data").String() != "UklGRg==" || part.Get("input_audio.format").String() != "wav" {
 		t.Fatalf("part = %s, body = %s", part.Raw, body)
+	}
+}
+
+func TestConvertOpenAIRequestToCodex_RefusesVideoURLPart(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "mixed text and inline mp4 video_url",
+			input: `{"model":"m","messages":[{"role":"user","content":[` + userTurnText + `,` + userTurnInlineVideo + `]}]}`,
+		},
+		{
+			name:  "video_url only inline mp4",
+			input: `{"model":"m","messages":[{"role":"user","content":[` + userTurnInlineVideo + `]}]}`,
+		},
+		{
+			name:  "mixed text and remote video_url",
+			input: `{"model":"m","messages":[{"role":"user","content":[` + userTurnText + `,` + userTurnRemoteVideo + `]}]}`,
+		},
+		{
+			name:  "history then mixed text and video_url",
+			input: `{"model":"m","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":[` + userTurnText + `,` + userTurnInlineVideo + `]}]}`,
+		},
+		{
+			name:  "earlier mixed text and video_url before later text turn",
+			input: `{"model":"m","messages":[{"role":"user","content":[` + userTurnText + `,` + userTurnInlineVideo + `]},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, entry := range []struct {
+				label   string
+				convert func(string, []byte, bool) ([]byte, error)
+			}{
+				{label: "codex", convert: ConvertOpenAIRequestToCodex},
+				{label: "responses", convert: ConvertOpenAIRequestToResponses},
+			} {
+				body, errConvert := entry.convert("m", []byte(tc.input), false)
+				var unsupported *translatorcommon.UnsupportedPartError
+				if !errors.As(errConvert, &unsupported) || unsupported.Type != "video_url" || unsupported.StatusCode() != 400 || !unsupported.IsRequestScoped() {
+					t.Fatalf("%s err = %v, want 400 request-scoped unsupported content part: video_url; body = %s", entry.label, errConvert, body)
+				}
+				if got, want := errConvert.Error(), "unsupported content part: video_url"; got != want {
+					t.Fatalf("%s error text = %q, want %q", entry.label, got, want)
+				}
+				if !ojson.ValidBytes(body) {
+					t.Fatalf("%s body is not JSON: %q", entry.label, body)
+				}
+			}
+
+			envelope := sdktranslator.TranslateRequestEnvelope(context.Background(), sdktranslator.FormatOpenAI, sdktranslator.FormatCodex,
+				sdktranslator.RequestEnvelope{Format: sdktranslator.FormatOpenAI, Model: "m", Body: []byte(tc.input)})
+			var unsupported *translatorcommon.UnsupportedPartError
+			if !errors.As(envelope.Err, &unsupported) || unsupported.Type != "video_url" {
+				t.Fatalf("registry err = %v, want unsupported content part: video_url", envelope.Err)
+			}
+		})
 	}
 }
 

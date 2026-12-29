@@ -3,6 +3,7 @@ package gemini
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -235,6 +236,9 @@ func TestGeminiStreamTerminalRequiresGeneratedOutput(t *testing.T) {
 		{"thought tokens only", `{"usageMetadata":{"thoughtsTokenCount":2}}`, true},
 		{"filtered candidate tokens only", `{"cpaUsageMetadata":{"candidatesTokenCount":1}}`, true},
 		{"grounding only", `{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"source"}}]}}]}`, true},
+		{"snake grounding only", `{"candidates":[{"grounding_metadata":{"grounding_chunks":[{"web":{"title":"source"}}]}}]}`, true},
+		{"snake candidate tokens only", `{"usage_metadata":{"candidates_token_count":1}}`, true},
+		{"null functionCall part only", `{"candidates":[{"content":{"parts":[{"text":"","functionCall":null}]}}]}`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var param any
@@ -248,6 +252,25 @@ func TestGeminiStreamTerminalRequiresGeneratedOutput(t *testing.T) {
 				t.Fatalf("expected a single STOP chunk, got %s", tail)
 			}
 		})
+	}
+}
+
+func TestConvertAntigravityResponseToGeminiStream_SnakeCaseFinishReasonDoesNotSynthesizeStop(t *testing.T) {
+	ctx := context.WithValue(context.Background(), "alt", "")
+	var param any
+
+	chunk := []byte(`{"response":{"candidates":[{"finish_reason":"MAX_TOKENS"}]}}`)
+	emitted := ConvertAntigravityResponseToGemini(ctx, "gemini-3.7-flash", nil, nil, chunk, &param)
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 forwarded chunk, got %d", len(emitted))
+	}
+	if got := ojson.GetBytesNoCopy(emitted[0], "candidates.0.finish_reason").String(); got != "MAX_TOKENS" {
+		t.Fatalf("forwarded finish_reason = %q, want MAX_TOKENS; payload=%s", got, emitted[0])
+	}
+
+	tail := ConvertAntigravityResponseToGemini(ctx, "gemini-3.7-flash", nil, nil, []byte("[DONE]"), &param)
+	if len(tail) != 0 {
+		t.Fatalf("stream with snake_case finish_reason MAX_TOKENS must not synthesize contradictory STOP on [DONE], got %d chunk(s): %s", len(tail), tail[0])
 	}
 }
 
@@ -307,6 +330,128 @@ func TestAntigravityGeminiResponseAllowsWhitespace(t *testing.T) {
 			out := ConvertAntigravityResponseToGeminiNonStream(context.Background(), "", nil, nil, raw, nil)
 			if !ojson.ValidBytes(out) || string(out) != body {
 				t.Fatalf("incorrect response slice: %s", out)
+			}
+		})
+	}
+}
+
+func TestConvertAntigravityResponseToGeminiStream_PinsToolNameMapPerStream(t *testing.T) {
+	reqWithRenamedTool := []byte(`{"tools":[{"functionDeclarations":[{"name":"mcp/search"}]}]}`)
+	reqWithoutRenamedTool := []byte(`{"tools":[{"functionDeclarations":[{"name":"plain_tool"}]}]}`)
+	textChunk := []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking"}]}}]}}`)
+	toolCallChunk := []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"mcp_search","args":{"q":"test"}}}]}}]}}`)
+
+	t.Run("reuses_non_nil_map_across_chunks", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "alt", "")
+		var param any
+		_ = ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, textChunk, &param)
+		out := ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", nil, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "candidates.0.content.parts.0.functionCall.name").String(); got != "mcp/search" {
+			t.Fatalf("restored tool name = %q, want %q", got, "mcp/search")
+		}
+	})
+
+	t.Run("caches_nil_map_when_no_tool_renamed", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "alt", "")
+		var param any
+		_ = ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithoutRenamedTool, nil, textChunk, &param)
+		out := ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "candidates.0.content.parts.0.functionCall.name").String(); got != "mcp_search" {
+			t.Fatalf("tool name = %q, want %q (must not rebuild nil tool name map on later chunks)", got, "mcp_search")
+		}
+	})
+
+	t.Run("alt_array_mode_pins_map_and_handles_nil_param", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "alt", "json")
+		arrayTextChunk := []byte(`[{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}}]`)
+		arrayToolChunk := []byte(`[{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"mcp_search","args":{}}}]}}]}}]`)
+
+		var param any
+		_ = ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithoutRenamedTool, nil, arrayTextChunk, &param)
+		outCachedNil := ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, arrayToolChunk, &param)
+		if len(outCachedNil) != 1 {
+			t.Fatalf("expected 1 array output, got %d", len(outCachedNil))
+		}
+		if got := ojson.GetBytesNoCopy(outCachedNil[0], "0.candidates.0.content.parts.0.functionCall.name").String(); got != "mcp_search" {
+			t.Fatalf("alt array cached nil map tool name = %q, want %q", got, "mcp_search")
+		}
+
+		outNilParam := ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, arrayToolChunk, nil)
+		if len(outNilParam) != 1 {
+			t.Fatalf("expected 1 array output with nil param, got %d", len(outNilParam))
+		}
+		if got := ojson.GetBytesNoCopy(outNilParam[0], "0.candidates.0.content.parts.0.functionCall.name").String(); got != "mcp/search" {
+			t.Fatalf("alt array nil param tool name = %q, want %q", got, "mcp/search")
+		}
+	})
+
+	t.Run("preserves_prepopulated_map", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), "alt", "")
+		var param any = &convertAntigravityGeminiParams{
+			ToolNameMap: map[string]string{"mcp_search": "custom/search"},
+		}
+		out := ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", reqWithRenamedTool, nil, toolCallChunk, &param)
+		if len(out) != 1 {
+			t.Fatalf("expected 1 chunk output, got %d", len(out))
+		}
+		if got := ojson.GetBytesNoCopy(out[0], "candidates.0.content.parts.0.functionCall.name").String(); got != "custom/search" {
+			t.Fatalf("prepopulated tool name = %q, want %q", got, "custom/search")
+		}
+	})
+}
+
+func TestConvertAntigravityResponseToGeminiStream_ToolNameMapAllocationsBoundedPerStream(t *testing.T) {
+	buildReq := func(count int, withRenamed bool) []byte {
+		var b strings.Builder
+		b.WriteString(`{"tools":[{"functionDeclarations":[`)
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if withRenamed && i == 0 {
+				fmt.Fprintf(&b, `{"name":"mcp/tool_%02d"}`, i)
+			} else {
+				fmt.Fprintf(&b, `{"name":"tool_%02d"}`, i)
+			}
+		}
+		b.WriteString(`]}]}`)
+		return []byte(b.String())
+	}
+
+	const chunks = 100
+	ctx := context.WithValue(context.Background(), "alt", "")
+	chunk := []byte(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"delta"}]}}]}}`)
+
+	runStream := func(origReq []byte) {
+		var param any
+		for i := 0; i < chunks; i++ {
+			_ = ConvertAntigravityResponseToGemini(ctx, "gemini-2.5-pro", origReq, nil, chunk, &param)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		baselineReq []byte
+		withRenamed bool
+	}{
+		{name: "no_renamed_tools", baselineReq: nil, withRenamed: false},
+		{name: "with_renamed_tool", baselineReq: buildReq(1, true), withRenamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baselineAllocs := testing.AllocsPerRun(5, func() { runStream(tc.baselineReq) })
+			req := buildReq(32, tc.withRenamed)
+			withToolsAllocs := testing.AllocsPerRun(5, func() { runStream(req) })
+			extraAllocs := withToolsAllocs - baselineAllocs
+			// Resolving the 32-tool map once adds ~50-60 allocs per stream;
+			// rebuilding it per chunk over 100 chunks adds ~5,000+ allocs.
+			if extraAllocs > 500 {
+				t.Fatalf("extra allocs across %d chunks = %.0f (baseline=%.0f, withTools=%.0f), want <= 500", chunks, extraAllocs, baselineAllocs, withToolsAllocs)
 			}
 		})
 	}

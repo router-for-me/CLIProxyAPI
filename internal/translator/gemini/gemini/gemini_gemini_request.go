@@ -40,46 +40,75 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 				}
 				return toolDoc
 			}
-			declarations := toolResult.Get("function_declarations")
-			if camelDecls := toolResult.Get("functionDeclarations"); camelDecls.Exists() {
-				d := ensureToolDoc()
-				_ = d.SetRaw("function_declarations", camelDecls.Raw)
-				_ = d.Delete("functionDeclarations")
-				declarations = camelDecls
-			}
-
-			if declarations.IsArray() {
+			for _, declCfg := range []struct {
+				declKey        string
+				targetParamKey string
+				altParamKey    string
+			}{
+				{declKey: "functionDeclarations", targetParamKey: "parametersJsonSchema", altParamKey: "parameters_json_schema"},
+				{declKey: "function_declarations", targetParamKey: "parameters_json_schema", altParamKey: "parametersJsonSchema"},
+			} {
+				declarations := toolResult.Get(declCfg.declKey)
+				if !declarations.IsArray() {
+					continue
+				}
 				var declarationItems [][]byte
 				declarationsChanged := false
 				declarations.ForEach(func(_, declarationResult ojson.Result) bool {
-					declaration := []byte(declarationResult.Raw)
-					if parameters := declarationResult.Get("parameters"); parameters.Exists() {
-						normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parameters.Raw)
-						declDoc := ojson.NewDocString(declarationResult.Raw)
-						_ = declDoc.SetRaw("parametersJsonSchema", normalizedParams)
-						_ = declDoc.Delete("parameters")
-						declaration = declDoc.Bytes()
-						declarationsChanged = true
-					} else if parametersJSONSchema := declarationResult.Get("parametersJsonSchema"); parametersJSONSchema.Exists() {
-						if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parametersJSONSchema.Raw); normalizedParams != parametersJSONSchema.Raw {
-							declDoc := ojson.NewDocString(declarationResult.Raw)
-							_ = declDoc.SetRaw("parametersJsonSchema", normalizedParams)
-							declaration = declDoc.Bytes()
-							declarationsChanged = true
+					if !declarationResult.IsObject() {
+						declarationItems = append(declarationItems, []byte(declarationResult.Raw))
+						return true
+					}
+					var declDoc *ojson.Doc
+					ensureDeclDoc := func() *ojson.Doc {
+						if declDoc == nil {
+							declDoc = ojson.NewDocString(declarationResult.Raw)
 						}
-					} else if parametersJSONSchema := declarationResult.Get("parameters_json_schema"); parametersJSONSchema.Exists() {
-						if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(parametersJSONSchema.Raw); normalizedParams != parametersJSONSchema.Raw {
-							declDoc := ojson.NewDocString(declarationResult.Raw)
-							_ = declDoc.SetRaw("parameters_json_schema", normalizedParams)
-							declaration = declDoc.Bytes()
-							declarationsChanged = true
+						return declDoc
+					}
+					parameters := declarationResult.Get("parameters")
+					targetJSONSchema := declarationResult.Get(declCfg.targetParamKey)
+					altJSONSchema := declarationResult.Get(declCfg.altParamKey)
+					copiedProto := false
+					if parameters.IsObject() {
+						d := ensureDeclDoc()
+						_ = d.SetRaw(declCfg.targetParamKey, parameters.Raw)
+						_ = d.Delete("parameters")
+						if altJSONSchema.Exists() {
+							_ = d.Delete(declCfg.altParamKey)
+						}
+						util.NormalizeJSONSchemaNumericConstraintsDoc(d, declCfg.targetParamKey)
+						copiedProto = true
+					} else if parameters.Exists() {
+						_ = ensureDeclDoc().Delete("parameters")
+					}
+					if !copiedProto {
+						if targetJSONSchema.IsObject() {
+							if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(targetJSONSchema.Raw); normalizedParams != targetJSONSchema.Raw {
+								_ = ensureDeclDoc().SetRaw(declCfg.targetParamKey, normalizedParams)
+							}
+							if altJSONSchema.Exists() {
+								_ = ensureDeclDoc().Delete(declCfg.altParamKey)
+							}
+						} else if altJSONSchema.IsObject() {
+							if normalizedParams := util.NormalizeJSONSchemaNumericConstraints(altJSONSchema.Raw); normalizedParams != altJSONSchema.Raw {
+								_ = ensureDeclDoc().SetRaw(declCfg.altParamKey, normalizedParams)
+							}
+							if targetJSONSchema.Exists() {
+								_ = ensureDeclDoc().Delete(declCfg.targetParamKey)
+							}
 						}
 					}
-					declarationItems = append(declarationItems, declaration)
+					if declDoc != nil {
+						declarationItems = append(declarationItems, declDoc.Bytes())
+						declarationsChanged = true
+					} else {
+						declarationItems = append(declarationItems, []byte(declarationResult.Raw))
+					}
 					return true
 				})
 				if declarationsChanged {
-					_ = ensureToolDoc().SetRawBytes("function_declarations", translatorcommon.JoinRawArray(declarationItems))
+					_ = ensureToolDoc().SetRawBytes(declCfg.declKey, translatorcommon.JoinRawArray(declarationItems))
 				}
 			}
 			if toolDoc != nil {
@@ -91,7 +120,9 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 			return true
 		})
 		if toolsChanged {
-			rawJSON, _ = ojson.SetRawBytes(rawJSON, "tools", translatorcommon.JoinRawArray(toolItems))
+			rawDoc := ojson.NewDoc(rawJSON)
+			_ = rawDoc.SetRawBytes("tools", translatorcommon.JoinRawArray(toolItems))
+			rawJSON = rawDoc.Bytes()
 		}
 	}
 
@@ -103,11 +134,7 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		contents.ForEach(func(_, value ojson.Result) bool {
 			role := value.Get("role").String()
 			if role != "user" && role != "model" {
-				if translatorcommon.ContentHasGeminiFunctionResponse([]byte(value.Raw)) {
-					role = "user"
-				} else {
-					role = nextGeminiRole(prevRole)
-				}
+				role = normalizeGeminiContentRole(role, value.Raw, prevRole)
 				rolesChanged = true
 			}
 			prevRole = role
@@ -120,11 +147,7 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 				role := value.Get("role").String()
 				item := []byte(value.Raw)
 				if role != "user" && role != "model" {
-					if translatorcommon.ContentHasGeminiFunctionResponse([]byte(value.Raw)) {
-						role = "user"
-					} else {
-						role = nextGeminiRole(prevRole)
-					}
+					role = normalizeGeminiContentRole(role, value.Raw, prevRole)
 					item, _ = ojson.SetBytes(item, "role", role)
 				}
 				prevRole = role
@@ -139,11 +162,7 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		contents.ForEach(func(_ ojson.Result, value ojson.Result) bool {
 			role := value.Get("role").String()
 			if role != "user" && role != "model" {
-				if translatorcommon.ContentHasGeminiFunctionResponse([]byte(value.Raw)) {
-					role = "user"
-				} else {
-					role = nextGeminiRole(prevRole)
-				}
+				role = normalizeGeminiContentRole(role, value.Raw, prevRole)
 				if outDoc == nil {
 					outDoc = ojson.NewDoc(out)
 				}
@@ -196,23 +215,34 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		if !ojson.GetBytesNoCopy(out, cfg.container).IsObject() {
 			continue
 		}
-		if responseSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoKey); responseSchema.Exists() {
-			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseSchema.Raw)
-			d := ensureRespSchemaDoc()
-			_ = d.SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
-			_ = d.Delete(cfg.container + "." + cfg.protoKey)
-		} else if responseSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoAltKey); responseSchema.Exists() {
-			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseSchema.Raw)
-			d := ensureRespSchemaDoc()
-			_ = d.SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
-			_ = d.Delete(cfg.container + "." + cfg.protoAltKey)
-		} else if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonKey); responseJSONSchema.Exists() {
-			if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
-				_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+		protoPrimary := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoKey)
+		protoAlt := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.protoAltKey)
+		copiedProto := false
+		if protoPrimary.IsObject() {
+			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(protoPrimary.Raw)
+			_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+			copiedProto = true
+		} else if protoAlt.IsObject() {
+			normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(protoAlt.Raw)
+			_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+			copiedProto = true
+		}
+		if protoPrimary.Exists() {
+			_ = ensureRespSchemaDoc().Delete(cfg.container + "." + cfg.protoKey)
+		}
+		if protoAlt.Exists() {
+			_ = ensureRespSchemaDoc().Delete(cfg.container + "." + cfg.protoAltKey)
+		}
+		if !copiedProto {
+			if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonKey); responseJSONSchema.IsObject() {
+				if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
+					_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonKey, normalizedSchema)
+				}
 			}
-		} else if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonAltKey); responseJSONSchema.Exists() {
-			if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
-				_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonAltKey, normalizedSchema)
+			if responseJSONSchema := ojson.GetBytesNoCopy(out, cfg.container+"."+cfg.jsonAltKey); responseJSONSchema.IsObject() {
+				if normalizedSchema := util.NormalizeJSONSchemaNumericConstraints(responseJSONSchema.Raw); normalizedSchema != responseJSONSchema.Raw {
+					_ = ensureRespSchemaDoc().SetRaw(cfg.container+"."+cfg.jsonAltKey, normalizedSchema)
+				}
 			}
 		}
 	}
@@ -268,7 +298,7 @@ func backfillEmptyFunctionResponseNames(data []byte) []byte {
 		contentRaw := []byte(content.Raw)
 
 		// Collect functionCall/function_call names from model turns.
-		if role == "model" {
+		if isGeminiModelRole(role) {
 			var names []string
 			content.Get("parts").ForEach(func(_, part ojson.Result) bool {
 				if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
@@ -328,11 +358,40 @@ func backfillEmptyFunctionResponseNames(data []byte) []byte {
 	return outDoc.Bytes()
 }
 
+func canonicalizeGeminiRole(role string) (string, bool) {
+	trimmed := strings.TrimSpace(role)
+	switch {
+	case strings.EqualFold(trimmed, "user"):
+		return "user", true
+	case strings.EqualFold(trimmed, "model"):
+		return "model", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeGeminiContentRole(role, rawContent, prevRole string) string {
+	if canonicalRole, ok := canonicalizeGeminiRole(role); ok {
+		return canonicalRole
+	}
+	if translatorcommon.ContentHasGeminiFunctionResponse([]byte(rawContent)) {
+		return "user"
+	}
+	return nextGeminiRole(prevRole)
+}
+
+func isGeminiModelRole(role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "model")
+}
+
 func geminiFunctionResponseFieldKey(part ojson.Result) string {
-	if part.Get("functionResponse").Exists() {
+	if !part.IsObject() {
+		return ""
+	}
+	if part.Get("functionResponse").IsObject() {
 		return "functionResponse"
 	}
-	if part.Get("function_response").Exists() {
+	if part.Get("function_response").IsObject() {
 		return "function_response"
 	}
 	return ""
@@ -343,7 +402,7 @@ func geminiFunctionResponseNamesNeedBackfill(contents ojson.Result) (bool, []int
 	var excessResponseIndexes []int64
 	needsBackfill := false
 	contents.ForEach(func(contentIdx, content ojson.Result) bool {
-		if content.Get("role").String() == "model" {
+		if isGeminiModelRole(content.Get("role").String()) {
 			var names []string
 			content.Get("parts").ForEach(func(_, part ojson.Result) bool {
 				if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
@@ -381,7 +440,7 @@ func backfillEmptyFunctionResponseNamesLegacy(data []byte, contents ojson.Result
 	var outDoc *ojson.Doc
 	var pendingCallNames []string
 	contents.ForEach(func(contentIdx, content ojson.Result) bool {
-		if content.Get("role").String() == "model" {
+		if isGeminiModelRole(content.Get("role").String()) {
 			var names []string
 			content.Get("parts").ForEach(func(_, part ojson.Result) bool {
 				if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {

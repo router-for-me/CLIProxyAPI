@@ -1835,6 +1835,783 @@ func BenchmarkMerklePrefixMatcherMatch_100Turns(b *testing.B) {
 	}
 }
 
+func TestMerklePrefixMatcherUnbindSessionBeforePreservesLineage(t *testing.T) {
+	t.Parallel()
+
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	defer matcher.Clear()
+	namespace := "lcp:v1:test-unbind-lineage:model:caller"
+
+	// 1. Bind parent conversation trajectory.
+	parentTurns := turnsFromTexts("p1", "p2", "p3", "p4", "p5", "p6")
+	parentRes := matcher.BindWithResult(namespace, parentTurns, "auth-1")
+	if parentRes.SessionID == "" {
+		t.Fatal("expected non-empty parent session ID")
+	}
+
+	// 2. Bind compacted continuation and extend it by one turn.
+	comp1 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1")
+	comp1Res := matcher.BindWithResult(namespace, comp1, "auth-1")
+	if !comp1Res.IsCompaction || comp1Res.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("comp1 bind = %+v, want compaction with parent %q", comp1Res, parentRes.SessionID)
+	}
+	comp2 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2")
+	fps2, min2, tails2, env2 := matcher.PrepareExt(comp2)
+	if !matcher.TouchFingerprintsWithSessionID(namespace, fps2, tails2, env2, min2, "auth-1", comp1Res.SessionID) {
+		t.Fatal("expected TouchFingerprintsWithSessionID to bind comp2")
+	}
+
+	// 3. Stale UnbindSessionBefore with older generation must not unbind comp2.
+	if matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", comp1Res.AccessNumber) {
+		// comp1 has generation == comp1Res.AccessNumber so it may unbind, while comp2 remains bound.
+	}
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); !okLatest || latest.AuthID != "auth-1" {
+		t.Fatalf("comp2 should remain bound after stale-generation unbind: (%+v, %v)", latest, okLatest)
+	}
+
+	// 4. Match comp3 (extending comp2), then unbind at the current access generation.
+	comp3 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3")
+	matchBefore, okBefore := matcher.Match(namespace, comp3)
+	if !okBefore || matchBefore.SessionID != comp1Res.SessionID || matchBefore.PrefixLength != len(comp2) {
+		t.Fatalf("match before unbind = (%+v, %v), want session=%q prefix=%d", matchBefore, okBefore, comp1Res.SessionID, len(comp2))
+	}
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", matchBefore.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore to unbind session at current generation")
+	}
+
+	// 5. Route bindings are cleared for read-only session lookups (keepalive must not route).
+	if _, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); okLatest {
+		t.Fatal("PeekLatestSessionBinding should report unbound after UnbindSessionBefore")
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession after unbind = (%v, %v), want empty/false", authIDs, okLookup)
+	}
+	if authIDs, _, okPeek := matcher.PeekSession(comp1Res.SessionID); okPeek || len(authIDs) != 0 {
+		t.Fatalf("PeekSession after unbind = (%v, %v), want empty/false", authIDs, okPeek)
+	}
+
+	// 6. Prefix lineage and compaction identity remain intact with PreviousAuthID preserved.
+	matchAfter, okAfter := matcher.Match(namespace, comp3)
+	if !okAfter {
+		t.Fatal("expected comp3 to keep matching preserved lineage after UnbindSessionBefore")
+	}
+	if matchAfter.AuthID != "" {
+		t.Fatalf("matchAfter.AuthID = %q, want empty", matchAfter.AuthID)
+	}
+	if matchAfter.PreviousAuthID != "auth-1" {
+		t.Fatalf("matchAfter.PreviousAuthID = %q, want auth-1", matchAfter.PreviousAuthID)
+	}
+	if matchAfter.SessionID != comp1Res.SessionID {
+		t.Fatalf("matchAfter.SessionID = %q, want %q", matchAfter.SessionID, comp1Res.SessionID)
+	}
+	if matchAfter.ParentSessionID != parentRes.SessionID {
+		t.Fatalf("matchAfter.ParentSessionID = %q, want %q", matchAfter.ParentSessionID, parentRes.SessionID)
+	}
+	if !matchAfter.IsCompaction || matchAfter.PrefixLength != len(comp2) {
+		t.Fatalf("matchAfter = %+v, want IsCompaction=true PrefixLength=%d", matchAfter, len(comp2))
+	}
+
+	// 7. Rebinding to the same auth keeps CrossAccount=false; rebinding to a different auth sets CrossAccount=true.
+	fps3, min3, tails3, env3 := matcher.PrepareExt(comp3)
+	sameBind := matcher.BindFingerprintsWithSessionID(namespace, fps3, tails3, env3, min3, "auth-1", matchAfter.SessionID)
+	if sameBind.SessionID != comp1Res.SessionID || sameBind.CrossAccount {
+		t.Fatalf("same-auth rebind = %+v, want session=%q CrossAccount=false", sameBind, comp1Res.SessionID)
+	}
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-1", sameBind.AccessNumber) {
+		t.Fatal("expected second UnbindSessionBefore to succeed")
+	}
+	otherBind := matcher.BindFingerprintsWithSessionID(namespace, fps3, tails3, env3, min3, "auth-2", comp1Res.SessionID)
+	if otherBind.SessionID != comp1Res.SessionID || !otherBind.CrossAccount {
+		t.Fatalf("cross-auth rebind = %+v, want session=%q CrossAccount=true", otherBind, comp1Res.SessionID)
+	}
+
+	// 8. If auth-2 is later unbound while an older trajectory still points to auth-1,
+	// PeekLatestSessionBinding must report unbound rather than falling back to stale auth-1.
+	comp4 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3", "c4")
+	fps4, min4, tails4, env4 := matcher.PrepareExt(comp4)
+	matcher.BindFingerprintsWithSessionID(namespace, fps2, tails2, env2, min2, "auth-1", comp1Res.SessionID)
+	latestBind := matcher.BindFingerprintsWithSessionID(namespace, fps4, tails4, env4, min4, "auth-2", comp1Res.SessionID)
+	if !matcher.UnbindSessionBefore(namespace, comp1Res.SessionID, "auth-2", latestBind.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-2) to succeed")
+	}
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); okLatest {
+		t.Fatalf("PeekLatestSessionBinding fell back to stale older auth after latest auth unbound: %+v", latest)
+	}
+	if authIDs, _, okLookup := matcher.LookupSession(comp1Res.SessionID); okLookup || len(authIDs) != 0 {
+		t.Fatalf("LookupSession fell back to stale older auth after latest auth unbound: (%v, %v)", authIDs, okLookup)
+	}
+
+	// Rebinding a newer trajectory must not be invalidated if an older unbound group is later matched.
+	comp5 := turnsFromTexts("summary-of-p1-p3", "p4", "p5", "p6", "c1", "c2", "c3", "c4", "c5")
+	fps5, min5, tails5, env5 := matcher.PrepareExt(comp5)
+	matcher.BindFingerprintsWithSessionID(namespace, fps5, tails5, env5, min5, "auth-3", comp1Res.SessionID)
+	// Mutating Match on older unbound comp4 bumps comp4.lastAccessNumber but must NOT invalidate auth-3.
+	_, _ = matcher.Match(namespace, comp4)
+	if latest, okLatest := matcher.PeekLatestSessionBinding(comp1Res.SessionID); !okLatest || latest.AuthID != "auth-3" {
+		t.Fatalf("PeekLatestSessionBinding after matching older unbound group = (%+v, %v), want auth-3", latest, okLatest)
+	}
+
+	// 9. Touching an unbound group with a different auth must mark CrossAccount=true.
+	matcher2 := NewMerklePrefixMatcher(time.Hour)
+	defer matcher2.Clear()
+	root := turnsFromTexts("t1", "t2")
+	fpsRoot, minRoot, tailsRoot, envRoot := matcher2.PrepareExt(root)
+	rootRes := matcher2.BindFingerprintsWithContext(namespace, fpsRoot, tailsRoot, envRoot, minRoot, "auth-a")
+	if !matcher2.UnbindSessionBefore(namespace, rootRes.SessionID, "auth-a", rootRes.AccessNumber) {
+		t.Fatal("expected UnbindSessionBefore(auth-a) to succeed")
+	}
+	if !matcher2.TouchFingerprintsWithSessionID(namespace, fpsRoot, tailsRoot, envRoot, minRoot, "auth-b", rootRes.SessionID) {
+		t.Fatal("expected TouchFingerprintsWithSessionID(auth-b) on unbound group to succeed")
+	}
+	if latest, okLatest := matcher2.PeekLatestSessionBinding(rootRes.SessionID); !okLatest || latest.AuthID != "auth-b" || !latest.CrossAccount {
+		t.Fatalf("PeekLatestSessionBinding after cross-auth touch on unbound group = (%+v, %v), want auth-b CrossAccount=true", latest, okLatest)
+	}
+}
+
+func TestMerklePrefixMatcherCompactionSessionIDStableAcrossTurnGrowth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("head_summary_compaction", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-head:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+		}
+		parentRes := matcher.BindWithResult(namespace, parent, "auth-1")
+
+		compShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-A"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+		compLong := append(append([]CanonicalTurn(nil), compShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a4"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u5"}}},
+		)
+		compDifferentSummary := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "summary-B"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u3"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "a3"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "u4"}}},
+		}
+
+		mShort, okShort := matcher.Peek(namespace, compShort)
+		mLong, okLong := matcher.Peek(namespace, compLong)
+		mDiff, okDiff := matcher.Peek(namespace, compDifferentSummary)
+		if !okShort || !okLong || !okDiff {
+			t.Fatalf("expected all compaction matches to succeed: short=%v long=%v diff=%v", okShort, okLong, okDiff)
+		}
+		if mShort.ParentSessionID != parentRes.SessionID || mLong.ParentSessionID != parentRes.SessionID {
+			t.Fatalf("unexpected parent session IDs: short=%q long=%q want=%q", mShort.ParentSessionID, mLong.ParentSessionID, parentRes.SessionID)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("head compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mDiff.SessionID {
+			t.Fatalf("distinct compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+
+	t.Run("mid_conversation_compaction_preserving_initial_prefix", func(t *testing.T) {
+		t.Parallel()
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		defer matcher.Clear()
+		namespace := "lcp:v1:test-comp-stable-mid:model:caller"
+
+		parent := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "drop-u1"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "drop-a1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+		}
+		matcher.BindWithResult(namespace, parent, "auth-1")
+
+		midShort := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-1"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+		midLong := append(append([]CanonicalTurn(nil), midShort...),
+			CanonicalTurn{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "new-a3"}}},
+			CanonicalTurn{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u4"}}},
+		)
+		midOther := []CanonicalTurn{
+			{Role: "system", Parts: []CanonicalPart{{Kind: "text", Value: "sys"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "keep-u0"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "keep-a0"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "mid-summary-2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "tail-u2"}}},
+			{Role: "assistant", Parts: []CanonicalPart{{Kind: "text", Value: "tail-a2"}}},
+			{Role: "user", Parts: []CanonicalPart{{Kind: "text", Value: "new-u3"}}},
+		}
+
+		mShort, okShort := matcher.Peek(namespace, midShort)
+		mLong, okLong := matcher.Peek(namespace, midLong)
+		mOther, okOther := matcher.Peek(namespace, midOther)
+		if !okShort || !okLong || !okOther {
+			t.Fatalf("expected all mid-compaction matches to succeed: short=%v long=%v other=%v", okShort, okLong, okOther)
+		}
+		if mShort.SessionID != mLong.SessionID {
+			t.Fatalf("mid compaction sessionID drifted across turn growth: short=%q long=%q", mShort.SessionID, mLong.SessionID)
+		}
+		if mShort.SessionID == mOther.SessionID {
+			t.Fatalf("distinct mid-compaction summaries collided on sessionID %q", mShort.SessionID)
+		}
+	})
+}
+
+func TestExtractCanonicalTurnsEmptyTextBesideGeminiToolPart(t *testing.T) {
+	t.Parallel()
+
+	withEmptyCall := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"text":"","functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	withoutEmptyCall := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+
+	turnsWithEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withEmptyCall)
+	turnsWithoutEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withoutEmptyCall)
+	if len(turnsWithEmpty) != 2 || len(turnsWithoutEmpty) != 2 {
+		t.Fatalf("turn counts mismatch: withEmpty=%d (%#v), withoutEmpty=%d (%#v)", len(turnsWithEmpty), turnsWithEmpty, len(turnsWithoutEmpty), turnsWithoutEmpty)
+	}
+	if len(turnsWithEmpty[1].Parts) != 1 || turnsWithEmpty[1].Parts[0].Kind != "tool:function_call" {
+		t.Fatalf("unexpected assistant parts with empty text: %#v", turnsWithEmpty[1].Parts)
+	}
+	if FastTurnFingerprint(turnsWithEmpty[1]) != FastTurnFingerprint(turnsWithoutEmpty[1]) {
+		t.Fatalf("empty text beside functionCall changed fingerprint: %s != %s", FastTurnFingerprint(turnsWithEmpty[1]), FastTurnFingerprint(turnsWithoutEmpty[1]))
+	}
+
+	withEmptyResp := []byte(`{"contents":[{"role":"user","parts":[{"text":"","functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	withoutEmptyResp := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	respWithEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withEmptyResp)
+	respWithoutEmpty := ExtractCanonicalTurns(sdktranslator.FormatGemini, withoutEmptyResp)
+	if len(respWithEmpty) != 1 || len(respWithoutEmpty) != 1 {
+		t.Fatalf("functionResponse turn counts mismatch: withEmpty=%d withoutEmpty=%d", len(respWithEmpty), len(respWithoutEmpty))
+	}
+	if FastTurnFingerprint(respWithEmpty[0]) != FastTurnFingerprint(respWithoutEmpty[0]) {
+		t.Fatalf("empty text beside functionResponse changed fingerprint: %s != %s", FastTurnFingerprint(respWithEmpty[0]), FastTurnFingerprint(respWithoutEmpty[0]))
+	}
+
+	combined := []byte(`{"contents":[{"role":"model","parts":[{"text":"calling tool","functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	separate := []byte(`{"contents":[{"role":"model","parts":[{"text":"calling tool"},{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	combinedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, combined)
+	separateTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, separate)
+	if len(combinedTurns) != 1 || len(combinedTurns[0].Parts) != 2 {
+		t.Fatalf("expected non-empty text and functionCall to both be preserved: %#v", combinedTurns)
+	}
+	if FastTurnFingerprint(combinedTurns[0]) != FastTurnFingerprint(separateTurns[0]) {
+		t.Fatalf("non-empty text beside functionCall differed from separate parts: %s != %s", FastTurnFingerprint(combinedTurns[0]), FastTurnFingerprint(separateTurns[0]))
+	}
+
+	sigOnlyEmptyText := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"","thoughtSignature":"sig-only"}]}]}`)
+	sigOnlyTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, sigOnlyEmptyText)
+	if len(sigOnlyTurns) != 1 {
+		t.Fatalf("empty text with only thoughtSignature should be dropped, got %#v", sigOnlyTurns)
+	}
+}
+
+func TestFastTurnFingerprintStripsVolatileThoughtSignatureMetadata(t *testing.T) {
+	t.Parallel()
+
+	baseCall := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+	variants := []struct {
+		name    string
+		payload []byte
+	}{
+		{
+			name:    "camelCase thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-abc-123"}]}]}`),
+		},
+		{
+			name:    "snake_case thought_signature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thought_signature":"sig-xyz-456"}]}]}`),
+		},
+		{
+			name:    "extra_content google thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thoughtSignature":"sig-extra-1"}}}]}]}`),
+		},
+		{
+			name:    "extra_content google thought_signature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"sig-extra-2"}}}]}]}`),
+		},
+		{
+			name:    "empty text plus thoughtSignature",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"text":"","functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-combo"}]}]}`),
+		},
+		{
+			name:    "duplicate thoughtSignature keys",
+			payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-dup-1","thoughtSignature":"sig-dup-2","thought_signature":"sig-dup-3"}]}]}`),
+		},
+	}
+
+	baseTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, baseCall)
+	if len(baseTurns) != 1 {
+		t.Fatalf("unexpected base turns: %#v", baseTurns)
+	}
+	baseFP := FastTurnFingerprint(baseTurns[0])
+
+	for _, tc := range variants {
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, tc.payload)
+		if len(turns) != 1 {
+			t.Fatalf("%s: unexpected turn count %d: %#v", tc.name, len(turns), turns)
+		}
+		if got := FastTurnFingerprint(turns[0]); got != baseFP {
+			t.Fatalf("%s: fingerprint = %s, want %s (part=%#v)", tc.name, got, baseFP, turns[0].Parts)
+		}
+	}
+
+	// Verify >16 KiB tool call parts also strip volatile signature metadata before sampling/hashing.
+	largeArg := strings.Repeat("x", 20*1024)
+	largeUnsigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"write_file","args":{"content":%q}}}]}]}`, largeArg))
+	largeSigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"write_file","args":{"content":%q}},"thoughtSignature":"volatile-large-sig"}]}]}`, largeArg))
+	largeUnsignedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, largeUnsigned)
+	largeSignedTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSigned)
+	if FastTurnFingerprint(largeUnsignedTurns[0]) != FastTurnFingerprint(largeSignedTurns[0]) {
+		t.Fatalf("large functionCall fingerprint changed with thoughtSignature")
+	}
+
+	// Verify Gemini functionResponse also strips volatile signature metadata.
+	respUnsigned := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}}}]}]}`)
+	respSigned := []byte(`{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"ok":true}},"thoughtSignature":"resp-sig"}]}]}`)
+	if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, respUnsigned)[0]) !=
+		FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, respSigned)[0]) {
+		t.Fatalf("functionResponse fingerprint changed with thoughtSignature")
+	}
+
+	// Verify non-signature metadata under extra_content.google is preserved while signatures are stripped.
+	metaWithoutSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"trace_id":"keep-me"}}}]}]}`)
+	metaWithSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extra_content":{"google":{"thought_signature":"drop-me","trace_id":"keep-me"}}}]}]}`)
+	metaFP := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithoutSig)[0])
+	if got := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithSig)[0]); got != metaFP {
+		t.Fatalf("extra_content non-signature metadata + signature mismatch: got %s, want %s", got, metaFP)
+	}
+	if metaFP == baseFP {
+		t.Fatalf("non-signature extra_content metadata was unexpectedly stripped")
+	}
+
+	// Verify OpenAI tool_calls extra_content.google.thought_signature is stripped.
+	openAIUnsigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`)
+	openAISigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"},"extra_content":{"google":{"thought_signature":"sig-openai"}}}]}]}`)
+	if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAIUnsigned)[0]) !=
+		FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAISigned)[0]) {
+		t.Fatalf("OpenAI tool_call fingerprint changed with extra_content.google.thought_signature")
+	}
+
+	// Verify Matcher prefix match succeeds without false fork when thoughtSignature is scrubbed on follow-up.
+	matcher := NewMerklePrefixMatcher(time.Hour)
+	ns := "lcp:v1:gemini:test:sig"
+	turn1 := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"thoughtSignature":"sig-turn1"}]}]}`)
+	turn2 := []byte(`{"contents":[{"role":"user","parts":[{"text":"read a.go"}]},{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]},{"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"content":"ok"}}}]}]}`)
+	matcher.Bind(ns, ExtractCanonicalTurns(sdktranslator.FormatGemini, turn1), "auth-1")
+	match, ok := matcher.Match(ns, ExtractCanonicalTurns(sdktranslator.FormatGemini, turn2))
+	if !ok || match.AuthID != "auth-1" || match.PrefixLength != 2 || match.IsFork {
+		t.Fatalf("expected non-fork prefix match of length 2 after signature scrubbing, got ok=%v match=%+v", ok, match)
+	}
+}
+
+func TestFastTurnFingerprintLargeSystemPromptVariableLengthTimestamp(t *testing.T) {
+	t.Parallel()
+
+	base := strings.Repeat("System prompt instructions for large context payload. ", 400) // > 16 KiB
+
+	// Tail timestamps with different byte lengths ("Z" vs ".123456Z" vs ".123456+08:00").
+	promptTail1 := base + "\nTimestamp: 2026-08-28T12:00:00Z\n"
+	promptTail2 := base + "\nTimestamp: 2026-08-28T12:00:00.123456Z\n"
+	promptTail3 := base + "\nTimestamp: 2026-08-28T12:00:00.123456+08:00\n"
+
+	for _, tc := range []struct {
+		name   string
+		format sdktranslator.Format
+		wrap   func(string) []byte
+	}{
+		{
+			name:   "openai",
+			format: sdktranslator.FormatOpenAI,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q},{"role":"user","content":"hello"}]}`, s))
+			},
+		},
+		{
+			name:   "gemini",
+			format: sdktranslator.FormatGemini,
+			wrap: func(s string) []byte {
+				return []byte(fmt.Sprintf(`{"systemInstruction":{"parts":[{"text":%q}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`, s))
+			},
+		},
+	} {
+		t1 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail1))
+		t2 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail2))
+		t3 := ExtractCanonicalTurns(tc.format, tc.wrap(promptTail3))
+		if len(t1) != 2 || len(t2) != 2 || len(t3) != 2 {
+			t.Fatalf("%s: unexpected turn counts: %d %d %d", tc.name, len(t1), len(t2), len(t3))
+		}
+		if !t1[0].Parts[0].Sampled || !t2[0].Parts[0].Sampled || !t3[0].Parts[0].Sampled {
+			t.Fatalf("%s: expected large system prompts to be sampled", tc.name)
+		}
+		if t1[0].Parts[0].OriginalSize != t2[0].Parts[0].OriginalSize || t1[0].Parts[0].OriginalSize != t3[0].Parts[0].OriginalSize {
+			t.Fatalf("%s: normalized OriginalSize differed across variable-length timestamps: %d vs %d vs %d",
+				tc.name, t1[0].Parts[0].OriginalSize, t2[0].Parts[0].OriginalSize, t3[0].Parts[0].OriginalSize)
+		}
+		fp1 := FastTurnFingerprint(t1[0])
+		fp2 := FastTurnFingerprint(t2[0])
+		fp3 := FastTurnFingerprint(t3[0])
+		if fp1 != fp2 || fp1 != fp3 {
+			t.Fatalf("%s: large system prompt fingerprints differed across variable-length tail timestamps:\nfp1=%s (size=%d)\nfp2=%s (size=%d)\nfp3=%s (size=%d)",
+				tc.name, fp1, t1[0].Parts[0].OriginalSize, fp2, t2[0].Parts[0].OriginalSize, fp3, t3[0].Parts[0].OriginalSize)
+		}
+	}
+
+	// Head timestamps with different byte lengths should not shift sparseSample offsets either.
+	promptHead1 := "Timestamp: 2026-08-28T12:00:00Z\n" + base
+	promptHead2 := "Timestamp: 2026-08-28T12:00:00.987654321+08:00\n" + base
+	h1 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead1)))
+	h2 := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, promptHead2)))
+	if FastTurnFingerprint(h1[0]) != FastTurnFingerprint(h2[0]) {
+		t.Fatalf("large system prompt fingerprints differed across variable-length head timestamps: size1=%d size2=%d",
+			h1[0].Parts[0].OriginalSize, h2[0].Parts[0].OriginalSize)
+	}
+
+	// Distinct normalized lengths with identical sparse samples (e.g. 20 KiB vs 24 KiB of 'A') must stay distinguishable.
+	sys20K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 20*1024))))
+	sys24K := ExtractCanonicalTurns(sdktranslator.FormatOpenAI, []byte(fmt.Sprintf(`{"messages":[{"role":"system","content":%q}]}`, strings.Repeat("A", 24*1024))))
+	if sys20K[0].Parts[0].Value != sys24K[0].Parts[0].Value {
+		t.Fatalf("expected identical sparse samples for repeated-char system prompts")
+	}
+	if FastTurnFingerprint(sys20K[0]) == FastTurnFingerprint(sys24K[0]) {
+		t.Fatalf("distinct normalized system prompt lengths collided in FastTurnFingerprint")
+	}
+	if EnvironmentDigest(sys20K) == EnvironmentDigest(sys24K) {
+		t.Fatalf("distinct normalized system prompt lengths collided in EnvironmentDigest")
+	}
+}
+
+func TestExtractCanonicalTurnsIgnoresProtoJSONNullFields(t *testing.T) {
+	t.Parallel()
+
+	baseGemini := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+	baseTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, baseGemini)
+	if len(baseTurns) != 1 {
+		t.Fatalf("unexpected base turns: %#v", baseTurns)
+	}
+	baseFP := FastTurnFingerprint(baseTurns[0])
+
+	t.Run("null systemInstruction does not emit null turn or shift LCP prefix", func(t *testing.T) {
+		t.Parallel()
+		withNullSys := []byte(`{"systemInstruction":null,"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, withNullSys)
+		if len(turns) != 1 {
+			t.Fatalf("expected 1 turn when systemInstruction is null, got %d: %#v", len(turns), turns)
+		}
+		if turns[0].Role != "user" || FastTurnFingerprint(turns[0]) != baseFP {
+			t.Fatalf("null systemInstruction altered turn or fingerprint: %#v", turns[0])
+		}
+
+		matcher := NewMerklePrefixMatcher(time.Hour)
+		ns := "lcp:v1:gemini:null-system"
+		matcher.Bind(ns, baseTurns, "auth-1")
+		match, ok := matcher.Match(ns, turns)
+		if !ok || match.AuthID != "auth-1" || match.PrefixLength != 1 || match.IsFork {
+			t.Fatalf("expected non-fork prefix match with systemInstruction:null, got ok=%v match=%+v", ok, match)
+		}
+	})
+
+	t.Run("null systemInstruction falls back to system_instruction", func(t *testing.T) {
+		t.Parallel()
+		snakeOnly := []byte(`{"system_instruction":{"parts":[{"text":"Be helpful"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		withNullCamel := []byte(`{"systemInstruction":null,"system_instruction":{"parts":[{"text":"Be helpful"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		wantTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, snakeOnly)
+		gotTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, withNullCamel)
+		if len(gotTurns) != len(wantTurns) || len(gotTurns) != 2 {
+			t.Fatalf("expected 2 turns, got %d (want %d): %#v", len(gotTurns), len(wantTurns), gotTurns)
+		}
+		for i := range wantTurns {
+			if gotTurns[i].Role != wantTurns[i].Role || FastTurnFingerprint(gotTurns[i]) != FastTurnFingerprint(wantTurns[i]) {
+				t.Fatalf("turn %d mismatch: got=%#v want=%#v", i, gotTurns[i], wantTurns[i])
+			}
+		}
+	})
+
+	t.Run("null cachedContent falls back to cached_content", func(t *testing.T) {
+		t.Parallel()
+		snakeOnly := []byte(`{"cached_content":"cachedContents/abc","contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		withNullCamel := []byte(`{"cachedContent":null,"cached_content":"cachedContents/abc","contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+		wantTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, snakeOnly)
+		gotTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, withNullCamel)
+		if len(gotTurns) != len(wantTurns) || len(gotTurns) != 2 {
+			t.Fatalf("expected 2 turns, got %d (want %d): %#v", len(gotTurns), len(wantTurns), gotTurns)
+		}
+		if FastTurnFingerprint(gotTurns[0]) != FastTurnFingerprint(wantTurns[0]) {
+			t.Fatalf("cached_content fallback turn mismatch: got=%#v want=%#v", gotTurns[0], wantTurns[0])
+		}
+	})
+
+	t.Run("null parts and null part elements are ignored", func(t *testing.T) {
+		t.Parallel()
+		withNullParts := []byte(`{"contents":[{"role":"user","parts":null},{"role":"user","parts":[null,{"text":"hello"}]}]}`)
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, withNullParts)
+		if len(turns) != 1 {
+			t.Fatalf("expected 1 turn after ignoring null parts, got %d: %#v", len(turns), turns)
+		}
+		if FastTurnFingerprint(turns[0]) != baseFP {
+			t.Fatalf("null parts changed fingerprint: got=%#v want=%#v", turns[0], baseTurns[0])
+		}
+	})
+
+	t.Run("null contents unwraps nested request and null request does not clobber root", func(t *testing.T) {
+		t.Parallel()
+		nullContentsWithReq := []byte(`{"contents":null,"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, nullContentsWithReq)
+		if len(turns) != 1 || FastTurnFingerprint(turns[0]) != baseFP {
+			t.Fatalf("expected unwrapped request turn when contents is null, got %#v", turns)
+		}
+
+		nullReqWithSys := []byte(`{"request":null,"systemInstruction":{"parts":[{"text":"Be helpful"}]}}`)
+		sysTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, nullReqWithSys)
+		if len(sysTurns) != 1 || sysTurns[0].Role != "system" {
+			t.Fatalf("expected system turn preserved when request is null, got %#v", sysTurns)
+		}
+	})
+
+	t.Run("null systemInstruction does not mis-infer format as Gemini", func(t *testing.T) {
+		t.Parallel()
+		openAIWithNullSys := []byte(`{"systemInstruction":null,"messages":[{"role":"user","content":"hello"}]}`)
+		turns := ExtractCanonicalTurns("", openAIWithNullSys)
+		if len(turns) != 1 || turns[0].Role != "user" || FastTurnFingerprint(turns[0]) != baseFP {
+			t.Fatalf("expected OpenAI messages turn when systemInstruction is null, got %#v", turns)
+		}
+	})
+
+	t.Run("interactions null system_instruction falls back to systemInstruction", func(t *testing.T) {
+		t.Parallel()
+		payload := []byte(`{"system_instruction":null,"systemInstruction":"Be helpful","input":"hello"}`)
+		turns := ExtractCanonicalTurns(sdktranslator.FormatInteractions, payload)
+		if len(turns) != 2 || turns[0].Role != "system" || turns[1].Role != "user" {
+			t.Fatalf("expected system + user turns for interactions fallback, got %#v", turns)
+		}
+		if len(turns[0].Parts) != 1 || turns[0].Parts[0].Value != "Be helpful" {
+			t.Fatalf("unexpected system turn parts: %#v", turns[0].Parts)
+		}
+	})
+
+	t.Run("null tool and media fields on text part do not misclassify part", func(t *testing.T) {
+		t.Parallel()
+		payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello","functionCall":null,"inlineData":null}]}]}`)
+		turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, payload)
+		if len(turns) != 1 || len(turns[0].Parts) != 1 || turns[0].Parts[0].Kind != "text" || FastTurnFingerprint(turns[0]) != baseFP {
+			t.Fatalf("expected plain text part when tool/media fields are null, got %#v", turns)
+		}
+	})
+
+	t.Run("trailing null beyond maxCanonicalPartsPerTurn does not trigger truncation marker", func(t *testing.T) {
+		t.Parallel()
+		var exact, withTrailingNull strings.Builder
+		exact.WriteString(`{"contents":[{"role":"user","parts":[`)
+		withTrailingNull.WriteString(`{"contents":[{"role":"user","parts":[`)
+		for i := 0; i < maxCanonicalPartsPerTurn; i++ {
+			if i > 0 {
+				exact.WriteByte(',')
+				withTrailingNull.WriteByte(',')
+			}
+			part := fmt.Sprintf(`{"text":"p-%d"}`, i)
+			exact.WriteString(part)
+			withTrailingNull.WriteString(part)
+		}
+		exact.WriteString(`]}]}`)
+		withTrailingNull.WriteString(`,null]}]}`)
+
+		exactTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, []byte(exact.String()))
+		nullTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, []byte(withTrailingNull.String()))
+		if len(exactTurns) != 1 || len(nullTurns) != 1 {
+			t.Fatalf("unexpected turn counts: exact=%d withNull=%d", len(exactTurns), len(nullTurns))
+		}
+		if len(nullTurns[0].Parts) != maxCanonicalPartsPerTurn {
+			t.Fatalf("trailing null created extra/truncation part: len=%d last=%#v", len(nullTurns[0].Parts), nullTurns[0].Parts[len(nullTurns[0].Parts)-1])
+		}
+		if FastTurnFingerprint(exactTurns[0]) != FastTurnFingerprint(nullTurns[0]) {
+			t.Fatalf("trailing null beyond maxCanonicalPartsPerTurn changed LCP fingerprint")
+		}
+	})
+}
+
+func TestExtractCanonicalTurnsGeminiOmittedRoleDefaultsToUser(t *testing.T) {
+	t.Parallel()
+
+	explicitUser := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+	baseTurns := ExtractCanonicalTurns(sdktranslator.FormatGemini, explicitUser)
+	if len(baseTurns) != 1 {
+		t.Fatalf("unexpected base turns: %#v", baseTurns)
+	}
+	baseFP := FastTurnFingerprint(baseTurns[0])
+
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{
+			name:    "omitted role",
+			payload: []byte(`{"contents":[{"parts":[{"text":"hello"}]}]}`),
+		},
+		{
+			name:    "empty string role",
+			payload: []byte(`{"contents":[{"role":"","parts":[{"text":"hello"}]}]}`),
+		},
+		{
+			name:    "null role",
+			payload: []byte(`{"contents":[{"role":null,"parts":[{"text":"hello"}]}]}`),
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			turns := ExtractCanonicalTurns(sdktranslator.FormatGemini, tc.payload)
+			if len(turns) != 1 {
+				t.Fatalf("expected 1 turn, got %d: %#v", len(turns), turns)
+			}
+			if turns[0].Role != "user" {
+				t.Fatalf("role = %q, want user", turns[0].Role)
+			}
+			if FastTurnFingerprint(turns[0]) != baseFP {
+				t.Fatalf("fingerprint mismatch for %s: got=%s want=%s", tc.name, FastTurnFingerprint(turns[0]), baseFP)
+			}
+		})
+	}
+}
+
+func TestFastTurnFingerprintStripsCamelCaseExtraContentAndMediaThoughtSignatures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tool parts strip camelCase extraContent signatures while preserving sibling metadata", func(t *testing.T) {
+		t.Parallel()
+		baseCall := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}]}`)
+		baseFP := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, baseCall)[0])
+
+		variants := []struct {
+			name    string
+			payload []byte
+		}{
+			{
+				name:    "extraContent google thoughtSignature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extraContent":{"google":{"thoughtSignature":"sig-camel-1"}}}]}]}`),
+			},
+			{
+				name:    "extraContent google thought_signature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extraContent":{"google":{"thought_signature":"sig-camel-2"}}}]}]}`),
+			},
+			{
+				name:    "extraContent direct thoughtSignature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extraContent":{"thoughtSignature":"sig-camel-3"}}]}]}`),
+			},
+		}
+		for _, tc := range variants {
+			got := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, tc.payload)[0])
+			if got != baseFP {
+				t.Fatalf("%s: fingerprint = %s, want %s", tc.name, got, baseFP)
+			}
+		}
+
+		metaWithoutSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extraContent":{"google":{"trace_id":"keep-me"}}}]}]}`)
+		metaWithSig := []byte(`{"contents":[{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}},"extraContent":{"google":{"thoughtSignature":"drop-me","trace_id":"keep-me"}}}]}]}`)
+		metaFP := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithoutSig)[0])
+		if got := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, metaWithSig)[0]); got != metaFP {
+			t.Fatalf("extraContent sibling metadata mismatch: got %s, want %s", got, metaFP)
+		}
+		if metaFP == baseFP {
+			t.Fatalf("non-signature extraContent metadata was unexpectedly stripped")
+		}
+
+		openAIUnsigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`)
+		openAISigned := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"},"extraContent":{"google":{"thoughtSignature":"sig-openai-camel"}}}]}]}`)
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAIUnsigned)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatOpenAI, openAISigned)[0]) {
+			t.Fatalf("OpenAI tool_call fingerprint changed with extraContent.google.thoughtSignature")
+		}
+	})
+
+	t.Run("media parts strip thoughtSignature and extraContent signatures", func(t *testing.T) {
+		t.Parallel()
+		inlineBase := []byte(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"RklOQUxfSU1BR0U="}}]}]}`)
+		inlineBaseFP := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, inlineBase)[0])
+
+		inlineVariants := []struct {
+			name    string
+			payload []byte
+		}{
+			{
+				name:    "inlineData thoughtSignature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"RklOQUxfSU1BR0U="},"thoughtSignature":"EjQKDg=="}]}]}`),
+			},
+			{
+				name:    "inlineData thought_signature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"RklOQUxfSU1BR0U="},"thought_signature":"sig-snake"}]}]}`),
+			},
+			{
+				name:    "inlineData extraContent google thoughtSignature",
+				payload: []byte(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"RklOQUxfSU1BR0U="},"extraContent":{"google":{"thoughtSignature":"sig-extra"}}}]}]}`),
+			},
+		}
+		for _, tc := range inlineVariants {
+			got := FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, tc.payload)[0])
+			if got != inlineBaseFP {
+				t.Fatalf("%s: fingerprint = %s, want %s", tc.name, got, inlineBaseFP)
+			}
+		}
+
+		fileBase := []byte(`{"contents":[{"role":"model","parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://bucket/a.png"}}]}]}`)
+		fileSigned := []byte(`{"contents":[{"role":"model","parts":[{"fileData":{"mimeType":"image/png","fileUri":"gs://bucket/a.png"},"thoughtSignature":"sig-file"}]}]}`)
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, fileBase)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, fileSigned)[0]) {
+			t.Fatalf("fileData media part fingerprint changed with thoughtSignature")
+		}
+
+		largeImg := strings.Repeat("QUJD", 5*1024)
+		largeUnsigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":%q}}]}]}`, largeImg))
+		largeSigned := []byte(fmt.Sprintf(`{"contents":[{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":%q},"thoughtSignature":"sig-large-img"}]}]}`, largeImg))
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeUnsigned)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSigned)[0]) {
+			t.Fatalf("large media part fingerprint changed with thoughtSignature")
+		}
+
+		// Pretty-printed/spaced large media part must produce identical fingerprints with or without volatile signatures.
+		largeSpacedUnsigned := []byte(fmt.Sprintf(`{ "contents": [ { "role": "model", "parts": [ { "inlineData": { "mimeType": "image/png", "data": %q } } ] } ] }`, largeImg))
+		largeSpacedSigned := []byte(fmt.Sprintf(`{ "contents": [ { "role": "model", "parts": [ { "inlineData": { "mimeType": "image/png", "data": %q }, "thoughtSignature": "sig-large-spaced" } ] } ] }`, largeImg))
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSpacedUnsigned)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSpacedSigned)[0]) {
+			t.Fatalf("spaced large media part fingerprint changed with thoughtSignature")
+		}
+
+		largeSpacedMetaUnsigned := []byte(fmt.Sprintf(`{ "contents": [ { "role": "model", "parts": [ { "inlineData": { "mimeType": "image/png", "data": %q }, "extraContent": { "google": { "trace_id": "keep" } } } ] } ] }`, largeImg))
+		largeSpacedMetaSigned := []byte(fmt.Sprintf(`{ "contents": [ { "role": "model", "parts": [ { "inlineData": { "mimeType": "image/png", "data": %q }, "extraContent": { "google": { "thoughtSignature": "drop", "trace_id": "keep" } } } ] } ] }`, largeImg))
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSpacedMetaUnsigned)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, largeSpacedMetaSigned)[0]) {
+			t.Fatalf("spaced large media part with extraContent metadata changed fingerprint with thoughtSignature")
+		}
+
+		execBase := []byte(`{"contents":[{"role":"model","parts":[{"executableCode":{"language":"PYTHON","code":"print(1)"}}]}]}`)
+		execSigned := []byte(`{"contents":[{"role":"model","parts":[{"executableCode":{"language":"PYTHON","code":"print(1)"},"thoughtSignature":"sig-code"}]}]}`)
+		if FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, execBase)[0]) !=
+			FastTurnFingerprint(ExtractCanonicalTurns(sdktranslator.FormatGemini, execSigned)[0]) {
+			t.Fatalf("generic Gemini JSON part fingerprint changed with thoughtSignature")
+		}
+	})
+}
+
 func turnsFromTexts(values ...string) []CanonicalTurn {
 	turns := make([]CanonicalTurn, 0, len(values))
 	for _, value := range values {

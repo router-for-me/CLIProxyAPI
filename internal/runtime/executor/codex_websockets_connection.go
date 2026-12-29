@@ -89,6 +89,24 @@ func writeCodexWebsocketMessage(sess *codexWebsocketSession, conn *websocket.Con
 	return writeWebsocketPayloadMessage("codex", sess, conn, payload)
 }
 
+// Only a request-owned socket can be closed to interrupt a blocked upload.
+// Once the write completes, the read loop handles cancellation itself.
+func writeCodexWebsocketRequest(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, closer *websocketConnectionCloser, payload []byte) error {
+	if sess == nil || !sess.ephemeral || cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return writeCodexWebsocketMessage(sess, conn, payload)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = closer.Close() })
+	defer stop()
+	errSend := writeCodexWebsocketMessage(sess, conn, payload)
+	if errCtx := ctx.Err(); errCtx != nil {
+		return errCtx
+	}
+	return errSend
+}
+
 func mapCodexWebsocketWriteError(sess *codexWebsocketSession, conn *websocket.Conn, err error) error {
 	if err == nil || sess == nil || conn == nil {
 		return err
@@ -190,6 +208,9 @@ func buildCodexWebsocketRequestBody(body []byte) []byte {
 func frameCodexWebsocketRequestBody(body []byte) []byte {
 	if len(body) == 0 {
 		return nil
+	}
+	if current := ojson.GetBytesNoCopy(body, "type"); current.Type == ojson.String && current.Raw == `"response.create"` {
+		return body
 	}
 	wsReqBody, errSet := ojson.SetBytes(body, "type", "response.create")
 	if errSet == nil && len(wsReqBody) > 0 {
@@ -302,8 +323,17 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 			return dialer
 		}
 		dialer.Proxy = nil
-		dialer.NetDialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-			return socksDialer.Dial(network, addr)
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			contextDialer, ok := socksDialer.(proxy.ContextDialer)
+			if !ok {
+				return nil, errors.New("codex websockets executor: SOCKS5 dialer does not support context cancellation")
+			}
+			conn, errDial := contextDialer.DialContext(ctx, network, addr)
+			// SOCKS interrupts a blocked handshake via a socket deadline.
+			if errDial != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return conn, errDial
 		}
 	case "http", "https":
 		dialer.Proxy = http.ProxyURL(setting.URL)

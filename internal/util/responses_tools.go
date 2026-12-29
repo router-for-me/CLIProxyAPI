@@ -103,21 +103,24 @@ func responsesToolSourcesFromGetter(get func(string) ojson.Result, includeClient
 		}
 	}
 	appendSource(get("tools"), 0)
-	if input := get("input"); input.Exists() && input.IsArray() {
+	input := get("input")
+	hasInputArray := input.Exists() && input.IsArray()
+	if hasInputArray {
 		input.ForEach(func(_, item ojson.Result) bool {
 			if item.Get("type").String() == "additional_tools" {
 				appendSource(item.Get("tools"), 1)
 			}
 			return true
 		})
-		if includeClientToolSearch {
-			input.ForEach(func(_, item ojson.Result) bool {
-				if item.Get("type").String() == ResponsesToolSearchOutputType && IsResponsesClientToolSearchItem(item) {
-					appendSource(item.Get("tools"), ResponsesDiscoveredToolPriority)
-				}
-				return true
-			})
-		}
+	}
+	appendSource(get("additional_tools"), 1)
+	if hasInputArray && includeClientToolSearch {
+		input.ForEach(func(_, item ojson.Result) bool {
+			if item.Get("type").String() == ResponsesToolSearchOutputType && IsResponsesClientToolSearchItem(item) {
+				appendSource(item.Get("tools"), ResponsesDiscoveredToolPriority)
+			}
+			return true
+		})
 	}
 	return sources
 }
@@ -150,6 +153,40 @@ func ResponsesToolDescription(tool ojson.Result) string {
 		return description
 	}
 	return tool.Get("function.description").String()
+}
+
+// ResponsesCustomToolDescription returns the description for a bridged
+// non-apply_patch Responses custom tool. When format.type is "grammar" with a
+// non-empty definition, the JSON input wrapper contract and grammar definition
+// are appended so cross-protocol translators do not silently drop constraints.
+func ResponsesCustomToolDescription(tool ojson.Result) string {
+	description := ResponsesToolDescription(tool)
+	format := tool.Get("format")
+	if !format.IsObject() || !strings.EqualFold(strings.TrimSpace(format.Get("type").String()), "grammar") {
+		return description
+	}
+	syntax := strings.TrimSpace(format.Get("syntax").String())
+	definition := format.Get("definition").String()
+	if definition == "" {
+		if nested := format.Get("grammar"); nested.IsObject() {
+			if syntax == "" {
+				syntax = strings.TrimSpace(nested.Get("syntax").String())
+			}
+			definition = nested.Get("definition").String()
+		}
+	}
+	if definition == "" {
+		return description
+	}
+	header := "Input grammar:"
+	if syntax != "" {
+		header = fmt.Sprintf("Input grammar (%s):", syntax)
+	}
+	guidance := "Call this tool with a JSON object whose input field matches the following grammar.\n\n" + header + "\n" + definition
+	if strings.TrimSpace(description) == "" {
+		return guidance
+	}
+	return strings.TrimRight(description, " \t\r\n") + "\n\n" + guidance
 }
 
 func responsesToolDescription(tool ojson.Result) string {
@@ -531,6 +568,9 @@ func buildGeminiFunctionDeclarations(root ojson.Result, withDeclarations bool) (
 			_ = funcDeclDoc.Set("description", applypatch.Description(desc.Tool))
 			_ = funcDeclDoc.SetRawBytes("parametersJsonSchema", applypatch.Parameters())
 		} else if desc.ToolType == "custom" {
+			if customDesc := ResponsesCustomToolDescription(desc.Tool); customDesc != "" {
+				_ = funcDeclDoc.Set("description", customDesc)
+			}
 			_ = funcDeclDoc.SetRaw("parametersJsonSchema", `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`)
 		} else if desc.ClientSearch {
 			_ = funcDeclDoc.SetRawBytes("parametersJsonSchema", buildGeminiToolSearchParametersSchema(desc.Tool))

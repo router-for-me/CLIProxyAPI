@@ -594,7 +594,7 @@ func TestV8MigrationPreservesEmptyLegacyContainers(t *testing.T) {
 		{"claude", "upstream.claude"}, {"claude-code", "upstream.claude"},
 		{"claude-header-defaults", "upstream.claude.header-defaults"},
 		{"antigravity", "oauth.providers.antigravity"}, {"antigravity.connection-pool", "oauth.providers.antigravity.connection-pool"},
-		{"xai", "upstream.xai"}, {"devin", "oauth.providers.devin"},
+		{"xai", "upstream.xai"}, {"meta", "upstream.meta"}, {"meta.connection-pool", "upstream.meta.connection-pool"}, {"devin", "oauth.providers.devin"},
 	} {
 		for _, empty := range []string{"{}", "null"} {
 			t.Run(section.old+"/"+empty, func(t *testing.T) {
@@ -952,7 +952,6 @@ func TestV8SecretHashPreservesSourceReferences(t *testing.T) {
 	}{
 		{"v8 alias", "defaults: &management\n  secret-key: " + secret + "\n  allow-remote: true\nmanagement: *management\nother: *management\n", "management", true},
 		{"v8 merge", "defaults: &management\n  secret-key: " + secret + "\n  allow-remote: true\nmanagement: {<<: *management, allow-remote: false}\nother: *management\n", "management", false},
-		{"v8 scalar alias", "password: &password " + secret + "\nmanagement: {secret-key: *password, allow-remote: true}\n", "management", true},
 		{"v8 root merge", "defaults: &root\n  management: {secret-key: " + secret + ", allow-remote: true}\n<<: *root\n", "management", true},
 		{"v8 wins legacy", "remote-management: {secret-key: stale-secret, allow-remote: false}\ndefaults: &management {secret-key: " + secret + ", allow-remote: true}\nmanagement: *management\n", "management", true},
 		{"legacy alias", "defaults: &management\n  secret-key: " + secret + "\n  allow-remote: true\nremote-management: *management\nother: *management\n", "remote-management", true},
@@ -1023,5 +1022,23 @@ func TestV8ExampleDocumentsSessionAffinityCompactionGuidance(t *testing.T) {
 		if !strings.Contains(comment, required) {
 			t.Fatalf("routing.session-affinity comment in config.example.yaml is missing %q; got:\n%s", required, comment)
 		}
+	}
+}
+
+func TestV8RoutingSessionAffinityRebindOnModelsRoundTrip(t *testing.T) {
+	raw := []byte(`routing:
+  session-affinity: true
+  session-affinity-rebind-on: "any"
+  session-affinity-rebind-on-models:
+    - "claude-fable-5-2"
+    - "claude-sonnet-5-5"
+`)
+	var cfg Config
+	if errUnmarshal := yaml.Unmarshal(raw, &cfg); errUnmarshal != nil {
+		t.Fatalf("yaml.Unmarshal: %v", errUnmarshal)
+	}
+	want := []string{"claude-fable-5-2", "claude-sonnet-5-5"}
+	if !reflect.DeepEqual(cfg.Routing.SessionAffinityRebindOnModels, want) {
+		t.Fatalf("SessionAffinityRebindOnModels = %#v, want %#v", cfg.Routing.SessionAffinityRebindOnModels, want)
 	}
 }

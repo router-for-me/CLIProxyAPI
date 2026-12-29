@@ -15,13 +15,13 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	anthropicCallbackPort = 54545
-	codexCallbackPort     = 1455
-)
+const anthropicCallbackPort = 54545
+
+var codexCallbackPort = 1455
 
 type callbackForwarder struct {
 	provider string
+	port     int
 	server   *http.Server
 	done     chan struct{}
 }
@@ -47,6 +47,15 @@ func isWebUIRequest(c *gin.Context) bool {
 }
 
 func startCallbackForwarder(port int, provider, targetBase string) (*callbackForwarder, error) {
+	return startCallbackForwarderWithTargetResolver(port, provider, func(*http.Request) string {
+		return targetBase
+	})
+}
+
+func startCallbackForwarderWithTargetResolver(port int, provider string, resolveTarget func(*http.Request) string) (*callbackForwarder, error) {
+	if resolveTarget == nil {
+		return nil, fmt.Errorf("callback forwarder target resolver is required")
+	}
 	callbackForwardersMu.Lock()
 	prev := callbackForwarders[port]
 	if prev != nil {
@@ -63,9 +72,17 @@ func startCallbackForwarder(port int, provider, targetBase string) (*callbackFor
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	boundPort := port
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr != nil {
+		boundPort = tcpAddr.Port
+	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := targetBase
+		target := resolveTarget(r)
+		if target == "" {
+			http.Error(w, "callback target unavailable", http.StatusInternalServerError)
+			return
+		}
 		if raw := r.URL.RawQuery; raw != "" {
 			if strings.Contains(target, "?") {
 				target = target + "&" + raw
@@ -93,6 +110,7 @@ func startCallbackForwarder(port int, provider, targetBase string) (*callbackFor
 
 	forwarder := &callbackForwarder{
 		provider: provider,
+		port:     boundPort,
 		server:   srv,
 		done:     done,
 	}
@@ -137,6 +155,17 @@ func stopForwarderInstance(port int, forwarder *callbackForwarder) {
 	}
 
 	log.Infof("callback forwarder on port %d stopped", port)
+}
+
+func (h *Handler) resolveCodexCallbackForwardTarget(r *http.Request, codexTargetURL, siwcTargetURL string) string {
+	if r != nil && r.URL != nil {
+		if state := strings.TrimSpace(r.URL.Query().Get("state")); state != "" {
+			if session, ok := oauthSessions.Get(state); ok && session.SIWC != nil && session.SIWC.owner == h {
+				return siwcTargetURL
+			}
+		}
+	}
+	return codexTargetURL
 }
 
 func (h *Handler) managementCallbackURL(path string) (string, error) {
