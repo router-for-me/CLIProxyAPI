@@ -129,10 +129,23 @@ func (o *CodexAuth) GenerateSIWCReauthURL(clientID, state, nonce, deviceID, redi
 
 func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clientID, deviceID string, requireIDToken bool) (result *CodexSIWCTokenData, errResult error) {
 	stage := "request-create"
+	var diagResp *http.Response
+	var diagBody []byte
+	var diagCause error
 	defer func() {
-		if form.Get("grant_type") == "refresh_token" && errResult != nil && !isNonRetryableRefreshErr(errResult) && !IsRefreshPreSendError(errResult) && !IsRefreshOutcomeUnknown(errResult) {
-			errResult = &RefreshOutcomeUnknownError{Stage: stage, Cause: errResult}
+		if form.Get("grant_type") != "refresh_token" || errResult == nil || IsRefreshPreSendError(errResult) || IsRefreshOutcomeUnknown(errResult) {
+			return
 		}
+		cause := diagCause
+		if cause == nil {
+			cause = errResult
+		}
+		diag := newRefreshFailureDiagnostic(cause, diagResp, diagBody)
+		if isNonRetryableRefreshErr(errResult) {
+			errResult = &refreshRejectedError{Cause: errResult, Diagnostic: diag}
+			return
+		}
+		errResult = &RefreshOutcomeUnknownError{Stage: stage, Cause: errResult, Diagnostic: diag}
 	}()
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, siwcTokenEndpointURL, strings.NewReader(form.Encode()))
 	if errReq != nil {
@@ -159,14 +172,17 @@ func (o *CodexAuth) requestSIWCToken(ctx context.Context, form url.Values, clien
 			log.Errorf("SIWC token response body close error: %v", errClose)
 		}
 	}()
+	diagResp = resp
 
 	stage = "response-read"
 	body, errRead := io.ReadAll(resp.Body)
+	diagBody = body
 	if errRead != nil {
 		return nil, fmt.Errorf("failed to read SIWC token response: %w", errRead)
 	}
 	if resp.StatusCode != http.StatusOK {
 		stage = "response-status"
+		diagCause = fmt.Errorf("OpenAI OAuth token request failed (%d)", resp.StatusCode)
 		if requestID := strings.TrimSpace(resp.Header.Get("x-request-id")); requestID != "" {
 			return nil, fmt.Errorf("OpenAI OAuth token request failed (%d, request_id=%q): %s", resp.StatusCode, requestID, strings.TrimSpace(string(body)))
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 )
 
@@ -87,11 +90,108 @@ func IsRefreshPreSendError(err error) bool {
 	return errors.As(err, &preSend)
 }
 
+const maxRefreshFailureDiagnosticBodyBytes = 256 * 1024
+
+// RefreshFailureDiagnostic records the raw failure cause and any HTTP response
+// observed during a failed OAuth refresh inside the protected refresh journal
+// receipt for post-mortem diagnosis and manual credential recovery.
+type RefreshFailureDiagnostic struct {
+	OccurredAt    string      `json:"occurred_at,omitempty"`
+	GrantSHA256   string      `json:"grant_sha256,omitempty"`
+	ClientID      string      `json:"client_id,omitempty"`
+	Error         string      `json:"error,omitempty"`
+	StatusCode    int         `json:"status_code,omitempty"`
+	RequestID     string      `json:"request_id,omitempty"`
+	Headers       http.Header `json:"headers,omitempty"`
+	BytesReceived *int64      `json:"bytes_received,omitempty"`
+	Body          string      `json:"body,omitempty"`
+	BodyBase64    string      `json:"body_base64,omitempty"`
+	BodyTruncated bool        `json:"body_truncated,omitempty"`
+}
+
+func newRefreshFailureDiagnostic(cause error, resp *http.Response, body []byte) *RefreshFailureDiagnostic {
+	diag := &RefreshFailureDiagnostic{
+		OccurredAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if cause != nil {
+		diag.Error = cause.Error()
+	}
+	if resp != nil {
+		diag.StatusCode = resp.StatusCode
+		if reqID := strings.TrimSpace(resp.Header.Get("x-request-id")); reqID != "" {
+			diag.RequestID = reqID
+		} else if reqID := strings.TrimSpace(resp.Header.Get("openai-request-id")); reqID != "" {
+			diag.RequestID = reqID
+		}
+		if len(resp.Header) > 0 {
+			diag.Headers = resp.Header.Clone()
+		}
+		received := int64(len(body))
+		diag.BytesReceived = &received
+		captured := body
+		if len(captured) > maxRefreshFailureDiagnosticBodyBytes {
+			captured = captured[:maxRefreshFailureDiagnosticBodyBytes]
+			diag.BodyTruncated = true
+		}
+		if len(captured) > 0 {
+			if utf8.Valid(captured) {
+				diag.Body = string(captured)
+			} else {
+				diag.BodyBase64 = base64.StdEncoding.EncodeToString(captured)
+			}
+		}
+	}
+	return diag
+}
+
+func finalizeRefreshFailureDiagnostic(base *RefreshFailureDiagnostic, cause error, grantSHA256, clientID string) *RefreshFailureDiagnostic {
+	var diag RefreshFailureDiagnostic
+	if base != nil {
+		diag = *base
+		if base.Headers != nil {
+			diag.Headers = base.Headers.Clone()
+		}
+		if base.BytesReceived != nil {
+			received := *base.BytesReceived
+			diag.BytesReceived = &received
+		}
+	}
+	if diag.OccurredAt == "" {
+		diag.OccurredAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if diag.Error == "" && cause != nil {
+		diag.Error = cause.Error()
+	}
+	diag.GrantSHA256 = grantSHA256
+	diag.ClientID = clientID
+	return &diag
+}
+
+type refreshRejectedError struct {
+	Cause      error
+	Diagnostic *RefreshFailureDiagnostic
+}
+
+func (e *refreshRejectedError) Error() string {
+	if e == nil || e.Cause == nil {
+		return ""
+	}
+	return e.Cause.Error()
+}
+
+func (e *refreshRejectedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
 // RefreshOutcomeUnknownError preserves the stage without exposing transport URLs,
 // response bodies, or credentials in diagnostic messages.
 type RefreshOutcomeUnknownError struct {
-	Stage string
-	Cause error
+	Stage      string
+	Cause      error
+	Diagnostic *RefreshFailureDiagnostic
 }
 
 func (e *RefreshOutcomeUnknownError) Error() string {
@@ -233,8 +333,33 @@ func journalRefresh[T any](ctx context.Context, journal RefreshJournal, clientID
 		var outcome *RefreshOutcomeUnknownError
 		if errors.As(errRun, &outcome) {
 			errSet = doc.Set("stage", outcome.Stage)
+			if errSet == nil {
+				diag := finalizeRefreshFailureDiagnostic(outcome.Diagnostic, outcome.Cause, key, clientID)
+				if rawDiag, errMarshal := json.Marshal(diag); errMarshal != nil {
+					errSet = errMarshal
+				} else {
+					errSet = doc.SetRawBytes("failure", rawDiag)
+				}
+			}
 		} else {
 			errSet = doc.Set("rejected", refreshRejectionCode(errRun))
+			if errSet == nil {
+				var rejected *refreshRejectedError
+				var baseDiag *RefreshFailureDiagnostic
+				cause := errRun
+				if errors.As(errRun, &rejected) && rejected != nil {
+					baseDiag = rejected.Diagnostic
+					if rejected.Cause != nil {
+						cause = rejected.Cause
+					}
+				}
+				diag := finalizeRefreshFailureDiagnostic(baseDiag, cause, key, clientID)
+				if rawDiag, errMarshal := json.Marshal(diag); errMarshal != nil {
+					errSet = errMarshal
+				} else {
+					errSet = doc.SetRawBytes("failure", rawDiag)
+				}
+			}
 		}
 	}
 	if errSet != nil {

@@ -257,15 +257,24 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 
 	body, errRead := io.ReadAll(resp.Body)
 	if errRead != nil {
-		return nil, &RefreshOutcomeUnknownError{Stage: "response-read", Cause: errRead}
+		return nil, &RefreshOutcomeUnknownError{
+			Stage:      "response-read",
+			Cause:      errRead,
+			Diagnostic: newRefreshFailureDiagnostic(errRead, resp, body),
+		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		errResponse := fmt.Errorf("token refresh failed with status %d: %s", resp.StatusCode, string(body))
+		diag := newRefreshFailureDiagnostic(fmt.Errorf("token refresh failed with status %d", resp.StatusCode), resp, body)
 		if isNonRetryableRefreshErr(errResponse) {
-			return nil, errResponse
+			return nil, &refreshRejectedError{Cause: errResponse, Diagnostic: diag}
 		}
-		return nil, &RefreshOutcomeUnknownError{Stage: "response-status", Cause: errResponse}
+		return nil, &RefreshOutcomeUnknownError{
+			Stage:      "response-status",
+			Cause:      errResponse,
+			Diagnostic: diag,
+		}
 	}
 
 	var tokenResp struct {
@@ -277,7 +286,12 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 	}
 
 	if !ojson.ValidBytes(body) {
-		return nil, &RefreshOutcomeUnknownError{Stage: "response-decode"}
+		errDecode := errors.New("token refresh response is not valid JSON")
+		return nil, &RefreshOutcomeUnknownError{
+			Stage:      "response-decode",
+			Cause:      errDecode,
+			Diagnostic: newRefreshFailureDiagnostic(errDecode, resp, body),
+		}
 	}
 	response := ojson.ParseBytes(body)
 	tokenResp.AccessToken = response.Get("access_token").String()
@@ -285,7 +299,12 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 	tokenResp.IDToken = response.Get("id_token").String()
 	tokenResp.ExpiresIn = int(response.Get("expires_in").Int())
 	if response.Get("access_token").Type != ojson.String || strings.TrimSpace(tokenResp.AccessToken) == "" || response.Get("expires_in").Type != ojson.Number || tokenResp.ExpiresIn <= 0 || response.Get("refresh_token").Type != ojson.String || strings.TrimSpace(tokenResp.RefreshToken) == "" {
-		return nil, &RefreshOutcomeUnknownError{Stage: "response-decode"}
+		errDecode := errors.New("token refresh response missing required token fields")
+		return nil, &RefreshOutcomeUnknownError{
+			Stage:      "response-decode",
+			Cause:      errDecode,
+			Diagnostic: newRefreshFailureDiagnostic(errDecode, resp, body),
+		}
 	}
 
 	// Extract account ID from ID token
