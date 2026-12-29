@@ -592,6 +592,74 @@ func TestSyncLiveModelsStalledReadHoldsUpOnlyItsCredential(t *testing.T) {
 	}
 }
 
+// capabilityExecutor records what each request it executes was bound to.
+type capabilityExecutor struct {
+	funcIssue7431Executor
+	models []string
+	bound  []*ModelInfo
+	bodies []string
+}
+
+func (e *capabilityExecutor) Execute(_ context.Context, _ *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	info, _ := coreauth.ResolvedModelInfo(req)
+	body, errApply := helps.ApplyRequestThinking(req.Payload, req, opts, "openai-response", "codex", e.provider)
+	e.models, e.bound, e.bodies = append(e.models, req.Model), append(e.bound, info), append(e.bodies, string(body))
+	return cliproxyexecutor.Response{Payload: []byte(`{}`)}, errApply
+}
+
+func TestLiveModelsKeepTheirCapabilitiesUnderAnotherName(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, alias, route string
+	}{
+		{"the provider's name", "", "", "%s"},
+		{"a forced prefix", "team", "", "team/%s"},
+		{"an alias", "", "renamed", "renamed"},
+		{"an alias behind a forced prefix", "team", "renamed", "team/renamed"},
+	} {
+		for provider, live := range map[string]struct{ id, body string }{
+			"claude": {"claude-zz-live", `{"data":[{"id":"claude-zz-live","max_input_tokens":654321}]}`},
+			"codex": {"gpt-zz-live", `{"models":[{"slug":"gpt-zz-live","visibility":"list","context_window":654321,"supports_reasoning_effort_updates":true,
+				"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}`},
+		} {
+			t.Run(tc.name+"/"+provider, func(t *testing.T) {
+				server := newFakeModelList(t, writeBody(live.body)).server
+				cfg := liveModelsConfig(true, true)
+				cfg.ForceModelPrefix = true
+				if tc.alias != "" {
+					cfg.OAuthModelAlias = map[string][]internalconfig.OAuthModelAlias{provider: {{Name: live.id, Alias: tc.alias}}}
+				}
+				s := newLiveModelsTestService(cfg)
+				s.coreManager.SetConfig(cfg)
+				s.coreManager.SetOAuthModelAlias(cfg.OAuthModelAlias)
+				auth := claudeOAuthAuth(t.Name(), server.URL, "token", "a@example.com")
+				if provider == "codex" {
+					auth = codexOAuthAuth(t.Name(), server.URL, "token", "acct-1", "pro")
+				}
+				auth.Prefix = tc.prefix
+				putAuth(t, s, auth)
+				syncLiveModelsAndWait(t, s, time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+
+				executor := &capabilityExecutor{funcIssue7431Executor: funcIssue7431Executor{provider: provider}}
+				s.coreManager.RegisterExecutor(executor)
+				route := strings.ReplaceAll(tc.route, "%s", live.id)
+				payload := []byte(`{"input":[{"type":"configuration_update","reasoning":{"effort":"high"}}]}`)
+				if _, errExecute := s.coreManager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: route, Payload: payload}, cliproxyexecutor.Options{}); errExecute != nil {
+					t.Fatalf("Execute(%s) error = %v", route, errExecute)
+				}
+				if len(executor.models) != 1 || executor.models[0] != live.id {
+					t.Fatalf("executed models = %v, want %s", executor.models, live.id)
+				}
+				if provider == "codex" && !strings.Contains(executor.bodies[0], "configuration_update") {
+					t.Fatalf("the request lost its configuration_update item: %s", executor.bodies[0])
+				}
+				if info := executor.bound[0]; info == nil || info.ID != live.id || info.ContextLength != 654321 {
+					t.Fatalf("bound definition = %+v, want what the provider reported", info)
+				}
+			})
+		}
+	}
+}
+
 func TestSyncLiveModelsSettingOffRemovesAdditions(t *testing.T) {
 	knownClaude := registry.GetClaudeModels()[0].ID
 	claude := newFakeModelList(t, writeBody(`{"data":[{"id":"claude-zz-live"}]}`))

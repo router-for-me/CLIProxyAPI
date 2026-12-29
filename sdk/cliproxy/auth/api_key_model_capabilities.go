@@ -215,6 +215,9 @@ func attachResolvedAPIKeyModelInfo(routing *apiKeyModelRoutingSnapshot, req clip
 		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
 	}
 	if !ok {
+		modelInfo, ok = lookupLiveOAuthModelCapability(auth, upstreamModel)
+	}
+	if !ok {
 		_, hadAPIKey := req.Metadata[resolvedAPIKeyModelInfoMetadataKey]
 		_, hadOAuth := req.Metadata[resolvedCodexOAuthModelInfoMetadataKey]
 		if !hadAPIKey && !hadOAuth {
@@ -268,6 +271,31 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
 	for _, model := range models {
 		if model != nil && strings.EqualFold(model.ID, selected) {
+			return model, true
+		}
+	}
+	return nil, false
+}
+
+// lookupLiveOAuthModelCapability returns the definition of a model that a
+// Claude or Codex OAuth credential serves and the catalog does not list. A
+// prefix or an alias can publish it only under another name, so it is found
+// among the credential's own models, by the upstream model behind each of them.
+func lookupLiveOAuthModelCapability(auth *Auth, upstreamModel string) (*registry.ModelInfo, bool) {
+	if auth == nil || auth.AuthKind() != AuthKindOAuth {
+		return nil, false
+	}
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if provider != "claude" && provider != "codex" {
+		return nil, false
+	}
+	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	if selected == "" || registry.LookupStaticModelInfoByChannel(selected, provider) != nil {
+		return nil, false
+	}
+	for _, model := range registry.GetGlobalRegistry().GetModelsForClient(auth.ID) {
+		if model != nil && (strings.EqualFold(model.ID, selected) || strings.EqualFold(strings.TrimSpace(model.MetadataModelID), selected)) {
+			model.ID = selected
 			return model, true
 		}
 	}
