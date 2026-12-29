@@ -470,6 +470,33 @@ func TestSyncLiveModelsRegistersAndRoutesDiscoveredModels(t *testing.T) {
 	}
 }
 
+func TestSyncLiveModelsUsesTheCredentialsTransport(t *testing.T) {
+	claude := newFakeModelList(t, writeBody(`{"data":[{"id":"claude-zz-live"}]}`))
+	codex := newFakeModelList(t, writeBody(`{"models":[{"slug":"gpt-zz-live"}]}`))
+	s := newLiveModelsTestService(liveModelsConfig(true, true))
+	var mu sync.Mutex
+	carried := make(map[string]string)
+	s.coreManager.SetRoundTripperProvider(copilotAccountTransport(func(auth *coreauth.Auth) http.RoundTripper {
+		return copilotCatalogTransport(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			carried[auth.ID] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			mu.Unlock()
+			return http.DefaultTransport.RoundTrip(r)
+		})
+	}))
+	claudeAuth := claudeOAuthAuth(t.Name()+"-claude", claude.server.URL, "claude-a", "a@example.com")
+	codexAuth := codexOAuthAuth(t.Name()+"-codex", codex.server.URL, "codex-a", "acct-1", "pro")
+	putAuth(t, s, claudeAuth)
+	putAuth(t, s, codexAuth)
+	syncLiveModelsAndWait(t, s, time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := map[string]string{claudeAuth.ID: "claude-a", codexAuth.ID: "codex-a"}; !reflect.DeepEqual(carried, want) {
+		t.Fatalf("the credentials' transports carried %v, want %v", carried, want)
+	}
+}
+
 func TestSyncLiveModelsReregistersChangedDefinitions(t *testing.T) {
 	claude := newFakeModelList(t, writeBody(`{"data":[{"id":"claude-zz-live","display_name":"Before","max_input_tokens":1000}]}`))
 	s := newLiveModelsTestService(liveModelsConfig(true, false))

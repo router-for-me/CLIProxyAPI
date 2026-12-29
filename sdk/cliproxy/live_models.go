@@ -263,7 +263,7 @@ func (s *Service) syncLiveModels(ctx context.Context, now time.Time) {
 func (s *Service) readLiveModels(ctx context.Context, provider string, auth *coreauth.Auth, key string, now time.Time) {
 	next := now.Add(liveModelSyncInterval)
 	defer func() { s.liveModels.finish(key, next) }()
-	discovered, errFetch := discovery.Fetch(ctx, s.currentConfig(), auth)
+	discovered, errFetch := discovery.Fetch(s.coreManager.WithAuthTransport(ctx, auth), s.currentConfig(), auth)
 	if errFetch != nil {
 		next = now.Add(liveModelSyncRetryBackoff)
 		log.WithFields(log.Fields{"provider": provider, "auth_id": auth.ID}).Debugf("live models: read failed, keeping the models found before: %v", errFetch)
