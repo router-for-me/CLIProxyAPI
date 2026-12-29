@@ -2938,6 +2938,51 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 	return selected, nil
 }
 
+// SelectOpenAIAPIKey schedules a local OpenAI-compatible or Codex key publishing
+// model. A nil result without an error means the name has no API-key route.
+// Realtime can reserve names published by Codex OAuth even during cooldown.
+func (m *Manager) SelectOpenAIAPIKey(ctx context.Context, model string, preferCodexOAuth bool, opts cliproxyexecutor.Options) (*Auth, error) {
+	if m == nil || m.HomeEnabled() || strings.TrimSpace(model) == "" {
+		return nil, nil
+	}
+	reg := registry.GetGlobalRegistry()
+	var providers []string
+	excluded := make(map[string]struct{})
+	m.mu.RLock()
+	for _, a := range m.auths {
+		if isAuthDisabled(a) {
+			continue
+		}
+		provider := executorKeyFromAuth(a)
+		if provider != "codex" && !isConfiguredOpenAICompatAuth(a) {
+			continue
+		}
+		published := reg.ClientSupportsModel(a.ID, model)
+		if published && preferCodexOAuth && provider == "codex" && a.AuthKind() == AuthKindOAuth {
+			m.mu.RUnlock()
+			return nil, nil
+		}
+		if !published || a.AuthKind() != AuthKindAPIKey || authAttribute(a, AttributeAPIKey) == "" {
+			excluded[a.ID] = struct{}{}
+			continue
+		}
+		if !slices.Contains(providers, provider) {
+			providers = append(providers, provider)
+		}
+	}
+	m.mu.RUnlock()
+	if len(providers) == 0 {
+		return nil, nil
+	}
+	slices.Sort(providers)
+	ctx = withRequiredAuthKind(m.withCodexClientRequest(ctx, false, true, opts.Headers), AuthKindAPIKey)
+	selected, _, _, errPick := m.pickNextMixedLegacy(ctx, providers, model, opts, excluded)
+	if errPick != nil {
+		return nil, unwrapExecutionBoundaryError(errPick)
+	}
+	return selected, nil
+}
+
 // SelectAuthWithCredentialPolicy selects one local credential allowed by a fixed policy.
 func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, model, policy string, opts cliproxyexecutor.Options) (*Auth, error) {
 	if m != nil && m.HomeEnabled() {
