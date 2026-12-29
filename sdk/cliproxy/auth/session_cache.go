@@ -2100,8 +2100,11 @@ func (c *SessionCache) latestSessionBindingWithProviderLocked(sessionID string, 
 		return "", nil, "", "", false, false
 	}
 	var latest sessionEntry
-	crossAccount := false
-	firstAuthID := ""
+	// Failover history is scoped to the selected binding's real provider:
+	// independent bindings on other providers (e.g. Codex then Antigravity in
+	// a mixed pool) must not make the latest credential look already failed over.
+	crossAccountByProvider := make(map[string]bool)
+	firstAuthByProvider := make(map[string]string)
 	visited := map[string]struct{}{sessionID: {}}
 	queue := []string{sessionID}
 	visitedKeys := make(map[string]struct{})
@@ -2130,12 +2133,12 @@ func (c *SessionCache) latestSessionBindingWithProviderLocked(sessionID string, 
 			}
 			visitedKeys[key] = struct{}{}
 			if entry.crossAccount {
-				crossAccount = true
+				crossAccountByProvider[entry.binding.provider] = true
 			}
-			if firstAuthID == "" {
-				firstAuthID = entry.authID
+			if firstAuthID, seen := firstAuthByProvider[entry.binding.provider]; !seen {
+				firstAuthByProvider[entry.binding.provider] = entry.authID
 			} else if entry.authID != firstAuthID {
-				crossAccount = true
+				crossAccountByProvider[entry.binding.provider] = true
 			}
 			if entry.binding.sequence > latest.binding.sequence {
 				latest = entry
@@ -2156,7 +2159,7 @@ func (c *SessionCache) latestSessionBindingWithProviderLocked(sessionID string, 
 	if len(latest.binding.aliasSessionIDs) > 0 {
 		aliasIDs = append([]string(nil), latest.binding.aliasSessionIDs...)
 	}
-	return canonical, aliasIDs, latest.authID, latest.binding.provider, crossAccount, true
+	return canonical, aliasIDs, latest.authID, latest.binding.provider, crossAccountByProvider[latest.binding.provider], true
 }
 
 // latestParentAffinityAuth observes the newest live auth ID for parentSessionID

@@ -4097,11 +4097,23 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 
 	foundAuths := make(map[string]struct{})
 	var latestFound bool
-	if canonicalSchedulingProvider(provider) == "antigravity" || provider == "mixed" {
-		agProviders := map[string]struct{}{"antigravity": {}}
+	// Mirror routing's cross-model policy so the reported binding matches the
+	// credential routing will use: Antigravity and Codex inherit across models
+	// (issue #9416); a mixed lookup considers both real providers.
+	crossModelProviders := make(map[string]struct{}, 2)
+	switch provider {
+	case "antigravity":
+		crossModelProviders["antigravity"] = struct{}{}
+	case "codex":
+		crossModelProviders["codex"] = struct{}{}
+	case "mixed":
+		crossModelProviders["antigravity"] = struct{}{}
+		crossModelProviders["codex"] = struct{}{}
+	}
+	if len(crossModelProviders) > 0 {
 		for _, cand := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(cand)
-			if authID := s.cache.latestSessionAuth(bounded, agProviders); authID != "" {
+			if authID := s.cache.latestSessionAuth(bounded, crossModelProviders); authID != "" {
 				latestFound = true
 				if authFilter == nil || authFilter(authID) {
 					foundAuths[authID] = struct{}{}
@@ -4497,9 +4509,16 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 	}
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	var agProviders map[string]struct{}
-	if hasAntigravityProvider(providers) {
-		agProviders = map[string]struct{}{"antigravity": {}}
+	// Mirror routing's cross-model policy (Antigravity and Codex, issue #9416).
+	var crossModelProviders map[string]struct{}
+	for _, p := range providers {
+		switch canonicalSchedulingProvider(p) {
+		case "antigravity", "codex":
+			if crossModelProviders == nil {
+				crossModelProviders = make(map[string]struct{}, 2)
+			}
+			crossModelProviders[canonicalSchedulingProvider(p)] = struct{}{}
+		}
 	}
 	preferExactModel := s.hasPerModelRebindNever()
 	checkID := func(id string) (string, bool) {
@@ -4513,7 +4532,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 				}
 			}
 		}
-		if authID := s.cache.latestSessionAuth(id, agProviders, callerScope); authID != "" {
+		if authID := s.cache.latestSessionAuth(id, crossModelProviders, callerScope); authID != "" {
 			return credential(authID), true
 		}
 		if !preferExactModel {

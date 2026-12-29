@@ -146,3 +146,45 @@ func TestIssue9416MixedPoolWithoutCodexCandidatesIsolated(t *testing.T) {
 	}
 	issue9416Pick(t, selector, "mixed", "gpt-child", childOpts, []*Auth{openAIA, openAIB}, "auth-openai-a")
 }
+
+// PR #9421 review: LookupAffinity must apply the Codex cross-model policy so
+// it reports the credential routing will use after a later model bound B.
+func TestIssue9416LookupAffinityCodexCrossModel(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	authA := &Auth{ID: "auth-a", Provider: "codex"}
+	authB := &Auth{ID: "auth-b", Provider: "codex"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA}, "auth-a")
+	// auth-a is ineligible for the second model, so the session binds auth-b.
+	issue9416Pick(t, selector, "codex", "gpt-child", opts, []*Auth{authB}, "auth-b")
+	if gotID, status := selector.LookupAffinity("codex", "gpt-parent", "main-thread"); status != "bound" || gotID != "auth-b" {
+		t.Fatalf("LookupAffinity(codex, gpt-parent) = (%q, %q), want (auth-b, bound)", gotID, status)
+	}
+	// Routing agrees with the lookup.
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA, authB}, "auth-b")
+}
+
+// PR #9421 review: independent Codex and Antigravity bindings for one session
+// must not aggregate into cross-account failover history for the latest
+// provider in a mixed pool.
+func TestIssue9416CrossAccountScopedToRealProvider(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	codexAuth := &Auth{ID: "auth-codex", Provider: "codex"}
+	agAuth := &Auth{ID: "auth-ag", Provider: "antigravity"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{codexAuth}, "auth-codex")
+	issue9416Pick(t, selector, "antigravity", "claude-sonnet", opts, []*Auth{agAuth}, "auth-ag")
+	providers := map[string]struct{}{"codex": {}, "antigravity": {}}
+	authID, crossAccount := selector.cache.latestSessionAuthWithState("codex:main-thread", providers)
+	if authID != "auth-ag" || crossAccount {
+		t.Fatalf("latestSessionAuthWithState = (%q, %v), want (auth-ag, false)", authID, crossAccount)
+	}
+}
