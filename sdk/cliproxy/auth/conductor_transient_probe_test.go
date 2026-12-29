@@ -11,6 +11,7 @@ import (
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -401,5 +402,38 @@ func TestTransientProbeReleasesAttemptAfterCredentialRefresh(t *testing.T) {
 	}
 	if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
 		t.Fatalf("retry could not claim a probe on the refreshed credential: %v", err)
+	}
+}
+
+func TestTransientProbeSurvivesRegistryReconciliation(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	credential := &Auth{ID: t.Name(), Provider: "codex", Status: StatusError}
+	const model = "gpt-6.2"
+	state := ensureModelState(credential, model)
+	state.Status = StatusError
+	state.Unavailable = true
+	state.NextRetryAfter = time.Now().Add(-time.Second)
+	state.transientProbeDelay = transientProbeInitialDelay
+	m.auths[credential.ID] = credential
+
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(credential.ID, credential.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(credential.ID) })
+	owner := m.beginInFlight("")
+	defer owner.end()
+	if err := m.claimTransientProbe(contextWithInFlightScope(t.Context(), owner), credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("claim expired probe: %v", err)
+	}
+
+	m.ReconcileRegistryModelStates(t.Context(), credential.ID)
+	state = existingModelState(credential, model)
+	if state == nil || state.transientProbeDelay != transientProbeInitialDelay || state.transientProbeOwner != owner {
+		t.Fatal("registry reconciliation lost pending probe ownership or backoff")
+	}
+	competing := m.beginInFlight("")
+	defer competing.end()
+	if err := m.claimTransientProbe(contextWithInFlightScope(t.Context(), competing), credential, model, cliproxyexecutor.Options{}); err == nil {
+		t.Fatal("registry reconciliation admitted a second probe")
 	}
 }

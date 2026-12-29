@@ -379,6 +379,8 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		}
 
 		isCopilot := isCopilotAuth(auth)
+		preserveProbe := m.singleCodexTransientProbeEnabled() && m.hasSingleEnabledCodexLocked() &&
+			!m.cooldownDisabledForAuth(auth)
 		for retry := 0; retry < 10; retry++ {
 			supportedModels, regEpoch = globalReg.GetModelsAndEpochForClient(authID)
 			// Before the first Copilot publication there is no catalog to reconcile against.
@@ -417,7 +419,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 				if modelStateIsClean(state) {
 					continue
 				}
-				if isModelStateActiveCooldown(state, now) {
+				if isModelStateActiveCooldown(state, now) || (preserveProbe && state.transientProbeDelay > 0) {
 					continue
 				}
 				clonedState := state.Clone()
