@@ -845,3 +845,301 @@ func TestPinClaudeSessionDateKVTransientFailureAndRecovery(t *testing.T) {
 		t.Fatalf("PinClaudeSessionDate during mid-session outage = %q, want 2026-08-10", got)
 	}
 }
+
+func TestBeginClaudeContinuityWithCounters_21354Semantics(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// Empty identity/session defaults to 1/1.
+	_, _, _, _, _, defPrompt, defTurn, defHasPrior := BeginClaudeContinuityWithCounters("", "", true, "")
+	if defPrompt != 1 || defTurn != 1 || defHasPrior {
+		t.Fatalf("empty begin = (%d/%d, hasPrior=%v), want (1/1, false)", defPrompt, defTurn, defHasPrior)
+	}
+
+	// Step 1: Turn 1 human prompt -> 1/1
+	key, seq1, prevMsg1, prevReq1, pid1, p1, t1, hasPrior1 := BeginClaudeContinuityWithCounters("cred-9386", "sess-9386", true, "")
+	if p1 != 1 || t1 != 1 || hasPrior1 || prevMsg1 != "" || prevReq1 != "" || !IsValidClaudePromptID(pid1) {
+		t.Fatalf("step 1 = (%d/%d, hasPrior=%v, prev=%q/%q, pid=%q), want (1/1, false, empty, valid uuid)", p1, t1, hasPrior1, prevMsg1, prevReq1, pid1)
+	}
+	CommitClaudeContinuityWithCounters(key, seq1, "msg_1", "req_1", pid1, p1, t1)
+
+	// Step 2: Turn 1 tool_result -> 1/1, same pid
+	_, seq2, prevMsg2, prevReq2, pid2, p2, t2, hasPrior2 := BeginClaudeContinuityWithCounters("cred-9386", "sess-9386", false, "")
+	if p2 != 1 || t2 != 1 || !hasPrior2 || prevMsg2 != "msg_1" || prevReq2 != "req_1" || pid2 != pid1 {
+		t.Fatalf("step 2 = (%d/%d, hasPrior=%v, prev=%q/%q, pid=%q), want (1/1, true, msg_1/req_1, %q)", p2, t2, hasPrior2, prevMsg2, prevReq2, pid2, pid1)
+	}
+	CommitClaudeContinuityWithCounters(key, seq2, "msg_2", "req_2", pid2, p2, t2)
+
+	// Step 3: Turn 2 human prompt -> 2/2, fresh pid
+	_, seq3, prevMsg3, prevReq3, pid3, p3, t3, hasPrior3 := BeginClaudeContinuityWithCounters("cred-9386", "sess-9386", true, "")
+	if p3 != 2 || t3 != 2 || !hasPrior3 || prevMsg3 != "msg_2" || prevReq3 != "req_2" || !IsValidClaudePromptID(pid3) || pid3 == pid1 {
+		t.Fatalf("step 3 = (%d/%d, hasPrior=%v, prev=%q/%q, pid=%q), want (2/2, true, msg_2/req_2, fresh uuid != %q)", p3, t3, hasPrior3, prevMsg3, prevReq3, pid3, pid1)
+	}
+	CommitClaudeContinuityWithCounters(key, seq3, "msg_3", "req_3", pid3, p3, t3)
+
+	// Step 4: Turn 2 tool_result -> 2/2, same pid3
+	_, _, prevMsg4, prevReq4, pid4, p4, t4, hasPrior4 := BeginClaudeContinuityWithCounters("cred-9386", "sess-9386", false, "")
+	if p4 != 2 || t4 != 2 || !hasPrior4 || prevMsg4 != "msg_3" || prevReq4 != "req_3" || pid4 != pid3 {
+		t.Fatalf("step 4 = (%d/%d, hasPrior=%v, prev=%q/%q, pid=%q), want (2/2, true, msg_3/req_3, %q)", p4, t4, hasPrior4, prevMsg4, prevReq4, pid4, pid3)
+	}
+}
+
+func TestBeginClaudeContinuityForRequest_ReplayAndThreadLinking(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// Turn 1: initial turn commits msg_1 / req_1 with hash h1.
+	r1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-replay",
+		SessionID:          "sess-1",
+		IsNewPromptTurn:    true,
+		RequestHash:        "h1",
+	})
+	if r1.IsReplay || r1.PromptIndex != 1 || r1.TurnIndex != 1 {
+		t.Fatalf("turn 1 = %+v, want 1/1 non-replay", r1)
+	}
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   r1.Key,
+		Sequence:              r1.Sequence,
+		MessageID:             "msg_1",
+		RequestID:             "req_1",
+		PromptID:              r1.PromptID,
+		PromptIndex:           r1.PromptIndex,
+		TurnIndex:             r1.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "h1",
+		SentPreviousMessageID: "",
+		SentPreviousRequestID: "",
+	})
+
+	// Turn 2 linked via ThreadPrevMessageID under a different derived session ID.
+	r2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-replay",
+		SessionID:           "sess-different-turn2",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h2",
+		ThreadPrevMessageID: "msg_1",
+	})
+	if r2.IsReplay || r2.Key != r1.Key || r2.PreviousMessageID != "msg_1" || r2.PreviousRequestID != "req_1" || r2.PromptID == r1.PromptID || r2.PromptIndex != 2 || r2.TurnIndex != 2 {
+		t.Fatalf("turn 2 thread-linked = %+v, want key=%q msg_1/req_1 2/2 fresh prompt", r2, r1.Key)
+	}
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   r2.Key,
+		Sequence:              r2.Sequence,
+		MessageID:             "msg_2",
+		RequestID:             "req_2",
+		PromptID:              r2.PromptID,
+		PromptIndex:           r2.PromptIndex,
+		TurnIndex:             r2.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "h2",
+		SentPreviousMessageID: "msg_1",
+		SentPreviousRequestID: "req_1",
+	})
+
+	// Exact replay of Turn 2 must preserve 2/2, promptID, and prior sent tags (msg_1/req_1).
+	r2Replay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-replay",
+		SessionID:           "sess-different-turn2",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h2",
+		ThreadPrevMessageID: "msg_1",
+	})
+	if !r2Replay.IsReplay || r2Replay.Key != r1.Key || r2Replay.PreviousMessageID != "msg_1" || r2Replay.PreviousRequestID != "req_1" || r2Replay.PromptID != r2.PromptID || r2Replay.PromptIndex != 2 || r2Replay.TurnIndex != 2 {
+		t.Fatalf("turn 2 replay = %+v, want replay of msg_1/req_1 %q 2/2", r2Replay, r2.PromptID)
+	}
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   r2Replay.Key,
+		Sequence:              r2Replay.Sequence,
+		MessageID:             "msg_2_retry",
+		RequestID:             "req_2_retry",
+		PromptID:              r2Replay.PromptID,
+		PromptIndex:           r2Replay.PromptIndex,
+		TurnIndex:             r2Replay.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "h2",
+		SentPreviousMessageID: "msg_1",
+		SentPreviousRequestID: "req_1",
+		IsReplay:              true,
+		ReplayBaseSequence:    r2Replay.ReplayBaseSequence,
+	})
+
+	// Turn 3 after replay chains to msg_2_retry / req_2_retry and advances to 3/3.
+	r3 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-replay",
+		SessionID:           "sess-different-turn3",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h3",
+		ThreadPrevMessageID: "msg_2_retry",
+	})
+	if r3.IsReplay || r3.Key != r1.Key || r3.PreviousMessageID != "msg_2_retry" || r3.PreviousRequestID != "req_2_retry" || r3.PromptID == r2.PromptID || r3.PromptIndex != 3 || r3.TurnIndex != 3 {
+		t.Fatalf("turn 3 = %+v, want msg_2_retry/req_2_retry fresh prompt 3/3", r3)
+	}
+
+	// Another credential must NOT link via msg_2_retry.
+	rOtherCred := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-other",
+		SessionID:           "sess-other",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h3",
+		ThreadPrevMessageID: "msg_2_retry",
+	})
+	if rOtherCred.HasPriorCommitted || rOtherCred.PreviousMessageID != "" || rOtherCred.PromptIndex != 1 || rOtherCred.TurnIndex != 1 {
+		t.Fatalf("other credential unexpectedly linked thread state: %+v", rOtherCred)
+	}
+}
+
+func TestBeginClaudeContinuityForRequest_ConcurrentReplayDoesNotCorruptNewerTurn(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// A commits at seq 1 (hA, pA, 1/1).
+	rA := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-race",
+		SessionID:          "sess-race",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hA",
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:             rA.Key,
+		Sequence:        rA.Sequence,
+		MessageID:       "msg_A",
+		RequestID:       "req_A",
+		PromptID:        rA.PromptID,
+		PromptIndex:     rA.PromptIndex,
+		TurnIndex:       rA.TurnIndex,
+		CommitCounters:  true,
+		CommitMessageID: true,
+		RequestHash:     "hA",
+	})
+
+	// B starts (seq 2, hB, pB, 2/2) while A is the latest committed turn.
+	rB := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-race",
+		SessionID:          "sess-race",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hB",
+	})
+	if rB.IsReplay || rB.PromptIndex != 2 || rB.TurnIndex != 2 {
+		t.Fatalf("B begin = %+v, want 2/2 non-replay", rB)
+	}
+
+	// Replay of A starts (seq 3 > B's seq 2) before B commits.
+	rAReplay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-race",
+		SessionID:          "sess-race",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hA",
+	})
+	if !rAReplay.IsReplay || rAReplay.ReplayBaseSequence != rA.Sequence {
+		t.Fatalf("A replay begin = %+v, want IsReplay=true baseSeq=%d", rAReplay, rA.Sequence)
+	}
+
+	// B commits first, advancing state to hB / pB / 2/2.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   rB.Key,
+		Sequence:              rB.Sequence,
+		MessageID:             "msg_B",
+		RequestID:             "req_B",
+		PromptID:              rB.PromptID,
+		PromptIndex:           rB.PromptIndex,
+		TurnIndex:             rB.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "hB",
+		SentPreviousMessageID: "msg_A",
+		SentPreviousRequestID: "req_A",
+	})
+
+	// Late commit from Replay A (higher sequence, stale base) must NOT overwrite B's snapshot.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   rAReplay.Key,
+		Sequence:              rAReplay.Sequence,
+		MessageID:             "msg_A_retry",
+		RequestID:             "req_A_retry",
+		PromptID:              rAReplay.PromptID,
+		PromptIndex:           rAReplay.PromptIndex,
+		TurnIndex:             rAReplay.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "hA",
+		SentPreviousMessageID: "",
+		SentPreviousRequestID: "",
+		IsReplay:              true,
+		ReplayBaseSequence:    rAReplay.ReplayBaseSequence,
+	})
+
+	// Replaying B now must still return B's promptID, 2/2, and msg_A/req_A.
+	rBReplay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-race",
+		SessionID:          "sess-race",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hB",
+	})
+	if !rBReplay.IsReplay || rBReplay.PromptID != rB.PromptID || rBReplay.PromptIndex != 2 || rBReplay.TurnIndex != 2 ||
+		rBReplay.PreviousMessageID != "msg_A" || rBReplay.PreviousRequestID != "req_A" {
+		t.Fatalf("B replay after stale A replay commit = %+v, want B snapshot (pid=%q 2/2 msg_A/req_A)", rBReplay, rB.PromptID)
+	}
+}
+
+func TestBeginClaudeContinuityForRequest_ThreadContinueAfterCreateReplayPreservesOriginalMsg(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// Turn 1 create commits msg_1 / req_1.
+	r1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-thr-replay",
+		SessionID:          "sess-create",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hCreate",
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:             r1.Key,
+		Sequence:        r1.Sequence,
+		MessageID:       "msg_1",
+		RequestID:       "req_1",
+		PromptID:        r1.PromptID,
+		PromptIndex:     r1.PromptIndex,
+		TurnIndex:       r1.TurnIndex,
+		CommitCounters:  true,
+		CommitMessageID: true,
+		RequestHash:     "hCreate",
+	})
+
+	// Repeated create replays and commits msg_2 / req_2.
+	r1Replay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity: "cred-thr-replay",
+		SessionID:          "sess-create",
+		IsNewPromptTurn:    true,
+		RequestHash:        "hCreate",
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                r1Replay.Key,
+		Sequence:           r1Replay.Sequence,
+		MessageID:          "msg_2",
+		RequestID:          "req_2",
+		PromptID:           r1Replay.PromptID,
+		PromptIndex:        r1Replay.PromptIndex,
+		TurnIndex:          r1Replay.TurnIndex,
+		CommitCounters:     true,
+		CommitMessageID:    true,
+		RequestHash:        "hCreate",
+		IsReplay:           true,
+		ReplayBaseSequence: r1Replay.ReplayBaseSequence,
+	})
+
+	// Continuing from the ORIGINAL msg_1 must still link to r1.Key and restore msg_1 / req_1.
+	r2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-thr-replay",
+		SessionID:           "sess-continue",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hContinueFromMsg1",
+		ThreadPrevMessageID: "msg_1",
+	})
+	if r2.IsReplay || r2.Key != r1.Key || r2.PreviousMessageID != "msg_1" || r2.PreviousRequestID != "req_1" || r2.PromptID == r1.PromptID || r2.PromptIndex != 2 || r2.TurnIndex != 2 {
+		t.Fatalf("continue from original msg_1 after create replay = %+v, want key=%q msg_1/req_1 2/2 fresh prompt", r2, r1.Key)
+	}
+}

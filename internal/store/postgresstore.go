@@ -408,6 +408,7 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 		if email := strings.TrimSpace(valueAsString(metadata["email"])); email != "" {
 			attr["email"] = email
 		}
+		lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 		auth := &cliproxyauth.Auth{
 			ID:               normalizeAuthID(id),
 			Provider:         provider,
@@ -418,14 +419,18 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 			Metadata:         metadata,
 			CreatedAt:        createdAt,
 			UpdatedAt:        updatedAt,
-			LastRefreshedAt:  time.Time{},
+			LastRefreshedAt:  lastRefreshedAt,
 			NextRefreshAfter: time.Time{},
+		}
+		if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+			auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
 		}
 		cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
 		if disabled, ok := metadata["disabled"].(bool); ok && disabled {
 			auth.Disabled = true
 			auth.Status = cliproxyauth.StatusDisabled
 		}
+		auth.RecordCodexOuterBaseline()
 		auths = append(auths, auth)
 	}
 	if err = rows.Err(); err != nil {

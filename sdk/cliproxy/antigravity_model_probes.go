@@ -260,7 +260,7 @@ func (s *Service) lazyAntigravityCatalogCacheState(a *coreauth.Auth, reg *regist
 		now.Before(entry.expiresAt) &&
 		!entry.checkSeededEnums &&
 		!s.antigravitySeededSnapshotStaleLocked(a, entry, routeFP) &&
-		!(antigravityCatalogScopeDenied(a, aicodeMode) && !entry.hints.strictAICodeDenial)
+		!(coreauth.AntigravityCatalogScopeDenied(a, aicodeMode) && !entry.hints.strictAICodeDenial)
 	state := lazyAntigravityCatalogCacheStatus{
 		published: published,
 		key:       key,

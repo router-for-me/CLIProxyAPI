@@ -973,6 +973,34 @@ func TestInspectGeminiThoughtSignature_BareTinkRequiresVertexKeyID(t *testing.T)
 	}
 }
 
+func TestIsGeminiProtobufField2Signature(t *testing.T) {
+	wrappedTink := testGemini3ThoughtSignature([]byte{0x01, 0x0c, 0x39, 0xd6, 0xc7, 0x34})
+	wrappedUUID := testGemini3ThoughtSignature([]byte("e24830a7-5cd6-42fe-998b-ee539e72b9c3"))
+	bareTink := testGeminiBareTinkSignature(405)
+
+	if !IsGeminiProtobufField2Signature(wrappedTink) {
+		t.Fatal("wrapped Tink field-2 signature must be recognized")
+	}
+	if !IsGeminiProtobufField2Signature("gemini#" + wrappedTink) {
+		t.Fatal("provider-prefixed wrapped field-2 signature must be recognized")
+	}
+	if !IsGeminiProtobufField2Signature(wrappedUUID) {
+		t.Fatal("wrapped UUID field-2 signature must be recognized")
+	}
+	if IsGeminiProtobufField2Signature(bareTink) {
+		t.Fatal("Vertex bare-Tink signature must not be classified as protobuf_field_2")
+	}
+	if IsGeminiProtobufField2Signature("gemini#" + bareTink) {
+		t.Fatal("provider-prefixed Vertex bare-Tink signature must not be classified as protobuf_field_2")
+	}
+	if IsGeminiProtobufField2Signature(GeminiSkipThoughtSignatureValidator) {
+		t.Fatal("bypass sentinel must not be classified as protobuf_field_2")
+	}
+	if IsGeminiProtobufField2Signature("") || IsGeminiProtobufField2Signature("not-base64!") {
+		t.Fatal("empty or invalid signature must not be classified as protobuf_field_2")
+	}
+}
+
 func TestValidateGeminiFunctionCallPairing_AcceptsOutOfOrderIDMatchedParallelResponses(t *testing.T) {
 	t.Run("distinct_tools_reversed", func(t *testing.T) {
 		input := []byte(`{

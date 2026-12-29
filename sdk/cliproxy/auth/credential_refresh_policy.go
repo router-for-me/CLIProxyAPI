@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -57,6 +58,31 @@ func (p RefreshPolicy) AntigravityRequestTokenReady(a *Auth, now time.Time) bool
 	return ok && expiry.After(now.Add(p.AntigravityRequestWindow()))
 }
 
+// expiryRefreshDue returns the proactive refresh time for a token expiring at expiry
+// with the requested lead window. When the previous refresh at last already left an
+// unexpired token inside the lead window (for example, an upstream session cap that
+// prevents exp from advancing), it backs off proportionally to the remaining lifetime
+// at last instead of treating the token as immediately due again.
+func expiryRefreshDue(last, expiry time.Time, lead time.Duration) time.Time {
+	due := expiry.Add(-lead)
+	if lead <= 0 || last.IsZero() || !expiry.After(last) || due.After(last) {
+		return due
+	}
+	remaining := expiry.Sub(last)
+	step := remaining / 2
+	minStep := refreshIneffectiveBackoff
+	if lead < minStep {
+		minStep = lead
+	}
+	if step < minStep {
+		step = minStep
+	}
+	if step > remaining {
+		step = remaining
+	}
+	return last.Add(step)
+}
+
 // NextTokenRefresh returns the next check based on the observed token lifetime.
 func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead *time.Duration) (time.Time, bool) {
 	var next time.Time
@@ -66,13 +92,15 @@ func NextTokenRefresh(now, last, expiry time.Time, preferred time.Duration, lead
 			return now, true
 		}
 		next = last.Add(preferred)
-		if !expiry.IsZero() && expiry.Add(-preferred).Before(next) {
-			next = expiry.Add(-preferred)
+		if !expiry.IsZero() {
+			if due := expiryRefreshDue(last, expiry, preferred); due.Before(next) {
+				next = due
+			}
 		}
 	case lead == nil:
 		return time.Time{}, false
 	case !expiry.IsZero():
-		next = expiry.Add(-*lead)
+		next = expiryRefreshDue(last, expiry, *lead)
 	case !last.IsZero():
 		next = last.Add(*lead)
 	default:
@@ -98,14 +126,59 @@ func IsAntigravityTOSPayload(status int, body string) bool {
 	return isStructuredAntigravityTOSPayload(status, body)
 }
 
+// PluginRenewalMatcher reports whether a plugin can refresh this credential.
+// Implementations must not mutate the credential or initiate a refresh.
+type PluginRenewalMatcher interface {
+	CanRefreshAuth(*Auth) bool
+}
+
 // RefreshCapabilities describes acquisition paths supplied by the host.
 // A partial scheduling projection may omit tokens that exist in the full row.
 type RefreshCapabilities struct {
+	// RemoteRenewal is true on a client that delegates renewal to Home,
+	// not on the Home process that owns the full credential.
+	RemoteRenewal       bool
+	PluginRenewal       PluginRenewalMatcher
 	RuntimeEvaluator    bool
 	AcquireMissingToken bool
 	CheckUnknownExpiry  bool
 	QuotaRevalidation   bool
 	RetryBlocked        bool
+}
+
+// A scheduling index may omit the grant. Only SDK-created in-memory hints
+// count; a boolean from a credential file cannot stand in for a refresh token.
+type renewalHint bool
+
+const (
+	claudeRenewalHintKey = "claude_refresh_available"
+	codexRenewalHintKey  = "codex_refresh_available"
+)
+
+func (a *Auth) hasRenewalHint(key string) bool {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	hint, _ := a.Metadata[key].(renewalHint)
+	return bool(hint)
+}
+
+func (a *Auth) hasCodexRefreshGrant(now time.Time) bool {
+	// Unlike Claude, the Codex executor does not accept the refreshToken alias.
+	if authMetadataString(a, "refresh_token") != "" {
+		return true
+	}
+	_, hasSIWC, _ := CodexSIWCNeedsRefresh(a, now)
+	return hasSIWC
+}
+
+func (caps RefreshCapabilities) claudeRefreshUnavailable(a *Auth) bool {
+	return a != nil && !caps.RemoteRenewal && !caps.RuntimeEvaluator &&
+		strings.EqualFold(strings.TrimSpace(a.Provider), "claude") && authRefreshToken(a) == ""
+}
+
+func (caps RefreshCapabilities) codexRefreshUnavailable(a *Auth, now time.Time) bool {
+	return a != nil && !caps.RemoteRenewal && !caps.RuntimeEvaluator &&
+		strings.EqualFold(strings.TrimSpace(a.Provider), "codex") && !a.hasCodexRefreshGrant(now)
 }
 
 // CredentialRefreshCheck separates the next timer from a runtime evaluator,
@@ -119,8 +192,15 @@ type CredentialRefreshCheck struct {
 // runtime override. An empty Next removes the credential from the refresh loop.
 func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
 	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
+		(p.SkipAntigravityTOS && hasAntigravityTOSViolation(a)) ||
 		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) ||
 		authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey {
+		return CredentialRefreshCheck{}
+	}
+	// Only resolve plugin routes when the native grant and its projection are absent.
+	missingGrant := caps.claudeRefreshUnavailable(a) && !a.hasRenewalHint(claudeRenewalHintKey) ||
+		caps.codexRefreshUnavailable(a, now) && !a.hasRenewalHint(codexRenewalHintKey)
+	if missingGrant && (caps.PluginRenewal == nil || !caps.PluginRenewal.CanRefreshAuth(a)) {
 		return CredentialRefreshCheck{}
 	}
 	if !caps.RuntimeEvaluator && caps.QuotaRevalidation {
@@ -161,13 +241,10 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 		}
 		return CredentialRefreshCheck{Next: laterTime(siwc, now)}
 	}
-	if caps.AcquireMissingToken {
+	if caps.AcquireMissingToken || codexOuterMissingAccessToken(a) {
 		return CredentialRefreshCheck{Next: now}
 	}
-	last := a.LastRefreshedAt
-	if last.IsZero() {
-		last, _ = authLastRefreshTimestamp(a)
-	}
+	last := a.EffectiveLastRefreshedAt()
 	expiry, _ := a.ExpirationTime()
 	preferred := authPreferredInterval(a)
 	var lead *time.Duration
@@ -179,6 +256,28 @@ func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Dur
 	}
 	next, _ := NextTokenRefresh(now, last, expiry, preferred, lead)
 	return CredentialRefreshCheck{Next: next}
+}
+
+func codexOuterMissingAccessToken(a *Auth) bool {
+	if a == nil {
+		return false
+	}
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" {
+		provider = authMetadataString(a, "type")
+	}
+	return strings.EqualFold(provider, "codex") && authRefreshToken(a) != "" && authOuterAccessToken(a) == ""
+}
+
+func (m *Manager) refreshCapabilities(a *Auth) RefreshCapabilities {
+	caps := standaloneRefreshCapabilities(a)
+	caps.RemoteRenewal = m.HomeEnabled()
+	if m != nil && !caps.RemoteRenewal && !caps.RuntimeEvaluator && strings.EqualFold(authAttribute(a, AttributePluginOwned), "true") {
+		m.pluginRefresherMu.RLock()
+		caps.PluginRenewal = m.pluginRefresher
+		m.pluginRefresherMu.RUnlock()
+	}
+	return caps
 }
 
 func standaloneRefreshCapabilities(a *Auth) RefreshCapabilities {
@@ -220,7 +319,8 @@ func CodexGrantRefreshPlan(a *Auth, now time.Time, opts CodexGrantRefreshOptions
 	if opts.ManagedByHome && !hasOuter {
 		hasOuter = true
 		if exp, ok := a.OuterExpirationTime(); ok && !exp.IsZero() {
-			outer = !exp.After(now.Add(CodexOuterRefreshLead))
+			due := expiryRefreshDue(codexOuterLastRefresh(a), exp, CodexOuterRefreshLead)
+			outer = !due.After(now)
 		}
 	}
 	_, hasSIWC, siwc := codexSIWCNeedsRefresh(a, now, opts.ManagedByHome)

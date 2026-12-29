@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -113,6 +114,10 @@ func bindOAuthSessionTarget(c *gin.Context, state string, respPayload gin.H) (oa
 }
 
 func (h *Handler) RequestAnthropicToken(c *gin.Context) {
+	h.requestAnthropicToken(c, false)
+}
+
+func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool) {
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
@@ -262,7 +267,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", alwaysTrackOutcome)
 		if !okSaved {
 			return
 		}
@@ -605,11 +610,7 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	if !alwaysTrackOutcome && !isTargeted {
 		if errSave != nil {
 			log.Errorf("%s: %v", failSaveMessage, errSave)
-			sessionErr := failSaveMessage
-			if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
-				sessionErr = fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
-			}
-			FailOAuthSessionCommit(state, sessionErr)
+			FailOAuthSessionCommit(state, oauthSaveFailureSessionError(failSaveMessage, errSave))
 			return "", false
 		}
 		CompleteOAuthSession(state)
@@ -617,9 +618,14 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 	}
 
 	if errSave != nil && strings.TrimSpace(savedPath) == "" {
-		FailOAuthSessionCommit(state, failSaveMessage)
+		FailOAuthSessionCommit(state, oauthSaveFailureSessionError(failSaveMessage, errSave))
 		log.Errorf("%s: %v", failSaveMessage, errSave)
 		return "", false
+	}
+
+	authID := firstNonEmpty(strings.TrimSpace(record.ID), strings.TrimSpace(record.FileName))
+	if authID == "" && strings.TrimSpace(savedPath) != "" {
+		authID = strings.TrimSpace(h.authIDForPath(savedPath))
 	}
 
 	savedGrantHash := authGrantFingerprint(record)
@@ -631,8 +637,11 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 		adoptErr = "Credential saved to storage, but runtime adoption failed"
 		log.Errorf("%s credential saved to %s, but runtime adoption failed: %v", record.Provider, savedPath, errSave)
 	} else if h != nil && h.authManager != nil {
-		if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
+		if runtimeAuth, okRuntime := h.lookupRuntimeAuthForOAuthOutcome(authID, savedGrantHash); okRuntime && runtimeAuth != nil {
 			if authGrantFingerprint(runtimeAuth) == savedGrantHash || runtimeAuth.AdoptedGrantHash == savedGrantHash {
+				if resolvedID := strings.TrimSpace(runtimeAuth.ID); resolvedID != "" {
+					authID = resolvedID
+				}
 				adopted = true
 				adoptedVersion = runtimeAuth.CredentialVersion
 				adoptedEpoch = runtimeAuth.RegistrationEpoch
@@ -646,13 +655,67 @@ func (h *Handler) commitAndCompleteBuiltinOAuthSession(ctx context.Context, stat
 
 	var verifyErr string
 	if adopted && isTargeted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
-		if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
+		if _, errVerify := h.authManager.VerifyInference(ctx, authID, target.VerifyModel); errVerify != nil {
 			verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
 		}
 	}
 
-	CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+	CompleteOAuthSessionWithOutcome(state, authID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
 	return savedPath, true
+}
+
+var isWindowsRuntime = func() bool {
+	return runtime.GOOS == "windows"
+}
+
+func isFileBackedRuntimeAuth(auth *coreauth.Auth) bool {
+	if auth == nil || len(auth.Attributes) == 0 || isRuntimeOnlyAuth(auth) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Attributes[coreauth.AttributeSourceBackend]), coreauth.AuthSourceFile) {
+		return true
+	}
+	return strings.TrimSpace(auth.Attributes[coreauth.AttributePath]) != ""
+}
+
+// lookupRuntimeAuthForOAuthOutcome resolves the runtime auth entry for a saved OAuth credential.
+// Exact stored ID lookup always takes precedence; on Windows, if the file watcher normalized a
+// mixed-case file credential ID to lowercase, fall back to the lowercased ID only when the
+// candidate is file-backed and matches the saved grant fingerprint.
+func (h *Handler) lookupRuntimeAuthForOAuthOutcome(authID, savedGrantHash string) (*coreauth.Auth, bool) {
+	if h == nil || h.authManager == nil {
+		return nil, false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return nil, false
+	}
+	if candidate, ok := h.authManager.GetByID(authID); ok && candidate != nil {
+		return candidate, true
+	}
+	savedGrantHash = strings.TrimSpace(savedGrantHash)
+	if !isWindowsRuntime() || savedGrantHash == "" {
+		return nil, false
+	}
+	lowerID := strings.ToLower(authID)
+	if lowerID == authID {
+		return nil, false
+	}
+	candidate, ok := h.authManager.GetByID(lowerID)
+	if !ok || candidate == nil || !isFileBackedRuntimeAuth(candidate) {
+		return nil, false
+	}
+	if authGrantFingerprint(candidate) == savedGrantHash || candidate.AdoptedGrantHash == savedGrantHash {
+		return candidate, true
+	}
+	return nil, false
+}
+
+func oauthSaveFailureSessionError(failSaveMessage string, errSave error) string {
+	if errors.Is(errSave, sdkAuth.ErrAntigravityLoginRecovery) {
+		return fmt.Sprintf("%s: existing Antigravity credential could not be verified automatically; retry with targeted credential recovery (pass name or auth_index to /v8/management/oauth/auth-url)", failSaveMessage)
+	}
+	return failSaveMessage
 }
 
 func oauthGrantFingerprint(accessToken, refreshToken, email, accountID string) string {
@@ -1027,7 +1090,7 @@ func (h *Handler) completeAntigravityV8Login(ctx, credentialCtx context.Context,
 		return
 	}
 	commitCtx := withAntigravityLoginIdentityFetcher(ctx, service.FetchLoginIdentity)
-	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false); okSaved {
+	if _, okSaved := h.commitAndCompleteBuiltinOAuthSession(commitCtx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", true); okSaved {
 		fmt.Println("Antigravity authentication successful")
 	}
 }
@@ -1602,13 +1665,19 @@ func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, sessio
 		var adoptedAuth *coreauth.Auth
 		var adoptErr string
 		if h != nil && h.authManager != nil {
-			if candidate, okAuth := h.authManager.GetByID(session.AuthID); okAuth && candidate != nil {
+			if candidate, okAuth := h.lookupRuntimeAuthForOAuthOutcome(session.AuthID, session.SavedGrantHash); okAuth && candidate != nil {
 				if session.SavedGrantHash != "" {
 					if authGrantFingerprint(candidate) == session.SavedGrantHash ||
 						candidate.AdoptedGrantHash == session.SavedGrantHash {
 						adoptedAuth = candidate
-						if !session.Adopted {
-							oauthSessions.MarkAdopted(state, candidate.CredentialVersion, candidate.RegistrationEpoch)
+						resolvedID := strings.TrimSpace(candidate.ID)
+						idChanged := resolvedID != "" && resolvedID != session.AuthID
+						if idChanged {
+							session.AuthID = resolvedID
+							resp["auth_id"] = resolvedID
+						}
+						if !session.Adopted || idChanged {
+							oauthSessions.MarkAdoptedWithAuthID(state, session.AuthID, candidate.CredentialVersion, candidate.RegistrationEpoch)
 							session.Adopted = true
 							session.AdoptedVersion = candidate.CredentialVersion
 							session.AdoptedEpoch = candidate.RegistrationEpoch

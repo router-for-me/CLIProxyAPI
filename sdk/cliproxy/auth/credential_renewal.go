@@ -74,12 +74,13 @@ func (a *Auth) codexRefreshErrors(previous *Auth) (outer, siwc error) {
 	if patch == nil {
 		return nil, nil
 	}
+	outerApplied, siwcApplied := patch.AppliedPartitions(a.Metadata)
 	if token := patch.FailedOuterRefreshToken(); token == "" ||
-		(token == authRefreshToken(a) && (previous == nil || token == authRefreshToken(previous))) {
+		(token == authRefreshToken(a) && (previous == nil || outerApplied || token == authRefreshToken(previous))) {
 		outer = patch.OuterError()
 	}
 	if token := patch.FailedSIWCRefreshToken(); token == "" ||
-		(token == authSIWCTokenField(a, "refresh_token") && (previous == nil || token == authSIWCTokenField(previous, "refresh_token"))) {
+		(token == authSIWCTokenField(a, "refresh_token") && (previous == nil || siwcApplied || token == authSIWCTokenField(previous, "refresh_token"))) {
 		siwc = patch.SIWCError()
 	}
 	return outer, siwc
