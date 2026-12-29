@@ -4100,7 +4100,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 // provider set scoped to providers routing can actually use for the model
 // (model support + availability). A nil eligibleProviders keeps the
 // unscoped policy; a non-nil empty set disables cross-model inheritance so
-// the exact-model binding is reported.
+// only exact-model bindings are considered (ambiguity preserved).
 func (s *SessionAffinitySelector) LookupAffinityForEligibleProviders(provider, model, sessionID string, eligibleProviders map[string]struct{}, authFilters ...func(authID string) bool) (string, string) {
 	return s.lookupAffinity(provider, model, sessionID, eligibleProviders, authFilters...)
 }
@@ -4180,8 +4180,11 @@ func (s *SessionAffinitySelector) lookupAffinity(provider, model, sessionID stri
 	// bound a different one. Only the requested provider's namespace gets
 	// this precedence, matching routing's single route-provider key; an
 	// exact entry under another namespace must not suppress cross-model
-	// inheritance for this provider.
-	if s.hasPerModelRebindNever() && lookupExactModel(true) {
+	// inheritance for this provider. The shortcut is limited to the
+	// cross-model policy: providers without cross-model affinity fall
+	// through to the full exact lookup, preserving ambiguity when the
+	// real-provider and mixed namespaces hold different bindings.
+	if len(crossModelProviders) > 0 && s.hasPerModelRebindNever() && lookupExactModel(true) {
 		latestFound = true
 	}
 	if !latestFound && len(crossModelProviders) > 0 {

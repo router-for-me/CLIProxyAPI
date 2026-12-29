@@ -284,6 +284,28 @@ func TestIssue9416LookupAffinityMixedExactDoesNotSuppressCodex(t *testing.T) {
 	}
 }
 
+// PR #9421 review: exact-model precedence must not suppress ambiguity for
+// providers that never use cross-model affinity. With an unrelated
+// per-model rebind-never entry configured, different exact bindings under
+// the real-provider and mixed namespaces still report ambiguous.
+func TestIssue9416LookupAffinityAmbiguityPreservedForModelScopedProvider(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	selector.SetRebindOnModels([]string{"unrelated-model"})
+	claudeA := &Auth{ID: "auth-claude-a", Provider: "claude"}
+	claudeB := &Auth{ID: "auth-claude-b", Provider: "claude"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "claude", "claude-child", opts, []*Auth{claudeA}, "auth-claude-a")
+	issue9416Pick(t, selector, "mixed", "claude-child", opts, []*Auth{claudeB}, "auth-claude-b")
+	gotID, status := selector.LookupAffinity("claude", "claude-child", "main-thread")
+	if status != "ambiguous" || gotID != "" {
+		t.Fatalf("LookupAffinity(claude, claude-child) = (%q, %q), want (\"\", ambiguous)", gotID, status)
+	}
+}
+
 // PR #9421 review: a provider whose credentials support the model but are
 // all cooling down is excluded from routing's candidates, so it must also
 // be excluded from the affinity scope; otherwise the retry peek returns
