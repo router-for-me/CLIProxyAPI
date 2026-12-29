@@ -4,10 +4,11 @@ import (
 	"testing"
 
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 )
 
 func TestRegistryModelToPluginModelKeepsDisableType(t *testing.T) {
-	got := registryModelToPluginModel(&internalregistry.ModelInfo{
+	got := modelmetadata.ToPluginModel(&internalregistry.ModelInfo{
 		ID:       "claude-sonnet-5-5",
 		Thinking: &internalregistry.ThinkingSupport{Levels: []string{"low"}, DisableType: "between_tools"},
 	})

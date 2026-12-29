@@ -2,6 +2,7 @@ package pluginhost
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +13,77 @@ import (
 	wire "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
+
+func TestHostModelCatalogInjectedSource(t *testing.T) {
+	host := New()
+	const id = "injected-only-catalog"
+	const globalID = "global-only-catalog"
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(globalID, "claude", []*registry.ModelInfo{{ID: globalID}})
+	t.Cleanup(func() { reg.UnregisterClient(globalID) })
+	entries := []registry.AvailableModelCatalogEntry{
+		{Info: &registry.ModelInfo{ID: "z-other"}, Providers: []string{"codex"}},
+		{Info: &registry.ModelInfo{ID: id, Thinking: &registry.ThinkingSupport{Levels: []string{"high"}}}, Providers: []string{"claude", "codex"}},
+	}
+	host.SetModelCatalogSource(func(ctx context.Context, provider string) ([]registry.AvailableModelCatalogEntry, error) {
+		if provider != "" && provider != "claude" {
+			t.Fatalf("unexpected provider %q", provider)
+		}
+		return entries, nil
+	})
+	query := func(h *Host, raw string) []pluginapi.HostModelCatalogEntry {
+		t.Helper()
+		reply, err := h.callFromPlugin(t.Context(), pluginabi.MethodHostModelCatalog, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, errDecode := decodeRPCEnvelope[pluginapi.HostModelCatalogResponse](reply)
+		if errDecode != nil {
+			t.Fatal(errDecode)
+		}
+		return out.Models
+	}
+	all := query(host, "{}")
+	if len(all) != 2 || all[0].ID != id || all[1].ID != "z-other" || entries[0].Info.ID != "z-other" {
+		t.Fatalf("unexpected catalog or source mutation: %+v", all)
+	}
+	if other := query(New(), `{"model":"global-only-catalog"}`); len(other) != 1 {
+		t.Fatal("catalog override affected another host")
+	}
+	key, ok := wire.Lookup(wire.Host, pluginabi.MethodHostModelCatalog)
+	if !ok {
+		t.Fatal("missing binary catalog callback")
+	}
+	req, err := encodeV2(key, wire.Request, pluginapi.HostModelCatalogRequest{Provider: " Claude "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, errReply := host.fromV2(t.Context(), req)
+	if errReply != nil {
+		t.Fatal(errReply)
+	}
+	var out pluginapi.HostModelCatalogResponse
+	if errDecode := decodeV2(reply, &out); errDecode != nil {
+		t.Fatal(errDecode)
+	}
+	if len(out.Models) != 1 || out.Models[0].ID != id || !reflect.DeepEqual(out.Models[0].Providers, []string{"claude"}) || !reflect.DeepEqual(out.Models[0].Thinking.Levels, []string{"high"}) {
+		t.Fatalf("unexpected binary catalog: %+v", out)
+	}
+	if got := query(host, `{"model":"global-only-catalog"}`); got == nil || len(got) != 0 {
+		t.Fatalf("empty local result fell back to global catalog: %+v", got)
+	}
+	sourceErr := errors.New("catalog not ready")
+	host.SetModelCatalogSource(func(context.Context, string) ([]registry.AvailableModelCatalogEntry, error) {
+		return nil, sourceErr
+	})
+	if _, errSource := host.handleHostModelCatalog(t.Context(), pluginapi.HostModelCatalogRequest{}); !errors.Is(errSource, sourceErr) {
+		t.Fatalf("source error = %v", errSource)
+	}
+	host.SetModelCatalogSource(nil)
+	if got := query(host, `{"model":"global-only-catalog"}`); len(got) != 1 {
+		t.Fatal("nil source did not restore the default registry")
+	}
+}
 
 func TestHostModelCatalogReturnsPublishedModelsWithMetadata(t *testing.T) {
 	reg := registry.GetGlobalRegistry()

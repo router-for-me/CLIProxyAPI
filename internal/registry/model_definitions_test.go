@@ -32,7 +32,7 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 				if info.SupportConfigurationUpdate != want {
 					t.Errorf("%s configuration_update = %v, want %v", id, info.SupportConfigurationUpdate, want)
 				}
-				if cloned := cloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
+				if cloned := CloneModelInfo(info); cloned.SupportConfigurationUpdate != want {
 					t.Errorf("%s clone configuration_update = %v, want %v", id, cloned.SupportConfigurationUpdate, want)
 				}
 				raw, errMarshal := json.Marshal(info)
@@ -325,23 +325,23 @@ func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
 		{ID: "gemini-custom-xhigh", SupportsWebSearch: true, NativeCapabilities: &NativeCapabilities{WebSearch: &enabled}},
 		{ID: "gemini-custom-low", NativeCapabilities: &NativeCapabilities{WebSearch: &disabled}},
 	}
-	if antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(customCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false on target variant should veto group inheritance")
 	}
-	if !antigravityStaticThinkingVariantSupportsWebSearch(customCatalog, "gemini-custom", "gemini-custom-high") {
+	if !AntigravityThinkingVariantSupportsWebSearchIn(customCatalog, "gemini-custom", "gemini-custom-high") {
 		t.Fatal("sibling variant without explicit veto should inherit group web search")
 	}
 	reversedCatalog := []*ModelInfo{customCatalog[1], customCatalog[0]}
-	if antigravityStaticThinkingVariantSupportsWebSearch(reversedCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(reversedCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false veto must be order-independent")
 	}
 	customLevelCatalog := []*ModelInfo{
 		{ID: "gemini-custom-ultra-turbo", SupportsWebSearch: true},
 	}
-	if antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
+	if AntigravityThinkingVariantSupportsWebSearchIn(customLevelCatalog, "gemini-custom", "gemini-custom-low") {
 		t.Fatal("non-canonical suffix without matching memberLevels should not match group")
 	}
-	if !antigravityStaticThinkingVariantSupportsWebSearch(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
+	if !AntigravityThinkingVariantSupportsWebSearchIn(customLevelCatalog, "gemini-custom", "gemini-custom-low", "ultra-turbo", "low") {
 		t.Fatal("declared custom memberLevel should allow group inheritance")
 	}
 
@@ -381,7 +381,7 @@ func TestAntigravityStaticThinkingVariantSupportsWebSearch(t *testing.T) {
 			t.Fatalf("AntigravityStaticModelOrVariantSupportsWebSearch(%q) = %v, want %v", tc.modelID, got, tc.want)
 		}
 	}
-	if antigravityStaticModelOrVariantSupportsWebSearch(customCatalog, "gemini-custom-low") {
+	if AntigravityModelOrVariantSupportsWebSearchIn(customCatalog, "gemini-custom-low") {
 		t.Fatal("explicit static web_search=false should stay false in AntigravityStaticModelOrVariantSupportsWebSearch")
 	}
 }

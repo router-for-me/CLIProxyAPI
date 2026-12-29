@@ -297,6 +297,8 @@ type AntigravityModelProbeRequest struct {
 	ProjectID    string
 	UserAgent    string
 	AccountTrack string
+	// AdminBaseURL is the validated Cloud Code proxy, independent of the probe targets.
+	AdminBaseURL string
 }
 
 // NewRequest creates the catalog POST without sending it. The caller controls
@@ -312,7 +314,10 @@ func (req AntigravityModelProbeRequest) NewRequest(ctx context.Context) (*http.R
 	if baseURL == "" {
 		return nil, errors.New("antigravity: missing model endpoint")
 	}
-	probe := AntigravityCloudCodeProbeRequest{AccessToken: req.AccessToken, ProjectID: req.ProjectID, UserAgent: req.UserAgent, AccountTrack: req.AccountTrack}
+	probe := AntigravityCloudCodeProbeRequest{
+		AccessToken: req.AccessToken, ProjectID: req.ProjectID, UserAgent: req.UserAgent,
+		AccountTrack: req.AccountTrack, AdminBaseURL: req.AdminBaseURL,
+	}
 	return probe.NewRequest(ctx, AntigravityModelsPath, baseURL+AntigravityModelsPath)
 }
 

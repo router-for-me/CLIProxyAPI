@@ -9,6 +9,7 @@ import (
 	internalpluginhost "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	modelmetadata "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
@@ -74,6 +75,23 @@ type Host struct {
 // New creates a plugin host.
 func New() *Host {
 	return &Host{inner: internalpluginhost.New()}
+}
+
+// ModelCatalogEntry pairs a published model with its currently available providers.
+// The Info field accepts *metadata.ModelInfo from sdk/cliproxy/modelcatalog/metadata.
+type ModelCatalogEntry = internalregistry.AvailableModelCatalogEntry
+
+// ModelCatalogSource returns available models for a trimmed, lowercase provider
+// or the complete catalog for "". Each entry must include its available providers.
+// The host filters and orders the snapshot and never falls back on a source error.
+type ModelCatalogSource = internalpluginhost.ModelCatalogSource
+
+// SetModelCatalogSource supplies this host's read-only host.model.catalog callback.
+// Passing nil restores the CPA registry. The source may be called concurrently.
+func (h *Host) SetModelCatalogSource(source ModelCatalogSource) {
+	if h != nil && h.inner != nil {
+		h.inner.SetModelCatalogSource(source)
+	}
 }
 
 // ApplyConfig applies plugin runtime configuration.
@@ -170,6 +188,11 @@ func (h *Host) ModelsForProvider(provider string) []ModelInfo {
 		return nil
 	}
 	return registryModelsToPluginModels(h.inner.ModelsForProvider(provider))
+}
+
+// CanRefreshAuth reports whether a live auth provider matches this credential.
+func (h *Host) CanRefreshAuth(auth *coreauth.Auth) bool {
+	return h != nil && h.inner != nil && h.inner.CanRefreshAuth(auth)
 }
 
 // RefreshAuth lets plugin auth providers refresh a credential.
@@ -395,51 +418,9 @@ func registryModelsToPluginModels(models []*internalregistry.ModelInfo) []ModelI
 		if model == nil {
 			continue
 		}
-		out = append(out, registryModelToPluginModel(model))
+		out = append(out, modelmetadata.ToPluginModel(model))
 	}
 	return out
-}
-
-func registryModelToPluginModel(model *internalregistry.ModelInfo) ModelInfo {
-	if model == nil {
-		return ModelInfo{}
-	}
-	return ModelInfo{
-		ID:                         model.ID,
-		Object:                     model.Object,
-		Created:                    model.Created,
-		OwnedBy:                    model.OwnedBy,
-		Type:                       model.Type,
-		DisplayName:                model.DisplayName,
-		Name:                       model.Name,
-		Version:                    model.Version,
-		Description:                model.Description,
-		InputTokenLimit:            int64(model.InputTokenLimit),
-		OutputTokenLimit:           int64(model.OutputTokenLimit),
-		SupportedGenerationMethods: cloneStringSlice(model.SupportedGenerationMethods),
-		ContextLength:              int64(model.ContextLength),
-		MaxCompletionTokens:        int64(model.MaxCompletionTokens),
-		SupportedParameters:        cloneStringSlice(model.SupportedParameters),
-		SupportedInputModalities:   cloneStringSlice(model.SupportedInputModalities),
-		SupportedOutputModalities:  cloneStringSlice(model.SupportedOutputModalities),
-		Thinking:                   thinkingSupportToPlugin(model.Thinking),
-		SupportsDecisions:          model.SupportsDecisions,
-		UserDefined:                model.UserDefined,
-	}
-}
-
-func thinkingSupportToPlugin(thinking *internalregistry.ThinkingSupport) *ThinkingSupport {
-	if thinking == nil {
-		return nil
-	}
-	return &ThinkingSupport{
-		Min:            thinking.Min,
-		Max:            thinking.Max,
-		ZeroAllowed:    thinking.ZeroAllowed,
-		DynamicAllowed: thinking.DynamicAllowed,
-		DisableType:    thinking.DisableType,
-		Levels:         cloneStringSlice(thinking.Levels),
-	}
 }
 
 func cloneStringSlice(in []string) []string {

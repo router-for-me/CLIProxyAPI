@@ -58,8 +58,7 @@ func AntigravityAICodeGrantDeniedForScope(auth *Auth, tokenScope string) bool {
 		scope, _ := auth.Metadata["scope"].(string)
 		return strings.TrimSpace(scope) != "" && !antigravity.ScopeGrants(scope, tokenScope)
 	}
-	granted, explicit := auth.Metadata["aicode_scope_granted"].(bool)
-	return explicit && !granted
+	return AntigravityAICodeScope(auth.Metadata) == AICodeScopeDenied
 }
 
 // AntigravityLicenseLocation returns the location of the credential's enterprise

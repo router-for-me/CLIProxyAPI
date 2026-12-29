@@ -411,10 +411,10 @@ func TestAntigravityCatalogScopeDeniedIsScopeSpecific(t *testing.T) {
 		{"consumer route, explicit denial", credential(false, map[string]any{"aicode_scope_granted": false}), true},
 		{"consumer route, granted without cloud-platform", credential(false, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), false},
 	} {
-		if got := antigravityCatalogScopeDenied(tc.auth, mode); got != tc.want {
-			t.Errorf("%s: antigravityCatalogScopeDenied = %v, want %v", tc.name, got, tc.want)
+		if got := coreauth.AntigravityCatalogScopeDenied(tc.auth, mode); got != tc.want {
+			t.Errorf("%s: AntigravityCatalogScopeDenied = %v, want %v", tc.name, got, tc.want)
 		}
-		if antigravityCatalogScopeDenied(tc.auth, internalconfig.AntigravityAICodeEndpointModeV1Internal) {
+		if coreauth.AntigravityCatalogScopeDenied(tc.auth, internalconfig.AntigravityAICodeEndpointModeV1Internal) {
 			t.Errorf("%s: v1internal mode never reports an AICode scope denial", tc.name)
 		}
 	}
@@ -429,10 +429,10 @@ func TestAntigravityCatalogScopeDeniedIsScopeSpecific(t *testing.T) {
 	if got := coreauth.AntigravityAICodeTokenScope(usable); got != executionScope || got != antigravity.BusinessAICodeScope {
 		t.Fatalf("catalog token scope = %q, execution token scope = %q, want cloud-platform for both", got, executionScope)
 	}
-	if antigravityCatalogScopeDenied(usable, mode) {
+	if coreauth.AntigravityCatalogScopeDenied(usable, mode) {
 		t.Error("proxied business host: a cloud-platform credential must not be scope-denied")
 	}
-	if !antigravityCatalogScopeDenied(credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), mode) {
+	if !coreauth.AntigravityCatalogScopeDenied(credential(true, map[string]any{"aicode_scope_granted": true, "scope": consumerOnly}), mode) {
 		t.Error("proxied business host: a credential without cloud-platform must be scope-denied")
 	}
 }

@@ -1,10 +1,16 @@
 package auth
 
-import "context"
+import (
+	"context"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+)
 
 type skipPersistContextKey struct{}
 type deferAPIKeyModelAliasRebuildContextKey struct{}
 type authCreationIntentContextKey struct{}
+type codexDiskOuterProtectionContextKey struct{}
+type codexFieldPatchIntentContextKey struct{}
 
 // WithAuthCreationIntent returns a derived context that allows a token store to
 // create a missing disabled credential. It is intended only for the immediate
@@ -24,6 +30,85 @@ func HasAuthCreationIntent(ctx context.Context) bool {
 	}
 	v := ctx.Value(authCreationIntentContextKey{})
 	enabled, ok := v.(bool)
+	return ok && enabled
+}
+
+// CodexFieldPatchIntent records explicit outer-credential or auth_kind edits
+// performed by an operator field patch together with the pre-edit baseline so
+// Codex disk persistence can distinguish intentional edits from stale snapshots.
+type CodexFieldPatchIntent struct {
+	ExplicitOuterCredentialEdit bool
+	ExplicitOuterKeys           map[string]struct{}
+	OuterBaseline               map[string]any
+	AllowAuthKindTransition     bool
+	ExpectedDiskAPIKeyOnly      bool
+	TransitionBaseline          map[string]any
+	ExplicitRefreshKeys         map[string]struct{}
+}
+
+// ConfigureFromPatch populates the intent by comparing the pre-patch and
+// post-patch metadata snapshots.
+func (i *CodexFieldPatchIntent) ConfigureFromPatch(beforeMeta, afterMeta map[string]any, touchedOuterCredential bool) {
+	if i == nil {
+		return
+	}
+	beforeAPIKeyOnly := codex.IsAPIKeyOnlyMetadata(beforeMeta)
+	afterAPIKeyOnly := codex.IsAPIKeyOnlyMetadata(afterMeta)
+	if beforeAPIKeyOnly != afterAPIKeyOnly {
+		i.AllowAuthKindTransition = true
+		i.ExpectedDiskAPIKeyOnly = beforeAPIKeyOnly
+		i.TransitionBaseline = CloneMetadata(beforeMeta)
+	} else {
+		i.AllowAuthKindTransition = false
+		i.ExpectedDiskAPIKeyOnly = false
+		i.TransitionBaseline = nil
+	}
+	if touchedOuterCredential {
+		i.ExplicitOuterCredentialEdit = true
+		i.OuterBaseline = CloneMetadata(beforeMeta)
+	} else {
+		i.ExplicitOuterCredentialEdit = false
+		i.OuterBaseline = nil
+	}
+}
+
+// WithCodexFieldPatchIntent attaches a mutable CodexFieldPatchIntent carrier to
+// ctx so a Manager.Modify callback can record its exact pre-edit baseline before
+// persistence runs.
+func WithCodexFieldPatchIntent(ctx context.Context) (context.Context, *CodexFieldPatchIntent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	intent := &CodexFieldPatchIntent{}
+	return context.WithValue(ctx, codexFieldPatchIntentContextKey{}, intent), intent
+}
+
+// CodexFieldPatchIntentFromContext returns the CodexFieldPatchIntent attached to ctx, if any.
+func CodexFieldPatchIntentFromContext(ctx context.Context) *CodexFieldPatchIntent {
+	if ctx == nil {
+		return nil
+	}
+	intent, _ := ctx.Value(codexFieldPatchIntentContextKey{}).(*CodexFieldPatchIntent)
+	return intent
+}
+
+// WithCodexDiskOuterProtection marks a non-credential runtime save so even bare
+// access-token-only disk rotations without refresh_token or last_refresh are
+// protected from being overwritten by a stale runtime snapshot.
+func WithCodexDiskOuterProtection(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexDiskOuterProtectionContextKey{}, true)
+}
+
+// HasCodexDiskOuterProtection reports whether ctx requested strict protection of
+// bare access-token-only Codex credentials on disk.
+func HasCodexDiskOuterProtection(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, ok := ctx.Value(codexDiskOuterProtectionContextKey{}).(bool)
 	return ok && enabled
 }
 

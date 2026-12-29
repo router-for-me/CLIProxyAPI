@@ -37,6 +37,27 @@ func TestAntigravityModelBaseURLs_DefaultDaily(t *testing.T) {
 	}
 }
 
+func TestAntigravityCapabilityProbeConfiguredProxyAccountTrack(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	t.Setenv("AICODE_ENDPOINT_URL", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Aicode-Account-Track"); got != "business" {
+			t.Errorf("probe account track = %q, want business", got)
+		}
+		_, _ = w.Write([]byte(`{"models":{"allowed":{}}}`))
+	}))
+	t.Cleanup(server.Close)
+	auth := antigravityTestAuth("proxy-track", server.URL)
+	auth.Metadata["oauth_client"] = "unified"
+	auth.Metadata["account_track"] = "business"
+	svc := &Service{cfg: &config.Config{}}
+	hints := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
+	if _, ok := hints.ModelIDs["allowed"]; !ok {
+		t.Fatal("configured proxy did not supply the model catalog")
+	}
+}
+
 func TestAntigravityCapabilityProbe_DeduplicatesConcurrentRequests(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)

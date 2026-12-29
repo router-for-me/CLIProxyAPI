@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -10,8 +11,16 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// callHostModelCatalog serves the read-only host.model.catalog callback, returning
-// currently published model definitions and display names from the global model registry.
+// ModelCatalogSource supplies a read-only snapshot for the normalized provider,
+// or all providers when provider is empty. Models may have provider-specific metadata.
+type ModelCatalogSource func(ctx context.Context, provider string) ([]registry.AvailableModelCatalogEntry, error)
+
+// SetModelCatalogSource replaces the per-host catalog. A typed nil restores the default.
+func (h *Host) SetModelCatalogSource(source ModelCatalogSource) {
+	h.modelCatalogSource.Store(source)
+}
+
+// callHostModelCatalog serves the read-only host.model.catalog callback.
 func (h *Host) callHostModelCatalog(ctx context.Context, request []byte) ([]byte, error) {
 	var req pluginapi.HostModelCatalogRequest
 	if len(bytesTrimSpace(request)) > 0 {
@@ -27,22 +36,18 @@ func (h *Host) callHostModelCatalog(ctx context.Context, request []byte) ([]byte
 }
 
 func (h *Host) handleHostModelCatalog(ctx context.Context, req pluginapi.HostModelCatalogRequest) (any, error) {
-	_ = ctx
-	reg := registry.GetGlobalRegistry()
-	if reg == nil {
-		return pluginapi.HostModelCatalogResponse{
-			Models: []pluginapi.HostModelCatalogEntry{},
-		}, nil
-	}
-
 	modelFilter := strings.TrimSpace(req.Model)
 	providerFilter := strings.ToLower(strings.TrimSpace(req.Provider))
-
+	source, _ := h.modelCatalogSource.Load().(ModelCatalogSource)
 	var catalog []registry.AvailableModelCatalogEntry
-	if providerFilter != "" {
+	if source != nil {
+		var err error
+		catalog, err = source(ctx, providerFilter)
+		if err != nil {
+			return nil, fmt.Errorf("read host model catalog: %w", err)
+		}
+	} else if reg := registry.GetGlobalRegistry(); reg != nil {
 		catalog = reg.GetAvailableModelCatalogByProvider(providerFilter)
-	} else {
-		catalog = reg.GetAvailableModelCatalog()
 	}
 
 	models := make([]pluginapi.HostModelCatalogEntry, 0, len(catalog))
@@ -57,7 +62,24 @@ func (h *Host) handleHostModelCatalog(ctx context.Context, req pluginapi.HostMod
 		if modelFilter != "" && id != modelFilter {
 			continue
 		}
-		models = append(models, buildHostModelCatalogEntry(item.Info, item.Providers))
+		providers := item.Providers
+		if source != nil && providerFilter != "" {
+			if !slices.ContainsFunc(providers, func(p string) bool {
+				return strings.EqualFold(strings.TrimSpace(p), providerFilter)
+			}) {
+				continue
+			}
+			providers = []string{providerFilter}
+		}
+		models = append(models, buildHostModelCatalogEntry(item.Info, providers))
+	}
+	if source != nil {
+		slices.SortStableFunc(models, func(a, b pluginapi.HostModelCatalogEntry) int {
+			if cmp := strings.Compare(strings.TrimSpace(a.ID), strings.TrimSpace(b.ID)); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
 	}
 	return pluginapi.HostModelCatalogResponse{Models: models}, nil
 }

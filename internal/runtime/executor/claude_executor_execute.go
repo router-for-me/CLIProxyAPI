@@ -84,6 +84,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
+	ctx = helps.WithClaudeExplicitSession(ctx, helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata))
 	if claudeSessionID != "" {
 		ctx = helps.WithClaudeSessionID(ctx, claudeSessionID)
 	}
@@ -151,12 +152,17 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if continuityCtx.Initialized {
 		diagnosticsState = claudeDiagnosticsRequestState{
-			key:         continuityCtx.Key,
-			sequence:    continuityCtx.Sequence,
-			promptID:    continuityCtx.PromptID,
-			promptIndex: continuityCtx.PromptIndex,
-			turnIndex:   continuityCtx.TurnIndex,
-			hasCounters: true,
+			key:                   continuityCtx.Key,
+			sequence:              continuityCtx.Sequence,
+			promptID:              continuityCtx.PromptID,
+			promptIndex:           continuityCtx.PromptIndex,
+			turnIndex:             continuityCtx.TurnIndex,
+			hasCounters:           true,
+			requestHash:           continuityCtx.RequestHash,
+			sentPreviousMessageID: continuityCtx.PreviousMessageID,
+			sentPreviousRequestID: continuityCtx.PreviousRequestID,
+			isReplay:              continuityCtx.IsReplay,
+			replayBaseSequence:    continuityCtx.ReplayBaseSequence,
 		}
 	}
 	contextManagementState := claudeCodeContextManagementState{

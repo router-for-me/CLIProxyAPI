@@ -260,6 +260,53 @@ func ClaudeRequestHasExecutionMetadata(metadataSets ...map[string]any) bool {
 	return false
 }
 
+type claudeExplicitSessionKey struct{}
+
+// WithClaudeExplicitSession attaches whether the request carried an explicit
+// non-content-hash session identity (e.g. X-Session-Id, Session-Id, or
+// confirmed Claude Code session signals) to ctx.
+func WithClaudeExplicitSession(ctx context.Context, present bool) context.Context {
+	return context.WithValue(ctx, claudeExplicitSessionKey{}, present)
+}
+
+// ClaudeExplicitSessionFromContext retrieves whether an explicit session signal
+// was recorded on ctx, returning (present, ok).
+func ClaudeExplicitSessionFromContext(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	v, ok := ctx.Value(claudeExplicitSessionKey{}).(bool)
+	return v, ok
+}
+
+func isContentDerivedSessionIdentity(id string) bool {
+	return id == "" ||
+		strings.HasPrefix(id, "msg:") ||
+		strings.HasPrefix(id, "derived:") ||
+		strings.HasPrefix(id, "lcp:")
+}
+
+// ClaudeHasExplicitSessionIdentity reports whether the request carries an
+// explicit client/harness session identity rather than falling back to
+// content-derived hashing (msg:, derived:, lcp:).
+func ClaudeHasExplicitSessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) bool {
+	if !confirmedClaudeCode {
+		headers, originalPayload, translatedPayload = stripUnconfirmedClaudeSessionSignals(headers, originalPayload, translatedPayload)
+	}
+	metadata := mergeClaudeSessionMetadata(metadataSets...)
+	primary, _ := cliproxyauth.ExtractSessionIDs(headers, originalPayload, metadata)
+	if !isContentDerivedSessionIdentity(primary) {
+		return true
+	}
+	if len(translatedPayload) > 0 {
+		translatedPrimary, _ := cliproxyauth.ExtractSessionIDs(headers, translatedPayload, metadata)
+		if !isContentDerivedSessionIdentity(translatedPrimary) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractClaudeDatePinSessionIdentity(headers http.Header, originalPayload, translatedPayload []byte, confirmedClaudeCode bool, metadataSets ...map[string]any) string {
 	if !confirmedClaudeCode {
 		if openCodeSID := normalizedSessionHeaderValue(headers, openCodeSessionHeader); openCodeSID != "" {

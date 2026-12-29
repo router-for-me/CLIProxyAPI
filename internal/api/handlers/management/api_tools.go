@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -208,29 +209,12 @@ func (h *Handler) APICall(c *gin.Context) {
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
-	autoInjectedAccountTrack := false
-	if isV8 && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
-		isTrustedAntigravityCloudCodeAPICallTarget(req.URL, hostOverride) &&
-		req.Header.Get(antigravity.AccountTrackHeader) == "" {
-		if track := antigravity.AccountTrackForMetadata(auth.Metadata); track != "" {
-			antigravity.ApplyAccountTrackHeader(req.Header, track)
-			autoInjectedAccountTrack = true
-		}
-	}
-
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
-	if autoInjectedAccountTrack {
-		httpClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			if !isTrustedAntigravityCloudCodeAPICallTarget(nextReq.URL, "") {
-				nextReq.Header.Del(antigravity.AccountTrackHeader)
-			}
-			return nil
-		}
+	if isV8 && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+		antigravityhttp.ApplyAccountTrack(req, antigravity.AccountTrackForMetadata(auth.Metadata)) {
+		httpClient.CheckRedirect = antigravityhttp.AccountTrackRedirectPolicy(httpClient.CheckRedirect)
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
@@ -287,25 +271,6 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
-}
-
-func isTrustedAntigravityCloudCodeAPICallTarget(targetURL *url.URL, hostOverride string) bool {
-	if targetURL == nil || !strings.EqualFold(targetURL.Scheme, "https") || !strings.HasPrefix(targetURL.Path, "/v1internal") {
-		return false
-	}
-	if !antigravity.IsCloudCodeV1InternalHost(targetURL.Hostname()) {
-		return false
-	}
-	if trimmedOverride := strings.TrimSpace(hostOverride); trimmedOverride != "" {
-		overrideHost := trimmedOverride
-		if parsed, errParse := url.Parse("https://" + trimmedOverride); errParse == nil && parsed.Hostname() != "" {
-			overrideHost = parsed.Hostname()
-		}
-		if !antigravity.IsCloudCodeV1InternalHost(overrideHost) {
-			return false
-		}
-	}
-	return true
 }
 
 // resolveTokenForAuth preserves frozen /v0/management legacy Consumer refresh behavior.

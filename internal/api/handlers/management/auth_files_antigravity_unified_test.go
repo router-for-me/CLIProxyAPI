@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -235,13 +236,13 @@ func TestRefreshAntigravityOAuthAccessTokenV0VsV8Isolation(t *testing.T) {
 	uGood, _ := url.Parse("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")
 	uBadHost, _ := url.Parse("https://evil.example.com/v1internal:fetchAvailableModels")
 	uAICode, _ := url.Parse("https://aicode.googleapis.com/v1alpha:fetchQuotaStatus")
-	if !isTrustedAntigravityCloudCodeAPICallTarget(uGood, "") {
+	if !antigravityhttp.IsTrustedCloudCodeTarget(uGood, "") {
 		t.Fatal("expected daily-cloudcode-pa /v1internal target to be trusted")
 	}
-	if isTrustedAntigravityCloudCodeAPICallTarget(uGood, "evil.example.com") {
+	if antigravityhttp.IsTrustedCloudCodeTarget(uGood, "evil.example.com") {
 		t.Fatal("untrusted Host override must be rejected")
 	}
-	if isTrustedAntigravityCloudCodeAPICallTarget(uBadHost, "") || isTrustedAntigravityCloudCodeAPICallTarget(uAICode, "") {
+	if antigravityhttp.IsTrustedCloudCodeTarget(uBadHost, "") || antigravityhttp.IsTrustedCloudCodeTarget(uAICode, "") {
 		t.Fatal("non-cloudcode or v1alpha targets must not receive automatic Account-Track")
 	}
 }

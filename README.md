@@ -111,6 +111,10 @@ PackyCode provides special discounts for our software users: register using <a h
 <td width="180"><a href="https://xiu.ai/?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_en"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
 <td><a href="https://xiu.ai/?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_en">XiuAI</a> gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network.</td>
 </tr>
+<tr>
+<td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
+<td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> is an all-in-one AI API relay and automated subscription top-up platform. Access GPT, Claude, Gemini, DeepSeek, and other leading models seamlessly with a single API key—genuine models, transparent low rates, and no hidden markups. Automated top-ups for major AI subscriptions are also supported, with Plus starting from CNY 115/mo and flexible payment options.<br>👉 Exclusive Link: <a href="https://crab-ai.net/r/CLIPROXYAPI">Get 10% off your first top-up as a new user</a></td>
+</tr>
 </tbody>
 </table>
 

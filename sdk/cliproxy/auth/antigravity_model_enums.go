@@ -2729,9 +2729,8 @@ func authMetadataHasAntigravityScope(auth *Auth) bool {
 	if tokenScope := AntigravityAICodeTokenScope(auth); tokenScope == antigravity.BusinessAICodeScope {
 		return !AntigravityAICodeGrantDeniedForScope(auth, tokenScope)
 	}
-	if value, exists := auth.Metadata["aicode_scope_granted"]; exists {
-		granted, _ := value.(bool)
-		return granted
+	if scope := AntigravityAICodeScope(auth.Metadata); scope != AICodeScopeUnknown {
+		return scope == AICodeScopeGranted
 	}
 	return antigravity.HasAICodeScope(authMetadataString(auth, "scope"))
 }
