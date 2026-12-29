@@ -437,3 +437,38 @@ func TestTransientProbeSurvivesRegistryReconciliation(t *testing.T) {
 		t.Fatal("registry reconciliation admitted a second probe")
 	}
 }
+
+func TestTransientProbeReleasedWhenResultPolicyDropsFeedback(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(&internalconfig.Config{SingleCodexTransientProbe: true})
+	credential := &Auth{ID: t.Name(), Provider: "codex", Status: StatusError}
+	const model = "gpt-6.2"
+	state := ensureModelState(credential, model)
+	deadline := time.Now().Add(-time.Second)
+	state.NextRetryAfter = deadline
+	state.transientProbeDelay = transientProbeInitialDelay
+	m.auths[credential.ID] = credential
+
+	scope := m.beginInFlight("")
+	defer scope.end()
+	ctx := contextWithInFlightScope(t.Context(), scope)
+	if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetResultPolicy(ResultPolicyFunc(func(_ context.Context, result Result) Result {
+		result.AuthID = ""
+		return result
+	}))
+	m.MarkResult(ctx, Result{
+		AuthID: credential.ID, Provider: credential.Provider, RouteModel: model, Model: model,
+		ExecutionSeq: m.NextExecutionSeq(), Error: &Error{HTTPStatus: http.StatusBadGateway},
+	})
+
+	if state.transientProbeOwner != nil || state.transientProbeDelay != transientProbeInitialDelay ||
+		!state.NextRetryAfter.Equal(deadline) || credential.Failed != 0 {
+		t.Fatal("dropped result retained probe ownership or changed cooldown and counters")
+	}
+	if err := m.claimTransientProbe(ctx, credential, model, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("same request could not claim another probe: %v", err)
+	}
+}

@@ -2403,8 +2403,16 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		ctx = context.WithValue(ctx, streamResultSnapshotKey{}, nil)
 	} else if m != nil {
 		if policy := m.ResultPolicy(); policy != nil {
+			original := result
 			result = policy.ApplyResultPolicy(ctx, result)
 			if result.AuthID == "" {
+				if !original.stateOnly && inFlightScopeFromContext(ctx) != nil {
+					m.mu.Lock()
+					if current := m.auths[original.AuthID]; current != nil {
+						m.releaseTransientProbeForResultLocked(ctx, current, original)
+					}
+					m.mu.Unlock()
+				}
 				return false
 			}
 		}
