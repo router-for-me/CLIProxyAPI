@@ -368,7 +368,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(ctx context.Context
 		return err
 	}
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
-	if !ok || affinity == nil || !affinity.rebindNeverForModel(model) {
+	if !ok || affinity == nil || !affinity.rebindNeverForModel(model) || isCountTokensRequest(ctx, opts) {
 		return err
 	}
 	// Scope cross-model inheritance to model-eligible providers, as routing

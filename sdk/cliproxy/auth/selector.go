@@ -2838,6 +2838,19 @@ func isCountTokensOperationMetadata(meta map[string]any) bool {
 	return ok && marked
 }
 
+// isCountTokensRequest reports whether the request is a token-count
+// operation, via either marker: ExecuteCount tags the context, while the
+// count selection path tags the options metadata. Token-count selection is
+// affinity-free, so affinity read paths (retry pinning, terminal-error
+// normalization, bound-credential peeks) must treat count requests as
+// unbound, matching selection.
+func isCountTokensRequest(ctx context.Context, opts cliproxyexecutor.Options) bool {
+	if isCountTokensOperationMetadata(opts.Metadata) {
+		return true
+	}
+	return ctx != nil && ctx.Value(countRequestContextKey{}) == true
+}
+
 func isCountTokensResult(res Result) bool {
 	return res.SkipQuotaObservation || isCountTokensOperationMetadata(res.Options.Metadata)
 }
@@ -4522,7 +4535,9 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 // derives the set from providers (unscoped legacy behavior); a non-nil
 // empty set disables cross-model inheritance.
 func (s *SessionAffinitySelector) peekRequestBindingForEligibleProviders(providers []string, eligibleProviders map[string]struct{}, model string, opts cliproxyexecutor.Options) (string, bool) {
-	if s == nil {
+	if s == nil || isCountTokensOperationMetadata(opts.Metadata) {
+		// Token-count selection is affinity-free; a count request is unbound
+		// even when the session holds a binding for another model.
 		return "", false
 	}
 	modelKey := canonicalModelKey(model)

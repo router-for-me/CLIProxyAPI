@@ -342,3 +342,66 @@ func TestIssue9416LookupSessionAffinityMixedExactModel(t *testing.T) {
 		t.Fatalf("LookupSessionAffinity(mixed, claude-child) = (%v, %q), want (%s, bound)", found, status, claudeID)
 	}
 }
+
+// PR #9421 review: token-count selection is affinity-free, so a count
+// request on model Y that legitimately chose B must not have its retry
+// pinned to the session's cross-model Codex A binding under
+// session-affinity-rebind-on: never. A's request-retry: 0 would otherwise
+// suppress B's permitted retry after a transient 503.
+func TestIssue9416CountRetryNotPinnedToCrossModelAffinity(t *testing.T) {
+	subagentAffinity := true
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:         &FillFirstSelector{},
+		TTL:              time.Minute,
+		SubagentAffinity: &subagentAffinity,
+		RebindOn:         SessionAffinityRebindOnNever,
+	})
+	t.Cleanup(selector.Stop)
+	codexAID := "issue9416-count-codex-a"
+	codexBID := "issue9416-count-codex-b"
+	for _, id := range []string{codexAID, codexBID} {
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: "gpt-parent"}, {ID: "gpt-child"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	authA := &Auth{ID: codexAID, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"request_retry": 0}}
+	authB := &Auth{ID: codexBID, Provider: "codex", Status: StatusActive}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA}, codexAID)
+	manager := &Manager{
+		selector:  selector,
+		executors: map[string]ProviderExecutor{"codex": schedulerTestExecutor{}},
+		auths:     map[string]*Auth{codexAID: authA, codexBID: authB},
+	}
+	err503 := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "transient"}
+	// A regular request stays pinned to A, whose request-retry: 0 blocks retry.
+	if _, shouldRetry := manager.shouldRetryAfterErrorWithAttempted(context.Background(), opts, err503, 0, []string{"codex"}, "gpt-child", 0, -1, 1, nil); shouldRetry {
+		t.Fatal("regular request shouldRetry = true, want false (pinned to A with request-retry: 0)")
+	}
+	// The same failure from a token-count request (context marker, as
+	// ExecuteCount sets it) is unbound and may retry B.
+	countCtx := context.WithValue(context.Background(), countRequestContextKey{}, true)
+	if _, shouldRetry := manager.shouldRetryAfterErrorWithAttempted(countCtx, opts, err503, 0, []string{"codex"}, "gpt-child", 0, -1, 1, nil); !shouldRetry {
+		t.Fatal("count request shouldRetry = false, want true (affinity-free selection)")
+	}
+	// The metadata marker alone (as set on the count selection path) also
+	// leaves the peek unbound.
+	countOpts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	setCountTokensOperationMetadata(&countOpts, true)
+	if gotID, present := selector.peekRequestBinding([]string{"codex"}, "gpt-child", countOpts); present || gotID != "" {
+		t.Fatalf("count peekRequestBinding = (%q, %v), want (\"\", false)", gotID, present)
+	}
+	// Terminal-error normalization likewise must not convert a count
+	// failure into a bound-session retry error.
+	if normalized := manager.normalizeSessionAffinityNeverTerminalError(context.Background(), err503, []string{"codex"}, "gpt-child", opts); normalized == err503 {
+		t.Fatal("regular normalize returned original error, want session_auth_retry")
+	}
+	if normalized := manager.normalizeSessionAffinityNeverTerminalError(countCtx, err503, []string{"codex"}, "gpt-child", opts); normalized != err503 {
+		t.Fatalf("count normalize = %v, want original error", normalized)
+	}
+}
