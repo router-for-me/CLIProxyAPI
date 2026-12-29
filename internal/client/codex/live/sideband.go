@@ -2,9 +2,6 @@ package live
 
 import (
 	"context"
-	"errors"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/livews"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -21,9 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
-	xproxy "golang.org/x/net/proxy"
 )
 
 const (
@@ -31,16 +27,7 @@ const (
 	sessionLifetime           = time.Hour
 )
 
-var (
-	callIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	sidebandUpgrader = websocket.Upgrader{
-		ReadBufferSize:  4096,
-		WriteBufferSize: 4096,
-		CheckOrigin: func(*http.Request) bool {
-			return true
-		},
-	}
-)
+var callIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type liveSession struct {
 	callID                string
@@ -292,7 +279,7 @@ func closeSessionResources(closers []func() error) {
 		if closer == nil {
 			continue
 		}
-		if errClose := closer(); errClose != nil && !isNormalWebsocketClose(errClose) {
+		if errClose := closer(); errClose != nil && !livews.IsNormalClose(errClose) {
 			log.WithError(errClose).Debug("codex live: close session resource")
 		}
 	}
@@ -444,7 +431,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 			AuthType:  authType,
 			AuthValue: authValue,
 		})
-		dialer := newProxyAwareSidebandDialer(runtimeConfig, current)
+		dialer := livews.NewDialer(runtimeConfig, current)
 		dialer.Subprotocols = websocket.Subprotocols(c.Request)
 		return dialer.DialContext(ctx, upstreamURL, req.Header)
 	}
@@ -475,7 +462,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		}
 	}
 
-	closeUpstream := websocketCloseFunc("upstream", upstream)
+	closeUpstream := livews.CloseFunc("upstream", upstream)
 	if selection != nil {
 		if errBind := selection.Bind(closeUpstream); errBind != nil {
 			consumeSession = true
@@ -490,12 +477,12 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	if subprotocol := upstream.Subprotocol(); subprotocol != "" {
 		upgradeHeaders.Set("Sec-WebSocket-Protocol", subprotocol)
 	}
-	downstream, errUpgrade := sidebandUpgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
+	downstream, errUpgrade := livews.Upgrader.Upgrade(c.Writer, c.Request, upgradeHeaders)
 	if errUpgrade != nil {
 		_ = closeUpstream()
 		return
 	}
-	closeDownstream := websocketCloseFunc("downstream", downstream)
+	closeDownstream := livews.CloseFunc("downstream", downstream)
 	if selection != nil {
 		if errBind := selection.Bind(closeDownstream); errBind != nil {
 			consumeSession = true
@@ -509,7 +496,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 	consumeSession = true
 
-	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
+	if errRelay := livews.Relay(downstream, upstream, nil); errRelay != nil && !livews.IsNormalClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)
 		log.WithError(errRelay).Debug("codex live sideband relay closed")
 	}
@@ -616,141 +603,4 @@ func handleSidebandDialError(c *gin.Context, ctx context.Context, cfg *config.Co
 	}
 	writeLiveError(c, status, "Codex live sideband upstream unavailable")
 	return nil
-}
-
-func websocketCloseFunc(name string, conn *websocket.Conn) func() error {
-	var once sync.Once
-	var closeErr error
-	return func() error {
-		once.Do(func() {
-			closeErr = conn.Close()
-			if closeErr != nil && !isNormalWebsocketClose(closeErr) {
-				log.Debugf("codex live sideband: close %s websocket error: %v", name, closeErr)
-			}
-		})
-		return closeErr
-	}
-}
-
-func relayWebsockets(downstream, upstream *websocket.Conn) error {
-	results := make(chan error, 2)
-	go func() { results <- copyWebsocket(upstream, downstream) }()
-	go func() { results <- copyWebsocket(downstream, upstream) }()
-
-	firstErr := <-results
-	closeCode, closeReason := websocketCloseDetails(firstErr)
-	payload := websocket.FormatCloseMessage(closeCode, closeReason)
-	_ = downstream.WriteControl(websocket.CloseMessage, payload, time.Time{})
-	_ = upstream.WriteControl(websocket.CloseMessage, payload, time.Time{})
-	_ = downstream.Close()
-	_ = upstream.Close()
-	<-results
-	return firstErr
-}
-
-func copyWebsocket(destination, source *websocket.Conn) error {
-	for {
-		messageType, reader, errReader := source.NextReader()
-		if errReader != nil {
-			return errReader
-		}
-		writer, errWriter := destination.NextWriter(messageType)
-		if errWriter != nil {
-			return errWriter
-		}
-		_, errCopy := io.Copy(writer, reader)
-		errClose := writer.Close()
-		if errCopy != nil {
-			return errCopy
-		}
-		if errClose != nil {
-			return errClose
-		}
-	}
-}
-
-func websocketCloseDetails(err error) (int, string) {
-	var closeErr *websocket.CloseError
-	if errors.As(err, &closeErr) {
-		switch closeErr.Code {
-		case websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure, websocket.CloseTLSHandshake:
-			return websocket.CloseNormalClosure, ""
-		default:
-			return closeErr.Code, closeErr.Text
-		}
-	}
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-		return websocket.CloseNormalClosure, ""
-	}
-	return websocket.CloseInternalServerErr, "relay closed"
-}
-
-func isNormalWebsocketClose(err error) bool {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-		return true
-	}
-	return websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived)
-}
-
-func newProxyAwareSidebandDialer(cfg *config.Config, selected *auth.Auth) *websocket.Dialer {
-	return newSidebandDialer(proxyURLForAuth(cfg, selected))
-}
-
-func proxyURLForAuth(cfg *config.Config, selected *auth.Auth) string {
-	if selected != nil && strings.TrimSpace(selected.ProxyURL) != "" {
-		return strings.TrimSpace(selected.ProxyURL)
-	}
-	if cfg != nil {
-		return strings.TrimSpace(cfg.ProxyURL)
-	}
-	return ""
-}
-
-func newSidebandDialer(proxyURL string) *websocket.Dialer {
-	dialer := &websocket.Dialer{Proxy: http.ProxyFromEnvironment}
-	if strings.TrimSpace(proxyURL) == "" {
-		return dialer
-	}
-
-	setting, errParse := proxyutil.Parse(proxyURL)
-	if errParse != nil {
-		log.Errorf("codex live sideband: %v", errParse)
-		return dialer
-	}
-	switch setting.Mode {
-	case proxyutil.ModeDirect:
-		dialer.Proxy = nil
-		return dialer
-	case proxyutil.ModeProxy:
-	default:
-		return dialer
-	}
-
-	switch setting.URL.Scheme {
-	case "socks5", "socks5h":
-		var proxyAuth *xproxy.Auth
-		if setting.URL.User != nil {
-			username := setting.URL.User.Username()
-			password, _ := setting.URL.User.Password()
-			proxyAuth = &xproxy.Auth{User: username, Password: password}
-		}
-		socksDialer, errSOCKS5 := xproxy.SOCKS5("tcp", setting.URL.Host, proxyAuth, xproxy.Direct)
-		if errSOCKS5 != nil {
-			log.Errorf("codex live sideband: create SOCKS5 dialer failed: %v", errSOCKS5)
-			return dialer
-		}
-		dialer.Proxy = nil
-		if contextDialer, ok := socksDialer.(xproxy.ContextDialer); ok {
-			dialer.NetDialContext = contextDialer.DialContext
-		} else {
-			dialer.NetDialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-				return socksDialer.Dial(network, address)
-			}
-		}
-	case "http", "https":
-		dialer.Proxy = http.ProxyURL(setting.URL)
-	default:
-		log.Errorf("codex live sideband: unsupported proxy scheme: %s", setting.URL.Scheme)
-	}
-	return dialer
 }

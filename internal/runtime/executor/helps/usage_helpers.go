@@ -3549,7 +3549,7 @@ func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 			if toolUseTokens == 0 {
 				toolUseTokens = val.Int()
 			}
-		case "candidatesTokenCount", "candidates_token_count":
+		case "candidatesTokenCount", "candidates_token_count", "responseTokenCount", "response_token_count":
 			if candidatesTokens == 0 {
 				candidatesTokens = val.Int()
 			}
@@ -3585,7 +3585,7 @@ func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 			if !cacheDetails.Exists() {
 				cacheDetails = val
 			}
-		case "candidatesTokensDetails", "candidates_tokens_details":
+		case "candidatesTokensDetails", "candidates_tokens_details", "responseTokensDetails", "response_tokens_details":
 			if !candDetails.Exists() {
 				candDetails = val
 			}

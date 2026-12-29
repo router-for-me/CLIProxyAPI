@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -149,6 +150,10 @@ func (s *Server) setupRoutes() {
 	}
 
 	// Gemini compatible API routes
+	for _, path := range []string{constant.GeminiLiveBetaPath, constant.GeminiLiveAlphaPath} {
+		s.engine.GET(path, AuthMiddleware(s.accessManager), s.handleGeminiLive)
+	}
+
 	v1beta := s.engine.Group("/v1beta")
 	v1beta.Use(AuthMiddleware(s.accessManager))
 	{
