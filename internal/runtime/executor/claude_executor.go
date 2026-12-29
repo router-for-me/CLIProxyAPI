@@ -532,7 +532,7 @@ func (e *ClaudeExecutor) prepareClaudeThreadBetas(ctx context.Context, request *
 		return nil, errBind
 	}
 	if !found {
-		return nil, helps.ClaudeThreadBetaConflictError{}
+		return nil, newClaudeThreadNotFoundError()
 	}
 	// The restored profile must satisfy this final business payload on every path.
 	declared := claudeRequestedBetas(strings.Join(helps.HeaderValuesCaseInsensitive(request.Header, "Anthropic-Beta"), ","), nil)
