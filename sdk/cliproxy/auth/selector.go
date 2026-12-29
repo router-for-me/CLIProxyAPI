@@ -4110,7 +4110,36 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		crossModelProviders["antigravity"] = struct{}{}
 		crossModelProviders["codex"] = struct{}{}
 	}
-	if len(crossModelProviders) > 0 {
+	lookupExactModel := func(requestedNamespaceOnly bool) bool {
+		found := false
+		for _, candProvider := range providers {
+			if requestedNamespaceOnly && candProvider != provider {
+				continue
+			}
+			for _, cand := range candidates {
+				bounded := cliproxysession.BoundSessionIdentity(cand)
+				key := sessionAffinityCacheKey(candProvider, bounded, modelKey, "")
+				if authID, ok := s.cache.Get(key); ok && authID != "" {
+					found = true
+					if authFilter == nil || authFilter(authID) {
+						foundAuths[authID] = struct{}{}
+					}
+				}
+			}
+		}
+		return found
+	}
+	// Routing prefers the exact-model binding when a per-model rebind-never
+	// list is configured (explicitAffinityBinding), so the lookup must too:
+	// a protected model keeps its exact credential even if a later model
+	// bound a different one. Only the requested provider's namespace gets
+	// this precedence, matching routing's single route-provider key; an
+	// exact entry under another namespace must not suppress cross-model
+	// inheritance for this provider.
+	if s.hasPerModelRebindNever() && lookupExactModel(true) {
+		latestFound = true
+	}
+	if !latestFound && len(crossModelProviders) > 0 {
 		for _, cand := range candidates {
 			bounded := cliproxysession.BoundSessionIdentity(cand)
 			if authID := s.cache.latestSessionAuth(bounded, crossModelProviders); authID != "" {
@@ -4122,15 +4151,7 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		}
 	}
 	if !latestFound {
-		for _, candProvider := range providers {
-			for _, cand := range candidates {
-				bounded := cliproxysession.BoundSessionIdentity(cand)
-				key := sessionAffinityCacheKey(candProvider, bounded, modelKey, "")
-				if authID, ok := s.cache.Get(key); ok && authID != "" && (authFilter == nil || authFilter(authID)) {
-					foundAuths[authID] = struct{}{}
-				}
-			}
-		}
+		lookupExactModel(false)
 	}
 
 	if !latestFound && s.matcher != nil {
@@ -4456,6 +4477,18 @@ func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model 
 // binding is present but has no credential; strict callers must not treat it as
 // permission to fall back to an unbound pool.
 func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model string, opts cliproxyexecutor.Options) (string, bool) {
+	return s.peekRequestBindingForEligibleProviders(providers, nil, model, opts)
+}
+
+// peekRequestBindingForEligibleProviders is peekRequestBinding with the
+// cross-model provider set scoped to providers that actually have a
+// model-eligible credential, mirroring routing: Pick only inherits
+// cross-model bindings from providers present among the model-filtered
+// candidates, so a requested provider with no credential supporting the
+// model must not shadow the exact-model binding. A nil eligibleProviders
+// derives the set from providers (unscoped legacy behavior); a non-nil
+// empty set disables cross-model inheritance.
+func (s *SessionAffinitySelector) peekRequestBindingForEligibleProviders(providers []string, eligibleProviders map[string]struct{}, model string, opts cliproxyexecutor.Options) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -4509,11 +4542,17 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 	}
 	primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 	fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
-	// Mirror routing's cross-model policy (Antigravity and Codex, issue #9416).
+	// Mirror routing's cross-model policy (Antigravity and Codex, issue
+	// #9416), scoped to model-eligible providers when the caller knows them.
 	var crossModelProviders map[string]struct{}
 	for _, p := range providers {
 		switch canonicalSchedulingProvider(p) {
 		case "antigravity", "codex":
+			if eligibleProviders != nil {
+				if _, ok := eligibleProviders[canonicalSchedulingProvider(p)]; !ok {
+					continue
+				}
+			}
 			if crossModelProviders == nil {
 				crossModelProviders = make(map[string]struct{}, 2)
 			}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -186,5 +187,96 @@ func TestIssue9416CrossAccountScopedToRealProvider(t *testing.T) {
 	authID, crossAccount := selector.cache.latestSessionAuthWithState("codex:main-thread", providers)
 	if authID != "auth-ag" || crossAccount {
 		t.Fatalf("latestSessionAuthWithState = (%q, %v), want (auth-ag, false)", authID, crossAccount)
+	}
+}
+
+// PR #9421 review: with a per-model rebind-never entry for model X, routing
+// keeps X's exact binding A even after model Y bound B, so LookupAffinity
+// must report A for X (exact-model precedence), not the latest B.
+func TestIssue9416LookupAffinityExactModelPrecedencePerModelNever(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	selector.SetRebindOnModels([]string{"gpt-parent"})
+	authA := &Auth{ID: "auth-a", Provider: "codex"}
+	authB := &Auth{ID: "auth-b", Provider: "codex"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA}, "auth-a")
+	// auth-a is ineligible for the second model, so the session binds auth-b.
+	issue9416Pick(t, selector, "codex", "gpt-child", opts, []*Auth{authB}, "auth-b")
+	if gotID, status := selector.LookupAffinity("codex", "gpt-parent", "main-thread"); status != "bound" || gotID != "auth-a" {
+		t.Fatalf("LookupAffinity(codex, gpt-parent) = (%q, %q), want (auth-a, bound)", gotID, status)
+	}
+	// Routing agrees with the lookup for the protected model.
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{authA, authB}, "auth-a")
+}
+
+// PR #9421 review: a mixed Codex/Claude pool where no Codex credential
+// supports model Y binds Y to Claude B. The retry peek must not return the
+// older Codex A binding for Y when Codex is not model-eligible.
+func TestIssue9416PeekScopedToModelEligibleProviders(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	codexA := &Auth{ID: "auth-codex-a", Provider: "codex"}
+	claudeB := &Auth{ID: "auth-claude-b", Provider: "claude"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{codexA}, "auth-codex-a")
+	// No Codex candidate supports claude-child, so the mixed pool binds Claude.
+	issue9416Pick(t, selector, "mixed", "claude-child", opts, []*Auth{claudeB}, "auth-claude-b")
+	eligible := map[string]struct{}{"claude": {}}
+	gotID, present := selector.peekRequestBindingForEligibleProviders([]string{"codex", "claude"}, eligible, "claude-child", opts)
+	if !present || gotID != "auth-claude-b" {
+		t.Fatalf("peekRequestBindingForEligibleProviders = (%q, %v), want (auth-claude-b, true)", gotID, present)
+	}
+}
+
+// PR #9421 review: modelEligibleProviders must exclude a requested provider
+// whose credentials do not support the model, matching routing's
+// candidate filtering before Pick.
+func TestIssue9416ModelEligibleProviders(t *testing.T) {
+	codexID := "issue9416-codex-auth"
+	claudeID := "issue9416-claude-auth"
+	registry.GetGlobalRegistry().RegisterClient(codexID, "codex", []*registry.ModelInfo{{ID: "gpt-parent"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexID) })
+	registry.GetGlobalRegistry().RegisterClient(claudeID, "claude", []*registry.ModelInfo{{ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(claudeID) })
+	manager := &Manager{auths: map[string]*Auth{
+		codexID:  {ID: codexID, Provider: "codex", Status: StatusActive},
+		claudeID: {ID: claudeID, Provider: "claude", Status: StatusActive},
+	}}
+	eligible := manager.modelEligibleProviders([]string{"codex", "claude"}, "claude-child", authSelectionEligibility{})
+	if _, ok := eligible["codex"]; ok {
+		t.Fatalf("modelEligibleProviders includes codex for claude-child: %v", eligible)
+	}
+	if _, ok := eligible["claude"]; !ok {
+		t.Fatalf("modelEligibleProviders missing claude for claude-child: %v", eligible)
+	}
+}
+
+// PR #9421 review follow-up: exact-model precedence in LookupAffinity only
+// applies to the requested provider's namespace. An exact entry bound via a
+// mixed pool must not suppress Codex cross-model inheritance (or turn the
+// lookup unbound when the caller filter excludes that credential).
+func TestIssue9416LookupAffinityMixedExactDoesNotSuppressCodex(t *testing.T) {
+	t.Parallel()
+	selector := issue9416Selector(t, true)
+	selector.SetRebindOnModels([]string{"gpt-parent"})
+	codexA := &Auth{ID: "auth-codex-a", Provider: "codex"}
+	claudeB := &Auth{ID: "auth-claude-b", Provider: "claude"}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{codexA}, "auth-codex-a")
+	issue9416Pick(t, selector, "mixed", "claude-child", opts, []*Auth{claudeB}, "auth-claude-b")
+	excludeClaude := func(authID string) bool { return authID != "auth-claude-b" }
+	gotID, status := selector.LookupAffinity("codex", "claude-child", "main-thread", excludeClaude)
+	if status != "bound" || gotID != "auth-codex-a" {
+		t.Fatalf("LookupAffinity(codex, claude-child, excludeClaude) = (%q, %q), want (auth-codex-a, bound)", gotID, status)
 	}
 }

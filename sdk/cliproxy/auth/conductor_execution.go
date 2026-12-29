@@ -349,7 +349,7 @@ func preferredExecutionAttemptError(fallback, upstream error) error {
 	return markUpstreamExecutionAttempt(upstream)
 }
 
-func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, providers []string, model string, opts cliproxyexecutor.Options) error {
+func (m *Manager) normalizeSessionAffinityNeverTerminalError(ctx context.Context, err error, providers []string, model string, opts cliproxyexecutor.Options) error {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -371,7 +371,11 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	if !ok || affinity == nil || !affinity.rebindNeverForModel(model) {
 		return err
 	}
-	if _, okBound := affinity.boundAuthForRequest(providers, model, opts); !okBound {
+	// Scope cross-model inheritance to model-eligible providers, as routing
+	// does, so a stale binding from an ineligible provider cannot mark the
+	// session bound for this model.
+	boundAuthID, _ := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, authSelectionEligibilityForRequest(ctx, opts)), model, opts)
+	if boundAuthID == "" {
 		return err
 	}
 	rerr := resultErrorFromError(err)
@@ -640,7 +644,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
-		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
+		lastErr = m.normalizeSessionAffinityNeverTerminalError(ctx, lastErr, normalized, retryModel, opts)
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopError(errCredits) {
@@ -757,7 +761,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
-		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
+		lastErr = m.normalizeSessionAffinityNeverTerminalError(ctx, lastErr, normalized, retryModel, opts)
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		return cliproxyexecutor.Response{}, lastErr
 	}
@@ -1015,7 +1019,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
-		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
+		lastErr = m.normalizeSessionAffinityNeverTerminalError(ctx, lastErr, normalized, retryModel, opts)
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||

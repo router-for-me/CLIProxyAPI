@@ -2032,6 +2032,47 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 	return false
 }
 
+// modelEligibleProviders returns the requested providers that have at least
+// one enabled, request-eligible credential supporting the model. Routing
+// filters candidates by model support before Pick, so cross-model affinity
+// inheritance only applies to these providers; read paths that pin retries
+// to the bound credential must use the same scope.
+func (m *Manager) modelEligibleProviders(providers []string, model string, eligibility authSelectionEligibility) map[string]struct{} {
+	eligible := make(map[string]struct{}, len(providers))
+	if m == nil || len(providers) == 0 {
+		return eligible
+	}
+	providerSet := make(map[string]struct{}, len(providers))
+	for i := range providers {
+		if key := canonicalSchedulingProvider(providers[i]); key != "" {
+			providerSet[key] = struct{}{}
+		}
+	}
+	registryRef := registry.GetGlobalRegistry()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, auth := range m.auths {
+		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
+			continue
+		}
+		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+		if _, ok := providerSet[providerKey]; !ok {
+			continue
+		}
+		if _, done := eligible[providerKey]; done {
+			continue
+		}
+		if !eligibility.allows(auth, model) {
+			continue
+		}
+		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
+			continue
+		}
+		eligible[providerKey] = struct{}{}
+	}
+	return eligible
+}
+
 func (m *Manager) shouldRetryAfterError(err error, attempt int, providers []string, model string, maxWait time.Duration) (time.Duration, bool) {
 	defaultRequestRetry, _, _ := m.retrySettings()
 	return m.shouldRetryAfterErrorWithHomeRetryLimit(context.Background(), cliproxyexecutor.Options{}, err, attempt, providers, model, maxWait, -1, defaultRequestRetry)
@@ -2120,7 +2161,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return 0, false
 		}
-		if boundAuthID, present := affinity.peekRequestBinding(providers, model, opts); present {
+		if boundAuthID, present := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, eligibility), model, opts); present {
 			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return 0, false
 			}
@@ -3912,7 +3953,7 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return err
 		}
-		if _, present := affinity.peekRequestBinding(providers, model, opts); present {
+		if _, present := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, authSelectionEligibilityForRequest(ctx, opts)), model, opts); present {
 			return err
 		}
 	}
