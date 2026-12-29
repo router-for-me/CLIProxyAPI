@@ -1065,12 +1065,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			passthroughModelName = ""
 		}
 
-		// A completed compaction response is direct evidence that the active target
-		// (whether a specific plugin executor, a specific auth on standard route, or a specific auth on provider route)
-		// supports compaction replay.
+		replayFormats := coreauth.ResponsesCompactionReplayFormatsForInput(ojson.GetBytesNoCopy(payload, "input"))
+		// Completed compaction proves replay only for its returned formats and target.
+		// Keep plugin, standard-auth, and provider-route evidence scoped together.
 		observedCompactionReplayAuthID := ""
 		observedCompactionSupported := false
 		if observedCompaction.modelName != "" &&
+			(replayFormats == 0 || observedCompaction.replayFormats.Supports(replayFormats)) &&
 			h.responsesWebsocketResolvedModelName(observedCompaction.modelName) == h.responsesWebsocketResolvedModelName(requestModelName) {
 			if isPluginExecutorRoute {
 				if observedCompaction.pluginID != "" && observedCompaction.pluginID == pluginExecutorID {
@@ -1115,10 +1116,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if !nativeWebsocketPassthrough {
 			if pinnedAuthID != "" {
 				if pinnedAuth, ok := sessionAuthByID(pinnedAuthID); ok && pinnedAuth != nil {
-					allowCompactionReplayBypass = allowCompactionReplayBypass || h.responsesWebsocketAuthSupportsCompactionReplay(pinnedAuth)
+					allowCompactionReplayBypass = allowCompactionReplayBypass || h.responsesWebsocketAuthSupportsCompactionReplay(pinnedAuth, replayFormats)
 				}
 			} else {
-				allowCompactionReplayBypass = allowCompactionReplayBypass || h.websocketUpstreamSupportsCompactionReplayForModel(requestModelName)
+				allowCompactionReplayBypass = allowCompactionReplayBypass || h.websocketUpstreamSupportsCompactionReplayForModel(requestModelName, replayFormats)
 			}
 		}
 
@@ -1624,18 +1625,20 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				_, modelKey := responsesWebsocketProviderSetForModel(h.responsesWebsocketResolvedModelName(modelName))
 				if isPluginExecutorRoute {
 					observedCompaction = responsesWebsocketObservedCompactionState{
-						modelName: modelName,
-						modelKey:  modelKey,
-						pluginID:  pluginExecutorID,
+						modelName:     modelName,
+						modelKey:      modelKey,
+						pluginID:      pluginExecutorID,
+						replayFormats: coreauth.ResponsesCompactionReplayFormatsForInput(util.ParseGJSONBytesNoCopy(completedOutput)),
 					}
 				} else {
 					currentProvider, currentTargetModel := handlers.PreparedStreamProviderRoute(executionParent)
 					observedCompaction = responsesWebsocketObservedCompactionState{
-						modelName:   modelName,
-						modelKey:    modelKey,
-						provider:    currentProvider,
-						targetModel: currentTargetModel,
-						authID:      lastAttemptedAuthID,
+						modelName:     modelName,
+						modelKey:      modelKey,
+						provider:      currentProvider,
+						targetModel:   currentTargetModel,
+						authID:        lastAttemptedAuthID,
+						replayFormats: coreauth.ResponsesCompactionReplayFormatsForInput(util.ParseGJSONBytesNoCopy(completedOutput)),
 					}
 				}
 			} else if observedCompaction.modelName != "" {
@@ -1665,12 +1668,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 }
 
 type responsesWebsocketObservedCompactionState struct {
-	modelName   string
-	modelKey    string
-	authID      string
-	pluginID    string
-	provider    string
-	targetModel string
+	replayFormats coreauth.ResponsesCompactionReplayFormats
+	modelName     string
+	modelKey      string
+	authID        string
+	pluginID      string
+	provider      string
+	targetModel   string
 }
 
 func (s *responsesWebsocketObservedCompactionState) clear() {

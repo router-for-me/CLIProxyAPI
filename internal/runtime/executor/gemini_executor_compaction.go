@@ -18,6 +18,11 @@ func (e *GeminiExecutor) SupportsResponsesCompactionReplay(auth *cliproxyauth.Au
 	return e != nil && e.Identifier() == "gemini" && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "gemini")
 }
 
+// SupportsResponsesCompactionReplayFormats limits Gemini to core CPA replay.
+func (e *GeminiExecutor) SupportsResponsesCompactionReplayFormats(auth *cliproxyauth.Auth, formats cliproxyauth.ResponsesCompactionReplayFormats) bool {
+	return e.SupportsResponsesCompactionReplay(auth) && cliproxyauth.ResponsesCompactionReplayCPA.Supports(formats)
+}
+
 // executeGeminiResponsesCompaction summarizes through the selected Gemini credential
 // and returns a CPA capsule that subsequent Responses requests can replay.
 func (e *GeminiExecutor) executeGeminiResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {

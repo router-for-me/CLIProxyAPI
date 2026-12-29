@@ -16,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
@@ -24,8 +25,8 @@ const (
 	// DefaultCompactionSummaryPrompt is the built-in user prompt appended when summarizing a conversation for local compaction.
 	DefaultCompactionSummaryPrompt = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."
 
-	antigravityCompactionCapsulePrefix    = "cpa-ag-compact-v1:"
-	antigravityCompactionItemIDPrefix     = "cmp_ag_compact_"
+	antigravityCompactionCapsulePrefix    = cliproxyauth.ResponsesCompactionCapsulePrefix
+	antigravityCompactionItemIDPrefix     = cliproxyauth.ResponsesCompactionItemIDPrefix
 	pluginCompactionItemIDPrefix          = "cmp_plugin_compact_"
 	antigravityCompactionResponseIDPrefix = "resp_ag_compact_"
 	fixedCompactionKeySecret              = "CLIProxyAPI"
@@ -39,7 +40,7 @@ type antigravityCompactionCapsuleData struct {
 
 // RecognizedAntigravityCompactionCapsule reports whether encrypted content uses the CPA capsule prefix.
 func RecognizedAntigravityCompactionCapsule(encryptedContent string) bool {
-	return strings.HasPrefix(strings.TrimSpace(encryptedContent), antigravityCompactionCapsulePrefix)
+	return cliproxyauth.RecognizedCPAResponsesCompactionCapsule(encryptedContent)
 }
 
 // RecognizedResponsesCompactionResponseID reports whether responseID is a locally synthesized CPA compaction response ID.
@@ -69,13 +70,7 @@ func HasResponsesCompactionConversationInput(payload []byte) bool {
 }
 
 func isRecognizedCPACompactionItem(item ojson.Result) bool {
-	if item.Get("type").String() != "compaction" {
-		return false
-	}
-	if RecognizedAntigravityCompactionCapsule(item.Get("encrypted_content").String()) {
-		return true
-	}
-	return strings.HasPrefix(strings.TrimSpace(item.Get("id").String()), antigravityCompactionItemIDPrefix)
+	return cliproxyauth.RecognizedCPAResponsesCompactionItem(item)
 }
 
 // HasRecognizedResponsesCompactionItem checks whether input contains a CPA-minted compaction item.

@@ -134,8 +134,14 @@ func SetGeminiCompactionSummaryModeDoc(ctx context.Context, doc *ojson.Doc) {
 // ValidateGeminiCompactionSummaryModeDoc only reads the finalized payload. A
 // conflicting user rule fails explicitly instead of being overwritten.
 func ValidateGeminiCompactionSummaryModeDoc(ctx context.Context, doc *ojson.Doc) error {
-	if isGeminiCompactionSummary(ctx) && doc.Get("toolConfig.functionCallingConfig.mode").String() != "NONE" {
+	if !isGeminiCompactionSummary(ctx) {
+		return nil
+	}
+	if doc == nil || doc.Get("toolConfig.functionCallingConfig.mode").String() != "NONE" {
 		return fmt.Errorf("Gemini compaction summary requires functionCallingConfig.mode NONE after payload rules")
+	}
+	if !AntigravityCompactionToolsSafe(doc) {
+		return fmt.Errorf("Gemini compaction summary requires unambiguous, disabled tool controls after payload rules")
 	}
 	return nil
 }
@@ -148,8 +154,9 @@ func ValidateGeminiCompactionSummaryResponse(payload []byte) error {
 	}
 	for _, item := range ojson.GetBytes(payload, "output").Array() {
 		switch item.Get("type").String() {
-		case "function_call", "custom_tool_call", "shell_call", "tool_search_call":
-			return fmt.Errorf("Gemini compaction summary returned an unexpected tool call")
+		case "message", "reasoning":
+		default:
+			return fmt.Errorf("Gemini compaction summary returned a non-summary output item")
 		}
 	}
 	summary, errSummary := ExtractAntigravitySummaryText(payload)

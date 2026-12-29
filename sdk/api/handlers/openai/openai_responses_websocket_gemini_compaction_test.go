@@ -38,7 +38,7 @@ func reviewGeminiWebsocketHandler(t *testing.T, upstream string) *OpenAIResponse
 
 func TestGeminiWebsocketReviewHTTPReplayGate(t *testing.T) {
 	h := reviewGeminiWebsocketHandler(t, "https://gemini.example")
-	allowed := h.websocketUpstreamSupportsCompactionReplayForModel("gemini-review-websocket")
+	allowed := h.websocketUpstreamSupportsCompactionReplayForModel("gemini-review-websocket", coreauth.ResponsesCompactionReplayCPA)
 	if !allowed {
 		t.Error("Gemini's executor replay capability is hidden from the websocket gate")
 	}

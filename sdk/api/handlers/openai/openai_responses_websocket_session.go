@@ -51,13 +51,13 @@ func (h *OpenAIResponsesAPIHandler) websocketUpstreamSupportsIncrementalInputFor
 	return false
 }
 
-func (h *OpenAIResponsesAPIHandler) websocketUpstreamSupportsCompactionReplayForModel(modelName string) bool {
+func (h *OpenAIResponsesAPIHandler) websocketUpstreamSupportsCompactionReplayForModel(modelName string, formats coreauth.ResponsesCompactionReplayFormats) bool {
 	auths, _ := h.responsesWebsocketAvailableAuthsForModel(modelName)
 	if len(auths) == 0 {
 		return false
 	}
 	for _, auth := range auths {
-		if !h.responsesWebsocketAuthSupportsCompactionReplay(auth) {
+		if !h.responsesWebsocketAuthSupportsCompactionReplay(auth, formats) {
 			return false
 		}
 	}
@@ -212,11 +212,11 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	return responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 }
 
-func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth, formats coreauth.ResponsesCompactionReplayFormats) bool {
 	if h == nil || h.AuthManager == nil {
 		return false
 	}
-	return h.AuthManager.SupportsResponsesCompactionReplay(auth)
+	return h.AuthManager.SupportsResponsesCompactionReplayFormats(auth, formats)
 }
 
 func responsesWebsocketAuthAvailableForModel(auth *coreauth.Auth, modelName string, now time.Time) bool {

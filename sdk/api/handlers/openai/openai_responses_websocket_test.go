@@ -4469,7 +4469,7 @@ func TestWebsocketUpstreamSupportsCompactionReplayForModel(t *testing.T) {
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
+	if !h.websocketUpstreamSupportsCompactionReplayForModel("test-model", coreauth.ResponsesCompactionReplayNative) {
 		t.Fatalf("expected codex upstream to support compaction replay")
 	}
 }
@@ -4494,7 +4494,7 @@ func TestWebsocketUpstreamSupportsCompactionReplayForModelFalseWhenMixedBackends
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	if h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
+	if h.websocketUpstreamSupportsCompactionReplayForModel("test-model", coreauth.ResponsesCompactionReplayNative) {
 		t.Fatalf("expected mixed backend model to disable compaction replay bypass")
 	}
 }

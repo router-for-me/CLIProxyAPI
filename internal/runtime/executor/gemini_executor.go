@@ -221,7 +221,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	helps.SetGeminiCompactionSummaryModeDoc(ctx, doc)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
 	if errMode := helps.ValidateGeminiCompactionSummaryModeDoc(ctx, doc); errMode != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errMode.Error()}
+		return resp, statusErr{code: http.StatusBadRequest, msg: errMode.Error(), requestScoped: true, requestStop: true}
 	}
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())

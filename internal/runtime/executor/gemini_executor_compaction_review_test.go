@@ -49,6 +49,7 @@ func TestGeminiCompactionReviewUsageOutcome(t *testing.T) {
 		failed      bool
 	}{
 		{"completed", compactGeminiSummary, false},
+		{"search_output", `{"candidates":[{"content":{"parts":[{"text":"summary"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["synthetic fixture"]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
 		{"seal_failure", compactGeminiSummary, true},
 		{"max_tokens", `{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
 		{"whitespace", `{"candidates":[{"content":{"parts":[{"text":"   "}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
