@@ -135,6 +135,9 @@ func TestProvider(t *testing.T) {
 func TestCredentialKeyFollowsTheLogin(t *testing.T) {
 	base := login("codex", "", map[string]any{"email": "a@example.com", "account_id": "acct-1"})
 	base.Attributes["plan_type"] = " Pro "
+	base.Attributes["header:Chatgpt-Account-Id"] = "workspace-1"
+	base.Attributes["header:X-First"] = "1"
+	base.Attributes["header:X-Second"] = "2"
 	if got := discovery.Plan(base); got != "pro" {
 		t.Fatalf("Plan = %q, want pro", got)
 	}
@@ -142,8 +145,11 @@ func TestCredentialKeyFollowsTheLogin(t *testing.T) {
 
 	refreshed := base.Clone()
 	refreshed.Metadata["access_token"] = "token-2"
-	if discovery.CredentialKey(refreshed) != key {
-		t.Fatal("a token refresh changed the credential key")
+	refreshed.Attributes["note"] = "an attribute the read does not use"
+	for range 20 { // Map order must not reach the key.
+		if discovery.CredentialKey(refreshed) != key {
+			t.Fatal("a token refresh changed the credential key")
+		}
 	}
 	for name, change := range map[string]func(*coreauth.Auth){
 		"id":                  func(a *coreauth.Auth) { a.ID = "login-2" },
@@ -153,6 +159,9 @@ func TestCredentialKeyFollowsTheLogin(t *testing.T) {
 		"Claude account":      func(a *coreauth.Auth) { a.Metadata["account_uuid"] = "uuid-2" },
 		"Claude organization": func(a *coreauth.Auth) { a.Metadata["organization_uuid"] = "org-2" },
 		"plan":                func(a *coreauth.Auth) { a.Attributes["plan_type"] = "team" },
+		"workspace override":  func(a *coreauth.Auth) { a.Attributes["header:Chatgpt-Account-Id"] = "workspace-2" },
+		"override's presence": func(a *coreauth.Auth) { delete(a.Attributes, "header:Chatgpt-Account-Id") },
+		"address":             func(a *coreauth.Auth) { a.Attributes["base_url"] = "https://other.example.com" },
 	} {
 		changed := base.Clone()
 		change(changed)

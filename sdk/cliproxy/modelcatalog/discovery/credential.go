@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"slices"
 	"strings"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -28,9 +29,11 @@ func Provider(auth *coreauth.Auth) (string, bool) {
 // CredentialKey identifies what a credential's models are read for: the
 // credential, its provider, and the account, organization, and plan it signs in
 // with. Codex logins name the account in account_id, and Claude logins in
-// account_uuid and organization_uuid. A token refresh keeps the key. A
-// credential replaced in place by another account's or another provider's login
-// gets a new key, so nothing read for the previous one applies to it.
+// account_uuid and organization_uuid. The key also holds the credential's own
+// address and header overrides, which Fetch applies and which can name another
+// workspace. A token refresh keeps the key. A credential replaced in place by
+// another account's or another provider's login, or pointed at another workspace
+// or address, gets a new key, so nothing read for the previous one applies to it.
 func CredentialKey(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
@@ -40,7 +43,15 @@ func CredentialKey(auth *coreauth.Auth) string {
 		value, _ := auth.Metadata[field].(string)
 		parts = append(parts, strings.ToLower(strings.TrimSpace(value)))
 	}
-	return strings.Join(append(parts, Plan(auth)), "\x00")
+	parts = append(parts, Plan(auth))
+	var overrides []string
+	for name, value := range auth.Attributes {
+		if name == "base_url" || strings.HasPrefix(name, "header:") {
+			overrides = append(overrides, name+"="+strings.TrimSpace(value))
+		}
+	}
+	slices.Sort(overrides)
+	return strings.Join(append(parts, overrides...), "\x00")
 }
 
 // Plan returns the credential's subscription plan, or "" when it names none.

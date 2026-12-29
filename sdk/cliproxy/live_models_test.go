@@ -660,7 +660,7 @@ func TestSyncLiveModelsBindsAdditionsToTheLogin(t *testing.T) {
 	}
 
 	// A removed credential loses its additions and schedule.
-	key := discovery.CredentialKey(claudeOAuthAuth(id, "", "token-b", "b@example.com"))
+	key := discovery.CredentialKey(claudeOAuthAuth(id, claude.server.URL, "token-b", "b@example.com"))
 	s.applyCoreAuthRemoval(context.Background(), id)
 	syncLiveModelsAndWait(t, s, now.Add(5*liveModelSyncTick))
 	s.liveModels.mu.Lock()
@@ -693,6 +693,52 @@ func TestSyncLiveModelsBindsAdditionsToTheClaudeOrganization(t *testing.T) {
 	syncLiveModelsAndWait(t, s, now.Add(liveModelSyncTick))
 	if registeredLiveModel(id, "claude-zz-organization-b") == nil || registeredLiveModel(id, "claude-zz-organization-a") != nil {
 		t.Fatal("organization B's login does not carry exactly its own model")
+	}
+}
+
+func TestSyncLiveModelsBindsAdditionsToTheCodexWorkspaceOverride(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	codex := newFakeModelList(t, func(w http.ResponseWriter, r *http.Request) {
+		workspace := r.Header.Get("Chatgpt-Account-Id")
+		if workspace == "workspace-b" {
+			close(started)
+			<-release
+		}
+		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-zz-` + workspace + `","visibility":"list"}]}`))
+	})
+	s := newLiveModelsTestService(liveModelsConfig(false, true))
+	id := t.Name()
+	login := func(workspace string) *coreauth.Auth {
+		auth := codexOAuthAuth(id, codex.server.URL, "token", "acct-1", "pro")
+		auth.Attributes["header:Chatgpt-Account-Id"] = workspace
+		return auth
+	}
+	putAuth(t, s, login("workspace-a"))
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	syncLiveModelsAndWait(t, s, now)
+	if registeredLiveModel(id, "gpt-zz-workspace-a") == nil {
+		t.Fatal("workspace A's model was not registered")
+	}
+
+	// The same login pointed at another workspace drops the first one's models
+	// at once, and is read at the next check.
+	putAuth(t, s, login("workspace-b"))
+	if registeredLiveModel(id, "gpt-zz-workspace-a") != nil {
+		t.Fatal("workspace A's model stayed after the login was pointed at workspace B")
+	}
+	s.syncLiveModels(context.Background(), now.Add(liveModelSyncTick))
+	waitClosed(t, started)
+
+	// Workspace B's answer arrives after the login moved on to workspace C.
+	putAuth(t, s, login("workspace-c"))
+	close(release)
+	waitLiveModelReads(t, s)
+	if registeredLiveModel(id, "gpt-zz-workspace-b") != nil {
+		t.Fatal("workspace B's late answer was registered for workspace C")
+	}
+	syncLiveModelsAndWait(t, s, now.Add(2*liveModelSyncTick))
+	if registeredLiveModel(id, "gpt-zz-workspace-c") == nil || registeredLiveModel(id, "gpt-zz-workspace-b") != nil {
+		t.Fatal("the login does not carry exactly workspace C's model")
 	}
 }
 
