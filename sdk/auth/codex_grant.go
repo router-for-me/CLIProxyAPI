@@ -16,6 +16,7 @@ import (
 // CodexRefreshJournal stores grant claims and receipts with the authoritative credential.
 type CodexRefreshJournal = codexauth.RefreshJournal
 type CodexRefreshOutcomeUnknown = codexauth.RefreshOutcomeUnknownError
+type CodexRefreshFailureDiagnostic = codexauth.RefreshFailureDiagnostic
 
 // WithCodexRefreshJournal selects the shared grant journal for this acquisition.
 func WithCodexRefreshJournal(ctx context.Context, journal CodexRefreshJournal) context.Context {
