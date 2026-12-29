@@ -140,6 +140,14 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractions(ctx, auth, req, opts)
 	}
+	if e.Identifier() == "gemini" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return resp, compactionExpandError(errExpand)
+		}
+		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeGeminiResponsesCompaction(ctx, auth, req, opts)
+		}
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	apiKey := geminiAPIKey(auth)
@@ -206,7 +214,11 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	_ = doc.Delete("session_id")
 
+	helps.SetGeminiCompactionSummaryModeDoc(ctx, doc)
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
+	if errMode := helps.ValidateGeminiCompactionSummaryModeDoc(ctx, doc); errMode != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errMode.Error()}
+	}
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
@@ -317,6 +329,14 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	}
 	if shouldExecuteNativeInteractions(auth, opts) {
 		return e.executeInteractionsStream(ctx, auth, req, opts)
+	}
+	if e.Identifier() == "gemini" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return nil, compactionExpandError(errExpand)
+		}
+		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeGeminiResponsesCompactionStream(ctx, auth, req, opts)
+		}
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -1156,6 +1176,11 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 
 // CountTokens counts tokens for the given request using the Gemini API.
 func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if e.Identifier() == "gemini" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
+		}
+	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
 	apiKey := geminiAPIKey(auth)
