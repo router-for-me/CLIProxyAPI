@@ -2224,7 +2224,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
-	crossModelProviders := crossModelAffinityProviders(provider, availabilityCandidates, agProviders)
+	crossModelProviders := crossModelAffinityProviders(provider, available, agProviders)
 	preferExactModel := s.hasPerModelRebindNever()
 	commitAdvisorBinding := func(
 		proposed *Auth,
@@ -2602,7 +2602,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		availabilityCandidates = freshAvailability
 		auths = freshAvailability
 		agProviders, isAG = antigravityAffinityProviders(provider, availabilityCandidates)
-		crossModelProviders = crossModelAffinityProviders(provider, availabilityCandidates, agProviders)
+		// Cross-model inheritance follows the availability-filtered set,
+		// not the affinity snapshot (which includes cooling credentials):
+		// a cooling provider's older binding must not shadow the exact
+		// binding routing used.
+		crossModelProviders = crossModelAffinityProviders(provider, freshAvailable, agProviders)
 		if ctx != nil {
 			ctx = context.WithValue(ctx, sessionAffinityTransientAuthIDsKey{}, freshTransient)
 		}
@@ -3766,10 +3770,18 @@ func crossModelAffinityProviders(provider string, auths []*Auth, agProviders map
 	case "codex":
 		providers["codex"] = struct{}{}
 	case "mixed":
+		// Mixed pools inherit only from providers present among the
+		// availability-filtered candidates the caller passes: a provider
+		// with no usable credential for this model (unsupported or
+		// cooling down) must not shadow the exact-model binding.
+		providers = make(map[string]struct{}, 2)
 		for _, candidate := range auths {
-			if candidate != nil && canonicalSchedulingProvider(executorKeyFromAuth(candidate)) == "codex" {
-				providers["codex"] = struct{}{}
-				break
+			if candidate == nil {
+				continue
+			}
+			switch canonicalSchedulingProvider(executorKeyFromAuth(candidate)) {
+			case "antigravity", "codex":
+				providers[canonicalSchedulingProvider(executorKeyFromAuth(candidate))] = struct{}{}
 			}
 		}
 	}
@@ -4068,6 +4080,19 @@ func (s *SessionAffinitySelector) ForgetAuthUpTo(authID string, maxEpoch, maxGen
 // It never selects a credential, creates a binding, rebinds, or refreshes TTL.
 // Optional authFilters allow callers (such as Manager) to exclude credentials that do not match the requested provider.
 func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID string, authFilters ...func(authID string) bool) (string, string) {
+	return s.lookupAffinity(provider, model, sessionID, nil, authFilters...)
+}
+
+// LookupAffinityForEligibleProviders is LookupAffinity with the cross-model
+// provider set scoped to providers routing can actually use for the model
+// (model support + availability). A nil eligibleProviders keeps the
+// unscoped policy; a non-nil empty set disables cross-model inheritance so
+// the exact-model binding is reported.
+func (s *SessionAffinitySelector) LookupAffinityForEligibleProviders(provider, model, sessionID string, eligibleProviders map[string]struct{}, authFilters ...func(authID string) bool) (string, string) {
+	return s.lookupAffinity(provider, model, sessionID, eligibleProviders, authFilters...)
+}
+
+func (s *SessionAffinitySelector) lookupAffinity(provider, model, sessionID string, eligibleProviders map[string]struct{}, authFilters ...func(authID string) bool) (string, string) {
 	if s == nil || s.cache == nil {
 		return "", "unsupported"
 	}
@@ -4110,6 +4135,13 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 		crossModelProviders["antigravity"] = struct{}{}
 		crossModelProviders["codex"] = struct{}{}
 	}
+	if eligibleProviders != nil {
+		for crossProvider := range crossModelProviders {
+			if _, ok := eligibleProviders[crossProvider]; !ok {
+				delete(crossModelProviders, crossProvider)
+			}
+		}
+	}
 	lookupExactModel := func(requestedNamespaceOnly bool) bool {
 		found := false
 		for _, candProvider := range providers {
@@ -4150,11 +4182,12 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 			}
 		}
 	}
+	exactFound := false
 	if !latestFound {
-		lookupExactModel(false)
+		exactFound = lookupExactModel(false)
 	}
 
-	if !latestFound && s.matcher != nil {
+	if !latestFound && !exactFound && s.matcher != nil {
 		for _, cand := range candidates {
 			if authIDs, ns, ok := s.matcher.LookupSession(cand); ok && len(authIDs) > 0 {
 				nsProvider, nsModel, _, okParse := parseLCPNamespace(ns)

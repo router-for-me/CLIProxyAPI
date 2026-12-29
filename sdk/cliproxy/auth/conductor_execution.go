@@ -374,7 +374,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(ctx context.Context
 	// Scope cross-model inheritance to model-eligible providers, as routing
 	// does, so a stale binding from an ineligible provider cannot mark the
 	// session bound for this model.
-	boundAuthID, _ := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, authSelectionEligibilityForRequest(ctx, opts)), model, opts)
+	boundAuthID, _ := affinity.peekRequestBindingForEligibleProviders(providers, m.availableAffinityProviders(ctx, providers, model, authSelectionEligibilityForRequest(ctx, opts), opts.Headers, pinnedAuthIDFromMetadata(opts.Metadata), time.Now()), model, opts)
 	if boundAuthID == "" {
 		return err
 	}

@@ -993,7 +993,20 @@ func (m *Manager) LookupSessionAffinity(provider, model, sessionID string) (*Aut
 	}
 
 	var authID, status string
-	if observerWithFilter, ok := sel.(interface {
+	if affinity, ok := sel.(*SessionAffinitySelector); ok && affinity != nil {
+		// Scope cross-model inheritance to providers routing can actually
+		// use for this model right now (model support + availability), so a
+		// mixed lookup reports the exact-model binding instead of an older
+		// cross-model one from a provider Pick would exclude.
+		// Only mixed lookups are scoped: single-provider routing inherits
+		// cross-model bindings unconditionally, even while that provider
+		// is cooling down, so its lookup must stay unscoped.
+		var eligible map[string]struct{}
+		if targetProvider == "mixed" {
+			eligible = m.availableAffinityProviders(context.Background(), []string{"antigravity", "codex"}, model, authSelectionEligibility{}, nil, "", time.Now())
+		}
+		authID, status = affinity.LookupAffinityForEligibleProviders(targetProvider, model, sessionID, eligible, authFilter)
+	} else if observerWithFilter, ok := sel.(interface {
 		LookupAffinity(provider, model, sessionID string, authFilters ...func(authID string) bool) (string, string)
 	}); ok && observerWithFilter != nil {
 		authID, status = observerWithFilter.LookupAffinity(targetProvider, model, sessionID, authFilter)
@@ -2032,12 +2045,15 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 	return false
 }
 
-// modelEligibleProviders returns the requested providers that have at least
-// one enabled, request-eligible credential supporting the model. Routing
-// filters candidates by model support before Pick, so cross-model affinity
-// inheritance only applies to these providers; read paths that pin retries
-// to the bound credential must use the same scope.
-func (m *Manager) modelEligibleProviders(providers []string, model string, eligibility authSelectionEligibility) map[string]struct{} {
+// availableAffinityProviders returns the requested providers that have at
+// least one enabled, request-eligible credential supporting the model and
+// not currently blocked for it (cooldown, quota, unauthorized, expiry).
+// Routing hands Pick only availability-filtered candidates, so cross-model
+// affinity inheritance only applies to these providers; read paths that
+// pin retries or report the bound credential must use the same scope,
+// otherwise a cooling-down provider's older binding shadows the exact-model
+// binding routing actually used.
+func (m *Manager) availableAffinityProviders(ctx context.Context, providers []string, model string, eligibility authSelectionEligibility, clientHeaders http.Header, pinnedAuthID string, now time.Time) map[string]struct{} {
 	eligible := make(map[string]struct{}, len(providers))
 	if m == nil || len(providers) == 0 {
 		return eligible
@@ -2048,6 +2064,7 @@ func (m *Manager) modelEligibleProviders(providers []string, model string, eligi
 			providerSet[key] = struct{}{}
 		}
 	}
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	registryRef := registry.GetGlobalRegistry()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -2055,7 +2072,19 @@ func (m *Manager) modelEligibleProviders(providers []string, model string, eligi
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(auth))
+		if excludeZeroWeight && authWeight(auth) <= 0 {
+			continue
+		}
+		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
+			continue
+		}
+		rawProvider := executorKeyFromAuth(auth)
+		providerKey := canonicalSchedulingProvider(rawProvider)
+		if _, hasExec := m.executorLocked(rawProvider); !hasExec {
+			if _, hasNormExec := m.executorLocked(providerKey); !hasNormExec {
+				continue
+			}
+		}
 		if _, ok := providerSet[providerKey]; !ok {
 			continue
 		}
@@ -2066,6 +2095,9 @@ func (m *Manager) modelEligibleProviders(providers []string, model string, eligi
 			continue
 		}
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
+			continue
+		}
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, m.selectionModelForAuth(auth, model), now, clientHeaders); blocked {
 			continue
 		}
 		eligible[providerKey] = struct{}{}
@@ -2161,7 +2193,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return 0, false
 		}
-		if boundAuthID, present := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, eligibility), model, opts); present {
+		if boundAuthID, present := affinity.peekRequestBindingForEligibleProviders(providers, m.availableAffinityProviders(ctx, providers, model, eligibility, opts.Headers, pinnedAuthID, time.Now()), model, opts); present {
 			if boundAuthID == "" || (pinnedAuthID != "" && pinnedAuthID != boundAuthID) {
 				return 0, false
 			}
@@ -3953,7 +3985,7 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
 			return err
 		}
-		if _, present := affinity.peekRequestBindingForEligibleProviders(providers, m.modelEligibleProviders(providers, model, authSelectionEligibilityForRequest(ctx, opts)), model, opts); present {
+		if _, present := affinity.peekRequestBindingForEligibleProviders(providers, m.availableAffinityProviders(ctx, providers, model, authSelectionEligibilityForRequest(ctx, opts), opts.Headers, pinnedAuthIDFromMetadata(opts.Metadata), now), model, opts); present {
 			return err
 		}
 	}

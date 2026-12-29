@@ -235,26 +235,29 @@ func TestIssue9416PeekScopedToModelEligibleProviders(t *testing.T) {
 	}
 }
 
-// PR #9421 review: modelEligibleProviders must exclude a requested provider
-// whose credentials do not support the model, matching routing's
+// PR #9421 review: availableAffinityProviders must exclude a requested
+// provider whose credentials do not support the model, matching routing's
 // candidate filtering before Pick.
-func TestIssue9416ModelEligibleProviders(t *testing.T) {
+func TestIssue9416AvailableAffinityProviders(t *testing.T) {
 	codexID := "issue9416-codex-auth"
 	claudeID := "issue9416-claude-auth"
 	registry.GetGlobalRegistry().RegisterClient(codexID, "codex", []*registry.ModelInfo{{ID: "gpt-parent"}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexID) })
 	registry.GetGlobalRegistry().RegisterClient(claudeID, "claude", []*registry.ModelInfo{{ID: "claude-child"}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(claudeID) })
-	manager := &Manager{auths: map[string]*Auth{
-		codexID:  {ID: codexID, Provider: "codex", Status: StatusActive},
-		claudeID: {ID: claudeID, Provider: "claude", Status: StatusActive},
-	}}
-	eligible := manager.modelEligibleProviders([]string{"codex", "claude"}, "claude-child", authSelectionEligibility{})
+	manager := &Manager{
+		executors: map[string]ProviderExecutor{"codex": schedulerTestExecutor{}, "claude": schedulerTestExecutor{}},
+		auths: map[string]*Auth{
+			codexID:  {ID: codexID, Provider: "codex", Status: StatusActive},
+			claudeID: {ID: claudeID, Provider: "claude", Status: StatusActive},
+		},
+	}
+	eligible := manager.availableAffinityProviders(context.Background(), []string{"codex", "claude"}, "claude-child", authSelectionEligibility{}, nil, "", time.Now())
 	if _, ok := eligible["codex"]; ok {
-		t.Fatalf("modelEligibleProviders includes codex for claude-child: %v", eligible)
+		t.Fatalf("availableAffinityProviders includes codex for claude-child: %v", eligible)
 	}
 	if _, ok := eligible["claude"]; !ok {
-		t.Fatalf("modelEligibleProviders missing claude for claude-child: %v", eligible)
+		t.Fatalf("availableAffinityProviders missing claude for claude-child: %v", eligible)
 	}
 }
 
@@ -278,5 +281,64 @@ func TestIssue9416LookupAffinityMixedExactDoesNotSuppressCodex(t *testing.T) {
 	gotID, status := selector.LookupAffinity("codex", "claude-child", "main-thread", excludeClaude)
 	if status != "bound" || gotID != "auth-codex-a" {
 		t.Fatalf("LookupAffinity(codex, claude-child, excludeClaude) = (%q, %q), want (auth-codex-a, bound)", gotID, status)
+	}
+}
+
+// PR #9421 review: a provider whose credentials support the model but are
+// all cooling down is excluded from routing's candidates, so it must also
+// be excluded from the affinity scope; otherwise the retry peek returns
+// its older cross-model binding instead of the exact-model binding.
+func TestIssue9416AvailableAffinityProvidersExcludesCoolingDown(t *testing.T) {
+	codexID := "issue9416-cooling-codex-auth"
+	claudeID := "issue9416-cooling-claude-auth"
+	registry.GetGlobalRegistry().RegisterClient(codexID, "codex", []*registry.ModelInfo{{ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexID) })
+	registry.GetGlobalRegistry().RegisterClient(claudeID, "claude", []*registry.ModelInfo{{ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(claudeID) })
+	manager := &Manager{
+		executors: map[string]ProviderExecutor{"codex": schedulerTestExecutor{}, "claude": schedulerTestExecutor{}},
+		auths: map[string]*Auth{
+			codexID: {ID: codexID, Provider: "codex", Status: StatusActive, ModelStates: map[string]*ModelState{
+				"claude-child": {Unavailable: true, NextRetryAfter: time.Now().Add(time.Hour)},
+			}},
+			claudeID: {ID: claudeID, Provider: "claude", Status: StatusActive},
+		},
+	}
+	eligible := manager.availableAffinityProviders(context.Background(), []string{"codex", "claude"}, "claude-child", authSelectionEligibility{}, nil, "", time.Now())
+	if _, ok := eligible["codex"]; ok {
+		t.Fatalf("availableAffinityProviders includes cooling-down codex: %v", eligible)
+	}
+	if _, ok := eligible["claude"]; !ok {
+		t.Fatalf("availableAffinityProviders missing claude: %v", eligible)
+	}
+}
+
+// PR #9421 review: a mixed lookup for model Y, which no Codex credential
+// supports, must report Y's exact Claude binding, not the older Codex
+// cross-model binding Pick would exclude.
+func TestIssue9416LookupSessionAffinityMixedExactModel(t *testing.T) {
+	selector := issue9416Selector(t, true)
+	codexID := "issue9416-lookup-codex-auth"
+	claudeID := "issue9416-lookup-claude-auth"
+	registry.GetGlobalRegistry().RegisterClient(codexID, "codex", []*registry.ModelInfo{{ID: "gpt-parent"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexID) })
+	registry.GetGlobalRegistry().RegisterClient(claudeID, "claude", []*registry.ModelInfo{{ID: "claude-child"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(claudeID) })
+	codexA := &Auth{ID: codexID, Provider: "codex", Status: StatusActive}
+	claudeB := &Auth{ID: claudeID, Provider: "claude", Status: StatusActive}
+	opts := cliproxyexecutor.Options{
+		Headers:  http.Header{"Session_id": []string{"main-thread"}},
+		Metadata: map[string]any{},
+	}
+	issue9416Pick(t, selector, "codex", "gpt-parent", opts, []*Auth{codexA}, codexID)
+	issue9416Pick(t, selector, "mixed", "claude-child", opts, []*Auth{claudeB}, claudeID)
+	manager := &Manager{
+		selector:  selector,
+		executors: map[string]ProviderExecutor{"codex": schedulerTestExecutor{}, "claude": schedulerTestExecutor{}},
+		auths:     map[string]*Auth{codexID: codexA, claudeID: claudeB},
+	}
+	found, status := manager.LookupSessionAffinity("mixed", "claude-child", "main-thread")
+	if status != "bound" || found == nil || found.ID != claudeID {
+		t.Fatalf("LookupSessionAffinity(mixed, claude-child) = (%v, %q), want (%s, bound)", found, status, claudeID)
 	}
 }
