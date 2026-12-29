@@ -36,11 +36,24 @@ func CredentialCooldowns(auth *Auth, now time.Time, coolingDisabled bool) []Cool
 // CredentialResultPolicy contains the configuration that affects an execution outcome.
 // Hosts resolve credential-specific overrides before entering their storage transaction.
 type CredentialResultPolicy struct {
-	singleCodexTransientProbe     bool
 	CodexModelLevelCooling        bool
 	DisableCooling                bool
 	DevinModelLevelCooling        bool
 	TransientErrorCooldownSeconds int
+	// TransientProbe is set by hosts that enable the single-credential Codex
+	// recovery policy and have verified that the scheduling pool qualifies.
+	TransientProbe *CredentialTransientProbeFeedback
+}
+
+// CredentialTransientProbeFeedback carries admission facts for this result.
+// The host verifies ownership of the one eligible recovery attempt.
+type CredentialTransientProbeFeedback struct {
+	// InferenceAttempt reports that the result came from a dispatched inference.
+	InferenceAttempt bool
+	// AdmittedProbe reports that this result owns the current probe admission.
+	AdmittedProbe bool
+	// HasRetryAfterHeader preserves opt-out even for an unparseable header.
+	HasRetryAfterHeader bool
 }
 
 // CredentialScopedFailure resolves the reported scope against provider policy.
@@ -89,6 +102,16 @@ func UsageFailureFromError(provider string, err error, rules []config.RequestSco
 		failure.StatusCode = clienterror.HTTPStatusFromError(err)
 	}
 	return failure
+}
+
+// TransientProbeDeadline reports the model's pending single-credential recovery
+// probe. Hosts must also check model availability and serialize probe admission.
+func TransientProbeDeadline(auth *Auth, model string) (time.Time, bool) {
+	state := existingModelState(auth, model)
+	if state == nil || state.transientProbeDelay == 0 {
+		return time.Time{}, false
+	}
+	return state.NextRetryAfter, true
 }
 
 // ApplyCredentialResult applies the standalone availability rules to an exclusively

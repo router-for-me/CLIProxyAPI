@@ -245,3 +245,54 @@ func TestProjectedModelAvailabilityMatchesFullSnapshot(t *testing.T) {
 	compare(records, at.Add(2*time.Minute), true)
 	compare(records, at.Add(12*time.Minute), false)
 }
+
+func TestStandaloneCredentialTransientProbe(t *testing.T) {
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	key := &auth.Auth{ID: t.Name(), Provider: "codex", Status: auth.StatusActive}
+	probe := &auth.CredentialTransientProbeFeedback{InferenceAttempt: true}
+	policy := auth.CredentialResultPolicy{TransientProbe: probe}
+	failure := auth.Result{
+		AuthID: key.ID, Provider: key.Provider, Model: "model",
+		Error: &auth.Error{HTTPStatus: http.StatusBadGateway},
+	}
+	success := auth.Result{AuthID: key.ID, Provider: key.Provider, Model: "model", Success: true}
+	assertDeadline := func(want time.Time) {
+		t.Helper()
+		if got := key.ModelStates[failure.Model].NextRetryAfter; !got.Equal(want) {
+			t.Fatalf("retry deadline %v, want %v", got, want)
+		}
+	}
+	auth.ApplyCredentialResult(key, failure, now, policy)
+	assertDeadline(now.Add(10 * time.Second))
+	if deadline, pending := auth.TransientProbeDeadline(key, failure.Model); !pending || !deadline.Equal(now.Add(10*time.Second)) {
+		t.Fatalf("public probe deadline = %v, pending = %v", deadline, pending)
+	}
+	now = now.Add(11 * time.Second)
+	auth.ApplyCredentialResult(key, success, now, policy)
+	assertDeadline(now.Add(-time.Second))
+	auth.ApplyCredentialResult(key, failure, now, policy)
+	assertDeadline(now.Add(-time.Second))
+
+	probe.AdmittedProbe = true
+	for _, seconds := range []int{20, 40, 60, 60} {
+		auth.ApplyCredentialResult(key, failure, now, policy)
+		delay := time.Duration(seconds) * time.Second
+		assertDeadline(now.Add(delay))
+		now = now.Add(delay + time.Second)
+	}
+	auth.ApplyCredentialResult(key, success, now, policy)
+	assertDeadline(time.Time{})
+	if _, pending := auth.TransientProbeDeadline(key, failure.Model); pending {
+		t.Fatal("successful probe still pending")
+	}
+	probe.AdmittedProbe = false
+	auth.ApplyCredentialResult(key, failure, now, policy)
+	assertDeadline(now.Add(10 * time.Second))
+
+	retry := 30 * time.Second
+	failure.RetryAfter = &retry
+	now = now.Add(11 * time.Second)
+	probe.AdmittedProbe = true
+	auth.ApplyCredentialResult(key, failure, now, policy)
+	assertDeadline(now.Add(retry))
+}

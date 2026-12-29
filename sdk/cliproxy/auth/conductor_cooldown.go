@@ -2468,8 +2468,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
-		policy.singleCodexTransientProbe = auth.Provider == "codex" && m.singleCodexTransientProbeEnabled() && m.hasSingleEnabledCodexLocked()
+		if auth.Provider == "codex" && m.singleCodexTransientProbeEnabled() && m.hasSingleEnabledCodexLocked() {
+			scope := inFlightScopeFromContext(ctx)
+			state := existingModelState(auth, modelKey)
+			policy.TransientProbe = &CredentialTransientProbeFeedback{
+				InferenceAttempt:    result.ExecutionSeq != 0 && scope != nil,
+				AdmittedProbe:       scope != nil && state != nil && state.transientProbeOwner == scope,
+				HasRetryAfterHeader: responseHeaders.Get("Retry-After") != "",
+			}
+		}
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
+		if effect.releaseTransientProbe {
+			if state := existingModelState(auth, modelKey); state != nil && state.transientProbeOwner == inFlightScopeFromContext(ctx) {
+				state.transientProbeOwner = nil
+			}
+		}
 		if effect.stale {
 			m.releaseTransientProbeForResultLocked(ctx, auth, result)
 			m.mu.Unlock()
@@ -2557,6 +2570,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 }
 
 type credentialResultEffect struct {
+	releaseTransientProbe       bool
 	stale                       bool
 	recheckRefresh              bool
 	scheduleUnauthorizedRefresh bool
@@ -2877,20 +2891,21 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		modelExecution, observed, reset = modelState.UpdatedAt, modelState.LastObservedAt, modelState.QuotaResetAt
 	}
 	hadAccountRetry := auth.credentialRetryAfter.After(now)
-	probeFailure := policy.qualifiesForTransientProbe(ctx, result, responseHeaders)
-	probePending := policy.singleCodexTransientProbe && !policy.DisableCooling && modelState != nil && modelState.transientProbeDelay > 0
+	probeEnabled := policy.TransientProbe != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") &&
+		!policy.DisableCooling && policy.TransientErrorCooldownSeconds >= 0
+	probeFailure := probeEnabled && policy.qualifiesForTransientProbe(result)
+	probePending := probeEnabled && modelState != nil && modelState.transientProbeDelay > 0
 	// Local token counting cannot determine whether inference has recovered.
 	if probePending && isCountTokensResult(result) && !result.CredentialScope &&
 		statusCodeFromResult(result.Error) == 0 && !isForceCooldownError(result.Error) &&
-		result.RetryAfter == nil && responseHeaders.Get("Retry-After") == "" {
+		result.RetryAfter == nil && !policy.TransientProbe.HasRetryAfterHeader {
 		return effect
 	}
-	probeOwner := inFlightScopeFromContext(ctx)
-	isProbeResult := probePending && probeOwner != nil && modelState.transientProbeOwner == probeOwner
+	isProbeResult := probePending && policy.TransientProbe.AdmittedProbe
 	if isProbeResult && !result.Success && shouldSkipCredentialCooldown(result.Error) {
 		// This attempt ended without measuring credential availability. Allow
 		// the next retry to claim the pending probe without changing its delay.
-		modelState.transientProbeOwner = nil
+		effect.releaseTransientProbe = true
 	}
 	if probeFailure && probePending && !isProbeResult {
 		return effect

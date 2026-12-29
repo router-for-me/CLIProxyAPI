@@ -33,11 +33,10 @@ func (m *Manager) hasSingleEnabledCodexLocked() bool {
 	return enabled != nil && enabled.Provider == "codex"
 }
 
-func (p CredentialResultPolicy) qualifiesForTransientProbe(ctx context.Context, result Result, headers http.Header) bool {
-	return p.singleCodexTransientProbe && !p.DisableCooling && !result.Success &&
+func (p CredentialResultPolicy) qualifiesForTransientProbe(result Result) bool {
+	return p.TransientProbe.InferenceAttempt && !result.Success &&
 		!result.CredentialScope && !result.OperatorVerify && !isCountTokensResult(result) &&
-		result.ExecutionSeq != 0 && inFlightScopeFromContext(ctx) != nil &&
-		result.RetryAfter == nil && headers.Get("Retry-After") == "" &&
+		result.RetryAfter == nil && !p.TransientProbe.HasRetryAfterHeader &&
 		isTransientCooldownStatus(statusCodeFromResult(result.Error)) &&
 		!isForceCooldownError(result.Error) && !isQuotaCooldownResultError(result.Error) &&
 		!isModelSupportResultError(result.Error) && !isCloudflareChallengeResultError(result.Error)
