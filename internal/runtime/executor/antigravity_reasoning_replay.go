@@ -163,6 +163,8 @@ func antigravityReasoningReplayScopeFromRequest(ctx context.Context, modelName s
 	scope := antigravityReasoningReplayScope{modelName: modelName}
 	if sessionKey := antigravityPublicCompactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
 		scope.sessionKey = sessionKey
+	} else if state := helps.GeminiCompactionSummaryStateFromContext(ctx); state != nil && state.ReplaySessionKey != "" {
+		scope.sessionKey = state.ReplaySessionKey
 	} else if sessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts); sessionKey != "" {
 		scope.sessionKey = sessionKey
 	} else if antigravityReplayHasForkIndicator(req, opts, payload, nil) {
@@ -185,6 +187,8 @@ func antigravityReasoningReplayScopeFromRequestDoc(ctx context.Context, modelNam
 	scope := antigravityReasoningReplayScope{modelName: modelName}
 	if sessionKey := antigravityPublicCompactionReplaySessionKeyFromContext(ctx); sessionKey != "" {
 		scope.sessionKey = sessionKey
+	} else if state := helps.GeminiCompactionSummaryStateFromContext(ctx); state != nil && state.ReplaySessionKey != "" {
+		scope.sessionKey = state.ReplaySessionKey
 	} else if sessionKey := antigravityReasoningReplayClientSessionKey(ctx, req, opts); sessionKey != "" {
 		scope.sessionKey = sessionKey
 	} else if antigravityReplayHasForkIndicator(req, opts, nil, doc) {
@@ -825,12 +829,23 @@ func prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx context.Conte
 }
 
 func prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, countTokens bool) (antigravityReasoningReplayScope, []byte, bool, error) {
+	return prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, countTokens, countTokens, false)
+}
+
+// Summary reads accept compaction context hashes and never reserve a ledger revision.
+func prepareGeminiTopLevelCompactionReasoningReplayPayloadDoc(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc) (bool, error) {
+	_, _, changed, err := prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, false, true, true)
+	return changed, err
+}
+
+func prepareGeminiTopLevelReasoningReplayPayloadDocWithOptions(ctx context.Context, modelName string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, doc *ojson.Doc, countTokens, readOnly, compactionLookup bool) (antigravityReasoningReplayScope, []byte, bool, error) {
 	if doc == nil || !antigravityUsesReasoningReplayCache(modelName) {
 		return antigravityReasoningReplayScope{}, nil, false, nil
 	}
-	reserveOnMiss := !countTokens
+	reserveOnMiss := !countTokens && !readOnly
 	if doc.Get("request.contents").Exists() {
-		scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, doc, true, countTokens)
+		scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, doc, true, countTokens, readOnly, compactionLookup)
+		scope.recordCompactionContextHash = reserveOnMiss && opts.SourceFormat == sdktranslator.FormatOpenAIResponse
 		var replayRequestPayload []byte
 		if reserveOnMiss && scope.valid() {
 			replayRequestPayload, _ = antigravityReplayRequestEnvelopeFromDoc(doc)
@@ -850,7 +865,8 @@ func prepareGeminiTopLevelReasoningReplayPayloadDocWithMode(ctx context.Context,
 			_ = wrappedDoc.SetRawBytes(key, []byte(val.Raw))
 		}
 	}
-	scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithOptions(ctx, modelName, req, opts, wrappedDoc, false, countTokens)
+	scope, changed, err := prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx, modelName, req, opts, wrappedDoc, false, countTokens, readOnly, compactionLookup)
+	scope.recordCompactionContextHash = reserveOnMiss && opts.SourceFormat == sdktranslator.FormatOpenAIResponse
 	if err != nil {
 		return scope, nil, false, err
 	}

@@ -198,7 +198,11 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if antigravityUsesReasoningReplayCache(baseModel) {
 		var changedReplay bool
 		var errReplay error
-		replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		if helps.IsGeminiCompactionSummary(ctx) {
+			changedReplay, errReplay = prepareGeminiTopLevelCompactionReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		} else {
+			replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		}
 		if errReplay != nil {
 			return resp, errReplay
 		}
@@ -285,6 +289,9 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			gemDetail := helps.ParseGeminiUsage(data)
 			helps.ApplyGeminiRequestImageConfig(&gemDetail, body)
 			err = newGeminiZeroOutputStatusErr(zeroErrMsg)
+			if helps.IsGeminiCompactionSummary(ctx) {
+				err = newGeminiCompactionResultError(err)
+			}
 			helps.RecordAPIResponseError(ctx, e.cfg, err)
 			reporter.PublishFailureWithDetail(ctx, gemDetail, err)
 			return cliproxyexecutor.Response{}, err
@@ -294,6 +301,9 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	reporter.ObserveResponseModel(data)
 	if blockMsg, blocked := geminiPromptBlockErrorMessage(data); blocked {
 		err = statusErr{code: http.StatusBadGateway, msg: blockMsg}
+		if helps.IsGeminiCompactionSummary(ctx) {
+			err = newGeminiCompactionResultError(err)
+		}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(data), err)
 		return cliproxyexecutor.Response{}, err
@@ -301,6 +311,11 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, data, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
+		if helps.IsGeminiCompactionSummary(ctx) {
+			err = newGeminiCompactionResultError(fmt.Errorf("%s", helps.ApplyPatchUpstreamErrorMessage))
+			reporter.PublishFailureWithDetail(ctx, helps.ParseGeminiUsage(data), err)
+			return cliproxyexecutor.Response{}, err
+		}
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
 	if errPayload, okErr := helps.TranslatedClaudeErrorPayload(responseFormat, out); okErr {
@@ -310,10 +325,20 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	gemDetail := helps.ParseGeminiUsage(data)
 	helps.ApplyGeminiRequestImageConfig(&gemDetail, body)
-	reporter.Publish(ctx, gemDetail)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
+	if helps.GeminiCompactionSummaryStateFromContext(ctx) != nil {
+		var errFinalize error
+		out, errFinalize = helps.FinalizeGeminiCompactionSummary(ctx, out)
+		if errFinalize != nil {
+			err = newGeminiCompactionResultError(errFinalize)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, gemDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
+	}
+	reporter.Publish(ctx, gemDetail)
 	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
 }

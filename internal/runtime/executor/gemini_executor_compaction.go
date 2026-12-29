@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -10,6 +11,12 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+// SupportsResponsesCompactionReplay advertises only the implemented Gemini route.
+// Native Interactions has a separate identifier and retains its existing behavior.
+func (e *GeminiExecutor) SupportsResponsesCompactionReplay(auth *cliproxyauth.Auth) bool {
+	return e != nil && e.Identifier() == "gemini" && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "gemini")
+}
 
 // executeGeminiResponsesCompaction summarizes through the selected Gemini credential
 // and returns a CPA capsule that subsequent Responses requests can replay.
@@ -24,6 +31,18 @@ func (e *GeminiExecutor) executeGeminiResponsesCompaction(ctx context.Context, a
 	if helps.PluginCompactionHasTakeover(decision) {
 		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
 	}
+	state := helps.GeminiCompactionStateCarrierFromContext(ctx)
+	if state == nil {
+		state = new(helps.GeminiCompactionSummaryState)
+	}
+	state.Provider, state.Model, state.BaseModel = e.Identifier(), req.Model, baseModel
+	state.Options, state.Decision = opts, decision
+	sourceReq := req
+	sourceReq.Payload = source
+	state.ReplaySessionKey = antigravityReasoningReplayClientSessionKey(ctx, sourceReq, opts)
+	if state.ReplaySessionKey == "" {
+		state.ReplaySessionKey = antigravityReasoningReplayScopeFromPayload(baseModel, source).sessionKey
+	}
 	summaryPayload, errPrepare := helps.PrepareGeminiCompactionSummaryPayload(source, baseModel, decision)
 	if errPrepare != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrepare.Error()}
@@ -37,29 +56,30 @@ func (e *GeminiExecutor) executeGeminiResponsesCompaction(ctx context.Context, a
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
-	summaryCtx := helps.WithGeminiCompactionSummary(ctx)
+	summaryCtx := helps.WithGeminiCompactionSummaryState(ctx, state)
 	summaryResp, errSummary := e.Execute(summaryCtx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	if errValidate := helps.ValidateGeminiCompactionSummaryResponse(summaryResp.Payload); errValidate != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errValidate.Error()}
-	}
-	payload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, e.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
-	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-	}
-	return cliproxyexecutor.Response{Payload: payload, Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers)}, nil
+	return cliproxyexecutor.Response{Payload: summaryResp.Payload, Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers)}, nil
 }
 
 func (e *GeminiExecutor) executeGeminiResponsesCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	cliproxyexecutor.MarkLocalWebsocketTurn(ctx)
+	state := &helps.GeminiCompactionSummaryState{Stream: true}
+	ctx = helps.WithGeminiCompactionStateCarrier(ctx, state)
 	resp, errCompact := e.executeGeminiResponsesCompaction(ctx, auth, req, opts)
 	if errCompact != nil {
 		return nil, errCompact
 	}
-	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(thinking.ParseSuffix(req.Model).ModelName, resp.Payload)
-	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
+	chunks := state.Frames
+	if chunks == nil {
+		// Plugin takeover returns a completed capsule without nested generation.
+		var errChunks error
+		chunks, errChunks = helps.BuildResponsesCompactionStreamChunksFromResponse(thinking.ParseSuffix(req.Model).ModelName, resp.Payload)
+		if errChunks != nil {
+			return nil, newGeminiCompactionResultError(errChunks)
+		}
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
 	for _, chunk := range chunks {
@@ -72,4 +92,9 @@ func (e *GeminiExecutor) executeGeminiResponsesCompactionStream(ctx context.Cont
 	}
 	headers.Set("Content-Type", "text/event-stream")
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
+}
+
+// Local post-generation failures belong to this request, not its healthy credential.
+func newGeminiCompactionResultError(err error) error {
+	return statusErr{code: http.StatusBadGateway, msg: err.Error(), cause: err, requestScoped: true, requestStop: true}
 }

@@ -57,7 +57,7 @@ func (h *OpenAIResponsesAPIHandler) websocketUpstreamSupportsCompactionReplayFor
 		return false
 	}
 	for _, auth := range auths {
-		if !responsesWebsocketAuthSupportsCompactionReplay(auth) {
+		if !h.responsesWebsocketAuthSupportsCompactionReplay(auth) {
 			return false
 		}
 	}
@@ -212,11 +212,11 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthMatchesModel(auth *cor
 	return responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 }
 
-func responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
-	if auth == nil {
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
+	if h == nil || h.AuthManager == nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
+	return h.AuthManager.SupportsResponsesCompactionReplay(auth)
 }
 
 func responsesWebsocketAuthAvailableForModel(auth *coreauth.Auth, modelName string, now time.Time) bool {

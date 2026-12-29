@@ -11,6 +11,78 @@ import (
 )
 
 type geminiCompactionSummaryContextKey struct{}
+type geminiCompactionSummaryStateContextKey struct{}
+
+// GeminiCompactionSummaryState belongs to one selected-credential execution.
+// Finalization precedes usage publication; streaming frames are built once.
+type GeminiCompactionSummaryState struct {
+	Provider, Model, BaseModel string
+	ReplaySessionKey           string
+	Options                    cliproxyexecutor.Options
+	Decision                   cliproxyexecutor.CompactionHookResponse
+	Stream                     bool
+	Frames                     [][]byte
+}
+
+func WithGeminiCompactionSummaryState(ctx context.Context, state *GeminiCompactionSummaryState) context.Context {
+	return WithGeminiCompactionStateCarrier(WithGeminiCompactionSummary(ctx), state)
+}
+
+// WithGeminiCompactionStateCarrier passes the result holder through the outer
+// adapter without activating summary semantics for public plugin callbacks.
+func WithGeminiCompactionStateCarrier(ctx context.Context, state *GeminiCompactionSummaryState) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, geminiCompactionSummaryStateContextKey{}, state)
+}
+
+func GeminiCompactionStateCarrierFromContext(ctx context.Context) *GeminiCompactionSummaryState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(geminiCompactionSummaryStateContextKey{}).(*GeminiCompactionSummaryState)
+	return state
+}
+
+func GeminiCompactionSummaryStateFromContext(ctx context.Context) *GeminiCompactionSummaryState {
+	if !isGeminiCompactionSummary(ctx) {
+		return nil
+	}
+	return GeminiCompactionStateCarrierFromContext(ctx)
+}
+
+func withoutGeminiCompactionSummary(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, geminiCompactionSummaryContextKey{}, false)
+	return WithGeminiCompactionStateCarrier(ctx, nil)
+}
+
+// IsGeminiCompactionSummary distinguishes read-only summary execution from normal turns.
+func IsGeminiCompactionSummary(ctx context.Context) bool { return isGeminiCompactionSummary(ctx) }
+
+// FinalizeGeminiCompactionSummary validates, seals, and frames the result before
+// the inner execution publishes either success or failure with consumed usage.
+func FinalizeGeminiCompactionSummary(ctx context.Context, payload []byte) ([]byte, error) {
+	state := GeminiCompactionSummaryStateFromContext(ctx)
+	if state == nil {
+		return payload, nil
+	}
+	if errValidate := ValidateGeminiCompactionSummaryResponse(payload); errValidate != nil {
+		return nil, errValidate
+	}
+	compacted, errBuild := BuildResponsesCompactionResponseFromSummaryWithHooks(withoutGeminiCompactionSummary(ctx), state.Provider, state.Model, state.BaseModel, state.Options, state.Decision, payload)
+	if errBuild != nil {
+		return nil, errBuild
+	}
+	if state.Stream {
+		frames, errFrames := BuildResponsesCompactionStreamChunksFromResponse(state.BaseModel, compacted)
+		if errFrames != nil {
+			return nil, errFrames
+		}
+		state.Frames = frames
+	}
+	return compacted, nil
+}
 
 // WithGeminiCompactionSummary scopes the inert-tool requirement to one summary request.
 func WithGeminiCompactionSummary(ctx context.Context) context.Context {
