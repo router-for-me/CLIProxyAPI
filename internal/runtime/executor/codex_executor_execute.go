@@ -124,12 +124,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	}
 	// Bind upload, viewing and inference to this exact OAuth selection. In
 	// particular, never forward a video to a configured OpenAI-compatible URL.
-	if !cliproxyauth.SupportsCodexVideo(ctx, auth, opts.Headers) || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
-		return resp, codexvideo.ErrUnsupported
-	}
-	token, _ := codexCredsForRequest(ctx, auth, opts.Headers)
-	account, _ := auth.Metadata["account_id"].(string)
-	if strings.TrimSpace(token) == "" || strings.TrimSpace(account) == "" {
+	token, account, ok := cliproxyauth.CodexAppsCredentials(ctx, auth, opts.Headers)
+	if !ok || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
 		return resp, codexvideo.ErrUnsupported
 	}
 	remote := codexvideo.Remote{Client: helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0), Token: token, AccountID: account}
