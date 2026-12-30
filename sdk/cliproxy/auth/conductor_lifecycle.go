@@ -723,6 +723,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			}
 			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
@@ -769,6 +771,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 						auth.Unavailable = false
 						auth.NextRetryAfter = time.Time{}
 						auth.cooldownRecordedSeq = 0
+						auth.quotaRecordedSeq = 0
 						auth.forceCooldownUntil = time.Time{}
 						auth.quotaForceCooldownUntil = time.Time{}
 						auth.credentialRetryAfter = time.Time{}
@@ -867,6 +870,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			// Preserve cooldown fields without overwriting passive observation snapshots.
 			copyCooldownFields(&auth.Quota, existing.Quota)
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil
@@ -886,6 +891,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Unavailable = existing.Unavailable
 			auth.NextRetryAfter = existing.NextRetryAfter
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 			auth.forceCooldownUntil = existing.forceCooldownUntil
 			auth.quotaForceCooldownUntil = existing.quotaForceCooldownUntil
 			auth.credQuotaForceUntil = existing.credQuotaForceUntil

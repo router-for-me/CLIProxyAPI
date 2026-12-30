@@ -1312,6 +1312,7 @@ func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T)
 			UpdatedAt:           base,
 			NextRetryAfter:      shadowRecover,
 			cooldownRecordedSeq: 5,
+			quotaRecordedSeq:    5,
 			Quota: QuotaState{
 				Exceeded:      true,
 				Reason:        "quota",
@@ -1623,6 +1624,7 @@ func TestClaudeAccountGroupingPropagatesExistingQuotaWhenIdentityPopulated(t *te
 					Unavailable:         true,
 					NextRetryAfter:      now.Add(2 * time.Hour),
 					cooldownRecordedSeq: 3,
+					quotaRecordedSeq:    3,
 					Quota: QuotaState{
 						Exceeded:      true,
 						Reason:        "quota",
@@ -1638,6 +1640,7 @@ func TestClaudeAccountGroupingPropagatesExistingQuotaWhenIdentityPopulated(t *te
 			Unavailable:         true,
 			NextRetryAfter:      now.Add(time.Hour),
 			cooldownRecordedSeq: 2,
+			quotaRecordedSeq:    2,
 			Metadata:            map[string]any{"account_uuid": accountUUID},
 			Quota: QuotaState{
 				Exceeded:      true,
@@ -2622,5 +2625,222 @@ func TestClaudeAccountGroupingLoadAndRestoreReconcilesOfflineAddedSibling(t *tes
 		}
 		assertAccountGroupBlocked(t, manager, loginA.ID, model, true)
 		assertAccountGroupBlocked(t, manager, loginB.ID, model, true)
+	})
+}
+
+func TestClaudeAccountGroupingSiblingNonQuotaFailureDoesNotBlockQuotaRelease(t *testing.T) {
+	t.Run("manager model scoped", func(t *testing.T) {
+		model := "claude-account-group-nonquota-release-model-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, 2*time.Hour)
+		verifySeq := manager.NextExecutionSeq()
+
+		// Token-specific 403 on standby advances cooldownRecordedSeq past verifySeq without advancing quotaRecordedSeq.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: verifySeq,
+			Success:      true,
+		})
+
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		st := existingModelState(standby, model)
+		if st == nil {
+			t.Fatal("missing standby model state")
+		}
+		if st.Quota.Exceeded {
+			t.Fatalf("standby 2h model quota was not released after non-quota 403: %+v", st.Quota)
+		}
+		if !st.nonQuotaCooldownUntil.After(time.Now()) || !st.NextRetryAfter.Before(time.Now().Add(45*time.Minute)) {
+			t.Fatalf("expected standby independent 30m 403 timer preserved without 2h quota: %+v", st)
+		}
+		if st.LastError == nil || st.LastError.StatusCode() != http.StatusForbidden {
+			t.Fatalf("expected standby LastError 403 restored, got %+v", st.LastError)
+		}
+		if st.quotaResetSeq != verifySeq {
+			t.Fatalf("standby quotaResetSeq = %d, want %d", st.quotaResetSeq, verifySeq)
+		}
+	})
+
+	t.Run("manager credential scoped", func(t *testing.T) {
+		model := "claude-account-group-nonquota-release-cred-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		verifySeq := manager.NextExecutionSeq()
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           model,
+			CredentialScope: true,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      verifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		got := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if got.Quota.Exceeded {
+			t.Fatalf("standby 2h credential_quota was not released after non-quota 403: %+v", got.Quota)
+		}
+		if !got.nonAuthCredentialRetryAfter.After(time.Now()) && !got.nonQuotaCooldownUntil.After(time.Now()) {
+			t.Fatalf("expected standby independent non-quota cooldown preserved: %+v", got)
+		}
+	})
+
+	t.Run("standalone timestamp", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t0 := base
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(20 * time.Second)
+		t3 := base.Add(30 * time.Second)
+		retryAfter := 2 * time.Hour
+
+		for _, tc := range []struct {
+			name            string
+			credentialScope bool
+		}{
+			{name: "model scoped", credentialScope: false},
+			{name: "credential scoped", credentialScope: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				accountUUID := uuid.NewString()
+				orgUUID := uuid.NewString()
+				model := "claude-account-group-nonquota-release-standalone"
+				newPair := func() (*Auth, *Auth) {
+					a := claudeLoginAuth("nq-rel-a", accountUUID, base)
+					b := claudeLoginAuth("nq-rel-b", accountUUID, base.Add(time.Minute))
+					a.Metadata["organization_uuid"] = orgUUID
+					b.Metadata["organization_uuid"] = orgUUID
+					return a, b
+				}
+
+				a, b := newPair()
+				ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t0,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t1, CredentialResultPolicy{})
+
+				ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					StartedAt:       t1.Add(2 * time.Second),
+					ObservedAt:      t2,
+					Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+				}, t2, CredentialResultPolicy{})
+
+				_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t1.Add(5 * time.Second),
+					ObservedAt:        t3,
+				}, t3, CredentialResultPolicy{})
+				if len(released) != 1 || released[0] != b {
+					t.Fatalf("released = %v, want [b]", released)
+				}
+				if tc.credentialScope {
+					if b.Quota.Exceeded {
+						t.Fatalf("b credential_quota not released after 403: %+v", b.Quota)
+					}
+					if !b.Unavailable || !b.NextRetryAfter.Before(t1.Add(45*time.Minute)) {
+						t.Fatalf("expected b 403 preserved without 2h quota: unavailable=%v next=%v", b.Unavailable, b.NextRetryAfter)
+					}
+					if !b.QuotaResetAt.Equal(t3) {
+						t.Fatalf("b.QuotaResetAt = %v, want %v", b.QuotaResetAt, t3)
+					}
+				} else {
+					stB := existingModelState(b, model)
+					if stB == nil || stB.Quota.Exceeded {
+						t.Fatalf("b model quota not released after 403: %+v", stB)
+					}
+					if !stB.Unavailable || !stB.NextRetryAfter.Before(t1.Add(45*time.Minute)) {
+						t.Fatalf("expected b model 403 preserved without 2h quota: %+v", stB)
+					}
+					if !stB.QuotaResetFenceAt.Equal(t3) {
+						t.Fatalf("b.QuotaResetFenceAt = %v, want %v", stB.QuotaResetFenceAt, t3)
+					}
+				}
+
+				// A genuinely newer 429 on b at t2 must still block an earlier verify started at t1+5s.
+				a2, b2 := newPair()
+				ApplyCredentialResultToAccountGroup(a2, []*Auth{b2}, Result{
+					AuthID:          a2.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t0,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t1, CredentialResultPolicy{})
+				ApplyCredentialResultToAccountGroup(b2, []*Auth{a2}, Result{
+					AuthID:          b2.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t1.Add(2 * time.Second),
+					ObservedAt:      t2,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "newer limit"},
+				}, t2, CredentialResultPolicy{})
+				_, blocked := ApplyCredentialResultToAccountGroup(a2, []*Auth{b2}, Result{
+					AuthID:            a2.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t1.Add(5 * time.Second),
+					ObservedAt:        t3,
+				}, t3, CredentialResultPolicy{})
+				if len(blocked) != 0 {
+					t.Fatalf("earlier verify released newer 429 on b2: %v", blocked)
+				}
+				if tc.credentialScope {
+					if !b2.Quota.Exceeded {
+						t.Fatalf("b2 lost newer credential_quota: %+v", b2.Quota)
+					}
+				} else if st := existingModelState(b2, model); st == nil || !st.Quota.Exceeded {
+					t.Fatalf("b2 lost newer model quota: %+v", st)
+				}
+			})
+		}
 	})
 }

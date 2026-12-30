@@ -1693,6 +1693,7 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 			state.NextRetryAfter = time.Time{}
 			applyCooldownFields(&state.Quota, QuotaState{})
 			state.cooldownRecordedSeq = 0
+			state.quotaRecordedSeq = 0
 			state.forceCooldownUntil = time.Time{}
 			state.quotaForceCooldownUntil = time.Time{}
 			state.nonQuotaCooldownUntil = time.Time{}
@@ -1732,6 +1733,7 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 		auth.Unavailable = false
 		auth.NextRetryAfter = time.Time{}
 		applyCooldownFields(&auth.Quota, QuotaState{})
+		auth.quotaRecordedSeq = 0
 		if !keepAuthLevelForce {
 			auth.cooldownRecordedSeq = 0
 		}
@@ -1775,6 +1777,7 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	auth.nonAuthCredentialRebindUntil = time.Time{}
 	auth.nonQuotaCooldownUntil = time.Time{}
 	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
 	if isDisabled {
 		if !auth.NextRetryAfter.IsZero() || auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.IsZero() {
 			auth.NextRetryAfter = time.Time{}
@@ -1800,6 +1803,7 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 		state.nonAuthNonQuotaCooldownUntil = time.Time{}
 		state.nonAuthNonCapacityCooldownUntil = time.Time{}
 		state.cooldownRecordedSeq = 0
+		state.quotaRecordedSeq = 0
 		if state.Status == StatusDisabled {
 			if !state.NextRetryAfter.IsZero() || state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero() || state.credentialQuotaShadow != nil || state.credentialQuotaPropagated {
 				state.NextRetryAfter = time.Time{}
@@ -2599,6 +2603,7 @@ func resetModelStateExecutionSeqWatermarks(state *ModelState) {
 		return
 	}
 	state.cooldownRecordedSeq = 0
+	state.quotaRecordedSeq = 0
 	state.availabilityRecoveredSeq = 0
 	state.quotaResetSeq = 0
 	state.cooldownExpiredSeq = 0
@@ -2612,6 +2617,7 @@ func resetAuthExecutionSeqWatermarks(auth *Auth) {
 		return
 	}
 	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
 	auth.availabilityRecoveredSeq = 0
 	auth.quotaResetSeq = 0
 	auth.cooldownExpiredSeq = 0
@@ -3458,6 +3464,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				// protection (issue #6690).
 				cooldownSeq := currentSeq()
 				state.cooldownRecordedSeq = cooldownSeq
+				if !result.CredentialScope && !disableCooling && isQuotaCooldownResultError(result.Error) {
+					state.quotaRecordedSeq = cooldownSeq
+					if !result.ObservedAt.IsZero() {
+						state.QuotaObservedAt = laterTime(state.QuotaObservedAt, result.ObservedAt)
+					}
+				}
 				if ownLayerPending {
 					// Compose the outer presentation from the saved propagated
 					// layer and the independent layer just updated in place.
@@ -3499,6 +3511,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 				if result.CredentialScope && !disableCooling && statusCodeFromResult(result.Error) == 429 {
 					auth.cooldownRecordedSeq = cooldownSeq
+					if isQuotaCooldownResultError(result.Error) {
+						auth.quotaRecordedSeq = cooldownSeq
+						if !result.ObservedAt.IsZero() {
+							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
+						}
+					}
 					for _, otherState := range auth.ModelStates {
 						if otherState != nil && otherState != state {
 							otherState.cooldownRecordedSeq = cooldownSeq
@@ -3614,6 +3632,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					if result.CredentialScope && !shouldSkipCredentialCooldown(result.Error) {
 						auth.Quota.Reason = "credential_quota"
+						auth.quotaRecordedSeq = cooldownSeq
+						if !result.ObservedAt.IsZero() {
+							auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, result.ObservedAt)
+						}
 						if isForceCooldownError(result.Error) && ownAuthForceDeadline.After(auth.credQuotaForceUntil) {
 							auth.credQuotaForceUntil = ownAuthForceDeadline
 							auth.forceCooldownSeeded = true
@@ -4041,11 +4063,12 @@ func mergeModelState(target, source *ModelState) *ModelState {
 			BackoffLevel:      target.Quota.BackoffLevel,
 			cooldownEvaluated: target.Quota.cooldownEvaluated || source.Quota.cooldownEvaluated,
 		},
-		UpdatedAt:      target.UpdatedAt,
-		AccountEventAt: laterTime(target.AccountEventAt, source.AccountEventAt),
-		LastObservedAt: laterTime(target.LastObservedAt, source.LastObservedAt),
-		QuotaResetAt:   laterTime(target.QuotaResetAt, source.QuotaResetAt),
-		NonQuota:       newestFailure(target.NonQuota, source.NonQuota),
+		UpdatedAt:       target.UpdatedAt,
+		AccountEventAt:  laterTime(target.AccountEventAt, source.AccountEventAt),
+		LastObservedAt:  laterTime(target.LastObservedAt, source.LastObservedAt),
+		QuotaObservedAt: laterTime(target.QuotaObservedAt, source.QuotaObservedAt),
+		QuotaResetAt:    laterTime(target.QuotaResetAt, source.QuotaResetAt),
+		NonQuota:        newestFailure(target.NonQuota, source.NonQuota),
 	}
 	merged.Quota = mergeQuotaObservation(merged.Quota, fallback.Quota)
 	merged.Quota = mergeQuotaObservation(merged.Quota, preferred.Quota)
@@ -4078,6 +4101,7 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.cooldownRecordedSeq > merged.cooldownRecordedSeq {
 		merged.cooldownRecordedSeq = source.cooldownRecordedSeq
 	}
+	merged.quotaRecordedSeq = max(target.quotaRecordedSeq, source.quotaRecordedSeq)
 	preserveModelStateRecoveryWatermarks(&merged, target)
 	preserveModelStateRecoveryWatermarks(&merged, source)
 	merged.forceCooldownUntil = target.forceCooldownUntil
@@ -4190,6 +4214,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.LastError = nil
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
+	state.quotaRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
 	state.AccountEventAt = time.Time{}
@@ -4524,6 +4549,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.LastError = nil
 	auth.NextRetryAfter = time.Time{}
 	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
 	auth.forceCooldownUntil = time.Time{}
 	auth.quotaForceCooldownUntil = time.Time{}
 	auth.credQuotaForceUntil = time.Time{}

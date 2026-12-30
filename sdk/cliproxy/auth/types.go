@@ -110,6 +110,8 @@ type Auth struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	// CredentialObservedAt orders account feedback independently of model executions.
 	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaObservedAt records the observation timestamp of the latest credential-scoped quota cooldown recorded on this credential; non-quota failures do not advance it.
+	QuotaObservedAt time.Time `json:"quota_observed_at,omitzero"`
 	// QuotaResetAt fences quota reports predating an explicit account reset.
 	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
@@ -172,8 +174,9 @@ type Auth struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
-	// availabilityRecoveredSeq is the monotonic execution sequence watermark
-	// captured when auth-level availability recovered (re-enable, cooldown
+	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a credential-scoped quota cooldown was recorded on this credential; non-quota failures do not advance it.
+	quotaRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when auth-level availability recovered (re-enable, cooldown
 	// clear, grant/auth recovery, or recovery success). Late failures stamped
 	// at or below it predated recovery and must not re-disable the credential.
 	availabilityRecoveredSeq uint64 `json:"-"`
@@ -446,7 +449,9 @@ type ModelState struct {
 	AccountEventAt time.Time `json:"account_event_at,omitzero"`
 	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
 	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
-	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// QuotaObservedAt records the observation timestamp of the latest model-scoped quota cooldown recorded on this model; non-quota failures do not advance it.
+	QuotaObservedAt time.Time `json:"quota_observed_at,omitzero"`
+	QuotaResetAt    time.Time `json:"quota_reset_at,omitzero"`
 	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
 	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// UpdatedAt is the execution time. An account wrap or release does not advance it.
@@ -457,8 +462,9 @@ type ModelState struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
-	// availabilityRecoveredSeq is the monotonic execution sequence watermark
-	// captured when this model's availability recovered. Late failures stamped
+	// quotaRecordedSeq is the monotonic execution sequence watermark captured when a model-scoped quota cooldown was recorded on this model; non-quota failures do not advance it.
+	quotaRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark captured when this model's availability recovered. Late failures stamped
 	// at or below it predated recovery and must not re-cool this model.
 	availabilityRecoveredSeq uint64 `json:"-"`
 	// quotaResetSeq is the monotonic execution sequence watermark captured
