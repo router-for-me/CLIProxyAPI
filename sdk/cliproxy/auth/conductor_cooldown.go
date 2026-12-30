@@ -2047,20 +2047,23 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 	}
 	for i := range a {
 		if !cooldownStateRecordEqual(a[i], b[i]) ||
+			!a[i].QuotaObservedAt.Equal(b[i].QuotaObservedAt) ||
 			!a[i].QuotaResetAt.Equal(b[i].QuotaResetAt) ||
 			!a[i].QuotaResetFenceAt.Equal(b[i].QuotaResetFenceAt) ||
-			!cooldownIndependentResetFencesEqual(a[i].IndependentState, b[i].IndependentState) {
+			!cooldownIndependentQuotaWatermarksEqual(a[i].IndependentState, b[i].IndependentState) {
 			return false
 		}
 	}
 	return true
 }
 
-func cooldownIndependentResetFencesEqual(a, b *ModelState) bool {
+func cooldownIndependentQuotaWatermarksEqual(a, b *ModelState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.QuotaResetAt.Equal(b.QuotaResetAt) && a.QuotaResetFenceAt.Equal(b.QuotaResetFenceAt)
+	return a.QuotaObservedAt.Equal(b.QuotaObservedAt) &&
+		a.QuotaResetAt.Equal(b.QuotaResetAt) &&
+		a.QuotaResetFenceAt.Equal(b.QuotaResetFenceAt)
 }
 
 func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {

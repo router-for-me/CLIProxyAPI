@@ -4733,3 +4733,119 @@ func TestAccountGroupSharedRecoveryFenceSurvivesCooldownRecordRoundTrip(t *testi
 		}
 	})
 }
+
+func TestAccountGroupManagerPersistsObservationOnlySharedModelQuotaUpdates(t *testing.T) {
+	model := "claude-account-group-obs-only-" + uuid.NewString()
+	otherModel := "claude-account-group-obs-other-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model, otherModel)
+	store := &recordingCooldownStateStore{}
+	manager.SetCooldownStateStore(store)
+
+	base := time.Now().UTC().Add(-time.Minute)
+	t1 := base
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	retry2h := 2 * time.Hour
+	retry30m := 30 * time.Minute
+
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     pool.aStandby,
+		Provider:   "claude",
+		Model:      otherModel,
+		Success:    true,
+		ObservedAt: base.Add(-time.Second),
+	})
+
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     pool.aPrimary,
+		Provider:   "claude",
+		Model:      model,
+		Success:    false,
+		RetryAfter: &retry2h,
+		ObservedAt: t1,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+	})
+
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     pool.aPrimary,
+		Provider:   "claude",
+		Model:      model,
+		Success:    false,
+		RetryAfter: &retry30m,
+		ObservedAt: t2,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "refreshed limit"},
+	})
+
+	saved := store.savedRecords()
+	encoded, errMarshal := json.Marshal(saved)
+	if errMarshal != nil {
+		t.Fatalf("json.Marshal(saved): %v", errMarshal)
+	}
+	var decoded []CooldownStateRecord
+	if errUnmarshal := json.Unmarshal(encoded, &decoded); errUnmarshal != nil {
+		t.Fatalf("json.Unmarshal(saved): %v", errUnmarshal)
+	}
+	var standbyModelRec *CooldownStateRecord
+	var standbyDecoded []CooldownStateRecord
+	for i := range decoded {
+		if decoded[i].AuthID != pool.aStandby {
+			continue
+		}
+		standbyDecoded = append(standbyDecoded, decoded[i])
+		if decoded[i].Model == model {
+			standbyModelRec = &decoded[i]
+		}
+	}
+	if standbyModelRec == nil || !standbyModelRec.QuotaObservedAt.Equal(t2) {
+		t.Fatalf("saved standby model record = %+v, want QuotaObservedAt=%v", standbyModelRec, t2)
+	}
+
+	primary := mustAccountGroupAuth(t, manager, pool.aPrimary).Clone()
+	accountUUID, _ := primary.Metadata["account_uuid"].(string)
+	restoredB := claudeLoginAuth(pool.aStandby, accountUUID, base)
+	if orgUUID, ok := primary.Metadata["organization_uuid"]; ok {
+		restoredB.Metadata["organization_uuid"] = orgUUID
+	}
+	RestoreCredentialCooldowns(restoredB, standbyDecoded, t2, false)
+
+	_, released := ApplyCredentialResultToAccountGroup(primary, []*Auth{restoredB}, Result{
+		AuthID:     primary.ID,
+		Provider:   "claude",
+		Model:      model,
+		Success:    true,
+		StartedAt:  t1.Add(5 * time.Second),
+		ObservedAt: t3,
+	}, t3, CredentialResultPolicy{})
+	if len(released) != 0 {
+		t.Fatalf("pre-observation verify released restoredB: %v", released)
+	}
+	if stB := existingModelState(restoredB, model); stB == nil || !stB.Quota.Exceeded {
+		t.Fatalf("restoredB lost model quota after pre-observation verify: %+v", stB)
+	}
+
+	obsBefore := CloneCredentialCooldowns([]CooldownStateRecord{*standbyModelRec})
+	obsBefore[0].QuotaObservedAt = t1
+	obsAfter := CloneCredentialCooldowns([]CooldownStateRecord{*standbyModelRec})
+	if cooldownStateRecordsEqual(obsBefore, obsAfter) {
+		t.Fatal("cooldownStateRecordsEqual ignored QuotaObservedAt change")
+	}
+	if !EqualCredentialCooldowns(obsBefore, obsAfter) {
+		t.Fatal("EqualCredentialCooldowns treated QuotaObservedAt-only change as scheduling change")
+	}
+
+	shadowBefore := CloneCredentialCooldowns([]CooldownStateRecord{{
+		AuthID:           pool.aStandby,
+		Model:            model,
+		Status:           "cooling",
+		NextRetryAfter:   t3.Add(time.Hour),
+		IndependentState: &ModelState{Status: StatusError, Unavailable: true, QuotaObservedAt: t1},
+	}})
+	shadowAfter := CloneCredentialCooldowns(shadowBefore)
+	shadowAfter[0].IndependentState.QuotaObservedAt = t2
+	if cooldownStateRecordsEqual(shadowBefore, shadowAfter) {
+		t.Fatal("cooldownStateRecordsEqual ignored IndependentState.QuotaObservedAt change")
+	}
+	if !EqualCredentialCooldowns(shadowBefore, shadowAfter) {
+		t.Fatal("EqualCredentialCooldowns treated IndependentState.QuotaObservedAt-only change as scheduling change")
+	}
+}
