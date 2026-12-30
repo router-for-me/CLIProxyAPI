@@ -4849,3 +4849,192 @@ func TestAccountGroupManagerPersistsObservationOnlySharedModelQuotaUpdates(t *te
 		t.Fatal("EqualCredentialCooldowns treated IndependentState.QuotaObservedAt-only change as scheduling change")
 	}
 }
+
+func TestAccountGroupAuthOnlyQuotaCoolingAndInheritance(t *testing.T) {
+	retry2h := 2 * time.Hour
+	policy := CredentialResultPolicy{}
+
+	t.Run("manager MarkResult model-less 429", func(t *testing.T) {
+		model := "claude-account-group-auth-only-429-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		base := time.Now().UTC().Add(-time.Minute)
+		t1 := base
+		t2 := base.Add(20 * time.Second)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     pool.aStandby,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			ObservedAt: base.Add(-time.Second),
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aPrimary,
+			Provider:        "claude",
+			Model:           "",
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		})
+
+		primary := mustAccountGroupAuth(t, manager, pool.aPrimary)
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !primary.Quota.Exceeded || primary.Quota.Reason != "credential_quota" ||
+			!standby.Quota.Exceeded || standby.Quota.Reason != "credential_quota" {
+			t.Fatalf("expected credential_quota on both logins: primary=%+v standby=%+v", primary.Quota, standby.Quota)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, true)
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+		picked, _, errPick := manager.pickNext(context.Background(), "claude", model, cliproxyexecutor.Options{}, nil)
+		if errPick != nil || picked == nil || picked.ID == pool.aPrimary || picked.ID == pool.aStandby {
+			t.Fatalf("pickNext = (%v, %v), want account other than A", picked, errPick)
+		}
+
+		accountUUID, _ := primary.Metadata["account_uuid"].(string)
+		thirdID := pool.aPrimary + "-3"
+		third := claudeLoginAuth(thirdID, accountUUID, base.Add(2*time.Minute))
+		if orgUUID, ok := primary.Metadata["organization_uuid"]; ok {
+			third.Metadata["organization_uuid"] = orgUUID
+		}
+		registry.GetGlobalRegistry().RegisterClient(thirdID, "claude", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(thirdID) })
+		if _, errReg := manager.Register(WithSkipPersist(context.Background()), third); errReg != nil {
+			t.Fatalf("Register(third): %v", errReg)
+		}
+		registeredThird := mustAccountGroupAuth(t, manager, thirdID)
+		if !registeredThird.Quota.Exceeded || registeredThird.Quota.Reason != "credential_quota" {
+			t.Fatalf("newly registered third login did not inherit credential_quota: %+v", registeredThird.Quota)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t1.Add(time.Second),
+			ObservedAt:        t2,
+		})
+		for _, id := range []string{pool.aPrimary, pool.aStandby, thirdID} {
+			if got := mustAccountGroupAuth(t, manager, id); got.Quota.Exceeded {
+				t.Fatalf("login %s stayed quota-cooled after OperatorVerify: %+v", id, got.Quota)
+			}
+		}
+	})
+
+	t.Run("standalone ApplyCredentialResultToAccountGroup model-less 429", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(30 * time.Second)
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth("auth-only-a", accountUUID, base)
+		b := claudeLoginAuth("auth-only-b", accountUUID, base.Add(time.Minute))
+		c := claudeLoginAuth("auth-only-c", accountUUID, base.Add(2*time.Minute))
+		for _, auth := range []*Auth{a, b, c} {
+			auth.Metadata["organization_uuid"] = orgUUID
+		}
+
+		credScope, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           "",
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, t1, policy)
+		if !credScope || len(changed) != 1 || changed[0] != b {
+			t.Fatalf("ApplyCredentialResultToAccountGroup = (%v, %v), want (true, [b])", credScope, changed)
+		}
+		if !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" || !a.QuotaObservedAt.Equal(t1) ||
+			!b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !b.QuotaObservedAt.Equal(t1) {
+			t.Fatalf("unexpected quotas: a=(%+v obs=%v) b=(%+v obs=%v)", a.Quota, a.QuotaObservedAt, b.Quota, b.QuotaObservedAt)
+		}
+
+		if !InheritAccountGroupQuotaCooldowns(c, []*Auth{a}, t1, policy) || !c.Quota.Exceeded || c.Quota.Reason != "credential_quota" {
+			t.Fatalf("c did not inherit credential_quota: %+v", c.Quota)
+		}
+
+		_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b, c}, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             accountGroupTestModel,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t1.Add(time.Second),
+			ObservedAt:        t2,
+		}, t2, policy)
+		if len(released) != 2 || a.Quota.Exceeded || b.Quota.Exceeded || c.Quota.Exceeded {
+			t.Fatalf("OperatorVerify did not release all logins: released=%v a=%+v b=%+v c=%+v", released, a.Quota, b.Quota, c.Quota)
+		}
+	})
+
+	t.Run("legacy auth-only quota vs aggregated model quota", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t1 := base.Add(10 * time.Second)
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		model := "claude-account-group-agg-vs-auth-only"
+
+		a := claudeLoginAuth("legacy-auth-a", accountUUID, base)
+		b := claudeLoginAuth("legacy-auth-b", accountUUID, base.Add(time.Minute))
+		c := claudeLoginAuth("legacy-auth-c", accountUUID, base.Add(2*time.Minute))
+		for _, auth := range []*Auth{a, b, c} {
+			auth.Metadata["organization_uuid"] = orgUUID
+		}
+		a.Status = StatusError
+		a.Unavailable = true
+		a.NextRetryAfter = t1.Add(retry2h)
+		a.Quota = QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: t1.Add(retry2h)}
+
+		if cooled := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, "", false, t1, policy); len(cooled) != 1 || cooled[0] != b {
+			t.Fatalf("legacy auth-only cooldown = %v, want [b]", cooled)
+		}
+		if b.Quota.Reason != "credential_quota" || !b.Quota.Exceeded {
+			t.Fatalf("b did not receive credential_quota from legacy auth-only quota: %+v", b.Quota)
+		}
+		if !InheritAccountGroupQuotaCooldowns(c, []*Auth{a}, t1, policy) || c.Quota.Reason != "credential_quota" {
+			t.Fatalf("c did not inherit credential_quota from legacy auth-only quota: %+v", c.Quota)
+		}
+
+		a2 := claudeLoginAuth("agg-model-a", accountUUID, base)
+		b2 := claudeLoginAuth("agg-model-b", accountUUID, base.Add(time.Minute))
+		c2 := claudeLoginAuth("agg-model-c", accountUUID, base.Add(2*time.Minute))
+		for _, auth := range []*Auth{a2, b2, c2} {
+			auth.Metadata["organization_uuid"] = orgUUID
+		}
+		ApplyCredentialFeedback(a2, Result{
+			AuthID:          a2.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, policy)
+		if !a2.Quota.Exceeded || a2.Quota.Reason != "quota" || len(a2.ModelStates) != 1 {
+			t.Fatalf("expected aggregated model quota on a2, got quota=%+v models=%d", a2.Quota, len(a2.ModelStates))
+		}
+		if cooled := ApplyAccountGroupQuotaCooldown(a2, []*Auth{b2}, "", false, t1, policy); len(cooled) != 0 || b2.Quota.Exceeded {
+			t.Fatalf("aggregated model quota promoted to credential scope: cooled=%v b2=%+v", cooled, b2.Quota)
+		}
+		if !InheritAccountGroupQuotaCooldowns(c2, []*Auth{a2}, t1, policy) {
+			t.Fatalf("c2 did not inherit model quota from a2")
+		}
+		if c2.Quota.Reason == "credential_quota" {
+			t.Fatalf("c2 promoted aggregated model quota to credential_quota: %+v", c2.Quota)
+		}
+		if stC2 := existingModelState(c2, model); stC2 == nil || !stC2.Quota.Exceeded || stC2.Quota.Reason != "quota" {
+			t.Fatalf("c2 missing model quota for %s: %+v", model, stC2)
+		}
+	})
+}

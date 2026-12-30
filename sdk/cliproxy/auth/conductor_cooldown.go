@@ -2910,6 +2910,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 	var effect credentialResultEffect
 	result.Model = modelKey
 	result.CredentialScope = policy.CredentialScopedFailure(auth.Provider, result.Error, result.CredentialScope)
+	if normalizeAccountGroupQuotaScope(auth, modelKey, result) {
+		result.CredentialScope = true
+	}
 	if policy.FeedbackStale(auth, result, nil) {
 		effect.stale = true
 		return effect
@@ -2958,7 +2961,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
 			!isDisabled && !wasTerminalUnauthorized &&
 			!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
-			auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+			((auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) || (AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now))) {
 			// A completed, operator-triggered account-pinned verify dispatched after the
 			// credential_quota cooldown was recorded proves the quota is available again.
 			releaseCredentialQuota(auth, auth.Clone(), now, false)
@@ -3062,6 +3065,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				auth.Status = StatusActive
 			}
 		} else {
+			releasedAuthQuota := !result.SkipQuotaObservation && AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now)
 			authWasActive := authStateHasActiveImpairment(auth, now)
 			if !authWasActive {
 				promoteExpiredAuthCooldownWatermarks(auth, now)
@@ -3070,6 +3074,15 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				}
 			}
 			clearAuthStateOnSuccess(auth, now)
+			if releasedAuthQuota {
+				effect.releasedCredentialQuota = true
+				if recoverySeq > auth.quotaResetSeq {
+					auth.quotaResetSeq = recoverySeq
+				}
+				if resetFence := verificationResetFenceAt(result.ObservedAt, result.StartedAt); !resetFence.IsZero() {
+					auth.QuotaResetAt = laterTime(auth.QuotaResetAt, resetFence)
+				}
+			}
 			if authWasActive && recoverySeq > auth.availabilityRecoveredSeq {
 				auth.availabilityRecoveredSeq = recoverySeq
 			}

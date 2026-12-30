@@ -49,6 +49,9 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 	}
 	r.Provider = a.Provider
 	r.CredentialScope = p.CredentialScopedFailure(a.Provider, r.Error, r.CredentialScope)
+	if normalizeAccountGroupQuotaScope(a, canonicalModelKey(r.Model), r) {
+		r.CredentialScope = true
+	}
 	at := r.ObservedAt
 	if !at.After(a.Quota.ObservedAt) && p.IsDevinQuotaFailure(r) {
 		return true
@@ -100,7 +103,7 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 	if !r.Success || r.StartedAt.IsZero() {
 		return false
 	}
-	if a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(at) && !r.StartedAt.After(laterTime(a.CredentialObservedAt, authQuotaObserved)) {
+	if ((a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(at)) || (AccountGroupKey(a) != "" && hasActiveAuthQuotaCooldown(a, at))) && !r.StartedAt.After(laterTime(a.CredentialObservedAt, authQuotaObserved)) {
 		return true
 	}
 	if !r.StartedAt.After(a.CredentialObservedAt) {

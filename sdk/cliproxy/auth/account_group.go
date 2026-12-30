@@ -145,6 +145,27 @@ func scheduledAccountLeaderPredicate(entries []*scheduledAuth, predicate func(*s
 	}
 }
 
+func normalizeAccountGroupQuotaScope(auth *Auth, modelKey string, result Result) bool {
+	if result.CredentialScope {
+		return true
+	}
+	if modelKey != "" || result.Success || AccountGroupKey(auth) == "" {
+		return false
+	}
+	return !shouldSkipCredentialCooldown(result.Error) && isQuotaCooldownResultError(result.Error)
+}
+
+// hasActiveAuthQuotaCooldown reports whether auth holds a live credential-wide quota cooldown, including a legacy auth-only "quota" cooldown recorded with no per-model states. When ModelStates is non-empty, Reason == "quota" on Auth is only an aggregate of model cooldowns and must not be promoted to credential scope.
+func hasActiveAuthQuotaCooldown(auth *Auth, now time.Time) bool {
+	if auth == nil || !auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if auth.Quota.Reason == "credential_quota" {
+		return true
+	}
+	return auth.Quota.Reason == "quota" && len(auth.ModelStates) == 0
+}
+
 func authQuotaObservedAt(auth *Auth, now time.Time) time.Time {
 	if auth == nil {
 		return time.Time{}
@@ -152,7 +173,7 @@ func authQuotaObservedAt(auth *Auth, now time.Time) time.Time {
 	if !auth.QuotaObservedAt.IsZero() {
 		return auth.QuotaObservedAt
 	}
-	if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
+	if hasActiveAuthQuotaCooldown(auth, now) &&
 		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.CredentialObservedAt
 	}
@@ -180,7 +201,7 @@ func authQuotaRecordedSeq(auth *Auth, now time.Time) uint64 {
 	if auth.quotaRecordedSeq > 0 {
 		return auth.quotaRecordedSeq
 	}
-	if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
+	if hasActiveAuthQuotaCooldown(auth, now) &&
 		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.cooldownRecordedSeq
 	}
@@ -205,8 +226,8 @@ func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialSco
 	if reporter == nil {
 		return QuotaState{}, nil, "", 0, time.Time{}, false
 	}
-	if credentialScope {
-		if reporter.Quota.Reason != "credential_quota" || !reporter.Quota.NextRecoverAt.After(now) {
+	if credentialScope || modelKey == "" {
+		if !hasActiveAuthQuotaCooldown(reporter, now) {
 			return QuotaState{}, nil, "", 0, time.Time{}, false
 		}
 		seq := authQuotaRecordedSeq(reporter, now)
@@ -258,7 +279,7 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 		releaseObservedAt = reporter.QuotaResetAt
 	}
 	releaseFenceAt := verificationResetFenceAt(releaseObservedAt, startedAt)
-	hasActiveCredQuota := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+	hasActiveCredQuota := hasActiveAuthQuotaCooldown(sibling, now)
 	siblingQuotaObserved := authQuotaObservedAt(sibling, now)
 	if !releaseObservedAt.IsZero() && !siblingQuotaObserved.IsZero() && !releaseObservedAt.After(siblingQuotaObserved) {
 		return false
@@ -654,6 +675,9 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 		return nil
 	}
 	modelKey := canonicalModelKey(model)
+	if !credentialScope && modelKey == "" {
+		credentialScope = true
+	}
 	cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
 	if !ok {
 		return nil
@@ -736,6 +760,9 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		return
 	}
 	now := time.Now()
+	if !credentialScope && modelKey == "" {
+		credentialScope = true
+	}
 	cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
 	if !ok {
 		return
@@ -755,7 +782,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			return false
 		}
 		if credentialScope {
-			if liveReporter.Quota.Reason != "credential_quota" || !liveReporter.Quota.NextRecoverAt.After(now) {
+			if !hasActiveAuthQuotaCooldown(liveReporter, now) {
 				return false
 			}
 			if recordedSeq > 0 && liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq {
@@ -893,6 +920,7 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 		return false
 	}
 	prevActive := sibling.Quota.Exceeded && sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+	prevAuthQuotaActive := hasActiveAuthQuotaCooldown(sibling, now)
 	prevRecoverAt := sibling.Quota.NextRecoverAt
 	if !observedAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !observedAt.After(sibling.QuotaResetAt) {
 		return false
@@ -915,7 +943,11 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 		}
 		return false
 	}
-	propagateCredentialQuotaToModelStatesLocked(sibling, nil, cooldown.NextRecoverAt, cooldown.BackoffLevel, cooldown.cooldownSignals, prevActive, prevRecoverAt, now)
+	targetRecoverAt := cooldown.NextRecoverAt
+	if prevAuthQuotaActive && prevRecoverAt.After(targetRecoverAt) {
+		targetRecoverAt = prevRecoverAt
+	}
+	propagateCredentialQuotaToModelStatesLocked(sibling, nil, targetRecoverAt, cooldown.BackoffLevel, cooldown.cooldownSignals, prevActive, prevRecoverAt, now)
 	for _, state := range sibling.ModelStates {
 		if state != nil && seq > state.cooldownRecordedSeq {
 			state.cooldownRecordedSeq = seq
@@ -924,7 +956,7 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	applyCooldownFields(&sibling.Quota, QuotaState{
 		Exceeded:        true,
 		Reason:          "credential_quota",
-		NextRecoverAt:   cooldown.NextRecoverAt,
+		NextRecoverAt:   targetRecoverAt,
 		BackoffLevel:    cooldown.BackoffLevel,
 		cooldownSignals: cooldown.cooldownSignals,
 	})
