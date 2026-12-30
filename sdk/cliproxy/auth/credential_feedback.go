@@ -54,19 +54,24 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 		return true
 	}
 	authQuotaObserved := a.QuotaObservedAt
+	authQuotaReset := a.QuotaResetAt
 	var recordModelQuotaObserved time.Time
+	var recordModelQuotaReset time.Time
 	for _, record := range records {
 		if record.Model == "" {
 			authQuotaObserved = laterTime(authQuotaObserved, record.QuotaObservedAt)
+			authQuotaReset = laterTime(authQuotaReset, record.QuotaResetAt)
 		} else if r.Model != "" && sameCanonicalModelKey(record.Model, r.Model) {
 			recordModelQuotaObserved = laterTime(recordModelQuotaObserved, record.QuotaObservedAt)
+			recordModelQuotaReset = laterTime(recordModelQuotaReset, laterTime(record.QuotaResetAt, record.QuotaResetFenceAt))
 			if record.IndependentState != nil {
 				recordModelQuotaObserved = laterTime(recordModelQuotaObserved, record.IndependentState.QuotaObservedAt)
+				recordModelQuotaReset = laterTime(recordModelQuotaReset, laterTime(record.IndependentState.QuotaResetAt, record.IndependentState.QuotaResetFenceAt))
 			}
 		}
 	}
 	quotaOrSuccess := r.Success || p.QuotaFailure(r)
-	if quotaOrSuccess && (!at.After(a.QuotaResetAt) || (!r.StartedAt.IsZero() && !r.StartedAt.After(a.QuotaResetAt))) {
+	if quotaOrSuccess && (!at.After(authQuotaReset) || (!r.StartedAt.IsZero() && !r.StartedAt.After(authQuotaReset))) {
 		return true
 	}
 	if r.CredentialScope {
@@ -77,8 +82,9 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 	}
 	state := existingModelState(a, r.Model)
 	modelQuotaObserved := recordModelQuotaObserved
+	modelResetAt := recordModelQuotaReset
 	if state != nil {
-		modelResetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+		modelResetAt = laterTime(modelResetAt, laterTime(state.QuotaResetAt, state.QuotaResetFenceAt))
 		modelQuotaObserved = laterTime(modelQuotaObserved, state.QuotaObservedAt)
 		if shadow := state.credentialQuotaShadow; shadow != nil {
 			modelResetAt = laterTime(modelResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
@@ -88,7 +94,7 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 			(quotaOrSuccess && (!at.After(modelQuotaObserved) || !at.After(modelResetAt) || (!r.StartedAt.IsZero() && !r.StartedAt.After(modelResetAt)))) {
 			return true
 		}
-	} else if quotaOrSuccess && !at.After(modelQuotaObserved) {
+	} else if quotaOrSuccess && (!at.After(modelQuotaObserved) || !at.After(modelResetAt) || (!r.StartedAt.IsZero() && !r.StartedAt.After(modelResetAt))) {
 		return true
 	}
 	if !r.Success || r.StartedAt.IsZero() {

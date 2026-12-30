@@ -4475,3 +4475,261 @@ func TestAccountGroupOverlappingPinnedVerificationAllowsLaterDispatchedQuota429(
 		})
 	}
 }
+
+func TestAccountGroupSharedRecoveryFenceSurvivesCooldownRecordRoundTrip(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	wantFence := t2.Add(5 * time.Second)
+	retryAfter := 2 * time.Hour
+	policy := CredentialResultPolicy{}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "model scoped", credentialScope: false},
+		{name: "credential scoped", credentialScope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			model := "claude-account-group-persist-recovery-fence"
+			a := claudeLoginAuth("persist-fence-a", accountUUID, base)
+			b := claudeLoginAuth("persist-fence-b", accountUUID, base.Add(time.Minute))
+			a.Metadata["organization_uuid"] = orgUUID
+			b.Metadata["organization_uuid"] = orgUUID
+
+			ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+			}, t1, policy)
+
+			ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				StartedAt:       t1.Add(2 * time.Second),
+				ObservedAt:      t2,
+				Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+			}, t2, policy)
+
+			_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         wantFence,
+				ObservedAt:        t3,
+			}, t3, policy)
+			if len(released) != 1 || released[0] != b {
+				t.Fatalf("released = %v, want [b]", released)
+			}
+
+			records := CredentialCooldowns(b, t3, false)
+			encoded, errMarshal := json.Marshal(records)
+			if errMarshal != nil {
+				t.Fatalf("json.Marshal(records): %v", errMarshal)
+			}
+			var decoded []CooldownStateRecord
+			if errUnmarshal := json.Unmarshal(encoded, &decoded); errUnmarshal != nil {
+				t.Fatalf("json.Unmarshal(records): %v", errUnmarshal)
+			}
+			if tc.credentialScope {
+				found := false
+				for _, rec := range decoded {
+					if rec.Model == "" && rec.QuotaResetAt.Equal(wantFence) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("decoded auth records missing QuotaResetAt=%v: %+v", wantFence, decoded)
+				}
+			} else {
+				found := false
+				for _, rec := range decoded {
+					if rec.Model == model && rec.QuotaResetFenceAt.Equal(wantFence) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("decoded model records missing QuotaResetFenceAt=%v: %+v", wantFence, decoded)
+				}
+			}
+
+			preVerify429 := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1.Add(time.Second),
+				ObservedAt:      t4,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-verify 429"},
+			}
+			postVerify429 := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t2.Add(10 * time.Second),
+				ObservedAt:      t4,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "post-verify 429"},
+			}
+
+			projectedB := claudeLoginAuth(b.ID, accountUUID, base.Add(time.Minute))
+			projectedB.Metadata["organization_uuid"] = orgUUID
+			if !policy.FeedbackStale(projectedB, preVerify429, decoded) {
+				t.Fatalf("projectedB FeedbackStale(preVerify429) = false, want true")
+			}
+			if policy.FeedbackStale(projectedB, postVerify429, decoded) {
+				t.Fatalf("projectedB FeedbackStale(postVerify429) = true, want false")
+			}
+
+			restoredB := claudeLoginAuth(b.ID, accountUUID, base.Add(time.Minute))
+			restoredB.Metadata["organization_uuid"] = orgUUID
+			RestoreCredentialCooldowns(restoredB, decoded, t3, false)
+			if tc.credentialScope {
+				if restoredB.Quota.Exceeded || !restoredB.Unavailable || !restoredB.NextRetryAfter.After(t3) || !restoredB.QuotaResetAt.Equal(wantFence) {
+					t.Fatalf("restoredB credential state = (quota=%+v unavailable=%v next=%v reset=%v), want 403 preserved with QuotaResetAt=%v", restoredB.Quota, restoredB.Unavailable, restoredB.NextRetryAfter, restoredB.QuotaResetAt, wantFence)
+				}
+			} else {
+				stB := existingModelState(restoredB, model)
+				if stB == nil || stB.Quota.Exceeded || !stB.Unavailable || !stB.NextRetryAfter.After(t3) || !stB.QuotaResetFenceAt.Equal(wantFence) {
+					t.Fatalf("restoredB model state = %+v, want 403 preserved with QuotaResetFenceAt=%v", stB, wantFence)
+				}
+			}
+
+			if !policy.FeedbackStale(restoredB, preVerify429, nil) {
+				t.Fatalf("restoredB FeedbackStale(preVerify429) = false, want true")
+			}
+			if _, changed := ApplyCredentialResultToAccountGroup(restoredB, []*Auth{a}, preVerify429, t4, policy); len(changed) != 0 {
+				t.Fatalf("preVerify429 after restore propagated: %v", changed)
+			}
+			if tc.credentialScope {
+				if restoredB.Quota.Exceeded || a.Quota.Exceeded {
+					t.Fatalf("preVerify429 re-cooled credential quota after restore: restoredB=%+v a=%+v", restoredB.Quota, a.Quota)
+				}
+			} else {
+				if stB := existingModelState(restoredB, model); stB != nil && stB.Quota.Exceeded {
+					t.Fatalf("preVerify429 re-cooled restoredB model quota: %+v", stB.Quota)
+				}
+				if stA := existingModelState(a, model); stA != nil && stA.Quota.Exceeded {
+					t.Fatalf("preVerify429 re-cooled a model quota: %+v", stA.Quota)
+				}
+			}
+
+			if policy.FeedbackStale(restoredB, postVerify429, nil) {
+				t.Fatalf("restoredB FeedbackStale(postVerify429) = true, want false")
+			}
+			if _, changed := ApplyCredentialResultToAccountGroup(restoredB, []*Auth{a}, postVerify429, t4, policy); len(changed) != 1 || changed[0] != a {
+				t.Fatalf("postVerify429 after restore changed = %v, want [a]", changed)
+			}
+			if tc.credentialScope {
+				if !restoredB.Quota.Exceeded || !a.Quota.Exceeded {
+					t.Fatalf("postVerify429 did not re-cool credential quota: restoredB=%+v a=%+v", restoredB.Quota, a.Quota)
+				}
+			} else {
+				stB := existingModelState(restoredB, model)
+				stA := existingModelState(a, model)
+				if stB == nil || !stB.Quota.Exceeded || stA == nil || !stA.Quota.Exceeded {
+					t.Fatalf("postVerify429 did not re-cool model quota: restoredB=%+v a=%+v", stB, stA)
+				}
+			}
+		})
+	}
+
+	t.Run("manager persists fence update on surviving 403", func(t *testing.T) {
+		model := "claude-account-group-mgr-persist-fence-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		store := &recordingCooldownStateStore{}
+		manager.SetCooldownStateStore(store)
+
+		mgrBase := time.Now().UTC().Add(-time.Minute)
+		mt0 := mgrBase
+		mt1 := mgrBase.Add(10 * time.Second)
+		mt2 := mgrBase.Add(20 * time.Second)
+		mt3 := mgrBase.Add(30 * time.Second)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     pool.aPrimary,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			RetryAfter: &retryAfter,
+			ObservedAt: mt0,
+			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     pool.aStandby,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			StartedAt:  mt0.Add(2 * time.Second),
+			ObservedAt: mt1,
+			Error:      &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     pool.aPrimary,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  mt2,
+			ObservedAt: mt3,
+		})
+
+		saved := store.savedRecords()
+		var standbyRec *CooldownStateRecord
+		for i := range saved {
+			if saved[i].AuthID == pool.aStandby && saved[i].Model == model {
+				standbyRec = &saved[i]
+				break
+			}
+		}
+		if standbyRec == nil || standbyRec.Quota.Exceeded || !standbyRec.QuotaResetFenceAt.Equal(mt2) ||
+			standbyRec.LastError == nil || standbyRec.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("saved standby record = %+v, want surviving 403 with QuotaResetFenceAt=%v", standbyRec, mt2)
+		}
+
+		withoutFence := CloneCredentialCooldowns([]CooldownStateRecord{*standbyRec})
+		withoutFence[0].QuotaResetFenceAt = time.Time{}
+		withFence := CloneCredentialCooldowns([]CooldownStateRecord{*standbyRec})
+		if cooldownStateRecordsEqual(withoutFence, withFence) {
+			t.Fatal("cooldownStateRecordsEqual ignored QuotaResetFenceAt change")
+		}
+		if !EqualCredentialCooldowns(withoutFence, withFence) {
+			t.Fatal("EqualCredentialCooldowns treated QuotaResetFenceAt-only change as scheduling change")
+		}
+
+		authWithoutReset := CloneCredentialCooldowns([]CooldownStateRecord{{AuthID: pool.aStandby, Status: "cooling", NextRetryAfter: mt3.Add(time.Hour)}})
+		authWithReset := CloneCredentialCooldowns(authWithoutReset)
+		authWithReset[0].QuotaResetAt = mt2
+		if cooldownStateRecordsEqual(authWithoutReset, authWithReset) {
+			t.Fatal("cooldownStateRecordsEqual ignored QuotaResetAt change")
+		}
+		if !EqualCredentialCooldowns(authWithoutReset, authWithReset) {
+			t.Fatal("EqualCredentialCooldowns treated QuotaResetAt-only change as scheduling change")
+		}
+	})
+}

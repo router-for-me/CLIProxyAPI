@@ -910,6 +910,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		if !record.QuotaObservedAt.IsZero() {
 			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, record.QuotaObservedAt)
 		}
+		if !record.QuotaResetAt.IsZero() {
+			auth.QuotaResetAt = laterTime(auth.QuotaResetAt, record.QuotaResetAt)
+		}
 		if credForce.After(now) && credForce.After(auth.credQuotaForceUntil) {
 			auth.credQuotaForceUntil = credForce
 		}
@@ -1228,6 +1231,10 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	if executedAt.IsZero() && record.AccountEventAt.IsZero() {
 		executedAt = updatedAt
 	}
+	recordQuotaResetFence := record.QuotaResetFenceAt
+	if record.IndependentState != nil {
+		recordQuotaResetFence = laterTime(recordQuotaResetFence, record.IndependentState.QuotaResetFenceAt)
+	}
 	mergeModelState(state, &ModelState{
 		Unavailable:                     true,
 		Status:                          StatusError,
@@ -1240,6 +1247,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		LastObservedAt:                  record.LastObservedAt,
 		QuotaObservedAt:                 record.QuotaObservedAt,
 		QuotaResetAt:                    record.QuotaResetAt,
+		QuotaResetFenceAt:               recordQuotaResetFence,
 		NonQuota:                        record.NonQuota.clone(),
 		forceCooldownUntil:              recordModelForceUntil,
 		quotaForceCooldownUntil:         recordQuotaForceUntil,
@@ -1272,6 +1280,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 				LastObservedAt:                  record.LastObservedAt,
 				QuotaObservedAt:                 record.QuotaObservedAt,
 				QuotaResetAt:                    record.QuotaResetAt,
+				QuotaResetFenceAt:               record.QuotaResetFenceAt,
 				NonQuota:                        record.NonQuota.clone(),
 				forceCooldownUntil:              recordModelForceUntil,
 				quotaForceCooldownUntil:         recordQuotaForceUntil,
@@ -2037,11 +2046,21 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 		return false
 	}
 	for i := range a {
-		if !cooldownStateRecordEqual(a[i], b[i]) {
+		if !cooldownStateRecordEqual(a[i], b[i]) ||
+			!a[i].QuotaResetAt.Equal(b[i].QuotaResetAt) ||
+			!a[i].QuotaResetFenceAt.Equal(b[i].QuotaResetFenceAt) ||
+			!cooldownIndependentResetFencesEqual(a[i].IndependentState, b[i].IndependentState) {
 			return false
 		}
 	}
 	return true
+}
+
+func cooldownIndependentResetFencesEqual(a, b *ModelState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.QuotaResetAt.Equal(b.QuotaResetAt) && a.QuotaResetFenceAt.Equal(b.QuotaResetFenceAt)
 }
 
 func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
@@ -2179,6 +2198,7 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		LastError:                       cloneError(auth.LastError),
 		UpdatedAt:                       auth.UpdatedAt,
 		QuotaObservedAt:                 auth.QuotaObservedAt,
+		QuotaResetAt:                    auth.QuotaResetAt,
 		CooldownSignals:                 cooldownSignals,
 		ForceCooldownUntil:              authForceUntil,
 		QuotaForceCooldownUntil:         authQuotaForceUntil,
@@ -2250,6 +2270,7 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		LastObservedAt:                  state.LastObservedAt,
 		QuotaObservedAt:                 state.QuotaObservedAt,
 		QuotaResetAt:                    state.QuotaResetAt,
+		QuotaResetFenceAt:               state.QuotaResetFenceAt,
 		NonQuota:                        state.NonQuota.clone(),
 		CooldownSignals:                 cooldownSignals,
 		ForceCooldownUntil:              outerForceUntil,
