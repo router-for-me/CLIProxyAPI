@@ -174,6 +174,14 @@ waitForCallback:
 // LoginOptions.ProjectID, the Google Cloud project that holds the licence.
 const AntigravityAuthModeMetadataKey = "auth_mode"
 
+const (
+	// AntigravityAuthModePersonalConsumer selects a consumer Google account.
+	AntigravityAuthModePersonalConsumer = antigravity.AuthModePersonalConsumer
+	// AntigravityAuthModeBusinessLicensedEnterprise selects a Google enterprise
+	// subscription whose licence is bound to LoginOptions.ProjectID.
+	AntigravityAuthModeBusinessLicensedEnterprise = antigravity.AuthModeBusinessLicensedEnterprise
+)
+
 // antigravityLoginSelection is the account type chosen for a login.
 type antigravityLoginSelection struct {
 	authMode  string
@@ -503,19 +511,38 @@ func CompleteAntigravityOAuth(ctx context.Context, code, redirectURI string, htt
 // CompleteAntigravityOAuthWithPKCE performs PKCE-authenticated code exchange, user identity retrieval,
 // and GCP project discovery using an injected HTTP client.
 func CompleteAntigravityOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
-	if strings.TrimSpace(redirectURI) == "" {
-		redirectURI = AntigravityDefaultCallbackURI()
-	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, false, antigravityLoginSelection{})
+	return CompleteAntigravityOAuthWithOptions(ctx, code, redirectURI, codeVerifier, nil, httpClient)
+}
+
+// CompleteAntigravityOAuthWithOptions is CompleteAntigravityOAuthWithPKCE for the account type
+// selected by opts. Only Metadata[AntigravityAuthModeMetadataKey] and ProjectID are read, as in
+// AntigravityAuthenticator.Login: an enterprise login verifies the licence for ProjectID instead
+// of running consumer project discovery. Unusable options fail before the code is exchanged.
+func CompleteAntigravityOAuthWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	return completeAntigravityLoginWithOptions(ctx, code, redirectURI, codeVerifier, false, opts, httpClient)
 }
 
 // CompleteAntigravityUnifiedOAuthWithPKCE performs Unified PKCE-authenticated code exchange,
 // user identity retrieval, and GCP project discovery using an injected HTTP client.
 func CompleteAntigravityUnifiedOAuthWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*coreauth.Auth, error) {
+	return CompleteAntigravityUnifiedOAuthWithOptions(ctx, code, redirectURI, codeVerifier, nil, httpClient)
+}
+
+// CompleteAntigravityUnifiedOAuthWithOptions is CompleteAntigravityOAuthWithOptions for a code
+// issued to the Unified OAuth client.
+func CompleteAntigravityUnifiedOAuthWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	return completeAntigravityLoginWithOptions(ctx, code, redirectURI, codeVerifier, true, opts, httpClient)
+}
+
+func completeAntigravityLoginWithOptions(ctx context.Context, code, redirectURI, codeVerifier string, unified bool, opts *LoginOptions, httpClient *http.Client) (*coreauth.Auth, error) {
+	selection, errSelection := resolveAntigravityLoginSelection(opts)
+	if errSelection != nil {
+		return nil, errSelection
+	}
 	if strings.TrimSpace(redirectURI) == "" {
 		redirectURI = AntigravityDefaultCallbackURI()
 	}
-	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, true, antigravityLoginSelection{})
+	return completeAntigravityLogin(ctx, antigravity.NewAntigravityAuth(nil, httpClient), code, redirectURI, codeVerifier, unified, selection)
 }
 
 func completeAntigravityUnifiedLogin(ctx context.Context, authSvc *antigravity.AntigravityAuth, code, redirectURI, codeVerifier string) (*coreauth.Auth, error) {

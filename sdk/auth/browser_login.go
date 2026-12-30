@@ -39,6 +39,14 @@ type BrowserLogin struct {
 // BeginBrowserLogin starts a built-in authorization-code flow without opening
 // a browser or writing any files. The host generates and validates state.
 func BeginBrowserLogin(ctx context.Context, cfg *config.Config, provider, state string, forceConsent bool) (*BrowserLogin, error) {
+	return BeginBrowserLoginWithOptions(ctx, cfg, provider, state, forceConsent, nil)
+}
+
+// BeginBrowserLoginWithOptions is BeginBrowserLogin for the account type selected
+// by opts. Only antigravity reads opts: Metadata[AntigravityAuthModeMetadataKey]
+// and, for an enterprise login, ProjectID. The validated choice is kept in
+// SessionData, so CompleteBrowserLogin finishes the same kind of login.
+func BeginBrowserLoginWithOptions(ctx context.Context, cfg *config.Config, provider, state string, forceConsent bool, opts *LoginOptions) (*BrowserLogin, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -71,6 +79,16 @@ func BeginBrowserLogin(ctx context.Context, cfg *config.Config, provider, state 
 		setPKCE(pkce.CodeVerifier, pkce.CodeChallenge)
 		login.URL, errURL = NewCodexGrantClient(cfg, "", nil).GenerateAuthURL(state, pkce)
 	case "antigravity":
+		selection, errSelection := resolveAntigravityLoginSelection(opts)
+		if errSelection != nil {
+			return nil, errSelection
+		}
+		if selection.authMode != "" {
+			data[AntigravityAuthModeMetadataKey] = selection.authMode
+		}
+		if selection.projectID != "" {
+			data["project_id"] = selection.projectID
+		}
 		pkce, err := GenerateAntigravityPKCECodes()
 		if err != nil {
 			return nil, err
@@ -163,10 +181,14 @@ func CompleteBrowserLogin(ctx context.Context, cfg *config.Config, session, stat
 	case "antigravity":
 		isolated, cleanup := AntigravityOAuthClient(client)
 		defer cleanup()
-		if strings.EqualFold(grantString(data, antigravity.OAuthClientMetadataKey), antigravity.OAuthClientUnified) {
-			return CompleteAntigravityUnifiedOAuthWithPKCE(ctx, code, redirect, verifier, isolated)
+		opts := &LoginOptions{
+			ProjectID: grantString(data, "project_id"),
+			Metadata:  map[string]string{AntigravityAuthModeMetadataKey: grantString(data, AntigravityAuthModeMetadataKey)},
 		}
-		return CompleteAntigravityOAuthWithPKCE(ctx, code, redirect, verifier, isolated)
+		if strings.EqualFold(grantString(data, antigravity.OAuthClientMetadataKey), antigravity.OAuthClientUnified) {
+			return CompleteAntigravityUnifiedOAuthWithOptions(ctx, code, redirect, verifier, opts, isolated)
+		}
+		return CompleteAntigravityOAuthWithOptions(ctx, code, redirect, verifier, opts, isolated)
 	case "xai":
 		if redirect == "" {
 			redirect = xaiBrowserRedirect
