@@ -33,6 +33,7 @@ type CooldownStateRecord struct {
 	ModelExecutedAt time.Time                `json:"model_executed_at,omitzero"`
 	AccountEventAt  time.Time                `json:"account_event_at,omitzero"`
 	LastObservedAt  time.Time                `json:"last_observed_at,omitzero"`
+	QuotaObservedAt time.Time                `json:"quota_observed_at,omitzero"`
 	QuotaResetAt    time.Time                `json:"quota_reset_at,omitzero"`
 	NonQuota        *ModelFailureObservation `json:"non_quota_failure,omitempty"`
 	// IndependentState preserves a model's own cooldown beneath an

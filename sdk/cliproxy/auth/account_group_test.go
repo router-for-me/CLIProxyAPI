@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -3315,4 +3316,119 @@ func TestClaudeAccountGroupingModelQuotaOverlaysLongerCloudflareChallenge(t *tes
 			t.Fatalf("expected StatusMessage cloudflare challenge, got %q", stStandby.StatusMessage)
 		}
 	})
+}
+
+func TestAccountGroupQuotaObservedAtPersistsAcrossCooldownRecords(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	retryAfter := 2 * time.Hour
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "model scoped", credentialScope: false},
+		{name: "credential scoped", credentialScope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			model := "claude-account-group-persist-quota-obs"
+			a := claudeLoginAuth("persist-obs-a", accountUUID, base)
+			b := claudeLoginAuth("persist-obs-b", accountUUID, base.Add(time.Minute))
+			a.Metadata["organization_uuid"] = orgUUID
+			b.Metadata["organization_uuid"] = orgUUID
+
+			ApplyCredentialFeedback(a, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "earlier limit"},
+			}, t1, CredentialResultPolicy{})
+
+			// Peer b records non-quota provenance (403) before a newer 429 at t2.
+			ApplyCredentialFeedback(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+			}, t1, CredentialResultPolicy{})
+			ApplyCredentialFeedback(b, Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1.Add(time.Second),
+				ObservedAt:      t2,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "newer limit"},
+			}, t2, CredentialResultPolicy{})
+
+			records := CredentialCooldowns(b, t2, false)
+			encoded, errMarshal := json.Marshal(records)
+			if errMarshal != nil {
+				t.Fatalf("json.Marshal(records): %v", errMarshal)
+			}
+			var decoded []CooldownStateRecord
+			if errUnmarshal := json.Unmarshal(encoded, &decoded); errUnmarshal != nil {
+				t.Fatalf("json.Unmarshal(records): %v", errUnmarshal)
+			}
+
+			restoredB := claudeLoginAuth("persist-obs-b", accountUUID, base.Add(time.Minute))
+			restoredB.Metadata["organization_uuid"] = orgUUID
+			RestoreCredentialCooldowns(restoredB, decoded, t2, false)
+
+			if tc.credentialScope {
+				if !restoredB.QuotaObservedAt.Equal(t2) {
+					t.Fatalf("restoredB.QuotaObservedAt = %v, want %v", restoredB.QuotaObservedAt, t2)
+				}
+				if !restoredB.nonQuotaCooldownUntil.After(t2) {
+					t.Fatalf("expected nonQuotaCooldownUntil preserved on restoredB: %+v", restoredB)
+				}
+			} else {
+				stB := existingModelState(restoredB, model)
+				if stB == nil || !stB.QuotaObservedAt.Equal(t2) {
+					t.Fatalf("restoredB model QuotaObservedAt = %+v, want %v", stB, t2)
+				}
+				if stB.NonQuota == nil || stB.NonQuota.Error == nil || stB.NonQuota.Error.StatusCode() != http.StatusForbidden {
+					t.Fatalf("expected NonQuota 403 provenance preserved on restoredB: %+v", stB)
+				}
+			}
+
+			// A verify on a started before b's newer 429 at t2 must not release restoredB's quota.
+			_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{restoredB}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t1.Add(5 * time.Second),
+				ObservedAt:        t3,
+			}, t3, CredentialResultPolicy{})
+			if len(released) != 0 {
+				t.Fatalf("earlier verify released restoredB newer quota: %v", released)
+			}
+			if tc.credentialScope {
+				if !restoredB.Quota.Exceeded {
+					t.Fatalf("restoredB lost newer credential_quota after restore round-trip: %+v", restoredB.Quota)
+				}
+			} else if stB := existingModelState(restoredB, model); stB == nil || !stB.Quota.Exceeded {
+				t.Fatalf("restoredB lost newer model quota after restore round-trip: %+v", stB)
+			}
+		})
+	}
 }

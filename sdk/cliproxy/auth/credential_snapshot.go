@@ -301,6 +301,7 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			// Shared model quotas, including their force provenance, remain authoritative.
 			if dst.Quota.Exceeded && dst.Quota.Reason != "cloudflare challenge" {
 				own.Quota = dst.Quota.Clone()
+				own.QuotaObservedAt = laterTime(own.QuotaObservedAt, dst.QuotaObservedAt)
 				own.quotaForceCooldownUntil = dst.quotaForceCooldownUntil
 				own.forceCooldownUntil = laterTime(own.forceCooldownUntil, dst.quotaForceCooldownUntil)
 				own.NextRetryAfter = laterTime(own.NextRetryAfter, dst.Quota.NextRecoverAt)
@@ -325,13 +326,14 @@ func restoreProjectedModel(a *Auth, record CooldownStateRecord, now time.Time, r
 	if state != nil && !state.NextRetryAfter.Equal(record.NextRetryAfter) && !refreshed {
 		return
 	}
-	var executed, observed, reset time.Time
+	var executed, observed, quotaObserved, reset time.Time
 	if state != nil {
-		executed, observed, reset = state.UpdatedAt, state.LastObservedAt, state.QuotaResetAt
+		executed, observed, quotaObserved, reset = state.UpdatedAt, state.LastObservedAt, state.QuotaObservedAt, state.QuotaResetAt
 	}
 	restoreCredentialCooldown(a, record, now, refreshed, disabled, true)
 	if updated := existingModelState(a, record.Model); updated != nil && state != nil {
 		updated.UpdatedAt, updated.LastObservedAt, updated.QuotaResetAt = executed, observed, reset
+		updated.QuotaObservedAt = laterTime(quotaObserved, updated.QuotaObservedAt)
 		preserveModelStateRecoveryWatermarks(updated, state)
 		if record.CredentialQuotaPropagated && record.AccountEventAt.IsZero() {
 			// Older records stored only the time of the enclosing wrap.

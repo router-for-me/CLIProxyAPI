@@ -907,6 +907,9 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		applyCooldownFields(&auth.Quota, mergedQuota)
 		auth.Quota = mergeQuotaObservation(auth.Quota, prevQuota)
 		auth.Quota = mergeQuotaObservation(auth.Quota, quota)
+		if !record.QuotaObservedAt.IsZero() {
+			auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, record.QuotaObservedAt)
+		}
 		if credForce.After(now) && credForce.After(auth.credQuotaForceUntil) {
 			auth.credQuotaForceUntil = credForce
 		}
@@ -1235,6 +1238,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		UpdatedAt:                       executedAt,
 		AccountEventAt:                  record.AccountEventAt,
 		LastObservedAt:                  record.LastObservedAt,
+		QuotaObservedAt:                 record.QuotaObservedAt,
 		QuotaResetAt:                    record.QuotaResetAt,
 		NonQuota:                        record.NonQuota.clone(),
 		forceCooldownUntil:              recordModelForceUntil,
@@ -1266,6 +1270,7 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 				UpdatedAt:                       executedAt,
 				AccountEventAt:                  record.AccountEventAt,
 				LastObservedAt:                  record.LastObservedAt,
+				QuotaObservedAt:                 record.QuotaObservedAt,
 				QuotaResetAt:                    record.QuotaResetAt,
 				NonQuota:                        record.NonQuota.clone(),
 				forceCooldownUntil:              recordModelForceUntil,
@@ -2173,6 +2178,7 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		Quota:                           cooldownFieldsOf(auth.Quota),
 		LastError:                       cloneError(auth.LastError),
 		UpdatedAt:                       auth.UpdatedAt,
+		QuotaObservedAt:                 auth.QuotaObservedAt,
 		CooldownSignals:                 cooldownSignals,
 		ForceCooldownUntil:              authForceUntil,
 		QuotaForceCooldownUntil:         authQuotaForceUntil,
@@ -2242,6 +2248,7 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		ModelExecutedAt:                 state.UpdatedAt,
 		AccountEventAt:                  state.AccountEventAt,
 		LastObservedAt:                  state.LastObservedAt,
+		QuotaObservedAt:                 state.QuotaObservedAt,
 		QuotaResetAt:                    state.QuotaResetAt,
 		NonQuota:                        state.NonQuota.clone(),
 		CooldownSignals:                 cooldownSignals,
