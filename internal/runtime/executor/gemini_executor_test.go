@@ -2231,3 +2231,21 @@ func TestGeminiInteractionsExecutor_GeminiIDLessToolCallsEmitOfficialPairedIDs(t
 		t.Fatalf("steps[4] = %s, want function_result call_id=call_2 without id", steps[4].Raw)
 	}
 }
+
+func TestGeminiModelActionURL(t *testing.T) {
+	bases := map[string]string{
+		"https://generativelanguage.googleapis.com":      "https://generativelanguage.googleapis.com/v1beta/models",
+		"https://gateway.example.com/api":                "https://gateway.example.com/api/v1beta/models",
+		"https://gateway.example.com/api/google/models":  "https://gateway.example.com/api/google/models",
+		"https://gateway.example.com/api/google/models/": "https://gateway.example.com/api/google/models",
+		"https://models": "https://models/v1beta/models",
+	}
+	for base, wantPrefix := range bases {
+		for _, action := range []string{"generateContent", "streamGenerateContent", "countTokens"} {
+			want := wantPrefix + "/gemini-test:" + action
+			if got := geminiModelActionURL(base, "gemini-test", action); got != want {
+				t.Errorf("base %q, action %s: got %q, want %q", base, action, got, want)
+			}
+		}
+	}
+}
