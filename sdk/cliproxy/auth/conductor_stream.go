@@ -171,6 +171,7 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 		return nil, true, nil
 	}
 	sawIncomplete := false
+	sawPairedTerminalError := false
 	for {
 		var (
 			chunk cliproxyexecutor.StreamChunk
@@ -201,10 +202,16 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 			if chunk.Incomplete {
 				sawIncomplete = true
 			}
+			if chunk.PairedTerminalError {
+				sawPairedTerminalError = true
+			}
 			continue
 		}
 		if sawIncomplete {
 			chunk.Incomplete = true
+		}
+		if sawPairedTerminalError {
+			chunk.PairedTerminalError = true
 		}
 		return []cliproxyexecutor.StreamChunk{chunk}, false, nil
 	}
@@ -276,6 +283,20 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
 }
 
+// shouldRecordCanceledPairedTerminalError reports whether a StreamChunk.Err
+// paired with an already-emitted error payload chunk should still be recorded
+// when the downstream cancels in response to that error payload.
+func shouldRecordCanceledPairedTerminalError(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func shouldRecordCanceledStreamError(provider string, err error, pairedTerminalError bool) bool {
+	if shouldRecordCanceledUpstreamError(provider, err) {
+		return true
+	}
+	return pairedTerminalError && shouldRecordCanceledPairedTerminalError(err)
+}
+
 // recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
 // terminal credential error (RetryAfter, 403 TOS_VIOLATION, or 401/400
 // invalid_grant) when the request context was canceled while the executor was
@@ -288,6 +309,13 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 
 func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64, stateOnly bool) {
 	if m == nil || auth == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+		return
+	}
+	m.recordCanceledUpstreamFailureWithStateOnly(ctx, auth, provider, resultModel, routeModel, opts, err, ephemeral, executionSeq, stateOnly)
+}
+
+func (m *Manager) recordCanceledUpstreamFailureWithStateOnly(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64, stateOnly bool) {
+	if m == nil || auth == nil || err == nil {
 		return
 	}
 	retryAfter := retryAfterFromError(err)
@@ -306,6 +334,9 @@ func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Contex
 // arrived during teardown lag, the terminal credential error is applied as a
 // state-only credential update so the credential is disabled/revoked without
 // counting a second upstream execution or emitting a duplicate OnResult hook.
+// When pairedTerminalError is true (or a drained chunk carries PairedTerminalError),
+// a paired non-cancellation StreamChunk.Err is also preserved so post-error
+// client cancellation cannot drop failure accounting.
 // It returns true when an already-buffered error was recorded synchronously.
 func (m *Manager) drainCanceledStreamChunks(
 	ctx context.Context,
@@ -317,6 +348,7 @@ func (m *Manager) drainCanceledStreamChunks(
 	executionSeq uint64,
 	ch <-chan cliproxyexecutor.StreamChunk,
 	outcomeState *atomic.Int32,
+	pairedTerminalError bool,
 ) bool {
 	if ch == nil {
 		return false
@@ -325,8 +357,8 @@ func (m *Manager) drainCanceledStreamChunks(
 		discardStreamChunks(ch)
 		return false
 	}
-	tryRecord := func(err error) bool {
-		if err == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+	tryRecord := func(err error, allowPaired bool) bool {
+		if err == nil || !shouldRecordCanceledStreamError(provider, err, allowPaired) {
 			return false
 		}
 		recordSeq := executionSeq
@@ -346,7 +378,7 @@ func (m *Manager) drainCanceledStreamChunks(
 				active = latest
 			}
 		}
-		m.recordCanceledUpstreamCooldownWithStateOnly(ctx, active, provider, resultModel, routeModel, opts, err, ephemeral, recordSeq, stateOnly)
+		m.recordCanceledUpstreamFailureWithStateOnly(ctx, active, provider, resultModel, routeModel, opts, err, ephemeral, recordSeq, stateOnly)
 		return true
 	}
 	for {
@@ -355,14 +387,21 @@ func (m *Manager) drainCanceledStreamChunks(
 			if !ok {
 				return false
 			}
-			if tryRecord(chunk.Err) {
+			if chunk.PairedTerminalError {
+				pairedTerminalError = true
+			}
+			if tryRecord(chunk.Err, pairedTerminalError) {
 				discardStreamChunks(ch)
 				return true
 			}
 		default:
+			allowPaired := pairedTerminalError
 			go func() {
 				for chunk := range ch {
-					if tryRecord(chunk.Err) {
+					if chunk.PairedTerminalError {
+						allowPaired = true
+					}
+					if tryRecord(chunk.Err, allowPaired) {
 						for range ch {
 						}
 						return
@@ -415,6 +454,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		var failed bool
 		var sawCompleted bool
 		var sawIncomplete bool
+		var sawPairedTerminalError bool
 		var completionTracker streamCompletionTracker
 		var recordedSuccess bool
 		var outcomeState atomic.Int32
@@ -431,7 +471,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			m.recordExecutionResult(recordCtx, Result{AuthID: active.ID, AccountID: active.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, startedAt: attemptStart, AccessToken: currentAccessToken(active), CredentialVersion: active.CredentialVersion, RegistrationEpoch: active.RegistrationEpoch, ExecutionSeq: executionSeq}, active, ephemeralResult)
 		}
 		defer func() {
-			if failed || recordedSuccess || ctx == nil || (!sawCompleted && !sawIncomplete) {
+			if failed || sawPairedTerminalError || recordedSuccess || ctx == nil || (!sawCompleted && !sawIncomplete) {
 				return
 			}
 			if !errors.Is(ctx.Err(), context.Canceled) {
@@ -457,9 +497,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					if shouldRecordCanceledUpstreamError(provider, chunk.Err) {
+					if shouldRecordCanceledStreamError(provider, chunk.Err, sawPairedTerminalError) {
 						if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
-							m.recordCanceledUpstreamCooldown(ctx, currentAuth(), provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq)
+							m.recordCanceledUpstreamFailureWithStateOnly(ctx, currentAuth(), provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq, false)
 						}
 						failed = true
 						return false
@@ -491,6 +531,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 					poolModel = resultModel
 				}
 				chunk.Err = m.AnnotateMidStreamOverloadRetryAfter(ctx, poolProviders, poolModel, opts, active.ID, chunk.Err)
+				if !shouldSkipCredentialCooldown(result.Error) {
+					chunk.Err = m.ReconcilePoolCooldownTerminalError(ctx, poolProviders, poolModel, opts, active.ID, chunk.Err)
+				}
 				if okAction && !isRequestTerminatedError(chunk.Err) {
 					if isRequestScopedStop(action, okAction) {
 						if !isRequestStopError(chunk.Err) && !isAntigravityTerminalPolicyStopError(provider, chunk.Err) {
@@ -531,6 +574,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			if chunk.Incomplete {
 				sawIncomplete = true
 			}
+			if chunk.PairedTerminalError {
+				sawPairedTerminalError = true
+			}
 			if len(chunk.Payload) == 0 {
 				return true
 			}
@@ -569,7 +615,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				discardStreamChunks(remaining)
 				return
 			}
-			if m.drainCanceledStreamChunks(ctx, auth, resolveAuth, provider, resultModel, routeModel, opts, ephemeralResult, executionSeq, remaining, &outcomeState) {
+			if m.drainCanceledStreamChunks(ctx, auth, resolveAuth, provider, resultModel, routeModel, opts, ephemeralResult, executionSeq, remaining, &outcomeState, sawPairedTerminalError) {
 				failed = true
 			}
 		}
@@ -580,9 +626,12 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			if ok := emit(chunk); !ok {
 				if !failed {
 					for _, rem := range buffered[i+1:] {
-						if rem.Err != nil && shouldRecordCanceledUpstreamError(provider, rem.Err) {
+						if rem.PairedTerminalError {
+							sawPairedTerminalError = true
+						}
+						if rem.Err != nil && shouldRecordCanceledStreamError(provider, rem.Err, sawPairedTerminalError) {
 							if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
-								m.recordCanceledUpstreamCooldown(ctx, currentAuth(), provider, resultModel, routeModel, opts, rem.Err, ephemeralResult, executionSeq)
+								m.recordCanceledUpstreamFailureWithStateOnly(ctx, currentAuth(), provider, resultModel, routeModel, opts, rem.Err, ephemeralResult, executionSeq, false)
 							}
 							failed = true
 							break
@@ -1155,7 +1204,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 			if res != nil && res.Chunks != nil {
 				drainCtx := m.withCodexClientRequest(execCtx, isOpenAIImageExecutionOptions(execOpts), false, execOpts.Headers)
-				m.drainCanceledStreamChunks(drainCtx, fallbackAuth, resolveAttemptAuth, provider, resultModel, routeModel, execOpts, ephemeralResult, executionSeq, res.Chunks, &recorded)
+				m.drainCanceledStreamChunks(drainCtx, fallbackAuth, resolveAttemptAuth, provider, resultModel, routeModel, execOpts, ephemeralResult, executionSeq, res.Chunks, &recorded, false)
 			}
 		}
 

@@ -32,6 +32,7 @@ type unauthorizedRefreshExecutor struct {
 	lastStreamReq  cliproxyexecutor.Request
 	lastStreamOpts cliproxyexecutor.Options
 	refreshTokens  map[string]string
+	refreshMeta    map[string]any
 	refreshPatch   *codex.CredentialRefreshPatch
 	onExecute      func(authID string)
 	onRefresh      func()
@@ -108,6 +109,7 @@ func (e *unauthorizedRefreshExecutor) Refresh(_ context.Context, auth *Auth) (*A
 	fail := e.refreshFail
 	next := e.refreshTokens[auth.ID]
 	patch := e.refreshPatch
+	refreshMeta := e.refreshMeta
 	e.mu.Unlock()
 	if onRef != nil {
 		onRef()
@@ -125,6 +127,13 @@ func (e *unauthorizedRefreshExecutor) Refresh(_ context.Context, auth *Auth) (*A
 		next = "refreshed-access-token"
 	}
 	auth.Metadata["access_token"] = next
+	for key, val := range refreshMeta {
+		if val == nil {
+			delete(auth.Metadata, key)
+			continue
+		}
+		auth.Metadata[key] = val
+	}
 	if patch != nil {
 		auth.CodexRefreshPatch = patch
 	}
@@ -1370,10 +1379,12 @@ func TestManager_AccessTokenOnlyUpdateAndDiskAdoption_Issue5783(t *testing.T) {
 		t.Fatalf("NextRefreshAfter = %v, want deferred to new access_token expiry %v", afterAccessOnly.NextRefreshAfter, newExp)
 	}
 
-	// 2. A Refresh that only adopts disk-rotated credentials (UpstreamRefreshed=false) clears RequiresSignIn but keeps RenewalVerified=false.
+	// 2. A Refresh that only adopts disk-rotated credentials (UpstreamRefreshed=false) clears RequiresSignIn,
+	// keeps RenewalVerified=false, and adopts the disk grant's persisted last_refresh rather than fabricating now.
+	diskRefreshedAt := now.Add(-2 * time.Hour).UTC().Truncate(time.Second)
 	diskPatch := codex.NewCredentialRefreshPatch(
 		afterAccessOnly.Metadata,
-		map[string]any{"access_token": "disk-at", "refresh_token": "disk-rt", "expired": newExp.Format(time.RFC3339)},
+		map[string]any{"access_token": "disk-at", "refresh_token": "disk-rt", "expired": newExp.Format(time.RFC3339), "last_refresh": diskRefreshedAt.Format(time.RFC3339)},
 		true,
 		false,
 	)
@@ -1381,6 +1392,7 @@ func TestManager_AccessTokenOnlyUpdateAndDiskAdoption_Issue5783(t *testing.T) {
 	executor.mu.Lock()
 	executor.refreshErr = nil
 	executor.refreshTokens = map[string]string{auth.ID: "disk-at"}
+	executor.refreshMeta = map[string]any{"refresh_token": "disk-rt", "last_refresh": diskRefreshedAt.Format(time.RFC3339)}
 	executor.refreshPatch = diskPatch
 	executor.mu.Unlock()
 
@@ -1395,6 +1407,33 @@ func TestManager_AccessTokenOnlyUpdateAndDiskAdoption_Issue5783(t *testing.T) {
 		t.Fatalf("disk-only adoption must NOT mark RenewalVerified=true, got verified=%v state=%q",
 			afterDiskAdopt.RenewalVerified, afterDiskAdopt.RenewalStateAt(now))
 	}
+	if !afterDiskAdopt.LastRefreshedAt.Equal(diskRefreshedAt) {
+		t.Fatalf("disk-only adoption LastRefreshedAt = %v, want persisted disk last_refresh %v", afterDiskAdopt.LastRefreshedAt, diskRefreshedAt)
+	}
+
+	// 2b. Disk-only adoption without last_refresh must not fabricate now or keep the previous grant's timestamp.
+	diskNoTSPatch := codex.NewCredentialRefreshPatch(
+		afterDiskAdopt.Metadata,
+		map[string]any{"access_token": "disk-at-2", "refresh_token": "disk-rt-2", "expired": newExp.Format(time.RFC3339)},
+		true,
+		false,
+	)
+	diskNoTSPatch.SetUpstreamRefreshed(false)
+	executor.mu.Lock()
+	executor.refreshTokens = map[string]string{auth.ID: "disk-at-2"}
+	executor.refreshMeta = map[string]any{"refresh_token": "disk-rt-2", "last_refresh": nil}
+	executor.refreshPatch = diskNoTSPatch
+	executor.mu.Unlock()
+	if _, errForceNoTS := m.ForceRefreshAuth(ctx, auth.ID); errForceNoTS != nil {
+		t.Fatalf("ForceRefreshAuth (disk adoption without last_refresh) error: %v", errForceNoTS)
+	}
+	afterDiskNoTS, _ := m.GetByID(auth.ID)
+	if !afterDiskNoTS.LastRefreshedAt.IsZero() {
+		t.Fatalf("disk-only adoption without last_refresh set LastRefreshedAt = %v, want zero", afterDiskNoTS.LastRefreshedAt)
+	}
+	executor.mu.Lock()
+	executor.refreshMeta = nil
+	executor.mu.Unlock()
 
 	// 3. When a credential has both outer refresh_token and a healthy siwc.refresh_token, an outer terminal refresh failure
 	// must NOT poison the healthy siwc.refresh_token or prevent recovery when only the outer refresh_token is re-authenticated.

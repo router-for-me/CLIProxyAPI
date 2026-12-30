@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -247,6 +248,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if auth.CreatedAt.IsZero() {
 		auth.CreatedAt = now
 	}
+	auth.LastRefreshedAt = auth.EffectiveLastRefreshedAt()
 	if auth.AdoptedAt.IsZero() {
 		auth.AdoptedAt = now
 	}
@@ -282,6 +284,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		auth.antigravityEnumRegistration = newAntigravityEnumRegistration()
 		m.mu.Lock()
 	}
+	prevAuthEpoch, hadPrevAuthEpoch := m.authEpochs[auth.ID]
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil && existing.RegistrationEpoch > m.authEpochs[auth.ID] {
 		m.authEpochs[auth.ID] = existing.RegistrationEpoch
 	}
@@ -310,12 +313,27 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	// Serialize this credential, but release the manager lock during store I/O.
 	// Persist failures stay non-fatal, but must not be silent: a restart would
 	// lose the credential that only exists in memory.
-	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
+	_, adoptedCooldown, errPersist := m.persistLockedWithAdoption(ctx, auth)
+	if errPersist != nil {
+		if errors.Is(errPersist, ErrCodexAuthKindConflict) {
+			if m.authEpochs[auth.ID] == auth.RegistrationEpoch {
+				if hadPrevAuthEpoch {
+					m.authEpochs[auth.ID] = prevAuthEpoch
+				} else {
+					delete(m.authEpochs, auth.ID)
+				}
+			}
+			m.mu.Unlock()
+			return nil, errPersist
+		}
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist registered auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
 	}
 	if m.authEpochs[auth.ID] != auth.RegistrationEpoch {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
+	}
+	if adoptedCooldown {
+		cooldownStateChanged = true
 	}
 	if m.oauthModelAlias.Load() != aliasTableBeforeSave {
 		cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
@@ -564,7 +582,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		merged := MergeRefreshedAuth(base, existing, auth)
 		if merged != nil {
 			if merged.Disabled || merged.Status == StatusDisabled {
-				merged.RefreshFailures = auth.RefreshFailures
+				outerReplaced := outerCredentialsChanged(existing, merged)
+				if !outerReplaced || (base != nil && auth.RefreshFailures != base.RefreshFailures) || (base == nil && auth.RefreshFailures != existing.RefreshFailures) {
+					merged.RefreshFailures = auth.RefreshFailures
+				}
 			}
 			auth = merged
 			NormalizeCredentialMetadata(auth.Metadata)
@@ -580,6 +601,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
 	}
+	incomingFromExistingClone := !isFileSnapshot && existing.RegistrationEpoch > 0 && auth.RegistrationEpoch == existing.RegistrationEpoch
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
 		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d < %d", auth.ID, auth.RegistrationEpoch, m.authEpochs[auth.ID])
@@ -637,13 +659,23 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else {
 		auth.CredentialVersion = existingVersion
 	}
+	outerChanged := outerCredentialsChanged(existing, auth)
+	if mode == updateModeReplace {
+		if outerChanged && incomingFromExistingClone {
+			var explicitRefreshKeys map[string]struct{}
+			if intent := CodexFieldPatchIntentFromContext(ctx); intent != nil {
+				explicitRefreshKeys = intent.ExplicitRefreshKeys
+			}
+			stripInheritedRefreshTimestampFields(existing, auth, explicitRefreshKeys)
+		}
+		auth.LastRefreshedAt = ReconcileLastRefreshedAt(existing, auth, outerChanged)
+	}
 	cooldownStateChanged := false
 	now := time.Now()
 	preserveAuthRecoveryWatermarks(auth, existing)
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if isFileSnapshot {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
-			auth.LastRefreshedAt = existing.LastRefreshedAt
 			if !credChanged {
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
@@ -857,9 +889,21 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// Refresh updates must retain their outcome rather than the pending job marker.
 		if mode != updateModeRefresh {
 			if !credChanged {
-				auth.LastRefreshedAt = existing.LastRefreshedAt
 				auth.NextRefreshAfter = existing.NextRefreshAfter
 				auth.RefreshFailures = existing.RefreshFailures
+			} else if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
+				auth.RefreshFailures = 0
+				if auth.NextRefreshAfter.Equal(existing.NextRefreshAfter) {
+					if authHasUnchangedRejectedRefreshToken(auth) {
+						if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
+							auth.NextRefreshAfter = exp
+						} else {
+							auth.NextRefreshAfter = time.Time{}
+						}
+					} else {
+						auth.NextRefreshAfter = time.Time{}
+					}
+				}
 			} else if authHasUnchangedRejectedRefreshToken(auth) {
 				if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(now) {
 					auth.NextRefreshAfter = exp
@@ -924,11 +968,22 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	existingBeforeSave := existing.Clone()
 	refreshPatchBeforeSave := auth.CodexRefreshPatch
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
-	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
+	persistCtx := ctx
+	if mode != updateModeRefresh && !outerChanged {
+		persistCtx = WithCodexDiskOuterProtection(ctx)
+	}
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(persistCtx, auth)
+	if errPersist != nil {
 		// A minted Meta key must reach the store before requests can use it.
 		if persistMetaMint {
 			m.mu.Unlock()
 			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
+		}
+		// A disk auth_kind or transition baseline conflict must abort the commit so
+		// runtime state is not diverged from the newer credential on disk.
+		if errors.Is(errPersist, ErrCodexAuthKindConflict) {
+			m.mu.Unlock()
+			return nil, false, baseSuperseded, false, errPersist
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
@@ -937,19 +992,34 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.mu.Unlock()
 		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
+	if adoptedCooldown {
+		cooldownStateChanged = true
+	}
 	mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
+	if adopted {
+		if base != nil && (mode == updateModeRefresh || mode == updateModePrepare) {
+			baseSuperseded = true
+		}
+		if existing.CredentialVersion >= auth.CredentialVersion {
+			auth.CredentialVersion = existing.CredentialVersion + 1
+		}
+		prior := mergeAdoptedGrantPrior(existing, auth)
+		if m.reconcileAdoptedAuthGrantStateLocked(prior, auth, time.Now()) {
+			cooldownStateChanged = true
+		}
+	}
 	if m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) {
 		cooldownStateChanged = true
 		updateAggregatedAvailability(auth, now)
 	}
-	if (auth.RejectedAccessToken == "" && existing.RejectedAccessToken != "") || (auth.RejectedSIWCAccessToken == "" && existing.RejectedSIWCAccessToken != "") {
+	if !adopted && ((auth.RejectedAccessToken == "" && existing.RejectedAccessToken != "") || (auth.RejectedSIWCAccessToken == "" && existing.RejectedSIWCAccessToken != "")) {
 		probe := auth.Clone()
 		probe.CodexRefreshPatch = refreshPatchBeforeSave
 		applyPreservedRejectedTokens(existing, probe, mode == updateModeRefresh)
 		auth.RejectedAccessToken = probe.RejectedAccessToken
 		auth.RejectedSIWCAccessToken = probe.RejectedSIWCAccessToken
 	}
-	if existing.RequiresSignIn != existingBeforeSave.RequiresSignIn ||
+	if !adopted && (existing.RequiresSignIn != existingBeforeSave.RequiresSignIn ||
 		!equalErrorPtr(existing.RefreshError, existingBeforeSave.RefreshError) ||
 		existing.RejectedRefreshToken != existingBeforeSave.RejectedRefreshToken ||
 		existing.RejectedSIWCRefreshToken != existingBeforeSave.RejectedSIWCRefreshToken ||
@@ -958,7 +1028,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existing.InferenceVerified != existingBeforeSave.InferenceVerified ||
 		!existing.LastInferenceVerifiedAt.Equal(existingBeforeSave.LastInferenceVerifiedAt) ||
 		existing.RenewalVerified != existingBeforeSave.RenewalVerified ||
-		!existing.LastRenewalVerifiedAt.Equal(existingBeforeSave.LastRenewalVerifiedAt) {
+		!existing.LastRenewalVerifiedAt.Equal(existingBeforeSave.LastRenewalVerifiedAt)) {
 		probe := auth.Clone()
 		probe.CodexRefreshPatch = refreshPatchBeforeSave
 		applyPreservedRenewalState(existing, probe, mode, now)
@@ -1485,6 +1555,8 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		if auth.RegistrationEpoch < pLock.lastEpoch || (auth.RegistrationEpoch == pLock.lastEpoch && auth.Generation < pLock.lastGeneration) {
 			return nil
 		}
+		prevPersistEpoch := pLock.lastEpoch
+		prevPersistGen := pLock.lastGeneration
 		pLock.lastEpoch = auth.RegistrationEpoch
 		pLock.lastGeneration = auth.Generation
 		if shouldSkipPersist(ctx) {
@@ -1492,10 +1564,16 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		}
 		releaseFg, errWait := m.beginForegroundStoreSave(ctx)
 		if errWait != nil {
+			pLock.lastEpoch = prevPersistEpoch
+			pLock.lastGeneration = prevPersistGen
 			return errWait
 		}
 		defer releaseFg()
 		_, err := store.Save(ctx, auth)
+		if errors.Is(err, ErrCodexAuthKindConflict) {
+			pLock.lastEpoch = prevPersistEpoch
+			pLock.lastGeneration = prevPersistGen
+		}
 		return err
 	}
 

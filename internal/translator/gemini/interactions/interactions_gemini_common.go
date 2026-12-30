@@ -73,8 +73,10 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 	copyGeminiGenerationConfigToInteractionsDoc(outDoc, root)
 	copyGeminiToolsToInteractionsDoc(outDoc, root)
 	copyGeminiToolConfigToInteractionsDoc(outDoc, root)
+	contents := root.Get("contents")
+	toolIDPlan := buildGeminiInteractionsToolIDPlan(contents)
 	inputItems := translatorcommon.NewRawArrayItems(root.Get("contents.#").Int())
-	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
+	contents.ForEach(func(_, content ojson.Result) bool {
 		role := content.Get("role").String()
 		stepType := "user_input"
 		if role == "model" {
@@ -98,7 +100,7 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 			pendingThoughtSummary = nil
 		}
 		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
-			if fc := part.Get("functionCall"); fc.Exists() {
+			if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
 				mergedPendingSig := false
 				if len(pendingThoughtSummary) > 0 {
 					if fcSig := interactionsThoughtSignature(part); fcSig != "" {
@@ -108,7 +110,8 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 						flushPendingThought("")
 					}
 				}
-				for _, step := range geminiPartToInteractionsSteps(part) {
+				callID := toolIDPlan.nextCallID()
+				for _, step := range geminiRequestFunctionCallToInteractionsSteps(part, fc, callID) {
 					if len(step) == 0 {
 						continue
 					}
@@ -122,17 +125,17 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 			}
 			if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
 				flushPendingThought("")
-				for _, step := range geminiPartToInteractionsSteps(part) {
-					if len(step) > 0 {
-						inputItems = append(inputItems, step)
-						sendable++
-					}
+				callID := toolIDPlan.nextResultCallID()
+				if step := geminiRequestFunctionResultToInteractionsStep(fr, callID); len(step) > 0 {
+					inputItems = append(inputItems, step)
+					sendable++
 				}
 				return true
 			}
 			if text := part.Get("text"); text.Exists() && text.String() == "" {
+				sig := interactionsThoughtSignature(part)
 				if role == "model" {
-					if sig := interactionsThoughtSignature(part); sig != "" {
+					if sig != "" {
 						flushPendingThought(sig)
 						return true
 					}
@@ -140,10 +143,8 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 						return true
 					}
 				}
-				for _, step := range geminiPartToInteractionsSteps(part) {
-					if len(step) > 0 {
-						inputItems = append(inputItems, step)
-					}
+				if part.Get("thought").Bool() || sig != "" {
+					inputItems = append(inputItems, geminiThoughtStepJSON(sig, ""))
 				}
 				return true
 			}
@@ -2615,6 +2616,375 @@ func interactionsThoughtSignature(part ojson.Result) string {
 		}
 	}
 	return ""
+}
+
+type geminiInteractionsToolRef struct {
+	slot       int
+	name       string
+	explicitID string
+}
+
+type geminiInteractionsToolIDPlan struct {
+	callIDs    []string
+	resultIDs  []string
+	callCursor int
+	resCursor  int
+}
+
+func (p *geminiInteractionsToolIDPlan) nextCallID() string {
+	if p == nil || p.callCursor >= len(p.callIDs) {
+		return ""
+	}
+	id := p.callIDs[p.callCursor]
+	p.callCursor++
+	return id
+}
+
+func (p *geminiInteractionsToolIDPlan) nextResultCallID() string {
+	if p == nil || p.resCursor >= len(p.resultIDs) {
+		return ""
+	}
+	id := p.resultIDs[p.resCursor]
+	p.resCursor++
+	return id
+}
+
+func geminiToolPartExplicitID(obj ojson.Result) string {
+	for _, key := range []string{"id", "call_id", "callId"} {
+		if v := obj.Get(key); v.Type == ojson.String {
+			if raw := v.String(); strings.TrimSpace(raw) != "" {
+				return raw
+			}
+		}
+	}
+	return ""
+}
+
+// buildGeminiInteractionsToolIDPlan pre-computes deterministic, paired
+// function_call.id and function_result.call_id values across Gemini contents.
+// Matching is scoped per tool wave so explicit IDs take precedence over FIFO
+// pairing, ID-less calls can inherit explicit result IDs, synthesized IDs never
+// collide with explicit IDs anywhere in the request, and abandoned tool calls
+// do not leak into subsequent waves.
+func buildGeminiInteractionsToolIDPlan(contents ojson.Result) *geminiInteractionsToolIDPlan {
+	if !contents.IsArray() {
+		return nil
+	}
+
+	var totalCalls, totalResults int
+	var usedIDs map[string]struct{}
+	recordUsedID := func(id string) {
+		if id == "" {
+			return
+		}
+		if usedIDs == nil {
+			usedIDs = make(map[string]struct{})
+		}
+		usedIDs[id] = struct{}{}
+	}
+
+	contents.ForEach(func(_, content ojson.Result) bool {
+		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
+			if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
+				totalCalls++
+				recordUsedID(geminiToolPartExplicitID(fc))
+				return true
+			}
+			if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
+				totalResults++
+				recordUsedID(geminiToolPartExplicitID(fr))
+			}
+			return true
+		})
+		return true
+	})
+	if totalCalls == 0 && totalResults == 0 {
+		return nil
+	}
+
+	plan := &geminiInteractionsToolIDPlan{
+		callIDs:   make([]string, totalCalls),
+		resultIDs: make([]string, totalResults),
+	}
+
+	nextSeq := 0
+	allocID := func() string {
+		for {
+			nextSeq++
+			candidate := fmt.Sprintf("call_%d", nextSeq)
+			if _, exists := usedIDs[candidate]; !exists {
+				recordUsedID(candidate)
+				return candidate
+			}
+		}
+	}
+
+	var waveCalls []geminiInteractionsToolRef
+	var waveResults []geminiInteractionsToolRef
+	waveHasResults := false
+
+	resolveWave := func() {
+		if len(waveCalls) == 0 && len(waveResults) == 0 {
+			waveHasResults = false
+			return
+		}
+		callMatched := make([]bool, len(waveCalls))
+		resMatched := make([]bool, len(waveResults))
+
+		pair := func(ci, ri int) {
+			c := waveCalls[ci]
+			r := waveResults[ri]
+			id := c.explicitID
+			if id == "" {
+				id = r.explicitID
+			}
+			if id == "" {
+				id = allocID()
+			}
+			plan.callIDs[c.slot] = id
+			plan.resultIDs[r.slot] = id
+			callMatched[ci] = true
+			resMatched[ri] = true
+		}
+
+		// Pass 1: exact explicit (id, name) match.
+		for ci, c := range waveCalls {
+			if callMatched[ci] || c.explicitID == "" || c.name == "" {
+				continue
+			}
+			for ri, r := range waveResults {
+				if !resMatched[ri] && r.explicitID == c.explicitID && r.name == c.name {
+					pair(ci, ri)
+					break
+				}
+			}
+		}
+
+		// Pass 2: exact explicit id match.
+		for ci, c := range waveCalls {
+			if callMatched[ci] || c.explicitID == "" {
+				continue
+			}
+			for ri, r := range waveResults {
+				if !resMatched[ri] && r.explicitID == c.explicitID {
+					pair(ci, ri)
+					break
+				}
+			}
+		}
+
+		// canPairIDLess preserves FIFO order while ensuring an (idless, idless) pair
+		// is only consumed when enough name-compatible ID-less entries remain on both
+		// sides to pair all remaining explicit IDs without stranding them.
+		canPairIDLess := func(cName, rName string, namelessFallback bool) bool {
+			var cExp, cIDLess, rExp, rIDLess int
+			for ci, c := range waveCalls {
+				if callMatched[ci] {
+					continue
+				}
+				if namelessFallback {
+					if rName != "" && c.name != "" {
+						continue
+					}
+				} else if c.name != cName {
+					continue
+				}
+				if c.explicitID != "" {
+					cExp++
+				} else {
+					cIDLess++
+				}
+			}
+			for ri, r := range waveResults {
+				if resMatched[ri] {
+					continue
+				}
+				if namelessFallback {
+					if cName != "" && r.name != "" {
+						continue
+					}
+				} else if r.name != rName {
+					continue
+				}
+				if r.explicitID != "" {
+					rExp++
+				} else {
+					rIDLess++
+				}
+			}
+			return cIDLess > rExp && rIDLess > cExp
+		}
+
+		// Pass 3: FIFO match by function name without overwriting conflicting explicit IDs,
+		// deferring (idless, idless) pairs whenever consuming one would strand an explicit ID
+		// (e.g. calls=[missing,"A"] vs results=[missing,"B"]) while preserving FIFO order
+		// when enough ID-less entries remain (e.g. calls=[missing,"A"] vs results=[missing,missing]).
+		for ci, c := range waveCalls {
+			if callMatched[ci] || c.name == "" {
+				continue
+			}
+			for ri, r := range waveResults {
+				if resMatched[ri] || r.name != c.name {
+					continue
+				}
+				if c.explicitID != "" && r.explicitID != "" {
+					continue
+				}
+				if c.explicitID == "" && r.explicitID == "" && !canPairIDLess(c.name, r.name, false) {
+					continue
+				}
+				pair(ci, ri)
+				break
+			}
+		}
+
+		// Pass 4: FIFO fallback when either side omits function name, without
+		// overriding conflicting explicit IDs or mis-pairing different names.
+		for ci, c := range waveCalls {
+			if callMatched[ci] {
+				continue
+			}
+			for ri, r := range waveResults {
+				if resMatched[ri] {
+					continue
+				}
+				if c.name != "" && r.name != "" {
+					continue
+				}
+				if c.explicitID != "" && r.explicitID != "" {
+					continue
+				}
+				if c.explicitID == "" && r.explicitID == "" && !canPairIDLess(c.name, r.name, true) {
+					continue
+				}
+				pair(ci, ri)
+				break
+			}
+		}
+
+		// Pass 5: assign IDs to remaining unmatched calls and orphaned results.
+		for ci, c := range waveCalls {
+			if callMatched[ci] {
+				continue
+			}
+			if c.explicitID != "" {
+				plan.callIDs[c.slot] = c.explicitID
+			} else {
+				plan.callIDs[c.slot] = allocID()
+			}
+		}
+		for ri, r := range waveResults {
+			if resMatched[ri] {
+				continue
+			}
+			if r.explicitID != "" {
+				plan.resultIDs[r.slot] = r.explicitID
+			} else {
+				plan.resultIDs[r.slot] = allocID()
+			}
+		}
+
+		waveCalls = waveCalls[:0]
+		waveResults = waveResults[:0]
+		waveHasResults = false
+	}
+
+	callSlot := 0
+	resSlot := 0
+	contents.ForEach(func(_, content ojson.Result) bool {
+		role := content.Get("role").String()
+		contentHasCall := false
+		contentHasResult := false
+		contentHasOther := false
+
+		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
+			if fc := translatorcommon.GeminiPartFunctionCall(part); fc.Exists() {
+				if waveHasResults {
+					resolveWave()
+				}
+				waveCalls = append(waveCalls, geminiInteractionsToolRef{
+					slot:       callSlot,
+					name:       strings.TrimSpace(fc.Get("name").String()),
+					explicitID: geminiToolPartExplicitID(fc),
+				})
+				callSlot++
+				contentHasCall = true
+				return true
+			}
+			if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
+				waveHasResults = true
+				waveResults = append(waveResults, geminiInteractionsToolRef{
+					slot:       resSlot,
+					name:       strings.TrimSpace(fr.Get("name").String()),
+					explicitID: geminiToolPartExplicitID(fr),
+				})
+				resSlot++
+				contentHasResult = true
+				return true
+			}
+			if geminiPartHasSendableNonToolContent(part) {
+				contentHasOther = true
+			}
+			return true
+		})
+
+		if role != "model" {
+			// A non-tool user turn after pending calls ends the abandoned wave.
+			if !contentHasResult && !contentHasCall && contentHasOther && len(waveCalls) > 0 && !waveHasResults {
+				resolveWave()
+			}
+		} else {
+			// A model reply turn without new tool calls completes the current wave.
+			if !contentHasCall && !contentHasResult && contentHasOther && waveHasResults {
+				resolveWave()
+			}
+		}
+		return true
+	})
+	resolveWave()
+
+	return plan
+}
+
+func geminiPartHasSendableNonToolContent(part ojson.Result) bool {
+	if text := part.Get("text"); text.Exists() {
+		if text.String() != "" {
+			return true
+		}
+		return part.Get("thought").Bool() || interactionsThoughtSignature(part) != ""
+	}
+	if part.Get("inlineData").IsObject() || part.Get("inline_data").IsObject() {
+		return true
+	}
+	if fileData := geminiPartFileData(part); fileData.IsObject() {
+		if firstNonEmptyString(fileData.Get("fileUri").String(), fileData.Get("file_uri").String()) != "" {
+			return true
+		}
+	}
+	return interactionsThoughtSignature(part) != ""
+}
+
+func geminiRequestFunctionCallToInteractionsSteps(part, fc ojson.Result, callID string) [][]byte {
+	var steps [][]byte
+	if sig := interactionsThoughtSignature(part); sig != "" {
+		steps = append(steps, geminiThoughtStepJSON(sig, ""))
+	}
+	stepDoc := ojson.NewDocString(`{"type":"function_call","id":"","name":"","arguments":{}}`)
+	_ = stepDoc.Set("id", callID)
+	_ = stepDoc.Set("name", fc.Get("name").String())
+	if args := fc.Get("args"); args.Exists() {
+		_ = stepDoc.SetRaw("arguments", args.Raw)
+	}
+	steps = append(steps, stepDoc.Bytes())
+	return steps
+}
+
+func geminiRequestFunctionResultToInteractionsStep(fr ojson.Result, callID string) []byte {
+	stepDoc := ojson.NewDocString(`{"type":"function_result","call_id":"","name":"","result":{}}`)
+	_ = stepDoc.Set("call_id", callID)
+	_ = stepDoc.Set("name", fr.Get("name").String())
+	setInteractionsResultFromGeminiFunctionResponse(stepDoc, "result", fr)
+	return stepDoc.Bytes()
 }
 
 func geminiPartToInteractionsSteps(part ojson.Result) [][]byte {

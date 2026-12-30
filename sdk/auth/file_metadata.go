@@ -176,6 +176,15 @@ func ApplyOAuthFileMetadata(a *coreauth.Auth, metadata map[string]any, plugin bo
 	}
 	applyVertexOpenAPISettingsAttribute(a, metadata)
 	coreauth.ApplyCustomHeadersFromMetadata(a)
+	if a.LastRefreshedAt.IsZero() {
+		if ts := a.EffectiveLastRefreshedAt(); !ts.IsZero() {
+			a.LastRefreshedAt = ts
+		} else if !plugin || !coreauth.IsPluginVirtualAuth(a) {
+			if ts, ok := coreauth.LastRefreshTimestampFromMetadata(metadata); ok {
+				a.LastRefreshedAt = ts
+			}
+		}
+	}
 	for _, key := range []string{"fingerprint_profile", "fingerprint-profile"} {
 		if profile := strings.ToLower(grantString(metadata, key)); profile != "" {
 			a.Attributes["fingerprint_profile"] = profile

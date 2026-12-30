@@ -336,6 +336,72 @@ func TestIsCodexClientUserAgentRecognizesCodexACPAndBypassesSIWC(t *testing.T) {
 	}
 }
 
+func TestIsCodexClientUserAgentRecognizesCodexVSCodeAndBypassesSIWC(t *testing.T) {
+	const versionedVSCodeUA = "codex_vscode/0.180.0-alpha.5.1"
+	const fullVSCodeUA = "codex_vscode/0.180.0-alpha.5.1 (Mac OS 26.5.2; arm64) vscode/1.111.0 (codex_vscode; 0.180.0-alpha.5.1)"
+
+	cases := []struct {
+		name      string
+		userAgent string
+		wantCodex bool
+	}{
+		{name: "versioned codex_vscode UA", userAgent: versionedVSCodeUA, wantCodex: true},
+		{name: "full codex_vscode UA", userAgent: fullVSCodeUA, wantCodex: true},
+		{name: "bare codex_vscode product", userAgent: "codex_vscode", wantCodex: true},
+		{name: "case-insensitive trimmed codex_vscode", userAgent: "  Codex_VSCode/0.180.0  ", wantCodex: true},
+		{name: "space boundary codex_vscode", userAgent: "codex_vscode (Ubuntu 22.4.0; x86_64)", wantCodex: true},
+		{name: "tab boundary codex_vscode", userAgent: "codex_vscode\t(Ubuntu 22.4.0; x86_64)", wantCodex: true},
+		{name: "unrelated underscore suffix proxy", userAgent: "codex_vscode_proxy/1", wantCodex: false},
+		{name: "unrelated hyphen suffix proxy", userAgent: "codex_vscode-proxy/1", wantCodex: false},
+		{name: "unrelated prefix before codex_vscode", userAgent: "my_codex_vscode/0.180.0", wantCodex: false},
+		{name: "codex_vscode not leading product", userAgent: "proxy codex_vscode/0.180.0", wantCodex: false},
+		{name: "other client", userAgent: "other/1", wantCodex: false},
+		{name: "empty UA", userAgent: "", wantCodex: false},
+	}
+
+	auth := &Auth{
+		ID:       "codex-siwc-vscode-test",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"use_siwc": "true",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-token",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-token",
+			},
+		},
+	}
+	extraCtx := WithCodexExtraUserAgents(context.Background(), []string{"codex_vscode"})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsCodexClientUserAgent(tc.userAgent); got != tc.wantCodex {
+				t.Fatalf("IsCodexClientUserAgent(%q) = %v, want %v", tc.userAgent, got, tc.wantCodex)
+			}
+			headers := http.Header{
+				"User-Agent": []string{tc.userAgent},
+				"Originator": []string{"codex_vscode"},
+			}
+			wantUseSIWC := !tc.wantCodex
+			if got := IsCodexUseSIWCForRequest(context.Background(), auth, headers); got != wantUseSIWC {
+				t.Fatalf("IsCodexUseSIWCForRequest(default, %q) = %v, want %v", tc.userAgent, got, wantUseSIWC)
+			}
+			if got := IsCodexUseSIWCForRequest(extraCtx, auth, headers); got != wantUseSIWC {
+				t.Fatalf("IsCodexUseSIWCForRequest(extra, %q) = %v, want %v", tc.userAgent, got, wantUseSIWC)
+			}
+		})
+	}
+
+	dispatchIn := http.Header{"User-Agent": []string{versionedVSCodeUA}}
+	dispatchOut := homeDispatchHeaders(context.Background(), dispatchIn)
+	if got := dispatchOut.Get("User-Agent"); got != versionedVSCodeUA {
+		t.Fatalf("homeDispatchHeaders User-Agent = %q, want %q", got, versionedVSCodeUA)
+	}
+}
+
 func TestManagerExecuteCodexExtraUserAgentsBypassSIWC(t *testing.T) {
 	now := time.Now().UTC()
 	future := now.Add(2 * time.Hour).Format(time.RFC3339)

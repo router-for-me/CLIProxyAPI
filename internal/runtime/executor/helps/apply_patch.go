@@ -56,6 +56,19 @@ func TranslatedClaudeErrorPayload(responseFormat sdktranslator.Format, out []byt
 	return string(out), true
 }
 
+func translatedClaudeStreamErrorInChunk(chunk []byte) (string, bool) {
+	for _, line := range bytes.Split(chunk, []byte("\n")) {
+		payload := JSONPayload(line)
+		if len(payload) == 0 {
+			continue
+		}
+		if ojson.GetBytesNoCopy(payload, "type").String() == "error" {
+			return string(payload), true
+		}
+	}
+	return "", false
+}
+
 // TranslatedClaudeStreamErrorPayload returns the raw JSON data payload when a translated
 // Claude SSE chunk contains an error event.
 func TranslatedClaudeStreamErrorPayload(responseFormat sdktranslator.Format, lines [][]byte) (string, bool) {
@@ -63,17 +76,21 @@ func TranslatedClaudeStreamErrorPayload(responseFormat sdktranslator.Format, lin
 		return "", false
 	}
 	for _, chunk := range lines {
-		for _, line := range bytes.Split(chunk, []byte("\n")) {
-			payload := JSONPayload(line)
-			if len(payload) == 0 {
-				continue
-			}
-			if ojson.GetBytesNoCopy(payload, "type").String() == "error" {
-				return string(payload), true
-			}
+		if payload, ok := translatedClaudeStreamErrorInChunk(chunk); ok {
+			return payload, true
 		}
 	}
 	return "", false
+}
+
+// IsTranslatedClaudeStreamErrorChunk reports whether chunk contains a
+// translated Claude SSE error event paired with a terminal StreamChunk.Err.
+func IsTranslatedClaudeStreamErrorChunk(responseFormat sdktranslator.Format, chunk []byte) bool {
+	if responseFormat != sdktranslator.FormatClaude || len(chunk) == 0 {
+		return false
+	}
+	_, ok := translatedClaudeStreamErrorInChunk(chunk)
+	return ok
 }
 
 // CaptureTranslatedClaudeStreamError retains the first SSE error event payload
@@ -120,9 +137,20 @@ func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporte
 		return true
 	default:
 	}
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
 	select {
 	case out <- cliproxyexecutor.StreamChunk{Err: err}:
-	case <-ctx.Done():
+		return true
+	case <-done:
+		// Re-try non-blocking delivery so a freed buffer slot racing with
+		// post-error cancellation cannot drop the paired terminal error.
+		select {
+		case out <- cliproxyexecutor.StreamChunk{Err: err}:
+		default:
+		}
 	}
 	return true
 }

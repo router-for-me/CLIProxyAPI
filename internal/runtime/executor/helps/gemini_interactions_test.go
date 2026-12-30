@@ -30,6 +30,56 @@ func TestSanitizeGeminiInteractionsUnsupportedInputIDs_ScopesVertexBareTink(t *t
 	}
 }
 
+func TestSanitizeVertexGeminiInteractionsUnsupportedInputIDs_DropsWrappedAndKeepsBareTink(t *testing.T) {
+	const wrappedSig = "EjQKMgEMOdbHO0Gd+c9Mxk4ELwPGbpCEcp2mFfYYLix2UVtBH3fL8GECc4+JITVnHF4qZDsA"
+	bareSig := testVertexBareTinkInteractionsSignature()
+
+	body := []byte(`{"input":[` +
+		`{"type":"thought","signature":"` + bareSig + `"},` +
+		`{"type":"thought","signature":"` + wrappedSig + `"},` +
+		`{"type":"thought","thought_signature":"gemini#` + wrappedSig + `"},` +
+		`{"role":"model","content":[` +
+		`{"type":"thought","id":"th_bare","thoughtSignature":"` + bareSig + `"},` +
+		`{"type":"thought","thoughtSignature":"` + wrappedSig + `"},` +
+		`{"type":"text","id":"txt_1","text":"answer"}` +
+		`]}]}`)
+
+	googleVertex := SanitizeVertexGeminiInteractionsUnsupportedInputIDs(body)
+	items := ojson.GetBytes(googleVertex, "input").Array()
+	if len(items) != 2 {
+		t.Fatalf("Google Vertex Interactions input len = %d, want 2; body=%s", len(items), googleVertex)
+	}
+	if got := items[0].Get("signature").String(); got != bareSig {
+		t.Fatalf("top-level thought signature = %q, want bare-Tink %q; body=%s", got, bareSig, googleVertex)
+	}
+	nested := items[1].Get("content").Array()
+	if len(nested) != 2 {
+		t.Fatalf("nested content len = %d, want 2; body=%s", len(nested), googleVertex)
+	}
+	if got := nested[0].Get("signature").String(); got != bareSig {
+		t.Fatalf("nested thought signature = %q, want bare-Tink %q; body=%s", got, bareSig, googleVertex)
+	}
+	if nested[0].Get("id").Exists() || nested[0].Get("thoughtSignature").Exists() {
+		t.Fatalf("nested bare-Tink thought unsupported fields must be stripped; body=%s", googleVertex)
+	}
+	if nested[1].Get("text").String() != "answer" || nested[1].Get("id").Exists() {
+		t.Fatalf("nested text part = %s, want answer without id", nested[1].Raw)
+	}
+
+	// Relay mode (allowVertexBareTink=true, rejectProtobufField2=false) keeps both envelopes.
+	relay := SanitizeGeminiInteractionsUnsupportedInputIDs(body, true)
+	relayItems := ojson.GetBytes(relay, "input").Array()
+	if len(relayItems) != 4 {
+		t.Fatalf("relay Interactions input len = %d, want 4; body=%s", len(relayItems), relay)
+	}
+	if got := relayItems[1].Get("signature").String(); got != wrappedSig {
+		t.Fatalf("relay wrapped thought signature = %q, want %q", got, wrappedSig)
+	}
+	if got := relayItems[2].Get("signature").String(); got != wrappedSig {
+		t.Fatalf("relay prefixed wrapped thought signature = %q, want normalized %q", got, wrappedSig)
+	}
+}
+
 func TestSanitizeGeminiInteractionsUnsupportedInputIDs_NestedContentParts(t *testing.T) {
 	const validGeminiThoughtSig = "ErUDCrIDCAISrQMBEU0yD9ECvDhSY1DQJNUGafArdfd2mDfO8VQq7XjLx/91zESuo0QPSdkRFWkLeVIocSQmQULonYMOJcs6XDLV2LTRC9myb3MCCP9CUoWbEeqhAvXKTScyS3nwBDDVJYuDDbY3YvR4V86T/DnU3qufpaVZ3wQOiJVyBVZ515dYTN+XGq7SuUc3RpfAqVU06jgxaCM0WKV4Df5mGMJWb25e/aFG2Jc7upSqpf3n6aElj+4c/eWr4GdKd0TUIElXBZ0HEN/vNcWzD3F0S4MeVbk1LDakL6HG6oyaSS2gocxYNYxqm9mdMHaXYa4mIYqWqmqBEnbgcHp8H4fgqBxc3Cx8C3otV8IarO5OALaVDA3NaXB1zjLet1587kEpkCNr9OvrYOES2nCl/i4EgbPK01nlXo+Wwm5jsZU5nEG4/Z0bErzqC5TKwOsqpJ7afL2sPWI0IGrXhXL+QCumWCS5iUtwybSkL7CYSk9GC+iY+ev6FAmC4V5JEc4OaWOc9+m/29LniN/iPTSxtUQSZT94pUa3/irIIdH7ReAS3cpeM6OTvumR1PwNxXx3XM1mEGc="
 
