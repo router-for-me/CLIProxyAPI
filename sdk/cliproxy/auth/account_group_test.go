@@ -1164,3 +1164,137 @@ func TestClaudeAccountGroupingRejectsSupersededCooldownSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeAccountGroupingWrappedModelQuotaPropagatesIndependentShadow(t *testing.T) {
+	model := "claude-account-group-wrapped-" + uuid.NewString()
+	otherModel := "claude-account-group-wrapped-other-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model, otherModel)
+
+	// Cool the whole account for 1 hour first, wrapping both logins.
+	markAccountGroupQuota(manager, pool.aPrimary, true, model, time.Hour)
+	credRecover := mustAccountGroupAuth(t, manager, pool.aPrimary).Quota.NextRecoverAt
+
+	// Then record a longer 2-hour model-scoped 429 on aPrimary while wrapped.
+	markAccountGroupQuota(manager, pool.aPrimary, false, model, 2*time.Hour)
+	standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+	standbyState := existingModelState(standby, model)
+	if standbyState == nil || standbyState.credentialQuotaShadow == nil {
+		t.Fatalf("standby did not receive independent model quota shadow: state=%+v", standbyState)
+	}
+	shadowRecover := standbyState.credentialQuotaShadow.Quota.NextRecoverAt
+	if !shadowRecover.After(credRecover.Add(30 * time.Minute)) {
+		t.Fatalf("shadow recover=%v, want longer than credential recover=%v", shadowRecover, credRecover)
+	}
+
+	// Releasing the 1-hour credential quota leaves the 2-hour model shadow active on aStandby.
+	manager.MarkResult(context.Background(), Result{
+		AuthID:            pool.aPrimary,
+		Provider:          "claude",
+		Model:             otherModel,
+		ExecutionSeq:      manager.NextExecutionSeq(),
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	})
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	assertAccountGroupBlocked(t, manager, pool.aStandby, otherModel, false)
+	if state := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model); state == nil || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.Equal(shadowRecover) {
+		t.Fatalf("standby model state after credential release = %+v, want quota until %v", state, shadowRecover)
+	}
+}
+
+func TestClaudeAccountGroupingVerifyFencesUncooledSibling(t *testing.T) {
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			model := "claude-account-group-fence-uncooled-" + uuid.NewString()
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+			preVerifySeq := manager.NextExecutionSeq()
+
+			// Cool aPrimary, then clear aStandby to simulate a delayed propagation sweep.
+			markAccountGroupQuota(manager, pool.aPrimary, scope.credentialScope, model, time.Hour)
+			manager.mu.Lock()
+			standby := manager.auths[pool.aStandby]
+			standby.Quota = QuotaState{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			manager.mu.Unlock()
+
+			// Operator verify on aPrimary must advance the recovery fence on the uncooled standby.
+			manager.MarkResult(context.Background(), Result{
+				AuthID:            pool.aPrimary,
+				Provider:          "claude",
+				Model:             model,
+				ExecutionSeq:      manager.NextExecutionSeq(),
+				Success:           true,
+				OperatorVerify:    true,
+				CompletedResponse: true,
+			})
+
+			// A late pre-verify 429 on aStandby must be rejected as stale.
+			retryAfter := time.Hour
+			manager.MarkResult(context.Background(), Result{
+				AuthID:          pool.aStandby,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    preVerifySeq,
+				Success:         false,
+				CredentialScope: scope.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late pre-verify 429"},
+			})
+			assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+			if got := mustAccountGroupAuth(t, manager, pool.aStandby); got.Quota.Exceeded {
+				t.Fatalf("late pre-verify 429 cooled fenced standby: %+v", got.Quota)
+			}
+			if state := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model); state != nil && state.Quota.Exceeded {
+				t.Fatalf("late pre-verify model 429 cooled fenced standby: %+v", state.Quota)
+			}
+		})
+	}
+}
+
+func TestClaudeAccountGroupingAdmittedLoginInheritsActiveCooldown(t *testing.T) {
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			model := "claude-account-group-admit-" + uuid.NewString()
+			otherModel := "claude-account-group-admit-other-" + uuid.NewString()
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model, otherModel)
+			primary := mustAccountGroupAuth(t, manager, pool.aPrimary)
+			accountUUID, _ := primary.Metadata["account_uuid"].(string)
+
+			markAccountGroupQuota(manager, pool.aPrimary, scope.credentialScope, model, time.Hour)
+
+			// Register a brand-new login of the already-cooled account.
+			newID := pool.aPrimary + "-late-login"
+			lateLogin := claudeLoginAuth(newID, accountUUID, time.Now())
+			registry.GetGlobalRegistry().RegisterClient(newID, "claude", []*registry.ModelInfo{{ID: model}, {ID: otherModel}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(newID) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), lateLogin); errRegister != nil {
+				t.Fatalf("Register(%s): %v", newID, errRegister)
+			}
+
+			assertAccountGroupBlocked(t, manager, newID, model, true)
+			assertAccountGroupBlocked(t, manager, newID, otherModel, scope.credentialScope)
+			reg := registry.GetGlobalRegistry()
+			if !reg.IsModelQuotaExceededForClient(newID, model) && !reg.IsModelSuspendedForClient(newID, model) {
+				t.Fatalf("registry still treats newly admitted login %q as available for %q", newID, model)
+			}
+			assertPickedExactly(t, pickedSet(t, manager, accountGroupPickPaths[0], model, 6), pool.bPrimary, pool.single)
+		})
+	}
+}

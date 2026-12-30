@@ -341,6 +341,10 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 			updateAggregatedAvailability(auth, now)
 		}
 	}
+	inheritedGroupCooldown := m.inheritAccountGroupCooldownsLocked(auth, now)
+	if inheritedGroupCooldown {
+		cooldownStateChanged = true
+	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
@@ -353,6 +357,10 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if m.scheduler != nil {
 		schedulerSnapshot = authClone.Clone()
 	}
+	var projectionSnapshot *Auth
+	if inheritedGroupCooldown {
+		projectionSnapshot = authClone.Clone()
+	}
 	m.mu.Unlock()
 	releaseMutation()
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
@@ -360,6 +368,11 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(schedulerSnapshot)
+	}
+	if projectionSnapshot != nil {
+		if !m.applyAuthRegistryProjections(projectionSnapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(projectionSnapshot)
+		}
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"time"
 
@@ -155,14 +156,42 @@ func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialSco
 		return reporter.Quota, reporter.LastError, reporter.StatusMessage, reporter.cooldownRecordedSeq, true
 	}
 	state := existingModelState(reporter, modelKey)
-	if modelKey == "" || state == nil || !state.Quota.Exceeded || !state.Quota.NextRecoverAt.After(now) {
+	if modelKey == "" || state == nil {
+		return QuotaState{}, nil, "", 0, false
+	}
+	// When an active credential quota wraps this model state, the model's own deadline lives on credentialQuotaShadow rather than the outer credential wrapper.
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
+		shadow := state.credentialQuotaShadow
+		if shadow == nil || !shadow.Quota.Exceeded || shadow.Quota.Reason != "quota" || !shadow.Quota.NextRecoverAt.After(now) {
+			return QuotaState{}, nil, "", 0, false
+		}
+		seq := max(shadow.cooldownRecordedSeq, state.cooldownRecordedSeq)
+		return shadow.Quota, shadow.LastError, shadow.StatusMessage, seq, true
+	}
+	if !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
 		return QuotaState{}, nil, "", 0, false
 	}
 	return state.Quota, state.LastError, state.StatusMessage, state.cooldownRecordedSeq, true
 }
 
 func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallbackSeq uint64, now time.Time) bool {
-	if sibling == nil || sibling.Quota.Reason != "credential_quota" || !sibling.Quota.NextRecoverAt.After(now) {
+	if sibling == nil {
+		return false
+	}
+	recoverySeq := executionSeq
+	if recoverySeq == 0 && reporter != nil {
+		recoverySeq = reporter.quotaResetSeq
+	}
+	if recoverySeq == 0 {
+		recoverySeq = fallbackSeq
+	}
+	if sibling.Quota.Reason != "credential_quota" || !sibling.Quota.NextRecoverAt.After(now) {
+		if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
+			return false
+		}
+		if recoverySeq > sibling.quotaResetSeq {
+			sibling.quotaResetSeq = recoverySeq
+		}
 		return false
 	}
 	if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
@@ -172,13 +201,6 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 		return false
 	}
 	releaseCredentialQuota(sibling, sibling.Clone(), now, false)
-	recoverySeq := executionSeq
-	if recoverySeq == 0 && reporter != nil {
-		recoverySeq = reporter.quotaResetSeq
-	}
-	if recoverySeq == 0 {
-		recoverySeq = fallbackSeq
-	}
 	if recoverySeq > sibling.quotaResetSeq {
 		sibling.quotaResetSeq = recoverySeq
 	}
@@ -187,16 +209,6 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 
 func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executionSeq, fallbackSeq uint64, now time.Time) bool {
 	if sibling == nil || modelKey == "" {
-		return false
-	}
-	state := existingModelState(sibling, modelKey)
-	if state == nil || state.Status == StatusDisabled || !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
-		return false
-	}
-	if executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq {
-		return false
-	}
-	if state.quotaForceCooldownUntil.After(now) {
 		return false
 	}
 	recoverySeq := executionSeq
@@ -211,6 +223,72 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	}
 	if recoverySeq == 0 {
 		recoverySeq = fallbackSeq
+	}
+	state := existingModelState(sibling, modelKey)
+	if state != nil && state.Status == StatusDisabled {
+		return false
+	}
+	if state == nil {
+		if recoverySeq > 0 {
+			state = ensureModelState(sibling, modelKey)
+			state.Status = StatusActive
+			state.quotaResetSeq = recoverySeq
+			state.availabilityRecoveredSeq = recoverySeq
+		}
+		return false
+	}
+	if !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
+		changed := false
+		if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
+			if !shadow.quotaForceCooldownUntil.After(now) && !(executionSeq > 0 && shadow.cooldownRecordedSeq > 0 && executionSeq <= shadow.cooldownRecordedSeq) {
+				if shadow.nonQuotaCooldownUntil.After(now) || shadow.forceCooldownUntil.After(now) {
+					applyCooldownFields(&shadow.Quota, QuotaState{})
+					retryUntil := shadow.nonQuotaCooldownUntil
+					if shadow.forceCooldownUntil.After(retryUntil) {
+						retryUntil = shadow.forceCooldownUntil
+					}
+					shadow.NextRetryAfter = retryUntil
+					shadow.Unavailable = true
+					shadow.Status = StatusError
+					shadow.UpdatedAt = now
+					if recoverySeq > shadow.quotaResetSeq {
+						shadow.quotaResetSeq = recoverySeq
+					}
+				} else {
+					resetModelState(shadow, now)
+					if recoverySeq > shadow.quotaResetSeq {
+						shadow.quotaResetSeq = recoverySeq
+					}
+					if recoverySeq > shadow.availabilityRecoveredSeq {
+						shadow.availabilityRecoveredSeq = recoverySeq
+					}
+					preserveModelStateRecoveryWatermarks(state, shadow)
+					state.credentialQuotaShadow = nil
+				}
+				if recoverySeq > state.quotaResetSeq {
+					state.quotaResetSeq = recoverySeq
+				}
+				changed = true
+			}
+		}
+		if !(executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq) {
+			if recoverySeq > state.quotaResetSeq {
+				state.quotaResetSeq = recoverySeq
+			}
+			if !isModelStateActiveCooldown(state, now) && recoverySeq > state.availabilityRecoveredSeq {
+				state.availabilityRecoveredSeq = recoverySeq
+			}
+		}
+		if changed {
+			updateAggregatedAvailability(sibling, now)
+		}
+		return changed
+	}
+	if executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq {
+		return false
+	}
+	if state.quotaForceCooldownUntil.After(now) {
+		return false
 	}
 	nonQuotaUntil := state.nonQuotaCooldownUntil
 	forceUntil := state.forceCooldownUntil
@@ -244,6 +322,65 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		sibling.Status = StatusActive
 	}
 	return true
+}
+
+// InheritAccountGroupQuotaCooldowns copies any active credential-scoped or model-scoped quota cooldowns held by same-group peers onto target when a login is admitted. Disabled and terminally unauthorized targets are untouched, and policy.DisableCooling suppresses inheritance.
+func InheritAccountGroupQuotaCooldowns(target *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) bool {
+	if target == nil || now.IsZero() || policy.DisableCooling || isAuthDisabled(target) || hasUnauthorizedAuthFailure(target) {
+		return false
+	}
+	group := AccountGroupKey(target)
+	if group == "" {
+		return false
+	}
+	changed := false
+	for _, peer := range peers {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group || isAuthDisabled(peer) {
+			continue
+		}
+		if cooldown, lastErr, statusMessage, recordedSeq, ok := extractReporterQuotaCooldown(peer, "", true, now); ok {
+			changed = applySiblingCredentialQuota(target, cooldown, lastErr, statusMessage, recordedSeq, now) || changed
+		}
+		if len(peer.ModelStates) == 0 {
+			continue
+		}
+		modelKeys := make([]string, 0, len(peer.ModelStates))
+		for modelKey := range peer.ModelStates {
+			if modelKey != "" {
+				modelKeys = append(modelKeys, modelKey)
+			}
+		}
+		sort.Strings(modelKeys)
+		for _, modelKey := range modelKeys {
+			if cooldown, lastErr, statusMessage, recordedSeq, ok := extractReporterQuotaCooldown(peer, modelKey, false, now); ok {
+				changed = applySiblingModelQuota(target, modelKey, cooldown, lastErr, statusMessage, recordedSeq, now) || changed
+			}
+		}
+	}
+	if changed {
+		target.UpdatedAt = now
+	}
+	return changed
+}
+
+// inheritAccountGroupCooldownsLocked reconciles active group cooldowns onto a newly registered or updated login while holding m.mu.
+func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time) bool {
+	if m == nil || target == nil || AccountGroupKey(target) == "" || isAuthDisabled(target) ||
+		hasUnauthorizedAuthFailure(target) || m.cooldownDisabledForAuth(target) {
+		return false
+	}
+	group := AccountGroupKey(target)
+	var peers []*Auth
+	for id, peer := range m.auths {
+		if id == target.ID || peer == nil || AccountGroupKey(peer) != group || isAuthDisabled(peer) || m.cooldownDisabledForAuth(peer) {
+			continue
+		}
+		peers = append(peers, peer)
+	}
+	if len(peers) == 0 {
+		return false
+	}
+	return InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
 }
 
 // ApplyAccountGroupQuotaCooldown mirrors an active quota cooldown from reporter onto every eligible peer in the same account group without requiring a Manager. Disabled, terminally unauthorized, self, and other-group peers are skipped, and no peers change when policy.DisableCooling is true.
@@ -358,13 +495,16 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 				return false
 			}
 		} else {
-			liveState := existingModelState(liveReporter, modelKey)
-			if liveState == nil || !liveState.Quota.Exceeded || !liveState.Quota.NextRecoverAt.After(now) {
+			if _, _, _, _, okLive := extractReporterQuotaCooldown(liveReporter, modelKey, false, now); !okLive {
 				return false
 			}
+			liveState := existingModelState(liveReporter, modelKey)
 			if recordedSeq > 0 && ((liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq) ||
 				(liveState.quotaResetSeq > 0 && recordedSeq <= liveState.quotaResetSeq) ||
-				(liveState.availabilityRecoveredSeq > 0 && recordedSeq <= liveState.availabilityRecoveredSeq)) {
+				(liveState.availabilityRecoveredSeq > 0 && recordedSeq <= liveState.availabilityRecoveredSeq) ||
+				(liveState.credentialQuotaShadow != nil &&
+					((liveState.credentialQuotaShadow.quotaResetSeq > 0 && recordedSeq <= liveState.credentialQuotaShadow.quotaResetSeq) ||
+						(liveState.credentialQuotaShadow.availabilityRecoveredSeq > 0 && recordedSeq <= liveState.credentialQuotaShadow.availabilityRecoveredSeq)))) {
 				return false
 			}
 		}
@@ -516,12 +656,75 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	}
 	if existing := existingModelState(sibling, modelKey); existing != nil && seq > 0 &&
 		((existing.quotaResetSeq > 0 && seq <= existing.quotaResetSeq) ||
-			(existing.availabilityRecoveredSeq > 0 && seq <= existing.availabilityRecoveredSeq)) {
+			(existing.availabilityRecoveredSeq > 0 && seq <= existing.availabilityRecoveredSeq) ||
+			(existing.credentialQuotaShadow != nil &&
+				((existing.credentialQuotaShadow.quotaResetSeq > 0 && seq <= existing.credentialQuotaShadow.quotaResetSeq) ||
+					(existing.credentialQuotaShadow.availabilityRecoveredSeq > 0 && seq <= existing.credentialQuotaShadow.availabilityRecoveredSeq)))) {
 		return false
 	}
 	state := ensureModelState(sibling, modelKey)
 	if state.Status == StatusDisabled {
 		return false
+	}
+	// Preserve an active outer credential quota wrapper by copying the independent model deadline into credentialQuotaShadow so it outlives the credential window.
+	wrapped := (sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)) ||
+		state.credentialQuotaPropagated ||
+		(state.Quota.Exceeded && state.Quota.Reason == "credential_quota" && state.Quota.NextRecoverAt.After(now))
+	if wrapped {
+		shadow := state.credentialQuotaShadow
+		if shadow == nil {
+			shadow = &ModelState{}
+		}
+		if shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && !cooldown.NextRecoverAt.After(shadow.Quota.NextRecoverAt) {
+			if seq > shadow.cooldownRecordedSeq {
+				shadow.cooldownRecordedSeq = seq
+			}
+			if seq > state.cooldownRecordedSeq {
+				state.cooldownRecordedSeq = seq
+			}
+			return false
+		}
+		shadow.Unavailable = true
+		shadow.Status = StatusError
+		shadow.UpdatedAt = now
+		shadow.LastError = cloneError(lastErr)
+		shadow.StatusMessage = statusMessage
+		if shadow.NextRetryAfter.Before(cooldown.NextRecoverAt) {
+			shadow.NextRetryAfter = cooldown.NextRecoverAt
+		}
+		applyCooldownFields(&shadow.Quota, QuotaState{
+			Exceeded:        true,
+			Reason:          "quota",
+			NextRecoverAt:   cooldown.NextRecoverAt,
+			BackoffLevel:    cooldown.BackoffLevel,
+			cooldownSignals: cooldown.cooldownSignals,
+		})
+		if seq > shadow.cooldownRecordedSeq {
+			shadow.cooldownRecordedSeq = seq
+		}
+		state.credentialQuotaShadow = shadow
+		state.credentialQuotaPropagated = true
+		state.Unavailable = true
+		state.Status = StatusError
+		state.UpdatedAt = now
+		if cooldown.NextRecoverAt.After(state.NextRetryAfter) {
+			state.NextRetryAfter = cooldown.NextRecoverAt
+		}
+		if sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now) &&
+			!(state.Quota.Exceeded && state.Quota.Reason == "credential_quota") {
+			applyCooldownFields(&state.Quota, QuotaState{
+				Exceeded:        true,
+				Reason:          "credential_quota",
+				NextRecoverAt:   sibling.Quota.NextRecoverAt,
+				BackoffLevel:    sibling.Quota.BackoffLevel,
+				cooldownSignals: sibling.Quota.cooldownSignals,
+			})
+		}
+		if seq > state.cooldownRecordedSeq {
+			state.cooldownRecordedSeq = seq
+		}
+		updateAggregatedAvailability(sibling, now)
+		return true
 	}
 	if state.Quota.Exceeded && !cooldown.NextRecoverAt.After(state.Quota.NextRecoverAt) {
 		if seq > state.cooldownRecordedSeq {
