@@ -5164,6 +5164,9 @@ func isTerminalRefreshError(auth *Auth, err error) bool {
 		return isTerminalRefreshError(auth, partErr.OuterRefreshError()) ||
 			isTerminalRefreshError(auth, partErr.SIWCRefreshError())
 	}
+	if isPendingRefreshOutcomeError(err) {
+		return false
+	}
 	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		_, terminal := errors.AsType[antigravity.TerminalOAuthGrantError](err)
 		return terminal || statusCodeFromError(err) == http.StatusUnauthorized
@@ -5231,7 +5234,9 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 	accountOnHold := isClaudeAccountOnHoldRefreshError(auth, err)
 	statusCode := statusCodeFromError(err)
 	if statusCode == 0 {
-		if isUnauthorizedError(err) {
+		if isPendingRefreshOutcomeError(err) {
+			statusCode = http.StatusServiceUnavailable
+		} else if isUnauthorizedError(err) {
 			statusCode = http.StatusUnauthorized
 		} else if accountOnHold || isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
 			statusCode = http.StatusBadRequest

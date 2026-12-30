@@ -2,10 +2,23 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	codex "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
+
+// isPendingRefreshOutcomeError reports whether err indicates that another instance currently holds the refresh journal claim and has not written its receipt yet.
+func isPendingRefreshOutcomeError(err error) bool {
+	var outcome *codex.RefreshOutcomeUnknownError
+	if errors.As(err, &outcome) && outcome != nil && outcome.Stage == "pending" {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == "refresh_outcome_unknown" && authErr.Retryable
+}
 
 // refreshAccessError keeps an expired access token blocked without turning an
 // uncertain refresh exchange into evidence of an upstream access-token rejection.

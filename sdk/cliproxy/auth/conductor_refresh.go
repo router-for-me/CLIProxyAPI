@@ -3054,6 +3054,13 @@ func ApplyCredentialRefreshFailure(current *Auth, err error, now time.Time, opts
 				}
 				decision.Unschedule = true
 			}
+		} else if isPendingRefreshOutcomeError(err) {
+			current.NextRetryAfter = time.Time{}
+			current.RefreshFailures = 0
+			current.LastError = cloneError(sanitizedRefreshErr)
+			current.StatusMessage = current.LastError.Message
+			current.NextRefreshAfter = now.Add(refreshCheckInterval)
+			decision.Reschedule = true
 		} else if invalidGrant {
 			current.RefreshFailures++
 			current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
