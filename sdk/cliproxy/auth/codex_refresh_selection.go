@@ -10,11 +10,14 @@ import (
 	codex "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
 
-// isPendingRefreshOutcomeError reports whether err means a peer holds the refresh journal claim and this instance could not read its receipt yet (either still pending or a transient receipt-read failure). Neither stage replays the claimed grant, so receipt rechecks stay eligible without rejecting the grant or forcing sign-in.
+// isPendingRefreshOutcomeError reports whether err comes from a refresh journal stage where no upstream OAuth exchange could have run on a claimed grant (a peer holds the claim with a pending or unreadable receipt, or claiming or releasing a pre-send claim failed transiently). Re-running the journal from these stages either acquires an unclaimed grant or reads an existing receipt without replaying a claimed grant, so the grant stays eligible for recovery instead of being rejected.
 func isPendingRefreshOutcomeError(err error) bool {
 	var outcome *codex.RefreshOutcomeUnknownError
-	if errors.As(err, &outcome) && outcome != nil && (outcome.Stage == "pending" || outcome.Stage == "receipt-read") {
-		return true
+	if errors.As(err, &outcome) && outcome != nil {
+		switch outcome.Stage {
+		case "pending", "receipt-read", "claim", "claim-release":
+			return true
+		}
 	}
 	var authErr *Error
 	return errors.As(err, &authErr) && authErr != nil && authErr.Code == "refresh_outcome_unknown" && authErr.Retryable

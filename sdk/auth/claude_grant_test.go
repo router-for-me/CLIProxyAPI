@@ -3,10 +3,12 @@ package auth
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -319,4 +321,164 @@ func TestApplyCredentialRefreshFailureKeepsReceiptReadEligible(t *testing.T) {
 	if auth.LastError == nil || auth.LastError.Code != "refresh_outcome_unknown" || auth.LastError.HTTPStatus != http.StatusServiceUnavailable {
 		t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", auth.LastError)
 	}
+}
+
+type failToggleClaimJournal struct {
+	codexauth.RefreshJournal
+	fail     bool
+	claimErr error
+}
+
+func (j *failToggleClaimJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
+	if j.fail {
+		return false, j.claimErr
+	}
+	return j.RefreshJournal.RefreshClaim(ctx, key)
+}
+
+func TestRefreshCredentialClaimFailureRecoversWithoutReplayingClaim(t *testing.T) {
+	t.Run("peer receipt adopted after storage recovers", func(t *testing.T) {
+		underlying := codexauth.NewMemoryRefreshJournal()
+		const rt, at = "refresh-claim-peer-0", "access-claim-peer-0"
+		var capturedKey string
+		capture := &capturingJournal{RefreshJournal: underlying, onClaim: func(key string) { capturedKey = key }}
+		var captureCalls int
+		svc := NewClaudeGrantClient(nil, "", offlineClaudeClient(t, &captureCalls))
+		svc.SetRefreshJournal(capture)
+		if _, err := svc.RefreshTokensForCredential(codexauth.WithRefreshJournal(context.Background(), capture), rt, at, 1); err == nil {
+			t.Fatal("expected offline claim error")
+		}
+		if captureCalls != 1 || capturedKey == "" {
+			t.Fatalf("captureCalls=%d capturedKey=%q, want 1 claim with non-empty key", captureCalls, capturedKey)
+		}
+
+		peerJournal := codexauth.NewMemoryRefreshJournal()
+		claimed, errClaim := peerJournal.RefreshClaim(context.Background(), capturedKey)
+		if errClaim != nil || !claimed {
+			t.Fatalf("RefreshClaim: claimed=%v err=%v", claimed, errClaim)
+		}
+		newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		receipt := []byte(`{"value":{"access_token":"access-claim-1","refresh_token":"refresh-claim-1","expired":"` + newExpiry + `"}}`)
+		if errComplete := peerJournal.RefreshComplete(context.Background(), capturedKey, receipt); errComplete != nil {
+			t.Fatalf("RefreshComplete: %v", errComplete)
+		}
+
+		journal := &failToggleClaimJournal{
+			RefreshJournal: peerJournal,
+			fail:           true,
+			claimErr:       errors.New("postgres disconnected during insert"),
+		}
+		prevStore := GetTokenStore()
+		RegisterTokenStore(memoryJournalStore{RefreshJournal: journal})
+		t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-sdk-claim-peer",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":          "claude",
+				"access_token":  at,
+				"refresh_token": rt,
+				"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		}
+		var calls int
+		offline := offlineClaudeClient(t, &calls)
+		ctx := codexauth.WithRefreshJournal(context.Background(), journal)
+
+		_, errFirst := RefreshCredential(ctx, nil, auth, offline)
+		var outcome *codexauth.RefreshOutcomeUnknownError
+		if !errors.As(errFirst, &outcome) || outcome.Stage != "claim" {
+			t.Fatalf("first RefreshCredential error = %v, want RefreshOutcomeUnknownError{Stage: claim}", errFirst)
+		}
+		cliproxyauth.ApplyCredentialRefreshFailure(auth, errFirst, time.Now(), cliproxyauth.RefreshFailureOptions{})
+		if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+			t.Fatalf("claim failure must stay eligible for recovery: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+		}
+		if auth.LastError == nil || auth.LastError.Code != "refresh_outcome_unknown" || auth.LastError.HTTPStatus != http.StatusServiceUnavailable {
+			t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", auth.LastError)
+		}
+
+		journal.fail = false
+		res, errAdopt := RefreshCredential(ctx, nil, auth, offline)
+		if errAdopt != nil || !res.Acquired || res.Auth == nil {
+			t.Fatalf("RefreshCredential(adopt after claim recovery) = (%+v, %v), want acquired receipt", res, errAdopt)
+		}
+		if got := res.Auth.Metadata["access_token"]; got != "access-claim-1" {
+			t.Fatalf("adopted access_token = %v, want access-claim-1", got)
+		}
+		if calls != 0 {
+			t.Fatalf("receipt adoption sent %d upstream OAuth requests", calls)
+		}
+	})
+
+	t.Run("uncommitted claim exchanged once after storage recovers", func(t *testing.T) {
+		journal := &failToggleClaimJournal{
+			RefreshJournal: codexauth.NewMemoryRefreshJournal(),
+			fail:           true,
+			claimErr:       errors.New("postgres disconnected during insert"),
+		}
+		prevStore := GetTokenStore()
+		RegisterTokenStore(memoryJournalStore{RefreshJournal: journal})
+		t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-sdk-claim-retry",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":          "claude",
+				"access_token":  "access-claim-retry-0",
+				"refresh_token": "refresh-claim-retry-0",
+				"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		}
+		var tokenCalls int
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case claudeauth.RefreshTokenURL:
+				tokenCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-claim-fresh","refresh_token":"refresh-claim-fresh","expires_in":3600}`)),
+					Request:    req,
+				}, nil
+			case claudeauth.ProfileURL:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com"},"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Org"}}`)),
+					Request:    req,
+				}, nil
+			default:
+				return nil, errors.New("unexpected OAuth request URL " + req.URL.String())
+			}
+		})}
+		ctx := codexauth.WithRefreshJournal(context.Background(), journal)
+
+		_, errFirst := RefreshCredential(ctx, nil, auth, client)
+		var outcome *codexauth.RefreshOutcomeUnknownError
+		if !errors.As(errFirst, &outcome) || outcome.Stage != "claim" {
+			t.Fatalf("first RefreshCredential error = %v, want RefreshOutcomeUnknownError{Stage: claim}", errFirst)
+		}
+		cliproxyauth.ApplyCredentialRefreshFailure(auth, errFirst, time.Now(), cliproxyauth.RefreshFailureOptions{})
+		if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+			t.Fatalf("claim failure must stay eligible for recovery: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+		}
+		if tokenCalls != 0 {
+			t.Fatalf("failed claim sent %d token requests, want 0", tokenCalls)
+		}
+
+		journal.fail = false
+		res, errRetry := RefreshCredential(ctx, nil, auth, client)
+		if errRetry != nil || !res.Acquired || res.Auth == nil {
+			t.Fatalf("RefreshCredential(retry after claim recovery) = (%+v, %v), want acquired token", res, errRetry)
+		}
+		if got := res.Auth.Metadata["access_token"]; got != "access-claim-fresh" {
+			t.Fatalf("refreshed access_token = %v, want access-claim-fresh", got)
+		}
+		if tokenCalls != 1 {
+			t.Fatalf("tokenCalls = %d, want 1", tokenCalls)
+		}
+	})
 }

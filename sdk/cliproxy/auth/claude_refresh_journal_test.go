@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -247,5 +248,77 @@ func TestClaudeReceiptReadRefreshOutcomeStaysEligibleForRecovery(t *testing.T) {
 	recovered, _ := manager.GetByID(auth.ID)
 	if recovered == nil || recovered.Unavailable || recovered.Status != StatusActive || recovered.LastError != nil || recovered.RefreshError != nil {
 		t.Fatalf("recovered credential = %+v, want active with cleared errors", recovered)
+	}
+}
+
+func TestClaudeClaimFailureStaysEligibleForRecovery(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "claim",
+			err:  &codex.RefreshOutcomeUnknownError{Stage: "claim", Cause: errors.New("postgres disconnect")},
+		},
+		{
+			name: "claim-release",
+			err:  errors.Join(&codex.RefreshPreSendError{Stage: "connect", Cause: errors.New("dial refused")}, &codex.RefreshOutcomeUnknownError{Stage: "claim-release", Cause: errors.New("postgres disconnect")}),
+		},
+		{
+			name: "claim-storage-401",
+			err:  &codex.RefreshOutcomeUnknownError{Stage: "claim", Cause: oauthStatusError{code: http.StatusUnauthorized, msg: "storage unauthorized"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			manager := NewManager(nil, nil, nil)
+			executor := &unauthorizedRefreshExecutor{
+				id:         "claude",
+				refreshErr: tc.err,
+			}
+			manager.RegisterExecutor(executor)
+			auth := &Auth{ID: "claude-claim-" + tc.name, Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+				"access_token": "access-0", "refresh_token": "refresh-0", "expired": time.Now().Add(-time.Minute).Format(time.RFC3339),
+			}}
+			if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+				t.Fatal(errRegister)
+			}
+
+			now := time.Now()
+			manager.refreshAuth(ctx, auth.ID)
+			current, _ := manager.GetByID(auth.ID)
+			if current == nil || !current.Unavailable || current.Status != StatusError {
+				t.Fatalf("expired credential after %s = %+v, want unavailable StatusError", tc.name, current)
+			}
+			if current.LastError == nil || current.LastError.Code != "refresh_outcome_unknown" || current.LastError.HTTPStatus != http.StatusServiceUnavailable || !current.LastError.Retryable {
+				t.Fatalf("LastError = %#v, want retryable 503 refresh_outcome_unknown", current.LastError)
+			}
+			if hasUnauthorizedAuthFailure(current) || current.RequiresSignIn || current.RejectedRefreshToken != "" || current.AllRefreshGrantsRejected() {
+				t.Fatalf("%s outcome must stay eligible for journal rechecks: unauthorized=%v requiresSignIn=%v rejected=%q", tc.name, hasUnauthorizedAuthFailure(current), current.RequiresSignIn, current.RejectedRefreshToken)
+			}
+			if current.NextRefreshAfter.IsZero() || !current.NextRefreshAfter.After(now) {
+				t.Fatalf("NextRefreshAfter = %v, want future recheck after %v", current.NextRefreshAfter, now)
+			}
+
+			manager.refreshAuth(ctx, auth.ID)
+			if executor.RefreshCalls() != 2 {
+				t.Fatalf("RefreshCalls after %s = %d, want 2 so the journal is rechecked", tc.name, executor.RefreshCalls())
+			}
+
+			newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			executor.mu.Lock()
+			executor.refreshErr = nil
+			executor.refreshTokens = map[string]string{auth.ID: "access-1"}
+			executor.refreshMeta = map[string]any{"refresh_token": "refresh-1", "expired": newExpiry}
+			executor.mu.Unlock()
+
+			manager.refreshAuth(ctx, auth.ID)
+			recovered, _ := manager.GetByID(auth.ID)
+			if recovered == nil || recovered.Unavailable || recovered.Status != StatusActive || recovered.LastError != nil || recovered.RefreshError != nil {
+				t.Fatalf("recovered credential = %+v, want active with cleared errors", recovered)
+			}
+		})
 	}
 }

@@ -4921,7 +4921,7 @@ func isTransientTransportMessage(message string) bool {
 }
 
 func isUnauthorizedError(err error) bool {
-	if err == nil || codex.IsRefreshPreSendError(err) {
+	if err == nil || codex.IsRefreshPreSendError(err) || isPendingRefreshOutcomeError(err) {
 		return false
 	}
 	if statusCodeFromError(err) == http.StatusUnauthorized {
@@ -5233,10 +5233,10 @@ func sanitizeRenewalError(auth *Auth, err error) *Error {
 	raw := err.Error()
 	accountOnHold := isClaudeAccountOnHoldRefreshError(auth, err)
 	statusCode := statusCodeFromError(err)
-	if statusCode == 0 {
-		if isPendingRefreshOutcomeError(err) {
-			statusCode = http.StatusServiceUnavailable
-		} else if isUnauthorizedError(err) {
+	if isPendingRefreshOutcomeError(err) && (statusCode == 0 || statusCode == http.StatusUnauthorized) {
+		statusCode = http.StatusServiceUnavailable
+	} else if statusCode == 0 {
+		if isUnauthorizedError(err) {
 			statusCode = http.StatusUnauthorized
 		} else if accountOnHold || isInvalidGrantError(err) || isTerminalRefreshGrantMessage(raw) {
 			statusCode = http.StatusBadRequest
