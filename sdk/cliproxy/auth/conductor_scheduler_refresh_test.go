@@ -535,9 +535,10 @@ func TestManager_RefreshAuthFailure_PreservesPreexistingUnavailableState(t *test
 		StatusMessage: "quota_exceeded",
 		Unavailable:   true,
 		Metadata: map[string]any{
-			"email":        "quota@example.com",
-			"access_token": "valid-future-access-token",
-			"expired":      futureExpiry,
+			"email":         "quota@example.com",
+			"access_token":  "valid-future-access-token",
+			"refresh_token": "test-refresh-token",
+			"expired":       futureExpiry,
 		},
 	}
 	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {

@@ -101,6 +101,7 @@ func (e *captureExecutor) HttpRequest(_ context.Context, credential *auth.Auth, 
 		e.beforeReturn()
 	}
 	return &http.Response{
+		Request:    req,
 		StatusCode: statusCode,
 		Header: http.Header{
 			"Connection":          []string{"X-Connection-Secret"},
@@ -682,6 +683,31 @@ func TestHandlerClosesMediaWhenResponseWriteFails(t *testing.T) {
 	}
 }
 
+func TestLiveResponseUsesOnlyObservedTarget(t *testing.T) {
+	var previous coreusage.UpstreamObserver
+	previous.ObserveWebsocket("wss://previous.example/session")
+	ctx := previous.WithContext(t.Context())
+	for _, tc := range []struct {
+		name     string
+		response *http.Response
+		wsURL    string
+		want     coreusage.UpstreamTarget
+	}{
+		{name: "local failure before dial", wsURL: "wss://unused.example/realtime"},
+		{name: "no final request", response: &http.Response{}},
+		{
+			name:     "final HTTP hop",
+			response: &http.Response{Request: httptest.NewRequestWithContext(ctx, http.MethodGet, "https://redirect.example/final?key=private", nil)},
+			want:     coreusage.UpstreamTarget{UpstreamEndpoint: "GET /final", UpstreamOrigin: "https://redirect.example", UpstreamTransport: "http"},
+		},
+	} {
+		observed := liveResponseContext(ctx, tc.response, tc.wsURL)
+		if got := coreusage.UpstreamObserverFromContext(observed).Snapshot(); got != tc.want {
+			t.Errorf("%s destination = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestHandlerForwardsUnauthorizedHomeResponseWithoutRefresh(t *testing.T) {
 	const upstreamError = `{"error":{"message":"access token expired"}}`
 	gin.SetMode(gin.TestMode)
@@ -791,6 +817,9 @@ func TestHandlerReportsUnauthorizedBeforeEarlyReturn(t *testing.T) {
 				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, test.wantStatus, recorder.Body.String())
 			}
 			record := usageCapture.wait(t)
+			if record.UpstreamOrigin != "https://chatgpt.com" || record.UpstreamEndpoint != "POST /backend-api/codex/realtime/calls" || record.UpstreamTransport != "http" {
+				t.Errorf("rejected call destination = %+v", record.UpstreamTarget)
+			}
 			if record.Fail.StatusCode != http.StatusUnauthorized || record.Fail.Body != test.wantFailBody {
 				t.Fatalf("Home unauthorized failure = status %d body %q, want status 401 body %q", record.Fail.StatusCode, record.Fail.Body, test.wantFailBody)
 			}
@@ -1005,7 +1034,8 @@ func TestHandleSidebandForwardsUnauthorizedHomeHandshakeWithoutRefresh(t *testin
 			manager := auth.NewManager(nil, nil, nil)
 			manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
 			registry := executionregistry.New()
-			manager.PublishHomeDispatch(&homeDispatcher{}, registry, 1)
+			usageCapture := registerHomeUnauthorizedUsageCapture(t, t.Name(), t.Name())
+			manager.PublishHomeDispatch(&homeDispatcher{authID: t.Name()}, registry, 1)
 			executor := &captureExecutor{}
 			manager.RegisterExecutor(executor)
 			selection, errSelect := manager.SelectHomeAuthByKind(context.Background(), "codex", defaultLiveModel, auth.AuthKindOAuth, coreexecutor.Options{})
@@ -1017,7 +1047,7 @@ func TestHandleSidebandForwardsUnauthorizedHomeHandshakeWithoutRefresh(t *testin
 
 			handler := NewHandler(manager, nil)
 			handler.sidebandAPIBaseURL = "ws" + strings.TrimPrefix(upstreamServer.URL, "http") + "/v1"
-			handler.sessions.put("call-home-refresh", liveSession{authID: "home-codex-live", model: defaultLiveModel, homeSelection: selection})
+			handler.sessions.put("call-home-refresh", liveSession{authID: t.Name(), model: defaultLiveModel, homeSelection: selection})
 			router := gin.New()
 			router.GET("/v1/live/:call_id", handler.HandleSideband)
 			downstreamServer := httptest.NewServer(router)
@@ -1044,6 +1074,10 @@ func TestHandleSidebandForwardsUnauthorizedHomeHandshakeWithoutRefresh(t *testin
 			}
 			if got := (<-upstreamHeaders).Get("Authorization"); got != "Bearer home-live-token" {
 				t.Fatalf("upstream Authorization = %q, want original Home token", got)
+			}
+			record := usageCapture.wait(t)
+			if record.UpstreamOrigin != "ws"+strings.TrimPrefix(upstreamServer.URL, "http") || record.UpstreamEndpoint != "/v1/live/call-home-refresh" || record.UpstreamTransport != "websocket" {
+				t.Errorf("rejected handshake destination = %+v", record.UpstreamTarget)
 			}
 		})
 	}

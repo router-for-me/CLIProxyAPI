@@ -4,6 +4,7 @@
 package codex
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,9 +12,14 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/json"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
+
+// ErrAuthKindMismatch is returned when a non-creation Codex credential save
+// detects that the auth_kind or pre-transition credential baseline changed on disk.
+var ErrAuthKindMismatch = errors.New("codex auth_kind mismatch between runtime and disk")
 
 var codexFileLocks sync.Map
 
@@ -107,15 +113,77 @@ func WriteJSONFileAtomic(authFilePath string, data map[string]any) error {
 	return nil
 }
 
+var codexRefreshTimestampKeys = []string{
+	"last_refresh",
+	"lastRefresh",
+	"last_refreshed_at",
+	"lastRefreshedAt",
+}
+
 var codexOuterCredentialKeys = []string{
 	"id_token",
+	"idToken",
 	"access_token",
+	"accessToken",
 	"refresh_token",
+	"refreshToken",
 	"account_id",
+	"accountId",
 	"last_refresh",
+	"lastRefresh",
+	"last_refreshed_at",
+	"lastRefreshedAt",
 	"email",
 	"expired",
+	"expire",
+	"expires_at",
+	"expiresAt",
+	"expiry",
+	"expires",
+	"expires_in",
+	"expiresIn",
+	"timestamp",
+	"issued_at",
+	"issuedAt",
 	"plan_type",
+}
+
+// ReplaceOuterCredentialsFromDisk authoritatively replaces all outer Codex credential,
+// expiration, and refresh-timestamp fields in dst from disk without modifying SIWC fields.
+func ReplaceOuterCredentialsFromDisk(dst, disk map[string]any) {
+	if dst == nil || disk == nil {
+		return
+	}
+	if val, exists := disk["type"]; exists {
+		dst["type"] = val
+	}
+	for _, key := range codexOuterCredentialKeys {
+		if val, exists := disk[key]; exists {
+			dst[key] = val
+		} else {
+			delete(dst, key)
+		}
+	}
+}
+
+// IsCodexOuterCredentialKey reports whether key is an outer Codex credential,
+// expiration, or refresh-timestamp metadata field.
+func IsCodexOuterCredentialKey(key string) bool {
+	for _, k := range codexOuterCredentialKeys {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexRefreshTimestampKey(key string) bool {
+	for _, k := range codexRefreshTimestampKeys {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneStringAnyMap(src map[string]any) map[string]any {
@@ -178,15 +246,70 @@ func MergeWithDiskMap(diskMap, incomingMap map[string]any) map[string]any {
 	return merged
 }
 
-func hasDiskOAuthOuter(diskMap map[string]any) bool {
-	if len(diskMap) == 0 {
+// CodexDiskMergeOptions customizes how MergeCodexCredentialsFromDiskWithOptions
+// arbitrates between on-disk and incoming outer credentials.
+type CodexDiskMergeOptions struct {
+	// ProtectBareAccessToken treats a non-empty access_token on disk as authoritative
+	// even when disk has neither refresh_token nor a valid last_refresh timestamp.
+	ProtectBareAccessToken bool
+	// PreserveIncomingOuter keeps incoming outer credential fields intact instead of
+	// overwriting them from disk (used for explicit field edits against a matching
+	// disk baseline), while still protecting SIWC credentials on disk.
+	PreserveIncomingOuter bool
+	// ExplicitIncomingOuterKeys, when non-empty alongside PreserveIncomingOuter,
+	// preserves only the explicitly edited outer keys from incomingMetadata while
+	// continuing to adopt untouched outer fields (such as a newer last_refresh) from disk.
+	ExplicitIncomingOuterKeys map[string]struct{}
+}
+
+func firstNonEmptyStringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if s, ok := m[key].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// HasRefreshTokenOrValidLastRefresh reports whether diskMap carries an OAuth
+// refresh token or a valid last-refresh timestamp alongside an access token.
+func HasRefreshTokenOrValidLastRefresh(diskMap map[string]any) bool {
+	if len(diskMap) == 0 || IsAPIKeyOnlyMetadata(diskMap) {
 		return false
 	}
-	if rt, ok := diskMap["refresh_token"].(string); ok && strings.TrimSpace(rt) != "" {
+	if firstNonEmptyStringField(diskMap, "refresh_token", "refreshToken") != "" {
 		return true
 	}
-	if lr, ok := diskMap["last_refresh"].(string); ok && strings.TrimSpace(lr) != "" {
+	if firstNonEmptyStringField(diskMap, "access_token", "accessToken") != "" {
+		if _, ok := baseauth.LastRefreshTimestampFromMetadata(diskMap); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDiskOAuthOuter(diskMap, incomingMetadata map[string]any, protectBareAccessToken bool) bool {
+	if len(diskMap) == 0 || IsAPIKeyOnlyMetadata(diskMap) {
+		return false
+	}
+	if firstNonEmptyStringField(diskMap, "refresh_token", "refreshToken") != "" {
 		return true
+	}
+	if diskAT := firstNonEmptyStringField(diskMap, "access_token", "accessToken"); diskAT != "" {
+		if protectBareAccessToken {
+			return true
+		}
+		if _, ok := baseauth.LastRefreshTimestampFromMetadata(diskMap); ok {
+			return true
+		}
+		if firstNonEmptyStringField(incomingMetadata, "refresh_token", "refreshToken") != "" {
+			incomingAT := firstNonEmptyStringField(incomingMetadata, "access_token", "accessToken")
+			if incomingAT == "" || incomingAT != diskAT {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -194,27 +317,62 @@ func hasDiskOAuthOuter(diskMap map[string]any) bool {
 // MergeCodexCredentialsFromDisk protects disk credentials during configuration
 // saves while allowing intentional changes or deletions of non-credential settings.
 func MergeCodexCredentialsFromDisk(diskMap, incomingMetadata map[string]any) map[string]any {
+	return MergeCodexCredentialsFromDiskWithOptions(diskMap, incomingMetadata, CodexDiskMergeOptions{})
+}
+
+// MergeCodexCredentialsFromDiskWithOptions merges disk and incoming Codex credentials
+// using explicit caller options for bare access-token protection and explicit outer edits.
+func MergeCodexCredentialsFromDiskWithOptions(diskMap, incomingMetadata map[string]any, opts CodexDiskMergeOptions) map[string]any {
 	merged := cloneStringAnyMap(incomingMetadata)
 	if merged == nil {
 		merged = make(map[string]any)
 	}
-	if hasDiskOAuthOuter(diskMap) {
+	// Explicit API-key-only credentials must never inherit OAuth outer tokens,
+	// refresh timestamps, SIWC credentials, or use_siwc toggles from disk.
+	if IsAPIKeyOnlyMetadata(incomingMetadata) {
+		return merged
+	}
+	// API-key-only disk records do not hold authoritative OAuth/SIWC credentials.
+	if IsAPIKeyOnlyMetadata(diskMap) {
+		return merged
+	}
+	if !opts.PreserveIncomingOuter {
+		if hasDiskOAuthOuter(diskMap, incomingMetadata, opts.ProtectBareAccessToken) {
+			for _, key := range codexOuterCredentialKeys {
+				if value, exists := diskMap[key]; exists {
+					merged[key] = value
+				} else {
+					delete(merged, key)
+				}
+			}
+		} else {
+			for _, key := range codexOuterCredentialKeys {
+				if isCodexRefreshTimestampKey(key) {
+					continue
+				}
+				if value, exists := diskMap[key]; exists {
+					if inVal, hadIn := merged[key]; !hadIn || inVal == nil || (func() bool {
+						s, ok := inVal.(string)
+						return ok && strings.TrimSpace(s) == ""
+					}()) {
+						merged[key] = value
+					}
+				}
+			}
+		}
+	} else if len(opts.ExplicitIncomingOuterKeys) > 0 && hasDiskOAuthOuter(diskMap, incomingMetadata, opts.ProtectBareAccessToken) {
+		tokenIdentityChanged := !SameOuterCredentialVersion(diskMap, incomingMetadata)
 		for _, key := range codexOuterCredentialKeys {
+			if _, explicit := opts.ExplicitIncomingOuterKeys[key]; explicit {
+				continue
+			}
+			if tokenIdentityChanged && isCodexRefreshTimestampKey(key) {
+				continue
+			}
 			if value, exists := diskMap[key]; exists {
 				merged[key] = value
 			} else {
 				delete(merged, key)
-			}
-		}
-	} else {
-		for _, key := range codexOuterCredentialKeys {
-			if value, exists := diskMap[key]; exists {
-				if inVal, hadIn := merged[key]; !hadIn || inVal == nil || (func() bool {
-					s, ok := inVal.(string)
-					return ok && strings.TrimSpace(s) == ""
-				}()) {
-					merged[key] = value
-				}
 			}
 		}
 	}
@@ -299,11 +457,16 @@ func (ts *CodexTokenStorage) SaveTokenToFile(authFilePath string) error {
 			if ts.RefreshPatch != nil {
 				return WriteJSONFileAtomic(authFilePath, ts.RefreshPatch.Apply(diskMap))
 			}
+			if !ts.ReplaceCredentials && IsAPIKeyOnlyMetadata(diskMap) != IsAPIKeyOnlyMetadata(data) {
+				return ErrAuthKindMismatch
+			}
 			merged := MergeWithDiskMap(diskMap, data)
 			if ts.ReplaceCredentials {
 				for _, key := range codexOuterCredentialKeys {
 					if value, exists := data[key]; exists {
 						merged[key] = value
+					} else if isCodexRefreshTimestampKey(key) {
+						delete(merged, key)
 					}
 				}
 			}

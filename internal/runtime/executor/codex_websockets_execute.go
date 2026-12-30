@@ -93,7 +93,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	normalizeCodexOutputBudgetDoc(doc)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
-	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	if err != nil {
 		return resp, err
 	}
@@ -255,14 +255,12 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 			unlockSession()
 			return e.CodexExecutor.Execute(ctx, auth, req, opts)
 		}
-		if respHS != nil && respHS.StatusCode == http.StatusUpgradeRequired {
-			if cliproxyexecutor.UpstreamAttempted(dialCtx) {
-				cliproxyexecutor.MarkUpstreamAttempt(ctx)
-			}
-			return resp, statusErr{code: respHS.StatusCode, msg: string(bodyErr)}
-		}
 		if cliproxyexecutor.UpstreamAttempted(dialCtx) {
 			cliproxyexecutor.MarkUpstreamAttempt(ctx)
+			reporter.Upstream.ObserveWebsocket(wsURL)
+		}
+		if respHS != nil && respHS.StatusCode == http.StatusUpgradeRequired {
+			return resp, statusErr{code: respHS.StatusCode, msg: string(bodyErr)}
 		}
 		if respHS != nil && respHS.StatusCode > 0 {
 			return resp, newCodexStatusErrWithHeadersAndCooling(respHS.StatusCode, respHS.Header, bodyErr, e.modelLevelCooling())
@@ -308,6 +306,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	effortUpdate := sess.inheritEffort(reporter, body)
 	sessionReceipt := sess.sessionInstructions.Sent(conn, sessionInstructions)
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	reporter.Upstream.ObserveWebsocket(wsURL)
 	if errSend := writeCodexWebsocketRequest(ctx, sess, conn, closer, wsReqBody); errSend != nil {
 		errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
 		if sess != nil && !isEphemeralSession {

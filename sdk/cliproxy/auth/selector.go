@@ -18,7 +18,6 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
-	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -2232,7 +2231,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		computeCrossAccount func(selectedAuth *Auth, prevAuthID string, prevXA bool) bool,
 		baseXA bool,
 		logBound func(boundAuth *Auth),
-		reportOutcome func(result string, selectionID string),
+		advice SessionBindingAdvice,
 	) (*Auth, error) {
 		maxConcurrentBindAttempts := 4 + len(aliasIDs)
 		auth := proposed
@@ -2250,11 +2249,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
 				logBound(auth)
-				outcome := pluginapi.SessionBindingOutcomeUnbound
-				if bound {
-					outcome = pluginapi.SessionBindingOutcomeApplied
-				}
-				emitSessionBindingOutcome(reportOutcome, opts, outcome, canPropagateSelectionID)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Bound: bound, PropagateSelectionID: canPropagateSelectionID})
 				return auth, nil
 			}
 			releaseAffinityReservation(&reservation)
@@ -2277,19 +2272,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				bindAdoptedPreserveOtherLive(existingAuth.ID, existingXA, replaceableAuthIDs, agProviders, preferExactModel)
 				entry.Infof("session-affinity: adopted concurrent binding after advisor | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), existingAuth.ID, provider, model)
 				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, &reservation)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true, PropagateSelectionID: canPropagateSelectionID && errReserve == nil && picked != nil})
 				return picked, errReserve
 			}
 			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, s.now())
 				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true})
 				return nil, errBound
 			}
 			if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existing.authID, s.now()) {
 				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 				if errFailover != nil || failoverAuth == nil {
-					emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+					advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true})
 					return failoverAuth, errFailover
 				}
 				failoverXA := existingXA || failoverAuth.ID != existing.authID
@@ -2297,7 +2292,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
 				entry.Infof("session-affinity: concurrent binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, failoverAuth.ID, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true, PropagateSelectionID: canPropagateSelectionID})
 				return failoverAuth, nil
 			}
 			replaceableAuthIDs[existing.authID] = struct{}{}
@@ -2306,7 +2301,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			var errReserve error
 			auth, errReserve = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			if errReserve != nil || auth == nil {
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{})
 				return auth, errReserve
 			}
 		}
@@ -2315,7 +2310,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 		}
 		entry.Infof("session-affinity: concurrent binding contention exhausted retries, using selected auth without overwriting cache | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
-		emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, canPropagateSelectionID)
+		advice.Finish(opts.Metadata, SessionBindingOutcome{PropagateSelectionID: canPropagateSelectionID})
 		return auth, nil
 	}
 	matchedSessionID, matchedAliases, cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit := s.explicitAffinityBinding(primaryID, cacheKey, callerScope, agProviders, true, preferExactModel)
@@ -2359,20 +2354,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			return nil, err
 		}
 		preserveBinding := s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
-		var (
-			auth          *Auth
-			calledAdvisor bool
-			reportOutcome func(result string, selectionID string)
-		)
-		if preserveBinding {
-			// Transient failover keeps the existing binding; skip binding-preference advisors.
-			auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
-		} else {
-			// Cached auth not available and binding is being replaced.
-			auth, calledAdvisor, reportOutcome, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
-		}
-		if err != nil {
-			return nil, err
+		auth, advice, errBinding := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, preserveBinding)
+		if errBinding != nil {
+			return nil, errBinding
 		}
 		if auth == nil {
 			return nil, nil
@@ -2387,7 +2371,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
 			return auth, nil
 		}
-		if calledAdvisor {
+		if advice.Called {
 			return commitAdvisorBinding(
 				auth,
 				cachedAuthID,
@@ -2398,7 +2382,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				func(boundAuth *Auth) {
 					entry.Infof("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), boundAuth.ID, provider, model)
 				},
-				reportOutcome,
+				advice,
 			)
 		}
 		crossAccount := cachedCrossAccount || auth.ID != cachedAuthID
@@ -2740,14 +2724,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			}
 		}
 	}
-	auth, calledAdvisor, reportOutcome, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
+	auth, advice, err := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, &reservation, false)
 	if err != nil {
 		return nil, err
 	}
 	if auth == nil {
 		return nil, nil
 	}
-	if calledAdvisor || attemptedRestoreLookup {
+	if advice.Called || attemptedRestoreLookup {
 		return commitAdvisorBinding(
 			auth,
 			failedOverFromAuthID,
@@ -2766,7 +2750,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), boundAuth.ID, provider, model)
 				}
 			},
-			reportOutcome,
+			advice,
 		)
 	}
 	crossAccount := mergeReleasedCrossAccount(auth, inheritedCrossAccount || (failedOverFromAuthID != "" && auth.ID != failedOverFromAuthID))
@@ -2790,42 +2774,7 @@ func releaseAffinityReservation(reservation **weightedReservation) {
 	*reservation = nil
 }
 
-type advisorDetachedContext struct {
-	parent context.Context
-}
-
-func (c advisorDetachedContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
-func (c advisorDetachedContext) Done() <-chan struct{}       { return c.parent.Done() }
-func (c advisorDetachedContext) Err() error                  { return c.parent.Err() }
-func (c advisorDetachedContext) Value(any) any               { return nil }
-
-func detachAdvisorCallbackContext(parent context.Context) context.Context {
-	if parent == nil {
-		return context.Background()
-	}
-	return advisorDetachedContext{parent: parent}
-}
-
-func emitSessionBindingOutcome(report func(result string, selectionID string), opts cliproxyexecutor.Options, result string, hasSelectedAuth bool) {
-	if report == nil {
-		return
-	}
-	selectionID := ""
-	if hasSelectedAuth && opts.Metadata != nil {
-		selectionID = uuid.NewString()
-		opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
-	} else {
-		clearSchedulerSelectionID(opts.Metadata)
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			log.WithField("result", result).Errorf("session binding outcome reporter panic recovered: %v", recovered)
-		}
-	}()
-	report(result, selectionID)
-}
-
-func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
+func (s *SessionAffinitySelector) pickBindingCandidate(
 	ctx context.Context,
 	provider string,
 	model string,
@@ -2833,108 +2782,23 @@ func (s *SessionAffinitySelector) pickNewOrReplacedBinding(
 	available []*Auth,
 	fallbackAuths []*Auth,
 	reservation **weightedReservation,
-) (*Auth, bool, func(result string, selectionID string), error) {
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, false, nil, errCtx
-		}
-	}
-	advised, calledAdvisor, reportOutcome, errAdvise := s.adviseBindingCandidate(ctx, opts, available)
+	preserveBinding bool,
+) (*Auth, SessionBindingAdvice, error) {
+	advice, errAdvise := AdviseSessionBinding(ctx, sessionBindingAdvisorFromContext(ctx), SessionBindingRequest{
+		Candidates: available, Metadata: opts.Metadata, PreserveBinding: preserveBinding,
+	})
 	if errAdvise != nil {
-		return nil, calledAdvisor, nil, errAdvise
+		return nil, advice, errAdvise
 	}
-	if advised != nil {
-		picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, advised, reservation)
+	if advice.Auth != nil {
+		picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, advice.Auth, reservation)
 		if errPick != nil || picked == nil {
-			emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
-			return picked, calledAdvisor, nil, errPick
+			advice.Finish(opts.Metadata, SessionBindingOutcome{})
 		}
-		return picked, calledAdvisor, reportOutcome, nil
+		return picked, advice, errPick
 	}
 	picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
-	return picked, calledAdvisor, nil, errPick
-}
-
-func (s *SessionAffinitySelector) adviseBindingCandidate(
-	ctx context.Context,
-	opts cliproxyexecutor.Options,
-	available []*Auth,
-) (*Auth, bool, func(result string, selectionID string), error) {
-	advisor := sessionBindingAdvisorFromContext(ctx)
-	if advisor == nil || len(available) <= 1 || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
-		return nil, false, nil, nil
-	}
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, false, nil, errCtx
-		}
-	}
-	candidates := sessionBindingAdvisorCandidates(available)
-	if len(candidates) <= 1 {
-		return nil, false, nil, nil
-	}
-	req := pluginapi.SchedulerPickRequest{
-		Candidates: candidates,
-	}
-	advisorCtx := detachAdvisorCallbackContext(ctx)
-
-	var (
-		resp          pluginapi.SchedulerPickResponse
-		handled       bool
-		reportOutcome func(result string, selectionID string)
-		errAdvise     error
-	)
-	if outcomeAdvisor, okOutcome := advisor.(PluginSessionBindingOutcomeAdvisor); okOutcome {
-		resp, handled, reportOutcome, errAdvise = outcomeAdvisor.AdviseSessionBindingWithOutcome(advisorCtx, req)
-	} else {
-		resp, handled, errAdvise = advisor.AdviseSessionBinding(advisorCtx, req)
-	}
-	if ctx != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return nil, true, nil, errCtx
-		}
-	}
-	if errAdvise != nil || !handled || !resp.Handled || resp.Reject || strings.TrimSpace(resp.DelegateBuiltin) != "" {
-		return nil, true, nil, nil
-	}
-	authID := strings.TrimSpace(resp.AuthID)
-	if authID == "" {
-		return nil, true, nil, nil
-	}
-	advised := pickSchedulerAuthByID(available, authID)
-	if advised == nil {
-		return nil, true, nil, nil
-	}
-	return advised, true, reportOutcome, nil
-}
-
-func sessionBindingAdvisorCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
-	if len(auths) == 0 {
-		return nil
-	}
-	out := make([]pluginapi.SchedulerAuthCandidate, 0, len(auths))
-	for _, auth := range auths {
-		if auth == nil {
-			continue
-		}
-		id := strings.TrimSpace(auth.ID)
-		if id == "" {
-			continue
-		}
-		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-		if provider == "" {
-			provider = strings.ToLower(strings.TrimSpace(executorKeyFromAuth(auth)))
-		}
-		out = append(out, pluginapi.SchedulerAuthCandidate{
-			ID:       id,
-			Provider: provider,
-			Priority: authPriority(auth),
-		})
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return picked, advice, errPick
 }
 
 const (
@@ -3476,17 +3340,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 	fallbackAuths := highestPriorityAuths(available)
-	var (
-		auth          *Auth
-		calledAdvisor bool
-		reportOutcome func(result string, selectionID string)
-		errPick       error
-	)
-	if preservedAuthID != "" {
-		auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
-	} else {
-		auth, calledAdvisor, reportOutcome, errPick = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, reservation)
-	}
+	auth, advice, errPick := s.pickBindingCandidate(ctx, provider, model, opts, available, fallbackAuths, reservation, preservedAuthID != "")
 	if errPick != nil {
 		return nil, true, errPick
 	}
@@ -3526,7 +3380,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		bindAuthID          string
 		mirrorAG            bool
 	)
-	if calledAdvisor {
+	if advice.Called {
 		const maxConcurrentLCPAttempts = 4
 		replaceableAuthIDs := make(map[string]struct{}, 2)
 		if ok && match.AuthID != "" {
@@ -3615,19 +3469,19 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				}
 				entry.Infof("session-affinity: adopted concurrent LCP binding after advisor | session=%s prefix=%d auth=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.PrefixLength, existingAuth.ID, provider, model)
 				picked, errReserve := s.pickWithAffinityReservation(ctx, provider, model, opts, available, existingAuth, reservation)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true, PropagateSelectionID: canPropagateSelectionID && errReserve == nil && picked != nil})
 				return picked, true, errReserve
 			}
 			if !existingMatch.IsFork && s.rebindNeverForModel(model) {
 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existingMatch.AuthID, now)
 				entry.Infof("session-affinity: concurrent LCP binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.AuthID, errBound.Code, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true})
 				return nil, true, errBound
 			}
 			if !existingMatch.IsFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, existingMatch.AuthID, now) {
 				failoverAuth, errFailover := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 				if errFailover != nil || failoverAuth == nil {
-					emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+					advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true})
 					return failoverAuth, true, errFailover
 				}
 				failoverXA := existingMatch.CrossAccount || failoverAuth.ID != existingMatch.AuthID
@@ -3638,7 +3492,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 					opts.Metadata[lcpSkipOnResultTouchMetadataKey] = true
 				}
 				entry.Infof("session-affinity: concurrent LCP binding auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(existingMatch.SessionID), existingMatch.AuthID, failoverAuth.ID, provider, model)
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{Superseded: true, PropagateSelectionID: canPropagateSelectionID})
 				return failoverAuth, true, nil
 			}
 			replaceableAuthIDs[existingMatch.AuthID] = struct{}{}
@@ -3646,7 +3500,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			matchedCrossAccount = matchedCrossAccount || existingMatch.CrossAccount
 			auth, errPick = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, reservation)
 			if errPick != nil || auth == nil {
-				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeUnbound, false)
+				advice.Finish(opts.Metadata, SessionBindingOutcome{})
 				return auth, true, errPick
 			}
 			if attempt == maxConcurrentLCPAttempts-1 {
@@ -3775,13 +3629,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		delete(opts.Metadata, lcpAntigravityMirrorMetadataKey)
 		delete(opts.Metadata, lcpAntigravityMirrorGenerationMetadataKey)
 	}
-	if reportOutcome != nil {
-		outcome := pluginapi.SessionBindingOutcomeUnbound
-		if boundOK {
-			outcome = pluginapi.SessionBindingOutcomeApplied
-		}
-		emitSessionBindingOutcome(reportOutcome, opts, outcome, canPropagateSelectionID)
-	}
+	advice.Finish(opts.Metadata, SessionBindingOutcome{Bound: boundOK, PropagateSelectionID: canPropagateSelectionID})
 	return auth, true, nil
 }
 

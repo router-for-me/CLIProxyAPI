@@ -7,6 +7,35 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
+func TestAntigravityCredentialCheckTOSProjection(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	full := newTestAntigravityAuthForTOSSkip("tos", now)
+	full.Status = StatusError
+	full.LastError = &Error{HTTPStatus: 403, Code: "tos_violation", Message: "private diagnostic"}
+	full.Metadata["tos_appeal_url"] = "https://example.com/appeal"
+	index := &Auth{Provider: full.Provider, Status: full.Status, Metadata: full.SchedulingMetadata()}
+	if index.Metadata["tos_appeal_url"] != nil || index.Metadata["refresh_token"] != nil {
+		t.Fatal("scheduling projection exposed private credential data")
+	}
+	policy := RefreshPolicy{SkipAntigravityTOS: true}
+	caps := RefreshCapabilities{RuntimeEvaluator: true, RemoteRenewal: true, PluginRenewal: pluginRenewalForID(full.ID), RetryBlocked: true}
+	for _, view := range []*Auth{full, index.Clone()} {
+		view.NextRefreshAfter = now.Add(time.Minute)
+		for _, background := range []bool{false, true} {
+			if check := policy.CredentialCheck(view, now, time.Minute, background, caps); check != (CredentialRefreshCheck{}) {
+				t.Fatalf("background=%v TOS credential scheduled: %+v", background, check)
+			}
+			if check := (RefreshPolicy{}).CredentialCheck(view, now, time.Minute, background, caps); !check.Next.Equal(view.NextRefreshAfter) {
+				t.Fatalf("background=%v default policy lost recovery deadline: %+v", background, check)
+			}
+		}
+		view.Status = StatusActive
+		if check := policy.CredentialCheck(view, now, time.Minute, true, caps); !check.Next.Equal(view.NextRefreshAfter) {
+			t.Fatal("stale TOS marker blocked a re-enabled credential")
+		}
+	}
+}
+
 func TestAntigravityLazyRefreshSchedule(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	cfg := &config.Config{}

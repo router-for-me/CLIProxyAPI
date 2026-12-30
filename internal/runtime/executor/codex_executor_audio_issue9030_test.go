@@ -394,15 +394,27 @@ func TestShouldNormalizeCodexInputAudioToDataURL_Issue9030(t *testing.T) {
 			want:    true,
 		},
 		{
-			name:    "api key targeting custom openai responses endpoint",
+			name:    "api key targeting openai responses endpoint",
 			auth:    codexAPIKeyTestAuth("https://api.openai.com/v1"),
 			baseURL: "https://api.openai.com/v1",
-			want:    false,
+			want:    true,
 		},
 		{
 			name:    "siwc targeting openai responses endpoint",
 			auth:    codexSIWCTestAuth("https://api.openai.com/v1"),
 			baseURL: "https://api.openai.com/v1",
+			want:    true,
+		},
+		{
+			name:    "api key targeting custom gateway endpoint",
+			auth:    codexAPIKeyTestAuth("https://proxy.example.com/v1"),
+			baseURL: "https://proxy.example.com/v1",
+			want:    false,
+		},
+		{
+			name:    "siwc targeting custom gateway endpoint",
+			auth:    codexSIWCTestAuth("https://proxy.example.com/v1"),
+			baseURL: "https://proxy.example.com/v1",
 			want:    false,
 		},
 	}

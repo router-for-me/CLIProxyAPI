@@ -595,7 +595,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		preLoadBaselines[id] = restoreAuthBaseline{
 			credentialVersion: auth.CredentialVersion,
 			registrationEpoch: auth.RegistrationEpoch,
-			lastRefreshedAt:   auth.LastRefreshedAt,
+			lastRefreshedAt:   auth.EffectiveLastRefreshedAt(),
 		}
 	}
 	m.mu.RUnlock()
@@ -626,7 +626,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		}
 		return auth.CredentialVersion != base.credentialVersion ||
 			auth.RegistrationEpoch != base.registrationEpoch ||
-			!auth.LastRefreshedAt.Equal(base.lastRefreshedAt)
+			!auth.EffectiveLastRefreshedAt().Equal(base.lastRefreshedAt)
 	}
 	for _, record := range records {
 		if strings.TrimSpace(record.Model) == "" {
@@ -802,7 +802,8 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	seedInitialForceCooldownDeadlines(auth)
 	outerForceUntil := recordOuterForceUntil(record)
 	indepForceUntil := recordIndependentForceUntil(record)
-	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!auth.LastRefreshedAt.IsZero() && auth.LastRefreshedAt.After(updatedAt))
+	lastRefreshedAt := auth.EffectiveLastRefreshedAt()
+	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!lastRefreshedAt.IsZero() && lastRefreshedAt.After(updatedAt))
 	if model == "" {
 		recordNonAuthRetry := record.NonAuthCredentialRetryAfter
 		if !record.NonAuthCredentialRetryEvaluated && recordNonAuthRetry.IsZero() && record.CredentialRetryAfter.After(now) && !isRefreshClearableCredentialError(record.LastError) {
@@ -1900,14 +1901,19 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	models = dedupeStrings(models)
 	auth.Generation++
 	auth.UpdatedAt = now
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 	snapshot = auth.Clone()
 	if trackCooldownState {
 		cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+	} else if adoptedCooldown {
+		cooldownStateChanged = true
 	}
-	errPersist := m.persistLocked(ctx, auth)
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted {
+		m.queueRefreshReschedule(authID)
+	}
 
 	defer func() {
 		if cooldownStateChanged {
@@ -2412,6 +2418,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
 	appliedVerification := false
+	adoptedCredentials := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
@@ -2485,11 +2492,17 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
+		if adopted {
+			adoptedCredentials = true
+			recheckRefresh = true
+		}
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-			cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+			cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		} else if adoptedCooldown {
+			cooldownStateChanged = true
 		}
 	}
 	m.mu.Unlock()
@@ -2498,7 +2511,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
@@ -3647,7 +3660,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		// it with a generic error status.
 	} else if rejectsToken && authHasRefreshCredential(auth) {
 		if auth.NextRefreshAfter.IsZero() {
-			if !auth.LastRefreshedAt.IsZero() && now.Sub(auth.LastRefreshedAt) < refreshFailureBackoff {
+			if lastRefreshedAt := auth.EffectiveLastRefreshedAt(); !lastRefreshedAt.IsZero() && now.Sub(lastRefreshedAt) < refreshFailureBackoff {
 				auth.NextRefreshAfter = now.Add(refreshFailureBackoff)
 			} else {
 				auth.NextRefreshAfter = now
@@ -3803,6 +3816,7 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	}
 
 	var authSnapshot *Auth
+	var adopted, adoptedCooldown bool
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
 	m.mu.Lock()
@@ -3823,11 +3837,18 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 		}
 		auth.Generation++
 		auth.UpdatedAt = now
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 		authSnapshot = auth.Clone()
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted && authSnapshot != nil {
+		m.RefreshSchedulerEntry(authSnapshot.ID)
+		m.queueRefreshReschedule(authSnapshot.ID)
+	}
+	if adoptedCooldown {
+		m.persistCooldownStates(context.Background())
+	}
 
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, authSnapshot)
@@ -5614,7 +5635,7 @@ func isTOSViolationResultError(err *Error) bool {
 }
 
 func (m *Manager) antigravityRefreshPolicy(auth *Auth) RefreshPolicy {
-	if m == nil || auth == nil || !strings.EqualFold(auth.Provider, "antigravity") {
+	if m == nil || auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return RefreshPolicy{}
 	}
 	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)

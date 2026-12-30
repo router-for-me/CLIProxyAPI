@@ -8,6 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 )
 
 func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
@@ -98,7 +99,7 @@ func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
 }
 
 func TestNormalizeThinkingSupportDerivesSpecialLevelFlags(t *testing.T) {
-	support := NormalizeThinkingSupport(&registry.ThinkingSupport{Levels: []string{"low", "none", "auto"}})
+	support := metadata.NormalizeThinkingSupport(&registry.ThinkingSupport{Levels: []string{"low", "none", "auto"}})
 	if support == nil {
 		t.Fatal("NormalizeThinkingSupport() = nil")
 	}

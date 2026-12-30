@@ -351,6 +351,7 @@ type omitResponseAndStreamPolicyHost struct {
 	hasStreamInterceptors           bool
 	streamHeaderInitIncludesReqBody bool
 	streamPayloadIncludesReqBody    bool
+	streamPayloadIncludesHistory    bool
 }
 
 func (h *omitResponseAndStreamPolicyHost) HasResponseInterceptors() bool {
@@ -371,6 +372,10 @@ func (h *omitResponseAndStreamPolicyHost) StreamChunkHeaderInitIncludesRequestBo
 
 func (h *omitResponseAndStreamPolicyHost) StreamChunkPayloadIncludesRequestBody() bool {
 	return h.streamPayloadIncludesReqBody
+}
+
+func (h *omitResponseAndStreamPolicyHost) StreamChunkPayloadIncludesHistory() bool {
+	return h.streamPayloadIncludesHistory
 }
 
 type skipAwarePolicyHost struct {
@@ -412,6 +417,10 @@ func (h *policyOnlyNoSkipDispatchHost) StreamChunkPayloadIncludesRequestBodyExce
 	return skipPluginID != h.skipTarget
 }
 
+func (h *policyOnlyNoSkipDispatchHost) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
+	return skipPluginID != h.skipTarget
+}
+
 type exceptOnlyOmitPolicyHost struct {
 	recordingInterceptorHost
 }
@@ -433,6 +442,10 @@ func (h *exceptOnlyOmitPolicyHost) StreamChunkHeaderInitIncludesRequestBodyExcep
 }
 
 func (h *exceptOnlyOmitPolicyHost) StreamChunkPayloadIncludesRequestBodyExcept(string) bool {
+	return false
+}
+
+func (h *exceptOnlyOmitPolicyHost) StreamChunkPayloadIncludesHistoryExcept(string) bool {
 	return false
 }
 
@@ -460,6 +473,10 @@ func (h *skipAwarePolicyHost) StreamChunkPayloadIncludesRequestBodyExcept(skipPl
 	return skipPluginID != h.skipTarget
 }
 
+func (h *skipAwarePolicyHost) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
+	return skipPluginID != h.skipTarget
+}
+
 func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *testing.T) {
 	plain := &delegatedInterceptorHost{primary: &recordingInterceptorHost{}, pluginHost: pluginhost.New()}
 	if plain.IsolatesInterceptorRequestBodies() {
@@ -480,6 +497,9 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 	if !plain.StreamChunkPayloadIncludesRequestBody() || !plain.StreamChunkPayloadIncludesRequestBodyExcept("p") {
 		t.Fatal("StreamChunkPayloadIncludesRequestBody*() = false for custom host without policy, want true")
 	}
+	if !plain.StreamChunkPayloadIncludesHistory() || !plain.StreamChunkPayloadIncludesHistoryExcept("p") {
+		t.Fatal("StreamChunkPayloadIncludesHistory*() = false for custom host without policy, want true")
+	}
 
 	nilPrimary := &delegatedInterceptorHost{primary: nil, pluginHost: pluginhost.New()}
 	if nilPrimary.IsolatesInterceptorRequestBodies() ||
@@ -487,7 +507,8 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 		nilPrimary.ResponseInterceptorIncludesRequestBody() || nilPrimary.ResponseInterceptorIncludesRequestBodyExcept("p") ||
 		nilPrimary.HasStreamInterceptors() || nilPrimary.HasStreamInterceptorsExcept("p") ||
 		nilPrimary.StreamChunkHeaderInitIncludesRequestBody() || nilPrimary.StreamChunkHeaderInitIncludesRequestBodyExcept("p") ||
-		nilPrimary.StreamChunkPayloadIncludesRequestBody() || nilPrimary.StreamChunkPayloadIncludesRequestBodyExcept("p") {
+		nilPrimary.StreamChunkPayloadIncludesRequestBody() || nilPrimary.StreamChunkPayloadIncludesRequestBodyExcept("p") ||
+		nilPrimary.StreamChunkPayloadIncludesHistory() || nilPrimary.StreamChunkPayloadIncludesHistoryExcept("p") {
 		t.Fatal("nil primary delegated host returned true for response/stream policy methods, want false")
 	}
 
@@ -498,6 +519,7 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 			hasStreamInterceptors:           false,
 			streamHeaderInitIncludesReqBody: false,
 			streamPayloadIncludesReqBody:    false,
+			streamPayloadIncludesHistory:    false,
 		},
 		pluginHost: pluginhost.New(),
 	}
@@ -515,6 +537,9 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 	}
 	if disabled.StreamChunkPayloadIncludesRequestBody() || disabled.StreamChunkPayloadIncludesRequestBodyExcept("other") {
 		t.Fatal("StreamChunkPayloadIncludesRequestBody*() = true when primary base method returns false")
+	}
+	if disabled.StreamChunkPayloadIncludesHistory() || disabled.StreamChunkPayloadIncludesHistoryExcept("other") {
+		t.Fatal("StreamChunkPayloadIncludesHistory*() = true when primary base method returns false")
 	}
 
 	skipAware := &delegatedInterceptorHost{
@@ -542,6 +567,9 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 	if skipAware.StreamChunkPayloadIncludesRequestBodyExcept("caller-plugin") || !skipAware.StreamChunkPayloadIncludesRequestBodyExcept("other") {
 		t.Fatal("StreamChunkPayloadIncludesRequestBodyExcept did not forward skipPluginID")
 	}
+	if skipAware.StreamChunkPayloadIncludesHistoryExcept("caller-plugin") || !skipAware.StreamChunkPayloadIncludesHistoryExcept("other") {
+		t.Fatal("StreamChunkPayloadIncludesHistoryExcept did not forward skipPluginID")
+	}
 
 	// When primary exposes *Except policies without the matching *Except dispatch method,
 	// delegatedInterceptorHost must evaluate policies without excluding skipPluginID.
@@ -563,6 +591,9 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 	}
 	if !noSkipDispatch.StreamChunkPayloadIncludesRequestBodyExcept("caller-plugin") {
 		t.Fatal("StreamChunkPayloadIncludesRequestBodyExcept excluded caller-plugin without InterceptStreamChunkExcept")
+	}
+	if !noSkipDispatch.StreamChunkPayloadIncludesHistoryExcept("caller-plugin") {
+		t.Fatal("StreamChunkPayloadIncludesHistoryExcept excluded caller-plugin without InterceptStreamChunkExcept")
 	}
 
 	// When primary exposes only *Except policy/detector methods returning false for "",
@@ -586,5 +617,8 @@ func TestDelegatedInterceptorHostForwardsResponseAndStreamHeaderInitPolicies(t *
 	}
 	if exceptOnly.StreamChunkPayloadIncludesRequestBody() {
 		t.Fatal("StreamChunkPayloadIncludesRequestBody() = true for Except-only primary returning false")
+	}
+	if exceptOnly.StreamChunkPayloadIncludesHistory() {
+		t.Fatal("StreamChunkPayloadIncludesHistory() = true for Except-only primary returning false")
 	}
 }

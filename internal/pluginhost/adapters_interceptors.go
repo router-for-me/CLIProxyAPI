@@ -579,11 +579,19 @@ func streamChunkOmitsRequestBodies(schemaVersion uint32) bool {
 // interceptor still requires HistoryChunks on payload chunks
 // (schema_version < SchemaVersionStreamChunkOmitHistory).
 func (h *Host) StreamChunkPayloadIncludesHistory() bool {
+	return h.StreamChunkPayloadIncludesHistoryExcept("")
+}
+
+// StreamChunkPayloadIncludesHistoryExcept reports whether any active stream chunk
+// interceptor other than skipPluginID still requires HistoryChunks on payload chunks
+// (schema_version < SchemaVersionStreamChunkOmitHistory).
+func (h *Host) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
 	if h == nil {
 		return false
 	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) || record.plugin.Capabilities.StreamChunkInterceptor == nil {
+		if h.isPluginFused(record.id) || record.id == skipPluginID || record.plugin.Capabilities.StreamChunkInterceptor == nil {
 			continue
 		}
 		if !streamChunkOmitsHistory(record.plugin.SchemaVersion) {

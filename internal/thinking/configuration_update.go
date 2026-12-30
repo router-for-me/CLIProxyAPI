@@ -1,6 +1,7 @@
 package thinking
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
@@ -85,11 +86,11 @@ func thinkingConfigFromUpdateEffort(effort string) ThinkingConfig {
 // normalizeNativeResponsesEffortDoc validates each effort without collapsing the
 // baseline or update timeline. A valid model suffix replaces the baseline later.
 func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo *registry.ModelInfo, applier ProviderApplier, fromFormat, toFormat string, skipBaseline bool) (bool, error) {
-	_, modified, err := normalizeNativeResponsesEffortDocWithItems(doc, docValid, nil, modelInfo, applier, fromFormat, toFormat, skipBaseline)
+	_, modified, err := normalizeNativeResponsesEffortDocWithItems(context.Background(), doc, docValid, nil, modelInfo, applier, fromFormat, toFormat, skipBaseline)
 	return modified, err
 }
 
-func normalizeNativeResponsesEffortDocWithItems(doc *ojson.Doc, docValid bool, inputItems []ojson.Result, modelInfo *registry.ModelInfo, applier ProviderApplier, fromFormat, toFormat string, skipBaseline bool) ([]ojson.Result, bool, error) {
+func normalizeNativeResponsesEffortDocWithItems(ctx context.Context, doc *ojson.Doc, docValid bool, inputItems []ojson.Result, modelInfo *registry.ModelInfo, applier ProviderApplier, fromFormat, toFormat string, skipBaseline bool) ([]ojson.Result, bool, error) {
 	if doc == nil || !docValid || IsUserDefinedModel(modelInfo) || modelInfo.Thinking == nil || len(modelInfo.Thinking.Levels) == 0 {
 		return inputItems, false, nil
 	}
@@ -133,7 +134,7 @@ func normalizeNativeResponsesEffortDocWithItems(doc *ojson.Doc, docValid bool, i
 			continue
 		}
 		config := ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.ToLower(strings.TrimSpace(effort.String())))}
-		validated, errValidate := ValidateConfig(config, modelInfo, fromFormat, toFormat, false)
+		validated, errValidate := validateConfig(ctx, config, modelInfo, fromFormat, toFormat, false)
 		if errValidate != nil {
 			return inputItems, modified, errValidate
 		}

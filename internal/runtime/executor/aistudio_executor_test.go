@@ -222,13 +222,19 @@ func TestAIStudioExecutorWithoutRelaySessionDoesNotMarkUpstreamAttempt(t *testin
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := cliproxyexecutor.WithUpstreamAttemptTracker(context.Background())
+			ctx, capture := captureUpstreamUsage(t)
+			ctx = cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 			errRun := test.run(ctx)
 			if errRun == nil || !strings.Contains(errRun.Error(), "not connected") {
 				t.Fatalf("request error = %v, want provider not connected", errRun)
 			}
 			if cliproxyexecutor.UpstreamAttempted(ctx) {
 				t.Fatal("missing relay session was marked as an upstream attempt")
+			}
+			if test.name == "execute" || test.name == "stream" {
+				if record := capture.await(t); record.UpstreamTarget != (usage.UpstreamTarget{}) {
+					t.Errorf("missing session reported destination %+v", record.UpstreamTarget)
+				}
 			}
 		})
 	}
@@ -322,6 +328,9 @@ func TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait(t *testing.T) {
 	}
 
 	record := waitForAIStudioUsageRecord(t, plugin.records, "gemini-3.1-pro-preview")
+	if record.UpstreamEndpoint != "POST /v1beta/models/gemini-3.1-pro-preview:generateContent" || record.UpstreamTransport != "websocket_relay" {
+		t.Errorf("relay destination = %+v", record.UpstreamTarget)
+	}
 	if record.TTFT < delay {
 		t.Fatalf("ttft = %v, want >= %v", record.TTFT, delay)
 	}
@@ -809,6 +818,203 @@ func TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsCondu
 	}
 }
 
+func TestAIStudioExecutorClaudeMalformedFunctionCallMarksPairedTerminalError(t *testing.T) {
+	malformedBody := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":10,"thoughtsTokenCount":313,"totalTokenCount":443},"modelVersion":"gemini-4-argon"}`
+	authID := "aistudio-paired-terminal-error"
+	connected := make(chan struct{})
+	relay := wsrelay.NewManager(wsrelay.Options{
+		ProviderFactory: func(*http.Request) (string, error) { return authID, nil },
+		OnConnected:     func(string) { close(connected) },
+	})
+	server := httptest.NewServer(relay.Handler())
+	defer server.Close()
+	defer func() {
+		if errStop := relay.Stop(context.Background()); errStop != nil {
+			t.Error(errStop)
+		}
+	}()
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+relay.Path(), nil)
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Error(errClose)
+		}
+	}()
+	<-connected
+
+	clientDone := make(chan error, 1)
+	go func() {
+		var msg wsrelay.Message
+		if errReadJSON := conn.ReadJSON(&msg); errReadJSON != nil {
+			clientDone <- errReadJSON
+			return
+		}
+		for _, response := range []wsrelay.Message{
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamStart, Payload: map[string]any{"status": 200}},
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamChunk, Payload: map[string]any{"data": "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"planning"}]}}],"modelVersion":"gemini-4-argon"}` + "\n\n"}},
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamChunk, Payload: map[string]any{"data": "data: " + malformedBody + "\n\n"}},
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamEnd},
+		} {
+			if errWriteJSON := conn.WriteJSON(response); errWriteJSON != nil {
+				clientDone <- errWriteJSON
+				return
+			}
+		}
+		clientDone <- nil
+	}()
+
+	exec := NewAIStudioExecutor(&config.Config{}, "aistudio", relay)
+	auth := &cliproxyauth.Auth{ID: authID, Provider: "aistudio", Status: cliproxyauth.StatusActive}
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-4-argon",
+		Payload: []byte(`{"model":"gemini-4-argon","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatClaude,
+		ResponseFormat: sdktranslator.FormatClaude,
+		Stream:         true,
+	}
+
+	streamRes, errStream := exec.ExecuteStream(context.Background(), auth, req, opts)
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+
+	var sawPairedErrorPayload bool
+	var pairedErr error
+	for chunk := range streamRes.Chunks {
+		if strings.Contains(string(chunk.Payload), "event: error") {
+			if !chunk.PairedTerminalError {
+				t.Fatalf("translated Claude error chunk missing PairedTerminalError: %q", string(chunk.Payload))
+			}
+			sawPairedErrorPayload = true
+		} else if chunk.PairedTerminalError {
+			t.Fatalf("non-error payload chunk unexpectedly set PairedTerminalError: %q", string(chunk.Payload))
+		}
+		if chunk.Err != nil {
+			pairedErr = chunk.Err
+		}
+	}
+	if !sawPairedErrorPayload {
+		t.Fatal("expected translated Claude event: error chunk")
+	}
+	if pairedErr == nil {
+		t.Fatal("expected paired terminal StreamChunk.Err after translated Claude error chunk")
+	}
+	if errClient := <-clientDone; errClient != nil {
+		t.Fatal(errClient)
+	}
+}
+
+func TestAIStudioExecutorClaudeMalformedFunctionCallCancelStreamEndFlushesPendingUsage(t *testing.T) {
+	malformedWithGrounding := `{"candidates":[{"content":{"role":"model","parts":[]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example"}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"modelVersion":"gemini-4-argon"}`
+	trailingUsageNoBlankLine := `data: {"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":10,"thoughtsTokenCount":313,"totalTokenCount":443},"modelVersion":"gemini-4-argon"}`
+
+	authID := "aistudio-cancel-pending-usage"
+	connected := make(chan struct{})
+	canceled := make(chan struct{})
+	relay := wsrelay.NewManager(wsrelay.Options{
+		ProviderFactory: func(*http.Request) (string, error) { return authID, nil },
+		OnConnected:     func(string) { close(connected) },
+	})
+	server := httptest.NewServer(relay.Handler())
+	defer server.Close()
+	defer func() {
+		if errStop := relay.Stop(context.Background()); errStop != nil {
+			t.Error(errStop)
+		}
+	}()
+	conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+relay.Path(), nil)
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	defer func() {
+		if errClose := conn.Close(); errClose != nil {
+			t.Error(errClose)
+		}
+	}()
+	<-connected
+
+	clientDone := make(chan error, 1)
+	go func() {
+		var msg wsrelay.Message
+		if errReadJSON := conn.ReadJSON(&msg); errReadJSON != nil {
+			clientDone <- errReadJSON
+			return
+		}
+		for _, response := range []wsrelay.Message{
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamStart, Payload: map[string]any{"status": 200}},
+			// Pack the trailing usage line (without a terminating SSE blank line) in the
+			// same chunk so RelaySSEBuffer deterministically retains it while the first
+			// frame emits event: error and triggers downstream cancellation.
+			{ID: msg.ID, Type: wsrelay.MessageTypeStreamChunk, Payload: map[string]any{"data": "data: " + malformedWithGrounding + "\n\n" + trailingUsageNoBlankLine}},
+		} {
+			if errWriteJSON := conn.WriteJSON(response); errWriteJSON != nil {
+				clientDone <- errWriteJSON
+				return
+			}
+		}
+		<-canceled
+		if errWriteJSON := conn.WriteJSON(wsrelay.Message{ID: msg.ID, Type: wsrelay.MessageTypeStreamEnd}); errWriteJSON != nil {
+			clientDone <- errWriteJSON
+			return
+		}
+		clientDone <- nil
+	}()
+
+	capture := &malformedFunctionCallUsageCapture{authID: authID, records: make(chan usage.Record, 1)}
+	usage.RegisterNamedPlugin(t.Name(), capture)
+	t.Cleanup(func() {
+		usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+	})
+
+	exec := NewAIStudioExecutor(&config.Config{}, "aistudio", relay)
+	auth := &cliproxyauth.Auth{ID: authID, Provider: "aistudio", Status: cliproxyauth.StatusActive}
+	resultHook := &malformedFunctionCallResultHook{authID: auth.ID, results: make(chan cliproxyauth.Result, 1)}
+	manager := cliproxyauth.NewManager(nil, nil, resultHook)
+	manager.RegisterExecutor(exec)
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "gemini-4-argon"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-4-argon",
+		Payload: []byte(`{"model":"gemini-4-argon","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatClaude,
+		ResponseFormat: sdktranslator.FormatClaude,
+		Stream:         true,
+	}
+
+	streamRes, errStream := manager.ExecuteStream(ctx, []string{"aistudio"}, req, opts)
+	if errStream != nil {
+		t.Fatalf("manager.ExecuteStream() error = %v", errStream)
+	}
+	var cancelOnce sync.Once
+	for chunk := range streamRes.Chunks {
+		if strings.Contains(string(chunk.Payload), "event: error") {
+			cancelOnce.Do(func() {
+				cancel()
+				close(canceled)
+			})
+		}
+	}
+	assertMalformedFunctionCallFailedUsage(t, capture.records)
+	assertMalformedFunctionCallConductorResultUncooled(t, manager, auth.ID, "gemini-4-argon", resultHook.results)
+	if errClient := <-clientDone; errClient != nil {
+		t.Fatal(errClient)
+	}
+}
+
 func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, startStatus int, stream bool) (error, usage.Record) {
 	t.Helper()
 
@@ -998,7 +1204,15 @@ func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, sta
 		cancelWG.Wait()
 		t.Fatal("timed out waiting for relay client goroutine")
 	}
-	return errExecute, waitForAIStudioUsageRecord(t, plugin.records, model)
+	record := waitForAIStudioUsageRecord(t, plugin.records, model)
+	action := "generateContent"
+	if stream {
+		action = "streamGenerateContent"
+	}
+	if record.UpstreamOrigin != "https://generativelanguage.googleapis.com" || record.UpstreamEndpoint != "POST /v1beta/models/"+model+":"+action || record.UpstreamTransport != "websocket_relay" {
+		t.Errorf("relay destination = %+v", record.UpstreamTarget)
+	}
+	return errExecute, record
 }
 
 func TestAIStudioExecutorExecuteKeepsReceivedUsageWhenRelayFails(t *testing.T) {

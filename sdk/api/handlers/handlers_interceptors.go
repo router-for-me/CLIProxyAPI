@@ -222,15 +222,28 @@ type streamChunkHistoryPolicy interface {
 	StreamChunkPayloadIncludesHistory() bool
 }
 
+type streamChunkSkipHistoryPolicy interface {
+	StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool
+}
+
 // streamChunkPayloadIncludesHistory returns true when at least one active
-// stream interceptor needs per-chunk history chunks. Evaluated per call so
-// mid-stream plugin reloads stay correct. Unknown hosts default to true.
-func streamChunkPayloadIncludesHistory(host PluginInterceptorHost) bool {
+// stream interceptor (excluding skipPluginID when the host supports stream-phase
+// skipping) needs per-chunk history chunks. Evaluated per call so mid-stream
+// plugin reloads stay correct. Unknown hosts default to true.
+func streamChunkPayloadIncludesHistory(host PluginInterceptorHost, skipPluginID string) bool {
 	if host == nil {
 		return false
 	}
+	if effectiveSkip := effectiveStreamSkipPluginID(host, skipPluginID); effectiveSkip != "" {
+		if policy, ok := host.(streamChunkSkipHistoryPolicy); ok {
+			return policy.StreamChunkPayloadIncludesHistoryExcept(effectiveSkip)
+		}
+	}
 	if policy, ok := host.(streamChunkHistoryPolicy); ok {
 		return policy.StreamChunkPayloadIncludesHistory()
+	}
+	if policy, ok := host.(streamChunkSkipHistoryPolicy); ok {
+		return policy.StreamChunkPayloadIncludesHistoryExcept("")
 	}
 	return true
 }
@@ -1114,7 +1127,7 @@ func modelListInterceptorMetadata(c *gin.Context) map[string]any {
 		}
 		meta[key] = value
 	}
-	if callerScope := requestCallerScope(c); callerScope != "" {
+	if callerScope := RequestCallerScope(c); callerScope != "" {
 		setMeta(coreexecutor.CallerScopeMetadataKey, callerScope)
 	}
 	if provider, ok := c.Get("accessProvider"); ok {

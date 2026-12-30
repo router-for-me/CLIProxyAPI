@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -89,4 +90,71 @@ func TestIssue7967GeneratesSlashDelimitedFallbackRequestID(t *testing.T) {
 	if !strings.HasPrefix(requestID, "plan/") || strings.Contains(requestID, "agent-") {
 		t.Fatalf("requestId = %q, want slash-delimited plan/<uuid> fallback", requestID)
 	}
+}
+
+func TestIssue9391PreservesLiteralHTMLInAntigravitySystemInstructionWirePayload(t *testing.T) {
+	t.Run("buildRequestForModelDoc", func(t *testing.T) {
+		payload := []byte(`{
+			"requestType":"agent",
+			"request":{
+				"systemInstruction":{"role":"user","parts":[{"text":"<identity>\nYou are Antigravity & friends.\n</identity>"}]},
+				"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\nhi & bye\n</USER_REQUEST>"}]}]
+			}
+		}`)
+		executor := &AntigravityExecutor{}
+		auth := &cliproxyauth.Auth{Metadata: map[string]any{"project_id": "project-9391"}}
+		selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}
+		doc := ojson.NewDoc(payload)
+
+		_, finalPayload, errBuild := executor.buildRequestForModelDoc(context.Background(), auth, "token", selection, doc, false, "", "https://daily-cloudcode-pa.googleapis.com")
+		if errBuild != nil {
+			t.Fatalf("buildRequestForModelDoc error: %v", errBuild)
+		}
+		if !ojson.ValidBytes(finalPayload) {
+			t.Fatalf("finalPayload is invalid JSON: %s", finalPayload)
+		}
+		wantText := "<identity>\nYou are Antigravity & friends.\n</identity>"
+		if got := ojson.GetBytesNoCopy(finalPayload, "request.systemInstruction.parts.0.text").String(); got != wantText {
+			t.Fatalf("systemInstruction text = %q, want %q", got, wantText)
+		}
+		wire := string(finalPayload)
+		for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+			if strings.Contains(wire, esc) {
+				t.Fatalf("wire payload unexpectedly contains HTML escape %s: %s", esc, wire)
+			}
+		}
+		for _, lit := range []string{"<identity>", "You are Antigravity & friends.", "</identity>", "<USER_REQUEST>"} {
+			if !strings.Contains(wire, lit) {
+				t.Fatalf("wire payload missing literal %q: %s", lit, wire)
+			}
+		}
+	})
+
+	t.Run("CountTokens", func(t *testing.T) {
+		body := captureAntigravityCountTokensBody(t, &config.Config{}, t.Name(), cliproxyexecutor.Request{
+			Model: "gemini-3-flash",
+			Payload: []byte(`{
+				"systemInstruction":{"role":"system","parts":[{"text":"<identity>\nFirst & main\n</identity>"},{"text":"<rules>\n1 < 2 && 3 > 2\n</rules>"}]},
+				"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}]}]
+			}`),
+		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
+		if !ojson.ValidBytes(body) {
+			t.Fatalf("CountTokens body is invalid JSON: %s", body)
+		}
+		wantText := "<identity>\nFirst & main\n</identity>\n\n<rules>\n1 < 2 && 3 > 2\n</rules>"
+		if got := ojson.GetBytesNoCopy(body, "request.systemInstruction.parts.0.text").String(); got != wantText {
+			t.Fatalf("CountTokens systemInstruction text = %q, want %q", got, wantText)
+		}
+		wire := string(body)
+		for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+			if strings.Contains(wire, esc) {
+				t.Fatalf("CountTokens wire body unexpectedly contains HTML escape %s: %s", esc, wire)
+			}
+		}
+		for _, lit := range []string{"<identity>", "</identity>", "<rules>", "1 < 2 && 3 > 2", "<USER_REQUEST>"} {
+			if !strings.Contains(wire, lit) {
+				t.Fatalf("CountTokens wire body missing literal %q: %s", lit, wire)
+			}
+		}
+	})
 }

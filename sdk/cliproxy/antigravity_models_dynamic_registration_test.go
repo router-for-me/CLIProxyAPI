@@ -28,6 +28,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -138,7 +139,7 @@ func TestAntigravityDynamicOrchestratorDescriptionsRequireBusinessAndExactListin
 		t.Fatal("invalid fixture")
 	}
 	for _, business := range []bool{false, true} {
-		models := addAntigravityCatalogModelInfos(nil, convertSDKCapabilityHints(hints), []string{"excluded"}, business)
+		models, _ := publication.BuildAntigravityCatalog(nil, hints, publication.AntigravityOptions{Excluded: []string{"excluded"}, Business: business})
 		byID := make(map[string]*ModelInfo)
 		for _, m := range models {
 			byID[m.ID] = m

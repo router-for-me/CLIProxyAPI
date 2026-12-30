@@ -145,10 +145,11 @@ func codexTargetsChatGPTBackend(ctx context.Context, auth *cliproxyauth.Auth, ba
 }
 
 // shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
-// upstream is the ChatGPT Codex backend, which expects input_audio content
+// upstream is the ChatGPT Codex backend or OpenAI's official Responses API
+// (api.openai.com and its regional hosts), which expect input_audio content
 // parts to use a sibling audio_url data URL instead of a nested input_audio object.
 func shouldNormalizeCodexInputAudioToDataURL(ctx context.Context, auth *cliproxyauth.Auth, baseURL string, headers http.Header) bool {
-	return codexTargetsChatGPTBackend(ctx, auth, baseURL, headers)
+	return codexTargetsChatGPTBackend(ctx, auth, baseURL, headers) || helps.IsOpenAIAPIBaseURL(baseURL)
 }
 
 // normalizeCodexOutputBudgetDoc raises small positive integer output budgets to the

@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -13,18 +14,30 @@ import (
 // payload. currentSourcePayload is the payload that was translated, while
 // originalSourcePayload retains intent removed by an earlier interceptor.
 func ApplyThinkingWithSourcePayload(body, currentSourcePayload, originalSourcePayload []byte, model, fromFormat, toFormat, providerKey string) ([]byte, error) {
+	return ApplyThinkingWithSourcePayloadContext(context.Background(), body, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat, providerKey)
+}
+
+// ApplyThinkingWithSourcePayloadContext preserves summary visibility from the
+// original client payload while tagging thinking logs with ctx.
+func ApplyThinkingWithSourcePayloadContext(ctx context.Context, body, currentSourcePayload, originalSourcePayload []byte, model, fromFormat, toFormat, providerKey string) ([]byte, error) {
 	summary := translatedRequestSummaryConfig(body, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat)
-	return thinking.ApplyThinkingWithSummary(body, model, fromFormat, toFormat, providerKey, summary)
+	return thinking.ApplyThinkingWithSummaryContext(ctx, body, model, fromFormat, toFormat, providerKey, summary)
 }
 
 // ApplyThinkingWithSourcePayloadDoc preserves summary visibility from the original
 // client payload while applying thinking configuration onto doc in place.
 func ApplyThinkingWithSourcePayloadDoc(doc *ojson.Doc, currentSourcePayload, originalSourcePayload []byte, model, fromFormat, toFormat, providerKey string) error {
+	return ApplyThinkingWithSourcePayloadDocContext(context.Background(), doc, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat, providerKey)
+}
+
+// ApplyThinkingWithSourcePayloadDocContext preserves summary visibility from the
+// original client payload while tagging thinking logs with ctx.
+func ApplyThinkingWithSourcePayloadDocContext(ctx context.Context, doc *ojson.Doc, currentSourcePayload, originalSourcePayload []byte, model, fromFormat, toFormat, providerKey string) error {
 	if doc == nil {
 		return nil
 	}
 	summary := translatedRequestSummaryConfigDoc(sdktranslator.Default(), doc, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat)
-	return thinking.ApplyThinkingWithSummaryDoc(doc, model, fromFormat, toFormat, providerKey, summary)
+	return thinking.ApplyThinkingWithSummaryDocContext(ctx, doc, model, fromFormat, toFormat, providerKey, summary)
 }
 
 // translatedRequestSummaryConfig gives the translated target payload precedence

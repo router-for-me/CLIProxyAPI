@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -236,11 +237,15 @@ func TestClaudeCloakedSingleTurnPrefixStabilityWithPinnedSession(t *testing.T) {
 }
 
 // TestClaudeCloakedMultiTurnPrefixStability verifies that across turns in a multi-turn conversation:
-//  1. The top-level system prefix fields (including cc_version buildHash, cc_prompt_id, and system.1 identity)
-//     and messages[0]/messages[1] remain invariant between Turn 1, Turn 2, and Turn 3.
-//  2. Neither turn injects dynamic cc_prev_req into the cloaked system header.
-//  3. Repeated requests of the exact same multi-turn history produce 100% byte-identical upstream bodies.
+//  1. The prompt-cache prefix fields (cc_version buildHash, system.1 identity, messages[0], and messages[1])
+//     remain invariant between Turn 1, Turn 2, and Turn 3.
+//  2. Multi-turn cloaked requests chain cc_prev_req, diagnostics.previous_message_id, fresh per-turn
+//     cc_prompt_id, 1-based cc_prompt_index/cc_turn_index, and cc_exact_input=true (#9386).
+//  3. Repeated requests of the exact same multi-turn history replay prior continuity tags without
+//     advancing counters and produce 100% byte-identical upstream bodies.
 func TestClaudeCloakedMultiTurnPrefixStability(t *testing.T) {
+	helps.ResetClaudeDiagnosticsForTest()
+	t.Cleanup(helps.ResetClaudeDiagnosticsForTest)
 	var capturedBodies [][]byte
 	call := 0
 	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -347,19 +352,23 @@ func TestClaudeCloakedMultiTurnPrefixStability(t *testing.T) {
 		t.Fatalf("messages.1 differs across turns:\nTurn 1: %s\nTurn 2: %s", msg1Sys, msg2Sys)
 	}
 
-	// 5. Verify cc_prompt_id matches across turns
+	// 5. Verify Turn 1/2 continuity progression (fresh cc_prompt_id, cc_prev_req, diagnostics, 1/1 -> 2/2)
 	prompt1 := extractTag(sys1, "cc_prompt_id=")
 	prompt2 := extractTag(sys2, "cc_prompt_id=")
-	if prompt1 == "" || prompt1 != prompt2 {
-		t.Fatalf("cc_prompt_id differs across turns: turn1=%q turn2=%q", prompt1, prompt2)
+	if prompt1 == "" || prompt2 == "" || prompt1 == prompt2 {
+		t.Fatalf("expected distinct non-empty cc_prompt_id across turns: turn1=%q turn2=%q", prompt1, prompt2)
+	}
+	if strings.Contains(sys1, "cc_prev_req=") {
+		t.Fatalf("turn 1 must omit cc_prev_req: %s", sys1)
+	}
+	if !strings.Contains(sys2, "cc_prev_req=req_upstream_1;") {
+		t.Fatalf("turn 2 missing chained cc_prev_req=req_upstream_1;: %s", sys2)
+	}
+	if got := ojson.GetBytes(body2, "diagnostics.previous_message_id").String(); got != "msg_1" {
+		t.Fatalf("turn 2 diagnostics.previous_message_id = %q, want msg_1", got)
 	}
 
-	// 6. Verify cc_prev_req is absent on both turns for standard cloaked clients
-	if strings.Contains(sys1, "cc_prev_req=") || strings.Contains(sys2, "cc_prev_req=") {
-		t.Fatalf("cc_prev_req unexpectedly present in cloaked turn: turn1=%s turn2=%s", sys1, sys2)
-	}
-
-	// 7. Verify repeated turn 2 produces 100% byte-identical request body
+	// 6. Verify repeated turn 2 replays prior continuity tags (2/2, same prompt_id) and is 100% byte-identical
 	if _, err := exec.Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(turn2Payload)}, options); err != nil {
 		t.Fatalf("turn 2 repeat failed: %v", err)
 	}
@@ -370,7 +379,7 @@ func TestClaudeCloakedMultiTurnPrefixStability(t *testing.T) {
 		t.Fatalf("repeated multi-turn request body differs:\nTurn 2:        %s\nTurn 2 repeat: %s", string(capturedBodies[1]), string(capturedBodies[2]))
 	}
 
-	// 8. Verify Turn 3 maintains identical prompt cache prefix and repeated Turn 3 is identical
+	// 7. Verify Turn 3 maintains identical prompt cache prefix while chaining continuity, and repeated Turn 3 is byte-identical
 	turn3Payload := fmt.Sprintf(`{
 		"model": "claude-opus-5",
 		"system": [{"type": "text", "text": %q, "cache_control": {"type": "ephemeral"}}],
@@ -399,18 +408,32 @@ func TestClaudeCloakedMultiTurnPrefixStability(t *testing.T) {
 
 	body3 := capturedBodies[3]
 	body3Repeat := capturedBodies[4]
-
 	sys3 := ojson.GetBytes(body3, "system.0.text").String()
 	ver3 := extractTag(sys3, "cc_version=")
 	if ver3 != ver1 {
 		t.Fatalf("turn 3 cc_version differs: turn1=%q turn3=%q", ver1, ver3)
 	}
-	prompt3 := extractTag(sys3, "cc_prompt_id=")
-	if prompt3 != prompt1 {
-		t.Fatalf("turn 3 cc_prompt_id differs: turn1=%q turn3=%q", prompt1, prompt3)
+	if got := ojson.GetBytes(body3, "system.1").Raw; got != agent1 {
+		t.Fatalf("turn 3 system.1 differs from turn 1")
 	}
-	if strings.Contains(sys3, "cc_prev_req=") {
-		t.Fatalf("turn 3 cc_prev_req unexpectedly present: %s", sys3)
+	if got := ojson.GetBytes(body3, "messages.0").Raw; got != msg1User {
+		t.Fatalf("turn 3 messages.0 differs from turn 1")
+	}
+	if got := ojson.GetBytes(body3, "messages.1").Raw; got != msg1Sys {
+		t.Fatalf("turn 3 messages.1 differs from turn 1")
+	}
+	prompt3 := extractTag(sys3, "cc_prompt_id=")
+	if prompt3 == "" || prompt3 == prompt2 || prompt3 == prompt1 {
+		t.Fatalf("turn 3 cc_prompt_id must advance to a fresh UUID: turn1=%q turn2=%q turn3=%q", prompt1, prompt2, prompt3)
+	}
+	if !strings.Contains(sys3, "cc_prev_req=req_upstream_3;") {
+		t.Fatalf("turn 3 missing chained cc_prev_req=req_upstream_3;: %s", sys3)
+	}
+	if got := ojson.GetBytes(body3, "diagnostics.previous_message_id").String(); got != "msg_3" {
+		t.Fatalf("turn 3 diagnostics.previous_message_id = %q, want msg_3", got)
+	}
+	if !strings.Contains(sys3, "cc_prompt_index=3; cc_turn_index=3; cc_exact_input=true;") {
+		t.Fatalf("turn 3 counters/exact_input unexpected: %s", sys3)
 	}
 	if !bytes.Equal(body3, body3Repeat) {
 		t.Fatalf("repeated turn 3 body differs:\nTurn 3:        %s\nTurn 3 repeat: %s", string(body3), string(body3Repeat))
