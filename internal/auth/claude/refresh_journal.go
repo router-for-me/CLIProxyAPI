@@ -186,14 +186,19 @@ func (o *ClaudeAuth) exchangeRefreshToken(ctx context.Context, refreshToken stri
 	}()
 
 	body, errRead := readClaudeOAuthResponseBody(resp)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// A rate-limited exchange did not consume the grant; Claude Code itself sends the same token again after Retry-After.
+		setClaudeRefreshBlockedUntil(refreshToken, time.Now().Add(parseClaudeRetryAfter(resp)))
+		message := string(body)
+		if errRead != nil {
+			message = errRead.Error()
+		}
+		return nil, &codex.RefreshPreSendError{Stage: "response-429", Cause: &refreshHTTPError{status: resp.StatusCode, message: message}}
+	}
 	if errRead != nil {
 		return nil, &codex.RefreshOutcomeUnknownError{Stage: "response-read", Cause: errRead}
 	}
 	switch {
-	case resp.StatusCode == http.StatusTooManyRequests:
-		// A rate-limited exchange did not consume the grant; Claude Code itself sends the same token again after Retry-After.
-		setClaudeRefreshBlockedUntil(refreshToken, time.Now().Add(parseClaudeRetryAfter(resp)))
-		return nil, &codex.RefreshPreSendError{Stage: "response-429", Cause: &refreshHTTPError{status: resp.StatusCode, message: string(body)}}
 	case resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest:
 		return nil, &codex.RefreshOutcomeUnknownError{Stage: "redirect"}
 	case resp.StatusCode >= http.StatusInternalServerError:

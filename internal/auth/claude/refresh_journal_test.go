@@ -507,3 +507,99 @@ func TestClaudeRefreshExpiredReceiptRespectsNextGrantCooldown(t *testing.T) {
 		t.Fatalf("blocked refresh-1 claimed the grant: receipt=%s", nextReceipt.Raw)
 	}
 }
+
+type failingReadCloser struct {
+	err error
+}
+
+func (r failingReadCloser) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func (r failingReadCloser) Close() error {
+	return nil
+}
+
+func TestClaudeRefresh429WithUnreadableBodyReleasesClaimAndBlocks(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(*http.Request) *http.Response
+	}{
+		{
+			name: "truncated body",
+			build: func(req *http.Request) *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Body:       failingReadCloser{err: io.ErrUnexpectedEOF},
+					Header:     http.Header{"Retry-After": []string{"60"}},
+					Request:    req,
+				}
+			},
+		},
+		{
+			name: "invalid gzip body",
+			build: func(req *http.Request) *http.Response {
+				resp := claudeTestResponse(req, http.StatusTooManyRequests, "not-valid-gzip")
+				resp.Header.Set("Content-Encoding", "gzip")
+				resp.Header.Set("Retry-After", "60")
+				return resp
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetClaudeRefreshState()
+			t.Cleanup(resetClaudeRefreshState)
+			ctx := context.Background()
+			journal := codex.NewMemoryRefreshJournal()
+			rotate := false
+			endpoint := &fakeClaudeTokenEndpoint{respond: func(_ int, req *http.Request) (*http.Response, error) {
+				if rotate {
+					return claudeTestResponse(req, http.StatusOK, `{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}`), nil
+				}
+				return tc.build(req), nil
+			}}
+			auth := newJournalClaudeAuth(endpoint, journal)
+
+			_, errFirst := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 3)
+			if !codex.IsRefreshPreSendError(errFirst) || !strings.Contains(errFirst.Error(), "status 429") {
+				t.Fatalf("first error=%v, want pre-send error naming status 429", errFirst)
+			}
+			if receipt := readClaudeReceipt(t, journal, "refresh-0", "access-0"); receipt.Exists() {
+				t.Fatalf("429 with %s kept the claim: receipt=%s", tc.name, receipt.Raw)
+			}
+			if grants := endpoint.sentGrants(); len(grants) != 1 || grants[0] != "refresh-0" {
+				t.Fatalf("first sent grants=%v, want [refresh-0]", grants)
+			}
+			if blocked := claudeRefreshBlockedUntil("refresh-0"); blocked.IsZero() {
+				t.Fatalf("429 with %s did not record cooldown", tc.name)
+			}
+
+			_, errSecond := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 3)
+			var httpErr *refreshHTTPError
+			if !errors.As(errSecond, &httpErr) || httpErr.status != http.StatusTooManyRequests {
+				t.Fatalf("second error=%v, want 429 refreshHTTPError", errSecond)
+			}
+			if grants := endpoint.sentGrants(); len(grants) != 1 {
+				t.Fatalf("second call ignored cooldown: sent grants=%v", grants)
+			}
+			if receipt := readClaudeReceipt(t, journal, "refresh-0", "access-0"); receipt.Exists() {
+				t.Fatalf("blocked refresh claimed the grant: receipt=%s", receipt.Raw)
+			}
+
+			clearClaudeRefreshBlockedUntil("refresh-0")
+			rotate = true
+			rotated, errRecover := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 3)
+			if errRecover != nil {
+				t.Fatalf("recovery after cooldown cleared failed: %v", errRecover)
+			}
+			if rotated == nil || rotated.AccessToken != "access-1" || rotated.RefreshToken != "refresh-1" {
+				t.Fatalf("rotated=%+v, want access-1/refresh-1", rotated)
+			}
+			if grants := endpoint.sentGrants(); len(grants) != 2 || grants[1] != "refresh-0" {
+				t.Fatalf("sent grants after recovery=%v, want second attempt with refresh-0", grants)
+			}
+		})
+	}
+}
