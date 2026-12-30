@@ -1966,7 +1966,8 @@ func FetchAICodeLicenses(ctx context.Context, req AICodeProbeRequest) (*AICodeLi
 	if !ok {
 		return nil, AntigravityProbeStatusTransientError, fmt.Errorf("aicode fetchLicenses: invalid JSON response")
 	}
-	if IsBusinessAICodeBaseURL(req.BaseURL) && antigravity.NormalizeQuotaProjectID(req.QuotaProject) != "" {
+	// EndpointURL outranks BaseURL, so classify the host that answered.
+	if IsBusinessAICodeBaseURL(req.endpointURL(AntigravityAICodeFetchLicensesPath)) && antigravity.NormalizeQuotaProjectID(req.QuotaProject) != "" {
 		// An account can hold licences for several projects. Only a licence for
 		// the credential's own project is its entitlement, as at login.
 		if !parsed.SelectProject(req.QuotaProject) {

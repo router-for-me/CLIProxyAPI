@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -147,5 +148,44 @@ func TestSDKBrowserLoginCompletesEnterpriseLogin(t *testing.T) {
 		if _, present := consumer.SessionData[key]; present {
 			t.Errorf("a login without options must not record %s", key)
 		}
+	}
+}
+
+// A complete endpoint override decides which host answers, so it also decides
+// whether the Business licence rule applies to the response.
+func TestSDKFetchAICodeLicensesClassifiesTheOverriddenEndpoint(t *testing.T) {
+	const consumer, business = sdkauth.AntigravityAICodeBaseURL, "https://businessaicode.googleapis.com"
+	const free = `{"licenses":[{"userTier":"free-tier"}]}`
+	const otherFirst = `{"licenses":[{"userTier":"tier-a","projectId":"project-a"},{"userTier":"tier-b","projectId":"project-b"}]}`
+	const otherOnly = `{"licenses":[{"userTier":"tier-a","projectId":"project-a"}]}`
+	for _, tc := range []struct {
+		name, base, target, body, wantTier string
+	}{
+		{"consumer override keeps a free tier", business, consumer, free, "free-tier"},
+		{"consumer override keeps the first licence", business, consumer, otherFirst, "tier-a"},
+		{"business override selects the credential project", consumer, business, otherFirst, "tier-b"},
+		{"business override refuses another project", consumer, business, otherOnly, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: enterpriseSDKTransport(func(req *http.Request) (*http.Response, error) {
+				if got := req.URL.String(); got != tc.target+"/custom" {
+					t.Errorf("request URL = %q, want the override", got)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}
+			parsed, status, errFetch := sdkauth.FetchAICodeLicenses(t.Context(), sdkauth.AICodeProbeRequest{
+				BaseURL: tc.base, EndpointURL: tc.target + "/custom",
+				AccessToken: "fixture", QuotaProject: "project-b", HTTPClient: client,
+			})
+			if tc.wantTier == "" {
+				if parsed != nil || !errors.Is(errFetch, sdkauth.ErrAICodeNoLicenseForProject) {
+					t.Fatalf("FetchAICodeLicenses = (%+v, %v), want ErrAICodeNoLicenseForProject", parsed, errFetch)
+				}
+				return
+			}
+			if errFetch != nil || status != sdkauth.AntigravityProbeStatusSuccess || parsed.PrimaryUserTier() != tc.wantTier {
+				t.Fatalf("FetchAICodeLicenses = (%+v, %v, %v), want tier %q", parsed, status, errFetch, tc.wantTier)
+			}
+		})
 	}
 }
