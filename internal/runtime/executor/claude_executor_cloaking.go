@@ -1043,25 +1043,7 @@ func claudeBillingFingerprintMessageText(payload []byte) string {
 	if idx < 0 {
 		return ""
 	}
-	content := ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx))
-	if content.Type == ojson.String {
-		return content.String()
-	}
-	if content.IsArray() {
-		messageText := ""
-		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
-				}
-			}
-			return true
-		})
-		return messageText
-	}
-	return ""
+	return claudeBillingFingerprintMessageTextFromContent(ojson.GetBytesNoCopy(payload, fmt.Sprintf("messages.%d.content", idx)))
 }
 
 func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
@@ -1072,25 +1054,37 @@ func claudeBillingFingerprintMessageTextDoc(doc *ojson.Doc) string {
 	if idx < 0 {
 		return ""
 	}
-	content := doc.Get(fmt.Sprintf("messages.%d.content", idx))
+	return claudeBillingFingerprintMessageTextFromContent(doc.Get(fmt.Sprintf("messages.%d.content", idx)))
+}
+
+func claudeBillingFingerprintMessageTextFromContent(content ojson.Result) string {
 	if content.Type == ojson.String {
 		return content.String()
 	}
-	if content.IsArray() {
-		messageText := ""
-		content.ForEach(func(_, part ojson.Result) bool {
-			if part.Get("type").String() == "text" {
-				text := part.Get("text").String()
-				if !isClaudeCodeCurrentDateReminder(text) && !isClaudeCodeContextReminder(text) {
-					messageText = text
-					return false
+	if !content.IsArray() {
+		return ""
+	}
+	messageText := ""
+	content.ForEach(func(_, part ojson.Result) bool {
+		if part.Get("type").String() == "text" {
+			text := part.Get("text").String()
+			if isClaudeCodeCurrentDateReminder(text) {
+				remaining, stripped := stripLeadingClaudeCodeCurrentDateReminders(text)
+				if stripped {
+					if strings.TrimSpace(remaining) == "" {
+						return true
+					}
+					text = remaining
 				}
 			}
-			return true
-		})
-		return messageText
-	}
-	return ""
+			if !isClaudeCodeContextReminder(text) {
+				messageText = text
+				return false
+			}
+		}
+		return true
+	})
+	return messageText
 }
 
 func claudeCCHFallbackBillingHeader(ctx context.Context, cfg *config.Config, payload []byte, entrypoint string) string {
@@ -3451,20 +3445,42 @@ func injectClaudeCodeCurrentDateInternalDoc(doc *ojson.Doc, date string, isExpli
 	rawBlocks := make([]string, 0, len(blocks)+1)
 	actualTextCached := false
 	for _, block := range blocks {
+		blockRaw := block.Raw
+		var blockDoc *ojson.Doc
 		if block.Get("type").String() == "text" {
 			text := block.Get("text").String()
 			if isClaudeCodeCurrentDateReminder(text) {
-				continue
+				remaining, stripped := stripLeadingClaudeCodeCurrentDateReminders(text)
+				if stripped {
+					if strings.TrimSpace(remaining) == "" {
+						continue
+					}
+					candidateDoc := ojson.NewDocString(blockRaw)
+					if errSet := candidateDoc.SetRawBytes("text", []byte(marshalJSONStringWithoutHTMLEscape(remaining))); errSet == nil {
+						blockDoc = candidateDoc
+						text = remaining
+					}
+				}
 			}
 			if !actualTextCached && !isClaudeCodeContextReminder(text) && strings.TrimSpace(text) != "" {
 				if !isExplicit {
-					rawBlocks = append(rawBlocks, withEphemeralCacheControl(block.Raw))
+					if blockDoc != nil {
+						if !isValidClaudeCacheControl(blockDoc.Get("cache_control")) {
+							_ = blockDoc.SetRawBytes("cache_control", []byte(`{"type":"ephemeral"}`))
+						}
+						rawBlocks = append(rawBlocks, blockDoc.String())
+					} else {
+						rawBlocks = append(rawBlocks, withEphemeralCacheControl(blockRaw))
+					}
 					actualTextCached = true
 					continue
 				}
 			}
 		}
-		rawBlocks = append(rawBlocks, block.Raw)
+		if blockDoc != nil {
+			blockRaw = blockDoc.String()
+		}
+		rawBlocks = append(rawBlocks, blockRaw)
 	}
 
 	// Anthropic requires the user message following an assistant tool_use turn
