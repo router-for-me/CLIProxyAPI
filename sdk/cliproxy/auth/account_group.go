@@ -354,6 +354,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	if state == nil {
 		if recoverySeq > 0 || !releaseFenceAt.IsZero() {
 			promoted := preserveAuthOnlyRetryBeforeModelState(sibling, now)
+			promotedQuota := promoteLegacyAuthQuotaBeforeModelState(sibling, now)
 			state = ensureModelState(sibling, modelKey)
 			state.Status = StatusActive
 			state.quotaResetSeq = recoverySeq
@@ -361,7 +362,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 				state.QuotaResetFenceAt = releaseFenceAt
 				return true
 			}
-			return promoted
+			return promoted || promotedQuota
 		}
 		return false
 	}
@@ -1081,6 +1082,28 @@ func preserveAuthOnlyRetryBeforeModelState(sibling *Auth, now time.Time) bool {
 	return true
 }
 
+// promoteLegacyAuthQuotaBeforeModelState normalizes a live legacy auth-only "quota" cooldown recorded with no ModelStates into the credential_quota layer before creating the credential's first ModelState, so the existing credential-wide block is not downgraded to an ignored model aggregate once ModelStates becomes non-empty.
+func promoteLegacyAuthQuotaBeforeModelState(sibling *Auth, now time.Time) bool {
+	if sibling == nil || len(sibling.ModelStates) > 0 {
+		return false
+	}
+	if !sibling.Quota.Exceeded || sibling.Quota.Reason != "quota" || !sibling.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	sibling.Quota.Reason = "credential_quota"
+	if sibling.quotaForceCooldownUntil.After(now) && sibling.quotaForceCooldownUntil.After(sibling.credQuotaForceUntil) {
+		sibling.credQuotaForceUntil = sibling.quotaForceCooldownUntil
+	}
+	sibling.Unavailable = true
+	if sibling.Status == "" || sibling.Status == StatusActive {
+		sibling.Status = StatusError
+	}
+	if sibling.NextRetryAfter.Before(sibling.Quota.NextRecoverAt) {
+		sibling.NextRetryAfter = sibling.Quota.NextRecoverAt
+	}
+	return true
+}
+
 // applySiblingModelQuota cools modelKey on sibling until cooldown.NextRecoverAt and reports whether anything changed. The caller holds the manager lock.
 func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState, lastErr *Error, statusMessage string, seq uint64, observedAt, now time.Time) bool {
 	if seq > 0 && sibling.quotaResetSeq > 0 && seq <= sibling.quotaResetSeq {
@@ -1107,6 +1130,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		}
 	}
 	preserveAuthOnlyRetryBeforeModelState(sibling, now)
+	promoteLegacyAuthQuotaBeforeModelState(sibling, now)
 	state := ensureModelState(sibling, modelKey)
 	if state.Status == StatusDisabled {
 		return false

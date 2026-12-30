@@ -2949,7 +2949,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		!auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) &&
 		auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 	retainCredentialQuota := !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
-		auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) &&
+		((auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) || (AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now))) &&
 		auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
 	isDisabled := auth.Disabled || auth.Status == StatusDisabled
@@ -2973,7 +2973,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				auth.QuotaResetAt = laterTime(auth.QuotaResetAt, resetFence)
 			}
 		}
-		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
+		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !((auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) || (AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now))) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
 			auth.InferenceVerified = true
 			auth.LastInferenceVerifiedAt = now
 			effect.appliedVerification = true
@@ -2990,6 +2990,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else if wasTerminalUnauthorized {
 			if modelKey != "" {
 				modelWasActive := modelStateHasActiveImpairment(auth, existingModelState(auth, modelKey), now)
+				if AccountGroupKey(auth) != "" {
+					promoteLegacyAuthQuotaBeforeModelState(auth, now)
+				}
 				state := ensureModelState(auth, modelKey)
 				modelState = state
 				if !modelWasActive {
@@ -3010,7 +3013,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					modelState.availabilityRecoveredSeq = recoverySeq
 				}
 			}
-		} else if auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		} else if (auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) || (modelKey != "" && AccountGroupKey(auth) != "" && hasActiveAuthQuotaCooldown(auth, now)) {
 			// Retain active credential-scoped cooldown
 		} else if retainModelCooldown || retainAuthCooldown || retainCredentialRetry {
 			// Retain a cooldown recorded after this execution was dispatched.
@@ -3097,6 +3100,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				disableCooling := policy.DisableCooling
 				if result.Error != nil && result.Error.Code == ErrorCodeForceCooldown {
 					disableCooling = false
+				}
+				if AccountGroupKey(auth) != "" {
+					promoteLegacyAuthQuotaBeforeModelState(auth, now)
 				}
 				state := ensureModelState(auth, modelKey)
 				modelState = state

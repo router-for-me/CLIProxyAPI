@@ -5236,3 +5236,99 @@ func TestAccountGroupModelQuotaSurvivesLaterCloudflareChallenge(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupPromotesLegacyAuthQuotaBeforeModelState(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	retry5m := 5 * time.Minute
+	retry2h := 2 * time.Hour
+	modelA := "claude-account-group-legacy-promote-a"
+	modelB := "claude-account-group-legacy-promote-b"
+	policy := CredentialResultPolicy{}
+
+	newLegacyPair := func(prefix string) (*Auth, *Auth) {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth(prefix+"-a", accountUUID, base)
+		b := claudeLoginAuth(prefix+"-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+		b.Status = StatusError
+		b.Unavailable = true
+		b.NextRetryAfter = t1.Add(retry2h)
+		b.Quota = QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: t1.Add(retry2h)}
+		b.QuotaObservedAt = t1
+		return a, b
+	}
+
+	t.Run("copied sibling model quota promotes legacy auth quota", func(t *testing.T) {
+		a, b := newLegacyPair("legacy-copy")
+		_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           modelA,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry5m,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, policy)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("changed peers = %v, want [b]", changed)
+		}
+		if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !b.Quota.NextRecoverAt.Equal(t1.Add(retry2h)) {
+			t.Fatalf("b quota not promoted to credential_quota until %v: %+v", t1.Add(retry2h), b.Quota)
+		}
+		if !hasActiveAuthQuotaCooldown(b, t1) {
+			t.Fatalf("expected hasActiveAuthQuotaCooldown(b, t1) to remain true after materializing model state")
+		}
+		stB := existingModelState(b, modelA)
+		if stB == nil || !stB.credentialQuotaPropagated || stB.Quota.Reason != "credential_quota" {
+			t.Fatalf("expected wrapped credential_quota model state on b, got %+v", stB)
+		}
+		if stB.credentialQuotaShadow == nil || stB.credentialQuotaShadow.Quota.Reason != "quota" || !stB.credentialQuotaShadow.Quota.NextRecoverAt.Equal(t1.Add(retry5m)) {
+			t.Fatalf("expected 5m model quota in credentialQuotaShadow, got %+v", stB.credentialQuotaShadow)
+		}
+		if blocked, _, next := isAuthBlockedForModel(b, modelB, t1); !blocked || !next.Equal(t1.Add(retry2h)) {
+			t.Fatalf("modelB at t1 blocked=%v next=%v, want blocked until %v", blocked, next, t1.Add(retry2h))
+		}
+		at10m := t1.Add(10 * time.Minute)
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(b, model, at10m); !blocked || !next.Equal(t1.Add(retry2h)) {
+				t.Fatalf("%s at +10m blocked=%v next=%v, want blocked until %v", model, blocked, next, t1.Add(retry2h))
+			}
+		}
+
+		ApplyAccountGroupQuotaRelease(a, []*Auth{b}, "", true, 0, t2, t1.Add(time.Second), t2, policy)
+		if b.Quota.Reason == "credential_quota" {
+			t.Fatalf("b kept credential_quota after account verify: %+v", b.Quota)
+		}
+		if blocked, _, _ := isAuthBlockedForModel(b, modelB, t2); blocked {
+			t.Fatalf("modelB stayed blocked after account verify")
+		}
+		if blocked, _, next := isAuthBlockedForModel(b, modelA, t2); !blocked || !next.Equal(t1.Add(retry5m)) {
+			t.Fatalf("modelA after account verify blocked=%v next=%v, want blocked until %v", blocked, next, t1.Add(retry5m))
+		}
+	})
+
+	t.Run("model release fence promotes legacy auth quota", func(t *testing.T) {
+		a, b := newLegacyPair("legacy-release")
+		ApplyAccountGroupQuotaRelease(a, []*Auth{b}, modelA, false, 0, t2, t1.Add(time.Second), t2, policy)
+		if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !b.Quota.NextRecoverAt.Equal(t1.Add(retry2h)) {
+			t.Fatalf("b quota not promoted to credential_quota until %v: %+v", t1.Add(retry2h), b.Quota)
+		}
+		if !hasActiveAuthQuotaCooldown(b, t2) {
+			t.Fatalf("expected hasActiveAuthQuotaCooldown(b, t2) to remain true after release fence")
+		}
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(b, model, t2); !blocked || !next.Equal(t1.Add(retry2h)) {
+				t.Fatalf("%s at t2 blocked=%v next=%v, want blocked until %v", model, blocked, next, t1.Add(retry2h))
+			}
+		}
+		stB := existingModelState(b, modelA)
+		if stB == nil || !stB.QuotaResetFenceAt.Equal(t1.Add(time.Second)) {
+			t.Fatalf("expected QuotaResetFenceAt=%v on b/%s, got %+v", t1.Add(time.Second), modelA, stB)
+		}
+	})
+}

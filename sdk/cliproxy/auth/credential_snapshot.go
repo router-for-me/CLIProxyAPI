@@ -274,6 +274,9 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			own.LastObservedAt = laterTime(dst.LastObservedAt, outer.LastObservedAt)
 		}
 		if dst == nil {
+			if AccountGroupKey(shared) != "" {
+				promoteLegacyAuthQuotaBeforeModelState(shared, now)
+			}
 			dst = ensureModelState(shared, key)
 		}
 		// Concurrent model failures can overlap. Keep the stronger independent

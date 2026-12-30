@@ -153,6 +153,9 @@ func ApplyCredentialFeedback(a *Auth, r Result, now time.Time, p CredentialResul
 	layers := CredentialCooldowns(a, now, p.DisableCooling)
 	if !r.Success && shouldSkipCredentialCooldown(r.Error) {
 		if r.Model != "" {
+			if AccountGroupKey(a) != "" {
+				promoteLegacyAuthQuotaBeforeModelState(a, now)
+			}
 			state = ensureModelState(a, r.Model)
 			if !state.Unavailable {
 				state.LastError, state.StatusMessage, state.UpdatedAt = cloneError(r.Error), r.Error.Message, now
