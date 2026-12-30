@@ -281,6 +281,9 @@ func (t *authModelReleaseTracker) isReleasedAfter(authID string, minEpoch uint64
 type sessionHistoryEntry struct {
 	key          string
 	authID       string
+	provider     string
+	callerScope  string
+	sessionIDs   []string
 	crossAccount bool
 	expiresAt    time.Time
 }
@@ -289,6 +292,7 @@ type sessionHistoryTracker struct {
 	maxEntries int
 	order      *list.List
 	entries    map[string]*list.Element
+	bySession  map[string]map[string]struct{}
 }
 
 func newSessionHistoryTracker(maxEntries int) *sessionHistoryTracker {
@@ -302,26 +306,117 @@ func newSessionHistoryTracker(maxEntries int) *sessionHistoryTracker {
 	}
 }
 
+func dedupeSessionIDs(sessionIDs []string) []string {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	var out []string
+	var seen map[string]struct{}
+	for _, raw := range sessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if len(out) == 0 {
+			out = []string{sid}
+			continue
+		}
+		if len(out) == 1 && out[0] == sid {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(sessionIDs))
+			seen[out[0]] = struct{}{}
+		}
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		out = append(out, sid)
+	}
+	return out
+}
+
+func (t *sessionHistoryTracker) indexSessionIDs(key string, sessionIDs []string) {
+	if t == nil || key == "" || len(sessionIDs) == 0 {
+		return
+	}
+	if t.bySession == nil {
+		t.bySession = make(map[string]map[string]struct{})
+	}
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		keys := t.bySession[sid]
+		if keys == nil {
+			keys = make(map[string]struct{})
+			t.bySession[sid] = keys
+		}
+		keys[key] = struct{}{}
+	}
+}
+
+func (t *sessionHistoryTracker) unindexSessionIDs(key string, sessionIDs []string) {
+	if t == nil || key == "" || len(sessionIDs) == 0 || len(t.bySession) == 0 {
+		return
+	}
+	for _, sid := range sessionIDs {
+		keys := t.bySession[sid]
+		if keys == nil {
+			continue
+		}
+		delete(keys, key)
+		if len(keys) == 0 {
+			delete(t.bySession, sid)
+		}
+	}
+}
+
 func (t *sessionHistoryTracker) record(key, authID string, crossAccount bool) {
 	t.recordWithExpiry(key, authID, crossAccount, time.Time{})
 }
 
 func (t *sessionHistoryTracker) recordWithExpiry(key, authID string, crossAccount bool, expiresAt time.Time) {
+	t.recordFailedOwner(key, authID, "", "", crossAccount, expiresAt, nil)
+}
+
+func (t *sessionHistoryTracker) recordFailedOwner(key, authID, provider, callerScope string, crossAccount bool, expiresAt time.Time, sessionIDs []string) {
 	if t == nil || key == "" || authID == "" {
 		return
 	}
+	indexed := dedupeSessionIDs(sessionIDs)
 	if elem, ok := t.entries[key]; ok {
 		if prev, okPrev := elem.Value.(sessionHistoryEntry); okPrev {
 			if prev.crossAccount || (prev.authID != "" && prev.authID != authID) {
 				crossAccount = true
 			}
+			t.unindexSessionIDs(key, prev.sessionIDs)
 		}
-		elem.Value = sessionHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt}
+		elem.Value = sessionHistoryEntry{
+			key:          key,
+			authID:       authID,
+			provider:     provider,
+			callerScope:  callerScope,
+			sessionIDs:   indexed,
+			crossAccount: crossAccount,
+			expiresAt:    expiresAt,
+		}
+		t.indexSessionIDs(key, indexed)
 		t.order.MoveToBack(elem)
 		return
 	}
-	elem := t.order.PushBack(sessionHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt})
+	elem := t.order.PushBack(sessionHistoryEntry{
+		key:          key,
+		authID:       authID,
+		provider:     provider,
+		callerScope:  callerScope,
+		sessionIDs:   indexed,
+		crossAccount: crossAccount,
+		expiresAt:    expiresAt,
+	})
 	t.entries[key] = elem
+	t.indexSessionIDs(key, indexed)
 	for t.order.Len() > t.maxEntries {
 		oldest := t.order.Front()
 		if oldest == nil {
@@ -329,6 +424,7 @@ func (t *sessionHistoryTracker) recordWithExpiry(key, authID string, crossAccoun
 		}
 		t.order.Remove(oldest)
 		if entry, ok := oldest.Value.(sessionHistoryEntry); ok {
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
 			delete(t.entries, entry.key)
 		}
 	}
@@ -361,6 +457,7 @@ func (t *sessionHistoryTracker) pruneExpired(now time.Time) {
 		next := elem.Next()
 		if entry, ok := elem.Value.(sessionHistoryEntry); ok && !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
 			t.order.Remove(elem)
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
 			delete(t.entries, entry.key)
 		}
 		elem = next
@@ -372,8 +469,50 @@ func (t *sessionHistoryTracker) delete(key string) {
 		return
 	}
 	if elem, ok := t.entries[key]; ok {
+		if entry, okEntry := elem.Value.(sessionHistoryEntry); okEntry {
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
+		}
 		t.order.Remove(elem)
 		delete(t.entries, key)
+	}
+}
+
+func (t *sessionHistoryTracker) deleteBySessionID(sid string) {
+	if t == nil || sid == "" || len(t.bySession) == 0 {
+		return
+	}
+	keys := t.bySession[sid]
+	if len(keys) == 0 {
+		return
+	}
+	toDelete := make([]string, 0, len(keys))
+	for key := range keys {
+		toDelete = append(toDelete, key)
+	}
+	for _, key := range toDelete {
+		t.delete(key)
+	}
+}
+
+func (t *sessionHistoryTracker) deleteByScopedSessionID(provider, callerScope, sid string) {
+	if t == nil || sid == "" || len(t.bySession) == 0 {
+		return
+	}
+	keys := t.bySession[sid]
+	if len(keys) == 0 {
+		return
+	}
+	var toDelete []string
+	for key := range keys {
+		if elem, ok := t.entries[key]; ok {
+			if entry, okEntry := elem.Value.(sessionHistoryEntry); okEntry &&
+				entry.provider == provider && entry.callerScope == callerScope {
+				toDelete = append(toDelete, key)
+			}
+		}
+	}
+	for _, key := range toDelete {
+		t.delete(key)
 	}
 }
 
@@ -2336,6 +2475,52 @@ func (c *SessionCache) failedOwnerExpiryLocked(group sessionEntry, now time.Time
 	return expiresAt, true
 }
 
+func failedGroupIdentitySessionIDs(binding sessionBinding) []string {
+	ids := bindingIdentitySessionIDs(binding)
+	if len(binding.primaryKeySessionIDs) == 0 {
+		return dedupeSessionIDs(ids)
+	}
+	out := make([]string, 0, len(ids)+len(binding.primaryKeySessionIDs))
+	out = append(out, ids...)
+	for _, sid := range binding.primaryKeySessionIDs {
+		out = append(out, sid)
+	}
+	return dedupeSessionIDs(out)
+}
+
+func untypedCacheKeySessionIDs(cacheKey string) []string {
+	if cacheKey == "" {
+		return nil
+	}
+	out := []string{cacheKey}
+	firstSep := strings.Index(cacheKey, "::")
+	if firstSep < 0 {
+		return out
+	}
+	rest := cacheKey[firstSep+2:]
+	lastSep := strings.LastIndex(rest, "::")
+	if lastSep < 0 {
+		return out
+	}
+	if sid := rest[:lastSep]; sid != "" && sid != cacheKey {
+		out = append(out, sid)
+	}
+	return out
+}
+
+func failedAliasSessionIDs(group sessionEntry, identities []string, key string) []string {
+	if aliasSID := group.binding.aliasKeySessionIDs[key]; aliasSID != "" {
+		out := make([]string, 0, len(identities)+1)
+		out = append(out, identities...)
+		out = append(out, aliasSID)
+		return out
+	}
+	if len(identities) > 0 {
+		return identities
+	}
+	return untypedCacheKeySessionIDs(key)
+}
+
 func (c *SessionCache) recordFailedOwnerLocked(group sessionEntry, deletedKey string, surviving []string) {
 	if c == nil || c.failedOwners == nil || group.authID == "" {
 		return
@@ -2344,18 +2529,16 @@ func (c *SessionCache) recordFailedOwnerLocked(group sessionEntry, deletedKey st
 	if !ok {
 		return
 	}
-	c.failedOwners.recordWithExpiry(deletedKey, group.authID, false, expiresAt)
+	identities := failedGroupIdentitySessionIDs(group.binding)
+	c.failedOwners.recordFailedOwner(deletedKey, group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, failedAliasSessionIDs(group, identities, deletedKey))
 	if len(surviving) == 0 {
-		for _, sid := range bindingIdentitySessionIDs(group.binding) {
-			c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false, expiresAt)
-		}
-		for _, sid := range group.binding.primaryKeySessionIDs {
-			c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false, expiresAt)
+		for _, sid := range identities {
+			c.failedOwners.recordFailedOwner(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, identities)
 		}
 		return
 	}
 	if sid := group.binding.primaryKeySessionIDs[deletedKey]; sid != "" {
-		c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false, expiresAt)
+		c.failedOwners.recordFailedOwner(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, identities)
 	}
 	if deletedSID := group.binding.aliasKeySessionIDs[deletedKey]; deletedSID != "" {
 		for _, key := range surviving {
@@ -2363,7 +2546,7 @@ func (c *SessionCache) recordFailedOwnerLocked(group sessionEntry, deletedKey st
 				return
 			}
 		}
-		c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, deletedSID, group.binding.callerScope), group.authID, false, expiresAt)
+		c.failedOwners.recordFailedOwner(sessionHistoryKey(group.binding.provider, deletedSID, group.binding.callerScope), group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, failedAliasSessionIDs(group, identities, deletedKey))
 	}
 }
 
@@ -2407,14 +2590,12 @@ func (c *SessionCache) recordFailedGroupOwnerLocked(group sessionEntry) {
 	if !ok {
 		return
 	}
-	for _, sid := range bindingIdentitySessionIDs(group.binding) {
-		c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false, expiresAt)
-	}
-	for _, sid := range group.binding.primaryKeySessionIDs {
-		c.failedOwners.recordWithExpiry(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false, expiresAt)
+	identities := failedGroupIdentitySessionIDs(group.binding)
+	for _, sid := range identities {
+		c.failedOwners.recordFailedOwner(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, identities)
 	}
 	for _, alias := range group.aliases {
-		c.failedOwners.recordWithExpiry(alias, group.authID, false, expiresAt)
+		c.failedOwners.recordFailedOwner(alias, group.authID, group.binding.provider, group.binding.callerScope, false, expiresAt, failedAliasSessionIDs(group, identities, alias))
 	}
 }
 
@@ -2775,6 +2956,14 @@ func (c *SessionCache) invalidateSessionsWithVerified(sessionIDs []string) (int,
 				c.replaceAliasGroupsLocked(group.authID, group.expiresAt, surviving, survivingBinding, group.crossAccount)
 			}
 			removed++
+		}
+	}
+	if c.failedOwners != nil {
+		for sid := range targets {
+			c.failedOwners.deleteBySessionID(sid)
+		}
+		for scope := range verified {
+			c.failedOwners.deleteByScopedSessionID(scope.provider, scope.caller, scope.id)
 		}
 	}
 	return removed, releasedBindingKeys

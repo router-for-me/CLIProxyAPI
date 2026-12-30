@@ -1959,3 +1959,54 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 		}
 	})
 }
+
+func TestClaudeAccountGroupingManualInvalidateUnboundSessionClearsFailedOwner(t *testing.T) {
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	defer affinity.Stop()
+	manager, pool := newAccountGroupManager(t, affinity)
+	newOpts := func() cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{Metadata: map[string]any{
+			cliproxyexecutor.DerivedSessionIDMetadataKey: "manual-unbound-session",
+		}}
+	}
+
+	first, _, errFirst := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+	if errFirst != nil || first.ID != pool.aPrimary {
+		t.Fatalf("initial pick = (%v, %v), want %q", first, errFirst, pool.aPrimary)
+	}
+	for _, id := range []string{pool.bPrimary, pool.bStandby} {
+		updated := mustAccountGroupAuth(t, manager, id)
+		updated.Attributes = map[string]string{"priority": "10"}
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+			t.Fatalf("Update(%s): %v", id, errUpdate)
+		}
+	}
+	// Disable and invalidate auth A so no live group remains while failedOwners retains pool.aPrimary.
+	disabled := mustAccountGroupAuth(t, manager, pool.aPrimary)
+	disabled.Disabled = true
+	disabled.Status = StatusDisabled
+	if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+		t.Fatalf("Update(%s disable): %v", pool.aPrimary, errUpdate)
+	}
+	affinity.InvalidateAuth(pool.aPrimary)
+	refreshAccountGroupScheduler(manager, pool)
+
+	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"manual-unbound-session"}, nil); owner != pool.aPrimary {
+		t.Fatalf("failedSessionOwner before manual invalidate = %q, want %q", owner, pool.aPrimary)
+	}
+	res := affinity.InvalidateSession("manual-unbound-session")
+	if res.CacheRemoved != 0 {
+		t.Fatalf("CacheRemoved = %d, want 0 for already-unbound session", res.CacheRemoved)
+	}
+	if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"manual-unbound-session"}, nil); owner != "" {
+		t.Fatalf("failedSessionOwner after manual invalidate = %q, want empty", owner)
+	}
+	next, _, errNext := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+	if errNext != nil || next.ID != pool.bPrimary {
+		t.Fatalf("pick after unbound InvalidateSession = (%v, %v), want priority winner %q", next, errNext, pool.bPrimary)
+	}
+}

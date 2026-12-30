@@ -2699,3 +2699,50 @@ func TestMerklePrefixMatcherFailedOwnerExpiresWithTTL(t *testing.T) {
 		t.Fatalf("cleanupLocked left %d expired failed-owner entries, want 0", remaining)
 	}
 }
+
+func TestMerklePrefixMatcherInvalidateUnboundSessionClearsFailedOwner(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		evict func(m *MerklePrefixMatcher, namespace string, fps []string, res MerklePrefixBindResult)
+	}{
+		{
+			name: "after InvalidateAuthCount",
+			evict: func(m *MerklePrefixMatcher, _ string, _ []string, _ MerklePrefixBindResult) {
+				if removed := m.InvalidateAuthCount("auth-a"); removed != 1 {
+					t.Fatalf("InvalidateAuthCount removed = %d, want 1", removed)
+				}
+			},
+		},
+		{
+			name: "after RemoveFingerprintsBefore",
+			evict: func(m *MerklePrefixMatcher, namespace string, fps []string, res MerklePrefixBindResult) {
+				if !m.RemoveFingerprintsBefore(namespace, fps, "auth-a", res.AccessNumber) {
+					t.Fatal("expected RemoveFingerprintsBefore to remove prefix group")
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{TTL: 10 * time.Minute})
+			defer matcher.Clear()
+
+			namespace := "lcp:v1:test-unbound-invalidate:model:caller"
+			turns := turnsFromTexts("sys", "first-user-turn")
+			res := matcher.BindWithResult(namespace, turns, "auth-a")
+			fps, minLen, _, _ := matcher.PrepareExt(turns)
+			tc.evict(matcher, namespace, fps, res)
+
+			if owner, ok := matcher.FailedOwner(namespace, fps, minLen); !ok || owner != "auth-a" {
+				t.Fatalf("FailedOwner before InvalidateSession = (%q, %v), want (auth-a, true)", owner, ok)
+			}
+			if removed := matcher.InvalidateSession(res.SessionID); removed != 0 {
+				t.Fatalf("InvalidateSession removed = %d, want 0 for already-unbound session", removed)
+			}
+			if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+				t.Fatalf("FailedOwner after InvalidateSession = (%q, %v), want empty", owner, ok)
+			}
+		})
+	}
+}

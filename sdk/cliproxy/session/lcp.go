@@ -973,6 +973,7 @@ func (t *lcpReleaseTracker) generation(key string) uint64 {
 type lcpHistoryEntry struct {
 	key          string
 	authID       string
+	sessionIDs   []string
 	crossAccount bool
 	expiresAt    time.Time
 }
@@ -981,6 +982,7 @@ type lcpHistoryTracker struct {
 	maxEntries int
 	order      *list.List
 	entries    map[string]*list.Element
+	bySession  map[string]map[string]struct{}
 }
 
 func newLCPHistoryTracker(maxEntries int) *lcpHistoryTracker {
@@ -994,26 +996,97 @@ func newLCPHistoryTracker(maxEntries int) *lcpHistoryTracker {
 	}
 }
 
+func dedupeLCPSessionIDs(sessionIDs []string) []string {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	var out []string
+	var seen map[string]struct{}
+	for _, raw := range sessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if len(out) == 0 {
+			out = []string{sid}
+			continue
+		}
+		if len(out) == 1 && out[0] == sid {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(sessionIDs))
+			seen[out[0]] = struct{}{}
+		}
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		out = append(out, sid)
+	}
+	return out
+}
+
+func (t *lcpHistoryTracker) indexSessionIDs(key string, sessionIDs []string) {
+	if t == nil || key == "" || len(sessionIDs) == 0 {
+		return
+	}
+	if t.bySession == nil {
+		t.bySession = make(map[string]map[string]struct{})
+	}
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		keys := t.bySession[sid]
+		if keys == nil {
+			keys = make(map[string]struct{})
+			t.bySession[sid] = keys
+		}
+		keys[key] = struct{}{}
+	}
+}
+
+func (t *lcpHistoryTracker) unindexSessionIDs(key string, sessionIDs []string) {
+	if t == nil || key == "" || len(sessionIDs) == 0 || len(t.bySession) == 0 {
+		return
+	}
+	for _, sid := range sessionIDs {
+		keys := t.bySession[sid]
+		if keys == nil {
+			continue
+		}
+		delete(keys, key)
+		if len(keys) == 0 {
+			delete(t.bySession, sid)
+		}
+	}
+}
+
 func (t *lcpHistoryTracker) record(key, authID string, crossAccount bool) {
 	t.recordWithExpiry(key, authID, crossAccount, time.Time{})
 }
 
-func (t *lcpHistoryTracker) recordWithExpiry(key, authID string, crossAccount bool, expiresAt time.Time) {
+func (t *lcpHistoryTracker) recordWithExpiry(key, authID string, crossAccount bool, expiresAt time.Time, sessionIDs ...string) {
 	if t == nil || key == "" || authID == "" {
 		return
 	}
+	indexed := dedupeLCPSessionIDs(sessionIDs)
 	if elem, ok := t.entries[key]; ok {
 		if prev, okPrev := elem.Value.(lcpHistoryEntry); okPrev {
 			if prev.crossAccount || (prev.authID != "" && prev.authID != authID) {
 				crossAccount = true
 			}
+			t.unindexSessionIDs(key, prev.sessionIDs)
 		}
-		elem.Value = lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt}
+		elem.Value = lcpHistoryEntry{key: key, authID: authID, sessionIDs: indexed, crossAccount: crossAccount, expiresAt: expiresAt}
+		t.indexSessionIDs(key, indexed)
 		t.order.MoveToBack(elem)
 		return
 	}
-	elem := t.order.PushBack(lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt})
+	elem := t.order.PushBack(lcpHistoryEntry{key: key, authID: authID, sessionIDs: indexed, crossAccount: crossAccount, expiresAt: expiresAt})
 	t.entries[key] = elem
+	t.indexSessionIDs(key, indexed)
 	for t.order.Len() > t.maxEntries {
 		oldest := t.order.Front()
 		if oldest == nil {
@@ -1021,6 +1094,7 @@ func (t *lcpHistoryTracker) recordWithExpiry(key, authID string, crossAccount bo
 		}
 		t.order.Remove(oldest)
 		if entry, ok := oldest.Value.(lcpHistoryEntry); ok {
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
 			delete(t.entries, entry.key)
 		}
 	}
@@ -1053,6 +1127,7 @@ func (t *lcpHistoryTracker) pruneExpired(now time.Time) {
 		next := elem.Next()
 		if entry, ok := elem.Value.(lcpHistoryEntry); ok && !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
 			t.order.Remove(elem)
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
 			delete(t.entries, entry.key)
 		}
 		elem = next
@@ -1064,8 +1139,28 @@ func (t *lcpHistoryTracker) delete(key string) {
 		return
 	}
 	if elem, ok := t.entries[key]; ok {
+		if entry, okEntry := elem.Value.(lcpHistoryEntry); okEntry {
+			t.unindexSessionIDs(entry.key, entry.sessionIDs)
+		}
 		t.order.Remove(elem)
 		delete(t.entries, key)
+	}
+}
+
+func (t *lcpHistoryTracker) deleteBySessionID(sid string) {
+	if t == nil || sid == "" || len(t.bySession) == 0 {
+		return
+	}
+	keys := t.bySession[sid]
+	if len(keys) == 0 {
+		return
+	}
+	toDelete := make([]string, 0, len(keys))
+	for key := range keys {
+		toDelete = append(toDelete, key)
+	}
+	for _, key := range toDelete {
+		t.delete(key)
 	}
 }
 
@@ -1787,6 +1882,7 @@ func (m *MerklePrefixMatcher) InvalidateSessions(sessionIDs []string) int {
 			m.removeGroupLocked(group)
 			removed++
 		}
+		m.failedOwners.deleteBySessionID(sid)
 		m.releasedSessions.record(sid, gen)
 	}
 	return removed
@@ -1811,18 +1907,26 @@ func (m *MerklePrefixMatcher) recordFailedGroupOwnerLocked(group *lcpGroup) {
 	if !expiresAt.IsZero() && !now.Before(expiresAt) {
 		return
 	}
-	if group.sessionID != "" {
-		m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, group.sessionID), group.authID, false, expiresAt)
-	}
+	derivedSessionID := ""
 	if len(group.prefixKeys) > 0 {
 		targetIndex := 0
 		if group.minPrefixLength > 0 && group.minPrefixLength <= len(group.prefixKeys) {
 			targetIndex = group.minPrefixLength - 1
 		}
-		derivedSessionID := newLCPSessionID(group.namespace, group.prefixKeys[targetIndex])
-		if derivedSessionID != "" && derivedSessionID != group.sessionID {
-			m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, false, expiresAt)
-		}
+		derivedSessionID = newLCPSessionID(group.namespace, group.prefixKeys[targetIndex])
+	}
+	var sessionIDs []string
+	if group.sessionID != "" {
+		sessionIDs = append(sessionIDs, group.sessionID)
+	}
+	if derivedSessionID != "" && derivedSessionID != group.sessionID {
+		sessionIDs = append(sessionIDs, derivedSessionID)
+	}
+	if group.sessionID != "" {
+		m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, group.sessionID), group.authID, false, expiresAt, sessionIDs...)
+	}
+	if derivedSessionID != "" && derivedSessionID != group.sessionID {
+		m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, false, expiresAt, sessionIDs...)
 	}
 }
 
