@@ -2517,3 +2517,110 @@ func TestClaudeAccountGroupingModelQuotaPreservesRefreshClearableAuthError(t *te
 		}
 	})
 }
+
+func TestClaudeAccountGroupingLoadAndRestoreReconcilesOfflineAddedSibling(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			base := time.Now().UTC().Add(-time.Hour)
+			accountUUID := uuid.NewString()
+			otherAccountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			model := "claude-account-group-restore-" + uuid.NewString()
+			models := []*registry.ModelInfo{{ID: model}}
+			reg := registry.GetGlobalRegistry()
+
+			loginA := claudeLoginAuth("restore-a", accountUUID, base)
+			loginB := claudeLoginAuth("restore-b", accountUUID, base.Add(time.Minute))
+			loginC := claudeLoginAuth("restore-c", otherAccountUUID, base.Add(2*time.Minute))
+			for _, auth := range []*Auth{loginA, loginB, loginC} {
+				auth.Metadata["organization_uuid"] = orgUUID
+			}
+
+			cooldownStore := NewFileCooldownStateStore(t.TempDir())
+			initial := NewManager(&antigravityReloadTestStore{}, &RoundRobinSelector{}, nil)
+			initial.SetCooldownStateStore(cooldownStore)
+			if _, errReg := initial.Register(ctx, loginA.Clone()); errReg != nil {
+				t.Fatalf("register loginA: %v", errReg)
+			}
+			reg.RegisterClient(loginA.ID, "claude", models)
+			t.Cleanup(func() { reg.UnregisterClient(loginA.ID) })
+
+			markAccountGroupQuota(initial, loginA.ID, tc.credentialScope, model, time.Hour)
+			records, errLoad := cooldownStore.Load(ctx)
+			if errLoad != nil {
+				t.Fatalf("load persisted cooldowns: %v", errLoad)
+			}
+			if len(records) == 0 {
+				t.Fatal("expected persisted cooldown record for loginA")
+			}
+			for _, rec := range records {
+				if rec.AuthID == loginB.ID {
+					t.Fatalf("unexpected persisted cooldown for offline-added loginB: %+v", rec)
+				}
+			}
+
+			// Restart with loginA, offline-added same-account loginB, and unrelated loginC.
+			for _, id := range []string{loginA.ID, loginB.ID, loginC.ID} {
+				reg.RegisterClient(id, "claude", models)
+				t.Cleanup(func() { reg.UnregisterClient(id) })
+			}
+			reloadStore := &antigravityReloadTestStore{items: []*Auth{loginA.Clone(), loginB.Clone(), loginC.Clone()}}
+			restarted := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+			restarted.SetCooldownStateStore(cooldownStore)
+			if errLoadAuths := restarted.Load(ctx); errLoadAuths != nil {
+				t.Fatalf("restarted.Load: %v", errLoadAuths)
+			}
+			if errRestore := restarted.RestoreCooldownStates(ctx); errRestore != nil {
+				t.Fatalf("restarted.RestoreCooldownStates: %v", errRestore)
+			}
+
+			assertAccountGroupBlocked(t, restarted, loginA.ID, model, true)
+			assertAccountGroupBlocked(t, restarted, loginB.ID, model, true)
+			assertAccountGroupBlocked(t, restarted, loginC.ID, model, false)
+			picked, _, errPick := restarted.pickNext(ctx, "claude", model, cliproxyexecutor.Options{}, nil)
+			if errPick != nil || picked == nil || picked.ID != loginC.ID {
+				t.Fatalf("pickNext after restore = (%v, %v), want unrelated %q", picked, errPick, loginC.ID)
+			}
+		})
+	}
+
+	t.Run("load reconciles pre-cooled auths", func(t *testing.T) {
+		ctx := context.Background()
+		base := time.Now().UTC().Add(-time.Hour)
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		model := "claude-account-group-load-precooled-" + uuid.NewString()
+		models := []*registry.ModelInfo{{ID: model}}
+		reg := registry.GetGlobalRegistry()
+
+		loginA := claudeLoginAuth("load-a", accountUUID, base)
+		loginB := claudeLoginAuth("load-b", accountUUID, base.Add(time.Minute))
+		loginA.Metadata["organization_uuid"] = orgUUID
+		loginB.Metadata["organization_uuid"] = orgUUID
+		recoverAt := time.Now().Add(time.Hour)
+		loginA.Status = StatusError
+		loginA.Unavailable = true
+		loginA.NextRetryAfter = recoverAt
+		loginA.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: recoverAt}
+
+		for _, id := range []string{loginA.ID, loginB.ID} {
+			reg.RegisterClient(id, "claude", models)
+			t.Cleanup(func() { reg.UnregisterClient(id) })
+		}
+		reloadStore := &antigravityReloadTestStore{items: []*Auth{loginA, loginB}}
+		manager := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+		if errLoadAuths := manager.Load(ctx); errLoadAuths != nil {
+			t.Fatalf("manager.Load: %v", errLoadAuths)
+		}
+		assertAccountGroupBlocked(t, manager, loginA.ID, model, true)
+		assertAccountGroupBlocked(t, manager, loginB.ID, model, true)
+	})
+}

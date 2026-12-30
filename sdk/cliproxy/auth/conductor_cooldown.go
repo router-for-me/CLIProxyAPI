@@ -696,6 +696,10 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 			}
 		}
 	}
+	for _, reconciled := range m.reconcileAccountGroupCooldownsLocked(now) {
+		reconciled.Generation++
+		snapshotsByID[reconciled.ID] = reconciled.Clone()
+	}
 	m.mu.Unlock()
 
 	if m.scheduler != nil {

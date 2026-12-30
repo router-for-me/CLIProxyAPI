@@ -1508,6 +1508,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		m.auths[auth.ID] = auth.Clone()
 	}
+	_ = m.reconcileAccountGroupCooldownsLocked(now)
 
 	type removalTombstone struct {
 		id    string

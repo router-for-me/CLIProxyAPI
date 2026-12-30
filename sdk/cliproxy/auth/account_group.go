@@ -494,6 +494,45 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 	return InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
 }
 
+// reconcileAccountGroupCooldownsLocked propagates active credential-wide and model-scoped quota cooldowns across every eligible loaded member of each account group while holding m.mu, returning the auths whose state changed.
+func (m *Manager) reconcileAccountGroupCooldownsLocked(now time.Time) []*Auth {
+	if m == nil || len(m.auths) < 2 {
+		return nil
+	}
+	groups := make(map[string][]*Auth)
+	for _, auth := range m.auths {
+		if auth == nil || isAuthDisabled(auth) || m.cooldownDisabledForAuth(auth) {
+			continue
+		}
+		group := AccountGroupKey(auth)
+		if group == "" {
+			continue
+		}
+		groups[group] = append(groups[group], auth)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	groupKeys := make([]string, 0, len(groups))
+	for group, members := range groups {
+		if len(members) >= 2 {
+			groupKeys = append(groupKeys, group)
+		}
+	}
+	sort.Strings(groupKeys)
+	var changed []*Auth
+	for _, group := range groupKeys {
+		members := groups[group]
+		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
+		for _, target := range members {
+			if InheritAccountGroupQuotaCooldowns(target, members, now, CredentialResultPolicy{}) {
+				changed = append(changed, target)
+			}
+		}
+	}
+	return changed
+}
+
 // ReconcileAccountGroupQuotaCooldowns reconciles active credential-wide and model-scoped quota cooldowns in both directions between member and same-group peers without requiring a Manager.
 func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) (memberChanged bool, changedPeers []*Auth) {
 	memberChanged = InheritAccountGroupQuotaCooldowns(member, peers, now, policy)
