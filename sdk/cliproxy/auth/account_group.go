@@ -198,7 +198,8 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 // completed operator verify, to every other login of its account group: the logins share one
 // quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was
 // recorded after the verify was dispatched (executionSeq at or below the sibling's recorded
-// sequence) keeps it, as the reporter would. Disabled and terminally unauthorised siblings are
+// sequence) keeps it, as the reporter would, and a sibling under an active forced quota
+// cooldown keeps it as well. Disabled and terminally unauthorised siblings are
 // left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so
 // per-login auth failures survive.
 //
@@ -213,6 +214,9 @@ func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter 
 			return false
 		}
 		if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
+			return false
+		}
+		if effectiveCredQuotaForceUntil(sibling).After(now) || sibling.quotaForceCooldownUntil.After(now) {
 			return false
 		}
 		releaseCredentialQuota(sibling, sibling.Clone(), now, false)
@@ -273,7 +277,9 @@ func (m *Manager) updateAccountGroupSiblings(ctx context.Context, reporter *Auth
 		if cooldownChanged {
 			m.persistCooldownStates(context.Background())
 		}
-		m.applyClientModelProjectionsForAuth(snapshot, now)
+		if !m.applyAuthRegistryProjections(snapshot, now) {
+			m.scheduleAuthRegistryProjectionResync(snapshot)
+		}
 	}
 }
 
