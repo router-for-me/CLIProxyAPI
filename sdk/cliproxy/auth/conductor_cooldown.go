@@ -3720,7 +3720,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 						propagateCredentialQuotaToModelStatesLocked(auth, nil, auth.Quota.NextRecoverAt, auth.Quota.BackoffLevel, credSignals, prevAuthCredActive, prevAuthCredRecoverAt, now)
 						for _, otherState := range auth.ModelStates {
-							if otherState != nil {
+							if otherState != nil && otherState.Status != StatusDisabled {
 								otherState.cooldownRecordedSeq = cooldownSeq
 							}
 						}
@@ -4551,7 +4551,7 @@ func propagateCredentialQuotaToModelStatesLocked(auth *Auth, exclude *ModelState
 		return
 	}
 	for _, otherState := range auth.ModelStates {
-		if otherState == nil || otherState == exclude {
+		if otherState == nil || otherState == exclude || otherState.Status == StatusDisabled {
 			continue
 		}
 		// Normalize a naturally expired wrap first (issue #6690) so a
@@ -4617,7 +4617,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 		return
 	}
 	for _, state := range auth.ModelStates {
-		if state == nil {
+		if state == nil || state.Status == StatusDisabled {
 			continue
 		}
 		if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {

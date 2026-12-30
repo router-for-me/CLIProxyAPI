@@ -1381,7 +1381,7 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 	prevStatusMessage := auth.StatusMessage
 	applyCooldownFields(&auth.Quota, QuotaState{})
 	for _, state := range auth.ModelStates {
-		if state == nil {
+		if state == nil || state.Status == StatusDisabled {
 			continue
 		}
 		reason := strings.TrimSpace(state.Quota.Reason)

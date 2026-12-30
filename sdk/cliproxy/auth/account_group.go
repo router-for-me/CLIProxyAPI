@@ -951,7 +951,7 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 			sibling.quotaRecordedSeq = seq
 		}
 		for _, state := range sibling.ModelStates {
-			if state != nil && seq > state.cooldownRecordedSeq {
+			if state != nil && state.Status != StatusDisabled && seq > state.cooldownRecordedSeq {
 				state.cooldownRecordedSeq = seq
 			}
 		}
@@ -967,7 +967,7 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	}
 	propagateCredentialQuotaToModelStatesLocked(sibling, nil, targetRecoverAt, cooldown.BackoffLevel, cooldown.cooldownSignals, prevActive, prevRecoverAt, now)
 	for _, state := range sibling.ModelStates {
-		if state != nil && seq > state.cooldownRecordedSeq {
+		if state != nil && state.Status != StatusDisabled && seq > state.cooldownRecordedSeq {
 			state.cooldownRecordedSeq = seq
 		}
 	}

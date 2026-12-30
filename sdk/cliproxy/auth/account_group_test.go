@@ -5790,3 +5790,83 @@ func TestWeightedRoundRobinReserveCandidatesGroupsAccountLogins(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupCredentialQuotaPreservesDisabledModelState(t *testing.T) {
+	modelDisabled := "claude-account-group-disabled-model-" + uuid.NewString()
+	modelEnabled := "claude-account-group-enabled-model-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelDisabled, modelEnabled)
+	now := time.Now()
+
+	manager.mu.Lock()
+	standbySeed := manager.auths[pool.aStandby]
+	standbySeed.ModelStates = map[string]*ModelState{
+		modelDisabled: {
+			Status:        StatusDisabled,
+			Unavailable:   true,
+			StatusMessage: "disabled by operator",
+		},
+		modelEnabled: {
+			Status: StatusActive,
+		},
+	}
+	seedSnap := standbySeed.Clone()
+	manager.mu.Unlock()
+	if manager.scheduler != nil {
+		manager.scheduler.upsertAuthResult(seedSnap, []string{modelDisabled, modelEnabled}, false)
+	}
+
+	markAccountGroupQuota(manager, pool.aPrimary, true, modelEnabled, 5*time.Minute)
+
+	standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+	if !standby.Quota.Exceeded || standby.Quota.Reason != "credential_quota" {
+		t.Fatalf("expected credential_quota on standby, got %+v", standby.Quota)
+	}
+	stDisabled := existingModelState(standby, modelDisabled)
+	if stDisabled == nil || stDisabled.Status != StatusDisabled || !stDisabled.Unavailable ||
+		stDisabled.credentialQuotaPropagated || stDisabled.Quota.Exceeded || !stDisabled.NextRetryAfter.IsZero() {
+		t.Fatalf("disabled model state mutated by credential quota propagation: %+v", stDisabled)
+	}
+	stEnabled := existingModelState(standby, modelEnabled)
+	if stEnabled == nil || stEnabled.Status != StatusError || stEnabled.Quota.Reason != "credential_quota" {
+		t.Fatalf("expected enabled model state wrapped with credential_quota, got %+v", stEnabled)
+	}
+
+	if blocked, reason, next := isAuthBlockedForModel(standby, modelDisabled, now); !blocked || reason != blockReasonDisabled || !next.IsZero() {
+		t.Fatalf("disabled model during cooldown = (blocked=%v, reason=%v, next=%v), want (true, disabled, zero)", blocked, reason, next)
+	}
+	if blocked, reason, next := isAuthBlockedForModel(standby, modelEnabled, now); !blocked || reason != blockReasonCooldown || !next.After(now) {
+		t.Fatalf("enabled model during cooldown = (blocked=%v, reason=%v, next=%v), want (true, cooldown, >now)", blocked, reason, next)
+	}
+
+	afterExpiry := now.Add(10 * time.Minute)
+	if blocked, reason, next := isAuthBlockedForModel(standby, modelDisabled, afterExpiry); !blocked || reason != blockReasonDisabled || !next.IsZero() {
+		t.Fatalf("disabled model after cooldown expiry = (blocked=%v, reason=%v, next=%v), want (true, disabled, zero)", blocked, reason, next)
+	}
+	if blocked, reason, next := isAuthBlockedForModel(standby, modelEnabled, afterExpiry); blocked || reason != blockReasonNone || !next.IsZero() {
+		t.Fatalf("enabled model after cooldown expiry = (blocked=%v, reason=%v, next=%v), want (false, none, zero)", blocked, reason, next)
+	}
+
+	manager.MarkResult(context.Background(), Result{
+		AuthID:            pool.aPrimary,
+		Provider:          "claude",
+		Model:             modelEnabled,
+		ExecutionSeq:      manager.NextExecutionSeq(),
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	})
+
+	afterVerify := mustAccountGroupAuth(t, manager, pool.aStandby)
+	if afterVerify.Quota.Exceeded {
+		t.Fatalf("expected standby credential_quota cleared after OperatorVerify, got %+v", afterVerify.Quota)
+	}
+	if stDisabledAfter := existingModelState(afterVerify, modelDisabled); stDisabledAfter == nil || stDisabledAfter.Status != StatusDisabled {
+		t.Fatalf("disabled model lost StatusDisabled after OperatorVerify: %+v", stDisabledAfter)
+	}
+	if blocked, reason, next := isAuthBlockedForModel(afterVerify, modelDisabled, now); !blocked || reason != blockReasonDisabled || !next.IsZero() {
+		t.Fatalf("disabled model after OperatorVerify = (blocked=%v, reason=%v, next=%v), want (true, disabled, zero)", blocked, reason, next)
+	}
+	if blocked, reason, next := isAuthBlockedForModel(afterVerify, modelEnabled, now); blocked || reason != blockReasonNone || !next.IsZero() {
+		t.Fatalf("enabled model after OperatorVerify = (blocked=%v, reason=%v, next=%v), want (false, none, zero)", blocked, reason, next)
+	}
+}
