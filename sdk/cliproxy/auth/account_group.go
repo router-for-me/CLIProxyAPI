@@ -271,6 +271,48 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 				changed = true
 			}
 		}
+		if changed {
+			credQuotaActive := sibling.Quota.Exceeded && sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+			credForceUntil := effectiveCredQuotaForceUntil(sibling)
+			credForceActive := credForceUntil.After(now)
+			if credQuotaActive || credForceActive {
+				var retryUntil time.Time
+				if credQuotaActive {
+					applyCooldownFields(&state.Quota, sibling.Quota)
+					retryUntil = sibling.Quota.NextRecoverAt
+				} else {
+					applyCooldownFields(&state.Quota, QuotaState{})
+				}
+				if credForceActive && credForceUntil.After(retryUntil) {
+					retryUntil = credForceUntil
+				}
+				if state.credentialQuotaShadow != nil && state.credentialQuotaShadow.NextRetryAfter.After(retryUntil) {
+					retryUntil = state.credentialQuotaShadow.NextRetryAfter
+				}
+				if state.nonQuotaCooldownUntil.After(retryUntil) {
+					retryUntil = state.nonQuotaCooldownUntil
+				}
+				if state.forceCooldownUntil.After(retryUntil) {
+					retryUntil = state.forceCooldownUntil
+				}
+				state.NextRetryAfter = retryUntil
+				state.Unavailable = true
+				state.Status = StatusError
+				state.UpdatedAt = now
+			} else {
+				releaseModelWrap(state, now)
+				state.UpdatedAt = now
+				if recoverySeq > state.quotaResetSeq {
+					state.quotaResetSeq = recoverySeq
+				}
+				if !isModelStateActiveCooldown(state, now) && recoverySeq > state.availabilityRecoveredSeq {
+					state.availabilityRecoveredSeq = recoverySeq
+				}
+				if sibling.Quota.Reason == "credential_quota" {
+					releaseCredentialQuota(sibling, sibling.Clone(), now, false)
+				}
+			}
+		}
 		if !(executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq) {
 			if recoverySeq > state.quotaResetSeq {
 				state.quotaResetSeq = recoverySeq
@@ -281,6 +323,12 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		}
 		if changed {
 			updateAggregatedAvailability(sibling, now)
+			if !sibling.Disabled && sibling.Status != StatusDisabled && !sibling.Unavailable && !hasUnauthorizedAuthFailure(sibling) &&
+				(!hasModelError(sibling, now) || recoveredModelSummary(sibling, now)) && !effectiveAuthForceUntil(sibling).After(now) {
+				sibling.LastError = nil
+				sibling.StatusMessage = ""
+				sibling.Status = StatusActive
+			}
 		}
 		return changed
 	}
@@ -667,10 +715,14 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		return false
 	}
 	// Preserve an active outer credential quota wrapper by copying the independent model deadline into credentialQuotaShadow so it outlives the credential window.
-	wrapped := (sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)) ||
-		state.credentialQuotaPropagated ||
-		(state.Quota.Exceeded && state.Quota.Reason == "credential_quota" && state.Quota.NextRecoverAt.After(now))
-	if wrapped {
+	credQuotaActive := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
+	credForceUntil := effectiveCredQuotaForceUntil(sibling)
+	credForceActive := credForceUntil.After(now)
+	credActive := credQuotaActive || credForceActive
+	if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") && !credActive {
+		releaseModelWrap(state, now)
+	}
+	if credActive {
 		shadow := state.credentialQuotaShadow
 		if shadow == nil {
 			shadow = &ModelState{}
@@ -708,10 +760,15 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		state.Status = StatusError
 		state.UpdatedAt = now
 		if cooldown.NextRecoverAt.After(state.NextRetryAfter) {
-			state.NextRetryAfter = cooldown.NextRecoverAt
+			state.NextRetryAfter = cooldown.NextRetryAfter
 		}
-		if sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now) &&
-			!(state.Quota.Exceeded && state.Quota.Reason == "credential_quota") {
+		if credQuotaActive && sibling.Quota.NextRecoverAt.After(state.NextRetryAfter) {
+			state.NextRetryAfter = sibling.Quota.NextRecoverAt
+		}
+		if credForceActive && credForceUntil.After(state.NextRetryAfter) {
+			state.NextRetryAfter = credForceUntil
+		}
+		if credQuotaActive && !(state.Quota.Exceeded && state.Quota.Reason == "credential_quota") {
 			applyCooldownFields(&state.Quota, QuotaState{
 				Exceeded:        true,
 				Reason:          "credential_quota",

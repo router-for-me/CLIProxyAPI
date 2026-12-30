@@ -1298,3 +1298,132 @@ func TestClaudeAccountGroupingAdmittedLoginInheritsActiveCooldown(t *testing.T) 
 		})
 	}
 }
+
+func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T) {
+	base := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	model := "claude-account-group-shadow-recompose"
+	accountUUID := uuid.NewString()
+	newWrappedSibling := func(credRecover, shadowRecover, nonQuotaUntil time.Time) *Auth {
+		shadow := &ModelState{
+			Status:              StatusError,
+			Unavailable:         true,
+			UpdatedAt:           base,
+			NextRetryAfter:      shadowRecover,
+			cooldownRecordedSeq: 5,
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "quota",
+				NextRecoverAt: shadowRecover,
+			},
+		}
+		outerNext := shadowRecover
+		if nonQuotaUntil.After(base) {
+			shadow.nonQuotaCooldownUntil = nonQuotaUntil
+			if nonQuotaUntil.After(shadow.NextRetryAfter) {
+				shadow.NextRetryAfter = nonQuotaUntil
+			}
+			if nonQuotaUntil.After(outerNext) {
+				outerNext = nonQuotaUntil
+			}
+		}
+		return &Auth{
+			ID:          "sibling-wrapped",
+			Provider:    "claude",
+			Status:      StatusError,
+			Unavailable: true,
+			Metadata: map[string]any{
+				"account_uuid": accountUUID,
+			},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: credRecover,
+			},
+			NextRetryAfter: outerNext,
+			ModelStates: map[string]*ModelState{
+				model: {
+					Status:                    StatusError,
+					Unavailable:               true,
+					UpdatedAt:                 base,
+					NextRetryAfter:            outerNext,
+					credentialQuotaPropagated: true,
+					credentialQuotaShadow:     shadow,
+					cooldownRecordedSeq:       5,
+					Quota: QuotaState{
+						Exceeded:      true,
+						Reason:        "credential_quota",
+						NextRecoverAt: credRecover,
+					},
+				},
+			},
+		}
+	}
+
+	reporter := &Auth{
+		ID:       "reporter",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"account_uuid": accountUUID,
+		},
+	}
+
+	t.Run("expired credential wrap clears sibling completely", func(t *testing.T) {
+		now := base.Add(90 * time.Minute)
+		sibling := newWrappedSibling(base.Add(time.Hour), base.Add(2*time.Hour), time.Time{})
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		if len(changed) != 1 || changed[0] != sibling {
+			t.Fatalf("changed = %v, want [sibling]", changed)
+		}
+		state := existingModelState(sibling, model)
+		if state == nil || state.Unavailable || !state.NextRetryAfter.IsZero() || state.credentialQuotaPropagated || state.credentialQuotaShadow != nil {
+			t.Fatalf("state after expired wrap release = %+v, want clean active state", state)
+		}
+		if blocked, reason, next := isAuthBlockedForModel(sibling, model, now); blocked {
+			t.Fatalf("isAuthBlockedForModel = (blocked=%v, reason=%v, next=%v), want unblocked", blocked, reason, next)
+		}
+		if sibling.Status != StatusActive || sibling.Unavailable {
+			t.Fatalf("sibling = (status=%s, unavailable=%v), want active", sibling.Status, sibling.Unavailable)
+		}
+	})
+
+	t.Run("expired credential wrap unwraps to independent non-quota cooldown", func(t *testing.T) {
+		now := base.Add(90 * time.Minute)
+		nonQuotaUntil := base.Add(3 * time.Hour)
+		sibling := newWrappedSibling(base.Add(time.Hour), base.Add(2*time.Hour), nonQuotaUntil)
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		if len(changed) != 1 || changed[0] != sibling {
+			t.Fatalf("changed = %v, want [sibling]", changed)
+		}
+		state := existingModelState(sibling, model)
+		if state == nil || state.Quota.Exceeded || state.credentialQuotaPropagated || state.credentialQuotaShadow != nil {
+			t.Fatalf("state after non-quota unwrap = %+v, want non-quota cooldown without quota wrap", state)
+		}
+		if !state.NextRetryAfter.Equal(nonQuotaUntil) {
+			t.Fatalf("state.NextRetryAfter = %v, want %v", state.NextRetryAfter, nonQuotaUntil)
+		}
+	})
+
+	t.Run("active credential wrap shrinks outer deadline back to credential window", func(t *testing.T) {
+		now := base.Add(30 * time.Minute)
+		credRecover := base.Add(time.Hour)
+		sibling := newWrappedSibling(credRecover, base.Add(2*time.Hour), time.Time{})
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		if len(changed) != 1 || changed[0] != sibling {
+			t.Fatalf("changed = %v, want [sibling]", changed)
+		}
+		state := existingModelState(sibling, model)
+		if state == nil || state.credentialQuotaShadow != nil {
+			t.Fatalf("shadow was not cleared: %+v", state)
+		}
+		if !state.NextRetryAfter.Equal(credRecover) || !state.Quota.NextRecoverAt.Equal(credRecover) {
+			t.Fatalf("state deadlines = (retry=%v, quota=%v), want %v", state.NextRetryAfter, state.Quota.NextRecoverAt, credRecover)
+		}
+		if blocked, _, next := isAuthBlockedForModel(sibling, model, now); !blocked || !next.Equal(credRecover) {
+			t.Fatalf("isAuthBlockedForModel(now) = (blocked=%v, next=%v), want (true, %v)", blocked, next, credRecover)
+		}
+		if blocked, _, _ := isAuthBlockedForModel(sibling, model, base.Add(61*time.Minute)); blocked {
+			t.Fatal("sibling remained blocked past the active credential wrap window")
+		}
+	})
+}
