@@ -2844,3 +2844,257 @@ func TestClaudeAccountGroupingSiblingNonQuotaFailureDoesNotBlockQuotaRelease(t *
 		}
 	})
 }
+
+func TestClaudeAccountGroupingSiblingNonQuotaRecoveryDoesNotBlockQuotaCopy(t *testing.T) {
+	t.Run("manager/sibling refresh clears 401 before delayed sweep", func(t *testing.T) {
+		model := "claude-account-group-copy-401-refresh-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		// Record a model-scoped 401 on standby and snapshot it before primary's 429 sweep.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+		standby401 := mustAccountGroupAuth(t, manager, pool.aStandby).Clone()
+		standby401State := existingModelState(standby401, model)
+		if standby401State == nil || !isUnauthorizedModelState(standby401State) {
+			t.Fatalf("expected unauthorized model state on standby before 429, got %+v", standby401State)
+		}
+
+		// Ensure execution sequence is non-zero before recording the 429 on primary.
+		_ = manager.NextExecutionSeq()
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Hour)
+		primarySnapshot := mustAccountGroupAuth(t, manager, pool.aPrimary).Clone()
+		primaryState := existingModelState(primarySnapshot, model)
+		if primaryState == nil || primaryState.quotaRecordedSeq == 0 {
+			t.Fatalf("expected primary quotaRecordedSeq > 0, got %+v", primaryState)
+		}
+		primaryQuotaSeq := primaryState.quotaRecordedSeq
+
+		// Simulate a delayed sweep by restoring standby back to its pre-429 401 state.
+		manager.mu.Lock()
+		liveStandby := manager.auths[pool.aStandby]
+		liveStandby.ModelStates[model] = standby401State.Clone()
+		updateAggregatedAvailability(liveStandby, time.Now())
+		manager.mu.Unlock()
+
+		// Advance sequence and refresh standby's access token so the 401 clears and bumps availabilityRecoveredSeq.
+		_ = manager.NextExecutionSeq()
+		refreshed := mustAccountGroupAuth(t, manager, pool.aStandby).Clone()
+		refreshed.Metadata["access_token"] = "refreshed-token-" + uuid.NewString()
+		refreshed.Metadata["expired"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), refreshed); errUpdate != nil {
+			t.Fatalf("Update(refreshed standby): %v", errUpdate)
+		}
+		stRefreshed := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stRefreshed == nil || stRefreshed.availabilityRecoveredSeq < primaryQuotaSeq || stRefreshed.quotaResetSeq != 0 || stRefreshed.Quota.Exceeded {
+			t.Fatalf("unexpected standby state after 401 refresh: %+v (primaryQuotaSeq=%d)", stRefreshed, primaryQuotaSeq)
+		}
+
+		// Resuming the delayed 429 sweep must still cool standby with the shared model quota.
+		manager.coolAccountGroupSiblings(context.Background(), primarySnapshot, model, "", false)
+		stAfter := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stAfter == nil || !stAfter.Quota.Exceeded || stAfter.Quota.Reason != "quota" {
+			t.Fatalf("expected shared model quota copied onto refreshed standby, got %+v", stAfter)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	})
+
+	t.Run("manager/re-enabled sibling inherits active model quota despite availabilityRecoveredSeq", func(t *testing.T) {
+		model := "claude-account-group-copy-reenable-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		disabled := mustAccountGroupAuth(t, manager, pool.aStandby).Clone()
+		disabled.Disabled = true
+		disabled.Status = StatusDisabled
+		disabled.ModelStates = map[string]*ModelState{model: {Status: StatusDisabled}}
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+			t.Fatalf("Update(disable standby): %v", errUpdate)
+		}
+
+		_ = manager.NextExecutionSeq()
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Hour)
+		primaryState := existingModelState(mustAccountGroupAuth(t, manager, pool.aPrimary), model)
+		if primaryState == nil || primaryState.quotaRecordedSeq == 0 {
+			t.Fatalf("expected primary quotaRecordedSeq > 0, got %+v", primaryState)
+		}
+		primaryQuotaSeq := primaryState.quotaRecordedSeq
+
+		_ = manager.NextExecutionSeq()
+		reenabled := mustAccountGroupAuth(t, manager, pool.aStandby).Clone()
+		reenabled.Disabled = false
+		reenabled.Status = StatusActive
+		reenabled.ModelStates = map[string]*ModelState{model: {Status: StatusActive}}
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), reenabled); errUpdate != nil {
+			t.Fatalf("Update(re-enable standby): %v", errUpdate)
+		}
+
+		stReenabled := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stReenabled == nil || stReenabled.availabilityRecoveredSeq < primaryQuotaSeq || stReenabled.quotaResetSeq != 0 ||
+			!stReenabled.Quota.Exceeded || stReenabled.Quota.Reason != "quota" {
+			t.Fatalf("unexpected re-enabled standby state: %+v (primaryQuotaSeq=%d)", stReenabled, primaryQuotaSeq)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	})
+
+	t.Run("manager/reporter non-quota availability watermark does not block sweep", func(t *testing.T) {
+		model := "claude-account-group-copy-reporter-avail-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		_ = manager.NextExecutionSeq()
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Hour)
+		primarySnapshot := mustAccountGroupAuth(t, manager, pool.aPrimary).Clone()
+		primaryState := existingModelState(primarySnapshot, model)
+		if primaryState == nil || primaryState.quotaRecordedSeq == 0 {
+			t.Fatalf("expected primary quotaRecordedSeq > 0, got %+v", primaryState)
+		}
+		primaryQuotaSeq := primaryState.quotaRecordedSeq
+
+		manager.mu.Lock()
+		standby := manager.auths[pool.aStandby]
+		standby.ModelStates = nil
+		standby.Unavailable = false
+		standby.Status = StatusActive
+		standby.LastError = nil
+		standby.StatusMessage = ""
+		manager.auths[pool.aPrimary].ModelStates[model].availabilityRecoveredSeq = primaryQuotaSeq + 1
+		manager.mu.Unlock()
+
+		manager.coolAccountGroupSiblings(context.Background(), primarySnapshot, model, "", false)
+		stAfter := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stAfter == nil || !stAfter.Quota.Exceeded || stAfter.Quota.Reason != "quota" {
+			t.Fatalf("expected shared model quota copied despite reporter availabilityRecoveredSeq, got %+v", stAfter)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	})
+
+	t.Run("standalone/sibling non-quota 403 does not block quota copy", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t0 := base
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(20 * time.Second)
+		t3 := base.Add(30 * time.Second)
+		retryAfter := 2 * time.Hour
+
+		for _, tc := range []struct {
+			name            string
+			credentialScope bool
+		}{
+			{name: "model scoped", credentialScope: false},
+			{name: "credential scoped", credentialScope: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				accountUUID := uuid.NewString()
+				orgUUID := uuid.NewString()
+				model := "claude-account-group-copy-403-standalone"
+				a := claudeLoginAuth("copy-403-a", accountUUID, base)
+				b := claudeLoginAuth("copy-403-b", accountUUID, base.Add(time.Minute))
+				a.Metadata["organization_uuid"] = orgUUID
+				b.Metadata["organization_uuid"] = orgUUID
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t0,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t1, CredentialResultPolicy{})
+
+				ApplyCredentialFeedback(b, Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					StartedAt:       t1.Add(time.Second),
+					ObservedAt:      t2,
+					Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+				}, t2, CredentialResultPolicy{})
+
+				changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, tc.credentialScope, t2, CredentialResultPolicy{})
+				if len(changed) != 1 || changed[0] != b {
+					t.Fatalf("ApplyAccountGroupQuotaCooldown changed = %v, want [b]", changed)
+				}
+				if tc.credentialScope {
+					if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" {
+						t.Fatalf("expected credential_quota copied onto b despite 403, got %+v", b.Quota)
+					}
+					if !b.nonAuthCredentialRetryAfter.After(t1) && !b.nonQuotaCooldownUntil.After(t1) {
+						t.Fatalf("expected b non-quota 403 cooldown preserved, got %+v", b)
+					}
+				} else {
+					stB := existingModelState(b, model)
+					if stB == nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+						t.Fatalf("expected model quota copied onto b despite 403, got %+v", stB)
+					}
+					if !stB.nonQuotaCooldownUntil.After(t1) || stB.NonQuota == nil || stB.NonQuota.Error == nil || stB.NonQuota.Error.StatusCode() != http.StatusForbidden {
+						t.Fatalf("expected b model 403 provenance preserved, got %+v", stB)
+					}
+				}
+
+				// Verified quota release at t3 advances QuotaResetAt / QuotaResetFenceAt and rejects older 429s from t1.
+				_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t1.Add(5 * time.Second),
+					ObservedAt:        t3,
+				}, t3, CredentialResultPolicy{})
+				if len(released) != 1 || released[0] != b {
+					t.Fatalf("released = %v, want [b]", released)
+				}
+
+				older := claudeLoginAuth("copy-403-old", accountUUID, base)
+				older.Metadata["organization_uuid"] = orgUUID
+				if tc.credentialScope {
+					older.Status = StatusError
+					older.Unavailable = true
+					older.NextRetryAfter = t1.Add(retryAfter)
+					older.CredentialObservedAt = t1
+					older.QuotaObservedAt = t1
+					older.Quota = QuotaState{
+						Exceeded:      true,
+						Reason:        "credential_quota",
+						NextRecoverAt: t1.Add(retryAfter),
+					}
+				} else {
+					older.ModelStates = map[string]*ModelState{
+						model: {
+							Status:          StatusError,
+							Unavailable:     true,
+							NextRetryAfter:  t1.Add(retryAfter),
+							LastObservedAt:  t1,
+							QuotaObservedAt: t1,
+							Quota: QuotaState{
+								Exceeded:      true,
+								Reason:        "quota",
+								NextRecoverAt: t1.Add(retryAfter),
+							},
+						},
+					}
+				}
+				if recooled := ApplyAccountGroupQuotaCooldown(older, []*Auth{b}, model, tc.credentialScope, t3, CredentialResultPolicy{}); len(recooled) != 0 {
+					t.Fatalf("older 429 from t1 re-cooled b past t3 reset fence: %v", recooled)
+				}
+				if tc.credentialScope {
+					if b.Quota.Exceeded {
+						t.Fatalf("b credential_quota restored by older 429: %+v", b.Quota)
+					}
+				} else if stB := existingModelState(b, model); stB != nil && stB.Quota.Exceeded {
+					t.Fatalf("b model quota restored by older 429: %+v", stB.Quota)
+				}
+			})
+		}
+	})
+}

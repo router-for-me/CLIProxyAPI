@@ -1750,6 +1750,10 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 				if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
 					auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 				}
+				if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
+					auth.quotaRecordedSeq = existing.quotaRecordedSeq
+				}
+				auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 				if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
 					auth.availabilityRecoveredSeq = existing.availabilityRecoveredSeq
 				}
@@ -1782,6 +1786,10 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 		if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
 			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
 		}
+		if existing.quotaRecordedSeq > auth.quotaRecordedSeq {
+			auth.quotaRecordedSeq = existing.quotaRecordedSeq
+		}
+		auth.QuotaObservedAt = laterTime(auth.QuotaObservedAt, existing.QuotaObservedAt)
 		if existing.availabilityRecoveredSeq > auth.availabilityRecoveredSeq {
 			auth.availabilityRecoveredSeq = existing.availabilityRecoveredSeq
 		}
@@ -1846,6 +1854,7 @@ func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAut
 	auth.Unavailable = false
 	auth.NextRetryAfter = time.Time{}
 	auth.cooldownRecordedSeq = 0
+	auth.quotaRecordedSeq = 0
 	if !preserveNonAuth {
 		auth.forceCooldownUntil = time.Time{}
 		auth.quotaForceCooldownUntil = time.Time{}
