@@ -299,8 +299,9 @@ func docHasCodexSessionInstructionMarker(doc *ojson.Doc) (bool, error) {
 }
 
 // docExtractLastConfigurationUpdateEffort streams doc to extract the last non-empty
-// reasoning.effort string from input items with type == "configuration_update",
-// skipping large input payloads in O(1) memory.
+// reasoning.effort string (or "persistent" when reasoning.experimental.persistent.deadline
+// is a non-empty string and reasoning.effort is absent or empty) from input items with
+// type == "configuration_update", skipping large input payloads in O(1) memory.
 func docExtractLastConfigurationUpdateEffort(doc *ojson.Doc) string {
 	if doc == nil || doc.Len() == 0 {
 		return ""

@@ -916,6 +916,8 @@ func RequestedAntigravityThinkingLevel(body []byte, provider, model string) Thin
 			config = extractAntigravityOpenAIThinking(body)
 		case "interactions":
 			config = extractAntigravityInteractionsThinking(body)
+		case "codex", "xai", "openai-response":
+			config = extractCodexUsageConfig(body)
 		default:
 			config = extractThinkingConfigForUsage(body, provider)
 		}
@@ -1363,7 +1365,7 @@ func responsesUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
 	if len(body) == 0 || !ojson.ValidBytes(body) {
 		return ThinkingConfig{}, false
 	}
-	if config := extractResponsesUsageUpdateConfig(body); hasThinkingConfig(config) {
+	if config := extractResponsesUsageUpdateConfigFromInput(ojson.GetBytesNoCopy(body, "input")); hasThinkingConfig(config) {
 		return config, true
 	}
 	return extractResponsesUsageTopLevelConfigFromGetter(func(path string) ojson.Result {
