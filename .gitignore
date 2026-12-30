@@ -70,3 +70,7 @@ docker-compose.override.yml
 
 # Local LLM Wiki vault
 .llm-wiki
+
+# Google Stitch CLI local cache and personal bindings
+.stitch/
+.stitch.json

@@ -17,6 +17,9 @@ import (
 
 func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	example, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if os.IsNotExist(err) {
+		t.Skip("config.example.yaml is omitted in slim cpa-translator library fork")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

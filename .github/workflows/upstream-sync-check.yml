@@ -1,0 +1,154 @@
+name: Upstream Translator Sync Check
+
+on:
+  schedule:
+    # Weekly Monday 02:00 UTC
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      since_sha:
+        description: "Optional upstream CLIProxyAPI base commit SHA (defaults to .github/upstream-sync-base)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-sync-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Upstream CLIProxyAPI Translator Updates
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream and detect retained translator changes
+        id: diff
+        env:
+          INPUT_SINCE_SHA: ${{ inputs.since_sha }}
+          UPSTREAM_REPO: router-for-me/CLIProxyAPI
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE_SHA="${INPUT_SINCE_SHA}"
+          if [[ -z "${BASE_SHA}" ]]; then
+            BASE_SHA="$(tr -d '[:space:]' < .github/upstream-sync-base)"
+          fi
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::Invalid upstream base SHA '${BASE_SHA}'"
+            exit 1
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+
+          RETAINED_PATHS=(
+            internal/translator/common
+            internal/translator/gemini
+            internal/translator/interactions
+            internal/translator/openai
+            internal/translator/translator
+            internal/translator/init.go
+            internal/thinking/provider/gemini
+            internal/thinking/provider/interactions
+            internal/signature
+            internal/cache/signature_cache.go
+            sdk/translator
+          )
+
+          COMMITS_FILE="$(mktemp)"
+          git log --reverse --format="%H|%h|%ad|%s" --date=short \
+            "${BASE_SHA}..upstream/main" -- "${RETAINED_PATHS[@]}" > "${COMMITS_FILE}"
+
+          COUNT="$(wc -l < "${COMMITS_FILE}" | tr -d '[:space:]')"
+          if [[ "${COUNT}" == "0" ]]; then
+            echo "No upstream changes touching retained translator paths since ${BASE_SHA}."
+            echo "has_updates=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          LATEST_SHA="$(tail -n 1 "${COMMITS_FILE}" | cut -d'|' -f1)"
+          LATEST_SHORT="${LATEST_SHA:0:8}"
+          BASE_SHORT="${BASE_SHA:0:8}"
+
+          BODY_FILE="upstream_sync_issue.md"
+          {
+            echo "<!-- upstream-sync-head: ${LATEST_SHA} -->"
+            echo "## Upstream \`${UPSTREAM_REPO}\` Translator Updates"
+            echo ""
+            echo "Detected **${COUNT}** upstream commit(s) touching \`cpa-translator\` retained paths between \`${BASE_SHORT}\` and \`${LATEST_SHORT}\`."
+            echo ""
+            echo "### Matching Commits"
+            echo ""
+            while IFS='|' read -r full short dt subj; do
+              echo "- [\`${short}\`](https://github.com/${UPSTREAM_REPO}/commit/${full}) (${dt}) — ${subj}"
+            done < "${COMMITS_FILE}"
+            echo ""
+            echo "### Changed Files (Retained Paths Only)"
+            echo ""
+            echo '```text'
+            git diff --stat "${BASE_SHA}..${LATEST_SHA}" -- "${RETAINED_PATHS[@]}"
+            echo '```'
+            echo ""
+            echo "### Patch Preview (Bounded)"
+            echo ""
+            echo "<details>"
+            echo "<summary>Click to expand diff preview (first 350 lines)</summary>"
+            echo ""
+            echo '```diff'
+            git diff "${BASE_SHA}..${LATEST_SHA}" -- "${RETAINED_PATHS[@]}" | head -n 350
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "### Porting Checklist"
+            echo ""
+            echo "- [ ] Port only changes applicable to Google Gemini / Interactions translator pairs"
+            echo "- [ ] Preserve \`builtin.SetExternalPreviousResponseResolver\` and avoid re-introducing pruned providers or server dependencies"
+            echo "- [ ] Update \`.github/upstream-sync-base\` to \`${LATEST_SHA}\` in the porting PR"
+            echo "- [ ] Verify \`go vet ./...\` and \`go test -race -count=1 ./...\` pass"
+          } > "${BODY_FILE}"
+
+          {
+            echo "has_updates=true"
+            echo "count=${COUNT}"
+            echo "base_short=${BASE_SHORT}"
+            echo "latest_sha=${LATEST_SHA}"
+            echo "latest_short=${LATEST_SHORT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create or update tracking issue
+        if: steps.diff.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHORT: ${{ steps.diff.outputs.base_short }}
+          LATEST_SHA: ${{ steps.diff.outputs.latest_sha }}
+          LATEST_SHORT: ${{ steps.diff.outputs.latest_short }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TITLE="[upstream-sync] CLIProxyAPI translator updates (${BASE_SHORT}..${LATEST_SHORT})"
+          EXISTING_NUM="$(gh issue list --state open --search "[upstream-sync] in:title" --json number,body --jq '.[0].number // empty')"
+          EXISTING_BODY="$(gh issue list --state open --search "[upstream-sync] in:title" --json number,body --jq '.[0].body // empty')"
+
+          if [[ -n "${EXISTING_NUM}" ]]; then
+            if grep -Fq "<!-- upstream-sync-head: ${LATEST_SHA} -->" <<< "${EXISTING_BODY}"; then
+              echo "Open issue #${EXISTING_NUM} already tracks upstream head ${LATEST_SHA}; skipping update."
+              exit 0
+            fi
+            gh issue edit "${EXISTING_NUM}" --title "${TITLE}" --body-file upstream_sync_issue.md
+            echo "Updated tracking issue #${EXISTING_NUM} to ${LATEST_SHORT}."
+          else
+            gh issue create --title "${TITLE}" --body-file upstream_sync_issue.md
+            echo "Created new upstream sync tracking issue for ${LATEST_SHORT}."
+          fi

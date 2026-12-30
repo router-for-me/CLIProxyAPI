@@ -180,18 +180,19 @@ func TestPrepareConfigFileForUploadDropsConflictingLegacySecret(t *testing.T) {
 
 func TestPrepareConfigFileForUploadLeavesSettledConfigUntouched(t *testing.T) {
 	hashed := uploadTestBcrypt(t)
-	shippedTemplate, errTemplate := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
-	if errTemplate != nil {
-		t.Fatalf("read config.example.yaml: %v", errTemplate)
-	}
-	for name, content := range map[string]string{
+	cases := map[string]string{
 		"hashed legacy secret": "# operator note\nremote-management:\n  secret-key: '" + hashed + "'\n",
 		"hashed v8 secret":     "# operator note\nmanagement:\n  secret-key: '" + hashed + "'\n",
 		"no secret":            "# operator note\nport: 8317\n",
 		"null v8 secret":       "# operator note\nmanagement:\n  secret-key: null\n",
 		"tilde legacy secret":  "# operator note\nremote-management:\n  secret-key: ~\n",
-		"shipped template":     string(shippedTemplate),
-	} {
+	}
+	if shippedTemplate, errTemplate := os.ReadFile(filepath.Join("..", "..", "config.example.yaml")); errTemplate == nil {
+		cases["shipped template"] = string(shippedTemplate)
+	} else if !os.IsNotExist(errTemplate) {
+		t.Fatalf("read config.example.yaml: %v", errTemplate)
+	}
+	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
 			settled, _, errEnsure := EnsureServerIDInConfigBytes([]byte(content))
 			if errEnsure != nil {

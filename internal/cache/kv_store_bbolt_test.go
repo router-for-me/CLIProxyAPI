@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/gemmux/cpa-translator/internal/config"
 	homekv "github.com/gemmux/cpa-translator/internal/home"
 	"github.com/gemmux/cpa-translator/internal/kvstore"
 )
@@ -78,7 +77,7 @@ func TestKVStoreBBoltPersistenceAndRouting(t *testing.T) {
 	}
 
 	// 4. When Home mode is active (home.SetCurrent), Home KV takes priority over local bbolt.
-	homeClient := homekv.New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 1})
+	homeClient := &homekv.Client{}
 	homekv.SetCurrent(homeClient)
 	if gotHomeSig := GetCachedSignature(testModelName, sigText); gotHomeSig != "" {
 		t.Fatalf("GetCachedSignature() in Home mode = %q, want empty (must not read local bbolt)", gotHomeSig)
