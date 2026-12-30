@@ -2726,7 +2726,60 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			}
 		}
 	}
-	auth, advice, err := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failedOverFromAuthID, &reservation, false)
+	failoverFromAuthID := failedOverFromAuthID
+	if failoverFromAuthID == "" && s.cache != nil {
+		historyProviders := make([]string, 0, 4)
+		reqProv := canonicalSchedulingProvider(provider)
+		if reqProv != "" {
+			historyProviders = append(historyProviders, reqProv)
+		}
+		if reqProv == "mixed" {
+			seenProviders := make(map[string]struct{})
+			for _, candidate := range available {
+				if authProv := canonicalSchedulingProvider(executorKeyFromAuth(candidate)); authProv != "" {
+					if _, exists := seenProviders[authProv]; !exists {
+						seenProviders[authProv] = struct{}{}
+						historyProviders = append(historyProviders, authProv)
+					}
+				}
+			}
+		}
+		if isAG {
+			for agProv := range agProviders {
+				historyProviders = append(historyProviders, agProv)
+			}
+		}
+		historySessionIDs := make([]string, 0, 3+len(aliasIDs))
+		historySessionIDs = append(historySessionIDs, canonicalID)
+		if primaryID != canonicalID {
+			historySessionIDs = append(historySessionIDs, primaryID)
+		}
+		if fallbackID != "" && fallbackID != primaryID && !isSubagent && !isFork {
+			historySessionIDs = append(historySessionIDs, fallbackID)
+		}
+		for _, aliasID := range aliasIDs {
+			if cliproxysession.IsVerifiedAntigravityFNVAlias(canonicalID, aliasID) ||
+				cliproxysession.IsVerifiedAntigravityFNVAlias(aliasID, canonicalID) {
+				historySessionIDs = append(historySessionIDs, aliasID)
+			}
+		}
+		historyCacheKeys := make([]string, 0, 3+len(aliasKeys))
+		historyCacheKeys = append(historyCacheKeys, canonicalCacheKey)
+		if cacheKey != canonicalCacheKey {
+			historyCacheKeys = append(historyCacheKeys, cacheKey)
+		}
+		if fallbackKey != "" && !isSubagent && !isFork {
+			historyCacheKeys = append(historyCacheKeys, fallbackKey)
+		}
+		historyCacheKeys = append(historyCacheKeys, aliasKeys...)
+		failoverFromAuthID = s.cache.failedSessionOwner(historyProviders, historySessionIDs, historyCacheKeys, callerScope)
+		if failoverFromAuthID == "" {
+			if prevAuthID, _, hasReleased := s.cache.releasedSessionHistory(historyProviders, historySessionIDs, callerScope); hasReleased && prevAuthID != "" {
+				failoverFromAuthID = prevAuthID
+			}
+		}
+	}
+	auth, advice, err := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failoverFromAuthID, &reservation, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3342,7 +3395,19 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 	fallbackAuths := highestPriorityAuths(available)
-	auth, advice, errPick := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failedOverFromAuthID, reservation, preservedAuthID != "")
+	failoverFromAuthID := failedOverFromAuthID
+	if !ok && failoverFromAuthID == "" && s.matcher != nil {
+		for _, targetNS := range []string{namespace, agNamespace} {
+			if targetNS == "" {
+				continue
+			}
+			if prevAuthID, _, hasReleased := s.matcher.ReleasedHistory(targetNS, fingerprints, minPrefixLength); hasReleased && prevAuthID != "" {
+				failoverFromAuthID = prevAuthID
+				break
+			}
+		}
+	}
+	auth, advice, errPick := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failoverFromAuthID, reservation, preservedAuthID != "")
 	if errPick != nil {
 		return nil, true, errPick
 	}

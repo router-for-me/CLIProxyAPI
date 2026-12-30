@@ -56,6 +56,7 @@ type SessionCache struct {
 	releasedAuths            *sessionReleaseTracker
 	releasedUnprotectedAuths *authModelReleaseTracker
 	releasedHistory          *sessionHistoryTracker
+	failedOwners             *sessionHistoryTracker
 	protectModel             func(string) bool
 }
 
@@ -419,6 +420,9 @@ func (c *SessionCache) ensureInitializedLocked() {
 	}
 	if c.releasedHistory == nil {
 		c.releasedHistory = newSessionHistoryTracker(c.maxEntries)
+	}
+	if c.failedOwners == nil {
+		c.failedOwners = newSessionHistoryTracker(c.maxEntries)
 	}
 }
 
@@ -1691,6 +1695,17 @@ func (c *SessionCache) setAliasesLocked(authID string, binding sessionBinding, r
 			c.releasedHistory.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
 		}
 	}
+	if recordSelection && c.failedOwners != nil {
+		for _, sid := range bindingIdentitySessionIDs(binding) {
+			c.failedOwners.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
+		}
+		for _, sid := range binding.primaryKeySessionIDs {
+			c.failedOwners.delete(sessionHistoryKey(binding.provider, sid, binding.callerScope))
+		}
+		for _, alias := range aliases {
+			c.failedOwners.delete(alias)
+		}
+	}
 	// Preserve verified alias reachability without refreshing sibling TTLs or
 	// letting their old credential become eligible again.
 	for _, peer := range stalePeers {
@@ -2229,14 +2244,14 @@ func (c *SessionCache) CompareAndDelete(sessionID, expectedAuthID string) bool {
 	if !ok || entry.authID != expectedAuthID {
 		return false
 	}
-	c.removeAliasGroupLocked(entry)
-
 	surviving := make([]string, 0, len(entry.aliases))
 	for _, alias := range entry.aliases {
 		if alias != sessionID {
 			surviving = append(surviving, alias)
 		}
 	}
+	c.recordFailedOwnerLocked(entry, sessionID, surviving)
+	c.removeAliasGroupLocked(entry)
 	if len(surviving) > 0 {
 		survivingBinding := removeDeletedKeyFromBinding(entry.binding, sessionID, surviving)
 		c.replaceAliasGroupsLocked(entry.authID, entry.expiresAt, surviving, survivingBinding, entry.crossAccount)
@@ -2282,6 +2297,64 @@ func sessionHistoryKey(provider, sessionID, callerScope string) string {
 		return ""
 	}
 	return callerScope + "\x00" + provider + "\x00" + sessionID
+}
+
+func (c *SessionCache) recordFailedOwnerLocked(group sessionEntry, deletedKey string, surviving []string) {
+	if c == nil || c.failedOwners == nil || group.authID == "" {
+		return
+	}
+	c.failedOwners.record(deletedKey, group.authID, false)
+	if len(surviving) == 0 {
+		for _, sid := range bindingIdentitySessionIDs(group.binding) {
+			c.failedOwners.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false)
+		}
+		for _, sid := range group.binding.primaryKeySessionIDs {
+			c.failedOwners.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false)
+		}
+		return
+	}
+	if sid := group.binding.primaryKeySessionIDs[deletedKey]; sid != "" {
+		c.failedOwners.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false)
+	}
+	if deletedSID := group.binding.aliasKeySessionIDs[deletedKey]; deletedSID != "" {
+		for _, key := range surviving {
+			if group.binding.aliasKeySessionIDs[key] == deletedSID {
+				return
+			}
+		}
+		c.failedOwners.record(sessionHistoryKey(group.binding.provider, deletedSID, group.binding.callerScope), group.authID, false)
+	}
+}
+
+func (c *SessionCache) failedSessionOwner(providers []string, sessionIDs []string, cacheKeys []string, callerScopes ...string) string {
+	if c == nil || (len(sessionIDs) == 0 && len(cacheKeys) == 0) {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.failedOwners == nil {
+		return ""
+	}
+	scope := sessionBindingCallerScope(callerScopes)
+	for _, sid := range sessionIDs {
+		if sid == "" {
+			continue
+		}
+		for _, provider := range providers {
+			if authID, _, ok := c.failedOwners.get(sessionHistoryKey(provider, sid, scope)); ok && authID != "" {
+				return authID
+			}
+		}
+		if authID, _, ok := c.failedOwners.get(sessionHistoryKey("", sid, scope)); ok && authID != "" {
+			return authID
+		}
+	}
+	for _, key := range cacheKeys {
+		if authID, _, ok := c.failedOwners.get(key); ok && authID != "" {
+			return authID
+		}
+	}
+	return ""
 }
 
 func (c *SessionCache) recordReleasedGroupHistoryLocked(group sessionEntry) {
