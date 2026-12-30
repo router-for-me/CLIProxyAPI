@@ -2255,7 +2255,7 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 			}
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, fmt.Errorf("aicode token exchange in-band error: %s", rpcErr.Summary())
 		}
-		accessToken, expiresIn, errGrant := antigravity.ParseAICodeTokenGrantForScope(bodyBytes, tokenScope)
+		accessToken, expiresAt, errGrant := sdkauth.ParseAntigravityAICodeGrantForScope(bodyBytes, reqStart, tokenScope)
 		if errors.Is(errGrant, antigravity.ErrUnusableAICodeTokenGrant) {
 			markAntigravityAICodeScopeInsufficient(credKey, antigravityNowFunc())
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusScopeInsufficient}, errGrant
@@ -2266,7 +2266,6 @@ func acquireAntigravityAICodeAccessTokenForScope(ctx context.Context, credKey, r
 		if errGrant != nil {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusTransientError}, errGrant
 		}
-		expiresAt := antigravity.AICodeTokenExpiresAt(reqStart, expiresIn)
 		commitNow := antigravityNowFunc()
 		if !expiresAt.After(commitNow) {
 			return tokenFlightResult{status: sdkauth.AntigravityProbeStatusAuthError}, antigravity.ErrInvalidAICodeToken
@@ -2344,7 +2343,7 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	}
 	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
 	// Business AICode rejects the AICode-only token the consumer hosts require.
-	tokenScope := antigravity.AICodeTokenScope(helps.IsAntigravityBusinessAICodeHost(baseURL))
+	tokenScope := sdkauth.AntigravityAICodeTokenScope(baseURL)
 	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessTokenForScope(ctx, credKey, refreshToken, proxyURL, auth.Metadata, tokenScope, tokenUA)
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {

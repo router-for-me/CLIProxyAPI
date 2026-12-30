@@ -172,6 +172,19 @@ func (e *GrantAcquisitionError) Unwrap() error { return e.Err }
 
 const AntigravityAICodeScope = antigravity.AICodeScope
 
+// AntigravityBusinessAICodeScope is the single scope a Business AICode host
+// accepts in place of AntigravityAICodeScope.
+const AntigravityBusinessAICodeScope = antigravity.BusinessAICodeScope
+
+// AntigravityAICodeTokenScope returns the single scope of the downscoped token
+// the AICode route at baseURL accepts. Pass it to
+// NewAntigravityAICodeGrantRequestForScope and
+// ParseAntigravityAICodeGrantForScope so the exchange asks for, and then
+// requires, the same scope.
+func AntigravityAICodeTokenScope(baseURL string) string {
+	return antigravity.AICodeTokenScope(IsBusinessAICodeBaseURL(baseURL))
+}
+
 func antigravityRefreshForm(grant string) url.Values {
 	return antigravityRefreshFormForMetadata(grant, nil)
 }
@@ -242,9 +255,24 @@ const AntigravityAICodeGrantMaxSeconds = antigravity.AICodeTokenMaxTTLSeconds
 
 var ErrAntigravityAICodeScope = antigravity.ErrUnusableAICodeTokenGrant
 
+// ErrAntigravityAICodeTokenInvalid indicates that the exchange returned no
+// usable access token or lifetime.
+var ErrAntigravityAICodeTokenInvalid = antigravity.ErrInvalidAICodeToken
+
 // ParseAntigravityAICodeGrant validates the exact scope, token and bounded expiry.
 func ParseAntigravityAICodeGrant(body []byte, requestedAt time.Time) (string, time.Time, error) {
-	token, seconds, err := antigravity.ParseAICodeTokenGrant(body)
+	return ParseAntigravityAICodeGrantForScope(body, requestedAt, antigravity.AICodeScope)
+}
+
+// ParseAntigravityAICodeGrantForScope validates the response to an exchange
+// made with NewAntigravityAICodeGrantRequestForScope: the grant must carry
+// exactly scope, or ErrAntigravityAICodeScope is returned. An empty scope is the
+// consumer AICode scope, as it is for the request.
+func ParseAntigravityAICodeGrantForScope(body []byte, requestedAt time.Time, scope string) (string, time.Time, error) {
+	if scope = strings.TrimSpace(scope); scope == "" {
+		scope = antigravity.AICodeScope
+	}
+	token, seconds, err := antigravity.ParseAICodeTokenGrantForScope(body, scope)
 	if err != nil {
 		return "", time.Time{}, err
 	}
