@@ -44,10 +44,9 @@ func (e *GeminiExecutor) executeGeminiResponsesCompaction(ctx context.Context, a
 	state.Options, state.Decision = opts, decision
 	sourceReq := req
 	sourceReq.Payload = source
+	// Capture client identity before summary preparation can remove source fields.
+	// Without one, let replay derive its fallback from translated Gemini contents.
 	state.ReplaySessionKey = antigravityReasoningReplayClientSessionKey(ctx, sourceReq, opts)
-	if state.ReplaySessionKey == "" {
-		state.ReplaySessionKey = antigravityReasoningReplayScopeFromPayload(baseModel, source).sessionKey
-	}
 	summaryPayload, errPrepare := helps.PrepareGeminiCompactionSummaryPayload(source, baseModel, decision)
 	if errPrepare != nil {
 		return resp, statusErr{code: http.StatusBadRequest, msg: errPrepare.Error()}
