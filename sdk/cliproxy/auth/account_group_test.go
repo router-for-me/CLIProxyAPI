@@ -1007,3 +1007,160 @@ func TestClaudeAccountGroupingLCPFirstTurnFailoverPreservesOwner(t *testing.T) {
 		t.Fatalf("LCP retry after first-turn failure = (%v, %v), want sibling %q", retry, errRetry, pool.aStandby)
 	}
 }
+
+func TestAccountGroupStorageIndependentTransitions(t *testing.T) {
+	now := time.Now()
+	accountUUID := uuid.NewString()
+	orgUUID := uuid.NewString()
+	first := claudeLoginAuth("a-2", accountUUID, now.Add(-2*time.Hour))
+	first.Metadata["organization_uuid"] = orgUUID
+	second := claudeLoginAuth("a-1", accountUUID, now.Add(-time.Hour))
+	second.Metadata["organization_uuid"] = orgUUID
+	disabled := claudeLoginAuth("a-disabled", accountUUID, now.Add(-30*time.Minute))
+	disabled.Metadata["organization_uuid"] = orgUUID
+	disabled.Disabled = true
+	disabled.Status = StatusDisabled
+	unauth := claudeLoginAuth("a-unauth", accountUUID, now.Add(-15*time.Minute))
+	unauth.Metadata["organization_uuid"] = orgUUID
+	unauth.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized"}
+	unauth.Status = StatusError
+	unauth.Unavailable = true
+	unauth.RequiresSignIn = true
+	otherGroup := claudeLoginAuth("b-1", uuid.NewString(), now.Add(-2*time.Hour))
+
+	if AccountGroupKey(first) == "" || AccountGroupKey(first) != AccountGroupKey(second) || AccountGroupKey(first) == AccountGroupKey(otherGroup) {
+		t.Fatalf("unexpected AccountGroupKey results: first=%q second=%q other=%q", AccountGroupKey(first), AccountGroupKey(second), AccountGroupKey(otherGroup))
+	}
+	if !AccountLoginBefore(first, second) || AccountLoginBefore(second, first) {
+		t.Fatal("AccountLoginBefore did not order earlier login first")
+	}
+
+	peers := []*Auth{first, second, disabled, unauth, otherGroup}
+	retryAfter := time.Hour
+	credScope, changed := ApplyCredentialResultToAccountGroup(first, peers, Result{
+		AuthID:          first.ID,
+		Provider:        "claude",
+		Model:           accountGroupTestModel,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retryAfter,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"},
+	}, now, CredentialResultPolicy{})
+	if !credScope || len(changed) != 1 || changed[0].ID != second.ID {
+		t.Fatalf("credential cooldown changed = (%v, %+v), want only %q", credScope, changed, second.ID)
+	}
+	if second.Quota.Reason != "credential_quota" || otherGroup.Quota.Exceeded || disabled.Quota.Exceeded {
+		t.Fatalf("unexpected peer quota states: second=%+v other=%+v disabled=%+v", second.Quota, otherGroup.Quota, disabled.Quota)
+	}
+
+	// DisableCooling suppresses propagation.
+	probe := claudeLoginAuth("a-probe", accountUUID, now)
+	probe.Metadata["organization_uuid"] = orgUUID
+	if got := ApplyAccountGroupQuotaCooldown(first, []*Auth{probe}, accountGroupTestModel, true, now, CredentialResultPolicy{DisableCooling: true}); len(got) != 0 || probe.Quota.Exceeded {
+		t.Fatalf("DisableCooling propagated cooldown: changed=%+v quota=%+v", got, probe.Quota)
+	}
+
+	// Verified recovery clears the eligible sibling without touching unauthorized or disabled peers.
+	_, released := ApplyCredentialResultToAccountGroup(first, peers, Result{
+		AuthID:            first.ID,
+		Provider:          "claude",
+		Model:             accountGroupTestModel,
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	}, now, CredentialResultPolicy{})
+	if len(released) != 1 || released[0].ID != second.ID || second.Quota.Exceeded {
+		t.Fatalf("credential release = %+v second.Quota=%+v, want %q released", released, second.Quota, second.ID)
+	}
+
+	// Model-scoped cooldown and release work standalone as well.
+	modelScope, modelChanged := ApplyCredentialResultToAccountGroup(first, []*Auth{second, otherGroup}, Result{
+		AuthID:          first.ID,
+		Provider:        "claude",
+		Model:           accountGroupTestModel,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retryAfter,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit reached"},
+	}, now, CredentialResultPolicy{})
+	if modelScope || len(modelChanged) != 1 || modelChanged[0].ID != second.ID {
+		t.Fatalf("model cooldown changed = (%v, %+v), want only %q", modelScope, modelChanged, second.ID)
+	}
+	if _, modelReleased := ApplyCredentialResultToAccountGroup(first, []*Auth{second, otherGroup}, Result{
+		AuthID:            first.ID,
+		Provider:          "claude",
+		Model:             accountGroupTestModel,
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	}, now, CredentialResultPolicy{}); len(modelReleased) != 1 || modelReleased[0].ID != second.ID {
+		t.Fatalf("model release = %+v, want only %q", modelReleased, second.ID)
+	}
+	if state := existingModelState(second, accountGroupTestModel); state != nil && state.Quota.Exceeded {
+		t.Fatalf("second model quota remained exceeded after standalone release: %+v", state.Quota)
+	}
+}
+
+func TestClaudeAccountGroupingRejectsSupersededCooldownSnapshot(t *testing.T) {
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			for _, preCoolStandby := range []bool{false, true} {
+				name := "standby-uncooked"
+				if preCoolStandby {
+					name = "standby-cooled"
+				}
+				t.Run(name, func(t *testing.T) {
+					model := "claude-account-group-stale-snap-" + uuid.NewString()
+					manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+					// Record the 429 on aPrimary and snapshot it before propagation.
+					retryAfter := time.Hour
+					markAccountGroupQuota(manager, pool.aPrimary, scope.credentialScope, model, retryAfter)
+					staleSnapshot := mustAccountGroupAuth(t, manager, pool.aPrimary).Clone()
+					if !preCoolStandby {
+						// Simulate a paused 429 that had not yet reached aStandby.
+						manager.mu.Lock()
+						standby := manager.auths[pool.aStandby]
+						standby.Quota = QuotaState{}
+						standby.ModelStates = nil
+						standby.Unavailable = false
+						standby.Status = StatusActive
+						standby.LastError = nil
+						standby.StatusMessage = ""
+						manager.mu.Unlock()
+					}
+
+					// Operator verify clears the quota on the live reporter (and standby if cooled).
+					manager.MarkResult(context.Background(), Result{
+						AuthID:            pool.aPrimary,
+						Provider:          "claude",
+						Model:             model,
+						ExecutionSeq:      manager.NextExecutionSeq(),
+						Success:           true,
+						OperatorVerify:    true,
+						CompletedResponse: true,
+					})
+					assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+					assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+
+					// Resuming propagation with the obsolete snapshot must not re-cool aStandby.
+					manager.coolAccountGroupSiblings(context.Background(), staleSnapshot, model, "", scope.credentialScope)
+					assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+					standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+					if standby.Quota.Exceeded {
+						t.Fatalf("stale snapshot re-cooled standby credential quota: %+v", standby.Quota)
+					}
+					if state := existingModelState(standby, model); state != nil && state.Quota.Exceeded {
+						t.Fatalf("stale snapshot re-cooled standby model quota: %+v", state.Quota)
+					}
+				})
+			}
+		})
+	}
+}

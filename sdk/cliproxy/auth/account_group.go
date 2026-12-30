@@ -27,11 +27,8 @@ func AuthLoginTime(auth *Auth) (time.Time, bool) {
 	return parsed, true
 }
 
-// accountGroupKey returns the quota identity shared by every login of one Claude account, or
-// "" when auth forms its own group. Logins group on account_uuid within one organization,
-// because one account can log into several organizations and each organization has its own
-// quota. Other providers are never grouped.
-func accountGroupKey(auth *Auth) string {
+// AccountGroupKey returns the quota identity shared by every login of one Claude account, or "" when auth forms its own group. Logins group on account_uuid within one organization, because one account can log into several organizations and each organization has its own quota. Other providers are never grouped.
+func AccountGroupKey(auth *Auth) string {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
 		return ""
 	}
@@ -44,12 +41,12 @@ func accountGroupKey(auth *Auth) string {
 	return "claude\x00" + account + "\x00" + strings.ToLower(strings.TrimSpace(organization))
 }
 
-// accountLoginBefore reports whether login a ranks before login b within an account group.
-// Logins with a recorded login time rank first, earliest first; logins without one rank
-// after them by auth ID, which is also the tie-break. The ID is used rather than CreatedAt
-// because file-backed stores derive CreatedAt from the file modification time, which every
-// token refresh rewrites, so it would reorder the group on each refresh.
-func accountLoginBefore(a, b *Auth) bool {
+func accountGroupKey(auth *Auth) string {
+	return AccountGroupKey(auth)
+}
+
+// AccountLoginBefore reports whether login a ranks before login b within an account group. Logins with a recorded login time rank first, earliest first; logins without one rank after them by auth ID, which is also the tie-break. The ID is used rather than CreatedAt because file-backed stores derive CreatedAt from the file modification time, which every token refresh rewrites, so it would reorder the group on each refresh.
+func AccountLoginBefore(a, b *Auth) bool {
 	aTime, aOK := AuthLoginTime(a)
 	bTime, bOK := AuthLoginTime(b)
 	if aOK != bOK {
@@ -59,6 +56,10 @@ func accountLoginBefore(a, b *Auth) bool {
 		return aTime.Before(bTime)
 	}
 	return a.ID < b.ID
+}
+
+func accountLoginBefore(a, b *Auth) bool {
+	return AccountLoginBefore(a, b)
 }
 
 // collapseAccountGroups keeps only the first login, in login order, of each account group in
@@ -143,43 +144,197 @@ func scheduledAccountLeaderPredicate(entries []*scheduledAuth, predicate func(*s
 	}
 }
 
-// coolAccountGroupSiblings copies the quota cooldown that a quota 429 just recorded on reporter
-// to every other login of its account group, because the logins share one quota and a standby
-// would fail the same way. A credential-scoped report cools each sibling as a whole credential;
-// a model-scoped report (model-level cooling) cools only modelKey on each sibling. Siblings keep
-// the reporter's reset time and backoff level, and a longer cooldown a sibling already holds is
-// kept. Disabled, terminally unauthorised and cooling-exempt siblings are left untouched. Like
-// the reporter, each sibling's scheduler shards for modelKey and routeModel are refreshed and its
-// model registry projections are reapplied.
+func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialScope bool, now time.Time) (QuotaState, *Error, string, uint64, bool) {
+	if reporter == nil {
+		return QuotaState{}, nil, "", 0, false
+	}
+	if credentialScope {
+		if reporter.Quota.Reason != "credential_quota" || !reporter.Quota.NextRecoverAt.After(now) {
+			return QuotaState{}, nil, "", 0, false
+		}
+		return reporter.Quota, reporter.LastError, reporter.StatusMessage, reporter.cooldownRecordedSeq, true
+	}
+	state := existingModelState(reporter, modelKey)
+	if modelKey == "" || state == nil || !state.Quota.Exceeded || !state.Quota.NextRecoverAt.After(now) {
+		return QuotaState{}, nil, "", 0, false
+	}
+	return state.Quota, state.LastError, state.StatusMessage, state.cooldownRecordedSeq, true
+}
+
+func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallbackSeq uint64, now time.Time) bool {
+	if sibling == nil || sibling.Quota.Reason != "credential_quota" || !sibling.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
+		return false
+	}
+	if effectiveCredQuotaForceUntil(sibling).After(now) || sibling.quotaForceCooldownUntil.After(now) {
+		return false
+	}
+	releaseCredentialQuota(sibling, sibling.Clone(), now, false)
+	recoverySeq := executionSeq
+	if recoverySeq == 0 && reporter != nil {
+		recoverySeq = reporter.quotaResetSeq
+	}
+	if recoverySeq == 0 {
+		recoverySeq = fallbackSeq
+	}
+	if recoverySeq > sibling.quotaResetSeq {
+		sibling.quotaResetSeq = recoverySeq
+	}
+	return true
+}
+
+func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executionSeq, fallbackSeq uint64, now time.Time) bool {
+	if sibling == nil || modelKey == "" {
+		return false
+	}
+	state := existingModelState(sibling, modelKey)
+	if state == nil || state.Status == StatusDisabled || !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq {
+		return false
+	}
+	if state.quotaForceCooldownUntil.After(now) {
+		return false
+	}
+	recoverySeq := executionSeq
+	if recoverySeq == 0 && reporter != nil {
+		if reporterState := existingModelState(reporter, modelKey); reporterState != nil {
+			if reporterState.quotaResetSeq > 0 {
+				recoverySeq = reporterState.quotaResetSeq
+			} else if reporterState.availabilityRecoveredSeq > 0 {
+				recoverySeq = reporterState.availabilityRecoveredSeq
+			}
+		}
+	}
+	if recoverySeq == 0 {
+		recoverySeq = fallbackSeq
+	}
+	nonQuotaUntil := state.nonQuotaCooldownUntil
+	forceUntil := state.forceCooldownUntil
+	if nonQuotaUntil.After(now) || forceUntil.After(now) {
+		applyCooldownFields(&state.Quota, QuotaState{})
+		retryUntil := nonQuotaUntil
+		if forceUntil.After(retryUntil) {
+			retryUntil = forceUntil
+		}
+		state.NextRetryAfter = retryUntil
+		state.Unavailable = true
+		state.Status = StatusError
+		state.UpdatedAt = now
+		if recoverySeq > state.quotaResetSeq {
+			state.quotaResetSeq = recoverySeq
+		}
+	} else {
+		resetModelState(state, now)
+		if recoverySeq > state.quotaResetSeq {
+			state.quotaResetSeq = recoverySeq
+		}
+		if recoverySeq > state.availabilityRecoveredSeq {
+			state.availabilityRecoveredSeq = recoverySeq
+		}
+	}
+	updateAggregatedAvailability(sibling, now)
+	if !sibling.Disabled && sibling.Status != StatusDisabled && !sibling.Unavailable && !hasUnauthorizedAuthFailure(sibling) &&
+		(!hasModelError(sibling, now) || recoveredModelSummary(sibling, now)) && !effectiveAuthForceUntil(sibling).After(now) {
+		sibling.LastError = nil
+		sibling.StatusMessage = ""
+		sibling.Status = StatusActive
+	}
+	return true
+}
+
+// ApplyAccountGroupQuotaCooldown mirrors an active quota cooldown from reporter onto every eligible peer in the same account group without requiring a Manager. Disabled, terminally unauthorized, self, and other-group peers are skipped, and no peers change when policy.DisableCooling is true.
+func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string, credentialScope bool, now time.Time, policy CredentialResultPolicy) []*Auth {
+	group := AccountGroupKey(reporter)
+	if group == "" || now.IsZero() || policy.DisableCooling {
+		return nil
+	}
+	modelKey := canonicalModelKey(model)
+	cooldown, lastErr, statusMessage, recordedSeq, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
+	if !ok {
+		return nil
+	}
+	var changed []*Auth
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		var updated bool
+		if credentialScope {
+			updated = applySiblingCredentialQuota(peer, cooldown, lastErr, statusMessage, recordedSeq, now)
+		} else {
+			updated = applySiblingModelQuota(peer, modelKey, cooldown, lastErr, statusMessage, recordedSeq, now)
+		}
+		if updated {
+			peer.UpdatedAt = now
+			changed = append(changed, peer)
+		}
+	}
+	return changed
+}
+
+// ApplyAccountGroupQuotaRelease mirrors a verified quota release from reporter onto every eligible peer in the same account group without requiring a Manager. Independent per-login failures and newer cooldowns recorded after executionSeq are preserved.
+func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, credentialScope bool, executionSeq uint64, now time.Time, policy CredentialResultPolicy) []*Auth {
+	group := AccountGroupKey(reporter)
+	if group == "" || now.IsZero() || policy.DisableCooling {
+		return nil
+	}
+	modelKey := canonicalModelKey(model)
+	if !credentialScope && modelKey == "" {
+		return nil
+	}
+	var changed []*Auth
+	for _, peer := range peers {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
+			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+			continue
+		}
+		var updated bool
+		if credentialScope {
+			updated = releaseSiblingCredentialQuota(peer, reporter, executionSeq, 0, now)
+		} else {
+			updated = releaseSiblingModelQuota(peer, reporter, modelKey, executionSeq, 0, now)
+		}
+		if updated {
+			peer.UpdatedAt = now
+			changed = append(changed, peer)
+		}
+	}
+	return changed
+}
+
+// ApplyCredentialResultToAccountGroup applies result to reporter using the standalone availability rules and propagates resulting quota cooldowns or verified quota releases to eligible peers in the same account group.
+func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result Result, now time.Time, policy CredentialResultPolicy) (credentialScope bool, changedPeers []*Auth) {
+	if reporter == nil || now.IsZero() {
+		return false, nil
+	}
+	modelKey := canonicalModelKey(result.Model)
+	effect := applyCredentialResult(context.Background(), reporter, result, modelKey, now, nil, policy, rejectsAccessToken(result), func() uint64 { return 0 })
+	if !result.Success && isQuotaCooldownResultError(result.Error) {
+		changedPeers = ApplyAccountGroupQuotaCooldown(reporter, peers, modelKey, effect.credentialScope, now, policy)
+	} else if effect.releasedCredentialQuota {
+		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, true, result.ExecutionSeq, now, policy)
+	} else if effect.releasedModelQuota && modelKey != "" {
+		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, false, result.ExecutionSeq, now, policy)
+	}
+	return effect.credentialScope, changedPeers
+}
+
+// coolAccountGroupSiblings copies the quota cooldown that a quota 429 just recorded on reporter to every other login of its account group, because the logins share one quota and a standby would fail the same way. A credential-scoped report cools each sibling as a whole credential; a model-scoped report (model-level cooling) cools only modelKey on each sibling. Siblings keep the reporter's reset time and backoff level, and a longer cooldown a sibling already holds is kept. Disabled, terminally unauthorised and cooling-exempt siblings are left untouched. Like the reporter, each sibling's scheduler shards for modelKey and routeModel are refreshed and its model registry projections are reapplied.
 //
-// It must be called without the manager or any auth mutation lock held: it takes one sibling's
-// mutation lock at a time, so concurrent reports from two siblings cannot deadlock.
+// It must be called without the manager or any auth mutation lock held: it takes one sibling's mutation lock at a time, so concurrent reports from two siblings cannot deadlock.
 func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, modelKey, routeModel string, credentialScope bool) {
 	if m == nil || accountGroupKey(reporter) == "" {
 		return
 	}
 	now := time.Now()
-	var cooldown QuotaState
-	var lastErr *Error
-	var statusMessage string
-	var recordedSeq uint64
-	if credentialScope {
-		if reporter.Quota.Reason != "credential_quota" || !reporter.Quota.NextRecoverAt.After(now) {
-			return
-		}
-		cooldown = reporter.Quota
-		lastErr = reporter.LastError
-		statusMessage = reporter.StatusMessage
-		recordedSeq = reporter.cooldownRecordedSeq
-	} else {
-		state := existingModelState(reporter, modelKey)
-		if modelKey == "" || state == nil || !state.Quota.Exceeded || !state.Quota.NextRecoverAt.After(now) {
-			return
-		}
-		cooldown = state.Quota
-		lastErr = state.LastError
-		statusMessage = state.StatusMessage
-		recordedSeq = state.cooldownRecordedSeq
+	cooldown, lastErr, statusMessage, recordedSeq, ok := extractReporterQuotaCooldown(reporter, modelKey, credentialScope, now)
+	if !ok {
+		return
 	}
 
 	var targetModels []string
@@ -190,6 +345,29 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 		}
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, credentialScope, func(sibling *Auth, seq uint64) bool {
+		// Revalidate the live reporter under the manager lock so a stale 429 snapshot cannot re-cool siblings after a subsequent verified recovery cleared the quota.
+		liveReporter := m.auths[reporter.ID]
+		if liveReporter == nil {
+			return false
+		}
+		if credentialScope {
+			if liveReporter.Quota.Reason != "credential_quota" || !liveReporter.Quota.NextRecoverAt.After(now) {
+				return false
+			}
+			if recordedSeq > 0 && liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq {
+				return false
+			}
+		} else {
+			liveState := existingModelState(liveReporter, modelKey)
+			if liveState == nil || !liveState.Quota.Exceeded || !liveState.Quota.NextRecoverAt.After(now) {
+				return false
+			}
+			if recordedSeq > 0 && ((liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq) ||
+				(liveState.quotaResetSeq > 0 && recordedSeq <= liveState.quotaResetSeq) ||
+				(liveState.availabilityRecoveredSeq > 0 && recordedSeq <= liveState.availabilityRecoveredSeq)) {
+				return false
+			}
+		}
 		effectiveSeq := recordedSeq
 		if effectiveSeq == 0 {
 			effectiveSeq = seq
@@ -201,14 +379,7 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 	})
 }
 
-// releaseAccountGroupSiblingQuota mirrors a credential_quota release on reporter, proven by a
-// completed operator verify, to every other login of its account group: the logins share one
-// quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was
-// recorded after the verify was dispatched (executionSeq at or below the sibling's recorded
-// sequence) keeps it, as the reporter would, and a sibling under an active forced quota
-// cooldown keeps it as well. Disabled and terminally unauthorised siblings are
-// left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so
-// per-login auth failures survive.
+// releaseAccountGroupSiblingQuota mirrors a credential_quota release on reporter, proven by a completed operator verify, to every other login of its account group: the logins share one quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was recorded after the verify was dispatched (executionSeq at or below the sibling's recorded sequence) keeps it, as the reporter would, and a sibling under an active forced quota cooldown keeps it as well. Disabled and terminally unauthorised siblings are left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so per-login auth failures survive.
 //
 // It must be called without the manager or any auth mutation lock held.
 func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter *Auth, executionSeq uint64) {
@@ -217,27 +388,7 @@ func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter 
 	}
 	now := time.Now()
 	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, seq uint64) bool {
-		if sibling.Quota.Reason != "credential_quota" || !sibling.Quota.NextRecoverAt.After(now) {
-			return false
-		}
-		if executionSeq > 0 && sibling.cooldownRecordedSeq > 0 && executionSeq <= sibling.cooldownRecordedSeq {
-			return false
-		}
-		if effectiveCredQuotaForceUntil(sibling).After(now) || sibling.quotaForceCooldownUntil.After(now) {
-			return false
-		}
-		releaseCredentialQuota(sibling, sibling.Clone(), now, false)
-		recoverySeq := executionSeq
-		if recoverySeq == 0 {
-			recoverySeq = reporter.quotaResetSeq
-		}
-		if recoverySeq == 0 {
-			recoverySeq = seq
-		}
-		if recoverySeq > sibling.quotaResetSeq {
-			sibling.quotaResetSeq = recoverySeq
-		}
-		return true
+		return releaseSiblingCredentialQuota(sibling, reporter, executionSeq, seq, now)
 	})
 }
 
@@ -253,61 +404,8 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 	if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
 		targetModels = append(targetModels, routeKey)
 	}
-	reporterState := existingModelState(reporter, modelKey)
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, false, func(sibling *Auth, seq uint64) bool {
-		state := existingModelState(sibling, modelKey)
-		if state == nil || state.Status == StatusDisabled || !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
-			return false
-		}
-		if executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq {
-			return false
-		}
-		if state.quotaForceCooldownUntil.After(now) {
-			return false
-		}
-		recoverySeq := executionSeq
-		if recoverySeq == 0 && reporterState != nil {
-			if reporterState.quotaResetSeq > 0 {
-				recoverySeq = reporterState.quotaResetSeq
-			} else if reporterState.availabilityRecoveredSeq > 0 {
-				recoverySeq = reporterState.availabilityRecoveredSeq
-			}
-		}
-		if recoverySeq == 0 {
-			recoverySeq = seq
-		}
-		nonQuotaUntil := state.nonQuotaCooldownUntil
-		forceUntil := state.forceCooldownUntil
-		if nonQuotaUntil.After(now) || forceUntil.After(now) {
-			applyCooldownFields(&state.Quota, QuotaState{})
-			retryUntil := nonQuotaUntil
-			if forceUntil.After(retryUntil) {
-				retryUntil = forceUntil
-			}
-			state.NextRetryAfter = retryUntil
-			state.Unavailable = true
-			state.Status = StatusError
-			state.UpdatedAt = now
-			if recoverySeq > state.quotaResetSeq {
-				state.quotaResetSeq = recoverySeq
-			}
-		} else {
-			resetModelState(state, now)
-			if recoverySeq > state.quotaResetSeq {
-				state.quotaResetSeq = recoverySeq
-			}
-			if recoverySeq > state.availabilityRecoveredSeq {
-				state.availabilityRecoveredSeq = recoverySeq
-			}
-		}
-		updateAggregatedAvailability(sibling, now)
-		if !sibling.Disabled && sibling.Status != StatusDisabled && !sibling.Unavailable && !hasUnauthorizedAuthFailure(sibling) &&
-			(!hasModelError(sibling, now) || recoveredModelSummary(sibling, now)) && !effectiveAuthForceUntil(sibling).After(now) {
-			sibling.LastError = nil
-			sibling.StatusMessage = ""
-			sibling.Status = StatusActive
-		}
-		return true
+		return releaseSiblingModelQuota(sibling, reporter, modelKey, executionSeq, seq, now)
 	})
 }
 
@@ -370,9 +468,11 @@ func (m *Manager) updateAccountGroupSiblings(ctx context.Context, reporter *Auth
 	}
 }
 
-// applySiblingCredentialQuota cools sibling as a whole credential until cooldown.NextRecoverAt
-// and reports whether anything changed. The caller holds the manager lock.
+// applySiblingCredentialQuota cools sibling as a whole credential until cooldown.NextRecoverAt and reports whether anything changed. The caller holds the manager lock.
 func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Error, statusMessage string, seq uint64, now time.Time) bool {
+	if seq > 0 && sibling.quotaResetSeq > 0 && seq <= sibling.quotaResetSeq {
+		return false
+	}
 	prevActive := sibling.Quota.Exceeded && sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
 	prevRecoverAt := sibling.Quota.NextRecoverAt
 	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) {
@@ -411,6 +511,14 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 
 // applySiblingModelQuota cools modelKey on sibling until cooldown.NextRecoverAt and reports whether anything changed. The caller holds the manager lock.
 func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState, lastErr *Error, statusMessage string, seq uint64, now time.Time) bool {
+	if seq > 0 && sibling.quotaResetSeq > 0 && seq <= sibling.quotaResetSeq {
+		return false
+	}
+	if existing := existingModelState(sibling, modelKey); existing != nil && seq > 0 &&
+		((existing.quotaResetSeq > 0 && seq <= existing.quotaResetSeq) ||
+			(existing.availabilityRecoveredSeq > 0 && seq <= existing.availabilityRecoveredSeq)) {
+		return false
+	}
 	state := ensureModelState(sibling, modelKey)
 	if state.Status == StatusDisabled {
 		return false
