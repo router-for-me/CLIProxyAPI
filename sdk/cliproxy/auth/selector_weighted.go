@@ -101,12 +101,10 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 			}
 		}
 	} else {
-		authID = bound.ID
-		// A binding may bypass priority or transport preference, but its traffic
-		// must only charge peers that compete with it, never another priority tier.
+		// A binding may bypass priority or transport preference, but its traffic must only charge peers that compete with it, never another priority tier.
 		priority := authPriority(bound)
 		for _, auth := range auths {
-			if authPriority(auth) == priority {
+			if auth != nil && authPriority(auth) == priority && authWeight(auth) > 0 {
 				available = append(available, auth)
 			}
 		}
@@ -131,12 +129,35 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 				}
 			}
 		}
+		boundPresent := false
+		for _, auth := range available {
+			if auth != nil && auth.ID == bound.ID {
+				boundPresent = true
+				break
+			}
+		}
+		if !boundPresent {
+			return nil, nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
+		}
+		available = collapseAccountGroups(available)
+		authID = bound.ID
+		if boundGroup := accountGroupKey(bound); boundGroup != "" {
+			for _, candidate := range available {
+				if accountGroupKey(candidate) == boundGroup {
+					authID = candidate.ID
+					break
+				}
+			}
+		}
 	}
 	priority := inferredWeightedPoolPriority(available)
 	key := provider + ":" + canonicalModelLookupKey(weightedSelectorStateModel(ctx, model))
 	picked, pending := s.reserveScoped(key, priority, transportClass, available, authID)
 	if picked == nil {
 		return nil, nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
+	}
+	if bound != nil {
+		return bound, pending, nil
 	}
 	return picked, pending, nil
 }
