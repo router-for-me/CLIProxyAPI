@@ -974,6 +974,7 @@ type lcpHistoryEntry struct {
 	key          string
 	authID       string
 	crossAccount bool
+	expiresAt    time.Time
 }
 
 type lcpHistoryTracker struct {
@@ -994,6 +995,10 @@ func newLCPHistoryTracker(maxEntries int) *lcpHistoryTracker {
 }
 
 func (t *lcpHistoryTracker) record(key, authID string, crossAccount bool) {
+	t.recordWithExpiry(key, authID, crossAccount, time.Time{})
+}
+
+func (t *lcpHistoryTracker) recordWithExpiry(key, authID string, crossAccount bool, expiresAt time.Time) {
 	if t == nil || key == "" || authID == "" {
 		return
 	}
@@ -1003,11 +1008,11 @@ func (t *lcpHistoryTracker) record(key, authID string, crossAccount bool) {
 				crossAccount = true
 			}
 		}
-		elem.Value = lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount}
+		elem.Value = lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt}
 		t.order.MoveToBack(elem)
 		return
 	}
-	elem := t.order.PushBack(lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount})
+	elem := t.order.PushBack(lcpHistoryEntry{key: key, authID: authID, crossAccount: crossAccount, expiresAt: expiresAt})
 	t.entries[key] = elem
 	for t.order.Len() > t.maxEntries {
 		oldest := t.order.Front()
@@ -1022,15 +1027,36 @@ func (t *lcpHistoryTracker) record(key, authID string, crossAccount bool) {
 }
 
 func (t *lcpHistoryTracker) get(key string) (string, bool, bool) {
+	return t.getAt(key, time.Time{})
+}
+
+func (t *lcpHistoryTracker) getAt(key string, now time.Time) (string, bool, bool) {
 	if t == nil || key == "" {
 		return "", false, false
 	}
 	if elem, ok := t.entries[key]; ok {
 		if entry, okEntry := elem.Value.(lcpHistoryEntry); okEntry {
+			if !now.IsZero() && !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+				return "", false, false
+			}
 			return entry.authID, entry.crossAccount, true
 		}
 	}
 	return "", false, false
+}
+
+func (t *lcpHistoryTracker) pruneExpired(now time.Time) {
+	if t == nil || now.IsZero() {
+		return
+	}
+	for elem := t.order.Front(); elem != nil; {
+		next := elem.Next()
+		if entry, ok := elem.Value.(lcpHistoryEntry); ok && !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+			t.order.Remove(elem)
+			delete(t.entries, entry.key)
+		}
+		elem = next
+	}
 }
 
 func (t *lcpHistoryTracker) delete(key string) {
@@ -1777,8 +1803,16 @@ func (m *MerklePrefixMatcher) recordFailedGroupOwnerLocked(group *lcpGroup) {
 	if m == nil || group == nil || group.authID == "" || group.authID == "home-pending" || m.failedOwners == nil {
 		return
 	}
+	now := m.now()
+	expiresAt := group.expiresAt
+	if expiresAt.IsZero() && m.ttl > 0 {
+		expiresAt = now.Add(m.ttl)
+	}
+	if !expiresAt.IsZero() && !now.Before(expiresAt) {
+		return
+	}
 	if group.sessionID != "" {
-		m.failedOwners.record(lcpHistoryKey(group.namespace, group.sessionID), group.authID, false)
+		m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, group.sessionID), group.authID, false, expiresAt)
 	}
 	if len(group.prefixKeys) > 0 {
 		targetIndex := 0
@@ -1787,7 +1821,7 @@ func (m *MerklePrefixMatcher) recordFailedGroupOwnerLocked(group *lcpGroup) {
 		}
 		derivedSessionID := newLCPSessionID(group.namespace, group.prefixKeys[targetIndex])
 		if derivedSessionID != "" && derivedSessionID != group.sessionID {
-			m.failedOwners.record(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, false)
+			m.failedOwners.recordWithExpiry(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, false, expiresAt)
 		}
 	}
 }
@@ -1829,12 +1863,13 @@ func (m *MerklePrefixMatcher) FailedOwner(namespace string, fingerprints []strin
 		targetIndex = minPrefixLength - 1
 	}
 	derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+	now := m.now()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.failedOwners == nil {
 		return "", false
 	}
-	authID, _, found := m.failedOwners.get(lcpHistoryKey(namespace, derivedSessionID))
+	authID, _, found := m.failedOwners.getAt(lcpHistoryKey(namespace, derivedSessionID), now)
 	return authID, found && authID != ""
 }
 
@@ -2890,6 +2925,7 @@ func (m *MerklePrefixMatcher) cleanupLocked(now time.Time) {
 			}
 		}
 	}
+	m.failedOwners.pruneExpired(now)
 }
 
 func minimumAffinityPrefixLength(turns []CanonicalTurn) int {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2655,5 +2656,46 @@ func TestMerklePrefixMatcherRemoveFingerprintsBeforePreservesFailedOwner(t *test
 	}
 	if prev, _, hasReleased := matcher.ReleasedHistory(namespace, fps, minLen); !hasReleased || prev != "auth-b" {
 		t.Fatalf("ReleasedHistory after InvalidateSession = (%q, %v), want (auth-b, true)", prev, hasReleased)
+	}
+}
+
+func TestMerklePrefixMatcherFailedOwnerExpiresWithTTL(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	var nowNano atomic.Int64
+	nowNano.Store(base.UnixNano())
+	clock := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+
+	matcher := NewMerklePrefixMatcherWithConfig(MerklePrefixMatcherConfig{
+		TTL:     10 * time.Minute,
+		NowFunc: clock,
+	})
+	defer matcher.Clear()
+
+	namespace := "lcp:v1:test-failed-owner-ttl:model:caller"
+	turns := turnsFromTexts("sys", "first-user-turn")
+	res := matcher.BindWithResult(namespace, turns, "auth-a")
+	fps, minLen, _, _ := matcher.PrepareExt(turns)
+	if !matcher.RemoveFingerprintsBefore(namespace, fps, "auth-a", res.AccessNumber) {
+		t.Fatal("expected RemoveFingerprintsBefore to remove prefix group")
+	}
+
+	nowNano.Store(base.Add(5 * time.Minute).UnixNano())
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); !ok || owner != "auth-a" {
+		t.Fatalf("FailedOwner before TTL = (%q, %v), want (auth-a, true)", owner, ok)
+	}
+
+	nowNano.Store(base.Add(10 * time.Minute).UnixNano())
+	if owner, ok := matcher.FailedOwner(namespace, fps, minLen); ok || owner != "" {
+		t.Fatalf("FailedOwner at TTL = (%q, %v), want empty", owner, ok)
+	}
+
+	matcher.mu.Lock()
+	matcher.cleanupLocked(clock())
+	remaining := len(matcher.failedOwners.entries)
+	matcher.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("cleanupLocked left %d expired failed-owner entries, want 0", remaining)
 	}
 }

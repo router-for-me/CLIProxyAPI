@@ -3,12 +3,14 @@ package auth
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 const accountGroupTestModel = "claude-account-group-model"
@@ -1659,4 +1661,102 @@ func TestClaudeAccountGroupingPropagatesExistingQuotaWhenIdentityPopulated(t *te
 			t.Fatalf("peer model state = %+v, want propagated model quota shadow until +2h", peerState)
 		}
 	})
+}
+
+func TestClaudeAccountGroupingFailedOwnerExpiresWithSessionTTL(t *testing.T) {
+	base := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	payload := []byte(`{"messages":[{"role":"system","content":"sys-lcp-ttl"},{"role":"user","content":"turn-1"}]}`)
+
+	for _, mode := range []string{"explicit", "lcp"} {
+		for _, expire := range []bool{false, true} {
+			name := mode + "/before-ttl"
+			if expire {
+				name = mode + "/after-ttl"
+			}
+			t.Run(name, func(t *testing.T) {
+				var nowNano atomic.Int64
+				nowNano.Store(base.UnixNano())
+				clock := func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }
+
+				affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+					Fallback: &RoundRobinSelector{},
+					TTL:      10 * time.Minute,
+					RebindOn: SessionAffinityRebindOnAny,
+				})
+				affinity.setNowFuncForTest(clock, base)
+				affinity.matcher.Clear()
+				affinity.matcher = cliproxysession.NewMerklePrefixMatcherWithConfig(cliproxysession.MerklePrefixMatcherConfig{
+					TTL:     10 * time.Minute,
+					NowFunc: clock,
+				})
+				defer func() {
+					affinity.matcher.Clear()
+					affinity.Stop()
+				}()
+
+				manager, pool := newAccountGroupManager(t, affinity)
+				newOpts := func() cliproxyexecutor.Options {
+					if mode == "explicit" {
+						return cliproxyexecutor.Options{Metadata: map[string]any{
+							cliproxyexecutor.DerivedSessionIDMetadataKey: "ttl-failed-owner-session",
+						}}
+					}
+					return cliproxyexecutor.Options{
+						OriginalRequest: payload,
+						Metadata: map[string]any{
+							cliproxyexecutor.CallerScopeMetadataKey: "scope-lcp-ttl",
+						},
+					}
+				}
+
+				first, _, errFirst := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+				if errFirst != nil || first.ID != pool.aPrimary {
+					t.Fatalf("initial pick = (%v, %v), want %q", first, errFirst, pool.aPrimary)
+				}
+
+				for _, id := range []string{pool.bPrimary, pool.bStandby} {
+					updated := mustAccountGroupAuth(t, manager, id)
+					updated.Attributes = map[string]string{"priority": "10"}
+					if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+						t.Fatalf("Update(%s): %v", id, errUpdate)
+					}
+				}
+				disabled := mustAccountGroupAuth(t, manager, pool.aPrimary)
+				disabled.Disabled = true
+				disabled.Status = StatusDisabled
+				if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+					t.Fatalf("Update(%s disable): %v", pool.aPrimary, errUpdate)
+				}
+				affinity.InvalidateAuth(pool.aPrimary)
+				refreshAccountGroupScheduler(manager, pool)
+
+				if expire {
+					nowNano.Store(base.Add(11 * time.Minute).UnixNano())
+					if mode == "explicit" {
+						if owner := affinity.cache.failedSessionOwner([]string{"claude"}, []string{"ttl-failed-owner-session"}, nil); owner != "" {
+							t.Fatalf("failedSessionOwner after TTL = %q, want empty", owner)
+						}
+						affinity.cache.cleanup()
+						affinity.cache.mu.RLock()
+						remaining := len(affinity.cache.failedOwners.entries)
+						affinity.cache.mu.RUnlock()
+						if remaining != 0 {
+							t.Fatalf("cleanup left %d expired failed-owner entries, want 0", remaining)
+						}
+					}
+				} else {
+					nowNano.Store(base.Add(5 * time.Minute).UnixNano())
+				}
+
+				picked, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+				want := pool.aStandby
+				if expire {
+					want = pool.bPrimary
+				}
+				if errPick != nil || picked.ID != want {
+					t.Fatalf("pick (%s) = (%v, %v), want %q", name, picked, errPick, want)
+				}
+			})
+		}
+	}
 }
