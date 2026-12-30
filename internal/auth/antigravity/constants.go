@@ -2,9 +2,10 @@
 package antigravity
 
 import (
-	"net/http"
 	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/auth/antigravityhttp"
 )
 
 // OAuth client credentials and configuration
@@ -22,10 +23,9 @@ const (
 	OAuthClientConsumer    = "consumer"
 	OAuthClientUnified     = "unified"
 
-	// AccountTrackHeader selects the Cloud Code account track (required on v1internal
-	// requests minted by UnifiedClientID to access consumer/workspace accounts).
-	AccountTrackHeader   = "X-Aicode-Account-Track"
-	AccountTrackConsumer = "consumer"
+	AccountTrackHeader   = antigravityhttp.AccountTrackHeader
+	AccountTrackConsumer = antigravityhttp.AccountTrackConsumer
+	AccountTrackBusiness = antigravityhttp.AccountTrackBusiness
 )
 
 // IsUnifiedOAuthMetadata reports whether credential metadata belongs to a
@@ -63,37 +63,34 @@ func OAuthClientCredentials(metadata map[string]any) (clientID, clientSecret str
 // on Cloud Code v1internal requests for Unified OAuth credentials, or empty string
 // for legacy Consumer credentials.
 func AccountTrackForMetadata(metadata map[string]any) string {
-	if IsUnifiedOAuthMetadata(metadata) {
-		return AccountTrackConsumer
+	if !IsUnifiedOAuthMetadata(metadata) {
+		return ""
 	}
-	return ""
+	if raw, ok := metadata["account_track"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case AccountTrackConsumer:
+			return AccountTrackConsumer
+		case AccountTrackBusiness:
+			return AccountTrackBusiness
+		}
+	}
+	return AccountTrackConsumer
 }
 
-// ApplyAccountTrackHeader sets X-Aicode-Account-Track on headers when track is
-// non-empty and not already present.
-func ApplyAccountTrackHeader(headers http.Header, track string) {
-	if headers == nil {
-		return
+// UnifiedRefreshScopeForMetadata returns the explicit space-delimited OAuth scope
+// parameter to pass on Unified OAuth refresh_token grants (matching agy CLI's
+// refreshNamingScopes behavior), or empty string for legacy Consumer credentials.
+func UnifiedRefreshScopeForMetadata(metadata map[string]any) string {
+	if !IsUnifiedOAuthMetadata(metadata) {
+		return ""
 	}
-	if trimmed := strings.TrimSpace(track); trimmed != "" && headers.Get(AccountTrackHeader) == "" {
-		headers.Set(AccountTrackHeader, trimmed)
+	if granted, explicit := metadata["aicode_scope_granted"].(bool); explicit && !granted {
+		return strings.Join(UnifiedBusinessScopes, " ")
 	}
-}
-
-// IsCloudCodeV1InternalHost reports whether host is a trusted Google Cloud Code
-// v1internal endpoint host (such as daily-cloudcode-pa.googleapis.com or cloudcode-pa.googleapis.com).
-func IsCloudCodeV1InternalHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return false
+	if AccountTrackForMetadata(metadata) == AccountTrackBusiness {
+		return strings.Join(UnifiedBusinessScopes, " ")
 	}
-	if h == "cloudcode-pa.googleapis.com" {
-		return true
-	}
-	return strings.HasSuffix(h, "-cloudcode-pa.googleapis.com") ||
-		strings.HasSuffix(h, ".cloudcode-pa.googleapis.com") ||
-		strings.HasSuffix(h, "-cloudcode-pa.sandbox.googleapis.com") ||
-		strings.HasSuffix(h, ".cloudcode-pa.sandbox.googleapis.com")
+	return strings.Join(Scopes, " ")
 }
 
 // HasRequiredAntigravityScopes reports whether scope includes both cloud-platform
@@ -118,6 +115,17 @@ const AICodeScope = "https://www.googleapis.com/auth/aicode"
 // an OAuth /token exchange rejects auth/aicode or returns a non-exact scope,
 // matching Antigravity Hub 2.36.0 (CL 1031268331).
 const AICodeScopeMissingCooldown = 1 * time.Hour
+
+// UnifiedBusinessScopes defines the 5 core Antigravity OAuth scopes without
+// auth/aicode, matching agy CLI's business ScopeSet fallback when an org policy
+// refuses auth/aicode.
+var UnifiedBusinessScopes = []string{
+	"https://www.googleapis.com/auth/cloud-platform",
+	"https://www.googleapis.com/auth/userinfo.email",
+	"https://www.googleapis.com/auth/userinfo.profile",
+	"https://www.googleapis.com/auth/cclog",
+	"https://www.googleapis.com/auth/experimentsandconfigs",
+}
 
 // Scopes defines the OAuth scopes required for Antigravity authentication
 var Scopes = []string{

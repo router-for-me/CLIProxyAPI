@@ -1,6 +1,8 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
 	"strconv"
 	"strings"
@@ -9,10 +11,32 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-var codexSIWCCredentialKeys = []string{
-	"access_token", "refresh_token", "id_token", "client_id", "device_id",
-	"expired", "expires_at", "earliest_refresh_at", "last_refresh", "scope", "scopes",
+var codexSIWCRemovableCredentialKeys = []string{
+	"access_token",
+	"accessToken",
+	"refresh_token",
+	"refreshToken",
+	"id_token",
+	"idToken",
+	"expired",
+	"expire",
+	"expires_at",
+	"expiresAt",
+	"expiry",
+	"expires",
+	"expires_in",
+	"expiresIn",
+	"earliest_refresh_at",
+	"timestamp",
+	"issued_at",
+	"issuedAt",
+	"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt",
 }
+
+var codexSIWCCredentialKeys = append(
+	append([]string(nil), codexSIWCRemovableCredentialKeys...),
+	"client_id", "device_id", "scope", "scopes",
+)
 
 // CredentialRefreshPatch shares an immutable partition result and a separate
 // persistence acknowledgement across Auth clones.
@@ -100,9 +124,112 @@ func credentialFields(metadata map[string]any, keys []string) map[string]any {
 	return cloneStringAnyMap(fields)
 }
 
+var codexCredentialAliasGroups = [][]string{
+	{"access_token", "accessToken"},
+	{"refresh_token", "refreshToken"},
+	{"id_token", "idToken"},
+	{"account_id", "accountId"},
+	{"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"},
+	{"expired", "expire", "expires_at", "expiresAt", "expiry", "expires"},
+	{"expires_in", "expiresIn"},
+	{"issued_at", "issuedAt"},
+}
+
+func firstCredentialFieldValue(m map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if val, ok := m[key]; ok && val != nil {
+			if s, okStr := val.(string); !okStr || strings.TrimSpace(s) != "" {
+				return val
+			}
+		}
+	}
+	return nil
+}
+
+func isAliasOfPresentKey(key string, target map[string]any) bool {
+	for _, group := range codexCredentialAliasGroups {
+		inGroup := false
+		for _, k := range group {
+			if k == key {
+				inGroup = true
+				break
+			}
+		}
+		if !inGroup {
+			continue
+		}
+		for _, k := range group {
+			if k != key {
+				if _, exists := target[k]; exists {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// SameOuterCredentialVersion reports whether two Codex metadata maps represent
+// the same outer token identity across snake_case and camelCase field aliases.
+func SameOuterCredentialVersion(a, b map[string]any) bool {
+	for _, keys := range [][]string{
+		{"access_token", "accessToken"},
+		{"refresh_token", "refreshToken"},
+		{"id_token", "idToken"},
+		{"account_id", "accountId"},
+	} {
+		if !reflect.DeepEqual(firstCredentialFieldValue(a, keys...), firstCredentialFieldValue(b, keys...)) {
+			return false
+		}
+	}
+	return true
+}
+
+// SameSIWCCredentialVersion reports whether two Codex metadata maps represent
+// the same SIWC partition token identity.
+func SameSIWCCredentialVersion(a, b map[string]any) bool {
+	aSIWC, _ := a["siwc"].(map[string]any)
+	bSIWC, _ := b["siwc"].(map[string]any)
+	return sameCredentialVersion(aSIWC, bSIWC)
+}
+
+// SameAPIKeyCredentialVersion reports whether two API-key-only Codex metadata
+// maps represent the same static API key credential identity.
+func SameAPIKeyCredentialVersion(a, b map[string]any) bool {
+	for _, keys := range [][]string{
+		{"api_key", "apiKey", "api-key"},
+		{"access_token", "accessToken"},
+	} {
+		if !reflect.DeepEqual(firstCredentialFieldValue(a, keys...), firstCredentialFieldValue(b, keys...)) {
+			return false
+		}
+	}
+	return true
+}
+
+// OuterCredentialVersionDigest returns a stable digest of the outer Codex
+// credential token identity across snake_case and camelCase field aliases.
+func OuterCredentialVersionDigest(m map[string]any) string {
+	parts := [4]any{
+		firstCredentialFieldValue(m, "access_token", "accessToken"),
+		firstCredentialFieldValue(m, "refresh_token", "refreshToken"),
+		firstCredentialFieldValue(m, "id_token", "idToken"),
+		firstCredentialFieldValue(m, "account_id", "accountId"),
+	}
+	raw, errMarshal := json.Marshal(parts)
+	if errMarshal != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func sameCredentialVersion(a, b map[string]any) bool {
-	for _, key := range []string{"access_token", "refresh_token", "id_token", "account_id", "client_id", "device_id"} {
-		if !reflect.DeepEqual(a[key], b[key]) {
+	if !SameOuterCredentialVersion(a, b) {
+		return false
+	}
+	for _, key := range []string{"client_id", "device_id"} {
+		if !reflect.DeepEqual(firstCredentialFieldValue(a, key), firstCredentialFieldValue(b, key)) {
 			return false
 		}
 	}
@@ -122,19 +249,37 @@ func matchesBaselineOrAfter(target, memBefore, diskBefore, after map[string]any)
 	return false, nil
 }
 
-func applyCredentialFields(disk, before, after map[string]any) {
+func isEmptyCredentialFieldValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+func applyCredentialFields(disk, before, after map[string]any, removableKeys []string) {
 	for key, value := range after {
-		// Preserve fields changed on disk that the refresh did not modify.
+		// Preserve fields changed on disk that the refresh did not modify,
+		// unless disk currently lacks a non-empty value for this key while
+		// holding an alias key that will be cleaned up below.
 		oldValue, existed := before[key]
-		if !existed || !reflect.DeepEqual(oldValue, value) {
+		diskValue, existsOnDisk := disk[key]
+		if !existed || !reflect.DeepEqual(oldValue, value) || ((!existsOnDisk || isEmptyCredentialFieldValue(diskValue)) && isAliasOfPresentKey(key, disk)) {
 			disk[key] = value
 		}
 	}
-	for _, key := range []string{"expires_at", "earliest_refresh_at"} {
+	for _, key := range removableKeys {
+		if _, has := after[key]; has {
+			continue
+		}
 		if _, had := before[key]; had {
-			if _, has := after[key]; !has {
-				delete(disk, key)
-			}
+			delete(disk, key)
+			continue
+		}
+		if _, hadDisk := disk[key]; hadDisk && isAliasOfPresentKey(key, after) {
+			delete(disk, key)
 		}
 	}
 }
@@ -142,11 +287,11 @@ func applyCredentialFields(disk, before, after map[string]any) {
 // IsCodexCredentialKey reports whether key belongs to a Codex credential partition or switch
 // managed by CredentialRefreshPatch.
 func IsCodexCredentialKey(key string) bool {
-	if key == "siwc" || key == "use_siwc" {
+	if strings.EqualFold(key, "siwc") || strings.EqualFold(key, "use_siwc") {
 		return true
 	}
 	for _, k := range codexOuterCredentialKeys {
-		if k == key {
+		if strings.EqualFold(k, key) {
 			return true
 		}
 	}
@@ -403,7 +548,7 @@ func (p *CredentialRefreshPatch) Apply(disk map[string]any) map[string]any {
 	}
 	if p.outerAfter != nil {
 		if ok, base := matchesBaselineOrAfter(disk, p.outerBefore, p.outerDiskBefore, p.outerAfter); ok {
-			applyCredentialFields(merged, base, p.outerAfter)
+			applyCredentialFields(merged, base, p.outerAfter, codexOuterCredentialKeys)
 		}
 	}
 	diskSIWC, _ := disk["siwc"].(map[string]any)
@@ -413,7 +558,7 @@ func (p *CredentialRefreshPatch) Apply(disk map[string]any) map[string]any {
 			if mergedSIWC == nil {
 				mergedSIWC = make(map[string]any)
 			}
-			applyCredentialFields(mergedSIWC, base, p.siwcAfter)
+			applyCredentialFields(mergedSIWC, base, p.siwcAfter, codexSIWCRemovableCredentialKeys)
 			merged["siwc"] = mergedSIWC
 		}
 	}

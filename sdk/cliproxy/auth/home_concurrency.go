@@ -299,6 +299,13 @@ func SafeResponseHeaders(err error) http.Header {
 	// a per-attempt trusted annotation deeper in the chain must not replace it.
 	var exhausted *homeRetryRoundExhaustedError
 	if errors.As(err, &exhausted) && exhausted != nil {
+		if exhausted.IsModelCooldown() && !exhausted.cooldownDeadline.IsZero() {
+			remaining := time.Until(exhausted.cooldownDeadline)
+			if remaining <= 0 {
+				return nil
+			}
+			return safeRetryAfterHeader(remaining)
+		}
 		// A nil aggregate means immediate or no aggregate hint; the last
 		// attempt's positive hint must not replace that decision.
 		if retryAfter := exhausted.RetryAfter(); retryAfter != nil {
@@ -347,9 +354,9 @@ func SafeResponseHeaders(err error) http.Header {
 	return nil
 }
 
-func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
+func ceilRetryAfterSeconds(retryAfter time.Duration) int64 {
 	if retryAfter <= 0 {
-		return nil
+		return 0
 	}
 	seconds := int64(retryAfter / time.Second)
 	if retryAfter%time.Second != 0 {
@@ -357,6 +364,14 @@ func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
 	}
 	if seconds < 1 {
 		seconds = 1
+	}
+	return seconds
+}
+
+func safeRetryAfterHeader(retryAfter time.Duration) http.Header {
+	seconds := ceilRetryAfterSeconds(retryAfter)
+	if seconds <= 0 {
+		return nil
 	}
 	return http.Header{"Retry-After": []string{strconv.FormatInt(seconds, 10)}}
 }

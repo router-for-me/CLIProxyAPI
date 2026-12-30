@@ -12,13 +12,14 @@ import (
 )
 
 const (
-	geminiResponsesCarrierPrefix     = "cpa-gemini-responses-carrier-v1:"
-	geminiResponsesCarrierNext       = "next"
-	geminiResponsesCarrierPrevious   = "previous"
-	geminiResponsesCarrierStandalone = "standalone"
-	geminiResponsesCarrierText       = "text"
-	geminiResponsesCarrierFunction   = "function"
-	geminiResponsesCarrierAny        = "any"
+	geminiResponsesCarrierPrefix      = "cpa-gemini-responses-carrier-v1:"
+	geminiResponsesCarrierNext        = "next"
+	geminiResponsesCarrierPrevious    = "previous"
+	geminiResponsesCarrierStandalone  = "standalone"
+	geminiResponsesCarrierText        = "text"
+	geminiResponsesCarrierFunction    = "function"
+	geminiResponsesCarrierAny         = "any"
+	geminiResponsesCarrierUnsupported = "unsupported"
 
 	geminiResponsesCarrierDirectionField = "_cpa_reasoning_direction"
 	geminiResponsesCarrierTargetField    = "_cpa_reasoning_target"

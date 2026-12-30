@@ -11,7 +11,8 @@ import (
 
 // geminiSanitizeOptions scopes Gemini replay policy to the upstream endpoint.
 type geminiSanitizeOptions struct {
-	rejectBareTink bool
+	rejectBareTink       bool
+	rejectProtobufField2 bool
 }
 
 // GeminiReplaySignatureOrBypass returns a Gemini-replayable thoughtSignature.
@@ -32,14 +33,25 @@ func geminiReplaySignatureOrBypass(rawSignature string, blockKind SignatureBlock
 
 func geminiSanitizeDecision(rawSignature string, blockKind SignatureBlockKind, opts geminiSanitizeOptions) SignatureCompatibilityDecision {
 	decision := DecideSignatureCompatibility(SignatureProviderGemini, rawSignature, blockKind)
-	if !opts.rejectBareTink || !decision.Compatible || !IsGeminiVertexBareTinkSignature(rawSignature) {
+	if !decision.Compatible {
 		return decision
 	}
-	decision.Compatible = false
-	decision.NormalizedSignature = ""
-	decision.Action = SignatureActionReplaceWithGeminiBypass
-	decision.ReplacementSignature = GeminiSkipThoughtSignatureValidator
-	decision.Reason = "Vertex bare-Tink signature is not accepted by this Gemini endpoint"
+	if opts.rejectBareTink && IsGeminiVertexBareTinkSignature(rawSignature) {
+		decision.Compatible = false
+		decision.NormalizedSignature = ""
+		decision.Action = SignatureActionReplaceWithGeminiBypass
+		decision.ReplacementSignature = GeminiSkipThoughtSignatureValidator
+		decision.Reason = "Vertex bare-Tink signature is not accepted by this Gemini endpoint"
+		return decision
+	}
+	if opts.rejectProtobufField2 && IsGeminiProtobufField2Signature(rawSignature) {
+		decision.Compatible = false
+		decision.NormalizedSignature = ""
+		decision.Action = SignatureActionReplaceWithGeminiBypass
+		decision.ReplacementSignature = GeminiSkipThoughtSignatureValidator
+		decision.Reason = "AI Studio protobuf-wrapped signature is not accepted by Google Vertex AI"
+		return decision
+	}
 	return decision
 }
 
@@ -88,6 +100,31 @@ func SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contents
 // signature sanitization onto doc in place while tagging debug logs with the request ID from ctx.
 func SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx context.Context, doc *ojson.Doc, contentsPath string) {
 	_ = sanitizeGeminiRequestThoughtSignaturesDoc(ctx, doc, contentsPath, geminiSanitizeOptions{rejectBareTink: true})
+}
+
+// SanitizeVertexGeminiRequestThoughtSignatures applies Gemini replay policy for
+// official Google Vertex AI endpoints, keeping Vertex bare-Tink signatures and
+// treating AI Studio protobuf-wrapped signatures as incompatible.
+func SanitizeVertexGeminiRequestThoughtSignatures(payload []byte, contentsPath string) []byte {
+	return SanitizeVertexGeminiRequestThoughtSignaturesContext(context.Background(), payload, contentsPath)
+}
+
+// SanitizeVertexGeminiRequestThoughtSignaturesContext applies Google Vertex AI
+// signature sanitization while tagging debug logs with the request ID from ctx.
+func SanitizeVertexGeminiRequestThoughtSignaturesContext(ctx context.Context, payload []byte, contentsPath string) []byte {
+	return sanitizeGeminiRequestThoughtSignatures(ctx, payload, contentsPath, geminiSanitizeOptions{rejectProtobufField2: true})
+}
+
+// SanitizeVertexGeminiRequestThoughtSignaturesDoc applies Google Vertex AI
+// signature sanitization onto doc in place.
+func SanitizeVertexGeminiRequestThoughtSignaturesDoc(doc *ojson.Doc, contentsPath string) {
+	SanitizeVertexGeminiRequestThoughtSignaturesDocContext(context.Background(), doc, contentsPath)
+}
+
+// SanitizeVertexGeminiRequestThoughtSignaturesDocContext applies Google Vertex AI
+// signature sanitization onto doc in place while tagging debug logs with the request ID from ctx.
+func SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx context.Context, doc *ojson.Doc, contentsPath string) {
+	_ = sanitizeGeminiRequestThoughtSignaturesDoc(ctx, doc, contentsPath, geminiSanitizeOptions{rejectProtobufField2: true})
 }
 
 // SanitizeGeminiSystemInstruction removes empty part objects ({}) from

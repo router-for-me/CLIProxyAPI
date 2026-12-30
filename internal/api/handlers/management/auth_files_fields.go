@@ -131,6 +131,10 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}
@@ -321,12 +325,26 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
-	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+	modifyCtx, patchIntent := coreauth.WithCodexFieldPatchIntent(ctx)
+	patchIntent.ExplicitRefreshKeys = patch.ExplicitRefreshTimestampKeys()
+	patchIntent.ExplicitOuterKeys = patch.ExplicitCodexOuterKeys()
+	updatedAuth, committed, errModify := h.authManager.Modify(modifyCtx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		var beforeMeta map[string]any
+		if strings.EqualFold(strings.TrimSpace(current.Provider), "codex") {
+			beforeMeta = coreauth.CloneMetadata(current.Metadata)
+		}
 		patch.Apply(current)
+		if strings.EqualFold(strings.TrimSpace(current.Provider), "codex") {
+			patchIntent.ConfigureFromPatch(beforeMeta, current.Metadata, patch.TouchesCodexOuterCredential())
+		}
 		current.UpdatedAt = time.Now()
 		return nil
 	})
 	if errModify != nil {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 		return
 	}
@@ -702,6 +720,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 				if auth != nil && (auth.ID == record.ID || len(auths) == 1) {
 					if len(auths) == 1 && strings.TrimSpace(record.ID) != "" {
 						auth.ID = record.ID
+					}
+					if auth.LastRefreshedAt.IsZero() && !record.LastRefreshedAt.IsZero() {
+						auth.LastRefreshedAt = record.LastRefreshedAt
 					}
 					persistedRecord = auth
 					break

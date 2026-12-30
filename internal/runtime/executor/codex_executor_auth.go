@@ -223,28 +223,28 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		if siwcSub, okSub := diskMap["siwc"].(map[string]any); okSub {
 			diskBaseline["siwc"] = cloneSIWCMap(siwcSub)
 		}
-		inOuterRef, _ := auth.Metadata["refresh_token"].(string)
-		inOuterAcc, _ := auth.Metadata["access_token"].(string)
-		diskOuterRef, _ := diskMap["refresh_token"].(string)
-		diskOuterAcc, _ := diskMap["access_token"].(string)
-		if (strings.TrimSpace(diskOuterRef) != "" && strings.TrimSpace(diskOuterRef) != strings.TrimSpace(inOuterRef)) ||
-			(strings.TrimSpace(diskOuterAcc) != "" && strings.TrimSpace(diskOuterAcc) != strings.TrimSpace(inOuterAcc)) {
+		inOuterRef := firstNonEmptyCodexMetaString(auth.Metadata, "refresh_token", "refreshToken")
+		inOuterAcc := firstNonEmptyCodexMetaString(auth.Metadata, "access_token", "accessToken")
+		diskOuterRef := firstNonEmptyCodexMetaString(diskMap, "refresh_token", "refreshToken")
+		diskOuterAcc := firstNonEmptyCodexMetaString(diskMap, "access_token", "accessToken")
+		if (diskOuterRef != "" && diskOuterRef != inOuterRef) ||
+			(diskOuterAcc != "" && diskOuterAcc != inOuterAcc) {
 			diskRotatedOuter = true
-			for _, key := range []string{"id_token", "access_token", "refresh_token", "account_id", "last_refresh", "email", "expired", "plan_type", "type"} {
-				if val, exists := diskMap[key]; exists {
-					auth.Metadata[key] = val
-				}
+			codexauth.ReplaceOuterCredentialsFromDisk(auth.Metadata, diskMap)
+			for _, key := range []string{"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"} {
+				delete(auth.Attributes, key)
 			}
+			auth.LastRefreshedAt = cliproxyauth.ReconcileLastRefreshedAt(beforeRefresh, auth, true)
 		}
 		diskSIWC, _ := diskMap["siwc"].(map[string]any)
 		inSIWC, _ := auth.Metadata["siwc"].(map[string]any)
 		if len(diskSIWC) > 0 {
-			inSIWCRef, _ := inSIWC["refresh_token"].(string)
-			inSIWCAcc, _ := inSIWC["access_token"].(string)
-			diskSIWCRef, _ := diskSIWC["refresh_token"].(string)
-			diskSIWCAcc, _ := diskSIWC["access_token"].(string)
-			if (strings.TrimSpace(diskSIWCRef) != "" && strings.TrimSpace(diskSIWCRef) != strings.TrimSpace(inSIWCRef)) ||
-				(strings.TrimSpace(diskSIWCAcc) != "" && strings.TrimSpace(diskSIWCAcc) != strings.TrimSpace(inSIWCAcc)) {
+			inSIWCRef := firstNonEmptyCodexMetaString(inSIWC, "refresh_token", "refreshToken")
+			inSIWCAcc := firstNonEmptyCodexMetaString(inSIWC, "access_token", "accessToken")
+			diskSIWCRef := firstNonEmptyCodexMetaString(diskSIWC, "refresh_token", "refreshToken")
+			diskSIWCAcc := firstNonEmptyCodexMetaString(diskSIWC, "access_token", "accessToken")
+			if (diskSIWCRef != "" && diskSIWCRef != inSIWCRef) ||
+				(diskSIWCAcc != "" && diskSIWCAcc != inSIWCAcc) {
 				diskRotatedSIWC = true
 				auth.Metadata["siwc"] = cloneSIWCMap(diskSIWC)
 			}
@@ -443,6 +443,17 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		log.Debug("SIWC token renewal completed")
 	}
 	return auth, nil
+}
+
+func firstNonEmptyCodexMetaString(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := m[key].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 func codexPluginOverrodeDiskAPIKey(auth *cliproxyauth.Auth) bool {
