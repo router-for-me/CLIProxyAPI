@@ -760,7 +760,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		state.Status = StatusError
 		state.UpdatedAt = now
 		if cooldown.NextRecoverAt.After(state.NextRetryAfter) {
-			state.NextRetryAfter = cooldown.NextRetryAfter
+			state.NextRetryAfter = cooldown.NextRecoverAt
 		}
 		if credQuotaActive && sibling.Quota.NextRecoverAt.After(state.NextRetryAfter) {
 			state.NextRetryAfter = sibling.Quota.NextRecoverAt
