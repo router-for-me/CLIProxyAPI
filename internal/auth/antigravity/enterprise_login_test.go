@@ -200,6 +200,10 @@ func TestEnterpriseLicensePrefersTheRequestedProject(t *testing.T) {
 		{"missing location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","projectId":"acme-gemini-prod"}]}`, "gcp-ge-plus-tier", "global"},
 		{"unsafe location defaults to global", `{"licenses":[{"userTier":"gcp-ge-plus-tier","location":"us/../x"}]}`, "gcp-ge-plus-tier", "global"},
 		{"top-level tier is the last resort", `{"userTier":"top-tier","licenses":[{"userTier":"free-tier"}]}`, "top-tier", "global"},
+		{"free tier bound to the project is skipped",
+			`{"licenses":[{"userTier":"Free-Tier","projectId":"acme-gemini-prod"},{"userTier":"paid-tier","projectId":"projects/acme-gemini-prod","location":"us"}]}`,
+			"paid-tier", "us"},
+		{"free top-level tier is no licence", `{"userTier":"free-tier","licenses":[{"userTier":"free-tier"}]}`, "", ""},
 		{"no usable licence", `{"licenses":[{"userTier":"free-tier"},{"userTier":"bad tier"}]}`, "", ""},
 		{"another project's licence is not proof", `{"licenses":[{"userTier":"other-tier","projectId":"other-project","location":"us"}]}`, "", ""},
 		{"unbound licence beside another project's licence is not proof",
@@ -214,6 +218,40 @@ func TestEnterpriseLicensePrefersTheRequestedProject(t *testing.T) {
 		tier, location := enterpriseLicense([]byte(tc.body), "acme-gemini-prod")
 		if tier != tc.wantTier || location != tc.wantLocation {
 			t.Errorf("%s: enterpriseLicense = (%q, %q), want (%q, %q)", tc.name, tier, location, tc.wantTier, tc.wantLocation)
+		}
+	}
+}
+
+// Login and the catalog refresh hand SelectBusinessLicense the tiers a response
+// carries. The rule for a usable tier lives in the selection, so neither caller
+// can accept a free or malformed tier the other refuses.
+func TestSelectBusinessLicenseAcceptsOnlyUsableTiers(t *testing.T) {
+	for raw, want := range map[string]string{
+		" gcp-ge-plus-tier ": "gcp-ge-plus-tier",
+		"free-tier":          "",
+		"FREE-TIER":          "",
+		"bad tier":           "",
+		"":                   "",
+	} {
+		if got := UsableBusinessLicenseTier(raw); got != want {
+			t.Errorf("UsableBusinessLicenseTier(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		licenses    []BusinessLicense
+		accountTier string
+		wantTier    string
+	}{
+		{"free tier before a paid unbound licence", []BusinessLicense{{UserTier: "free-tier"}, {UserTier: " paid-tier "}}, "", "paid-tier"},
+		{"free tier bound to the project", []BusinessLicense{{ProjectID: "acme-gemini-prod", UserTier: "free-tier"}, {ProjectID: "acme-gemini-prod", UserTier: "paid-tier"}}, "", "paid-tier"},
+		{"account tier after a free licence", []BusinessLicense{{UserTier: "free-tier"}}, "top-tier", "top-tier"},
+		{"free account tier", []BusinessLicense{{UserTier: "bad tier"}}, "free-tier", ""},
+		{"free tier bound to the project is still a named project", []BusinessLicense{{ProjectID: "acme-gemini-prod", UserTier: "free-tier"}}, "top-tier", ""},
+	} {
+		selected, ok := SelectBusinessLicense(tc.licenses, tc.accountTier, "acme-gemini-prod")
+		if ok != (tc.wantTier != "") || selected.UserTier != tc.wantTier {
+			t.Errorf("%s: SelectBusinessLicense = (%q, %v), want %q", tc.name, selected.UserTier, ok, tc.wantTier)
 		}
 	}
 }

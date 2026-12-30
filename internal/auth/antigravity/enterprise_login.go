@@ -172,7 +172,7 @@ func (o *AntigravityAuth) fetchEnterpriseLicense(ctx context.Context, businessTo
 
 // enterpriseLicense returns the userTier and location of the licence that
 // proves projectID is entitled, as SelectBusinessLicense decides. Only string
-// tiers count, and a free tier is not an enterprise licence.
+// tiers count, and only those UsableBusinessLicenseTier accepts.
 func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 	if !ojson.ValidBytes(body) {
 		return "", ""
@@ -183,15 +183,11 @@ func enterpriseLicense(body []byte, projectID string) (tier, location string) {
 	}
 	usableTier := func(candidate ojson.Result) string {
 		for _, field := range []string{"userTier", "user_tier"} {
-			node := candidate.Get(field)
-			if node.Type != ojson.String {
-				continue
+			if node := candidate.Get(field); node.Type == ojson.String {
+				if tier := UsableBusinessLicenseTier(node.Str); tier != "" {
+					return tier
+				}
 			}
-			value := strings.TrimSpace(node.Str)
-			if value == "" || strings.EqualFold(value, "free-tier") || !loginMetadataIDPattern.MatchString(value) {
-				continue
-			}
-			return value
 		}
 		return ""
 	}

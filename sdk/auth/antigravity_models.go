@@ -1433,34 +1433,46 @@ type AICodeLicensesResponse struct {
 	UserTier string
 	Licenses []AICodeLicense
 	RawBody  []byte
+	// accountTier is the top-level tier of the response. UserTier reports a
+	// licence's tier before it, so SelectProject reads the account tier here.
+	accountTier string
 }
 
 // SelectProject keeps only the licence that proves projectID is entitled, as
 // antigravity.SelectBusinessLicense decides, so PrimaryUserTier can report no
 // other project's tier. It reports false, leaving the response without any
-// tier, when the response holds no such proof.
+// tier, when the response holds no such proof. A tier counts only when
+// antigravity.UsableBusinessLicenseTier accepts it, as at login, so a free or
+// malformed tier is never the one reported.
 func (r *AICodeLicensesResponse) SelectProject(projectID string) bool {
 	if r == nil {
 		return false
 	}
 	candidates := make([]antigravity.BusinessLicense, len(r.Licenses))
 	for i, lic := range r.Licenses {
-		candidates[i] = antigravity.BusinessLicense{ProjectID: lic.ProjectID, UserTier: strings.TrimSpace(lic.UserTier)}
+		candidates[i] = antigravity.BusinessLicense{ProjectID: lic.ProjectID, UserTier: lic.UserTier}
 	}
-	// The rule consults the account tier only when no licence carries a tier,
-	// and then UserTier is the top-level tier of the response.
-	selected, ok := antigravity.SelectBusinessLicense(candidates, r.UserTier, projectID)
+	// A response built without the parser carries its account tier in UserTier.
+	accountTier := r.accountTier
+	if accountTier == "" {
+		accountTier = r.UserTier
+	}
+	selected, ok := antigravity.SelectBusinessLicense(candidates, accountTier, projectID)
 	if !ok {
 		r.Licenses, r.UserTier = nil, ""
 		return false
 	}
 	for _, lic := range r.Licenses {
-		if lic.ProjectID == selected.ProjectID && strings.TrimSpace(lic.UserTier) == selected.UserTier {
+		if lic.ProjectID == selected.ProjectID && antigravity.UsableBusinessLicenseTier(lic.UserTier) == selected.UserTier {
 			r.Licenses, r.UserTier = []AICodeLicense{lic}, selected.UserTier
 			return true
 		}
 	}
-	// Account-wide tier: no licence carries a tier, so none can report another.
+	// Account-wide tier: no licence carries a usable tier, so none may report
+	// the one it does carry.
+	for i := range r.Licenses {
+		r.Licenses[i].UserTier = ""
+	}
 	r.UserTier = selected.UserTier
 	return true
 }
@@ -1985,6 +1997,7 @@ func ParseAICodeLicenses(body []byte) (*AICodeLicensesResponse, bool) {
 	if !okAccountTier {
 		return nil, false
 	}
+	out.accountTier = accountTier
 	if licenses := top.Get("licenses"); licenses.Exists() {
 		if !licenses.IsArray() {
 			return nil, false

@@ -173,6 +173,12 @@ func TestFetchAICodeLicensesSelectsOnlyTheCredentialProject(t *testing.T) {
 	const accountWide = `{"userTier":"enterprise-tier"}`
 	const accountWideUntiered = `{"user_tier":"enterprise-tier","licenses":[{"tierDisplayName":"Enterprise"}]}`
 	const accountTierBesideBound = `{"userTier":"enterprise-tier","licenses":[{"userTier":"tier-a","projectId":"project-a"}]}`
+	// The login accepts these shapes and skips the free tier in them, so the
+	// catalog refresh must report the same tier.
+	const freeBeforePaid = `{"licenses":[{"userTier":"free-tier"},{"userTier":"paid-tier"}]}`
+	const freeBesideAccountTier = `{"userTier":"enterprise-tier","licenses":[{"userTier":"free-tier"}]}`
+	const freeBoundBeforePaid = `{"licenses":[{"userTier":"Free-Tier","projectId":"project-c"},{"userTier":"paid-tier","projectId":"projects/project-c"}]}`
+	const noUsableTier = `{"userTier":"free-tier","licenses":[{"userTier":"free-tier"},{"userTier":"bad tier"}]}`
 	fetch := func(body, baseURL, quotaProject string) (*AICodeLicensesResponse, AntigravityProbeStatus, error) {
 		client := &http.Client{Transport: aicodeProbeRoundTripper(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -201,6 +207,11 @@ func TestFetchAICodeLicensesSelectsOnlyTheCredentialProject(t *testing.T) {
 		{"account-wide tier without licence entries", accountWide, antigravity.BusinessAICodeAPIEndpoint, "project-c", "enterprise-tier", 0},
 		{"account-wide tier beside licences without a tier", accountWideUntiered, antigravity.BusinessAICodeAPIEndpoint, "project-c", "enterprise-tier", 1},
 		{"account tier is no proof once a licence names a project", accountTierBesideBound, antigravity.BusinessAICodeAPIEndpoint, "project-c", "", 0},
+		{"free tier before a paid licence is skipped", freeBeforePaid, antigravity.BusinessAICodeAPIEndpoint, "project-c", "paid-tier", 1},
+		{"account-wide tier outranks a free licence", freeBesideAccountTier, antigravity.BusinessAICodeAPIEndpoint, "project-c", "enterprise-tier", 1},
+		{"free tier bound to the project is skipped", freeBoundBeforePaid, antigravity.BusinessAICodeAPIEndpoint, "project-c", "paid-tier", 1},
+		{"free and malformed tiers are no licence", noUsableTier, antigravity.BusinessAICodeAPIEndpoint, "project-c", "", 0},
+		{"consumer host keeps a free tier", freeBeforePaid, AntigravityAICodeBaseURL, "project-c", "free-tier", 2},
 		{"account-wide tier on a proxied Business host", accountWide, "https://businessaicode.proxy.example", "project-c", "enterprise-tier", 0},
 		{"account-wide tier on a consumer host", accountWide, AntigravityAICodeBaseURL, "project-c", "enterprise-tier", 0},
 		{"credential without a project has nothing to prove", bound, antigravity.BusinessAICodeAPIEndpoint, "", "tier-a", 2},

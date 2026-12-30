@@ -49,7 +49,8 @@ type BusinessLicense struct {
 	// ProjectID is the project the licence names (see BusinessLicenseProjectID);
 	// empty means the licence names none.
 	ProjectID string
-	// UserTier is the licence tier; empty when the entry carries no usable one.
+	// UserTier is the licence tier as the response gives it. Selection accepts
+	// it only when UsableBusinessLicenseTier does.
 	UserTier string
 	// Location is the licence location bound in Business AICode paths.
 	Location string
@@ -69,20 +70,36 @@ func BusinessLicenseProjectID(raw string) string {
 	return raw
 }
 
+// UsableBusinessLicenseTier returns the tier a Business licence entitles, or ""
+// when raw is not one: an empty or malformed tier, and the free tier, which is
+// not an enterprise licence. Login and the catalog refresh share this rule
+// through SelectBusinessLicense.
+func UsableBusinessLicenseTier(raw string) string {
+	tier := strings.TrimSpace(raw)
+	if tier == "" || strings.EqualFold(tier, "free-tier") || !loginMetadataIDPattern.MatchString(tier) {
+		return ""
+	}
+	return tier
+}
+
 // SelectBusinessLicense returns the licence that proves projectID is entitled.
 // A licence that names projectID is that proof. A licence that names another
 // project never is: once any licence in the response names a project, only one
 // naming projectID is accepted. The unbound format, a response in which no
 // licence names a project, is account-wide: its first licence with a tier is
 // accepted, then accountTier, the top-level tier of such a response.
+//
+// Only a tier UsableBusinessLicenseTier accepts counts, for a licence and for
+// accountTier alike, and the returned licence carries that tier.
 func SelectBusinessLicense(licenses []BusinessLicense, accountTier, projectID string) (BusinessLicense, bool) {
 	projectID = NormalizeQuotaProjectID(projectID)
 	if projectID == "" {
 		return BusinessLicense{}, false
 	}
 	namesProject := false
-	unbound := -1
-	for i, license := range licenses {
+	var unbound BusinessLicense
+	for _, license := range licenses {
+		license.UserTier = UsableBusinessLicenseTier(license.UserTier)
 		if license.ProjectID != "" {
 			namesProject = true
 			if license.ProjectID == projectID && license.UserTier != "" {
@@ -90,17 +107,17 @@ func SelectBusinessLicense(licenses []BusinessLicense, accountTier, projectID st
 			}
 			continue
 		}
-		if unbound < 0 && license.UserTier != "" {
-			unbound = i
+		if unbound.UserTier == "" && license.UserTier != "" {
+			unbound = license
 		}
 	}
 	if namesProject {
 		return BusinessLicense{}, false
 	}
-	if unbound >= 0 {
-		return licenses[unbound], true
+	if unbound.UserTier != "" {
+		return unbound, true
 	}
-	if accountTier = strings.TrimSpace(accountTier); accountTier != "" {
+	if accountTier = UsableBusinessLicenseTier(accountTier); accountTier != "" {
 		return BusinessLicense{UserTier: accountTier, Location: DefaultBusinessLicenseLocation}, true
 	}
 	return BusinessLicense{}, false
