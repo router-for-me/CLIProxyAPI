@@ -181,3 +181,75 @@ func TestObjectAppliesExpectedAbsentAndRotatedWrites(t *testing.T) {
 		t.Fatalf("rotated write stored %q, want refresh-1", got)
 	}
 }
+
+func TestObjectAllowUnconditionalSkipsConditionalAuthSave(t *testing.T) {
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	var putCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			current, exists := objects[r.URL.Path]
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			// Omit ETag to mirror backends that lack strong ETags in unconditional mode.
+			w.Header().Set("Content-Length", strconv.Itoa(len(current)))
+			w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+			_, _ = w.Write(current)
+		case http.MethodPut:
+			if r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			data, errRead := io.ReadAll(r.Body)
+			if errRead == nil && strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+				data, errRead = decodeAWSChunked(data)
+			}
+			if errRead != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			objects[r.URL.Path] = data
+			putCount++
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	store, errNew := NewObjectTokenStore(ObjectStoreConfig{
+		Endpoint:           strings.TrimPrefix(server.URL, "http://"),
+		Bucket:             "test-bucket",
+		AccessKey:          "synthetic",
+		SecretKey:          "synthetic",
+		Region:             "us-east-1",
+		PathStyle:          true,
+		LocalRoot:          t.TempDir(),
+		AllowUnconditional: true,
+	})
+	if errNew != nil {
+		t.Fatal(errNew)
+	}
+	ctx := context.Background()
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), staleWriteClaudeAuth("refresh-0")); errSave != nil {
+		t.Fatalf("unconditional save when absent: %v", errSave)
+	}
+	changed := staleWriteClaudeAuth("refresh-0")
+	changed.Metadata["account_uuid"] = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	if _, errSave := store.Save(expectStoredTokens(ctx, "refresh-0"), changed); errSave != nil {
+		t.Fatalf("unconditional save when existing: %v", errSave)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if putCount != 2 {
+		t.Fatalf("putCount = %d, want 2 unconditional PUTs", putCount)
+	}
+	if got := ojson.ParseBytes(objects[staleWriteObjectPath]).Get("account_uuid").String(); got != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+		t.Fatalf("stored account_uuid = %q, want updated value", got)
+	}
+}

@@ -547,8 +547,10 @@ func (s *ObjectTokenStore) uploadAuth(ctx context.Context, path string) error {
 		return s.deleteAuthObject(ctx, path)
 	}
 	key := objectStoreAuthPrefix + "/" + filepath.ToSlash(rel)
-	if _, expected := cliproxyauth.PersistExpectedTokens(ctx); expected {
-		return s.putAuthIfUnrotated(ctx, key, path, data)
+	if !s.cfg.AllowUnconditional {
+		if _, expected := cliproxyauth.PersistExpectedTokens(ctx); expected {
+			return s.putAuthIfUnrotated(ctx, key, path, data)
+		}
 	}
 	return s.putObject(ctx, key, data, "application/json")
 }
