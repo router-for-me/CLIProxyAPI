@@ -3,11 +3,148 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type memoryJournalStore struct {
+	codexauth.RefreshJournal
+}
+
+func (memoryJournalStore) List(context.Context) ([]*cliproxyauth.Auth, error)       { return nil, nil }
+func (memoryJournalStore) Save(context.Context, *cliproxyauth.Auth) (string, error) { return "", nil }
+func (memoryJournalStore) Delete(context.Context, string) error                     { return nil }
+
+func offlineClaudeClient(t *testing.T, calls *int) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		*calls++
+		return nil, errors.New("unexpected upstream OAuth request")
+	})}
+}
+
+func TestRefreshClaudeAndRefreshCredentialPendingPeerDeferral(t *testing.T) {
+	journal := codexauth.NewMemoryRefreshJournal()
+	prevStore := GetTokenStore()
+	RegisterTokenStore(memoryJournalStore{RefreshJournal: journal})
+	t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+	// Claim the grant with a pending receipt so every call sees an in-flight peer.
+	const rt, at = "refresh-pending-0", "access-pending-0"
+	var claimCalls int
+	client := offlineClaudeClient(t, &claimCalls)
+	svc := NewClaudeGrantClient(nil, "", client)
+	svc.SetRefreshJournal(journal)
+	ctx := codexauth.WithRefreshJournal(context.Background(), journal)
+	// Capture the derived journal key through a wrapper without keeping its failure state.
+	var capturedKey string
+	capture := &capturingJournal{RefreshJournal: journal, onClaim: func(key string) { capturedKey = key }}
+	svc.SetRefreshJournal(capture)
+	captureCtx := codexauth.WithRefreshJournal(context.Background(), capture)
+	if _, err := svc.RefreshTokensForCredential(captureCtx, rt, at, 1); err == nil {
+		t.Fatal("expected offline claim error")
+	}
+	if claimCalls != 1 || capturedKey == "" {
+		t.Fatalf("claimCalls=%d capturedKey=%q, want 1 claim with non-empty key", claimCalls, capturedKey)
+	}
+	// Reset journal to hold a pure pending claim without sending any new HTTP calls.
+	pendingJournal := codexauth.NewMemoryRefreshJournal()
+	claimed, errClaim := pendingJournal.RefreshClaim(ctx, capturedKey)
+	if errClaim != nil || !claimed {
+		t.Fatalf("RefreshClaim: claimed=%v err=%v", claimed, errClaim)
+	}
+	RegisterTokenStore(memoryJournalStore{RefreshJournal: pendingJournal})
+
+	var calls int
+	offline := offlineClaudeClient(t, &calls)
+	peerCtx := codexauth.WithRefreshJournal(context.Background(), pendingJournal)
+
+	validAuth := &cliproxyauth.Auth{
+		ID:       "claude-sdk-pending-valid",
+		Provider: "claude",
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  at,
+			"refresh_token": rt,
+			"expired":       time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	if _, err := RefreshClaude(peerCtx, nil, validAuth.Clone(), offline, nil); !errors.Is(err, claudeauth.ErrClaudeRefreshDeferred) || codexauth.IsRefreshOutcomeUnknown(err) {
+		t.Fatalf("RefreshClaude(valid access) error = %v, want plain ErrClaudeRefreshDeferred", err)
+	}
+	if _, err := RefreshCredential(peerCtx, nil, validAuth.Clone(), offline); !errors.Is(err, claudeauth.ErrClaudeRefreshDeferred) || codexauth.IsRefreshOutcomeUnknown(err) {
+		t.Fatalf("RefreshCredential(valid access) error = %v, want plain ErrClaudeRefreshDeferred", err)
+	}
+
+	expiredAuth := validAuth.Clone()
+	expiredAuth.Metadata["expired"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	_, errExpired := RefreshCredential(peerCtx, nil, expiredAuth, offline)
+	var outcome *codexauth.RefreshOutcomeUnknownError
+	if !errors.As(errExpired, &outcome) || outcome.Stage != "pending" || errors.Is(errExpired, claudeauth.ErrClaudeRefreshDeferred) {
+		t.Fatalf("RefreshCredential(expired access) error = %v, want pending RefreshOutcomeUnknownError", errExpired)
+	}
+
+	// Applying the pending failure through the public policy must keep the grant eligible for receipt adoption once the peer completes.
+	cliproxyauth.ApplyCredentialRefreshFailure(expiredAuth, errExpired, time.Now(), cliproxyauth.RefreshFailureOptions{})
+	if expiredAuth.AllRefreshGrantsRejected() {
+		t.Fatalf("pending outcome marked all refresh grants rejected: %+v", expiredAuth)
+	}
+	if expiredAuth.RequiresSignIn {
+		t.Fatalf("pending outcome unexpectedly required sign-in: %+v", expiredAuth)
+	}
+	if expiredAuth.LastError == nil || expiredAuth.LastError.Code != "refresh_outcome_unknown" || expiredAuth.LastError.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", expiredAuth.LastError)
+	}
+
+	// Write the peer's receipt and verify RefreshCredential adopts it with zero HTTP calls.
+	newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	receipt := []byte(`{"value":{"access_token":"access-pending-1","refresh_token":"refresh-pending-1","expired":"` + newExpiry + `"}}`)
+	if errComplete := pendingJournal.RefreshComplete(ctx, capturedKey, receipt); errComplete != nil {
+		t.Fatalf("RefreshComplete: %v", errComplete)
+	}
+	res, errAdopt := RefreshCredential(peerCtx, nil, expiredAuth, offline)
+	if errAdopt != nil || !res.Acquired || res.Auth == nil {
+		t.Fatalf("RefreshCredential(adopt) = (%+v, %v), want acquired receipt", res, errAdopt)
+	}
+	if got := res.Auth.Metadata["access_token"]; got != "access-pending-1" {
+		t.Fatalf("adopted access_token = %v, want access-pending-1", got)
+	}
+	if got := res.Auth.Metadata["refresh_token"]; got != "refresh-pending-1" {
+		t.Fatalf("adopted refresh_token = %v, want refresh-pending-1", got)
+	}
+	if calls != 0 {
+		t.Fatalf("pending checks and receipt adoption sent %d upstream OAuth requests", calls)
+	}
+
+	// A non-pending unknown outcome (such as transport) must still reject the grant.
+	nonPending := validAuth.Clone()
+	nonPending.Metadata["expired"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	cliproxyauth.ApplyCredentialRefreshFailure(nonPending, &codexauth.RefreshOutcomeUnknownError{Stage: "transport"}, time.Now(), cliproxyauth.RefreshFailureOptions{})
+	if !nonPending.AllRefreshGrantsRejected() || !nonPending.RequiresSignIn {
+		t.Fatalf("non-pending transport outcome must still reject the grant: requiresSignIn=%v rejected=%q", nonPending.RequiresSignIn, nonPending.RejectedRefreshToken)
+	}
+}
+
+type capturingJournal struct {
+	codexauth.RefreshJournal
+	onClaim func(string)
+}
+
+func (c *capturingJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
+	if c.onClaim != nil {
+		c.onClaim(key)
+	}
+	return c.RefreshJournal.RefreshClaim(ctx, key)
+}
 
 func TestRefreshClaudeTrimsRefreshTokenWhitespace(t *testing.T) {
 	t.Run("whitespace-only refresh_token falls back to legacy refreshToken", func(t *testing.T) {

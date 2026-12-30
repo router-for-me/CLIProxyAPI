@@ -2,11 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -29,9 +33,27 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 		if accessToken == "" {
 			accessToken = strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "accessToken"))
 		}
-		td, err = NewClaudeGrantClient(cfg, auth.ProxyURL, client).RefreshTokensForCredential(ctx, refreshToken, accessToken, 3)
+		svc := NewClaudeGrantClient(cfg, auth.ProxyURL, client)
+		if cfg == nil || strings.TrimSpace(cfg.AuthDir) == "" {
+			if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+				svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
+			}
+		}
+		if store := GetTokenStore(); store != nil {
+			if _, isFileStore := store.(*FileTokenStore); !isFileStore {
+				if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
+					svc.SetRefreshJournal(journal)
+				}
+			}
+		}
+		td, err = svc.RefreshTokensForCredential(ctx, refreshToken, accessToken, 3)
 	}
 	if err != nil {
+		// Another instance holds the claim for this grant. While the current access token still works, wait for its receipt instead of reporting a recovery state; once the token has expired, a stuck claim must become visible.
+		var outcome *codexauth.RefreshOutcomeUnknownError
+		if errors.As(err, &outcome) && outcome.Stage == "pending" && auth.HasValidAccessToken(time.Now()) {
+			return nil, fmt.Errorf("%w: refresh in progress on another instance", claudeauth.ErrClaudeRefreshDeferred)
+		}
 		return nil, err
 	}
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
