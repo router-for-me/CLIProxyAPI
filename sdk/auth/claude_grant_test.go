@@ -541,10 +541,10 @@ func TestRefreshCredentialFailsClosedOnAuthoritativeJournalResolutionError(t *te
 		linkA := filepath.Join(dir, "linkA.json")
 		linkB := filepath.Join(dir, "linkB.json")
 		if err := os.Symlink(linkB, linkA); err != nil {
-			t.Fatal(err)
+			t.Skipf("symlinks unavailable: %v", err)
 		}
 		if err := os.Symlink(linkA, linkB); err != nil {
-			t.Fatal(err)
+			t.Skipf("symlinks unavailable: %v", err)
 		}
 		auth := &cliproxyauth.Auth{
 			ID:       "claude-sdk-symlink-cycle",
