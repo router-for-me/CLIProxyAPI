@@ -21,6 +21,7 @@ type claudeDiagnosticsRequestState struct {
 	hasCounters           bool
 	skipMessageIDCommit   bool
 	requestHash           string
+	matchHistoryLineage   bool
 	sentPreviousMessageID string
 	sentPreviousRequestID string
 	isReplay              bool
@@ -44,6 +45,7 @@ func injectClaudeDiagnosticsWithContinuityDoc(doc *ojson.Doc, cCtx helps.ClaudeC
 		state.turnIndex = cCtx.TurnIndex
 		state.hasCounters = true
 		state.requestHash = cCtx.RequestHash
+		state.matchHistoryLineage = cCtx.MatchHistoryLineage
 		state.sentPreviousMessageID = cCtx.PreviousMessageID
 		state.sentPreviousRequestID = cCtx.PreviousRequestID
 		state.isReplay = cCtx.IsReplay
@@ -109,7 +111,11 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
-	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay {
+	commitClaudeContinuityWithResponse(state, messageID, requestID, "")
+}
+
+func commitClaudeContinuityWithResponse(state claudeDiagnosticsRequestState, messageID, requestID, responseContentHash string) {
+	if state.hasCounters || state.skipMessageIDCommit || state.requestHash != "" || state.isReplay || state.matchHistoryLineage {
 		helps.CommitClaudeContinuityWithRequest(helps.ClaudeContinuityCommitOptions{
 			Key:                   state.key,
 			Sequence:              state.sequence,
@@ -121,6 +127,8 @@ func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requ
 			CommitCounters:        state.hasCounters,
 			CommitMessageID:       !state.skipMessageIDCommit,
 			RequestHash:           state.requestHash,
+			ResponseContentHash:   responseContentHash,
+			MatchHistoryLineage:   state.matchHistoryLineage,
 			SentPreviousMessageID: state.sentPreviousMessageID,
 			SentPreviousRequestID: state.sentPreviousRequestID,
 			IsReplay:              state.isReplay,

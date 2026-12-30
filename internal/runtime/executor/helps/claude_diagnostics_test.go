@@ -3,13 +3,18 @@ package helps
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 )
@@ -1142,4 +1147,810 @@ func TestBeginClaudeContinuityForRequest_ThreadContinueAfterCreateReplayPreserve
 	if r2.IsReplay || r2.Key != r1.Key || r2.PreviousMessageID != "msg_1" || r2.PreviousRequestID != "req_1" || r2.PromptID == r1.PromptID || r2.PromptIndex != 2 || r2.TurnIndex != 2 {
 		t.Fatalf("continue from original msg_1 after create replay = %+v, want key=%q msg_1/req_1 2/2 fresh prompt", r2, r1.Key)
 	}
+}
+func TestBeginClaudeContinuityForRequest_HistoryLineageDisambiguationAndAmbiguity(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// 1. A1 and B1 share opening h1, finish out of order (B1 seq=2 before A1 seq=1),
+	//    and return distinct assistant responses.
+	rA1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h1",
+		MatchHistoryLineage: true,
+	})
+	rB1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h1",
+		MatchHistoryLineage: true,
+	})
+	if rA1.HasPriorCommitted || rB1.HasPriorCommitted || rA1.PromptIndex != 1 || rB1.PromptIndex != 1 {
+		t.Fatalf("concurrent turn 1 unexpected: A1=%+v B1=%+v", rA1, rB1)
+	}
+	// B1 commits first (higher sequence), then A1 commits second (lower sequence).
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 rB1.Key,
+		Sequence:            rB1.Sequence,
+		MessageID:           "msg_B1",
+		RequestID:           "req_B1",
+		PromptID:            rB1.PromptID,
+		PromptIndex:         1,
+		TurnIndex:           1,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "h1",
+		ResponseContentHash: "resp_beta",
+		MatchHistoryLineage: true,
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 rA1.Key,
+		Sequence:            rA1.Sequence,
+		MessageID:           "msg_A1",
+		RequestID:           "req_A1",
+		PromptID:            rA1.PromptID,
+		PromptIndex:         1,
+		TurnIndex:           1,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "h1",
+		ResponseContentHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+
+	// Duplicate commit for the same sequence (e.g. stream reader + stream end) must update in place.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 rA1.Key,
+		Sequence:            rA1.Sequence,
+		MessageID:           "msg_A1",
+		RequestID:           "req_A1",
+		PromptID:            rA1.PromptID,
+		PromptIndex:         1,
+		TurnIndex:           1,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "h1",
+		ResponseContentHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+
+	// A2 and B2 start concurrently, disambiguated by ParentAssistantHash.
+	rA2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hA2",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+	if !rA2.HasPriorCommitted || rA2.AmbiguousParent || rA2.PreviousMessageID != "msg_A1" || rA2.PreviousRequestID != "req_A1" || rA2.PromptIndex != 2 || rA2.TurnIndex != 2 {
+		t.Fatalf("A2 begin = %+v, want msg_A1/req_A1 2/2", rA2)
+	}
+	rB2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hB2",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_beta",
+		MatchHistoryLineage: true,
+	})
+	if !rB2.HasPriorCommitted || rB2.AmbiguousParent || rB2.PreviousMessageID != "msg_B1" || rB2.PreviousRequestID != "req_B1" || rB2.PromptIndex != 2 || rB2.TurnIndex != 2 {
+		t.Fatalf("B2 begin = %+v, want msg_B1/req_B1 2/2", rB2)
+	}
+
+	// B2 commits before A2; A2 commit must NOT be dropped by higher B2 sequence.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   rB2.Key,
+		Sequence:              rB2.Sequence,
+		MessageID:             "msg_B2",
+		RequestID:             "req_B2",
+		PromptID:              rB2.PromptID,
+		PromptIndex:           rB2.PromptIndex,
+		TurnIndex:             rB2.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       false, // verify diagnostics-filtered branch keeps reqID but omits msgID
+		RequestHash:           "hB2",
+		ResponseContentHash:   "resp_beta_2",
+		MatchHistoryLineage:   true,
+		SentPreviousMessageID: rB2.PreviousMessageID,
+		SentPreviousRequestID: rB2.PreviousRequestID,
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   rA2.Key,
+		Sequence:              rA2.Sequence,
+		MessageID:             "msg_A2",
+		RequestID:             "req_A2",
+		PromptID:              rA2.PromptID,
+		PromptIndex:           rA2.PromptIndex,
+		TurnIndex:             rA2.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "hA2",
+		ResponseContentHash:   "resp_alpha_2",
+		MatchHistoryLineage:   true,
+		SentPreviousMessageID: rA2.PreviousMessageID,
+		SentPreviousRequestID: rA2.PreviousRequestID,
+	})
+
+	// A3 chains uniquely to A2 when ParentAssistantHash matches A2's committed response hash.
+	rA3 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hA3",
+		ParentRequestHash:   "hA2",
+		ParentAssistantHash: "resp_alpha_2",
+		MatchHistoryLineage: true,
+	})
+	if !rA3.HasPriorCommitted || rA3.PreviousMessageID != "msg_A2" || rA3.PreviousRequestID != "req_A2" || rA3.PromptIndex != 3 || rA3.TurnIndex != 3 {
+		t.Fatalf("A3 begin = %+v, want msg_A2/req_A2 3/3", rA3)
+	}
+
+	// Single cached response on hA2 with an explicitly mismatched assistant hash
+	// (for example, a sibling branch expired) must NOT inherit msg_A2/req_A2.
+	rA3Mismatch := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hA3_mismatch",
+		ParentRequestHash:   "hA2",
+		ParentAssistantHash: "resp_from_other_expired_branch",
+		MatchHistoryLineage: true,
+	})
+	if rA3Mismatch.HasPriorCommitted || !rA3Mismatch.AmbiguousParent {
+		t.Fatalf("single-candidate mismatched parent = %+v, want AmbiguousParent=true and HasPriorCommitted=false", rA3Mismatch)
+	}
+	if rA3Mismatch.PreviousMessageID != "" || rA3Mismatch.PreviousRequestID != "" || rA3Mismatch.PromptIndex != 1 || rA3Mismatch.TurnIndex != 1 {
+		t.Fatalf("single-candidate mismatched parent must omit prev IDs and reset to 1/1, got %+v", rA3Mismatch)
+	}
+
+	// Single unobserved response (empty ResponseContentHash, e.g. abandoned stream observer)
+	// must also refuse to link.
+	rUnobs1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage-unobs",
+		SessionID:           "sess-root-unobs",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hU1",
+		MatchHistoryLineage: true,
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 rUnobs1.Key,
+		Sequence:            rUnobs1.Sequence,
+		MessageID:           "msg_U1",
+		RequestID:           "req_U1",
+		PromptID:            uuid.NewString(),
+		PromptIndex:         rUnobs1.PromptIndex,
+		TurnIndex:           rUnobs1.TurnIndex,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "hU1",
+		ResponseContentHash: "",
+		MatchHistoryLineage: true,
+	})
+	rUnobs2 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage-unobs",
+		SessionID:           "sess-root-unobs",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hU2",
+		ParentRequestHash:   "hU1",
+		ParentAssistantHash: "resp_any",
+		MatchHistoryLineage: true,
+	})
+	if rUnobs2.HasPriorCommitted || !rUnobs2.AmbiguousParent || rUnobs2.PreviousMessageID != "" || rUnobs2.PreviousRequestID != "" {
+		t.Fatalf("unobserved parent response must not link, got %+v", rUnobs2)
+	}
+
+	// B3 chains to B2 (CommitMessageID=false -> PreviousMessageID="", PreviousRequestID="req_B2", 3/3).
+	rB3 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hB3",
+		ParentRequestHash:   "hB2",
+		ParentAssistantHash: "resp_beta_2",
+		MatchHistoryLineage: true,
+	})
+	if !rB3.HasPriorCommitted || rB3.PreviousMessageID != "" || rB3.PreviousRequestID != "req_B2" || rB3.PromptIndex != 3 || rB3.TurnIndex != 3 {
+		t.Fatalf("B3 begin = %+v, want empty msgID + req_B2 3/3", rB3)
+	}
+
+	// Replay of A2 after B2 committed must restore A2 snapshot (msg_A1/req_A1, 2/2, rA2.PromptID).
+	rA2Replay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hA2",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+	if !rA2Replay.IsReplay || rA2Replay.PreviousMessageID != "msg_A1" || rA2Replay.PreviousRequestID != "req_A1" ||
+		rA2Replay.PromptID != rA2.PromptID || rA2Replay.PromptIndex != 2 || rA2Replay.TurnIndex != 2 {
+		t.Fatalf("A2 replay = %+v, want replay of A2 snapshot (pid=%q msg_A1/req_A1 2/2)", rA2Replay, rA2.PromptID)
+	}
+
+	// Ambiguous parent: non-matching assistant hash against multi-response h1.
+	rUnknown := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hC2",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_unmatched",
+		MatchHistoryLineage: true,
+	})
+	if rUnknown.HasPriorCommitted || !rUnknown.AmbiguousParent || rUnknown.PreviousMessageID != "" || rUnknown.PreviousRequestID != "" || rUnknown.PromptIndex != 1 || rUnknown.TurnIndex != 1 {
+		t.Fatalf("unmatched multi-response begin = %+v, want AmbiguousParent=true empty prev 1/1", rUnknown)
+	}
+
+	// Ambiguous parent: duplicate identical response hash on h1.
+	rC1 := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h1",
+		MatchHistoryLineage: true,
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 rC1.Key,
+		Sequence:            rC1.Sequence,
+		MessageID:           "msg_C1",
+		RequestID:           "req_C1",
+		PromptID:            rC1.PromptID,
+		PromptIndex:         1,
+		TurnIndex:           1,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "h1",
+		ResponseContentHash: "resp_alpha",
+		MatchHistoryLineage: true,
+		IsReplay:            rC1.IsReplay,
+		ReplayBaseSequence:  rC1.ReplayBaseSequence,
+	})
+	rDupMatch := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-lineage",
+		SessionID:           "sess-root",
+		IsNewPromptTurn:     true,
+		RequestHash:         "hD2",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+	if rDupMatch.HasPriorCommitted || !rDupMatch.AmbiguousParent || rDupMatch.PreviousMessageID != "" || rDupMatch.PreviousRequestID != "" {
+		t.Fatalf("duplicate response hash match = %+v, want AmbiguousParent=true empty prev", rDupMatch)
+	}
+
+	// Verify history node capacity remains bounded under LRU eviction.
+	for i := 0; i < claudeDiagnosticsMaxHistoryNodes+10; i++ {
+		h := fmt.Sprintf("h_evict_%d", i)
+		r := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-evict",
+			SessionID:           "sess-evict",
+			IsNewPromptTurn:     true,
+			RequestHash:         h,
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                 r.Key,
+			Sequence:            r.Sequence,
+			MessageID:           fmt.Sprintf("msg_ev_%d", i),
+			RequestID:           fmt.Sprintf("req_ev_%d", i),
+			PromptID:            r.PromptID,
+			PromptIndex:         1,
+			TurnIndex:           1,
+			CommitCounters:      true,
+			CommitMessageID:     true,
+			RequestHash:         h,
+			ResponseContentHash: "r",
+			MatchHistoryLineage: true,
+		})
+	}
+	claudeDiagnosticsState.Lock()
+	for _, entry := range claudeDiagnosticsState.entries {
+		if len(entry.historyNodes) > claudeDiagnosticsMaxHistoryNodes {
+			claudeDiagnosticsState.Unlock()
+			t.Fatalf("historyNodes len = %d, exceeds max %d", len(entry.historyNodes), claudeDiagnosticsMaxHistoryNodes)
+		}
+	}
+	claudeDiagnosticsState.Unlock()
+}
+
+func TestClaudeContinuityAssistantContentHash_Parity(t *testing.T) {
+	hashStr := ClaudeContinuityAssistantContentHash(ojson.Parse(`"Alpha"`), nil)
+	hashArr := ClaudeContinuityAssistantContentHash(ojson.Parse(`[{"type":"text","text":"Alpha","cache_control":{"type":"ephemeral"}}]`), nil)
+	hashSplit := ClaudeContinuityAssistantContentHash(ojson.Parse(`[{"type":"thinking","thinking":"secret","signature":"sig"},{"type":"text","text":"Al"},{"type":"text","text":"pha"}]`), nil)
+	hashJSON := ClaudeContinuityResponseContentHashFromJSON([]byte(`{"id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"Alpha"}]}`), nil)
+	sseText := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[]}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Al\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"pha\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	hashSSE := ClaudeContinuityResponseContentHashFromSSE([]byte(sseText), nil)
+	if hashStr == "" || hashStr != hashArr || hashStr != hashSplit || hashStr != hashJSON || hashStr != hashSSE {
+		t.Fatalf("text parity mismatch: str=%q arr=%q split=%q json=%q sse=%q", hashStr, hashArr, hashSplit, hashJSON, hashSSE)
+	}
+
+	// Tool use parity across JSON, SSE (with chunked input_json_delta + OAuth reverse map), and request.
+	reverseMap := map[string]string{"mcp_cpa_bash": "bash"}
+	toolReq := ClaudeContinuityAssistantContentHash(ojson.Parse(`[{"type":"tool_use","id":"toolu_1","name":"bash","input":{"a":1,"b":"x"},"cache_control":{"type":"ephemeral"}}]`), nil)
+	toolJSON := ClaudeContinuityResponseContentHashFromJSON([]byte(`{"content":[{"type":"tool_use","id":"toolu_1","name":"mcp_cpa_bash","input":{"b":"x","a":1}}]}`), reverseMap)
+	sseTool := "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"mcp_cpa_bash\",\"input\":{}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"b\\\":\\\"x\\\",\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a\\\":1}\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+	toolSSE := ClaudeContinuityResponseContentHashFromSSE([]byte(sseTool), reverseMap)
+	if toolReq == "" || toolReq != toolJSON || toolReq != toolSSE {
+		t.Fatalf("tool_use parity mismatch: req=%q json=%q sse=%q", toolReq, toolJSON, toolSSE)
+	}
+
+	// Empty input_json_delta falls back to empty object {}.
+	emptyToolReq := ClaudeContinuityAssistantContentHash(ojson.Parse(`[{"type":"tool_use","id":"toolu_2","name":"ping","input":{}}]`), nil)
+	sseEmptyTool := "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"ping\",\"input\":{}}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+	emptyToolSSE := ClaudeContinuityResponseContentHashFromSSE([]byte(sseEmptyTool), nil)
+	if emptyToolReq == "" || emptyToolReq != emptyToolSSE {
+		t.Fatalf("empty tool input parity mismatch: req=%q sse=%q", emptyToolReq, emptyToolSSE)
+	}
+
+	// Thinking-only response falls back cleanly.
+	thinkReq := ClaudeContinuityAssistantContentHash(ojson.Parse(`[{"type":"thinking","thinking":"only thought"}]`), nil)
+	thinkJSON := ClaudeContinuityResponseContentHashFromJSON([]byte(`{"content":[{"type":"thinking","thinking":"only thought"}]}`), nil)
+	if thinkReq == "" || thinkReq != thinkJSON {
+		t.Fatalf("thinking-only parity mismatch: req=%q json=%q", thinkReq, thinkJSON)
+	}
+
+	// HashClaudeMessageContentSemantic unifies string and pure single text block (with cache_control),
+	// while distinguishing blocks with extra semantic fields.
+	hashMsg := func(raw string) string {
+		h := sha256.New()
+		HashClaudeMessageContentSemantic(h, ojson.Parse(raw))
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	mStr := hashMsg(`"Suggest a name."`)
+	mBlk := hashMsg(`[{"type":"text","text":"Suggest a name.","cache_control":{"type":"ephemeral"}}]`)
+	mCit := hashMsg(`[{"type":"text","text":"Suggest a name.","citations":[{"type":"char_location"}]}]`)
+	if mStr != mBlk {
+		t.Fatalf("single pure text block should match string content: str=%q blk=%q", mStr, mBlk)
+	}
+	if mStr == mCit {
+		t.Fatalf("text block with citations must not collide with plain string: %q", mCit)
+	}
+}
+
+func TestBeginClaudeContinuityForRequest_HistoryLineageResponseEvictionRemainsAmbiguous(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	// Commit 9 responses on the same opening node h1: responses #1 and #2 both
+	// return "resp_alpha", and #3..#9 return distinct replies so #1 is evicted
+	// past claudeDiagnosticsMaxNodeResponses (8), leaving only #2 with "resp_alpha".
+	replies := []string{
+		"resp_alpha", "resp_alpha",
+		"resp_3", "resp_4", "resp_5", "resp_6", "resp_7", "resp_8", "resp_9",
+	}
+	pidRoot := uuid.NewString()
+	for i, respHash := range replies {
+		turn := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+			CredentialIdentity:  "cred-evict",
+			SessionID:           "sess-evict",
+			IsNewPromptTurn:     true,
+			RequestHash:         "h1",
+			MatchHistoryLineage: true,
+		})
+		CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+			Key:                 turn.Key,
+			Sequence:            turn.Sequence,
+			MessageID:           fmt.Sprintf("msg_%d", i+1),
+			RequestID:           fmt.Sprintf("req_%d", i+1),
+			PromptID:            pidRoot,
+			PromptIndex:         turn.PromptIndex,
+			TurnIndex:           turn.TurnIndex,
+			CommitCounters:      true,
+			CommitMessageID:     true,
+			RequestHash:         "h1",
+			IsReplay:            turn.IsReplay,
+			ReplayBaseSequence:  turn.ReplayBaseSequence,
+			ResponseContentHash: respHash,
+			MatchHistoryLineage: true,
+		})
+	}
+
+	// Even though only msg_2 remains in the 8-slot window with "resp_alpha",
+	// eviction truncated the bucket so uniqueness can no longer be guaranteed.
+	child := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  "cred-evict",
+		SessionID:           "sess-evict",
+		IsNewPromptTurn:     true,
+		RequestHash:         "h2_alpha",
+		ParentRequestHash:   "h1",
+		ParentAssistantHash: "resp_alpha",
+		MatchHistoryLineage: true,
+	})
+	if child.HasPriorCommitted || !child.AmbiguousParent {
+		t.Fatalf("truncated parent response bucket must be treated as ambiguous, got %+v", child)
+	}
+	if child.PreviousMessageID != "" || child.PreviousRequestID != "" || child.PromptIndex != 1 || child.TurnIndex != 1 {
+		t.Fatalf("truncated parent continuation must omit prev IDs and reset to 1/1, got %+v", child)
+	}
+}
+
+func TestCommitClaudeContinuity_HistoryReplayDoesNotClobberAdvancedThreadState(t *testing.T) {
+	resetClaudeDiagnosticsForTest()
+	defer resetClaudeDiagnosticsForTest()
+
+	const (
+		credID = "cred-thread-race"
+		sessID = "sess-thread-race"
+	)
+
+	pidCreate := uuid.NewString()
+	pidContinue := uuid.NewString()
+
+	// 1. Thread create commits 1/1 on the shared entry.
+	create := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  credID,
+		SessionID:           sessID,
+		IsNewPromptTurn:     true,
+		RequestHash:         "hCreate",
+		MatchHistoryLineage: true,
+	})
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 create.Key,
+		Sequence:            create.Sequence,
+		MessageID:           "msg_create_1",
+		RequestID:           "req_create_1",
+		PromptID:            pidCreate,
+		PromptIndex:         create.PromptIndex,
+		TurnIndex:           create.TurnIndex,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "hCreate",
+		ResponseContentHash: "resp_create_1",
+		MatchHistoryLineage: true,
+	})
+
+	// 2. Thread continue (MatchHistoryLineage=false) begins anchored on msg_create_1.
+	cont := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  credID,
+		SessionID:           sessID,
+		IsNewPromptTurn:     true,
+		RequestHash:         "hContinue",
+		ThreadPrevMessageID: "msg_create_1",
+	})
+	if cont.PromptIndex != 2 || cont.TurnIndex != 2 || cont.PreviousMessageID != "msg_create_1" {
+		t.Fatalf("continue expected 2/2 anchored on msg_create_1, got %+v", cont)
+	}
+
+	// 3. Replay of original Thread create begins BEFORE continue commits.
+	createReplay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  credID,
+		SessionID:           sessID,
+		IsNewPromptTurn:     true,
+		RequestHash:         "hCreate",
+		MatchHistoryLineage: true,
+	})
+	if !createReplay.IsReplay || createReplay.ReplayBaseSequence != create.Sequence {
+		t.Fatalf("expected create replay against sequence %d, got %+v", create.Sequence, createReplay)
+	}
+
+	// 4. Thread continue commits 2/2 FIRST.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                   cont.Key,
+		Sequence:              cont.Sequence,
+		MessageID:             "msg_cont_2",
+		RequestID:             "req_cont_2",
+		PromptID:              pidContinue,
+		PromptIndex:           cont.PromptIndex,
+		TurnIndex:             cont.TurnIndex,
+		CommitCounters:        true,
+		CommitMessageID:       true,
+		RequestHash:           "hContinue",
+		SentPreviousMessageID: cont.PreviousMessageID,
+		SentPreviousRequestID: cont.PreviousRequestID,
+	})
+
+	// 5. Stale create replay commits AFTER continue.
+	CommitClaudeContinuityWithRequest(ClaudeContinuityCommitOptions{
+		Key:                 createReplay.Key,
+		Sequence:            createReplay.Sequence,
+		MessageID:           "msg_create_retry",
+		RequestID:           "req_create_retry",
+		PromptID:            pidCreate,
+		PromptIndex:         createReplay.PromptIndex,
+		TurnIndex:           createReplay.TurnIndex,
+		CommitCounters:      true,
+		CommitMessageID:     true,
+		RequestHash:         "hCreate",
+		IsReplay:            createReplay.IsReplay,
+		ReplayBaseSequence:  createReplay.ReplayBaseSequence,
+		ResponseContentHash: "resp_create_retry",
+		MatchHistoryLineage: true,
+	})
+
+	// Replaying continue must still observe continue's pidContinue and 2/2, NOT pidCreate and 1/1.
+	contReplay := BeginClaudeContinuityForRequest(ClaudeContinuityBeginOptions{
+		CredentialIdentity:  credID,
+		SessionID:           sessID,
+		IsNewPromptTurn:     true,
+		RequestHash:         "hContinue",
+		ThreadPrevMessageID: "msg_create_1",
+	})
+	if !contReplay.IsReplay {
+		t.Fatalf("expected continue replay to remain detected as replay, got %+v", contReplay)
+	}
+	if contReplay.PromptID != pidContinue || contReplay.PromptIndex != 2 || contReplay.TurnIndex != 2 {
+		t.Fatalf("create replay clobbered shared Thread state: got PromptID=%q %d/%d, want %q 2/2", contReplay.PromptID, contReplay.PromptIndex, contReplay.TurnIndex, pidContinue)
+	}
+	if contReplay.PreviousMessageID != "msg_create_1" || contReplay.PreviousRequestID != "req_create_1" {
+		t.Fatalf("continue replay lost prior turn IDs: %+v", contReplay)
+	}
+}
+
+func TestClaudeAssistantStreamObserver_InterleavedIndexedBlocksAndMemoryBudget(t *testing.T) {
+	// Interleaved SSE blocks: index 1 (tool_use) starts before index 0 (thinking),
+	// followed by index 2 (redacted_thinking), matching claude_content_stream_test.go.
+	interleavedSSE := strings.Join([]string{
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_interleaved\",\"content\":[]}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"mcp_lookup\",\"input\":{}}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"part \"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"b\\\":2,\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"two\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_end\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a\\\":1}\"}}\n\n",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	}, "")
+	reverseMap := map[string]string{"mcp_lookup": "lookup"}
+	sseHash := ClaudeContinuityResponseContentHashFromSSE([]byte(interleavedSSE), reverseMap)
+	if sseHash == "" {
+		t.Fatal("expected non-empty hash for interleaved SSE stream")
+	}
+	clientEcho := ojson.Parse(`[{"type":"tool_use","id":"call_1","name":"lookup","input":{"a":1,"b":2}}]`)
+	clientHash := ClaudeContinuityAssistantContentHash(clientEcho, nil)
+	if sseHash != clientHash {
+		t.Fatalf("interleaved SSE hash %q != canonical client hash %q", sseHash, clientHash)
+	}
+
+	// Out-of-order text + tool_use indices must hash in logical index order (0 before 1).
+	outOfOrderSSE := strings.Join([]string{
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Running \"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"now.\"}}\n\n",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+	}, "")
+	orderedClient := ojson.Parse(`[{"type":"text","text":"Running now."},{"type":"tool_use","id":"call_2","name":"Bash","input":{"cmd":"ls"}}]`)
+	if got, want := ClaudeContinuityResponseContentHashFromSSE([]byte(outOfOrderSSE), nil), ClaudeContinuityAssistantContentHash(orderedClient, nil); got != want {
+		t.Fatalf("out-of-order indexed blocks hash %q != logical order hash %q", got, want)
+	}
+
+	// Unsupported delta type must conservatively abandon matching.
+	unsupportedObs := NewClaudeAssistantStreamObserver(nil)
+	unsupportedObs.ObserveSSEEvent([]byte("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n"))
+	unsupportedObs.ObserveSSEEvent([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"future_delta\",\"value\":\"x\"}}\n\n"))
+	unsupportedObs.ObserveSSEEvent([]byte("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
+	if !unsupportedObs.Abandoned() || unsupportedObs.Sum() != "" {
+		t.Fatalf("expected unsupported delta to abandon observer, abandoned=%v sum=%q", unsupportedObs.Abandoned(), unsupportedObs.Sum())
+	}
+
+	// Cumulative memory budget (> maxClaudeStreamBytes = 8 MiB) must abandon and free buffers,
+	// while WrapClaudeContinuityStream still forwards the complete stream downstream.
+	chunk := strings.Repeat("a", 256*1024) // 256 KiB
+	var overBudgetStream strings.Builder
+	overBudgetStream.WriteString("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_big\",\"content\":[]}}\n\n")
+	overBudgetStream.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_big\",\"name\":\"Write\",\"input\":{}}}\n\n")
+	overBudgetStream.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"data\\\":\\\"\"}}\n\n")
+	for i := 0; i < 34; i++ { // 34 * 256 KiB = 8.5 MiB > 8 MiB
+		overBudgetStream.WriteString(fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", chunk))
+	}
+	overBudgetStream.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"}\"}}\n\n")
+	overBudgetStream.WriteString("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+	overBudgetStream.WriteString("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n")
+	overBudgetStream.WriteString("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+	bigObs := NewClaudeAssistantStreamObserver(nil)
+	for _, evt := range strings.Split(overBudgetStream.String(), "\n\n") {
+		if strings.TrimSpace(evt) != "" {
+			bigObs.ObserveSSEEvent([]byte(evt + "\n\n"))
+		}
+	}
+	if !bigObs.Abandoned() || bigObs.bytesUsed != 0 || bigObs.blocks != nil || bigObs.Sum() != "" {
+		t.Fatalf("expected >8MiB tool input to abandon and release buffers, abandoned=%v bytesUsed=%d blocks=%v", bigObs.Abandoned(), bigObs.bytesUsed, bigObs.blocks)
+	}
+
+	var completedID, completedHash string
+	wrapped := WrapClaudeContinuityStream(strings.NewReader(overBudgetStream.String()), nil, func(messageID, responseContentHash string) {
+		completedID = messageID
+		completedHash = responseContentHash
+	})
+	forwarded, errReadAll := io.ReadAll(wrapped)
+	if errReadAll != nil {
+		t.Fatalf("WrapClaudeContinuityStream ReadAll error = %v", errReadAll)
+	}
+	if string(forwarded) != overBudgetStream.String() {
+		t.Fatalf("WrapClaudeContinuityStream altered forwarded stream bytes (got %d, want %d)", len(forwarded), overBudgetStream.Len())
+	}
+	if completedID != "msg_big" || completedHash != "" {
+		t.Fatalf("expected completedID=msg_big with empty abandoned hash, got id=%q hash=%q", completedID, completedHash)
+	}
+}
+
+type failingTailReader struct {
+	payload []byte
+	offset  int
+	err     error
+}
+
+func (r *failingTailReader) Read(p []byte) (int, error) {
+	if r.offset < len(r.payload) {
+		n := copy(p, r.payload[r.offset:])
+		r.offset += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestClaudeAssistantStreamObserver_StrictEventValidation(t *testing.T) {
+	cases := []struct {
+		name   string
+		events []string
+	}{
+		{
+			name: "string index on delta",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+				"data: {\"type\":\"content_block_delta\",\"index\":\"0\",\"delta\":{\"type\":\"text_delta\",\"text\":\"bad\"}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+		{
+			name: "non-integer float index on delta",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+				"data: {\"type\":\"content_block_delta\",\"index\":0.5,\"delta\":{\"type\":\"text_delta\",\"text\":\"bad\"}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+		{
+			name: "string index on start",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":\"bad\",\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+		{
+			name: "duplicate content_block_stop",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+		{
+			name: "signature_delta on text block",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+		{
+			name: "citations_delta on tool_use block",
+			events: []string{
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{}}}\n\n",
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := NewClaudeAssistantStreamObserver(nil)
+			for _, evt := range tc.events {
+				obs.ObserveSSEEvent([]byte(evt))
+			}
+			if !obs.Abandoned() || obs.Sum() != "" {
+				t.Fatalf("expected observer to abandon on %s, abandoned=%v sum=%q", tc.name, obs.Abandoned(), obs.Sum())
+			}
+		})
+	}
+}
+
+func TestWrapClaudeContinuityStream_DoesNotLeakTerminalOnAbnormalEnd(t *testing.T) {
+	prefix := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_abn\",\"content\":[]}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Alpha\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+
+	t.Run("truncated EOF drops withheld stop_reason", func(t *testing.T) {
+		committed := false
+		r := WrapClaudeContinuityStream(strings.NewReader(prefix), nil, func(_, _ string) {
+			committed = true
+		})
+		out, errRead := io.ReadAll(r)
+		if errRead != nil {
+			t.Fatalf("ReadAll unexpected error = %v", errRead)
+		}
+		if committed {
+			t.Fatal("truncated stream must not invoke onComplete")
+		}
+		if strings.Contains(string(out), "stop_reason") {
+			t.Fatalf("truncated stream leaked unconfirmed stop_reason: %s", out)
+		}
+	})
+
+	t.Run("error event drops withheld stop_reason", func(t *testing.T) {
+		committed := false
+		input := prefix + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n"
+		r := WrapClaudeContinuityStream(strings.NewReader(input), nil, func(_, _ string) {
+			committed = true
+		})
+		out, errRead := io.ReadAll(r)
+		if errRead != nil {
+			t.Fatalf("ReadAll unexpected error = %v", errRead)
+		}
+		if committed {
+			t.Fatal("error stream must not invoke onComplete")
+		}
+		if strings.Contains(string(out), "stop_reason") {
+			t.Fatalf("error stream leaked unconfirmed stop_reason: %s", out)
+		}
+		if !strings.Contains(string(out), "\"type\":\"error\"") {
+			t.Fatalf("error stream must still forward error event: %s", out)
+		}
+	})
+
+	t.Run("pending buffer overflow errors without leaking stop_reason", func(t *testing.T) {
+		committed := false
+		oversizedPing := "event: ping\ndata: {\"type\":\"ping\",\"pad\":\"" + strings.Repeat("p", claudeContinuityStreamPendingLimit+1024) + "\"}\n\n"
+		r := WrapClaudeContinuityStream(strings.NewReader(prefix+oversizedPing), nil, func(_, _ string) {
+			committed = true
+		})
+		out, errRead := io.ReadAll(r)
+		if errRead == nil {
+			t.Fatal("expected buffer overflow error")
+		}
+		if committed {
+			t.Fatal("overflowed stream must not invoke onComplete")
+		}
+		if strings.Contains(string(out), "stop_reason") {
+			t.Fatalf("overflowed stream leaked unconfirmed stop_reason: %s", out)
+		}
+	})
+
+	t.Run("scanner error on message_stop drops terminal events", func(t *testing.T) {
+		committed := false
+		// No trailing blank line after message_stop, followed immediately by a transport read error.
+		input := prefix + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n"
+		sentinel := errors.New("connection reset")
+		r := WrapClaudeContinuityStream(&failingTailReader{payload: []byte(input), err: sentinel}, nil, func(_, _ string) {
+			committed = true
+		})
+		out, errRead := io.ReadAll(r)
+		if !errors.Is(errRead, sentinel) {
+			t.Fatalf("expected sentinel read error, got %v", errRead)
+		}
+		if committed {
+			t.Fatal("scanner error must not invoke onComplete")
+		}
+		if strings.Contains(string(out), "stop_reason") || strings.Contains(string(out), "message_stop") {
+			t.Fatalf("scanner error leaked terminal events: %s", out)
+		}
+	})
 }

@@ -51,6 +51,7 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 	var seenBody []byte
 	var seenHeaders http.Header
 	wantStream := false
+	nextContentJSON := `[{"type":"text","text":"ok"}]`
 	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		var errRead error
 		seenBody, errRead = io.ReadAll(req.Body)
@@ -72,10 +73,11 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 				Request:    req,
 			}, nil
 		}
+		respBody := `{"id":"msg_9282","type":"message","model":"claude-sonnet-4-6","role":"assistant","content":` + nextContentJSON + `,"usage":{"input_tokens":1,"output_tokens":1}}`
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"id":"msg_9282","type":"message","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			Body:       io.NopCloser(strings.NewReader(respBody)),
 			Request:    req,
 		}, nil
 	})
@@ -176,7 +178,9 @@ func TestClaudeIssue9282_DerivedPromptIDScopedToCredentialAndSession(t *testing.
 
 	// Without explicit session headers, turn 1 is isolated across credentials,
 	// tool continuation reuses turn 1's prompt ID, and turn 2 advances.
+	nextContentJSON = `[{"type":"tool_use","id":"toolu_9282","name":"Read","input":{}}]`
 	pAuthANoHdrTurn1 := send("authA/no-hdr/turn1", false, authA, turn1, nil)
+	nextContentJSON = `[{"type":"text","text":"ok"}]`
 	pAuthANoHdrTool := send("authA/no-hdr/turn1-tool", false, authA, turn1Tool, nil)
 	pAuthANoHdrTurn2 := send("authA/no-hdr/turn2", false, authA, turn2, nil)
 	pAuthBNoHdrTurn1 := send("authB/no-hdr/turn1", false, authB, turn1, nil)

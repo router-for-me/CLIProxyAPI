@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -660,64 +659,6 @@ func hasClaudeMultiTurnMessages(messages ojson.Result) bool {
 	return multiTurn
 }
 
-func writeClaudeContinuityHashField(h interface{ Write([]byte) (int, error) }, label, value string) {
-	_, _ = fmt.Fprintf(h, "%s:%d:", label, len(value))
-	_, _ = h.Write([]byte(value))
-	_, _ = h.Write([]byte{0})
-}
-
-// hashClaudeContentSemantic hashes the complete semantic JSON structure of a
-// message content value in canonical key order, excluding only cache_control
-// metadata so moving cache breakpoints does not alter identity while all
-// semantic fields (document.context, document.title, search_result.content,
-// citations, thinking, tool_use, tool_result, etc.) remain covered.
-func hashClaudeContentSemantic(h interface{ Write([]byte) (int, error) }, value ojson.Result) bool {
-	if !value.Exists() {
-		return false
-	}
-	switch {
-	case value.Type == ojson.String:
-		writeClaudeContinuityHashField(h, "str", value.String())
-		return true
-	case value.IsArray():
-		_, _ = h.Write([]byte("["))
-		value.ForEach(func(_, item ojson.Result) bool {
-			hashClaudeContentSemantic(h, item)
-			_, _ = h.Write([]byte(","))
-			return true
-		})
-		_, _ = h.Write([]byte("]\x00"))
-		return true
-	case value.IsObject():
-		type kv struct {
-			k string
-			v ojson.Result
-		}
-		var fields []kv
-		value.ForEach(func(k, v ojson.Result) bool {
-			key := k.String()
-			if key == "cache_control" {
-				return true
-			}
-			fields = append(fields, kv{k: key, v: v})
-			return true
-		})
-		sort.Slice(fields, func(i, j int) bool {
-			return fields[i].k < fields[j].k
-		})
-		_, _ = h.Write([]byte("{"))
-		for _, field := range fields {
-			writeClaudeContinuityHashField(h, "k", field.k)
-			hashClaudeContentSemantic(h, field.v)
-		}
-		_, _ = h.Write([]byte("}\x00"))
-		return true
-	default:
-		writeClaudeContinuityHashField(h, "lit", value.Raw)
-		return true
-	}
-}
-
 // claudeHeaderlessRootDigestFromParts computes a full, untruncated SHA-256
 // digest of the system prompt and first user message (excluding cache_control
 // metadata) so headerless conversations sharing the same 100-byte prefix do not
@@ -728,13 +669,13 @@ func claudeHeaderlessRootDigestFromParts(system, messages ojson.Result) string {
 	switch {
 	case system.Type == ojson.String:
 		if s := system.String(); s != "" && !strings.HasPrefix(s, "x-anthropic-billing-header:") {
-			writeClaudeContinuityHashField(h, "sys", s)
+			helps.WriteClaudeContinuityHashField(h, "sys", s)
 			hasData = true
 		}
 	case system.IsArray():
 		system.ForEach(func(_, part ojson.Result) bool {
 			if txt := part.Get("text").String(); txt != "" && !strings.HasPrefix(txt, "x-anthropic-billing-header:") {
-				writeClaudeContinuityHashField(h, "sys", txt)
+				helps.WriteClaudeContinuityHashField(h, "sys", txt)
 				hasData = true
 			}
 			return true
@@ -745,14 +686,14 @@ func claudeHeaderlessRootDigestFromParts(system, messages ojson.Result) string {
 		messages.ForEach(func(_, msg ojson.Result) bool {
 			role := msg.Get("role").String()
 			if role == "system" {
-				if hashClaudeContentSemantic(h, msg.Get("content")) {
+				if helps.HashClaudeMessageContentSemantic(h, msg.Get("content")) {
 					hasData = true
 				}
 				return true
 			}
 			if role == "user" && !foundFirstUser {
 				foundFirstUser = true
-				if hashClaudeContentSemantic(h, msg.Get("content")) {
+				if helps.HashClaudeMessageContentSemantic(h, msg.Get("content")) {
 					hasData = true
 				}
 				return false
@@ -766,28 +707,44 @@ func claudeHeaderlessRootDigestFromParts(system, messages ojson.Result) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// claudeContinuityRequestHashFromParts hashes the incoming message history and
-// thread.previous_message_id so exact request retries replay prior continuity
-// tags without advancing counters or prompt IDs.
-func claudeContinuityRequestHashFromParts(threadPrevMsgID string, messages ojson.Result) string {
+// claudeContinuityHistoryHashesFromParts hashes the incoming message history
+// and thread.previous_message_id in one pass. For non-thread multi-turn
+// histories, it also snapshots the parent request prefix before the last
+// completed assistant message and hashes that assistant message's canonical
+// semantic content so headerless continuations only chain along verified
+// conversation lineage.
+func claudeContinuityHistoryHashesFromParts(threadPrevMsgID string, messages ojson.Result) (requestHash, parentRequestHash, parentAssistantHash string) {
 	h := sha256.New()
 	hasData := false
 	if threadPrevMsgID != "" {
-		writeClaudeContinuityHashField(h, "thread_prev", threadPrevMsgID)
+		helps.WriteClaudeContinuityHashField(h, "thread_prev", threadPrevMsgID)
 		hasData = true
 	}
 	if messages.IsArray() {
-		messages.ForEach(func(_, msg ojson.Result) bool {
-			writeClaudeContinuityHashField(h, "role", msg.Get("role").String())
-			hashClaudeContentSemantic(h, msg.Get("content"))
+		msgs := messages.Array()
+		lastAssistantIdx := -1
+		if threadPrevMsgID == "" && len(msgs) >= 3 {
+			for i := len(msgs) - 2; i >= 1; i-- {
+				if msgs[i].Get("role").String() == "assistant" {
+					lastAssistantIdx = i
+					break
+				}
+			}
+		}
+		for i, msg := range msgs {
+			if i == lastAssistantIdx {
+				parentRequestHash = hex.EncodeToString(h.Sum(nil))
+				parentAssistantHash = helps.ClaudeContinuityAssistantContentHash(msg.Get("content"), nil)
+			}
+			helps.WriteClaudeContinuityHashField(h, "role", msg.Get("role").String())
+			helps.HashClaudeMessageContentSemantic(h, msg.Get("content"))
 			hasData = true
-			return true
-		})
+		}
 	}
 	if !hasData {
-		return ""
+		return "", "", ""
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), parentRequestHash, parentAssistantHash
 }
 
 func resolveClaudeContinuityTags(
@@ -833,9 +790,12 @@ func resolveClaudeContinuityTags(
 			continuitySessionID = sessionID + "\x00root:" + rootDigest
 		}
 	}
+	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
 	requestHash := ""
+	parentRequestHash := ""
+	parentAssistantHash := ""
 	if !hasExecutionMetadata {
-		requestHash = claudeContinuityRequestHashFromParts(threadPrevMsgID, messages)
+		requestHash, parentRequestHash, parentAssistantHash = claudeContinuityHistoryHashesFromParts(threadPrevMsgID, messages)
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
@@ -846,6 +806,9 @@ func resolveClaudeContinuityTags(
 		IsNewPromptTurn:     isNewTurn,
 		ExplicitPromptID:    existingPromptID,
 		RequestHash:         requestHash,
+		ParentRequestHash:   parentRequestHash,
+		ParentAssistantHash: parentAssistantHash,
+		MatchHistoryLineage: useHistoryLineage,
 		ThreadPrevMessageID: threadPrevMsgID,
 	})
 	continuityKey := beginRes.Key
@@ -867,6 +830,8 @@ func resolveClaudeContinuityTags(
 		promptID = storedPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
+	} else if beginRes.AmbiguousParent && requestHash != "" {
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, "branch:"+requestHash)
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
 		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageText(payload))
 	} else {
@@ -884,16 +849,17 @@ func resolveClaudeContinuityTags(
 	}
 
 	cCtx = helps.ClaudeContinuityContext{
-		Key:                continuityKey,
-		Sequence:           seq,
-		PromptID:           promptID,
-		PromptIndex:        promptIndex,
-		TurnIndex:          turnIndex,
-		RequestHash:        requestHash,
-		IsReplay:           beginRes.IsReplay,
-		ReplayBaseSequence: beginRes.ReplayBaseSequence,
-		PinnedDate:         pinnedDate,
-		Initialized:        true,
+		Key:                 continuityKey,
+		Sequence:            seq,
+		PromptID:            promptID,
+		PromptIndex:         promptIndex,
+		TurnIndex:           turnIndex,
+		RequestHash:         requestHash,
+		MatchHistoryLineage: useHistoryLineage,
+		IsReplay:            beginRes.IsReplay,
+		ReplayBaseSequence:  beginRes.ReplayBaseSequence,
+		PinnedDate:          pinnedDate,
+		Initialized:         true,
 	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
@@ -959,9 +925,12 @@ func resolveClaudeContinuityTagsDoc(
 			continuitySessionID = sessionID + "\x00root:" + rootDigest
 		}
 	}
+	useHistoryLineage := !hasExecutionMetadata && !hasExplicitSession && threadPrevMsgID == ""
 	requestHash := ""
+	parentRequestHash := ""
+	parentAssistantHash := ""
 	if !hasExecutionMetadata {
-		requestHash = claudeContinuityRequestHashFromParts(threadPrevMsgID, messages)
+		requestHash, parentRequestHash, parentAssistantHash = claudeContinuityHistoryHashesFromParts(threadPrevMsgID, messages)
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
@@ -972,6 +941,9 @@ func resolveClaudeContinuityTagsDoc(
 		IsNewPromptTurn:     isNewTurn,
 		ExplicitPromptID:    existingPromptID,
 		RequestHash:         requestHash,
+		ParentRequestHash:   parentRequestHash,
+		ParentAssistantHash: parentAssistantHash,
+		MatchHistoryLineage: useHistoryLineage,
 		ThreadPrevMessageID: threadPrevMsgID,
 	})
 	continuityKey := beginRes.Key
@@ -990,6 +962,8 @@ func resolveClaudeContinuityTagsDoc(
 		promptID = storedPromptID
 	} else if hasPriorCommitted && storedPromptID != "" && (hasContinuitySession || !isNewTurn) {
 		promptID = storedPromptID
+	} else if beginRes.AmbiguousParent && requestHash != "" {
+		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, "branch:"+requestHash)
 	} else if !hasExecutionMetadata && (!hasContinuitySession || !hasPriorCommitted) {
 		promptID = deriveClaudeDeterministicPromptID(auth, sessionID, claudeBillingFingerprintMessageTextDoc(doc))
 	} else {
@@ -1007,16 +981,17 @@ func resolveClaudeContinuityTagsDoc(
 	}
 
 	cCtx = helps.ClaudeContinuityContext{
-		Key:                continuityKey,
-		Sequence:           seq,
-		PromptID:           promptID,
-		PromptIndex:        promptIndex,
-		TurnIndex:          turnIndex,
-		RequestHash:        requestHash,
-		IsReplay:           beginRes.IsReplay,
-		ReplayBaseSequence: beginRes.ReplayBaseSequence,
-		PinnedDate:         pinnedDate,
-		Initialized:        true,
+		Key:                 continuityKey,
+		Sequence:            seq,
+		PromptID:            promptID,
+		PromptIndex:         promptIndex,
+		TurnIndex:           turnIndex,
+		RequestHash:         requestHash,
+		MatchHistoryLineage: useHistoryLineage,
+		IsReplay:            beginRes.IsReplay,
+		ReplayBaseSequence:  beginRes.ReplayBaseSequence,
+		PinnedDate:          pinnedDate,
+		Initialized:         true,
 	}
 	if hasContinuitySession || existingPrevReq != "" {
 		cCtx.PreviousMessageID = prevMsgID
