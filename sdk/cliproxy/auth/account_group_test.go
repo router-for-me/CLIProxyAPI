@@ -5038,3 +5038,106 @@ func TestAccountGroupAuthOnlyQuotaCoolingAndInheritance(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupMergeWrappedLocalFeedbackPreservesCopiedModelQuota(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	t5 := base.Add(50 * time.Second)
+	retry1h := time.Hour
+	retry2h := 2 * time.Hour
+	model := "claude-account-group-merge-wrapped-quota"
+	policy := CredentialResultPolicy{}
+
+	accountUUID := uuid.NewString()
+	orgUUID := uuid.NewString()
+	sharedA := claudeLoginAuth("merge-wrap-a", accountUUID, base)
+	sharedB := claudeLoginAuth("merge-wrap-b", accountUUID, base.Add(time.Minute))
+	localB := claudeLoginAuth("merge-wrap-b", accountUUID, base.Add(time.Minute))
+	for _, auth := range []*Auth{sharedA, sharedB, localB} {
+		auth.Metadata["organization_uuid"] = orgUUID
+	}
+
+	ApplyCredentialFeedback(localB, Result{
+		AuthID:     localB.ID,
+		Provider:   "claude",
+		Model:      model,
+		Success:    false,
+		ObservedAt: t1,
+		Error:      &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+	}, t1, policy)
+
+	ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+		AuthID:          sharedA.ID,
+		Provider:        "claude",
+		Model:           model,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retry1h,
+		ObservedAt:      t2,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+	}, t2, policy)
+
+	ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+		AuthID:          sharedA.ID,
+		Provider:        "claude",
+		Model:           model,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retry2h,
+		ObservedAt:      t3,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+	}, t3, policy)
+
+	if changed := MergeCredentialModelFeedback(sharedB, localB, t3, false, false); !changed {
+		t.Fatal("expected local 403 feedback to merge into wrapped sharedB")
+	}
+
+	wantModelRecover := t3.Add(retry2h)
+	dst := existingModelState(sharedB, model)
+	if dst == nil || dst.Quota.Reason != "credential_quota" || !dst.NextRetryAfter.Equal(wantModelRecover) {
+		t.Fatalf("wrapped state after merge = %+v, want credential_quota with NextRetryAfter=%v", dst, wantModelRecover)
+	}
+	shadow := dst.credentialQuotaShadow
+	if shadow == nil || !shadow.Quota.Exceeded || shadow.Quota.Reason != "quota" || !shadow.Quota.NextRecoverAt.Equal(wantModelRecover) || !shadow.QuotaObservedAt.Equal(t3) {
+		t.Fatalf("shadow lost copied 2h model quota after merge: %+v", shadow)
+	}
+	if !shadow.nonQuotaCooldownUntil.After(t1.Add(20*time.Minute)) || shadow.NonQuota == nil || shadow.NonQuota.Error == nil || shadow.NonQuota.Error.StatusCode() != http.StatusForbidden {
+		t.Fatalf("shadow lost local 403 provenance after merge: %+v", shadow)
+	}
+
+	checkAfterCred := t3.Add(90 * time.Minute)
+	if blocked, _, until := ModelAvailability(sharedB, model, checkAfterCred); !blocked || !until.Equal(wantModelRecover) {
+		t.Fatalf("ModelAvailability at +90m = (blocked=%v, until=%v), want (true, %v)", blocked, until, wantModelRecover)
+	}
+
+	ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+		AuthID:            sharedA.ID,
+		Provider:          "claude",
+		Model:             model,
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+		StartedAt:         t3.Add(time.Second),
+		ObservedAt:        t4,
+	}, t4, policy)
+	dst = existingModelState(sharedB, model)
+	if dst == nil || !dst.Quota.Exceeded || dst.Quota.Reason != "quota" || !dst.NextRetryAfter.Equal(wantModelRecover) {
+		t.Fatalf("sharedB lost 2h model quota after credential verify release: %+v", dst)
+	}
+
+	ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+		AuthID:     sharedA.ID,
+		Provider:   "claude",
+		Model:      model,
+		Success:    true,
+		StartedAt:  t4.Add(time.Second),
+		ObservedAt: t5,
+	}, t5, policy)
+	dst = existingModelState(sharedB, model)
+	if dst == nil || dst.Quota.Exceeded || !dst.Unavailable || dst.LastError == nil || dst.LastError.HTTPStatus != http.StatusForbidden || !dst.NextRetryAfter.Before(t3.Add(45*time.Minute)) {
+		t.Fatalf("sharedB did not reinstate local 403 after model quota release: %+v", dst)
+	}
+}

@@ -290,6 +290,23 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 			}
 		}
 		if shared.Quota.Reason == "credential_quota" && shared.Quota.NextRecoverAt.After(now) {
+			if prior != nil {
+				preserveModelStateRecoveryWatermarks(own, prior)
+				if prior.Quota.Exceeded && prior.Quota.Reason != "cloudflare challenge" && prior.Quota.Reason != "credential_quota" && prior.Quota.NextRecoverAt.After(now) {
+					preserveModelNonQuotaBeforeQuotaOverlay(own, now)
+					own.Quota = prior.Quota.Clone()
+					own.QuotaObservedAt = laterTime(own.QuotaObservedAt, prior.QuotaObservedAt)
+					if prior.quotaRecordedSeq > own.quotaRecordedSeq {
+						own.quotaRecordedSeq = prior.quotaRecordedSeq
+					}
+					own.quotaForceCooldownUntil = prior.quotaForceCooldownUntil
+					own.forceCooldownUntil = laterTime(own.forceCooldownUntil, prior.quotaForceCooldownUntil)
+					own.NextRetryAfter = laterTime(own.NextRetryAfter, prior.Quota.NextRecoverAt)
+					own.Unavailable = true
+					own.Status = StatusError
+				}
+				own.AccountEventAt = laterTime(own.AccountEventAt, prior.AccountEventAt)
+			}
 			dst.credentialQuotaShadow = own
 			dst.credentialQuotaPropagated = true
 			dst.Status, dst.Unavailable = StatusError, true
@@ -300,8 +317,12 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 		} else {
 			// Shared model quotas, including their force provenance, remain authoritative.
 			if dst.Quota.Exceeded && dst.Quota.Reason != "cloudflare challenge" {
+				preserveModelNonQuotaBeforeQuotaOverlay(own, now)
 				own.Quota = dst.Quota.Clone()
 				own.QuotaObservedAt = laterTime(own.QuotaObservedAt, dst.QuotaObservedAt)
+				if dst.quotaRecordedSeq > own.quotaRecordedSeq {
+					own.quotaRecordedSeq = dst.quotaRecordedSeq
+				}
 				own.quotaForceCooldownUntil = dst.quotaForceCooldownUntil
 				own.forceCooldownUntil = laterTime(own.forceCooldownUntil, dst.quotaForceCooldownUntil)
 				own.NextRetryAfter = laterTime(own.NextRetryAfter, dst.Quota.NextRecoverAt)
