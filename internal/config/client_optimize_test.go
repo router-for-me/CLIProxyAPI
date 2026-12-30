@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/json"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestClientCodexOptimizeMultiAgentV2(t *testing.T) {
@@ -203,8 +203,8 @@ func TestClientCodexOptimizeMultiAgentV2Save(t *testing.T) {
 				if errRead != nil {
 					t.Fatalf("read: %v", errRead)
 				}
-				if errValidate := ValidateV8Config(data); errValidate != nil {
-					t.Fatalf("validate saved config: %v", errValidate)
+				if _, errParse := ParseConfigBytes(data); errParse != nil {
+					t.Fatalf("parse saved config: %v", errParse)
 				}
 				loaded, errReload := LoadConfig(path)
 				if errReload != nil {

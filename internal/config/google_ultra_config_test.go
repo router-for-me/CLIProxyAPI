@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestGoogleUltraV8ConfigParseAndSave(t *testing.T) {
@@ -49,10 +49,10 @@ oauth:
 	if errUnmarshal := yaml.Unmarshal(savedBytes, &doc); errUnmarshal != nil {
 		t.Fatalf("unmarshal saved yaml: %v", errUnmarshal)
 	}
-	if got := yamlPath(doc.Content[0], "oauth.providers.google-ultra.client-id"); got == nil || got.Value != "my-client-id" {
+	if got := yamlPath(doc.Content[0], "oauth.providers.google-ultra.client-id"); got == nil || got.Value != "  my-client-id  " {
 		t.Fatalf("saved client-id = %#v, want my-client-id\n%s", got, string(savedBytes))
 	}
-	if got := yamlPath(doc.Content[0], "oauth.providers.google-ultra.client-secret"); got == nil || got.Value != "my-client-secret" {
+	if got := yamlPath(doc.Content[0], "oauth.providers.google-ultra.client-secret"); got == nil || got.Value != "  my-client-secret  " {
 		t.Fatalf("saved client-secret = %#v, want my-client-secret\n%s", got, string(savedBytes))
 	}
 	if got := yamlPath(doc.Content[0], "oauth.providers.google-ultra.client-version"); got == nil || got.Value != "my-app/2.1.0" {

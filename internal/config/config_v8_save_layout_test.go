@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestIsV8ConfigLayout(t *testing.T) {
@@ -39,7 +39,7 @@ func TestIsV8ConfigLayout(t *testing.T) {
 	}
 }
 
-func TestV0SaveUpgradesHistoricalV8Layout(t *testing.T) {
+func TestV0SaveKeepsHistoricalV8LayoutUntouched(t *testing.T) {
 	for _, version := range []string{"", "config-version: 8\n"} {
 		t.Run(version, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "config.yaml")
@@ -60,16 +60,16 @@ func TestV0SaveUpgradesHistoricalV8Layout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = ValidateV8Config(data); err != nil {
-				t.Fatalf("v0 saved legacy/mixed fields: %v", err)
-			}
 			var doc yaml.Node
 			if err = yaml.Unmarshal(data, &doc); err != nil {
 				t.Fatal(err)
 			}
 			root := doc.Content[0]
-			if yamlPath(root, "upstream.codex.response-steering") == nil || yamlPath(root, "upstream.xai.inject-x-search") == nil || yamlPath(root, "server.port").Value != "8318" {
-				t.Fatal("v0 save did not restore canonical provider fields and updated port")
+			if yamlPath(root, "oauth.providers.codex.response-steering") == nil || yamlPath(root, "oauth.providers.xai.inject-x-search") == nil {
+				t.Fatal("v0 save rewrote historical provider fields it did not change")
+			}
+			if yamlPath(root, "upstream") != nil || yamlPath(root, "port") != nil || yamlPath(root, "server.port").Value != "8318" {
+				t.Fatal("v0 save did not write the changed port at its v8 location only")
 			}
 			if !cfg.ForAPIKey().Codex.ResponseSteering || !cfg.ForAPIKey().XAI.InjectXSearch || cfg.ForAPIKey().CodexHeaderDefaults.UserAgent != "" || !cfg.Home.Enabled {
 				t.Fatal("v0 save changed shared/OAuth scope or runtime-only state")

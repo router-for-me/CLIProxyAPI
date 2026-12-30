@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestV8OAuthScopeSurvivesSnapshotsAndSaves(t *testing.T) {
@@ -78,6 +78,69 @@ func TestV8ScopeKeepsLegacyGlobals(t *testing.T) {
 	}
 	if cfg.ForAPIKey() != cfg || !cfg.ForAPIKey().Codex.DisableCodexCloaking || !cfg.ForAPIKey().DisableClaudeCloakMode {
 		t.Fatal("legacy-only globals must keep their API-key fallback behavior")
+	}
+}
+
+// saveAlreadyV8 saves change over an already-v8 file and returns the config and the
+// config loaded back from the written file, after asserting that their OAuth scopes match.
+func saveAlreadyV8(t *testing.T, raw string, change func(*Config)) (*Config, *Config) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(cfg)
+	if err = SaveConfigPreserveComments(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.OAuthOnlyFields, disk.OAuthOnlyFields) {
+		t.Fatalf("saved config and runtime have different OAuth scopes: runtime %v, file %v", cfg.OAuthOnlyFields, disk.OAuthOnlyFields)
+	}
+	return cfg, disk
+}
+
+func TestSaveOfAnAlreadyV8FileKeepsTheCodexHeaderDefaultOutOfAPIKeys(t *testing.T) {
+	cfg, disk := saveAlreadyV8(t, "config-version: 8\ndebug: false\n", func(cfg *Config) {
+		cfg.CodexHeaderDefaults.UserAgent = "oauth-agent"
+	})
+	if disk.CodexHeaderDefaults.UserAgent != "oauth-agent" {
+		t.Fatal("saved user-agent did not load back")
+	}
+	if cfg.ForAPIKey().CodexHeaderDefaults.UserAgent != "" {
+		t.Fatal("API-key view carries an OAuth-only Codex header default")
+	}
+}
+
+func TestSaveOfAConfigWithoutScopeToAFileWithOAuthSettingsPublishesTheFileScope(t *testing.T) {
+	raw := "config-version: 8\noauth:\n  providers:\n    aistudio: {ws-auth: true}\n"
+	requireFixtureScope(t, raw)
+	saveAlreadyV8(t, raw, func(cfg *Config) {
+		cfg.OAuthOnlyFields = nil
+		cfg.Debug = true
+	})
+}
+
+func TestSaveOfWebsocketAuthOffToAFileWithoutWsAuthPublishesTheFileScope(t *testing.T) {
+	raw := "config-version: 8\noauth:\n  providers:\n    codex:\n      header-defaults: {user-agent: oauth-agent}\n"
+	requireFixtureScope(t, raw)
+	saveAlreadyV8(t, raw, func(cfg *Config) {
+		cfg.WebsocketAuth = false
+	})
+}
+
+func requireFixtureScope(t *testing.T, raw string) {
+	t.Helper()
+	fixture, err := ParseConfigBytes([]byte(raw))
+	if err != nil || len(fixture.OAuthOnlyFields) == 0 {
+		t.Fatalf("fixture has no OAuth scope to compare against: %v", err)
 	}
 }
 

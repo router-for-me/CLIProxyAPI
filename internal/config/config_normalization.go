@@ -804,11 +804,20 @@ func NormalizeHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	clean := make(map[string]string, len(headers))
-	for k, v := range headers {
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
+	for _, rawKey := range keys {
+		key := strings.TrimSpace(rawKey)
+		val := strings.TrimSpace(headers[rawKey])
 		if key == "" || val == "" {
+			continue
+		}
+		// A name that is already exact wins over one that only had spaces around it.
+		if _, exists := clean[key]; exists && rawKey != key {
 			continue
 		}
 		clean[key] = val

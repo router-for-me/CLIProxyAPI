@@ -121,13 +121,13 @@ func TestAPIKeyAccountIDV8GroupInheritanceAndOverride(t *testing.T) {
 		t.Errorf("OpenAICompatibility[0].APIKeyEntries[1].AccountID = %q, want %q", cfg.OpenAICompatibility[0].APIKeyEntries[1].AccountID, "acct-or-override")
 	}
 
-	projected, _, errProject := ProjectV8ConfigLayout([]byte(`claude-api-key:
+	projected, _, errProject := NormalizeConfigLayout([]byte(`claude-api-key:
   - api-key: sk-ant-1
     base-url: https://api.anthropic.com
     account-id: acct-legacy
-`))
+`), true)
 	if errProject != nil {
-		t.Fatalf("ProjectV8ConfigLayout() error = %v", errProject)
+		t.Fatalf("NormalizeConfigLayout() error = %v", errProject)
 	}
 	if !strings.Contains(string(projected), "account-id: acct-legacy") {
 		t.Fatalf("projected v8 config missing account-id:\n%s", projected)

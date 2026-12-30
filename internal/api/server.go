@@ -35,8 +35,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/net/http2"
-	"gopkg.in/yaml.v3"
 )
 
 // Server represents the main API server.

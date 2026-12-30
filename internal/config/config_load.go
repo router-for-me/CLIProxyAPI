@@ -9,8 +9,8 @@ import (
 	"os"
 
 	log "github.com/sirupsen/logrus"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 // LoadConfig loads the configuration and applies startup file rewrites.
@@ -205,7 +205,7 @@ func renderStartupConfig(data []byte, docs []*yaml.Node, id, hashed string, clea
 	if !changed {
 		return data, nil
 	}
-	updated, errEncode := encodeConfigDocument(doc, data, docs)
+	updated, errEncode := renderConfigDocument(data, doc)
 	if errEncode != nil {
 		return nil, errEncode
 	}

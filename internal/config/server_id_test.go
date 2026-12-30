@@ -10,8 +10,8 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
+	"go.yaml.in/yaml/v4"
 	textunicode "golang.org/x/text/encoding/unicode"
-	"gopkg.in/yaml.v3"
 )
 
 const testServerID = "69ec4306-978f-4dae-8365-5409c17985fc"

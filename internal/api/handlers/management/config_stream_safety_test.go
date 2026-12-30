@@ -15,7 +15,7 @@ import (
 	textunicode "golang.org/x/text/encoding/unicode"
 )
 
-func TestConfigV8MutationArchivesFieldsMatchingManagementKey(t *testing.T) {
+func TestConfigV8MutationKeepsFieldsMatchingManagementKey(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting, copy string
 	}{
@@ -46,8 +46,8 @@ func assertConfigV8MatchingArchive(t *testing.T, setting, copy string) {
 		t.Fatalf("PATCH: %d %s", res.Code, res.Body)
 	}
 	updated, err := config.ReadConfigFile(path)
-	if err != nil || !bytes.Contains(updated, []byte("# obsolete:")) || !bytes.Contains(updated, []byte("port: 9443")) {
-		t.Fatalf("missing archive or port update: %v\n%s", err, updated)
+	if err != nil || !bytes.Contains(updated, []byte("obsolete:")) || bytes.Contains(updated, []byte("# obsolete:")) || !bytes.Contains(updated, []byte("port: 9443")) {
+		t.Fatalf("unknown key was commented out or port update missing: %v\n%s", err, updated)
 	}
 	if errVerify := config.VerifyConfigBytesForUpload(updated); errVerify != nil {
 		t.Fatal(errVerify)

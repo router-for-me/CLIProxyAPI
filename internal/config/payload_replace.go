@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // PayloadReplaceRule applies ordered literal and Go RE2 regex replacements to existing strings.

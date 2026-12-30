@@ -7,9 +7,9 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/text/encoding"
 	textunicode "golang.org/x/text/encoding/unicode"
-	"gopkg.in/yaml.v3"
 )
 
 // DecodeFirstConfigDocument validates the complete YAML stream before returning
@@ -25,14 +25,11 @@ func DecodeFirstConfigDocument(data []byte) (*yaml.Node, error) {
 	return docs[0], nil
 }
 
-// ReplaceFirstConfigDocument encodes the edited document and copies the rest
-// of the original YAML stream byte-for-byte.
+// ReplaceFirstConfigDocument writes the edited document into original by
+// splicing only the changed byte ranges; doc must have been parsed from original
+// (or have its positions cleared). The rest of the stream is copied byte-for-byte.
 func ReplaceFirstConfigDocument(original []byte, doc *yaml.Node) ([]byte, error) {
-	docs, err := decodeConfigStream(original)
-	if err != nil {
-		return nil, err
-	}
-	return encodeConfigDocument(doc, original, docs)
+	return renderConfigDocument(original, doc)
 }
 
 // Decode the entire stream, including alias and mapping validation in documents
@@ -55,7 +52,21 @@ func decodeConfigStream(data []byte) ([]*yaml.Node, error) {
 		if err != nil {
 			return docs, fmt.Errorf("parse config document %d: %w", len(docs)+1, err)
 		}
+		clearEmptyFlowStyle(&doc)
 		docs = append(docs, &doc)
+	}
+}
+
+// clearEmptyFlowStyle drops the flow style of every node without content, so an
+// entry added to a `[]` or `{}` is written in block style. The encoder still writes
+// an empty collection as `[]` or `{}`.
+func clearEmptyFlowStyle(node *yaml.Node) {
+	if len(node.Content) == 0 {
+		node.Style &^= yaml.FlowStyle
+		return
+	}
+	for _, child := range node.Content {
+		clearEmptyFlowStyle(child)
 	}
 }
 
@@ -285,15 +296,23 @@ func encodeConfigDocument(doc *yaml.Node, original []byte, docs []*yaml.Node) ([
 	first := buf.Bytes()
 	view := original
 	encoded := configUTF16Encoding(original)
-	if bytes.HasPrefix(original, []byte{0xef, 0xbb, 0xbf}) {
-		first = append([]byte{0xef, 0xbb, 0xbf}, first...)
-	}
 	if encoded != nil {
 		var errCodec error
 		view, errCodec = encoded.NewDecoder().Bytes(original)
 		if errCodec != nil {
 			return nil, errCodec
 		}
+	}
+	// The encoder writes only LF (a raw CR inside a scalar is escaped), so a file
+	// that used CRLF keeps it.
+	if lineBreak := bytes.IndexByte(view, '\n'); lineBreak > 0 && view[lineBreak-1] == '\r' {
+		first = bytes.ReplaceAll(first, []byte("\n"), []byte("\r\n"))
+	}
+	if bytes.HasPrefix(original, []byte{0xef, 0xbb, 0xbf}) {
+		first = append([]byte{0xef, 0xbb, 0xbf}, first...)
+	}
+	if encoded != nil {
+		var errCodec error
 		first, errCodec = encoded.NewEncoder().Bytes(first)
 		if errCodec != nil {
 			return nil, errCodec

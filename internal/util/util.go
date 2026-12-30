@@ -5,7 +5,6 @@ package util
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,25 +73,7 @@ func SetLogLevel(cfg *config.Config) {
 // ResolveAuthDir normalizes the auth directory path for consistent reuse throughout the app.
 // It expands a leading tilde (~) to the user's home directory and returns a cleaned path.
 // If authDir is empty, it defaults to ~/.cli-proxy-api.
-func ResolveAuthDir(authDir string) (string, error) {
-	if authDir == "" {
-		authDir = config.DefaultAuthDir
-	}
-	if strings.HasPrefix(authDir, "~") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve auth dir: %w", err)
-		}
-		remainder := strings.TrimPrefix(authDir, "~")
-		remainder = strings.TrimLeft(remainder, "/\\")
-		if remainder == "" {
-			return filepath.Clean(home), nil
-		}
-		normalized := strings.ReplaceAll(remainder, "\\", "/")
-		return filepath.Clean(filepath.Join(home, filepath.FromSlash(normalized))), nil
-	}
-	return filepath.Clean(authDir), nil
-}
+func ResolveAuthDir(authDir string) (string, error) { return config.ResolveAuthDir(authDir) }
 
 // CountAuthFiles returns the number of auth records available through the provided Store.
 // For filesystem-backed stores, this reflects the number of JSON auth files under the configured directory.

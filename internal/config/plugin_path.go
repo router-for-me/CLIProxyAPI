@@ -9,6 +9,19 @@ import (
 
 const defaultPluginsDir = "plugins"
 
+// ResolveAuthDir normalizes the credential directory for consistent use throughout the app.
+// It expands a leading tilde (~) to the user's home directory and defaults empty values to DefaultAuthDir.
+func ResolveAuthDir(authDir string) (string, error) {
+	if authDir == "" {
+		authDir = DefaultAuthDir
+	}
+	resolved, err := expandHomeDir(authDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve auth dir: %w", err)
+	}
+	return resolved, nil
+}
+
 // ResolvePluginsDir normalizes the plugin directory for consistent use throughout the app.
 // It expands a leading tilde (~) to the user's home directory and defaults empty values to plugins.
 func ResolvePluginsDir(pluginsDir string) (string, error) {
@@ -16,20 +29,24 @@ func ResolvePluginsDir(pluginsDir string) (string, error) {
 	if pluginsDir == "" {
 		pluginsDir = defaultPluginsDir
 	}
-	if strings.HasPrefix(pluginsDir, "~") {
-		homeDir, errUserHomeDir := os.UserHomeDir()
-		if errUserHomeDir != nil {
-			return "", fmt.Errorf("resolve plugins directory: %w", errUserHomeDir)
-		}
-		remainder := strings.TrimPrefix(pluginsDir, "~")
-		remainder = strings.TrimLeft(remainder, "/\\")
-		if remainder == "" {
-			return filepath.Clean(homeDir), nil
-		}
-		normalized := strings.ReplaceAll(remainder, "\\", "/")
-		return filepath.Clean(filepath.Join(homeDir, filepath.FromSlash(normalized))), nil
+	resolved, err := expandHomeDir(pluginsDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve plugins directory: %w", err)
 	}
-	return filepath.Clean(pluginsDir), nil
+	return resolved, nil
+}
+
+func expandHomeDir(dir string) (string, error) {
+	remainder, inHome := strings.CutPrefix(dir, "~")
+	if !inHome {
+		return filepath.Clean(dir), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	remainder = strings.ReplaceAll(strings.TrimLeft(remainder, "/\\"), "\\", "/")
+	return filepath.Join(home, filepath.FromSlash(remainder)), nil
 }
 
 // ResolvePluginsDir resolves and stores the effective plugin directory.

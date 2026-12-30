@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // MaxCredentialWeight is the largest positive credential routing weight.

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func parseTestPluginConfig(t *testing.T, yamlText string) PluginInstanceConfig {
@@ -61,7 +61,7 @@ empty_list: []
 	savedText := string(savedBytes)
 
 	// In the reported bug, newly added false booleans, zeros, empty strings and empty lists
-	// are silently dropped by mergeMappingPreserve/isKnownDefaultValue.
+	// were silently dropped as defaults.
 	for _, expected := range []string{
 		"enabled: false",
 		"timeout: 0",
@@ -131,7 +131,7 @@ nested:
 	}
 	savedText := string(savedBytes)
 
-	// In the reported bug, mergeMappingPreserve does not delete stale keys in mappings.
+	// In the reported bug, stale keys in mappings were not deleted.
 	if strings.Contains(savedText, "stale_key") {
 		t.Errorf("saved config unexpectedly contains stale_key; got:\n%s", savedText)
 	}
