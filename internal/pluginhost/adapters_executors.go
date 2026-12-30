@@ -789,7 +789,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	// fields (embedding data, decision answers), so detect them before translation and only
 	// forward them to executors that accept and return the Gemini format as-is.
 	nativeAction := helps.GeminiNativeAction(req)
-	if nativeAction != "" && (inputFormat != sdktranslator.FormatGemini || outputFormat != sdktranslator.FormatGemini) {
+	if !a.supportsNativeActionFormats(req, inputFormat, outputFormat) {
 		return preparedExecutorCall{}, fmt.Errorf("plugin executor %s does not support native action %q without the %s input and output formats", a.Identifier(), nativeAction, sdktranslator.FormatGemini)
 	}
 

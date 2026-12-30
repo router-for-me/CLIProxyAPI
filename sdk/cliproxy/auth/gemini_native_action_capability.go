@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -54,4 +56,35 @@ func (m *Manager) SupportsGeminiNativeActionForProviders(providers []string) boo
 		}
 	}
 	return true
+}
+
+// geminiNativeActionUnsupportedError is the shared rejection for native Gemini
+// actions that reach an executor without native dispatch support.
+func geminiNativeActionUnsupportedError(action, provider string) *Error {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "unknown"
+	}
+	return &Error{
+		Code:       "native_action_unsupported",
+		Message:    fmt.Sprintf("native gemini action %q is not supported by provider %s", action, provider),
+		HTTPStatus: http.StatusBadRequest,
+	}
+}
+
+// FilterGeminiNativeActionProviders keeps only providers whose executor can dispatch
+// native Gemini actions. The "home" route is preserved because Home resolves its
+// executor at dispatch time and validates native action support there.
+func (m *Manager) FilterGeminiNativeActionProviders(providers []string) []string {
+	if len(providers) == 0 {
+		return nil
+	}
+	filtered := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		trimmed := strings.TrimSpace(provider)
+		if strings.EqualFold(trimmed, "home") || (m != nil && m.SupportsGeminiNativeActionForProviders([]string{trimmed})) {
+			filtered = append(filtered, provider)
+		}
+	}
+	return filtered
 }

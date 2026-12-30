@@ -308,3 +308,61 @@ func TestExecutorAdapterNativeActionRejectsChatOnlyOutputPlugin(t *testing.T) {
 		})
 	}
 }
+
+// TestHostRouteModelSkipsChatOnlyExecutorForNativeAction guards model router readiness:
+// a higher-priority router that targets a chat-only executor plugin must be skipped for
+// a native Gemini action before committing to that route, allowing a lower-priority
+// native-capable route to handle the request.
+func TestHostRouteModelSkipsChatOnlyExecutorForNativeAction(t *testing.T) {
+	host := newRouteModelHostWithRecords(
+		capabilityRecord{
+			id:       "native-fallback",
+			priority: 1,
+			plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+				Executor:              &fakeExecutor{identifier: "native-provider"},
+				ExecutorInputFormats:  []string{"gemini"},
+				ExecutorOutputFormats: []string{"gemini"},
+				ModelRouter: modelRouterFunc(func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, error) {
+					return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetSelf}, nil
+				}),
+			}},
+		},
+		capabilityRecord{
+			id: "chat-only-executor",
+			plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+				Executor:              &fakeExecutor{identifier: "chat-provider"},
+				ExecutorInputFormats:  []string{"openai"},
+				ExecutorOutputFormats: []string{"openai"},
+			}},
+		},
+		capabilityRecord{
+			id:       "high-router",
+			priority: 20,
+			plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+				Executor:              &fakeExecutor{identifier: "high-provider"},
+				ExecutorInputFormats:  []string{"gemini"},
+				ExecutorOutputFormats: []string{"gemini"},
+				ModelRouter: modelRouterFunc(func(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, error) {
+					return pluginapi.ModelRouteResponse{Handled: true, TargetKind: pluginapi.ModelRouteTargetExecutor, Target: "chat-only-executor"}, nil
+				}),
+			}},
+		},
+	)
+
+	routeReq := pluginapi.ModelRouteRequest{
+		RequestedModel: "gemini-embedding-001",
+		SourceFormat:   "gemini",
+		Body:           []byte(`{"content":{"parts":[{"text":"hi"}]}}`),
+		Metadata:       map[string]any{coreexecutor.RequestActionMetadataKey: helps.GeminiEmbedContentAction},
+	}
+	if host.executorPluginReady("chat-only-executor", routeReq) {
+		t.Fatal("executorPluginReady accepted a chat-only executor for a native Gemini action")
+	}
+	if !host.executorPluginReady("native-fallback", routeReq) {
+		t.Fatal("executorPluginReady rejected a native-capable executor for a native Gemini action")
+	}
+	resp, ok := host.RouteModel(context.Background(), routeReq)
+	if !ok || resp.Target != "native-fallback" {
+		t.Fatalf("RouteModel() = %#v, %v; want native-capable fallback", resp, ok)
+	}
+}

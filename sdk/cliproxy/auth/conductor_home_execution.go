@@ -246,11 +246,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		// endpoint instead of returning an error.
 		if action := GeminiNativeActionFromRequest(req); action != "" && !executorSupportsGeminiNativeAction(selection.Executor) {
 			selection.End("native_action_unsupported")
-			return cliproxyexecutor.Response{}, &Error{
-				Code:       "native_action_unsupported",
-				Message:    fmt.Sprintf("native gemini action %q is not supported by provider %s", action, selection.Provider),
-				HTTPStatus: http.StatusBadRequest,
-			}
+			return cliproxyexecutor.Response{}, geminiNativeActionUnsupportedError(action, selection.Provider)
 		}
 		m.observeHomeRetryLimit(auth, selection, homeRetryLimit)
 		if _, seen := tried[auth.ID]; seen {

@@ -195,16 +195,7 @@ func filterExecutionProvidersForGeminiAction(action string, providers []string, 
 	if strings.TrimSpace(action) == "" || len(providers) == 0 {
 		return providers, nil
 	}
-	filtered := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		if strings.EqualFold(strings.TrimSpace(provider), "home") {
-			filtered = append(filtered, provider)
-			continue
-		}
-		if manager != nil && manager.SupportsGeminiNativeActionForProviders([]string{provider}) {
-			filtered = append(filtered, provider)
-		}
-	}
+	filtered := manager.FilterGeminiNativeActionProviders(providers)
 	if len(filtered) == 0 {
 		return nil, &interfaces.ErrorMessage{
 			StatusCode: http.StatusBadRequest,
