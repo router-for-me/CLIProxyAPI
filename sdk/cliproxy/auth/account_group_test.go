@@ -1760,3 +1760,202 @@ func TestClaudeAccountGroupingFailedOwnerExpiresWithSessionTTL(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	retryAfter := 5 * time.Minute
+	model := "claude-account-group-standalone-fences"
+
+	newPair := func() (*Auth, *Auth) {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth("standalone-a", accountUUID, base)
+		b := claudeLoginAuth("standalone-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+		return a, b
+	}
+
+	t.Run("model-scoped stale success cannot release propagated quota", func(t *testing.T) {
+		a, b := newPair()
+		_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t0,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, CredentialResultPolicy{})
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("cooldown changed = %v, want [b]", changed)
+		}
+		stateB := existingModelState(b, model)
+		if stateB == nil || !stateB.LastObservedAt.Equal(t1) {
+			t.Fatalf("b LastObservedAt = %+v, want %v", stateB, t1)
+		}
+
+		// A pre-existing in-flight success on B started before the 429 must be rejected as stale.
+		_, staleReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t0,
+			ObservedAt: t2,
+		}, t2, CredentialResultPolicy{})
+		if len(staleReleased) != 0 {
+			t.Fatalf("stale success released peers: %v", staleReleased)
+		}
+		if stA := existingModelState(a, model); stA == nil || !stA.Quota.Exceeded {
+			t.Fatalf("a model quota lost after stale success on b: %+v", stA)
+		}
+		if stB := existingModelState(b, model); stB == nil || !stB.Quota.Exceeded {
+			t.Fatalf("b model quota lost after stale success on b: %+v", stB)
+		}
+
+		// A post-429 success on B releases both B and A and advances A's LastObservedAt.
+		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t1.Add(time.Second),
+			ObservedAt: t3,
+		}, t3, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != a {
+			t.Fatalf("post-429 release = %v, want [a]", released)
+		}
+		stA := existingModelState(a, model)
+		if stA == nil || stA.Quota.Exceeded || !stA.LastObservedAt.Equal(t3) {
+			t.Fatalf("a after post-429 release = %+v, want uncooled with LastObservedAt=%v", stA, t3)
+		}
+
+		// A late older 429 observation cannot re-cool A past its newer LastObservedAt fence.
+		older := claudeLoginAuth("standalone-old", a.Metadata["account_uuid"].(string), base)
+		older.Metadata["organization_uuid"] = a.Metadata["organization_uuid"]
+		older.ModelStates = map[string]*ModelState{
+			model: {
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: t1.Add(retryAfter),
+				LastObservedAt: t1,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t1.Add(retryAfter),
+				},
+			},
+		}
+		if recooled := ApplyAccountGroupQuotaCooldown(older, []*Auth{a}, model, false, t3, CredentialResultPolicy{}); len(recooled) != 0 {
+			t.Fatalf("older 429 re-cooled a past LastObservedAt fence: %v", recooled)
+		}
+		if stA = existingModelState(a, model); stA != nil && stA.Quota.Exceeded {
+			t.Fatalf("a model quota restored by older observation: %+v", stA)
+		}
+	})
+
+	t.Run("credential-scoped stale verify cannot release propagated quota", func(t *testing.T) {
+		a, b := newPair()
+		_, changed := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t0,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, t1, CredentialResultPolicy{})
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("credential cooldown changed = %v, want [b]", changed)
+		}
+		if !b.CredentialObservedAt.Equal(t1) {
+			t.Fatalf("b.CredentialObservedAt = %v, want %v", b.CredentialObservedAt, t1)
+		}
+
+		// Pre-429 OperatorVerify is rejected as stale.
+		_, staleReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t0,
+			ObservedAt:        t2,
+		}, t2, CredentialResultPolicy{})
+		if len(staleReleased) != 0 || a.Quota.Reason != "credential_quota" || b.Quota.Reason != "credential_quota" {
+			t.Fatalf("stale verify released quota: released=%v a=%+v b=%+v", staleReleased, a.Quota, b.Quota)
+		}
+
+		// Post-429 OperatorVerify releases both and advances CredentialObservedAt on both.
+		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:            b.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t1.Add(time.Second),
+			ObservedAt:        t3,
+		}, t3, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != a {
+			t.Fatalf("post-429 verify release = %v, want [a]", released)
+		}
+		if a.Quota.Exceeded || b.Quota.Exceeded || !a.CredentialObservedAt.Equal(t3) || !b.CredentialObservedAt.Equal(t3) {
+			t.Fatalf("post-429 verify state: a=(quota=%+v obs=%v) b=(quota=%+v obs=%v)", a.Quota, a.CredentialObservedAt, b.Quota, b.CredentialObservedAt)
+		}
+	})
+
+	t.Run("release started before newer sibling 429 preserves newer cooldown", func(t *testing.T) {
+		a, b := newPair()
+		a.ModelStates = map[string]*ModelState{
+			model: {
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: t2.Add(retryAfter),
+				LastObservedAt: t2,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t2.Add(retryAfter),
+				},
+			},
+		}
+		b.ModelStates = map[string]*ModelState{
+			model: {
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: t1.Add(retryAfter),
+				LastObservedAt: t1,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: t1.Add(retryAfter),
+				},
+			},
+		}
+		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t1.Add(time.Second),
+			ObservedAt: t3,
+		}, t3, CredentialResultPolicy{})
+		if len(released) != 0 {
+			t.Fatalf("pre-429 release cleared newer cooldown on a: %v", released)
+		}
+		if stA := existingModelState(a, model); stA == nil || !stA.Quota.Exceeded || !stA.LastObservedAt.Equal(t2) {
+			t.Fatalf("a newer cooldown was disturbed: %+v", stA)
+		}
+	})
+}

@@ -3713,7 +3713,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			}
 		}
 	}
-	if result.CredentialScope || (result.Success && hadAccountRetry && !auth.credentialRetryAfter.After(now)) {
+	if result.CredentialScope || effect.releasedCredentialQuota || (result.Success && hadAccountRetry && !auth.credentialRetryAfter.After(now)) {
 		auth.CredentialObservedAt = laterTime(auth.CredentialObservedAt, result.ObservedAt)
 	}
 	effect.credentialScope = result.CredentialScope
