@@ -2544,10 +2544,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		m.coolAccountGroupSiblings(ctx, authSnapshot, modelKey, result.RouteModel, result.CredentialScope)
 	}
 	if authSnapshot != nil && releasedCredentialQuota {
-		m.releaseAccountGroupSiblingQuota(ctx, authSnapshot, result.ExecutionSeq)
+		m.releaseAccountGroupSiblingQuota(ctx, authSnapshot, result.ExecutionSeq, result.ObservedAt, result.StartedAt)
 	}
 	if authSnapshot != nil && releasedModelQuota && modelKey != "" {
-		m.releaseAccountGroupSiblingModelQuota(ctx, authSnapshot, modelKey, result.RouteModel, result.ExecutionSeq)
+		m.releaseAccountGroupSiblingModelQuota(ctx, authSnapshot, modelKey, result.RouteModel, result.ExecutionSeq, result.ObservedAt, result.StartedAt)
 	}
 	// A newly exhausted Devin credential must join the refresh schedule so
 	// quota revalidation can detect early restoration (issue #6690).

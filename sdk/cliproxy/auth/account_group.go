@@ -258,7 +258,7 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 	if !releaseObservedAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !releaseObservedAt.After(sibling.QuotaResetAt) {
 		return false
 	}
-	if hasActiveCredQuota && !startedAt.IsZero() && !siblingQuotaObserved.IsZero() && !startedAt.After(siblingQuotaObserved) {
+	if !startedAt.IsZero() && !siblingQuotaObserved.IsZero() && !startedAt.After(siblingQuotaObserved) {
 		return false
 	}
 	if !hasActiveCredQuota {
@@ -752,6 +752,9 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 			if recordedSeq > 0 && liveReporter.quotaResetSeq > 0 && recordedSeq <= liveReporter.quotaResetSeq {
 				return false
 			}
+			if !observedAt.IsZero() && !liveReporter.QuotaResetAt.IsZero() && !observedAt.After(liveReporter.QuotaResetAt) {
+				return false
+			}
 		} else {
 			if _, _, _, _, _, okLive := extractReporterQuotaCooldown(liveReporter, modelKey, false, now); !okLive {
 				return false
@@ -761,6 +764,18 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 				(liveState.quotaResetSeq > 0 && recordedSeq <= liveState.quotaResetSeq) ||
 				(liveState.credentialQuotaShadow != nil && liveState.credentialQuotaShadow.quotaResetSeq > 0 && recordedSeq <= liveState.credentialQuotaShadow.quotaResetSeq)) {
 				return false
+			}
+			if !observedAt.IsZero() {
+				if !liveReporter.QuotaResetAt.IsZero() && !observedAt.After(liveReporter.QuotaResetAt) {
+					return false
+				}
+				liveModelResetAt := laterTime(liveState.QuotaResetAt, liveState.QuotaResetFenceAt)
+				if shadow := liveState.credentialQuotaShadow; shadow != nil {
+					liveModelResetAt = laterTime(liveModelResetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+				}
+				if !liveModelResetAt.IsZero() && !observedAt.After(liveModelResetAt) {
+					return false
+				}
 			}
 		}
 		effectiveSeq := recordedSeq
@@ -774,23 +789,23 @@ func (m *Manager) coolAccountGroupSiblings(ctx context.Context, reporter *Auth, 
 	})
 }
 
-// releaseAccountGroupSiblingQuota mirrors a credential_quota release on reporter, proven by a completed operator verify, to every other login of its account group: the logins share one quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was recorded after the verify was dispatched (executionSeq at or below the sibling's recorded sequence) keeps it, as the reporter would, and a sibling under an active forced quota cooldown keeps it as well. Disabled and terminally unauthorised siblings are left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so per-login auth failures survive.
+// releaseAccountGroupSiblingQuota mirrors a credential_quota release on reporter, proven by a completed operator verify, to every other login of its account group: the logins share one quota, so the copies of it on the siblings are stale. A sibling whose credential_quota was recorded after the verify was dispatched (executionSeq at or below the sibling's recorded sequence, or observedAt/startedAt fenced against the sibling's quota timestamps) keeps it, as the reporter would, and a sibling under an active forced quota cooldown keeps it as well. Disabled and terminally unauthorised siblings are left untouched, and releaseCredentialQuota reinstates any independent per-login cooldown, so per-login auth failures survive.
 //
 // It must be called without the manager or any auth mutation lock held.
-func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter *Auth, executionSeq uint64) {
+func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter *Auth, executionSeq uint64, observedAt, startedAt time.Time) {
 	if m == nil || accountGroupKey(reporter) == "" {
 		return
 	}
 	now := time.Now()
 	m.updateAccountGroupSiblings(ctx, reporter, now, nil, true, func(sibling *Auth, seq uint64) bool {
-		return releaseSiblingCredentialQuota(sibling, reporter, executionSeq, seq, time.Time{}, time.Time{}, now)
+		return releaseSiblingCredentialQuota(sibling, reporter, executionSeq, seq, observedAt, startedAt, now)
 	})
 }
 
-// releaseAccountGroupSiblingModelQuota mirrors a model-scoped quota release on reporter, proven by a completed recovery for modelKey, to every other login of its account group. A sibling whose model quota was recorded after executionSeq keeps it, as does a sibling under an active forced quota cooldown. Independent per-login non-quota or force cooldowns on the model survive while only the shared quota timer is cleared.
+// releaseAccountGroupSiblingModelQuota mirrors a model-scoped quota release on reporter, proven by a completed recovery for modelKey, to every other login of its account group. A sibling whose model quota was recorded after executionSeq, or whose quota timestamps fence observedAt/startedAt, keeps it, as does a sibling under an active forced quota cooldown. Independent per-login non-quota or force cooldowns on the model survive while only the shared quota timer is cleared.
 //
 // It must be called without the manager or any auth mutation lock held.
-func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, reporter *Auth, modelKey, routeModel string, executionSeq uint64) {
+func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, reporter *Auth, modelKey, routeModel string, executionSeq uint64, observedAt, startedAt time.Time) {
 	if m == nil || accountGroupKey(reporter) == "" || modelKey == "" {
 		return
 	}
@@ -800,7 +815,7 @@ func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, repo
 		targetModels = append(targetModels, routeKey)
 	}
 	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, false, func(sibling *Auth, seq uint64) bool {
-		return releaseSiblingModelQuota(sibling, reporter, modelKey, executionSeq, seq, time.Time{}, time.Time{}, now)
+		return releaseSiblingModelQuota(sibling, reporter, modelKey, executionSeq, seq, observedAt, startedAt, now)
 	})
 }
 

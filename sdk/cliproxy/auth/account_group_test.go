@@ -3549,3 +3549,228 @@ func TestAccountGroupCopiedQuotaPreservesOutOfOrderPerLogin401(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("newer sibling 429 preserved", func(t *testing.T) {
+				model := "claude-account-group-mgr-ts-keep-" + uuid.NewString()
+				manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+				base := time.Now().UTC().Add(-time.Minute)
+				t1 := base
+				t2 := base.Add(10 * time.Second)
+				t3 := base.Add(20 * time.Second)
+				t4 := base.Add(30 * time.Second)
+				olderRetry := 2 * time.Hour
+				newerRecover := time.Now().UTC().Add(3 * time.Hour)
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:          pool.aPrimary,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &olderRetry,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				})
+
+				// Simulate a newer 429 recorded on aStandby at t3 whose sibling sweep to aPrimary is delayed.
+				manager.mu.Lock()
+				standby := manager.auths[pool.aStandby]
+				if tc.credentialScope {
+					standby.Unavailable = true
+					standby.Status = StatusError
+					standby.NextRetryAfter = newerRecover
+					standby.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: newerRecover}
+					standby.QuotaObservedAt = t3
+				} else {
+					st := ensureModelState(standby, model)
+					st.Unavailable = true
+					st.Status = StatusError
+					st.NextRetryAfter = newerRecover
+					st.Quota = QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: newerRecover}
+					st.QuotaObservedAt = t3
+				}
+				manager.mu.Unlock()
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:            pool.aPrimary,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t2,
+					ObservedAt:        t4,
+				})
+
+				primary := mustAccountGroupAuth(t, manager, pool.aPrimary)
+				afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
+				minRecover := time.Now().UTC().Add(2*time.Hour + 30*time.Minute)
+				if tc.credentialScope {
+					if primary.Quota.Exceeded || !primary.QuotaResetAt.Equal(t4) {
+						t.Fatalf("primary quota=%+v QuotaResetAt=%v, want cleared with reset at %v", primary.Quota, primary.QuotaResetAt, t4)
+					}
+					if !afterStandby.Quota.Exceeded || !afterStandby.Quota.NextRecoverAt.After(minRecover) {
+						t.Fatalf("standby lost newer credential quota: %+v", afterStandby.Quota)
+					}
+					if !afterStandby.QuotaResetAt.IsZero() {
+						t.Fatalf("standby QuotaResetAt advanced to %v, want zero", afterStandby.QuotaResetAt)
+					}
+				} else {
+					stPrimary := existingModelState(primary, model)
+					if stPrimary == nil || stPrimary.Quota.Exceeded || !stPrimary.QuotaResetFenceAt.Equal(t4) {
+						t.Fatalf("primary model state = %+v, want cleared with QuotaResetFenceAt=%v", stPrimary, t4)
+					}
+					stStandby := existingModelState(afterStandby, model)
+					if stStandby == nil || !stStandby.Quota.Exceeded || !stStandby.Quota.NextRecoverAt.After(minRecover) {
+						t.Fatalf("standby lost newer model quota: %+v", stStandby)
+					}
+					if !stStandby.QuotaResetFenceAt.IsZero() {
+						t.Fatalf("standby QuotaResetFenceAt advanced to %v, want zero", stStandby.QuotaResetFenceAt)
+					}
+				}
+			})
+
+			t.Run("older sibling 429 released with reset fence", func(t *testing.T) {
+				model := "claude-account-group-mgr-ts-rel-" + uuid.NewString()
+				manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+				base := time.Now().UTC().Add(-time.Minute)
+				t1 := base
+				t2 := base.Add(10 * time.Second)
+				t4 := base.Add(30 * time.Second)
+				olderRetry := 2 * time.Hour
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:          pool.aPrimary,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &olderRetry,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				})
+
+				copiedStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
+				if tc.credentialScope {
+					if !copiedStandby.QuotaObservedAt.Equal(t1) {
+						t.Fatalf("standby QuotaObservedAt=%v, want %v", copiedStandby.QuotaObservedAt, t1)
+					}
+				} else if st := existingModelState(copiedStandby, model); st == nil || !st.QuotaObservedAt.Equal(t1) {
+					t.Fatalf("standby model state = %+v, want QuotaObservedAt=%v", st, t1)
+				}
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:            pool.aPrimary,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t2,
+					ObservedAt:        t4,
+				})
+
+				afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
+				if tc.credentialScope {
+					if afterStandby.Quota.Exceeded || !afterStandby.QuotaResetAt.Equal(t4) {
+						t.Fatalf("standby quota=%+v QuotaResetAt=%v, want cleared with reset at %v", afterStandby.Quota, afterStandby.QuotaResetAt, t4)
+					}
+				} else {
+					stStandby := existingModelState(afterStandby, model)
+					if stStandby == nil || stStandby.Quota.Exceeded || !stStandby.QuotaResetFenceAt.Equal(t4) {
+						t.Fatalf("standby model state = %+v, want cleared with QuotaResetFenceAt=%v", stStandby, t4)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestCoolAccountGroupSiblingsRejectsTimestampSupersededSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "claude-account-group-ts-superseded-" + uuid.NewString()
+			manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+			base := time.Now().UTC().Add(-time.Minute)
+			t1 := base
+			t2 := base.Add(10 * time.Second)
+			t3 := base.Add(20 * time.Second)
+			retryAfter2h := 2 * time.Hour
+			retryAfter5m := 5 * time.Minute
+
+			manager.MarkResult(context.Background(), Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter2h,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+			})
+			staleSnap := mustAccountGroupAuth(t, manager, pool.aPrimary).Clone()
+
+			manager.MarkResult(context.Background(), Result{
+				AuthID:            pool.aPrimary,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t1.Add(time.Second),
+				ObservedAt:        t2,
+			})
+
+			manager.MarkResult(context.Background(), Result{
+				AuthID:          pool.aPrimary,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter5m,
+				ObservedAt:      t3,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+			})
+
+			// Simulate a standby without prior reset fences so only liveReporter timestamp revalidation blocks staleSnap.
+			manager.mu.Lock()
+			standby := manager.auths[pool.aStandby]
+			standby.Quota = QuotaState{}
+			standby.QuotaObservedAt = time.Time{}
+			standby.QuotaResetAt = time.Time{}
+			standby.ModelStates = nil
+			standby.Unavailable = false
+			standby.Status = StatusActive
+			standby.LastError = nil
+			standby.StatusMessage = ""
+			standby.NextRetryAfter = time.Time{}
+			manager.mu.Unlock()
+
+			manager.coolAccountGroupSiblings(context.Background(), staleSnap, model, "", tc.credentialScope)
+
+			afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
+			if tc.credentialScope {
+				if afterStandby.Quota.Exceeded {
+					t.Fatalf("superseded timestamp snapshot re-cooled standby credential quota: %+v", afterStandby.Quota)
+				}
+			} else if st := existingModelState(afterStandby, model); st != nil && st.Quota.Exceeded {
+				t.Fatalf("superseded timestamp snapshot re-cooled standby model quota: %+v", st)
+			}
+		})
+	}
+}
