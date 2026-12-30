@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
@@ -42,6 +43,9 @@ func TestClaudeThreadCachedProfileRejectsMissingCapabilities(t *testing.T) {
 			if errExecute == nil || !errors.As(errExecute, &requestErr) || !requestErr.IsRequestScoped() || calls != 1 {
 				t.Fatalf("incompatible capability: error=%v, sends=%d, want request-scoped conflict without sending", errExecute, calls)
 			}
+			if got := statusCodeFromTestError(t, errExecute); got != http.StatusConflict {
+				t.Fatalf("profile conflict returned %d, want %d", got, http.StatusConflict)
+			}
 		})
 	}
 }
@@ -67,6 +71,9 @@ func TestClaudeThreadDynamicBetaPolicyCannotBeOverridden(t *testing.T) {
 	if errExecute == nil || !errors.As(errExecute, &requestErr) || !requestErr.IsRequestScoped() || calls != 1 {
 		t.Fatalf("dynamic configured beta was overwritten: error=%v, sends=%d", errExecute, calls)
 	}
+	if got := statusCodeFromTestError(t, errExecute); got != http.StatusConflict {
+		t.Fatalf("profile conflict returned %d, want %d", got, http.StatusConflict)
+	}
 }
 
 func TestClaudeThreadUnknownProfileRequiresReplay(t *testing.T) {
@@ -78,8 +85,21 @@ func TestClaudeThreadUnknownProfileRequiresReplay(t *testing.T) {
 	auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"api_key": "key-thread-unknown"}}
 	request := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(`{"model":"claude-opus-5","thread":{"type":"continue","previous_message_id":"msg_unknown"},"messages":[{"role":"user","content":"second"}]}`)}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Headers: http.Header{"Anthropic-Beta": []string{"message-threads-2026-08-12"}}}
-	if _, errExecute := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, request, opts); errExecute == nil {
-		t.Fatal("missing actual snapshot was accepted instead of requiring replay")
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			executor := NewClaudeExecutor(&config.Config{})
+			var errExecute error
+			if stream {
+				_, errExecute = executor.ExecuteStream(ctx, auth, request, opts)
+			} else {
+				_, errExecute = executor.Execute(ctx, auth, request, opts)
+			}
+			assertRequestScopedTestError(t, errExecute)
+			status := statusCodeFromTestError(t, errExecute)
+			if status != http.StatusNotFound || !clienterror.IsClaudeThreadNotFound(status, errExecute) {
+				t.Fatalf("unknown thread returned %d (%v), want a missing thread the client can replay", status, errExecute)
+			}
+		})
 	}
 }
 
