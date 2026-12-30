@@ -1824,21 +1824,22 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 			t.Fatalf("b model quota lost after stale success on b: %+v", stB)
 		}
 
-		// A post-429 success on B releases both B and A and advances A's LastObservedAt.
+		// A post-429 success on B releases both B and A and fences A's quota resets at verification dispatch without advancing A's LastObservedAt.
+		wantFence := t1.Add(time.Second)
 		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
 			AuthID:     b.ID,
 			Provider:   "claude",
 			Model:      model,
 			Success:    true,
-			StartedAt:  t1.Add(time.Second),
+			StartedAt:  wantFence,
 			ObservedAt: t3,
 		}, t3, CredentialResultPolicy{})
 		if len(released) != 1 || released[0] != a {
 			t.Fatalf("post-429 release = %v, want [a]", released)
 		}
 		stA := existingModelState(a, model)
-		if stA == nil || stA.Quota.Exceeded || !stA.QuotaResetFenceAt.Equal(t3) || !stA.LastObservedAt.Equal(t1) {
-			t.Fatalf("a after post-429 release = %+v, want uncooled with QuotaResetFenceAt=%v and LastObservedAt=%v", stA, t3, t1)
+		if stA == nil || stA.Quota.Exceeded || !stA.QuotaResetFenceAt.Equal(wantFence) || !stA.LastObservedAt.Equal(t1) {
+			t.Fatalf("a after post-429 release = %+v, want uncooled with QuotaResetFenceAt=%v and LastObservedAt=%v", stA, wantFence, t1)
 		}
 
 		// A late older 429 observation cannot re-cool A past its newer QuotaResetFenceAt fence.
@@ -1900,7 +1901,8 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 			t.Fatalf("stale verify released quota: released=%v a=%+v b=%+v", staleReleased, a.Quota, b.Quota)
 		}
 
-		// Post-429 OperatorVerify releases both and advances CredentialObservedAt on both.
+		// Post-429 OperatorVerify releases both and fences quota resets at verification dispatch.
+		wantFence := t1.Add(time.Second)
 		_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
 			AuthID:            b.ID,
 			Provider:          "claude",
@@ -1908,13 +1910,13 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 			Success:           true,
 			OperatorVerify:    true,
 			CompletedResponse: true,
-			StartedAt:         t1.Add(time.Second),
+			StartedAt:         wantFence,
 			ObservedAt:        t3,
 		}, t3, CredentialResultPolicy{})
 		if len(released) != 1 || released[0] != a {
 			t.Fatalf("post-429 verify release = %v, want [a]", released)
 		}
-		if a.Quota.Exceeded || b.Quota.Exceeded || !a.QuotaResetAt.Equal(t3) || !a.CredentialObservedAt.Equal(t1) || !b.CredentialObservedAt.Equal(t3) || !b.QuotaResetAt.Equal(t3) {
+		if a.Quota.Exceeded || b.Quota.Exceeded || !a.QuotaResetAt.Equal(wantFence) || !a.CredentialObservedAt.Equal(t1) || !b.CredentialObservedAt.Equal(t3) || !b.QuotaResetAt.Equal(wantFence) {
 			t.Fatalf("post-429 verify state: a=(quota=%+v obs=%v reset=%v) b=(quota=%+v obs=%v reset=%v)", a.Quota, a.CredentialObservedAt, a.QuotaResetAt, b.Quota, b.CredentialObservedAt, b.QuotaResetAt)
 		}
 	})
