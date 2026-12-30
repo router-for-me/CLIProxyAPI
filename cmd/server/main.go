@@ -116,6 +116,7 @@ func run() (exitStatus int) {
 	var claudeLogin bool
 	var noBrowser bool
 	var oauthCallbackPort int
+	var oauthCallbackHost string
 	var loginProxyURL string
 	var antigravityLogin bool
 	var kimiLogin bool
@@ -152,6 +153,7 @@ func run() (exitStatus int) {
 		claudeLogin:                 &claudeLogin,
 		noBrowser:                   &noBrowser,
 		oauthCallbackPort:           &oauthCallbackPort,
+		oauthCallbackHost:           &oauthCallbackHost,
 		loginProxyURL:               &loginProxyURL,
 		antigravityLogin:            &antigravityLogin,
 		kimiLogin:                   &kimiLogin,
@@ -654,6 +656,7 @@ func run() (exitStatus int) {
 	options := &cmd.LoginOptions{
 		NoBrowser:    noBrowser,
 		CallbackPort: oauthCallbackPort,
+		CallbackHost: oauthCallbackHost,
 		ProxyURL:     loginProxyURL,
 	}
 
@@ -948,6 +951,7 @@ type serverFlagPointers struct {
 	claudeLogin                 *bool
 	noBrowser                   *bool
 	oauthCallbackPort           *int
+	oauthCallbackHost           *string
 	loginProxyURL               *string
 	antigravityLogin            *bool
 	kimiLogin                   *bool
@@ -984,6 +988,7 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		claudeLogin:                 new(bool),
 		noBrowser:                   new(bool),
 		oauthCallbackPort:           new(int),
+		oauthCallbackHost:           new(string),
 		loginProxyURL:               new(string),
 		antigravityLogin:            new(bool),
 		kimiLogin:                   new(bool),
@@ -1020,6 +1025,7 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.BoolVar(opts.claudeLogin, "claude-login", false, "Login to Claude using OAuth")
 	fs.BoolVar(opts.noBrowser, "no-browser", false, "Don't open browser automatically for OAuth")
 	fs.IntVar(opts.oauthCallbackPort, "oauth-callback-port", 0, "Override OAuth callback port (defaults to provider-specific port)")
+	fs.StringVar(opts.oauthCallbackHost, "oauth-callback-host", "", "Bind address for the Antigravity and Google AI Ultra OAuth callback listeners (default 127.0.0.1; use 0.0.0.0 inside a container with a published port)")
 	fs.StringVar(opts.loginProxyURL, "login-proxy", "", "Proxy URL used for the OAuth login flow and saved as the new credential's proxy_url (http, https, socks5, socks5h)")
 	fs.BoolVar(opts.antigravityLogin, "antigravity-login", false, "Login to Antigravity using OAuth")
 	fs.BoolVar(opts.kimiLogin, "kimi-login", false, "Login to Kimi (.com) using OAuth")

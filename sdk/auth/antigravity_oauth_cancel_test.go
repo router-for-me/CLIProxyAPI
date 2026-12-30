@@ -31,7 +31,7 @@ func allocateFreeCallbackPort(t *testing.T) int {
 
 func TestAntigravityCallbackServerDuplicateRequestDoesNotBlock(t *testing.T) {
 	freePort := allocateFreeCallbackPort(t)
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(freePort, "state-1")
+	srv, port, cbChan, errServer := startAntigravityCallbackServer("", freePort, "state-1")
 	if errServer != nil {
 		t.Fatalf("failed to start callback server: %v", errServer)
 	}

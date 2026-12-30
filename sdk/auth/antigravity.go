@@ -62,7 +62,7 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 		return nil, fmt.Errorf("antigravity: failed to generate PKCE codes: %w", errPKCE)
 	}
 
-	srv, port, cbChan, errServer := startAntigravityCallbackServer(callbackPort, state)
+	srv, port, cbChan, errServer := startAntigravityCallbackServer(opts.CallbackHost, callbackPort, state)
 	if errServer != nil {
 		return nil, fmt.Errorf("antigravity: failed to start callback server: %w", errServer)
 	}
@@ -176,12 +176,11 @@ type callbackResult struct {
 	State string
 }
 
-func startAntigravityCallbackServer(port int, expectedState string) (*http.Server, int, <-chan callbackResult, error) {
+func startAntigravityCallbackServer(host string, port int, expectedState string) (*http.Server, int, <-chan callbackResult, error) {
 	if port <= 0 {
 		port = antigravity.CallbackPort
 	}
-	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
-	listener, err := net.Listen("tcp4", addr)
+	listener, err := listenOAuthCallback(host, port)
 	if err != nil {
 		return nil, 0, nil, err
 	}
