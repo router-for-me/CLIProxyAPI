@@ -539,7 +539,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 			err = fmt.Errorf("model provider per-auth models panic: %v", recovered)
 		}
 	}()
-	return provider.ModelsForAuth(ctx, pluginapi.AuthModelRequest{
+	return provider.ModelsForAuth(withCallbackAuth(ctx, auth), pluginapi.AuthModelRequest{
 		Plugin:       record.meta,
 		AuthID:       auth.ID,
 		AuthProvider: auth.Provider,

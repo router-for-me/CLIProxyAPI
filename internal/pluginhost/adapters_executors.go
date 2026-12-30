@@ -1266,7 +1266,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 			return coreexecutor.Response{}, nil, errAvailable
 		}
 	}
-	pluginResp, errExecute := a.executor.Execute(ctx, pluginReq)
+	pluginResp, errExecute := a.executor.Execute(withCallbackAuth(ctx, auth), pluginReq)
 	if errExecute != nil {
 		return coreexecutor.Response{}, nil, a.homeLocalExecutorError(ctx, errExecute)
 	}
@@ -1406,7 +1406,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			return nil, nil, errAvailable
 		}
 	}
-	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
+	pluginResp, errExecuteStream := a.executor.ExecuteStream(withCallbackAuth(streamCtx, auth), pluginReq)
 	if errExecuteStream != nil {
 		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
 	}
@@ -1667,7 +1667,7 @@ func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (ref
 		}
 	}()
 
-	pluginResp, errRefresh := authProv.RefreshAuth(ctx, pluginapi.AuthRefreshRequest{
+	pluginResp, errRefresh := authProv.RefreshAuth(withCallbackAuth(ctx, auth), pluginapi.AuthRefreshRequest{
 		AuthID:       authID(auth),
 		AuthProvider: authProvider(auth),
 		StorageJSON:  storageJSONFromAuth(auth),
@@ -1786,7 +1786,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 			return coreexecutor.Response{}, errAvailable
 		}
 	}
-	pluginResp, errCountTokens := a.executor.CountTokens(ctx, pluginReq)
+	pluginResp, errCountTokens := a.executor.CountTokens(withCallbackAuth(ctx, auth), pluginReq)
 	if errCountTokens != nil {
 		if errLifecycle := a.homeExecutorLifecycleError(errCountTokens); errLifecycle != nil {
 			return coreexecutor.Response{}, errLifecycle
@@ -1871,7 +1871,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 	if errReadAll != nil {
 		return nil, fmt.Errorf("read plugin http request body: %w", errReadAll)
 	}
-	pluginResp, errHTTPRequest := a.executor.HttpRequest(ctx, pluginapi.ExecutorHTTPRequest{
+	pluginResp, errHTTPRequest := a.executor.HttpRequest(withCallbackAuth(ctx, auth), pluginapi.ExecutorHTTPRequest{
 		AuthID:       authID(auth),
 		AuthProvider: authProvider(auth),
 		Method:       req.Method,

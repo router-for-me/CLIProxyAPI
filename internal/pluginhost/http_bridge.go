@@ -52,6 +52,29 @@ func (h *Host) newHTTPClient(auth *coreauth.Auth, providers ...string) pluginapi
 	return h.newHTTPClientWithProxy(auth, "", providers...)
 }
 
+type callbackAuthContextKey struct{}
+
+// withCallbackAuth associates a credential with the host callbacks opened from ctx.
+// The credential's proxy URL and connection-pool settings are applied by host HTTP
+// callbacks without exposing credential material to plugins.
+func withCallbackAuth(ctx context.Context, auth *coreauth.Auth) context.Context {
+	if auth == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, callbackAuthContextKey{}, auth)
+}
+
+func callbackAuthFromContext(ctx context.Context) *coreauth.Auth {
+	if ctx == nil {
+		return nil
+	}
+	auth, _ := ctx.Value(callbackAuthContextKey{}).(*coreauth.Auth)
+	return auth
+}
+
 func (h *Host) newHTTPClientWithProxy(auth *coreauth.Auth, requestProxyURL string, providers ...string) *hostHTTPClient {
 	provider := ""
 	if len(providers) > 0 {
