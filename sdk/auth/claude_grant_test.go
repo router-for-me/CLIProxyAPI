@@ -619,3 +619,97 @@ func TestRefreshCredentialFailsClosedOnAuthoritativeJournalResolutionError(t *te
 		}
 	})
 }
+
+type lostAckCompleteJournal struct {
+	codexauth.RefreshJournal
+	failComplete bool
+	completeErr  error
+}
+
+func (j *lostAckCompleteJournal) RefreshComplete(ctx context.Context, key string, receipt []byte) error {
+	if errWrite := j.RefreshJournal.RefreshComplete(ctx, key, receipt); errWrite != nil {
+		return errWrite
+	}
+	if j.failComplete {
+		return j.completeErr
+	}
+	return nil
+}
+
+func TestRefreshCredentialReceiptWriteFailureRecoversWithoutReplayingClaim(t *testing.T) {
+	underlying := codexauth.NewMemoryRefreshJournal()
+	journal := &lostAckCompleteJournal{
+		RefreshJournal: underlying,
+		failComplete:   true,
+		completeErr:    errors.New("completion ack lost"),
+	}
+	prevStore := GetTokenStore()
+	RegisterTokenStore(memoryJournalStore{RefreshJournal: journal})
+	t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+	var tokenCalls int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case claudeauth.RefreshTokenURL:
+			tokenCalls++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-ack-1","refresh_token":"refresh-ack-1","expires_in":3600}`)),
+				Request:    req,
+			}, nil
+		case claudeauth.ProfileURL:
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com"},"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Org"}}`)),
+				Request:    req,
+			}, nil
+		default:
+			return nil, errors.New("unexpected OAuth request URL " + req.URL.String())
+		}
+	})}
+
+	auth := &cliproxyauth.Auth{
+		ID:       "claude-sdk-receipt-write",
+		Provider: "claude",
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  "access-ack-0",
+			"refresh_token": "refresh-ack-0",
+			"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		},
+	}
+	ctx := codexauth.WithRefreshJournal(context.Background(), journal)
+
+	_, errFirst := RefreshCredential(ctx, nil, auth, client)
+	var outcome *codexauth.RefreshOutcomeUnknownError
+	if !errors.As(errFirst, &outcome) || outcome.Stage != "receipt-write" {
+		t.Fatalf("first RefreshCredential error = %v, want RefreshOutcomeUnknownError{Stage: receipt-write}", errFirst)
+	}
+	if tokenCalls != 1 {
+		t.Fatalf("tokenCalls after first attempt = %d, want 1", tokenCalls)
+	}
+
+	cliproxyauth.ApplyCredentialRefreshFailure(auth, errFirst, time.Now(), cliproxyauth.RefreshFailureOptions{})
+	if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+		t.Fatalf("receipt-write failure must stay eligible for recovery: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+	}
+	if auth.LastError == nil || auth.LastError.Code != "refresh_outcome_unknown" || auth.LastError.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", auth.LastError)
+	}
+
+	resSecond, errSecond := RefreshCredential(ctx, nil, auth, client)
+	if errSecond != nil || !resSecond.Acquired || resSecond.Auth == nil {
+		t.Fatalf("second RefreshCredential = (%+v, %v), want committed receipt adopted", resSecond, errSecond)
+	}
+	if got := resSecond.Auth.Metadata["access_token"]; got != "access-ack-1" {
+		t.Fatalf("recovered access_token = %v, want access-ack-1", got)
+	}
+	if got := resSecond.Auth.Metadata["refresh_token"]; got != "refresh-ack-1" {
+		t.Fatalf("recovered refresh_token = %v, want refresh-ack-1", got)
+	}
+	if tokenCalls != 1 {
+		t.Fatalf("tokenCalls after recovery = %d, want 1 (must not replay claimed grant)", tokenCalls)
+	}
+}

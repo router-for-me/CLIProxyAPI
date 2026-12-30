@@ -31,17 +31,52 @@ func ResolveStoreRefreshJournal(store Store, auth *Auth) (codex.RefreshJournal, 
 	return nil, nil
 }
 
-// isPendingRefreshOutcomeError reports whether err comes from a refresh journal stage where no upstream OAuth exchange could have run on a claimed grant (a peer holds the claim with a pending or unreadable receipt, or claiming or releasing a pre-send claim failed transiently). Re-running the journal from these stages either acquires an unclaimed grant or reads an existing receipt without replaying a claimed grant, so the grant stays eligible for recovery instead of being rejected.
+// isPendingRefreshOutcomeError reports whether err comes from a refresh journal stage where the grant remains eligible for recovery without replaying a claimed upstream OAuth exchange (a peer holds the claim with a pending or unreadable receipt, claiming or releasing a pre-send claim failed transiently, or persisting a receipt acknowledgement failed with no upstream exchange error joined alongside it).
 func isPendingRefreshOutcomeError(err error) bool {
 	var outcome *codex.RefreshOutcomeUnknownError
 	if errors.As(err, &outcome) && outcome != nil {
 		switch outcome.Stage {
 		case "pending", "receipt-read", "claim", "claim-release":
 			return true
+		case "receipt-write":
+			return !hasJoinedSiblingError(err, outcome)
 		}
 	}
 	var authErr *Error
 	return errors.As(err, &authErr) && authErr != nil && authErr.Code == "refresh_outcome_unknown" && authErr.Retryable
+}
+
+func hasJoinedSiblingError(err error, target *codex.RefreshOutcomeUnknownError) bool {
+	if err == nil || target == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		subs := multi.Unwrap()
+		hasTarget := false
+		nonNil := 0
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			nonNil++
+			if errors.Is(sub, target) {
+				hasTarget = true
+			}
+		}
+		if hasTarget && nonNil > 1 {
+			return true
+		}
+		for _, sub := range subs {
+			if hasJoinedSiblingError(sub, target) {
+				return true
+			}
+		}
+		return false
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		return hasJoinedSiblingError(single.Unwrap(), target)
+	}
+	return false
 }
 
 // refreshAccessError keeps an expired access token blocked without turning an

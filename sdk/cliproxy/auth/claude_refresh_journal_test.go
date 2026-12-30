@@ -358,3 +358,69 @@ func TestResolveStoreRefreshJournalFailsClosed(t *testing.T) {
 		t.Fatalf("RefreshCalls = %d, want 0 when journal resolution fails", executor.RefreshCalls())
 	}
 }
+
+func TestClaudeReceiptWriteFailureStaysEligibleForRecovery(t *testing.T) {
+	t.Run("receipt-write without upstream error stays eligible for recovery", func(t *testing.T) {
+		ctx := context.Background()
+		manager := NewManager(nil, nil, nil)
+		executor := &unauthorizedRefreshExecutor{
+			id:         "claude",
+			refreshErr: errors.Join(nil, &codex.RefreshOutcomeUnknownError{Stage: "receipt-write", Cause: errors.New("completion ack lost")}),
+		}
+		manager.RegisterExecutor(executor)
+		auth := &Auth{ID: "claude-receipt-write-ok", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+			"access_token": "access-0", "refresh_token": "refresh-0", "expired": time.Now().Add(-time.Minute).Format(time.RFC3339),
+		}}
+		if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+
+		now := time.Now()
+		manager.refreshAuth(ctx, auth.ID)
+		current, _ := manager.GetByID(auth.ID)
+		if current == nil || !current.Unavailable || current.Status != StatusError {
+			t.Fatalf("expired credential after receipt-write = %+v, want unavailable StatusError", current)
+		}
+		if current.LastError == nil || current.LastError.Code != "refresh_outcome_unknown" || current.LastError.HTTPStatus != http.StatusServiceUnavailable || !current.LastError.Retryable {
+			t.Fatalf("LastError = %#v, want retryable 503 refresh_outcome_unknown", current.LastError)
+		}
+		if hasUnauthorizedAuthFailure(current) || current.RequiresSignIn || current.RejectedRefreshToken != "" || current.AllRefreshGrantsRejected() {
+			t.Fatalf("receipt-write outcome must stay eligible for journal rechecks: unauthorized=%v requiresSignIn=%v rejected=%q", hasUnauthorizedAuthFailure(current), current.RequiresSignIn, current.RejectedRefreshToken)
+		}
+		if current.NextRefreshAfter.IsZero() || !current.NextRefreshAfter.After(now) {
+			t.Fatalf("NextRefreshAfter = %v, want future recheck after %v", current.NextRefreshAfter, now)
+		}
+
+		manager.refreshAuth(ctx, auth.ID)
+		if executor.RefreshCalls() != 2 {
+			t.Fatalf("RefreshCalls after receipt-write = %d, want 2 so the journal is rechecked", executor.RefreshCalls())
+		}
+
+		newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		executor.mu.Lock()
+		executor.refreshErr = nil
+		executor.refreshTokens = map[string]string{auth.ID: "access-1"}
+		executor.refreshMeta = map[string]any{"refresh_token": "refresh-1", "expired": newExpiry}
+		executor.mu.Unlock()
+
+		manager.refreshAuth(ctx, auth.ID)
+		recovered, _ := manager.GetByID(auth.ID)
+		if recovered == nil || recovered.Unavailable || recovered.Status != StatusActive || recovered.LastError != nil || recovered.RefreshError != nil {
+			t.Fatalf("recovered credential = %+v, want active with cleared errors", recovered)
+		}
+	})
+
+	t.Run("receipt-write joined with upstream rejection remains terminal", func(t *testing.T) {
+		auth := &Auth{ID: "claude-receipt-write-rejected", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+			"access_token": "access-0", "refresh_token": "refresh-0", "expired": time.Now().Add(-time.Minute).Format(time.RFC3339),
+		}}
+		errJoined := errors.Join(
+			errors.New("token refresh rejected: invalid_grant"),
+			&codex.RefreshOutcomeUnknownError{Stage: "receipt-write", Cause: errors.New("write failed")},
+		)
+		ApplyCredentialRefreshFailure(auth, errJoined, time.Now(), RefreshFailureOptions{})
+		if !auth.RequiresSignIn || auth.RejectedRefreshToken != "refresh-0" {
+			t.Fatalf("joined rejection must remain terminal: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+		}
+	})
+}
