@@ -329,6 +329,12 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
 	if helps.GeminiCompactionSummaryStateFromContext(ctx) != nil {
+		if errFinish := helps.ValidateGeminiCompactionSummaryFinishReason(data); errFinish != nil {
+			err = newGeminiCompactionResultError(errFinish)
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, gemDetail, err)
+			return cliproxyexecutor.Response{}, err
+		}
 		var errFinalize error
 		out, errFinalize = helps.FinalizeGeminiCompactionSummary(ctx, out)
 		if errFinalize != nil {

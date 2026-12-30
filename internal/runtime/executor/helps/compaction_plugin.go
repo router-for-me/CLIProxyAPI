@@ -16,40 +16,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// CompactionHookError represents an explicit request-scoped rejection returned by a compaction plugin.
-type CompactionHookError struct {
-	Code    int
-	Message string
-}
-
-// Error implements the error interface.
-func (e *CompactionHookError) Error() string {
-	if e == nil {
-		return "compaction rejected by plugin"
-	}
-	if strings.TrimSpace(e.Message) != "" {
-		return e.Message
-	}
-	return fmt.Sprintf("compaction rejected with status %d", e.StatusCode())
-}
-
-// StatusCode returns the HTTP status code associated with the rejection.
-func (e *CompactionHookError) StatusCode() int {
-	if e == nil || e.Code < 400 || e.Code > 599 {
-		return http.StatusBadRequest
-	}
-	return e.Code
-}
-
-// IsRequestScoped marks plugin rejections as request-scoped so AuthManager does not cool down healthy credentials.
-func (e *CompactionHookError) IsRequestScoped() bool {
-	return true
-}
-
-// IsRequestStop stops AuthManager from retrying other credentials after an explicit plugin rejection.
-func (e *CompactionHookError) IsRequestStop() bool {
-	return true
-}
+// CompactionHookError preserves the existing helper API using the shared SDK contract.
+type CompactionHookError = cliproxyexecutor.CompactionHookError
 
 func requestedModelFromCompactionOptions(opts cliproxyexecutor.Options, fallback string) string {
 	if opts.Metadata != nil {
@@ -452,36 +420,19 @@ func expandCompactionCapsulesDocWithHooks(ctx context.Context, doc *ojson.Doc, p
 				})
 				cache[key] = expandResp
 			}
-			if expandResp.Handled {
-				if expandResp.Reject {
-					return false, &CompactionHookError{
-						Code:    expandResp.RejectStatusCode,
-						Message: expandResp.RejectMessage,
-					}
-				}
+			handled, errValidate := cliproxyexecutor.ValidateCompactionExpandHookResponse(expandResp)
+			if errValidate != nil {
+				return false, errValidate
+			}
+			if handled {
 				if len(expandResp.ReplacementItems) > 0 {
 					for _, raw := range expandResp.ReplacementItems {
-						trimmed := bytes.TrimSpace(raw)
-						if len(trimmed) == 0 || !ojson.ValidBytes(trimmed) {
-							return false, fmt.Errorf("plugin compaction expansion returned invalid JSON item")
-						}
-						parsed := ojson.ParseBytes(trimmed)
-						if !parsed.IsObject() {
-							return false, fmt.Errorf("plugin compaction expansion item must be a JSON object")
-						}
-						itemType := strings.TrimSpace(parsed.Get("type").String())
-						if itemType == "compaction" || itemType == "compaction_trigger" {
-							return false, fmt.Errorf("plugin compaction expansion item type %q is not allowed", itemType)
-						}
-						retained = append(retained, string(trimmed))
+						retained = append(retained, string(bytes.TrimSpace(raw)))
 					}
-					changed = true
-					pluginHandled = true
-				} else if strings.TrimSpace(expandResp.Summary) != "" {
+				} else {
 					retained = append(retained, buildCompactionDeveloperMessageJSON(expandResp.Summary))
-					changed = true
-					pluginHandled = true
 				}
+				changed, pluginHandled = true, true
 			}
 		}
 		if pluginHandled {

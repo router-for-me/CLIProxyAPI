@@ -578,7 +578,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		RequestBeforeAuthInterceptor: h.requestBeforeAuthInterceptor(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		RequestAfterAuthInterceptor:  h.requestAfterAuthInterceptor(afterAuthCapture, lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
 		WebSocketResponseObserver:    h.webSocketResponseObserver(lifecycle.requestID(), execOptions.SkipInterceptorPluginID),
-		CompactionHooks:              h.compactionHooks(lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID),
+		CompactionHooks:              h.executionCompactionHooks(ctx, lifecycle.requestID(), originalRequestedModel, execOptions.SkipInterceptorPluginID),
 		ProxyURL:                     execOptions.ProxyURL,
 	}
 	if coreexecutor.DownstreamWebsocket(ctx) && execOptions.CallerScope == "" {

@@ -290,6 +290,7 @@ func withoutOuterTurnState(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, excludedAuthIDsContextKey{}, nil)
 	ctx = context.WithValue(ctx, originalRequestContextKey{}, nil)
 	ctx = context.WithValue(ctx, preparedModelRouteContextKey{}, nil)
+	ctx = context.WithValue(ctx, preparedCompactionReplayKey{}, nil)
 	return ctx
 }
 

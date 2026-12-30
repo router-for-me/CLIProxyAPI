@@ -168,3 +168,20 @@ func ValidateGeminiCompactionSummaryResponse(payload []byte) error {
 	}
 	return nil
 }
+
+// ValidateGeminiCompactionSummaryFinishReason reads the same primary candidate
+// as non-stream Responses translation, before an incomplete summary can be sealed.
+func ValidateGeminiCompactionSummaryFinishReason(payload []byte) error {
+	root := ojson.ParseBytes(payload)
+	if !ojson.ValidBytes(payload) || !root.IsObject() {
+		return fmt.Errorf("Gemini compaction summary returned an invalid response")
+	}
+	if response := root.Get("response"); response.Exists() {
+		root = response
+	}
+	reason := root.Get("candidates.0.finishReason")
+	if reason.Type != ojson.String || strings.ToUpper(strings.TrimSpace(reason.String())) != "STOP" {
+		return fmt.Errorf("Gemini compaction summary requires an explicit STOP finish reason")
+	}
+	return nil
+}

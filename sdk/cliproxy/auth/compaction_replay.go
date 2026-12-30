@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -128,4 +129,63 @@ func (m *Manager) SupportsResponsesCompactionReplayFormats(auth *Auth, formats R
 	executor := m.executors[strings.ToLower(strings.TrimSpace(executorKeyFromAuth(auth)))]
 	m.mu.RUnlock()
 	return SupportsResponsesCompactionReplayFormats(executor, auth, formats)
+}
+
+// ResponsesCompactionReplayItemSupport is caller-provided recognition of an
+// exact opaque capsule. It must not grant support merely because a hook exists.
+type ResponsesCompactionReplayItemSupport func(context.Context, *Auth, ojson.Result) (bool, error)
+
+// SupportsResponsesCompactionReplayInput requires support for every marker,
+// including caller-owned formats that the selected executor can expand locally.
+func SupportsResponsesCompactionReplayInput(ctx context.Context, executor ProviderExecutor, auth *Auth, input ojson.Result, support ResponsesCompactionReplayItemSupport) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if errContext := ctx.Err(); errContext != nil {
+		return false, errContext
+	}
+	if !input.IsArray() {
+		return false, nil
+	}
+	found, allSupported := false, true
+	for _, item := range input.Array() {
+		kind := item.Get("type").String()
+		if kind != "compaction" && kind != "compaction_summary" {
+			continue
+		}
+		found = true
+		format := ResponsesCompactionReplayNative
+		if RecognizedCPAResponsesCompactionItem(item) {
+			format = ResponsesCompactionReplayCPA
+		}
+		if SupportsResponsesCompactionReplayFormats(executor, auth, format) {
+			continue
+		}
+		if kind != "compaction" || support == nil || !SupportsResponsesCompactionReplay(executor, auth) {
+			allSupported = false
+			continue
+		}
+		handled, errSupport := support(ctx, auth, item)
+		if errSupport != nil {
+			return false, errSupport
+		}
+		if errContext := ctx.Err(); errContext != nil {
+			return false, errContext
+		}
+		if !handled {
+			allSupported = false
+		}
+	}
+	return found && allSupported, nil
+}
+
+// SupportsResponsesCompactionReplayInput uses the current executor registration.
+func (m *Manager) SupportsResponsesCompactionReplayInput(ctx context.Context, auth *Auth, input ojson.Result, support ResponsesCompactionReplayItemSupport) (bool, error) {
+	if m == nil || auth == nil {
+		return false, nil
+	}
+	m.mu.RLock()
+	executor := m.executors[strings.ToLower(strings.TrimSpace(executorKeyFromAuth(auth)))]
+	m.mu.RUnlock()
+	return SupportsResponsesCompactionReplayInput(ctx, executor, auth, input, support)
 }

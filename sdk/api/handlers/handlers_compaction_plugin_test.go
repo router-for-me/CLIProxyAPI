@@ -481,3 +481,38 @@ func TestCompactionHooks_SkipPluginOnCustomHostWithoutSkipSupportDisablesHooks(t
 		t.Fatalf("compactCalls = %d, want 0", host.compactCalls)
 	}
 }
+
+func TestPreparedCompactionReplayKeepsLifecycleAndNestedIsolation(t *testing.T) {
+	const model = "gpt-6-r3-lifecycle"
+	manager := coreauth.NewManager(nil, nil, nil)
+	registry.GetGlobalRegistry().RegisterClient(t.Name(), "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(t.Name()) })
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
+	host := &compactionTestInterceptorHost{hasCompaction: true}
+	handler.SetPluginHost(host)
+	target, ok := handler.PrepareResponsesCompactionReplay(context.Background(), "openai-response", model, []byte(`{"input":[]}`))
+	if !ok || target.Options.CompactionHooks == nil {
+		t.Fatal("preflight did not prepare hooks")
+	}
+	metadata := make(map[string]any)
+	lifecycle := handler.newRequestLifecycleTracker(target.Ctx, "openai-response", model, model, true, metadata, "")
+	var hookID string
+	host.expandFn = func(_ context.Context, req pluginapi.CompactionExpandRequest, _ string) (pluginapi.CompactionExpandResponse, bool) {
+		hookID = req.RequestID
+		return pluginapi.CompactionExpandResponse{}, false
+	}
+	target.Options.CompactionHooks.Expand(target.Ctx, coreexecutor.CompactionExpandHookRequest{})
+	if hookID == "" || lifecycle.requestID() != hookID {
+		t.Error("preflight hook and execution lifecycle have different request IDs")
+	}
+	if hooks := handler.executionCompactionHooks(target.Ctx, lifecycle.requestID(), model, ""); hooks != target.Options.CompactionHooks {
+		t.Error("execution lost the request-owned hooks")
+	}
+	nested := withoutOuterTurnState(target.Ctx)
+	if hooks := handler.executionCompactionHooks(nested, "nested", model, ""); hooks == target.Options.CompactionHooks {
+		t.Error("nested execution inherited outer replay cache")
+	}
+	if hooks := handler.executionCompactionHooks(target.Ctx, "nested", model, "calling-plugin"); hooks == target.Options.CompactionHooks {
+		t.Error("skip-aware execution inherited outer plugin chain")
+	}
+}

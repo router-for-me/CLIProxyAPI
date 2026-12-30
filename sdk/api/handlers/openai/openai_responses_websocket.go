@@ -1123,12 +1123,43 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 		}
 
+		var replayErr *interfaces.ErrorMessage
+		if !nativeWebsocketPassthrough && !isPluginExecutorRoute && replayFormats&coreauth.ResponsesCompactionReplayNative != 0 {
+			if target, ok := h.PrepareResponsesCompactionReplay(handlers.WithExecutionSessionID(executionParent, passthroughSessionID), h.HandlerType(), requestModelName, payload); ok {
+				executionParent = target.Ctx
+				var replayAuth *coreauth.Auth
+				if observedCompactionSupported && observedCompactionReplayAuthID != "" {
+					replayAuth, _ = sessionAuthByID(observedCompactionReplayAuthID)
+				} else if pinnedAuthID != "" {
+					replayAuth, _ = sessionAuthByID(pinnedAuthID)
+				}
+				// An observed opaque Gemini capsule proves no support for other
+				// capsules sharing its Native classification.
+				if replayAuth != nil && strings.EqualFold(strings.TrimSpace(replayAuth.Provider), "gemini") {
+					allowCompactionReplayBypass = false
+				}
+				supported, errReplay := h.websocketCompactionReplayInputSupported(target, ojson.GetBytesNoCopy(payload, "input"), replayAuth)
+				if errReplay != nil {
+					code := http.StatusBadRequest
+					var status interface{ StatusCode() int }
+					if errors.As(errReplay, &status) {
+						code = status.StatusCode()
+					}
+					replayErr = &interfaces.ErrorMessage{StatusCode: code, Error: errReplay}
+				} else {
+					allowCompactionReplayBypass = allowCompactionReplayBypass || supported
+				}
+			}
+		}
+
 		var requestJSON []byte
 		var updatedLastRequest []byte
-		var errMsg *interfaces.ErrorMessage
+		errMsg := replayErr
 		previousResponseID := strings.TrimSpace(ojson.GetBytesNoCopy(payload, "previous_response_id").String())
 		isPrewarm := (!useUpstreamWebsocketPassthrough || isPluginExecutorRoute) && shouldHandleResponsesWebsocketPrewarmLocally(payload, false)
-		if pendingPrewarmID != "" && previousResponseID != "" {
+		if errMsg != nil {
+			// Report replay rejection before normalization can strip its capsule.
+		} else if pendingPrewarmID != "" && previousResponseID != "" {
 			if previousResponseID != pendingPrewarmID {
 				errMsg = responsesWebsocketPreviousResponseNotFoundError()
 			} else {

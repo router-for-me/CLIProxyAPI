@@ -324,6 +324,11 @@ func (h *BaseAPIHandler) newRequestLifecycleTracker(ctx context.Context, sourceF
 			requestID = strings.TrimSpace(existing)
 		}
 	}
+	if requestID == "" && ctx != nil && skipPluginID == "" {
+		if state, ok := ctx.Value(preparedCompactionReplayKey{}).(preparedCompactionReplay); ok && state.owner == h && state.model == requestedModel {
+			requestID = state.requestID
+		}
+	}
 	if requestID == "" {
 		requestID = coreauth.ContinuitySessionRequestID(ctx)
 	}

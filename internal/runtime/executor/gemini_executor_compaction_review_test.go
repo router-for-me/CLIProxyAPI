@@ -49,6 +49,11 @@ func TestGeminiCompactionReviewUsageOutcome(t *testing.T) {
 		failed      bool
 	}{
 		{"completed", compactGeminiSummary, false},
+		{"unexpected_tool_call", `{"candidates":[{"content":{"parts":[{"text":"partial visible summary"}]},"finishReason":"UNEXPECTED_TOOL_CALL"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
+		{"other", `{"candidates":[{"content":{"parts":[{"text":"partial visible summary"}]},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
+		{"unknown", `{"candidates":[{"content":{"parts":[{"text":"partial visible summary"}]},"finishReason":"FUTURE_REASON"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
+		{"missing", `{"candidates":[{"content":{"parts":[{"text":"partial visible summary"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
+		{"unspecified", `{"candidates":[{"content":{"parts":[{"text":"partial visible summary"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
 		{"search_output", `{"candidates":[{"content":{"parts":[{"text":"summary"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["synthetic fixture"]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
 		{"seal_failure", compactGeminiSummary, true},
 		{"max_tokens", `{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"totalTokenCount":18,"cachedContentTokenCount":4,"thoughtsTokenCount":2}}`, true},
