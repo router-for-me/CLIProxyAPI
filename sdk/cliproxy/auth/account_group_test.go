@@ -4058,3 +4058,104 @@ func TestApplyAccountGroupQuotaReleaseVerificationTimestamps(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeAccountGroupingRemovalPreservesAccountLocalFailover(t *testing.T) {
+	t.Run("manager explicit session", func(t *testing.T) {
+		affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			TTL:      time.Hour,
+			RebindOn: SessionAffinityRebindOnAny,
+		})
+		defer affinity.Stop()
+		manager, pool := newAccountGroupManager(t, affinity)
+		newOpts := func() cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{Metadata: map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: "remove-owner-session",
+			}}
+		}
+
+		first, _, errFirst := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+		if errFirst != nil || first.ID != pool.aPrimary {
+			t.Fatalf("initial pick = (%v, %v), want %q", first, errFirst, pool.aPrimary)
+		}
+		for _, id := range []string{pool.bPrimary, pool.bStandby} {
+			updated := mustAccountGroupAuth(t, manager, id)
+			updated.Attributes = map[string]string{"priority": "10"}
+			if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+				t.Fatalf("Update(%s): %v", id, errUpdate)
+			}
+		}
+
+		manager.Remove(context.Background(), pool.aPrimary)
+
+		next, _, errNext := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+		if errNext != nil || next.ID != pool.aStandby {
+			t.Fatalf("pick after Remove(aPrimary) = (%v, %v), want sibling %q", next, errNext, pool.aStandby)
+		}
+	})
+
+	t.Run("manager re-register clears removed group tombstone", func(t *testing.T) {
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{})
+
+		manager.Remove(context.Background(), pool.aPrimary)
+
+		manager.mu.RLock()
+		tombstone := manager.removedAuthGroups[pool.aPrimary]
+		manager.mu.RUnlock()
+		if tombstone == "" {
+			t.Fatalf("expected removedAuthGroups tombstone for %q after Remove", pool.aPrimary)
+		}
+
+		newAccountUUID := uuid.NewString()
+		reRegistered := claudeLoginAuth(pool.aPrimary, newAccountUUID, time.Now())
+		if _, errReg := manager.Register(WithSkipPersist(context.Background()), reRegistered); errReg != nil {
+			t.Fatalf("Register(%s): %v", pool.aPrimary, errReg)
+		}
+
+		manager.mu.RLock()
+		afterTombstone := manager.removedAuthGroups[pool.aPrimary]
+		manager.mu.RUnlock()
+		if afterTombstone != "" {
+			t.Fatalf("removedAuthGroups[%q] = %q after Register, want empty", pool.aPrimary, afterTombstone)
+		}
+
+		lookup := manager.withAccountGroupLookup(context.Background()).Value(accountGroupLookupKey{}).(func(string) string)
+		wantGroup := accountGroupKey(reRegistered)
+		if gotGroup := lookup(pool.aPrimary); gotGroup != wantGroup {
+			t.Fatalf("lookup(%q) = %q, want %q", pool.aPrimary, gotGroup, wantGroup)
+		}
+	})
+
+	t.Run("standalone selector without manager", func(t *testing.T) {
+		affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &RoundRobinSelector{},
+			TTL:      time.Hour,
+			RebindOn: SessionAffinityRebindOnAny,
+		})
+		defer affinity.Stop()
+
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		accountA := uuid.NewString()
+		aPrimary := claudeLoginAuth("standalone-a-primary", accountA, base)
+		aStandby := claudeLoginAuth("standalone-a-standby", accountA, base.Add(time.Hour))
+		bPrimary := claudeLoginAuth("standalone-b-primary", uuid.NewString(), base)
+		bPrimary.Attributes = map[string]string{"priority": "10"}
+		newOpts := func() cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{Metadata: map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: "standalone-remove-owner-session",
+			}}
+		}
+
+		first, errFirst := affinity.Pick(context.Background(), "claude", accountGroupTestModel, newOpts(), []*Auth{aPrimary, aStandby})
+		if errFirst != nil || first == nil || first.ID != aPrimary.ID {
+			t.Fatalf("initial Pick = (%v, %v), want %q", first, errFirst, aPrimary.ID)
+		}
+
+		affinity.InvalidateAuth(aPrimary.ID)
+
+		next, errNext := affinity.Pick(context.Background(), "claude", accountGroupTestModel, newOpts(), []*Auth{aStandby, bPrimary})
+		if errNext != nil || next == nil || next.ID != aStandby.ID {
+			t.Fatalf("Pick after InvalidateAuth = (%v, %v), want sibling %q", next, errNext, aStandby.ID)
+		}
+	})
+}

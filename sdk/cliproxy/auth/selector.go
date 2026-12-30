@@ -1383,6 +1383,8 @@ type SessionAffinitySelector struct {
 	startedAtMu         sync.RWMutex
 	startedAt           time.Time
 	startedAtOverridden bool
+	authGroupsMu        sync.RWMutex
+	authGroups          map[string]string
 }
 
 const (
@@ -1918,7 +1920,12 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	var reservation *weightedReservation
 	// Local bindings complete inside Pick; failed selections release speculative credit.
-	defer func() { reservation.finish(selected != nil && errPick == nil) }()
+	defer func() {
+		reservation.finish(selected != nil && errPick == nil)
+		if selected != nil && errPick == nil {
+			s.rememberAccountGroup(selected)
+		}
+	}()
 	entry := selectorLogEntry(ctx)
 	if isCountTokensOperationMetadata(opts.Metadata) {
 		now := time.Now()

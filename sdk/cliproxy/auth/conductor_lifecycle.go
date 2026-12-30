@@ -348,6 +348,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, auth.ID)
+	}
 	if m.deferredRefreshLog != nil {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
@@ -1109,6 +1112,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, auth.ID)
+	}
 	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {
 		delete(m.deferredRefreshLog, auth.ID)
 	}
@@ -1324,6 +1330,14 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	}
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
+	if group := accountGroupKey(existing); group != "" {
+		if m.removedAuthGroups == nil {
+			m.removedAuthGroups = make(map[string]string)
+		}
+		m.removedAuthGroups[id] = group
+	} else if m.removedAuthGroups != nil {
+		delete(m.removedAuthGroups, id)
+	}
 	delete(m.auths, id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
@@ -1514,6 +1528,9 @@ func (m *Manager) Load(ctx context.Context) error {
 			auth.CredentialVersion = 1
 		}
 		m.auths[auth.ID] = auth.Clone()
+		if m.removedAuthGroups != nil {
+			delete(m.removedAuthGroups, auth.ID)
+		}
 	}
 	_ = m.reconcileAccountGroupCooldownsLocked(now)
 
@@ -1524,6 +1541,14 @@ func (m *Manager) Load(ctx context.Context) error {
 	var removedTombstones []removalTombstone
 	for prevID, prevAuth := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
+			if group := accountGroupKey(prevAuth); group != "" {
+				if m.removedAuthGroups == nil {
+					m.removedAuthGroups = make(map[string]string)
+				}
+				m.removedAuthGroups[prevID] = group
+			} else if m.removedAuthGroups != nil {
+				delete(m.removedAuthGroups, prevID)
+			}
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,

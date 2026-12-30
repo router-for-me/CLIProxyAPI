@@ -278,8 +278,10 @@ type Manager struct {
 	antigravitySuppressionOwner atomic.Uint64
 	auths                       map[string]*Auth
 	authEpochs                  map[string]uint64
-	authChangeWatchers          map[string]map[chan struct{}]struct{}
-	scheduler                   *authScheduler
+	// removedAuthGroups retains the last known account-group key of removed auths so session failover after removal can still prefer a surviving sibling of the same account.
+	removedAuthGroups  map[string]string
+	authChangeWatchers map[string]map[chan struct{}]struct{}
+	scheduler          *authScheduler
 	// startedAt anchors the process-level restart restore boundary across selector rebuilds.
 	startedAt time.Time
 	// selectorGeneration increments whenever SetSelector replaces m.selector so stale

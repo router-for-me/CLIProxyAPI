@@ -1198,14 +1198,53 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 // is absent from the candidates a selector receives.
 type accountGroupLookupKey struct{}
 
-// withAccountGroupLookup lets a selector resolve the account group of any registered auth.
-// The lookup takes the manager read lock, so the selector must be called without it held.
+// withAccountGroupLookup lets a selector resolve the account group of any registered or recently removed auth. The lookup takes the manager read lock, so the selector must be called without it held.
 func (m *Manager) withAccountGroupLookup(ctx context.Context) context.Context {
 	return context.WithValue(ctx, accountGroupLookupKey{}, func(authID string) string {
 		m.mu.RLock()
 		defer m.mu.RUnlock()
-		return accountGroupKey(m.auths[authID])
+		if auth := m.auths[authID]; auth != nil {
+			return accountGroupKey(auth)
+		}
+		return m.removedAuthGroups[authID]
 	})
+}
+
+func (s *SessionAffinitySelector) rememberAccountGroup(auth *Auth) {
+	if s == nil || auth == nil || auth.ID == "" {
+		return
+	}
+	group := accountGroupKey(auth)
+	s.authGroupsMu.RLock()
+	existing, ok := s.authGroups[auth.ID]
+	s.authGroupsMu.RUnlock()
+	if group == "" {
+		if !ok {
+			return
+		}
+		s.authGroupsMu.Lock()
+		delete(s.authGroups, auth.ID)
+		s.authGroupsMu.Unlock()
+		return
+	}
+	if ok && existing == group {
+		return
+	}
+	s.authGroupsMu.Lock()
+	if s.authGroups == nil {
+		s.authGroups = make(map[string]string)
+	}
+	s.authGroups[auth.ID] = group
+	s.authGroupsMu.Unlock()
+}
+
+func (s *SessionAffinitySelector) accountGroupForAuth(authID string) string {
+	if s == nil || authID == "" {
+		return ""
+	}
+	s.authGroupsMu.RLock()
+	defer s.authGroupsMu.RUnlock()
+	return s.authGroups[authID]
 }
 
 func authSliceContainsID(auths []*Auth, id string) bool {
@@ -1220,20 +1259,26 @@ func authSliceContainsID(auths []*Auth, id string) bool {
 	return false
 }
 
-// firstAvailableAccountSibling returns the first login, in login order, of boundAuthID's account group that is in available, or nil when boundAuthID has no group, is itself still available, or has no available sibling. The group is read from candidates, or from the manager's lookup in ctx when the bound login is not among them; available holds the eligible logins across priority tiers.
-func firstAvailableAccountSibling(ctx context.Context, candidates, available []*Auth, boundAuthID string) *Auth {
+// firstAvailableAccountSibling returns the first login, in login order, of boundAuthID's account group that is in available, or nil when boundAuthID has no group, is itself still available, or has no available sibling. The group is read from candidates, or from the manager's lookup in ctx when the bound login is not among them (falling back to the selector's recorded group history for standalone callers without a manager); available holds the eligible logins across priority tiers.
+func (s *SessionAffinitySelector) firstAvailableAccountSibling(ctx context.Context, candidates, available []*Auth, boundAuthID string) *Auth {
 	if boundAuthID == "" || authSliceContainsID(available, boundAuthID) {
 		return nil
 	}
 	group := ""
+	foundInCandidates := false
 	for _, candidate := range candidates {
 		if candidate != nil && candidate.ID == boundAuthID {
 			group = accountGroupKey(candidate)
+			foundInCandidates = true
 			break
 		}
 	}
-	if lookup, ok := ctx.Value(accountGroupLookupKey{}).(func(string) string); ok && group == "" {
-		group = lookup(boundAuthID)
+	if !foundInCandidates {
+		if lookup, ok := ctx.Value(accountGroupLookupKey{}).(func(string) string); ok {
+			group = lookup(boundAuthID)
+		} else {
+			group = s.accountGroupForAuth(boundAuthID)
+		}
 	}
 	if group == "" {
 		return nil
@@ -1250,20 +1295,15 @@ func firstAvailableAccountSibling(ctx context.Context, candidates, available []*
 	return sibling
 }
 
-// pickFailover chooses where a session goes when its bound login, boundAuthID, is unavailable:
-// another login of the same account when one is available, because it serves the same account
-// the session was using, otherwise the fallback selector over fallbackAuths.
+// pickFailover chooses where a session goes when its bound login, boundAuthID, is unavailable: another login of the same account when one is available, because it serves the same account the session was using, otherwise the fallback selector over fallbackAuths.
 func (s *SessionAffinitySelector) pickFailover(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, candidates, available, fallbackAuths []*Auth, boundAuthID string, reservation **weightedReservation) (*Auth, error) {
-	if sibling := firstAvailableAccountSibling(ctx, candidates, available, boundAuthID); sibling != nil {
+	if sibling := s.firstAvailableAccountSibling(ctx, candidates, available, boundAuthID); sibling != nil {
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, available, sibling, reservation)
 	}
 	return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 }
 
-// pickFailoverBinding chooses where a session goes when its bound login, boundAuthID, cannot serve
-// it: another login of the same account wins when one is available, otherwise it delegates to
-// pickBindingCandidate (preserving the binding through a transient outage or consulting session
-// binding advisors).
+// pickFailoverBinding chooses where a session goes when its bound login, boundAuthID, cannot serve it: another login of the same account wins when one is available, otherwise it delegates to pickBindingCandidate (preserving the binding through a transient outage or consulting session binding advisors).
 func (s *SessionAffinitySelector) pickFailoverBinding(
 	ctx context.Context,
 	provider string,
@@ -1276,7 +1316,7 @@ func (s *SessionAffinitySelector) pickFailoverBinding(
 	reservation **weightedReservation,
 	preserveBinding bool,
 ) (*Auth, SessionBindingAdvice, error) {
-	if sibling := firstAvailableAccountSibling(ctx, candidates, available, boundAuthID); sibling != nil {
+	if sibling := s.firstAvailableAccountSibling(ctx, candidates, available, boundAuthID); sibling != nil {
 		picked, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, available, sibling, reservation)
 		return picked, SessionBindingAdvice{}, errPick
 	}
