@@ -3016,6 +3016,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			auth.nonAuthCredentialRetryAfter = time.Time{}
 			auth.nonAuthCredentialLastError = nil
 			auth.nonAuthCredentialRebindUntil = time.Time{}
+			if auth.forceCooldownUntil.After(now) && !auth.quotaForceCooldownUntil.Equal(auth.forceCooldownUntil) {
+				auth.nonQuotaCooldownUntil = auth.forceCooldownUntil
+			} else {
+				auth.nonQuotaCooldownUntil = time.Time{}
+			}
 			if hadActiveAuthRetry && recoverySeq > auth.availabilityRecoveredSeq {
 				auth.availabilityRecoveredSeq = recoverySeq
 			}
@@ -4367,6 +4372,9 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		if auth.credentialRetryAfter.After(now) && auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
 			auth.NextRetryAfter = auth.credentialRetryAfter
 		}
+		if auth.nonQuotaCooldownUntil.After(now) && auth.NextRetryAfter.Before(auth.nonQuotaCooldownUntil) {
+			auth.NextRetryAfter = auth.nonQuotaCooldownUntil
+		}
 		return
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && !auth.Quota.NextRecoverAt.IsZero() && !auth.Quota.NextRecoverAt.After(now) {
@@ -4397,6 +4405,13 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 			auth.Unavailable = true
 			if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
 				auth.NextRetryAfter = auth.credentialRetryAfter
+			}
+			return
+		}
+		if auth.nonQuotaCooldownUntil.After(now) {
+			auth.Unavailable = true
+			if auth.NextRetryAfter.Before(auth.nonQuotaCooldownUntil) {
+				auth.NextRetryAfter = auth.nonQuotaCooldownUntil
 			}
 			return
 		}

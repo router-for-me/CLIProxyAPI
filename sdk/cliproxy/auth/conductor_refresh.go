@@ -1421,12 +1421,18 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 		if auth.Unavailable && auth.Status == StatusActive {
 			auth.Status = StatusError
 		}
-	} else if auth.credentialRetryAfter.After(now) {
+	}
+	retryUntil := laterTime(auth.credentialRetryAfter, auth.nonQuotaCooldownUntil)
+	if retryUntil.After(now) {
 		auth.Unavailable = true
-		if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
-			auth.NextRetryAfter = auth.credentialRetryAfter
+		if auth.NextRetryAfter.Before(retryUntil) {
+			auth.NextRetryAfter = retryUntil
 		}
 		auth.Status = StatusError
+		if auth.LastError == nil && auth.nonAuthCredentialLastError != nil && (auth.nonAuthCredentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(now)) {
+			auth.LastError = cloneError(auth.nonAuthCredentialLastError)
+			auth.StatusMessage = auth.nonAuthCredentialLastError.Message
+		}
 	}
 }
 

@@ -3098,3 +3098,148 @@ func TestClaudeAccountGroupingSiblingNonQuotaRecoveryDoesNotBlockQuotaCopy(t *te
 		}
 	})
 }
+
+func TestClaudeAccountGroupingCredentialQuotaReleasePreservesAuthOnlyRetry(t *testing.T) {
+	t.Run("manager/auth-only 403 survives sibling credential_quota release", func(t *testing.T) {
+		model := "claude-account-group-auth-only-403-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+		if got := mustAccountGroupAuth(t, manager, pool.aStandby); len(got.ModelStates) != 0 {
+			t.Fatalf("expected no model states on auth-only 403 standby, got %+v", got.ModelStates)
+		}
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		now := time.Now()
+		if standby.Quota.Exceeded {
+			t.Fatalf("standby retained credential_quota after verify: %+v", standby.Quota)
+		}
+		if !standby.Unavailable || standby.Status != StatusError {
+			t.Fatalf("standby did not preserve auth-only retry status: unavailable=%v status=%v", standby.Unavailable, standby.Status)
+		}
+		if !standby.NextRetryAfter.After(now.Add(20*time.Minute)) || !standby.NextRetryAfter.Before(now.Add(45*time.Minute)) {
+			t.Fatalf("standby NextRetryAfter = %v, want between +20m and +45m from %v", standby.NextRetryAfter, now)
+		}
+		if standby.LastError == nil || standby.LastError.StatusCode() != http.StatusForbidden {
+			t.Fatalf("standby LastError = %+v, want 403", standby.LastError)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	})
+
+	t.Run("manager/auth-only 401 survives sibling release then clears on refresh", func(t *testing.T) {
+		model := "claude-account-group-auth-only-401-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		now := time.Now()
+		if standby.Quota.Exceeded || !standby.Unavailable || !standby.NextRetryAfter.Before(now.Add(45*time.Minute)) {
+			t.Fatalf("expected auth-only 401 preserved without 2h quota: quota=%+v unavailable=%v next=%v", standby.Quota, standby.Unavailable, standby.NextRetryAfter)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+		refreshed := standby.Clone()
+		refreshed.Metadata["access_token"] = "refreshed-token-" + uuid.NewString()
+		refreshed.Metadata["expired"] = now.Add(time.Hour).UTC().Format(time.RFC3339)
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), refreshed); errUpdate != nil {
+			t.Fatalf("Update(refreshed standby): %v", errUpdate)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+	})
+
+	t.Run("standalone/auth-only 403 survives sibling credential_quota release", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t0 := base
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(20 * time.Second)
+		retryAfter := 2 * time.Hour
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		model := "claude-account-group-auth-only-403-standalone"
+
+		a := claudeLoginAuth("auth-only-a", accountUUID, base)
+		b := claudeLoginAuth("auth-only-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+
+		ApplyCredentialFeedback(b, Result{
+			AuthID:     b.ID,
+			Provider:   "claude",
+			Success:    false,
+			StartedAt:  t0,
+			ObservedAt: t0,
+			Error:      &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		}, t0, CredentialResultPolicy{})
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retryAfter,
+			StartedAt:       t0.Add(time.Second),
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, t1, CredentialResultPolicy{})
+
+		_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             model,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+			StartedAt:         t1.Add(time.Second),
+			ObservedAt:        t2,
+		}, t2, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != b {
+			t.Fatalf("released = %v, want [b]", released)
+		}
+		if b.Quota.Exceeded || !b.Unavailable {
+			t.Fatalf("expected b quota released with non-quota block preserved: quota=%+v unavailable=%v", b.Quota, b.Unavailable)
+		}
+		if !b.NextRetryAfter.After(t0.Add(20*time.Minute)) || !b.NextRetryAfter.Before(t0.Add(45*time.Minute)) {
+			t.Fatalf("b NextRetryAfter = %v, want between t0+20m and t0+45m", b.NextRetryAfter)
+		}
+		if b.LastError == nil || b.LastError.StatusCode() != http.StatusForbidden {
+			t.Fatalf("b LastError = %+v, want 403", b.LastError)
+		}
+	})
+}

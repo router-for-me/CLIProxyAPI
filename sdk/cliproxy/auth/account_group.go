@@ -933,6 +933,13 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 		BackoffLevel:    cooldown.BackoffLevel,
 		cooldownSignals: cooldown.cooldownSignals,
 	})
+	if sibling.nonQuotaCooldownUntil.After(now) && sibling.LastError != nil && !isQuotaCooldownResultError(sibling.LastError) {
+		if isRefreshClearableCredentialError(sibling.LastError) {
+			sibling.authCredentialRebindUntil = laterTime(sibling.authCredentialRebindUntil, sibling.nonQuotaCooldownUntil)
+		} else if sibling.nonAuthCredentialLastError == nil {
+			sibling.nonAuthCredentialLastError = cloneError(sibling.LastError)
+		}
+	}
 	sibling.LastError = cloneError(lastErr)
 	sibling.StatusMessage = statusMessage
 	sibling.Status = StatusError
