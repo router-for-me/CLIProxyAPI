@@ -431,7 +431,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		return nil, err
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func() {
 		defer close(out)
 		defer reporter.EnsurePublished(ctx)
@@ -487,8 +487,12 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				commitReplay()
 			}
 			for i := range lines {
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             lines[i],
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+				case out <- chunk:
 					if len(lines[i]) > 0 {
 						zeroOutputGuard.MarkEmitted()
 					}
@@ -709,8 +713,12 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		})
 		commitReplay()
 		for i := range lines {
+			chunk := cliproxyexecutor.StreamChunk{
+				Payload:             lines[i],
+				PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+			}
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+			case out <- chunk:
 				if helps.IsGeminiTerminalStreamChunk(lines[i]) {
 					terminalDelivered = true
 				}

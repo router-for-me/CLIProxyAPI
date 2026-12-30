@@ -3,11 +3,51 @@ package helps
 import (
 	"bytes"
 	"fmt"
+	neturl "net/url"
 	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
+
+// IsOpenAIAPIBaseURL reports whether baseURL targets OpenAI's official API
+// host (api.openai.com) or one of its regional data-residency hosts
+// (<region>.api.openai.com).
+func IsOpenAIAPIBaseURL(baseURL string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return false
+	}
+	parsed, errParse := neturl.Parse(trimmed)
+	if errParse != nil {
+		return false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "ws", "wss":
+	default:
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "api.openai.com" {
+		return true
+	}
+	region, ok := strings.CutSuffix(host, ".api.openai.com")
+	return ok && isOpenAIAPIRegionLabel(region)
+}
+
+func isOpenAIAPIRegionLabel(label string) bool {
+	if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		ch := label[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 type codexInputAudioRewrite struct {
 	itemIdx int
@@ -17,7 +57,8 @@ type codexInputAudioRewrite struct {
 
 // NormalizeCodexInputAudio rewrites inline input_audio content parts on raw
 // Codex Responses JSON into the sibling audio_url data URL shape accepted by
-// the ChatGPT Codex backend. It returns body untouched when no rewrite applies.
+// the ChatGPT Codex backend and OpenAI's Responses API. It returns body
+// untouched when no rewrite applies.
 func NormalizeCodexInputAudio(body []byte) []byte {
 	if len(body) == 0 || !bytes.Contains(body, []byte(`"input_audio"`)) {
 		return body

@@ -163,6 +163,37 @@ func (s *responsesWebsocketActiveTurnDisconnectState) hasAlternativeTarget(h *Op
 	return h.responsesWebsocketHasAlternativeReplayTarget(s.ctx, s.modelName, s.requestJSON, failedAuthID)
 }
 
+func (s *responsesWebsocketActiveTurnDisconnectState) reconcilePoolCooldownError(h *OpenAIResponsesAPIHandler, failedAuthID string, err error) error {
+	if s == nil || h == nil || h.AuthManager == nil || err == nil {
+		return err
+	}
+	if target := s.poolTarget.Load(); target != nil {
+		return h.AuthManager.ReconcilePoolCooldownTerminalError(
+			target.Ctx,
+			target.Providers,
+			target.Model,
+			target.Options,
+			failedAuthID,
+			err,
+		)
+	}
+	if h.BaseAPIHandler == nil {
+		return err
+	}
+	target, ok := h.ResolveExecutionPoolTarget(s.ctx, h.HandlerType(), s.modelName, s.requestJSON)
+	if !ok {
+		return err
+	}
+	return h.AuthManager.ReconcilePoolCooldownTerminalError(
+		target.Ctx,
+		target.Providers,
+		target.Model,
+		target.Options,
+		failedAuthID,
+		err,
+	)
+}
+
 type responsesWebsocketWriter struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
@@ -736,12 +767,29 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 										failedAuthID,
 										disconnectErr,
 									)
+									disconnectErr = h.AuthManager.ReconcilePoolCooldownTerminalError(
+										target.Ctx,
+										target.Providers,
+										target.Model,
+										target.Options,
+										failedAuthID,
+										disconnectErr,
+									)
 								} else {
+									fallbackOpts := cliproxyexecutor.Options{Headers: state.headers, OriginalRequest: state.requestJSON}
 									disconnectErr = h.AuthManager.AnnotateMidStreamOverloadRetryAfter(
 										state.ctx,
 										[]string{providerName},
 										state.modelName,
-										cliproxyexecutor.Options{Headers: state.headers},
+										fallbackOpts,
+										failedAuthID,
+										disconnectErr,
+									)
+									disconnectErr = h.AuthManager.ReconcilePoolCooldownTerminalError(
+										state.ctx,
+										[]string{providerName},
+										state.modelName,
+										fallbackOpts,
 										failedAuthID,
 										disconnectErr,
 									)
@@ -1372,11 +1420,22 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
+				reconcileTerminalCooldown := func() {
+					if errMsg == nil || errMsg.Error == nil || executionAuthID == "" {
+						return
+					}
+					failedAuthID := lastAttemptedAuthID
+					if failedAuthID == "" {
+						failedAuthID = executionAuthID
+					}
+					errMsg.Error = turnDisconnectState.reconcilePoolCooldownError(h, failedAuthID, errMsg.Error)
+				}
 				if codexDuplexStream.Load() &&
 					!cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx) &&
 					downstreamCommitted.Load() &&
 					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
 					if !turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
+						reconcileTerminalCooldown()
 						return false
 					}
 					replayClosing.Store(true)
@@ -1384,16 +1443,19 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return true
 				}
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
+					reconcileTerminalCooldown()
 					return false
 				}
 				isOverload := isResponsesWebsocketOverloadError(errMsg)
 				if !shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) &&
 					!isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) &&
 					!isOverload {
+					reconcileTerminalCooldown()
 					return false
 				}
 				if !requestRequiresCurrentUpstreamWebsocket {
 					if retriedPinnedFailover || downstreamCommitted.Load() {
+						reconcileTerminalCooldown()
 						return false
 					}
 					if h != nil && h.AuthManager != nil && errMsg != nil && errMsg.Error != nil {
@@ -1406,6 +1468,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if !turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
+						reconcileTerminalCooldown()
 						return false
 					}
 					failoverInPlace = true
@@ -1415,6 +1478,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) ||
 					isOverload) &&
 					!turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
+					reconcileTerminalCooldown()
 					return false
 				}
 				replayClosing.Store(true)

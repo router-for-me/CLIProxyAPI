@@ -45,6 +45,30 @@ func SanitizeGeminiInteractionsUnsupportedInputIDs(body []byte, allowVertexBareT
 // SanitizeGeminiInteractionsUnsupportedInputIDsDoc aligns input step IDs with the
 // official Gemini Interactions API schema in place on doc.
 func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVertexBareTink bool) bool {
+	return sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, allowVertexBareTink, false)
+}
+
+// SanitizeVertexGeminiInteractionsUnsupportedInputIDs aligns input step IDs for
+// official Google Vertex AI Interactions endpoints, keeping Vertex bare-Tink
+// thought steps and dropping AI Studio protobuf-wrapped thought steps.
+func SanitizeVertexGeminiInteractionsUnsupportedInputIDs(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	doc := ojson.NewDoc(body)
+	if !SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc(doc) {
+		return body
+	}
+	return doc.Bytes()
+}
+
+// SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc aligns input step IDs
+// for official Google Vertex AI Interactions endpoints in place on doc.
+func SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc) bool {
+	return sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true, true)
+}
+
+func sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVertexBareTink, rejectProtobufField2 bool) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
@@ -57,7 +81,7 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 	changed := false
 	for idx, item := range items {
 		stepPath := fmt.Sprintf("input.%d", idx)
-		itemChanged, dropItem := sanitizeGeminiInteractionsItemDoc(doc, stepPath, item, allowVertexBareTink)
+		itemChanged, dropItem := sanitizeGeminiInteractionsItemDoc(doc, stepPath, item, allowVertexBareTink, rejectProtobufField2)
 		if itemChanged {
 			changed = true
 		}
@@ -74,7 +98,7 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 			droppedParts := make(map[int]bool)
 			for j, part := range content.Array() {
 				partPath := fmt.Sprintf("%s.%d", contentPath, j)
-				partChanged, dropPart := sanitizeGeminiInteractionsItemDoc(doc, partPath, part, allowVertexBareTink)
+				partChanged, dropPart := sanitizeGeminiInteractionsItemDoc(doc, partPath, part, allowVertexBareTink, rejectProtobufField2)
 				if partChanged {
 					changed = true
 				}
@@ -113,7 +137,7 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 	return true
 }
 
-func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojson.Result, allowVertexBareTink bool) (changed bool, drop bool) {
+func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojson.Result, allowVertexBareTink, rejectProtobufField2 bool) (changed bool, drop bool) {
 	itemType := item.Get("type").String()
 	if itemType == "thought" {
 		sig := strings.TrimSpace(item.Get("signature").String())
@@ -129,6 +153,9 @@ func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojs
 			signature.SignatureBlockKindGeminiModelPart,
 		)
 		if !allowVertexBareTink && ok && signature.IsGeminiVertexBareTinkSignature(normalizedSig) {
+			ok = false
+		}
+		if rejectProtobufField2 && ok && signature.IsGeminiProtobufField2Signature(normalizedSig) {
 			ok = false
 		}
 		if !ok || normalizedSig == "" || signature.IsGeminiThoughtSignatureBypass(signature.SignaturePayloadWithoutProviderPrefix(normalizedSig)) {

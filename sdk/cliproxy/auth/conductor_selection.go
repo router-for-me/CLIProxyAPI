@@ -363,6 +363,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 		regEpoch             uint64
 		now                  time.Time
 		cooldownStateChanged bool
+		adoptedRefresh       bool
 	)
 
 	releaseMutation := m.lockAuthMutation(authID)
@@ -431,17 +432,22 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 
 			if globalReg.ClientRegistrationEpoch(authID) == regEpoch {
 				auth.ModelStates = candidateAuth.ModelStates
+				var adoptedCooldown bool
 				if candidateChanged {
 					reconcileAggregatedAuthState(auth, now)
 					auth.Generation++
 					auth.UpdatedAt = now
-					if errPersist := m.persistLocked(context.Background(), auth); errPersist != nil {
+					var errPersist error
+					adoptedRefresh, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), auth)
+					if errPersist != nil {
 						logEntryWithRequestID(ctx).WithField("auth_id", auth.ID).Warnf("failed to persist auth changes during model state reconciliation: %v", errPersist)
 					}
 				}
 				if trackCooldownState {
 					cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-					cooldownStateChanged = candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+					cooldownStateChanged = adoptedCooldown || candidateChanged || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+				} else if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				snapshot = auth.Clone()
 				break
@@ -450,6 +456,9 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adoptedRefresh {
+		m.queueRefreshReschedule(authID)
+	}
 
 	if snapshot == nil {
 		return
@@ -841,10 +850,17 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 		}
 		if item.changed {
 			releaseMutation := m.lockAuthMutation(item.authID)
+			var adopted bool
 			m.mu.Lock()
 			if current, ok := m.auths[item.authID]; ok && current != nil {
-				if errPersist := m.persistLocked(context.Background(), current); errPersist != nil {
+				var adoptedCooldown bool
+				var errPersist error
+				adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(context.Background()), current)
+				if errPersist != nil {
 					logEntryWithRequestID(ctx).WithField("auth_id", current.ID).Warnf("failed to persist auth changes during alias state reconciliation: %v", errPersist)
+				}
+				if adoptedCooldown {
+					cooldownStateChanged = true
 				}
 				postNow := time.Now()
 				if m.migrateAuthAliasModelStatesLocked(current, nil, postNow, false) {
@@ -860,6 +876,10 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 			}
 			m.mu.Unlock()
 			releaseMutation()
+			if adopted {
+				m.RefreshSchedulerEntry(item.authID)
+				m.queueRefreshReschedule(item.authID)
+			}
 		}
 	}
 	if cooldownStateChanged {
@@ -3847,6 +3867,121 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 	default:
 		return lastErr
 	}
+}
+
+// ReconcilePoolCooldownTerminalError reconciles a terminal 429 error against
+// the full eligible credential pool for the model, ignoring any connection-level
+// pinned auth binding unless the session is strictly bound under
+// session-affinity-rebind-on: never. When failedAuthID is non-empty, that
+// credential is treated as just exhausted (handling disconnect callbacks that
+// can race ahead of recordExecutionResult) and its own retry hint is compared
+// against sibling recovery deadlines.
+func (m *Manager) ReconcilePoolCooldownTerminalError(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error) error {
+	return m.reconcilePoolCooldownTerminalErrorAt(ctx, providers, model, opts, failedAuthID, err, time.Now())
+}
+
+func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, failedAuthID string, err error, now time.Time) error {
+	if m == nil || err == nil || m.HomeEnabled() {
+		return err
+	}
+	if statusCodeFromError(err) != http.StatusTooManyRequests {
+		return err
+	}
+	if IsContinuityTerminatedError(err) {
+		return err
+	}
+	trimmedFailed := strings.TrimSpace(failedAuthID)
+	if rerr := resultErrorFromError(err); rerr != nil {
+		var failedAuth *Auth
+		if trimmedFailed != "" {
+			failedAuth, _ = m.GetByID(trimmedFailed)
+		}
+		res := Result{Error: rerr}
+		if failedAuth != nil {
+			res.Provider = failedAuth.Provider
+		} else if len(providers) > 0 {
+			res.Provider = providers[0]
+		}
+		m.ApplyRequestScopedErrorResult(ctx, failedAuth, err, &res)
+		if shouldSkipCredentialCooldown(res.Error) {
+			return err
+		}
+	}
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(model) {
+		var authErr *Error
+		if errors.As(err, &authErr) && authErr != nil && authErr.Code == "session_auth_unavailable" {
+			return err
+		}
+		if _, present := affinity.peekRequestBinding(providers, model, opts); present {
+			return err
+		}
+	}
+	var existingPool *poolCooldownTerminalError
+	hasExistingPool := errors.As(err, &existingPool) && existingPool != nil
+	var existingMC *modelCooldownError
+	hasExistingMC := !hasExistingPool && errors.As(err, &existingMC) && existingMC != nil
+	if !hasExistingPool && !hasExistingMC {
+		var marker interface{ IsModelCooldown() bool }
+		if errors.As(err, &marker) && marker != nil && marker.IsModelCooldown() {
+			return err
+		}
+	}
+	var excluded map[string]struct{}
+	if trimmedFailed != "" {
+		excluded = map[string]struct{}{trimmedFailed: {}}
+	}
+	snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, excluded, true)
+	if snap.totalCandidates == 0 {
+		return err
+	}
+	deadline := snap.earliest
+	hasQuota := snap.hasQuotaCooldown
+	if trimmedFailed != "" {
+		if snap.hasOtherUnblocked {
+			return err
+		}
+		if hint := errorRetryAfterHintDuration(err, now); hint > 0 {
+			failedDeadline := now.Add(hint)
+			hasQuota = true
+			if deadline.IsZero() || failedDeadline.Before(deadline) {
+				deadline = failedDeadline
+			}
+		} else if hasExistingPool && !existingPool.deadline.IsZero() {
+			hasQuota = true
+			if deadline.IsZero() || existingPool.deadline.Before(deadline) {
+				deadline = existingPool.deadline
+			}
+		}
+	} else if snap.hasUnblocked {
+		return err
+	}
+	if !hasQuota || deadline.IsZero() {
+		return err
+	}
+	if hasExistingPool {
+		if !existingPool.deadline.IsZero() && !deadline.Before(existingPool.deadline) {
+			return err
+		}
+		cause := err
+		if err == existingPool {
+			cause = existingPool.cause
+		}
+		return &poolCooldownTerminalError{cause: cause, deadline: deadline}
+	}
+	if hasExistingMC {
+		if remaining := deadline.Sub(now); remaining >= 0 && remaining < existingMC.resetIn && err == existingMC {
+			return newModelCooldownErrorForCandidates(
+				existingMC.model,
+				existingMC.provider,
+				remaining,
+				existingMC.cause,
+				existingMC.claudeCooldown,
+				existingMC.claudeSignals,
+			)
+		}
+		return err
+	}
+	return &poolCooldownTerminalError{cause: err, deadline: deadline}
 }
 
 // AnnotateMidStreamOverloadRetryAfter reconciles a mid-stream 502/503 Retry-After

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
 
 // NormalizeAntigravityRequestDoc applies the native Antigravity wire format.
@@ -54,8 +55,8 @@ func normalizeAntigravitySystemInstructionDoc(doc *ojson.Doc, prefix string) {
 	}
 
 	part := ojson.NewDocString(`{"text":""}`)
-	_ = part.Set("text", strings.Join(texts, "\n\n"))
-	_ = doc.SetRawBytes(instructionPath+".parts", []byte("["+part.String()+"]"))
+	_ = translatorcommon.SetStringWithoutHTMLEscapeDoc(part, "text", strings.Join(texts, "\n\n"))
+	translatorcommon.SetRawArrayItemsDoc(doc, instructionPath+".parts", [][]byte{part.Bytes()})
 }
 
 var antigravityFunctionResponseFields = [...]struct {

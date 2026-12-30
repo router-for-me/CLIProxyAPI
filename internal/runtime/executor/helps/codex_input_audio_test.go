@@ -138,3 +138,57 @@ func TestNormalizeCodexInputAudioDoc_PreservesMixedOrderAcrossTurns(t *testing.T
 		t.Fatalf("input.2.content.1.text = %q", got)
 	}
 }
+
+func TestIsOpenAIAPIBaseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		want    bool
+	}{
+		{name: "standard openai api v1", baseURL: "https://api.openai.com/v1", want: true},
+		{name: "standard openai api root", baseURL: "https://api.openai.com", want: true},
+		{name: "trimmed whitespace", baseURL: "  https://api.openai.com/v1/  ", want: true},
+		{name: "uppercase host with port and trailing root dot", baseURL: "https://API.OPENAI.COM.:443/v1", want: true},
+		{name: "http scheme", baseURL: "http://api.openai.com/v1", want: true},
+		{name: "wss scheme", baseURL: "wss://api.openai.com/v1", want: true},
+		{name: "ws scheme", baseURL: "ws://api.openai.com/v1", want: true},
+		{name: "regional us", baseURL: "https://us.api.openai.com/v1", want: true},
+		{name: "regional eu", baseURL: "https://eu.api.openai.com/v1", want: true},
+		{name: "regional au", baseURL: "https://au.api.openai.com/v1", want: true},
+		{name: "regional in", baseURL: "https://in.api.openai.com/v1", want: true},
+		{name: "regional jp", baseURL: "https://jp.api.openai.com/v1", want: true},
+		{name: "regional ca", baseURL: "https://ca.api.openai.com/v1", want: true},
+		{name: "regional sg", baseURL: "https://sg.api.openai.com/v1", want: true},
+		{name: "regional kr", baseURL: "https://kr.api.openai.com/v1", want: true},
+		{name: "regional gb", baseURL: "https://gb.api.openai.com/v1", want: true},
+		{name: "regional ae", baseURL: "https://ae.api.openai.com/v1", want: true},
+		{name: "regional uppercase trailing dot wss", baseURL: "WSS://EU.API.OPENAI.COM.:443/v1", want: true},
+		{name: "regional hyphenated label", baseURL: "https://us-east.api.openai.com/v1", want: true},
+		{name: "empty", baseURL: "", want: false},
+		{name: "whitespace only", baseURL: "   ", want: false},
+		{name: "malformed url", baseURL: "://bad-url", want: false},
+		{name: "schemeless host", baseURL: "api.openai.com/v1", want: false},
+		{name: "unsupported scheme ftp", baseURL: "ftp://api.openai.com/v1", want: false},
+		{name: "unsupported scheme mailto", baseURL: "mailto:user@api.openai.com", want: false},
+		{name: "chatgpt codex backend", baseURL: "https://chatgpt.com/backend-api/codex", want: false},
+		{name: "custom proxy host", baseURL: "https://proxy.example.com/v1", want: false},
+		{name: "loopback host", baseURL: "http://127.0.0.1:8318/v1", want: false},
+		{name: "lookalike domain suffix", baseURL: "https://api.openai.com.evil.example/v1", want: false},
+		{name: "compat tld", baseURL: "https://api.openai.compat/v1", want: false},
+		{name: "lookalike hyphenated prefix", baseURL: "https://evil-api.openai.com/v1", want: false},
+		{name: "empty leading dot label", baseURL: "https://.api.openai.com/v1", want: false},
+		{name: "double dot label", baseURL: "https://us..api.openai.com/v1", want: false},
+		{name: "double trailing dot", baseURL: "https://api.openai.com../v1", want: false},
+		{name: "multi-level subdomain", baseURL: "https://a.b.api.openai.com/v1", want: false},
+		{name: "leading hyphen label", baseURL: "https://-us.api.openai.com/v1", want: false},
+		{name: "trailing hyphen label", baseURL: "https://us-.api.openai.com/v1", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsOpenAIAPIBaseURL(tc.baseURL); got != tc.want {
+				t.Fatalf("IsOpenAIAPIBaseURL(%q) = %v, want %v", tc.baseURL, got, tc.want)
+			}
+		})
+	}
+}

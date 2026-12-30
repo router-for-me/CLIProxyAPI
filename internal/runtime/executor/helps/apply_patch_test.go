@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,4 +124,95 @@ func TestApplyPatchCanceledEOFStillRecordsFailure(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("canceled EOF usage was not dispatched")
 	}
+}
+
+func TestIsTranslatedClaudeStreamErrorChunk(t *testing.T) {
+	errChunk := []byte("event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\nevent: error\n" + `data: {"type":"error","error":{"type":"api_error","message":"Gemini response finished with MALFORMED_FUNCTION_CALL"}}` + "\n\n")
+	if !IsTranslatedClaudeStreamErrorChunk(sdktranslator.FormatClaude, errChunk) {
+		t.Fatal("expected translated Claude SSE error chunk to be detected")
+	}
+	if IsTranslatedClaudeStreamErrorChunk(sdktranslator.FormatOpenAI, errChunk) {
+		t.Fatal("did not expect non-Claude response format to match translated Claude error chunk")
+	}
+	normalChunk := []byte("event: content_block_delta\n" + `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}` + "\n\n")
+	if IsTranslatedClaudeStreamErrorChunk(sdktranslator.FormatClaude, normalChunk) {
+		t.Fatal("normal Claude SSE chunk must not be flagged as error chunk")
+	}
+}
+
+type stopStreamSyncContext struct {
+	context.Context
+	enteredDone chan struct{}
+	releaseDone chan struct{}
+	once        sync.Once
+}
+
+func (c *stopStreamSyncContext) Done() <-chan struct{} {
+	c.once.Do(func() {
+		close(c.enteredDone)
+		<-c.releaseDone
+	})
+	return c.Context.Done()
+}
+
+func TestStopTranslatedClaudeStreamDeliversErrorWhenSpaceFreesAtCancel(t *testing.T) {
+	wantErr := errors.New("paired terminal error")
+	t.Run("delivers_when_slot_frees_at_cancel", func(t *testing.T) {
+		for i := 0; i < 64; i++ {
+			baseCtx, cancel := context.WithCancel(context.Background())
+			syncCtx := &stopStreamSyncContext{
+				Context:     baseCtx,
+				enteredDone: make(chan struct{}),
+				releaseDone: make(chan struct{}),
+			}
+			out := make(chan cliproxyexecutor.StreamChunk, 1)
+			// Pre-fill the single buffer slot so the initial non-blocking select misses
+			// and StopTranslatedClaudeStream calls ctx.Done() before the blocking select.
+			out <- cliproxyexecutor.StreamChunk{Payload: []byte("event: error"), PairedTerminalError: true}
+
+			retained := wantErr
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = StopTranslatedClaudeStream(syncCtx, &retained, nil, nil, out)
+			}()
+
+			<-syncCtx.enteredDone
+			// Free the buffer slot and cancel the context before releasing Done() so
+			// both cases of the blocking select are guaranteed ready simultaneously.
+			<-out
+			cancel()
+			close(syncCtx.releaseDone)
+			<-done
+
+			select {
+			case chunk := <-out:
+				if !errors.Is(chunk.Err, wantErr) {
+					t.Fatalf("iteration %d: delivered chunk.Err = %v, want %v", i, chunk.Err, wantErr)
+				}
+			default:
+				t.Fatalf("iteration %d: paired terminal StreamChunk.Err was dropped on concurrent cancel", i)
+			}
+		}
+	})
+
+	t.Run("does_not_block_when_channel_stays_full_and_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		out := make(chan cliproxyexecutor.StreamChunk, 1)
+		out <- cliproxyexecutor.StreamChunk{Payload: []byte("occupied")}
+
+		retained := wantErr
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = StopTranslatedClaudeStream(ctx, &retained, nil, nil, out)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("StopTranslatedClaudeStream blocked on full channel with canceled context")
+		}
+	})
 }
