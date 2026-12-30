@@ -572,10 +572,8 @@ func (b *refreshCloseIdleBody) Close() error {
 	return errClose
 }
 
-// doRefreshRequest forbids 307/308 redirects from silently replaying a POST body
-// and classifies errors that occurred strictly before any request bytes left the
-// process.
-func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) {
+// DoRefreshRequest forbids 307/308 redirects from silently replaying a POST body and classifies errors that occurred strictly before any request bytes left the process.
+func DoRefreshRequest(baseClient *http.Client, req *http.Request) (*http.Response, error) {
 	var sawPreConn, sawConnReady, sawBodyRead atomic.Bool
 	var haveStartWritten atomic.Bool
 	var startWritten atomic.Int64
@@ -611,8 +609,8 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	}
 	var client http.Client
-	if o != nil && o.httpClient != nil {
-		client = *o.httpClient
+	if baseClient != nil {
+		client = *baseClient
 	}
 	var isolated *http.Transport
 	if cloned, okIsolated := cloneIsolatedRefreshTransport(client.Transport, &activeConn); okIsolated {
@@ -646,4 +644,13 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 		}
 	}
 	return resp, nil
+}
+
+// doRefreshRequest delegates to DoRefreshRequest using the CodexAuth client.
+func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) {
+	var baseClient *http.Client
+	if o != nil {
+		baseClient = o.httpClient
+	}
+	return DoRefreshRequest(baseClient, req)
 }

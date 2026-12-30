@@ -434,3 +434,76 @@ func TestClaudeRefreshRealTransportDialAndHandshakeFailuresArePreSend(t *testing
 		})
 	}
 }
+
+func TestClaudeRefreshStandardClientPreSendErrorReleasesClaim(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+	journal := codex.NewMemoryRefreshJournal()
+	standardClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			},
+		},
+	}
+	endpoint := &fakeClaudeTokenEndpoint{respond: claudeRotation("access-1", "refresh-1")}
+	auth := newJournalClaudeAuth(endpoint, journal)
+	ctx := WithOAuthHTTPClient(context.Background(), standardClient)
+	_, errRefresh := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 1)
+	if !codex.IsRefreshPreSendError(errRefresh) || codex.IsRefreshOutcomeUnknown(errRefresh) {
+		t.Fatalf("standard client dial error = %v, want pre-send without unknown outcome", errRefresh)
+	}
+	if receipt := readClaudeReceipt(t, journal, "refresh-0", "access-0"); receipt.Exists() {
+		t.Fatalf("standard client pre-send failure kept the claim: receipt=%s", receipt.Raw)
+	}
+
+	recovered, errRecovered := auth.RefreshTokensForCredential(context.Background(), "refresh-0", "access-0", 1)
+	if errRecovered != nil || recovered == nil || recovered.AccessToken != "access-1" {
+		t.Fatalf("retry after standard client pre-send failure = (%+v, %v), want access-1", recovered, errRecovered)
+	}
+}
+
+func TestClaudeRefreshExpiredReceiptRespectsNextGrantCooldown(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+	ctx := context.Background()
+	journal := codex.NewMemoryRefreshJournal()
+	firstKey := claudeGrantKey("refresh-0", "access-0")
+	claimed, errClaim := journal.RefreshClaim(ctx, firstKey)
+	if errClaim != nil || !claimed {
+		t.Fatalf("RefreshClaim: claimed=%v err=%v", claimed, errClaim)
+	}
+	expiredAt := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	receipt := []byte(`{"value":{"access_token":"access-1","refresh_token":"refresh-1","expired":"` + expiredAt + `"}}`)
+	if errComplete := journal.RefreshComplete(ctx, firstKey, receipt); errComplete != nil {
+		t.Fatalf("RefreshComplete: %v", errComplete)
+	}
+
+	endpoint := &fakeClaudeTokenEndpoint{respond: func(_ int, req *http.Request) (*http.Response, error) {
+		resp := claudeTestResponse(req, http.StatusTooManyRequests, `{"error":"rate_limit_error"}`)
+		resp.Header.Set("Retry-After", "60")
+		return resp, nil
+	}}
+	auth := newJournalClaudeAuth(endpoint, journal)
+	if _, errFirst := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 1); errFirst == nil {
+		t.Fatal("expected 429 error on refresh-1")
+	}
+	if grants := endpoint.sentGrants(); len(grants) != 1 || grants[0] != "refresh-1" {
+		t.Fatalf("first sent grants = %v, want [refresh-1]", grants)
+	}
+	if nextReceipt := readClaudeReceipt(t, journal, "refresh-1", "access-1"); nextReceipt.Exists() {
+		t.Fatalf("429 on refresh-1 kept the claim: receipt=%s", nextReceipt.Raw)
+	}
+
+	_, errSecond := auth.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 1)
+	var httpErr *refreshHTTPError
+	if !errors.As(errSecond, &httpErr) || httpErr.status != http.StatusTooManyRequests {
+		t.Fatalf("second error = %v, want 429 refreshHTTPError", errSecond)
+	}
+	if grants := endpoint.sentGrants(); len(grants) != 1 {
+		t.Fatalf("second call ignored refresh-1 cooldown: sent grants = %v", grants)
+	}
+	if nextReceipt := readClaudeReceipt(t, journal, "refresh-1", "access-1"); nextReceipt.Exists() {
+		t.Fatalf("blocked refresh-1 claimed the grant: receipt=%s", nextReceipt.Raw)
+	}
+}

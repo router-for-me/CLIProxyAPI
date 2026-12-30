@@ -109,6 +109,12 @@ func claudeTokenUnexpired(expire string, now time.Time) bool {
 // refreshThroughJournal claims the grant identified by the refresh and access tokens, runs the exchange only when this caller owns the claim, and otherwise adopts the saved receipt. A receipt whose access token has already expired still names an unused refresh grant, so the caller claims that grant next.
 func (o *ClaudeAuth) refreshThroughJournal(ctx context.Context, journal codex.RefreshJournal, refreshToken, accessToken string) (*ClaudeTokenData, error) {
 	for round := 0; round < claudeRefreshAdoptRounds; round++ {
+		if blockedUntil := claudeRefreshBlockedUntil(refreshToken); blockedUntil.After(time.Now()) {
+			return nil, &refreshHTTPError{
+				status:  http.StatusTooManyRequests,
+				message: fmt.Sprintf("refresh temporarily blocked until %s", blockedUntil.Format(time.RFC3339)),
+			}
+		}
 		grantRefreshToken := refreshToken
 		tokenData, errRefresh := codex.JournalRefresh(ctx, journal, codex.RefreshGrant[*ClaudeTokenData]{
 			Key:     claudeGrantKey(refreshToken, accessToken),
@@ -140,6 +146,15 @@ func (o *ClaudeAuth) refreshThroughJournal(ctx context.Context, journal codex.Re
 
 // exchangeRefreshToken sends one refresh grant to the token endpoint. Errors are classified for the journal: a pre-send error releases the claim, an unknown outcome keeps it, and any other error is recorded as a rejection.
 func (o *ClaudeAuth) exchangeRefreshToken(ctx context.Context, refreshToken string) (*ClaudeTokenData, error) {
+	if blockedUntil := claudeRefreshBlockedUntil(refreshToken); blockedUntil.After(time.Now()) {
+		return nil, &codex.RefreshPreSendError{
+			Stage: "response-429",
+			Cause: &refreshHTTPError{
+				status:  http.StatusTooManyRequests,
+				message: fmt.Sprintf("refresh temporarily blocked until %s", blockedUntil.Format(time.RFC3339)),
+			},
+		}
+	}
 	reqBody := map[string]interface{}{
 		"client_id":     ClientID,
 		"grant_type":    "refresh_token",
@@ -158,16 +173,13 @@ func (o *ClaudeAuth) exchangeRefreshToken(ctx context.Context, refreshToken stri
 	// net/http may silently resend a request with a GetBody after a broken connection; a single-use grant must reach the endpoint at most once.
 	req.GetBody = nil
 
-	client := *o.httpClient
-	// A later redirect hop could fail after the grant was consumed, so the first response is final and a redirect is treated as an unknown outcome.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, errDo := client.Do(req)
+	resp, errDo := codex.DoRefreshRequest(o.httpClient, req)
 	if errDo != nil {
 		var dialErr *claudeDialError
-		if errors.As(errDo, &dialErr) {
-			return nil, &codex.RefreshPreSendError{Stage: "connect", Cause: errDo}
+		if errors.As(errDo, &dialErr) && !codex.IsRefreshPreSendError(errDo) {
+			return nil, &codex.RefreshPreSendError{Stage: "connect", Cause: dialErr}
 		}
-		return nil, &codex.RefreshOutcomeUnknownError{Stage: "transport", Cause: errDo}
+		return nil, errDo
 	}
 	defer func() {
 		_ = resp.Body.Close()

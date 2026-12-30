@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -197,4 +198,38 @@ func TestRefreshClaudeTrimsRefreshTokenWhitespace(t *testing.T) {
 			t.Fatal("RefreshClaude() invoked exchange for whitespace-only refresh tokens")
 		}
 	})
+}
+
+func TestRefreshCredentialStandardClientPreSendErrorDoesNotRejectGrant(t *testing.T) {
+	journal := codexauth.NewMemoryRefreshJournal()
+	prevStore := GetTokenStore()
+	RegisterTokenStore(memoryJournalStore{RefreshJournal: journal})
+	t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+	standardClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			},
+		},
+	}
+	auth := &cliproxyauth.Auth{
+		ID:       "claude-sdk-presend",
+		Provider: "claude",
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  "access-presend-0",
+			"refresh_token": "refresh-presend-0",
+			"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		},
+	}
+	ctx := codexauth.WithRefreshJournal(context.Background(), journal)
+	_, err := RefreshCredential(ctx, nil, auth, standardClient)
+	if !codexauth.IsRefreshPreSendError(err) || codexauth.IsRefreshOutcomeUnknown(err) {
+		t.Fatalf("RefreshCredential(standard client dial error) = %v, want pre-send without unknown outcome", err)
+	}
+	cliproxyauth.ApplyCredentialRefreshFailure(auth, err, time.Now(), cliproxyauth.RefreshFailureOptions{})
+	if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+		t.Fatalf("pre-send dial failure must not reject grant or require sign-in: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+	}
 }
