@@ -437,20 +437,28 @@ func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
 			})
 			defer affinity.Stop()
 			manager, pool := newAccountGroupManager(t, affinity)
-			session := cliproxyexecutor.Options{Metadata: map[string]any{
-				cliproxyexecutor.DerivedSessionIDMetadataKey: "account-group-session",
-			}}
-			pick := func() string {
+			newSessionOpts := func() cliproxyexecutor.Options {
+				return cliproxyexecutor.Options{Metadata: map[string]any{
+					cliproxyexecutor.DerivedSessionIDMetadataKey: "account-group-session",
+				}}
+			}
+			pickWithOpts := func() (string, cliproxyexecutor.Options) {
 				t.Helper()
-				auth, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, session, nil)
+				opts := newSessionOpts()
+				auth, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, opts, nil)
 				if errPick != nil {
 					t.Fatalf("pick: %v", errPick)
 				}
-				return auth.ID
+				return auth.ID, opts
+			}
+			pick := func() string {
+				id, _ := pickWithOpts()
+				return id
 			}
 
-			if got := pick(); got != pool.aPrimary {
-				t.Fatalf("cold binding = %q, want account A's primary %q", got, pool.aPrimary)
+			firstID, firstOpts := pickWithOpts()
+			if firstID != pool.aPrimary {
+				t.Fatalf("cold binding = %q, want account A's primary %q", firstID, pool.aPrimary)
 			}
 			// Other sessions rotating through the pool do not move a bound session.
 			for range 3 {
@@ -462,18 +470,27 @@ func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
 				}
 			}
 
-			// The bound login becomes unavailable for a reason that does not cool its
-			// siblings: the session fails over to the same account's standby, not to
-			// whichever account the round-robin cursor reaches next.
-			markAccountGroupFailure(manager, pool.aPrimary, http.StatusInternalServerError, false, accountGroupTestModel)
+			// Pass the real request options to MarkResult so rebind-on: any runs CompareAndDelete on the active cache binding before the retry.
+			manager.MarkResult(context.Background(), Result{
+				AuthID:   pool.aPrimary,
+				Provider: "claude",
+				Model:    accountGroupTestModel,
+				Options:  firstOpts,
+				Success:  false,
+				Error:    &Error{HTTPStatus: http.StatusInternalServerError, Message: "synthetic failure"},
+			})
+			if rebindOn == SessionAffinityRebindOnAny {
+				if bound, ok := affinity.peekBoundAuthForRequest([]string{"claude"}, accountGroupTestModel, newSessionOpts()); ok {
+					t.Fatalf("expected rebind-on: any failure to delete cached binding, still bound to %q", bound)
+				}
+			}
 			assertAccountGroupBlocked(t, manager, pool.aStandby, accountGroupTestModel, false)
-			if got := pick(); got != pool.aStandby {
-				t.Fatalf("failover from unavailable %q = %q, want the same account's standby %q", pool.aPrimary, got, pool.aStandby)
+			failoverID, failoverOpts := pickWithOpts()
+			if failoverID != pool.aStandby {
+				t.Fatalf("failover from unavailable %q = %q, want the same account's standby %q", pool.aPrimary, failoverID, pool.aStandby)
 			}
 
-			// Once the primary recovers, the session follows the existing rebind rule: a
-			// rebinding failover stays on the login it moved to, while a transient failover
-			// under rebind-on quota kept the binding on the primary.
+			// Once the primary recovers, the session follows the existing rebind rule: a rebinding failover stays on the login it moved to, while a transient failover under rebind-on quota kept the binding on the primary.
 			expireSessionAffinityPriorityModelCooldown(t, manager, pool.aPrimary, accountGroupTestModel)
 			wantAfterRecovery := pool.aStandby
 			if rebindOn == SessionAffinityRebindOnQuota {
@@ -483,8 +500,40 @@ func TestClaudeAccountGroupingSessionFailover(t *testing.T) {
 				t.Fatalf("binding after %q recovered = %q, want %q", pool.aPrimary, got, wantAfterRecovery)
 			}
 
+			// Disabling the current owner invalidates its binding; retry still stays on the account.
+			ownerID := wantAfterRecovery
+			siblingID := pool.aPrimary
+			if ownerID == pool.aPrimary {
+				siblingID = pool.aStandby
+			}
+			disabled := mustAccountGroupAuth(t, manager, ownerID)
+			disabled.Disabled = true
+			disabled.Status = StatusDisabled
+			if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+				t.Fatalf("Update(%s): %v", ownerID, errUpdate)
+			}
+			if got := pick(); got != siblingID {
+				t.Fatalf("failover after disabling %q = %q, want sibling %q", ownerID, got, siblingID)
+			}
+
+			// Re-enable the disabled login so a quota 429 on the sibling cools the whole account.
+			disabled.Disabled = false
+			disabled.Status = StatusActive
+			if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), disabled); errUpdate != nil {
+				t.Fatalf("Update(%s re-enable): %v", ownerID, errUpdate)
+			}
 			// A quota 429 cools the whole account, so the session leaves it.
-			markAccountGroupQuota(manager, pool.aStandby, true, accountGroupTestModel, time.Hour)
+			retryAfter := time.Hour
+			manager.MarkResult(context.Background(), Result{
+				AuthID:          siblingID,
+				Provider:        "claude",
+				Model:           accountGroupTestModel,
+				Options:         failoverOpts,
+				Success:         false,
+				CredentialScope: true,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"},
+			})
 			if got := pick(); got != pool.bPrimary && got != pool.single {
 				t.Fatalf("failover from a quota-exhausted account = %q, want another account", got)
 			}
@@ -563,4 +612,269 @@ func TestClaudeAccountGroupingVerifyReleasesSiblingQuota(t *testing.T) {
 	for _, path := range accountGroupPickPaths[:2] {
 		assertPickedExactly(t, pickedSet(t, manager, path, model, 8), pool.aPrimary, pool.bPrimary, pool.single)
 	}
+}
+
+func TestClaudeAccountGroupingWeightedBoundAndPinnedAccounting(t *testing.T) {
+	newTwoAccountPool := func(t *testing.T, selector Selector) (*Manager, string, string, string, string) {
+		t.Helper()
+		prefix := uuid.NewString()
+		aPrimary := prefix + "-a-2"
+		aStandby := prefix + "-a-1"
+		bPrimary := prefix + "-b-2"
+		bStandby := prefix + "-b-1"
+		accountA := uuid.NewString()
+		accountB := uuid.NewString()
+		first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		auths := []*Auth{
+			claudeLoginAuth(aPrimary, accountA, first),
+			claudeLoginAuth(aStandby, accountA, first.Add(time.Hour)),
+			claudeLoginAuth(bPrimary, accountB, first),
+			claudeLoginAuth(bStandby, accountB, first.Add(time.Hour)),
+		}
+		manager := NewManager(nil, nil, nil)
+		manager.SetSelector(selector)
+		manager.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+		modelInfo := []*registry.ModelInfo{{ID: accountGroupTestModel}}
+		for _, auth := range auths {
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", modelInfo)
+			id := auth.ID
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errRegister)
+			}
+		}
+		return manager, aPrimary, aStandby, bPrimary, bStandby
+	}
+
+	t.Run("warm bound requests share grouped credits with cold picks", func(t *testing.T) {
+		affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+			Fallback: &WeightedRoundRobinSelector{},
+			TTL:      time.Hour,
+		})
+		defer affinity.Stop()
+		manager, aPrimary, _, bPrimary, _ := newTwoAccountPool(t, affinity)
+
+		// Establish a session bound to account B using the legacy selector path.
+		sessionID := "weighted-session-b"
+		newBoundOpts := func(id string) cliproxyexecutor.Options {
+			return cliproxyexecutor.Options{Metadata: map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: id,
+			}}
+		}
+		first, _, errFirst := manager.pickNextLegacy(context.Background(), "claude", accountGroupTestModel, newBoundOpts(sessionID), nil)
+		if errFirst != nil {
+			t.Fatalf("initial pick: %v", errFirst)
+		}
+		// Pick a second cold request if the first went to A so we have a session bound to B.
+		if first.ID != bPrimary {
+			sessionID = "weighted-session-b-2"
+			second, _, errSecond := manager.pickNextLegacy(context.Background(), "claude", accountGroupTestModel, newBoundOpts(sessionID), nil)
+			if errSecond != nil || second.ID != bPrimary {
+				t.Fatalf("expected second cold pick to bind %q, got %v err=%v", bPrimary, second, errSecond)
+			}
+		}
+		for range 4 {
+			auth, _, errPick := manager.pickNextLegacy(context.Background(), "claude", accountGroupTestModel, newBoundOpts(sessionID), nil)
+			if errPick != nil || auth.ID != bPrimary {
+				t.Fatalf("warm bound pick = (%v, %v), want %q", auth, errPick, bPrimary)
+			}
+		}
+		// After four bound requests to B, cold picks must favour A repeatedly instead of alternating A/B.
+		var coldA int
+		for range 3 {
+			auth, _, errPick := manager.pickNextLegacy(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, nil)
+			if errPick != nil {
+				t.Fatalf("cold pick: %v", errPick)
+			}
+			if auth.ID == aPrimary {
+				coldA++
+			}
+		}
+		if coldA < 2 {
+			t.Fatalf("cold picks for account A after 4 bound picks to B = %d/3, want at least 2", coldA)
+		}
+	})
+
+	t.Run("bound standby returns standby and charges group leader", func(t *testing.T) {
+		weighted := &WeightedRoundRobinSelector{}
+		manager, _, aStandby, bPrimary, _ := newTwoAccountPool(t, weighted)
+		auths := manager.List()
+		var standby *Auth
+		for _, auth := range auths {
+			if auth.ID == aStandby {
+				standby = auth
+				break
+			}
+		}
+		if standby == nil {
+			t.Fatal("standby auth missing")
+		}
+		for range 3 {
+			picked, reservation, errPick := weighted.reserveForRequest(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, auths, standby)
+			if errPick != nil || picked == nil || picked.ID != aStandby {
+				t.Fatalf("reserveForRequest(standby) = (%v, %v), want %q", picked, errPick, aStandby)
+			}
+			reservation.finish(true)
+		}
+		var coldB int
+		for range 2 {
+			picked, errPick := weighted.Pick(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, auths)
+			if errPick != nil {
+				t.Fatalf("cold Pick: %v", errPick)
+			}
+			if picked.ID == bPrimary {
+				coldB++
+			}
+		}
+		if coldB != 2 {
+			t.Fatalf("cold picks for account B after 3 bound standby picks on A = %d/2, want 2", coldB)
+		}
+	})
+
+	t.Run("scheduler pinned standby shares grouped pool with unpinned picks", func(t *testing.T) {
+		manager, _, aStandby, bPrimary, _ := newTwoAccountPool(t, &WeightedRoundRobinSelector{})
+		for range 3 {
+			pinnedOpts := cliproxyexecutor.Options{Metadata: map[string]any{
+				cliproxyexecutor.PinnedAuthMetadataKey: aStandby,
+			}}
+			picked, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, pinnedOpts, nil)
+			if errPick != nil || picked.ID != aStandby {
+				t.Fatalf("pinned pick = (%v, %v), want %q", picked, errPick, aStandby)
+			}
+		}
+		var coldB int
+		for range 2 {
+			picked, _, errPick := manager.pickNext(context.Background(), "claude", accountGroupTestModel, cliproxyexecutor.Options{}, nil)
+			if errPick != nil {
+				t.Fatalf("unpinned pick: %v", errPick)
+			}
+			if picked.ID == bPrimary {
+				coldB++
+			}
+		}
+		if coldB != 2 {
+			t.Fatalf("unpinned picks for account B after 3 pinned standby picks on A = %d/2, want 2", coldB)
+		}
+	})
+}
+
+func TestClaudeAccountGroupingVerifyReleaseAdvancesSiblingQuotaResetSeq(t *testing.T) {
+	model := "claude-account-group-reset-seq-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+	// Confirm standby starts with no materialized ModelStates.
+	if standby := mustAccountGroupAuth(t, manager, pool.aStandby); len(standby.ModelStates) != 0 {
+		t.Fatalf("standby unexpectedly started with ModelStates: %+v", standby.ModelStates)
+	}
+	preVerifySeq := manager.NextExecutionSeq()
+
+	markAccountGroupQuota(manager, pool.aPrimary, true, model, time.Hour)
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+	if standby := mustAccountGroupAuth(t, manager, pool.aStandby); len(standby.ModelStates) != 0 {
+		t.Fatalf("credential quota unexpectedly materialized standby ModelStates: %+v", standby.ModelStates)
+	}
+
+	verifySeq := manager.NextExecutionSeq()
+	manager.MarkResult(context.Background(), Result{
+		AuthID:            pool.aPrimary,
+		Provider:          "claude",
+		Model:             model,
+		ExecutionSeq:      verifySeq,
+		Success:           true,
+		OperatorVerify:    true,
+		CompletedResponse: true,
+	})
+	assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+
+	// Late pre-verify credential-scoped 429 on standby must be rejected as stale.
+	retryAfter := time.Hour
+	manager.MarkResult(context.Background(), Result{
+		AuthID:          pool.aStandby,
+		Provider:        "claude",
+		Model:           model,
+		ExecutionSeq:    preVerifySeq,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retryAfter,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late pre-verify 429"},
+	})
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+	assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+	if standby := mustAccountGroupAuth(t, manager, pool.aStandby); standby.Quota.Exceeded {
+		t.Fatalf("late pre-verify 429 re-cooled released standby: %+v", standby.Quota)
+	}
+}
+
+func TestClaudeAccountGroupingSiblingCooldownRefreshPreservesWatermark(t *testing.T) {
+	t.Run("credential scoped", func(t *testing.T) {
+		model := "claude-account-group-watermark-cred-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, time.Hour)
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+		staleVerifySeq := manager.NextExecutionSeq()
+		// Second 429 reuses a shorter reset window that does not extend the sibling deadline.
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 30*time.Minute)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      staleVerifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+		if standby := mustAccountGroupAuth(t, manager, pool.aStandby); !standby.Quota.Exceeded {
+			t.Fatalf("stale standby verify cleared refreshed credential quota: %+v", standby.Quota)
+		}
+
+		// A verify dispatched after the second 429 clears both siblings.
+		freshVerifySeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      freshVerifySeq,
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+	})
+
+	t.Run("model scoped", func(t *testing.T) {
+		model := "claude-account-group-watermark-model-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Hour)
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+		staleSeq := manager.NextExecutionSeq()
+		// Second model 429 does not extend the sibling's existing deadline.
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, 30*time.Minute)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: staleSeq,
+			Success:      true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+		freshSeq := manager.NextExecutionSeq()
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: freshSeq,
+			Success:      true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+	})
 }
