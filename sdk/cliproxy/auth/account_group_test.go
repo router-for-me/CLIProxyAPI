@@ -1801,8 +1801,8 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 			t.Fatalf("cooldown changed = %v, want [b]", changed)
 		}
 		stateB := existingModelState(b, model)
-		if stateB == nil || !stateB.LastObservedAt.Equal(t1) {
-			t.Fatalf("b LastObservedAt = %+v, want %v", stateB, t1)
+		if stateB == nil || !stateB.QuotaObservedAt.Equal(t1) || !stateB.LastObservedAt.IsZero() {
+			t.Fatalf("b QuotaObservedAt/LastObservedAt = %+v, want QuotaObservedAt=%v and zero LastObservedAt", stateB, t1)
 		}
 
 		// A pre-existing in-flight success on B started before the 429 must be rejected as stale.
@@ -1881,8 +1881,8 @@ func TestAccountGroupStandaloneTransitionsPreserveTimestampFences(t *testing.T) 
 		if len(changed) != 1 || changed[0] != b {
 			t.Fatalf("credential cooldown changed = %v, want [b]", changed)
 		}
-		if !b.CredentialObservedAt.Equal(t1) {
-			t.Fatalf("b.CredentialObservedAt = %v, want %v", b.CredentialObservedAt, t1)
+		if !b.QuotaObservedAt.Equal(t1) || !b.CredentialObservedAt.IsZero() {
+			t.Fatalf("b.QuotaObservedAt=%v b.CredentialObservedAt=%v, want %v and zero", b.QuotaObservedAt, b.CredentialObservedAt, t1)
 		}
 
 		// Pre-429 OperatorVerify is rejected as stale.
@@ -3428,6 +3428,123 @@ func TestAccountGroupQuotaObservedAtPersistsAcrossCooldownRecords(t *testing.T) 
 				}
 			} else if stB := existingModelState(restoredB, model); stB == nil || !stB.Quota.Exceeded {
 				t.Fatalf("restoredB lost newer model quota after restore round-trip: %+v", stB)
+			}
+		})
+	}
+}
+
+func TestAccountGroupCopiedQuotaPreservesOutOfOrderPerLogin401(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	retryAfter := 2 * time.Hour
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "model scoped", credentialScope: false},
+		{name: "credential scoped", credentialScope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			model := "claude-account-group-ooo-401"
+			a := claudeLoginAuth("ooo-401-a", accountUUID, base)
+			b := claudeLoginAuth("ooo-401-b", accountUUID, base.Add(time.Minute))
+			a.Metadata["organization_uuid"] = orgUUID
+			b.Metadata["organization_uuid"] = orgUUID
+
+			_, cooled := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t1,
+				ObservedAt:      t2,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+			}, t2, CredentialResultPolicy{})
+			if len(cooled) != 1 || cooled[0] != b {
+				t.Fatalf("cooled = %v, want [b]", cooled)
+			}
+			if tc.credentialScope {
+				if !b.QuotaObservedAt.Equal(t2) || !b.CredentialObservedAt.IsZero() {
+					t.Fatalf("b.QuotaObservedAt=%v b.CredentialObservedAt=%v, want %v and zero", b.QuotaObservedAt, b.CredentialObservedAt, t2)
+				}
+			} else {
+				stB := existingModelState(b, model)
+				if stB == nil || !stB.QuotaObservedAt.Equal(t2) || !stB.LastObservedAt.IsZero() {
+					t.Fatalf("b model QuotaObservedAt/LastObservedAt = %+v, want QuotaObservedAt=%v and zero LastObservedAt", stB, t2)
+				}
+			}
+
+			// Pre-429 in-flight success on b must remain rejected as stale.
+			staleSuccess := Result{
+				AuthID:            b.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t0,
+				ObservedAt:        t3,
+			}
+			if !(CredentialResultPolicy{}).FeedbackStale(b, staleSuccess, nil) {
+				t.Fatalf("expected pre-429 success on b to be stale")
+			}
+			if _, staleReleased := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, staleSuccess, t3, CredentialResultPolicy{}); len(staleReleased) != 0 {
+				t.Fatalf("stale success released peers: %v", staleReleased)
+			}
+
+			// Out-of-order pending 401 on b from t1 < t2 must not be discarded.
+			pending401 := Result{
+				AuthID:          b.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+			}
+			if (CredentialResultPolicy{}).FeedbackStale(b, pending401, nil) {
+				t.Fatalf("out-of-order 401 on b was discarded by copied quota timestamp")
+			}
+			ApplyCredentialResultToAccountGroup(b, []*Auth{a}, pending401, t1, CredentialResultPolicy{})
+
+			// Shared quota release at t3 clears the 2h quota while preserving b's independent 30m 401.
+			_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:            a.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t2.Add(time.Second),
+				ObservedAt:        t3,
+			}, t3, CredentialResultPolicy{})
+			if len(released) != 1 || released[0] != b {
+				t.Fatalf("released = %v, want [b]", released)
+			}
+			if tc.credentialScope {
+				if b.Quota.Exceeded || !b.Unavailable {
+					t.Fatalf("expected b quota cleared with 401 preserved: quota=%+v unavailable=%v", b.Quota, b.Unavailable)
+				}
+				if !b.NextRetryAfter.After(t1.Add(20*time.Minute)) || !b.NextRetryAfter.Before(t2.Add(45*time.Minute)) {
+					t.Fatalf("b NextRetryAfter = %v, want independent 30m 401 window", b.NextRetryAfter)
+				}
+			} else {
+				stB := existingModelState(b, model)
+				if stB == nil || stB.Quota.Exceeded || !stB.Unavailable {
+					t.Fatalf("expected b model quota cleared with 401 preserved: %+v", stB)
+				}
+				if !stB.NextRetryAfter.After(t1.Add(20*time.Minute)) || !stB.NextRetryAfter.Before(t2.Add(45*time.Minute)) {
+					t.Fatalf("b model NextRetryAfter = %v, want independent 30m 401 window", stB.NextRetryAfter)
+				}
 			}
 		})
 	}

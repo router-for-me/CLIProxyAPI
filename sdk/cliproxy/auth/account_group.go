@@ -885,9 +885,8 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 				state.cooldownRecordedSeq = seq
 			}
 		}
-		if !observedAt.IsZero() && (observedAt.After(sibling.CredentialObservedAt) || observedAt.After(sibling.QuotaObservedAt)) {
-			sibling.CredentialObservedAt = laterTime(sibling.CredentialObservedAt, observedAt)
-			sibling.QuotaObservedAt = laterTime(sibling.QuotaObservedAt, observedAt)
+		if !observedAt.IsZero() && observedAt.After(sibling.QuotaObservedAt) {
+			sibling.QuotaObservedAt = observedAt
 			return true
 		}
 		return false
@@ -922,7 +921,6 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 		sibling.quotaRecordedSeq = seq
 	}
 	if !observedAt.IsZero() {
-		sibling.CredentialObservedAt = laterTime(sibling.CredentialObservedAt, observedAt)
 		sibling.QuotaObservedAt = laterTime(sibling.QuotaObservedAt, observedAt)
 	}
 	updateAggregatedAvailability(sibling, now)
@@ -1036,12 +1034,9 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 			if seq > state.cooldownRecordedSeq {
 				state.cooldownRecordedSeq = seq
 			}
-			if !observedAt.IsZero() {
-				advanced := observedAt.After(shadow.LastObservedAt) || observedAt.After(shadow.QuotaObservedAt) || observedAt.After(state.LastObservedAt)
-				shadow.LastObservedAt = laterTime(shadow.LastObservedAt, observedAt)
-				shadow.QuotaObservedAt = laterTime(shadow.QuotaObservedAt, observedAt)
-				state.LastObservedAt = laterTime(state.LastObservedAt, observedAt)
-				return advanced
+			if !observedAt.IsZero() && observedAt.After(shadow.QuotaObservedAt) {
+				shadow.QuotaObservedAt = observedAt
+				return true
 			}
 			return false
 		}
@@ -1068,7 +1063,6 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 			shadow.quotaRecordedSeq = seq
 		}
 		if !observedAt.IsZero() {
-			shadow.LastObservedAt = laterTime(shadow.LastObservedAt, observedAt)
 			shadow.QuotaObservedAt = laterTime(shadow.QuotaObservedAt, observedAt)
 		}
 		state.credentialQuotaShadow = shadow
@@ -1097,9 +1091,6 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		if seq > state.cooldownRecordedSeq {
 			state.cooldownRecordedSeq = seq
 		}
-		if !observedAt.IsZero() {
-			state.LastObservedAt = laterTime(state.LastObservedAt, observedAt)
-		}
 		updateAggregatedAvailability(sibling, now)
 		return true
 	}
@@ -1110,9 +1101,8 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		if seq > state.quotaRecordedSeq {
 			state.quotaRecordedSeq = seq
 		}
-		if !observedAt.IsZero() && (observedAt.After(state.LastObservedAt) || observedAt.After(state.QuotaObservedAt)) {
-			state.LastObservedAt = laterTime(state.LastObservedAt, observedAt)
-			state.QuotaObservedAt = laterTime(state.QuotaObservedAt, observedAt)
+		if !observedAt.IsZero() && observedAt.After(state.QuotaObservedAt) {
+			state.QuotaObservedAt = observedAt
 			return true
 		}
 		return false
@@ -1140,7 +1130,6 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		state.quotaRecordedSeq = seq
 	}
 	if !observedAt.IsZero() {
-		state.LastObservedAt = laterTime(state.LastObservedAt, observedAt)
 		state.QuotaObservedAt = laterTime(state.QuotaObservedAt, observedAt)
 	}
 	updateAggregatedAvailability(sibling, now)
