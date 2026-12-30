@@ -2010,3 +2010,115 @@ func TestClaudeAccountGroupingManualInvalidateUnboundSessionClearsFailedOwner(t 
 		t.Fatalf("pick after unbound InvalidateSession = (%v, %v), want priority winner %q", next, errNext, pool.bPrimary)
 	}
 }
+
+func TestClaudeAccountGroupingReleasesWrappedModelQuotaAfterCredentialQuotaExpires(t *testing.T) {
+	t.Run("manager", func(t *testing.T) {
+		model := "claude-account-group-expired-wrap-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, time.Hour)
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, 2*time.Hour)
+
+		expiredAt := time.Now().Add(-time.Minute)
+		manager.mu.Lock()
+		for _, id := range []string{pool.aPrimary, pool.aStandby} {
+			auth := manager.auths[id]
+			if auth == nil {
+				manager.mu.Unlock()
+				t.Fatalf("missing auth %s", id)
+			}
+			auth.Quota.NextRecoverAt = expiredAt
+			state := existingModelState(auth, model)
+			if state == nil || state.credentialQuotaShadow == nil {
+				manager.mu.Unlock()
+				t.Fatalf("%s missing wrapped model shadow: %+v", id, state)
+			}
+			state.Quota.NextRecoverAt = expiredAt
+			state.NextRetryAfter = state.credentialQuotaShadow.Quota.NextRecoverAt
+			auth.NextRetryAfter = state.credentialQuotaShadow.Quota.NextRecoverAt
+		}
+		manager.mu.Unlock()
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+		for _, id := range []string{pool.aPrimary, pool.aStandby} {
+			got := mustAccountGroupAuth(t, manager, id)
+			if got.Unavailable {
+				t.Fatalf("%s remained unavailable after wrapped model recovery: %+v", id, got)
+			}
+			if state := existingModelState(got, model); state != nil && (state.Quota.Exceeded || state.credentialQuotaShadow != nil) {
+				t.Fatalf("%s retained model quota after wrapped model recovery: %+v", id, state)
+			}
+		}
+	})
+
+	t.Run("standalone", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t0 := base
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(2 * time.Minute)
+		credRetry := time.Minute
+		modelRetry := 10 * time.Minute
+		model := "claude-account-group-expired-wrap-standalone"
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth("expired-wrap-a", accountUUID, base)
+		b := claudeLoginAuth("expired-wrap-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &credRetry,
+			StartedAt:       t0,
+			ObservedAt:      t0,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "account limit"},
+		}, t0, CredentialResultPolicy{})
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &modelRetry,
+			StartedAt:       t0.Add(5 * time.Second),
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, CredentialResultPolicy{})
+
+		_, released := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:     a.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t0.Add(90 * time.Second),
+			ObservedAt: t2,
+		}, t2, CredentialResultPolicy{})
+		if len(released) != 1 || released[0] != b {
+			t.Fatalf("released peers = %v, want [b]", released)
+		}
+		if a.Unavailable || b.Unavailable {
+			t.Fatalf("expected both logins available: a.Unavailable=%v b.Unavailable=%v", a.Unavailable, b.Unavailable)
+		}
+		if b.Quota.Exceeded {
+			t.Fatalf("b retained expired credential wrap: %+v", b.Quota)
+		}
+		for _, auth := range []*Auth{a, b} {
+			if state := existingModelState(auth, model); state != nil && (state.Quota.Exceeded || state.credentialQuotaShadow != nil) {
+				t.Fatalf("%s retained model quota or shadow: %+v", auth.ID, state)
+			}
+		}
+	})
+}

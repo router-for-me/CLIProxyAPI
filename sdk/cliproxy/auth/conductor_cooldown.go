@@ -2970,15 +2970,17 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else if modelKey != "" {
 			existingState := existingModelState(auth, modelKey)
 			modelWasActive := modelStateHasActiveImpairment(auth, existingState, now)
-			releasedModelQuota := !result.SkipQuotaObservation && existingState != nil &&
-				existingState.Quota.Exceeded && existingState.Quota.Reason == "quota" &&
-				existingState.Quota.NextRecoverAt.After(now)
+			releasedModelQuota := !result.SkipQuotaObservation && modelStateHasActiveModelQuota(existingState, now)
 			hadActiveAuthRetry := auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now)
 			hadExpiredAuthRetry := !hadActiveAuthRetry && (!auth.credentialRetryAfter.IsZero() || !auth.nonAuthCredentialRetryAfter.IsZero())
 			state := ensureModelState(auth, modelKey)
 			modelState = state
 			if !modelWasActive {
 				promoteExpiredModelCooldownWatermarks(state, now)
+			}
+			if state.credentialQuotaShadow != nil {
+				preserveModelStateRecoveryWatermarks(state, state.credentialQuotaShadow)
+				observed = laterTime(observed, state.credentialQuotaShadow.LastObservedAt)
 			}
 			resetModelState(state, now)
 			if releasedModelQuota {
@@ -4189,6 +4191,17 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.credentialQuotaShadow = nil
 	state.credentialQuotaPropagated = false
 	state.UpdatedAt = now
+}
+
+func modelStateHasActiveModelQuota(state *ModelState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota" {
+		shadow := state.credentialQuotaShadow
+		return shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now)
+	}
+	return state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now)
 }
 
 func isModelStateActiveCooldown(state *ModelState, now time.Time) bool {
