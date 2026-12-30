@@ -307,6 +307,7 @@ func MergeCredentialModelFeedback(shared, local *Auth, now time.Time, coolingDis
 				own.NextRetryAfter = laterTime(own.NextRetryAfter, dst.Quota.NextRecoverAt)
 				own.Unavailable = true
 			}
+			own.AccountEventAt = laterTime(own.AccountEventAt, dst.AccountEventAt)
 			own.LastObservedAt = laterTime(own.LastObservedAt, outer.LastObservedAt)
 			*dst = *own
 		}

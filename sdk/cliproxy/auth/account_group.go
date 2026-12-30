@@ -362,7 +362,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 					}
 				} else {
 					state.LastObservedAt = laterTime(state.LastObservedAt, shadow.LastObservedAt)
-					resetModelState(shadow, now)
+					resetModelState(shadow, shadow.UpdatedAt)
 					if recoverySeq > shadow.quotaResetSeq {
 						shadow.quotaResetSeq = recoverySeq
 					}
@@ -405,10 +405,10 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 				state.NextRetryAfter = retryUntil
 				state.Unavailable = true
 				state.Status = StatusError
-				state.UpdatedAt = now
+				state.AccountEventAt = laterTime(state.AccountEventAt, now)
 			} else {
 				releaseModelWrap(state, now)
-				state.UpdatedAt = now
+				state.AccountEventAt = laterTime(state.AccountEventAt, now)
 				if recoverySeq > state.quotaResetSeq {
 					state.quotaResetSeq = recoverySeq
 				}
@@ -457,7 +457,9 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 			state.quotaResetSeq = recoverySeq
 		}
 	} else {
-		resetModelState(state, now)
+		prevAccountEventAt := state.AccountEventAt
+		resetModelState(state, state.UpdatedAt)
+		state.AccountEventAt = laterTime(prevAccountEventAt, now)
 		if recoverySeq > state.quotaResetSeq {
 			state.quotaResetSeq = recoverySeq
 		}
@@ -983,7 +985,7 @@ func restoreModelNonQuotaAfterQuotaRelease(state *ModelState, now time.Time) boo
 	state.NextRetryAfter = retryUntil
 	state.Unavailable = true
 	state.Status = StatusError
-	state.UpdatedAt = now
+	state.AccountEventAt = laterTime(state.AccountEventAt, now)
 	if state.NonQuota != nil && (state.LastError == nil || isQuotaCooldownResultError(state.LastError)) {
 		if state.NonQuota.Error != nil {
 			state.LastError = cloneError(state.NonQuota.Error)
@@ -1100,7 +1102,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		shadow.Unavailable = true
 		shadow.Status = StatusError
 		preserveModelNonQuotaBeforeQuotaOverlay(shadow, now)
-		shadow.UpdatedAt = now
+		shadow.AccountEventAt = laterTime(shadow.AccountEventAt, now)
 		shadow.LastError = cloneError(lastErr)
 		shadow.StatusMessage = statusMessage
 		if shadow.NextRetryAfter.Before(cooldown.NextRecoverAt) {
@@ -1126,7 +1128,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		state.credentialQuotaPropagated = true
 		state.Unavailable = true
 		state.Status = StatusError
-		state.UpdatedAt = now
+		state.AccountEventAt = laterTime(state.AccountEventAt, now)
 		if cooldown.NextRecoverAt.After(state.NextRetryAfter) {
 			state.NextRetryAfter = cooldown.NextRecoverAt
 		}
@@ -1167,7 +1169,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	state.Unavailable = true
 	state.Status = StatusError
 	preserveModelNonQuotaBeforeQuotaOverlay(state, now)
-	state.UpdatedAt = now
+	state.AccountEventAt = laterTime(state.AccountEventAt, now)
 	state.LastError = cloneError(lastErr)
 	state.StatusMessage = statusMessage
 	if state.NextRetryAfter.Before(cooldown.NextRecoverAt) {

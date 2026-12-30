@@ -4159,3 +4159,126 @@ func TestClaudeAccountGroupingRemovalPreservesAccountLocalFailover(t *testing.T)
 		}
 	})
 }
+
+func TestAccountGroupSharedQuotaPreservesSiblingModelExecutionClock(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	retryAfter5m := 5 * time.Minute
+
+	newMembers := func(accountUUID, orgUUID string) (*Auth, *Auth, *Auth) {
+		sharedA := claudeLoginAuth("exec-clock-a", accountUUID, base)
+		sharedB := claudeLoginAuth("exec-clock-b", accountUUID, base.Add(time.Minute))
+		localB := claudeLoginAuth("exec-clock-b", accountUUID, base.Add(time.Minute))
+		for _, auth := range []*Auth{sharedA, sharedB, localB} {
+			auth.Metadata["organization_uuid"] = orgUUID
+		}
+		return sharedA, sharedB, localB
+	}
+
+	t.Run("merge local 403 before shared quota release", func(t *testing.T) {
+		model := "claude-account-group-exec-clock-before"
+		sharedA, sharedB, localB := newMembers(uuid.NewString(), uuid.NewString())
+
+		ApplyCredentialFeedback(localB, Result{
+			AuthID:     localB.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			ObservedAt: t1,
+			Error:      &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		}, t1, CredentialResultPolicy{})
+
+		ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+			AuthID:     sharedA.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			RetryAfter: &retryAfter5m,
+			ObservedAt: t2,
+			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+		}, t2, CredentialResultPolicy{})
+
+		stCopied := existingModelState(sharedB, model)
+		if stCopied == nil || !stCopied.UpdatedAt.IsZero() || !stCopied.AccountEventAt.Equal(t2) {
+			t.Fatalf("copied state = %+v, want zero UpdatedAt and AccountEventAt=%v", stCopied, t2)
+		}
+
+		if changed := MergeCredentialModelFeedback(sharedB, localB, t2, false, false); !changed {
+			t.Fatalf("expected local 403 from %v to merge onto sharedB", t1)
+		}
+		stMerged := existingModelState(sharedB, model)
+		if stMerged == nil || !stMerged.UpdatedAt.Equal(t1) || stMerged.LastError == nil ||
+			stMerged.LastError.HTTPStatus != http.StatusForbidden || !stMerged.Quota.Exceeded ||
+			!stMerged.NextRetryAfter.After(t1.Add(20*time.Minute)) {
+			t.Fatalf("merged state = %+v, want 403 with active quota and UpdatedAt=%v", stMerged, t1)
+		}
+
+		ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+			AuthID:     sharedA.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t2.Add(time.Second),
+			ObservedAt: t3,
+		}, t3, CredentialResultPolicy{})
+
+		stReleased := existingModelState(sharedB, model)
+		if stReleased == nil || stReleased.Quota.Exceeded || !stReleased.Unavailable ||
+			stReleased.LastError == nil || stReleased.LastError.HTTPStatus != http.StatusForbidden ||
+			!stReleased.NextRetryAfter.After(t1.Add(20*time.Minute)) ||
+			!stReleased.UpdatedAt.Equal(t1) || !stReleased.AccountEventAt.Equal(t3) {
+			t.Fatalf("released state = %+v, want 403 preserved with UpdatedAt=%v AccountEventAt=%v", stReleased, t1, t3)
+		}
+	})
+
+	t.Run("merge local 403 after shared quota release", func(t *testing.T) {
+		model := "claude-account-group-exec-clock-after"
+		sharedA, sharedB, localB := newMembers(uuid.NewString(), uuid.NewString())
+
+		ApplyCredentialFeedback(localB, Result{
+			AuthID:     localB.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			ObservedAt: t1,
+			Error:      &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		}, t1, CredentialResultPolicy{})
+
+		ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+			AuthID:     sharedA.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    false,
+			RetryAfter: &retryAfter5m,
+			ObservedAt: t2,
+			Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+		}, t2, CredentialResultPolicy{})
+
+		ApplyCredentialResultToAccountGroup(sharedA, []*Auth{sharedB}, Result{
+			AuthID:     sharedA.ID,
+			Provider:   "claude",
+			Model:      model,
+			Success:    true,
+			StartedAt:  t2.Add(time.Second),
+			ObservedAt: t3,
+		}, t3, CredentialResultPolicy{})
+
+		stReleased := existingModelState(sharedB, model)
+		if stReleased == nil || !stReleased.UpdatedAt.IsZero() || !stReleased.AccountEventAt.Equal(t3) {
+			t.Fatalf("released state = %+v, want zero UpdatedAt and AccountEventAt=%v", stReleased, t3)
+		}
+
+		if changed := MergeCredentialModelFeedback(sharedB, localB, t3, false, false); !changed {
+			t.Fatalf("expected local 403 from %v to merge after shared release", t1)
+		}
+		stMerged := existingModelState(sharedB, model)
+		if stMerged == nil || !stMerged.Unavailable || stMerged.LastError == nil ||
+			stMerged.LastError.HTTPStatus != http.StatusForbidden ||
+			!stMerged.NextRetryAfter.After(t1.Add(20*time.Minute)) ||
+			!stMerged.UpdatedAt.Equal(t1) {
+			t.Fatalf("merged state after release = %+v, want 403 preserved with UpdatedAt=%v", stMerged, t1)
+		}
+	})
+}
