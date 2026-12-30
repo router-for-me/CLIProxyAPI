@@ -37,35 +37,45 @@ const attemptMaxIdleTime = 2 * time.Hour
 
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
-	cfg                     *config.Config
-	configFilePath          string
-	mu                      sync.Mutex
-	authStatusMu            sync.Mutex
-	reloadMu                sync.Mutex
-	reloadGeneration        uint64
-	appliedReloadGeneration uint64
-	attemptsMu              sync.Mutex
-	failedAttempts          map[string]*attemptInfo // keyed by client IP
-	authManager             *coreauth.Manager
-	tokenStore              coreauth.Store
-	localPassword           string
-	allowRemoteOverride     bool
-	envSecret               string
-	logDir                  string
-	postAuthHook            coreauth.PostAuthHook
-	postAuthPersistHook     coreauth.PostAuthHook
-	pluginHost              *pluginhost.Host
-	configReloadHook        func(context.Context, *config.Config)
-	pluginStoreRegistryURL  string
-	pluginStoreHTTPClient   pluginstore.HTTPDoer
-	pluginStoreRateLimiter  *pluginstore.GitHubRateLimiter
-	pluginReleases          pluginReleaseCache
-	authCache               managementAuthCache
-	siwcOAuthFactory        func(*config.Config, string) siwcOAuthService
-	siwcCommitMu            sync.Mutex
-	v8AuthUploadMu          sync.Mutex
-	pluginLoginSaveMu       sync.Mutex
+	cfg                            *config.Config
+	configFilePath                 string
+	mu                             sync.Mutex
+	authStatusMu                   sync.Mutex
+	reloadMu                       sync.Mutex
+	reloadGeneration               uint64
+	appliedReloadGeneration        uint64
+	attemptsMu                     sync.Mutex
+	failedAttempts                 map[string]*attemptInfo // keyed by client IP
+	authManager                    *coreauth.Manager
+	tokenStore                     coreauth.Store
+	localPassword                  string
+	allowRemoteOverride            bool
+	envSecret                      string
+	logDir                         string
+	postAuthHook                   coreauth.PostAuthHook
+	postAuthPersistHook            coreauth.PostAuthHook
+	pluginHost                     *pluginhost.Host
+	configReloadHook               func(context.Context, *config.Config)
+	pluginModelRefreshHook         PluginModelRefreshFunc
+	enabledPluginsModelRefreshHook EnabledPluginsModelRefreshFunc
+	pluginStoreRegistryURL         string
+	pluginStoreHTTPClient          pluginstore.HTTPDoer
+	pluginStoreRateLimiter         *pluginstore.GitHubRateLimiter
+	pluginReleases                 pluginReleaseCache
+	authCache                      managementAuthCache
+	siwcOAuthFactory               func(*config.Config, string) siwcOAuthService
+	siwcCommitMu                   sync.Mutex
+	v8AuthUploadMu                 sync.Mutex
+	pluginLoginSaveMu              sync.Mutex
 }
+
+// PluginModelRefreshFunc refreshes model registrations for one plugin without
+// mutating config.yaml, restarting plugin processes, or forcing OAuth refreshes.
+type PluginModelRefreshFunc func(ctx context.Context, pluginID string) (pluginhost.PluginModelRefreshResult, error)
+
+// EnabledPluginsModelRefreshFunc refreshes model registrations for all enabled,
+// non-fused plugins.
+type EnabledPluginsModelRefreshFunc func(ctx context.Context) ([]pluginhost.PluginModelRefreshResult, error)
 
 type configReloadSnapshot struct {
 	cfg        *config.Config
@@ -243,6 +253,26 @@ func (h *Handler) SetConfigReloadHook(hook func(context.Context, *config.Config)
 	}
 	h.mu.Lock()
 	h.configReloadHook = hook
+	h.mu.Unlock()
+}
+
+// SetPluginModelRefreshHook updates the callback used to refresh one plugin's models.
+func (h *Handler) SetPluginModelRefreshHook(hook PluginModelRefreshFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.pluginModelRefreshHook = hook
+	h.mu.Unlock()
+}
+
+// SetEnabledPluginsModelRefreshHook updates the callback used to refresh enabled plugins' models.
+func (h *Handler) SetEnabledPluginsModelRefreshHook(hook EnabledPluginsModelRefreshFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.enabledPluginsModelRefreshHook = hook
 	h.mu.Unlock()
 }
 

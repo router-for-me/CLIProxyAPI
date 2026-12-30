@@ -39,7 +39,7 @@ type Service struct {
 	configUpdateMu sync.Mutex
 
 	// configRuntimeMu orders side-effecting runtime application after config commits.
-	configRuntimeMu        sync.Mutex
+	configRuntimeMu        sync.RWMutex
 	executorRegistrationMu sync.Mutex
 	authUpdateMu           sync.Mutex
 	authRevisions          map[string]uint64
@@ -124,6 +124,15 @@ type Service struct {
 
 	// pluginHost owns dynamic plugin lifecycle and runtime capability adapters.
 	pluginHost *pluginhost.Host
+
+	pluginModelRefreshMu               sync.Mutex
+	pluginModelRefreshCalls            map[string]*pluginModelRefreshCall
+	pluginModelRefreshActive           map[string]chan struct{}
+	pluginPendingStaticSync            map[string]map[string]struct{}
+	pluginPendingAuthCleanup           map[string]map[string]struct{}
+	pluginModelRefreshWaiterJoinedHook func(pluginID string)
+	pluginModelRefreshQueuedHook       func(pluginID string)
+	pluginModelRefreshAfterStaticHook  func(pluginID string)
 
 	// pluginInterceptorHost optionally overrides the PluginInterceptorHost
 	// installed on request handlers. Nil means the internal pluginHost is used.

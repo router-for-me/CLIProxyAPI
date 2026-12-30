@@ -121,6 +121,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 	seenCatalogProviders := make(map[string]struct{})
 	nextProviders := make(map[string]struct{})
 	nextModelClients := make(map[string]struct{})
+	nextExecutorStaticModels := make(map[string]map[string][]*registry.ModelInfo)
 	executorRegistrations := make([]executorRegistration, 0)
 	modelClientRegistrations := make([]modelClientRegistration, 0)
 	for _, record := range records {
@@ -156,6 +157,10 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 								models:   selectedModels[record.id],
 							})
 							nextModelClients[clientID] = struct{}{}
+							if nextExecutorStaticModels[record.id] == nil {
+								nextExecutorStaticModels[record.id] = make(map[string][]*registry.ModelInfo)
+							}
+							nextExecutorStaticModels[record.id][provider] = cloneRegistryModels(selectedModels[record.id])
 						}
 					}
 				}
@@ -188,7 +193,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			executorRegistrations = append(executorRegistrations, newExecutorAdapterRegistration(h, record, authID, executor))
 		}
 	}
-	h.commitExecutorState(snap, manager, modelRegistry, providerModels, staticAppendProviderModels, executorRegistrations, nextProviders, modelClientRegistrations, nextModelClients)
+	h.commitExecutorState(snap, manager, modelRegistry, providerModels, staticAppendProviderModels, nextExecutorStaticModels, executorRegistrations, nextProviders, modelClientRegistrations, nextModelClients)
 }
 
 func (h *Host) recordOAuthExecutorProviders(record capabilityRecord) []string {
@@ -227,7 +232,7 @@ func pluginExecutorModelClientID(pluginID, provider string) string {
 	return "plugin:" + pluginID + ":" + provider + ":executor"
 }
 
-func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, modelRegistry modelRegistry, providerModels, staticAppendProviderModels map[string][]*registry.ModelInfo, registrations []executorRegistration, nextProviders map[string]struct{}, modelClientRegistrations []modelClientRegistration, nextModelClients map[string]struct{}) {
+func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, modelRegistry modelRegistry, providerModels, staticAppendProviderModels map[string][]*registry.ModelInfo, executorStaticModels map[string]map[string][]*registry.ModelInfo, registrations []executorRegistration, nextProviders map[string]struct{}, modelClientRegistrations []modelClientRegistration, nextModelClients map[string]struct{}) {
 	if h == nil || manager == nil {
 		return
 	}
@@ -245,6 +250,14 @@ func (h *Host) commitExecutorState(snap *Snapshot, manager executorManager, mode
 	h.staticAppendProviderModels = make(map[string][]*registryModelInfo, len(staticAppendProviderModels))
 	for provider, models := range staticAppendProviderModels {
 		h.staticAppendProviderModels[provider] = cloneRegistryModels(models)
+	}
+	h.executorStaticModels = make(map[string]map[string][]*registryModelInfo, len(executorStaticModels))
+	for pluginID, byProvider := range executorStaticModels {
+		copied := make(map[string][]*registryModelInfo, len(byProvider))
+		for provider, models := range byProvider {
+			copied[provider] = cloneRegistryModels(models)
+		}
+		h.executorStaticModels[pluginID] = copied
 	}
 
 	staleProviders := make([]string, 0)

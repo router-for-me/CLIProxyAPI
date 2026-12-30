@@ -219,73 +219,10 @@ func (h *Host) RegisterModels(ctx context.Context, modelRegistry modelRegistry) 
 	nextModelRegistrations := make(map[string]pluginModelRegistration)
 	nextPluginModelRegistrations := make(map[string][]pluginModelRegistration)
 	for _, record := range records {
-		modelProvider := record.plugin.Capabilities.ModelProvider
-		registrar := record.plugin.Capabilities.ModelRegistrar
-		if modelProvider == nil && registrar == nil {
-			continue
-		}
-		var resp pluginapi.ModelRegistrationResponse
-		var errRegisterModels error
-		if modelProvider != nil {
-			modelResp, errStaticModels := h.callModelProviderStaticModels(ctx, record, modelProvider)
-			errRegisterModels = errStaticModels
-			resp = pluginapi.ModelRegistrationResponse{
-				Provider:      modelResp.Provider,
-				Models:        modelResp.Models,
-				Registrations: modelResp.Registrations,
-			}
-		} else {
-			resp, errRegisterModels = h.callModelRegistrar(ctx, record, registrar)
-		}
+		regsForPlugin, providersForPlugin, errRegisterModels := h.collectPluginStaticModelRegistrations(ctx, record)
 		if errRegisterModels != nil {
 			log.Warnf("pluginhost: model registrar %s failed: %v", record.id, errRegisterModels)
 			continue
-		}
-
-		entries := normalizeModelRegistrationResponse(resp)
-		var providersForPlugin []string
-		seenProviders := make(map[string]struct{}, len(entries))
-		var regsForPlugin []pluginModelRegistration
-		regIndexByProvider := make(map[string]int, len(entries))
-		for _, entry := range entries {
-			provider := strings.ToLower(strings.TrimSpace(entry.Provider))
-			if provider == "" || len(entry.Models) == 0 {
-				continue
-			}
-
-			models := make([]*registry.ModelInfo, 0, len(entry.Models))
-			for _, item := range entry.Models {
-				model := modelmetadata.FromPluginModel(item)
-				if model == nil || strings.TrimSpace(model.ID) == "" {
-					continue
-				}
-				model.ID = strings.TrimSpace(model.ID)
-				models = append(models, model)
-			}
-			if len(models) == 0 {
-				continue
-			}
-
-			if _, exists := seenProviders[provider]; !exists {
-				seenProviders[provider] = struct{}{}
-				providersForPlugin = append(providersForPlugin, provider)
-			}
-			if idx, exists := regIndexByProvider[provider]; exists {
-				merged := map[string][]*registry.ModelInfo{provider: regsForPlugin[idx].models}
-				appendModelsForProvider(merged, provider, models)
-				regsForPlugin[idx].models = merged[provider]
-				continue
-			}
-			regIndexByProvider[provider] = len(regsForPlugin)
-			regsForPlugin = append(regsForPlugin, pluginModelRegistration{
-				pluginID:           record.id,
-				provider:           provider,
-				priority:           record.priority,
-				models:             cloneRegistryModels(models),
-				hasExecutor:        record.plugin.Capabilities.Executor != nil,
-				allowsStaticClient: record.plugin.Capabilities.Executor != nil && executorScopeAllowsStaticModels(record.plugin.Capabilities),
-				hasModelProvider:   modelProvider != nil,
-			})
 		}
 		if len(regsForPlugin) == 0 {
 			continue
@@ -374,6 +311,20 @@ func (h *Host) authModelProviderMatches(record capabilityRecord, provider string
 }
 
 func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModelResult {
+	return h.modelsForAuth(ctx, "", auth)
+}
+
+// ModelsForAuthForPlugin discovers per-auth models strictly from pluginID when
+// pluginID is the highest-priority active model provider for auth.Provider.
+func (h *Host) ModelsForAuthForPlugin(ctx context.Context, pluginID string, auth *coreauth.Auth) AuthModelResult {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" {
+		return AuthModelResult{}
+	}
+	return h.modelsForAuth(ctx, pluginID, auth)
+}
+
+func (h *Host) modelsForAuth(ctx context.Context, onlyPluginID string, auth *coreauth.Auth) AuthModelResult {
 	if h == nil || auth == nil {
 		return AuthModelResult{}
 	}
@@ -384,6 +335,9 @@ func (h *Host) ModelsForAuth(ctx context.Context, auth *coreauth.Auth) AuthModel
 	for _, record := range h.activeRecords() {
 		if !h.authModelProviderMatches(record, providerKey) {
 			continue
+		}
+		if onlyPluginID != "" && record.id != onlyPluginID {
+			return AuthModelResult{}
 		}
 		resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth)
 		if errModels != nil {

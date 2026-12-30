@@ -639,19 +639,28 @@ func (s *Service) completeModelRegistrationForAuth(ctx context.Context, auth *co
 }
 
 func (s *Service) completeModelRegistrationForAuthWithCache(ctx context.Context, auth *coreauth.Auth, compatCache *openAICompatibilityRegistrationCache) uint64 {
+	gen, _ := s.completeModelRegistrationForAuthWithCacheOutcome(ctx, auth, compatCache, authModelRegistrationOptions{})
+	return gen
+}
+
+func (s *Service) completeModelRegistrationForAuthWithCacheOutcome(ctx context.Context, auth *coreauth.Auth, compatCache *openAICompatibilityRegistrationCache, opts authModelRegistrationOptions) (uint64, error) {
 	if s == nil || s.coreManager == nil || auth == nil || auth.ID == "" {
-		return 0
+		return 0, nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return 0
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return 0, errCtx
+		}
 	}
 	targetAuth := auth
 	if latest, ok := s.latestAuthForModelRegistration(auth.ID); ok && latest != nil {
 		targetAuth = latest
 	}
-	published := s.registerModelsForAuthWithCache(ctx, targetAuth, compatCache)
-	if ctx != nil && ctx.Err() != nil {
-		return 0
+	published, errReg := s.registerModelsForAuthWithConfigAndCacheOutcome(ctx, s.currentConfig(), targetAuth, compatCache, opts)
+	if ctx != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return 0, errCtx
+		}
 	}
 	if !published {
 		// The registration was fenced out because its registration inputs
@@ -669,11 +678,15 @@ func (s *Service) completeModelRegistrationForAuthWithCache(ctx context.Context,
 			targetAuth = latest
 			if latest.Disabled {
 				accepted := s.unregisterModelsForAuthFenced(latest, newModelRegistrationFence(latest, s.currentConfig()))
+				errReg = nil
 				log.WithFields(log.Fields{"auth_id": latest.ID, "provider": latest.Provider, "superseded": !accepted}).Debugf("model registration reconciliation attempted for disabled auth %s", latest.ID)
 			} else {
-				accepted := s.registerModelsForAuthWithCache(ctx, targetAuth, compatCache)
-				if ctx != nil && ctx.Err() != nil {
-					return 0
+				var accepted bool
+				accepted, errReg = s.registerModelsForAuthWithConfigAndCacheOutcome(ctx, s.currentConfig(), targetAuth, compatCache, opts)
+				if ctx != nil {
+					if errCtx := ctx.Err(); errCtx != nil {
+						return 0, errCtx
+					}
 				}
 				log.WithFields(log.Fields{"auth_id": latest.ID, "provider": latest.Provider, "superseded": !accepted}).Debugf("model registration reconciliation attempted for auth %s", latest.ID)
 			}
@@ -686,7 +699,7 @@ func (s *Service) completeModelRegistrationForAuthWithCache(ctx context.Context,
 	// have an empty supportedModelSet (because Register/Update upserts into the
 	// scheduler before registerModelsForAuth runs) and are invisible to the scheduler.
 	s.coreManager.RefreshSchedulerEntry(targetAuth.ID)
-	return targetAuth.Generation
+	return targetAuth.Generation, errReg
 }
 
 func (s *Service) applyCoreAuthRemoval(ctx context.Context, id string) {
