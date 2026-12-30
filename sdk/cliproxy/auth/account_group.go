@@ -235,6 +235,13 @@ func extractReporterQuotaCooldown(reporter *Auth, modelKey string, credentialSco
 	return state.Quota, state.LastError, state.StatusMessage, seq, obs, true
 }
 
+func verificationResetFenceAt(observedAt, startedAt time.Time) time.Time {
+	if !startedAt.IsZero() && (observedAt.IsZero() || !startedAt.After(observedAt)) {
+		return startedAt
+	}
+	return observedAt
+}
+
 func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallbackSeq uint64, observedAt, startedAt, now time.Time) bool {
 	if sibling == nil {
 		return false
@@ -250,12 +257,13 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 	if releaseObservedAt.IsZero() && reporter != nil && executionSeq == 0 {
 		releaseObservedAt = reporter.QuotaResetAt
 	}
+	releaseFenceAt := verificationResetFenceAt(releaseObservedAt, startedAt)
 	hasActiveCredQuota := sibling.Quota.Reason == "credential_quota" && sibling.Quota.NextRecoverAt.After(now)
 	siblingQuotaObserved := authQuotaObservedAt(sibling, now)
 	if !releaseObservedAt.IsZero() && !siblingQuotaObserved.IsZero() && !releaseObservedAt.After(siblingQuotaObserved) {
 		return false
 	}
-	if !releaseObservedAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !releaseObservedAt.After(sibling.QuotaResetAt) {
+	if !releaseFenceAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !releaseFenceAt.After(sibling.QuotaResetAt) {
 		return false
 	}
 	if !startedAt.IsZero() && !siblingQuotaObserved.IsZero() && !startedAt.After(siblingQuotaObserved) {
@@ -268,9 +276,9 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 		if recoverySeq > sibling.quotaResetSeq {
 			sibling.quotaResetSeq = recoverySeq
 		}
-		if !releaseObservedAt.IsZero() {
-			advanced := releaseObservedAt.After(sibling.QuotaResetAt)
-			sibling.QuotaResetAt = laterTime(sibling.QuotaResetAt, releaseObservedAt)
+		if !releaseFenceAt.IsZero() {
+			advanced := releaseFenceAt.After(sibling.QuotaResetAt)
+			sibling.QuotaResetAt = laterTime(sibling.QuotaResetAt, releaseFenceAt)
 			return advanced
 		}
 		return false
@@ -285,8 +293,8 @@ func releaseSiblingCredentialQuota(sibling, reporter *Auth, executionSeq, fallba
 	if recoverySeq > sibling.quotaResetSeq {
 		sibling.quotaResetSeq = recoverySeq
 	}
-	if !releaseObservedAt.IsZero() {
-		sibling.QuotaResetAt = laterTime(sibling.QuotaResetAt, releaseObservedAt)
+	if !releaseFenceAt.IsZero() {
+		sibling.QuotaResetAt = laterTime(sibling.QuotaResetAt, releaseFenceAt)
 	}
 	return true
 }
@@ -317,18 +325,19 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	if recoverySeq == 0 {
 		recoverySeq = fallbackSeq
 	}
+	releaseFenceAt := verificationResetFenceAt(releaseObservedAt, startedAt)
 	state := existingModelState(sibling, modelKey)
 	if state != nil && state.Status == StatusDisabled {
 		return false
 	}
 	if state == nil {
-		if recoverySeq > 0 || !releaseObservedAt.IsZero() {
+		if recoverySeq > 0 || !releaseFenceAt.IsZero() {
 			promoted := preserveAuthOnlyRetryBeforeModelState(sibling, now)
 			state = ensureModelState(sibling, modelKey)
 			state.Status = StatusActive
 			state.quotaResetSeq = recoverySeq
-			if !releaseObservedAt.IsZero() {
-				state.QuotaResetFenceAt = releaseObservedAt
+			if !releaseFenceAt.IsZero() {
+				state.QuotaResetFenceAt = releaseFenceAt
 				return true
 			}
 			return promoted
@@ -344,7 +353,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	if !releaseObservedAt.IsZero() && !siblingQuotaObserved.IsZero() && !releaseObservedAt.After(siblingQuotaObserved) {
 		return false
 	}
-	if !releaseObservedAt.IsZero() && !siblingResetAt.IsZero() && !releaseObservedAt.After(siblingResetAt) {
+	if !releaseFenceAt.IsZero() && !siblingResetAt.IsZero() && !releaseFenceAt.After(siblingResetAt) {
 		return false
 	}
 	startedBeforeSiblingQuota := !startedAt.IsZero() && !siblingQuotaObserved.IsZero() && !startedAt.After(siblingQuotaObserved)
@@ -354,8 +363,8 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		if shadow := state.credentialQuotaShadow; shadow != nil && shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && shadow.Quota.NextRecoverAt.After(now) {
 			if !shadow.quotaForceCooldownUntil.After(now) && !startedBeforeSiblingQuota && !(executionSeq > 0 && shadow.quotaRecordedSeq > 0 && executionSeq <= shadow.quotaRecordedSeq) {
 				if restoreModelNonQuotaAfterQuotaRelease(shadow, now) {
-					if !releaseObservedAt.IsZero() {
-						shadow.QuotaResetFenceAt = laterTime(shadow.QuotaResetFenceAt, releaseObservedAt)
+					if !releaseFenceAt.IsZero() {
+						shadow.QuotaResetFenceAt = laterTime(shadow.QuotaResetFenceAt, releaseFenceAt)
 					}
 					if recoverySeq > shadow.quotaResetSeq {
 						shadow.quotaResetSeq = recoverySeq
@@ -372,8 +381,8 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 				if recoverySeq > state.quotaResetSeq {
 					state.quotaResetSeq = recoverySeq
 				}
-				if !releaseObservedAt.IsZero() {
-					state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseObservedAt)
+				if !releaseFenceAt.IsZero() {
+					state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseFenceAt)
 				}
 				quotaReleased = true
 			}
@@ -425,11 +434,11 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 			if recoverySeq > state.quotaResetSeq {
 				state.quotaResetSeq = recoverySeq
 			}
-			if !releaseObservedAt.IsZero() {
-				if releaseObservedAt.After(state.QuotaResetFenceAt) {
+			if !releaseFenceAt.IsZero() {
+				if releaseFenceAt.After(state.QuotaResetFenceAt) {
 					fenceAdvanced = true
 				}
-				state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseObservedAt)
+				state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseFenceAt)
 			}
 		}
 		if quotaReleased {
@@ -464,8 +473,8 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 			state.quotaResetSeq = recoverySeq
 		}
 	}
-	if !releaseObservedAt.IsZero() {
-		state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseObservedAt)
+	if !releaseFenceAt.IsZero() {
+		state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, releaseFenceAt)
 	}
 	updateAggregatedAvailability(sibling, now)
 	if !sibling.Disabled && sibling.Status != StatusDisabled && !sibling.Unavailable && !hasUnauthorizedAuthFailure(sibling) &&

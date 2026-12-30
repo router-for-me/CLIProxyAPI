@@ -2196,15 +2196,16 @@ func TestAccountGroupStandaloneReleaseFencesPreVerifySibling429(t *testing.T) {
 			if len(released) != 1 || released[0] != a {
 				t.Fatalf("release changed = %v, want [a]", released)
 			}
+			wantFence := t1.Add(5 * time.Second)
 			if tc.credentialScope {
-				if !a.QuotaResetAt.Equal(t2) || !b.QuotaResetAt.Equal(t2) {
-					t.Fatalf("credential reset fences = (a:%v b:%v), want %v", a.QuotaResetAt, b.QuotaResetAt, t2)
+				if !a.QuotaResetAt.Equal(wantFence) || !b.QuotaResetAt.Equal(wantFence) {
+					t.Fatalf("credential reset fences = (a:%v b:%v), want %v", a.QuotaResetAt, b.QuotaResetAt, wantFence)
 				}
 			} else {
 				stA := existingModelState(a, model)
 				stB := existingModelState(b, model)
-				if stA == nil || !stA.QuotaResetFenceAt.Equal(t2) || stB == nil || !stB.QuotaResetFenceAt.Equal(t2) {
-					t.Fatalf("model reset fences = (a:%+v b:%+v), want %v", stA, stB, t2)
+				if stA == nil || !stA.QuotaResetFenceAt.Equal(wantFence) || stB == nil || !stB.QuotaResetFenceAt.Equal(wantFence) {
+					t.Fatalf("model reset fences = (a:%+v b:%+v), want %v", stA, stB, wantFence)
 				}
 			}
 
@@ -2781,8 +2782,8 @@ func TestClaudeAccountGroupingSiblingNonQuotaFailureDoesNotBlockQuotaRelease(t *
 					if !b.Unavailable || !b.NextRetryAfter.Before(t1.Add(45*time.Minute)) {
 						t.Fatalf("expected b 403 preserved without 2h quota: unavailable=%v next=%v", b.Unavailable, b.NextRetryAfter)
 					}
-					if !b.QuotaResetAt.Equal(t3) {
-						t.Fatalf("b.QuotaResetAt = %v, want %v", b.QuotaResetAt, t3)
+					if !b.QuotaResetAt.Equal(t1.Add(5 * time.Second)) {
+						t.Fatalf("b.QuotaResetAt = %v, want %v", b.QuotaResetAt, t1.Add(5*time.Second))
 					}
 				} else {
 					stB := existingModelState(b, model)
@@ -2792,8 +2793,8 @@ func TestClaudeAccountGroupingSiblingNonQuotaFailureDoesNotBlockQuotaRelease(t *
 					if !stB.Unavailable || !stB.NextRetryAfter.Before(t1.Add(45*time.Minute)) {
 						t.Fatalf("expected b model 403 preserved without 2h quota: %+v", stB)
 					}
-					if !stB.QuotaResetFenceAt.Equal(t3) {
-						t.Fatalf("b.QuotaResetFenceAt = %v, want %v", stB.QuotaResetFenceAt, t3)
+					if !stB.QuotaResetFenceAt.Equal(t1.Add(5 * time.Second)) {
+						t.Fatalf("b.QuotaResetFenceAt = %v, want %v", stB.QuotaResetFenceAt, t1.Add(5*time.Second))
 					}
 				}
 
@@ -3615,8 +3616,8 @@ func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *tes
 				afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
 				minRecover := time.Now().UTC().Add(2*time.Hour + 30*time.Minute)
 				if tc.credentialScope {
-					if primary.Quota.Exceeded || !primary.QuotaResetAt.Equal(t4) {
-						t.Fatalf("primary quota=%+v QuotaResetAt=%v, want cleared with reset at %v", primary.Quota, primary.QuotaResetAt, t4)
+					if primary.Quota.Exceeded || !primary.QuotaResetAt.Equal(t2) {
+						t.Fatalf("primary quota=%+v QuotaResetAt=%v, want cleared with reset at %v", primary.Quota, primary.QuotaResetAt, t2)
 					}
 					if !afterStandby.Quota.Exceeded || !afterStandby.Quota.NextRecoverAt.After(minRecover) {
 						t.Fatalf("standby lost newer credential quota: %+v", afterStandby.Quota)
@@ -3626,8 +3627,8 @@ func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *tes
 					}
 				} else {
 					stPrimary := existingModelState(primary, model)
-					if stPrimary == nil || stPrimary.Quota.Exceeded || !stPrimary.QuotaResetFenceAt.Equal(t4) {
-						t.Fatalf("primary model state = %+v, want cleared with QuotaResetFenceAt=%v", stPrimary, t4)
+					if stPrimary == nil || stPrimary.Quota.Exceeded || !stPrimary.QuotaResetFenceAt.Equal(t2) {
+						t.Fatalf("primary model state = %+v, want cleared with QuotaResetFenceAt=%v", stPrimary, t2)
 					}
 					stStandby := existingModelState(afterStandby, model)
 					if stStandby == nil || !stStandby.Quota.Exceeded || !stStandby.Quota.NextRecoverAt.After(minRecover) {
@@ -3681,13 +3682,13 @@ func TestManagerMarkResultForwardsVerificationTimestampsToSiblingReleases(t *tes
 
 				afterStandby := mustAccountGroupAuth(t, manager, pool.aStandby)
 				if tc.credentialScope {
-					if afterStandby.Quota.Exceeded || !afterStandby.QuotaResetAt.Equal(t4) {
-						t.Fatalf("standby quota=%+v QuotaResetAt=%v, want cleared with reset at %v", afterStandby.Quota, afterStandby.QuotaResetAt, t4)
+					if afterStandby.Quota.Exceeded || !afterStandby.QuotaResetAt.Equal(t2) {
+						t.Fatalf("standby quota=%+v QuotaResetAt=%v, want cleared with reset at %v", afterStandby.Quota, afterStandby.QuotaResetAt, t2)
 					}
 				} else {
 					stStandby := existingModelState(afterStandby, model)
-					if stStandby == nil || stStandby.Quota.Exceeded || !stStandby.QuotaResetFenceAt.Equal(t4) {
-						t.Fatalf("standby model state = %+v, want cleared with QuotaResetFenceAt=%v", stStandby, t4)
+					if stStandby == nil || stStandby.Quota.Exceeded || !stStandby.QuotaResetFenceAt.Equal(t2) {
+						t.Fatalf("standby model state = %+v, want cleared with QuotaResetFenceAt=%v", stStandby, t2)
 					}
 				}
 			})
@@ -4045,13 +4046,13 @@ func TestApplyAccountGroupQuotaReleaseVerificationTimestamps(t *testing.T) {
 					t.Fatalf("changed = %v, want [b]", changed)
 				}
 				if tc.credentialScope {
-					if b.Quota.Exceeded || !b.QuotaResetAt.Equal(t4) {
-						t.Fatalf("b quota=%+v QuotaResetAt=%v, want cleared with reset at %v", b.Quota, b.QuotaResetAt, t4)
+					if b.Quota.Exceeded || !b.QuotaResetAt.Equal(t2) {
+						t.Fatalf("b quota=%+v QuotaResetAt=%v, want cleared with reset at %v", b.Quota, b.QuotaResetAt, t2)
 					}
 				} else {
 					stB := existingModelState(b, model)
-					if stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t4) {
-						t.Fatalf("b model state = %+v, want cleared with QuotaResetFenceAt=%v", stB, t4)
+					if stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t2) {
+						t.Fatalf("b model state = %+v, want cleared with QuotaResetFenceAt=%v", stB, t2)
 					}
 				}
 			})
@@ -4281,4 +4282,194 @@ func TestAccountGroupSharedQuotaPreservesSiblingModelExecutionClock(t *testing.T
 			t.Fatalf("merged state after release = %+v, want 403 preserved with UpdatedAt=%v", stMerged, t1)
 		}
 	})
+}
+
+func TestAccountGroupOverlappingPinnedVerificationAllowsLaterDispatchedQuota429(t *testing.T) {
+	retryAfter := 2 * time.Hour
+	policy := CredentialResultPolicy{}
+
+	assertFence := func(t *testing.T, label string, a, b *Auth, model string, credentialScope bool, want time.Time) {
+		t.Helper()
+		if credentialScope {
+			if a.Quota.Exceeded || b.Quota.Exceeded || !a.QuotaResetAt.Equal(want) || !b.QuotaResetAt.Equal(want) {
+				t.Fatalf("%s credential state = (a:%+v reset=%v, b:%+v reset=%v), want cleared with reset=%v", label, a.Quota, a.QuotaResetAt, b.Quota, b.QuotaResetAt, want)
+			}
+			return
+		}
+		stA := existingModelState(a, model)
+		stB := existingModelState(b, model)
+		if stA == nil || stA.Quota.Exceeded || !stA.QuotaResetFenceAt.Equal(want) ||
+			stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(want) {
+			t.Fatalf("%s model state = (a:%+v, b:%+v), want cleared with QuotaResetFenceAt=%v", label, stA, stB, want)
+		}
+	}
+
+	assertCooled := func(t *testing.T, label string, a, b *Auth, model string, credentialScope bool) {
+		t.Helper()
+		if credentialScope {
+			if !a.Quota.Exceeded || !b.Quota.Exceeded {
+				t.Fatalf("%s expected overlapping 429 to cool both logins: a=%+v b=%+v", label, a.Quota, b.Quota)
+			}
+			return
+		}
+		stA := existingModelState(a, model)
+		stB := existingModelState(b, model)
+		if stA == nil || !stA.Quota.Exceeded || stB == nil || !stB.Quota.Exceeded {
+			t.Fatalf("%s expected overlapping 429 to cool both logins: a=%+v b=%+v", label, stA, stB)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("standalone", func(t *testing.T) {
+				base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+				t0 := base
+				t1 := base.Add(10 * time.Second)
+				t2 := base.Add(20 * time.Second)
+				t3 := base.Add(30 * time.Second)
+				t4 := base.Add(40 * time.Second)
+				accountUUID := uuid.NewString()
+				orgUUID := uuid.NewString()
+				model := "claude-account-group-overlap-verify-standalone"
+				a := claudeLoginAuth("overlap-a", accountUUID, base)
+				b := claudeLoginAuth("overlap-b", accountUUID, base.Add(time.Minute))
+				a.Metadata["organization_uuid"] = orgUUID
+				b.Metadata["organization_uuid"] = orgUUID
+
+				ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					ObservedAt:      t0,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t0, policy)
+
+				ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t1,
+					ObservedAt:        t3,
+				}, t3, policy)
+
+				assertFence(t, "standalone", a, b, model, tc.credentialScope, t1)
+
+				stalePreVerify := Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t0.Add(time.Second),
+					ObservedAt:      t4,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-verify 429"},
+				}
+				if !policy.FeedbackStale(b, stalePreVerify, nil) {
+					t.Fatalf("expected pre-verify 429 starting before t1 to be stale")
+				}
+
+				overlapping429 := Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t2,
+					ObservedAt:      t4,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "overlapping 429"},
+				}
+				if policy.FeedbackStale(b, overlapping429, nil) {
+					t.Fatalf("overlapping 429 dispatched at t2 > t1 was rejected as stale")
+				}
+				_, changed := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, overlapping429, t4, policy)
+				if len(changed) != 1 || changed[0] != a {
+					t.Fatalf("overlapping 429 changed = %v, want [a]", changed)
+				}
+				assertCooled(t, "standalone", a, b, model, tc.credentialScope)
+			})
+
+			t.Run("manager", func(t *testing.T) {
+				model := "claude-account-group-overlap-verify-mgr-" + uuid.NewString()
+				manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+				base := time.Now().UTC().Add(-time.Minute)
+				t0 := base
+				t1 := base.Add(10 * time.Second)
+				t2 := base.Add(20 * time.Second)
+				t3 := base.Add(30 * time.Second)
+				t4 := base.Add(40 * time.Second)
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:          pool.aPrimary,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					ObservedAt:      t0,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				})
+
+				manager.MarkResult(context.Background(), Result{
+					AuthID:            pool.aPrimary,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t1,
+					ObservedAt:        t3,
+				})
+
+				afterA := mustAccountGroupAuth(t, manager, pool.aPrimary)
+				afterB := mustAccountGroupAuth(t, manager, pool.aStandby)
+				assertFence(t, "manager", afterA, afterB, model, tc.credentialScope, t1)
+
+				stalePreVerify := Result{
+					AuthID:          pool.aStandby,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t0.Add(time.Second),
+					ObservedAt:      t4,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "pre-verify 429"},
+				}
+				if !policy.FeedbackStale(afterB, stalePreVerify, nil) {
+					t.Fatalf("expected pre-verify 429 starting before t1 to be stale")
+				}
+
+				overlapping429 := Result{
+					AuthID:          pool.aStandby,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t2,
+					ObservedAt:      t4,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "overlapping 429"},
+				}
+				if policy.FeedbackStale(afterB, overlapping429, nil) {
+					t.Fatalf("overlapping 429 dispatched at t2 > t1 was rejected as stale")
+				}
+				manager.MarkResult(context.Background(), overlapping429)
+				assertCooled(t, "manager", mustAccountGroupAuth(t, manager, pool.aPrimary), mustAccountGroupAuth(t, manager, pool.aStandby), model, tc.credentialScope)
+			})
+		})
+	}
 }

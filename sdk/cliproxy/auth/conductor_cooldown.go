@@ -2942,8 +2942,8 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			if recoverySeq > auth.quotaResetSeq {
 				auth.quotaResetSeq = recoverySeq
 			}
-			if !result.ObservedAt.IsZero() {
-				auth.QuotaResetAt = laterTime(auth.QuotaResetAt, result.ObservedAt)
+			if resetFence := verificationResetFenceAt(result.ObservedAt, result.StartedAt); !resetFence.IsZero() {
+				auth.QuotaResetAt = laterTime(auth.QuotaResetAt, resetFence)
 			}
 		}
 		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
@@ -3008,8 +3008,8 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				if recoverySeq > state.quotaResetSeq {
 					state.quotaResetSeq = recoverySeq
 				}
-				if !result.ObservedAt.IsZero() {
-					state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, result.ObservedAt)
+				if resetFence := verificationResetFenceAt(result.ObservedAt, result.StartedAt); !resetFence.IsZero() {
+					state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, resetFence)
 				}
 			}
 			if modelWasActive && recoverySeq > state.availabilityRecoveredSeq {
