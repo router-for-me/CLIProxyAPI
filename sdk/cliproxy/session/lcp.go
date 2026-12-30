@@ -806,6 +806,7 @@ type MerklePrefixMatcher struct {
 	releasedAuths       *lcpReleaseTracker
 	releasedAuthFilters *lcpFilteredReleaseTracker
 	releasedHistory     *lcpHistoryTracker
+	failedOwners        *lcpHistoryTracker
 }
 
 type lcpReleaseEntry struct {
@@ -1593,6 +1594,7 @@ func (m *MerklePrefixMatcher) RemoveFingerprintsBefore(namespace string, fingerp
 		// Entry was refreshed/touched by a newer concurrent request; preserve the active binding.
 		return false
 	}
+	m.recordFailedGroupOwnerLocked(group)
 	m.removeGroupLocked(group)
 	return true
 }
@@ -1643,6 +1645,7 @@ func (m *MerklePrefixMatcher) UnbindSessionBefore(namespace, sessionID, authID s
 		if unbindGen == 0 {
 			unbindGen = m.nextAccessNumberLocked()
 		}
+		m.recordFailedGroupOwnerLocked(group)
 		m.recordReleasedGroupHistoryLocked(group)
 		if group.authID != "" && group.authID != "home-pending" {
 			group.lastBoundAuthID = group.authID
@@ -1672,6 +1675,7 @@ func (m *MerklePrefixMatcher) InvalidateAuthCount(authID string) int {
 	for _, namespace := range m.groups {
 		for _, group := range namespace.groups {
 			if group.authID == authID {
+				m.recordFailedGroupOwnerLocked(group)
 				m.recordReleasedGroupHistoryLocked(group)
 				m.removeGroupLocked(group)
 				removed++
@@ -1706,6 +1710,7 @@ func (m *MerklePrefixMatcher) InvalidateAuthWhere(authID string, shouldRemove fu
 		}
 		for _, group := range namespace.groups {
 			if group.authID == authID {
+				m.recordFailedGroupOwnerLocked(group)
 				m.recordReleasedGroupHistoryLocked(group)
 				m.removeGroupLocked(group)
 				removed++
@@ -1751,6 +1756,7 @@ func (m *MerklePrefixMatcher) InvalidateSessions(sessionIDs []string) int {
 			gen = m.nextAccessNumberLocked()
 		}
 		for group := range m.sessionGroups[sid] {
+			m.deleteFailedGroupOwnerLocked(group.namespace, group.sessionID, group.prefixKeys, group.minPrefixLength)
 			m.recordReleasedGroupHistoryLocked(group)
 			m.removeGroupLocked(group)
 			removed++
@@ -1765,6 +1771,71 @@ func lcpHistoryKey(namespace, sessionID string) string {
 		return ""
 	}
 	return namespace + "\x00" + sessionID
+}
+
+func (m *MerklePrefixMatcher) recordFailedGroupOwnerLocked(group *lcpGroup) {
+	if m == nil || group == nil || group.authID == "" || group.authID == "home-pending" || m.failedOwners == nil {
+		return
+	}
+	if group.sessionID != "" {
+		m.failedOwners.record(lcpHistoryKey(group.namespace, group.sessionID), group.authID, false)
+	}
+	if len(group.prefixKeys) > 0 {
+		targetIndex := 0
+		if group.minPrefixLength > 0 && group.minPrefixLength <= len(group.prefixKeys) {
+			targetIndex = group.minPrefixLength - 1
+		}
+		derivedSessionID := newLCPSessionID(group.namespace, group.prefixKeys[targetIndex])
+		if derivedSessionID != "" && derivedSessionID != group.sessionID {
+			m.failedOwners.record(lcpHistoryKey(group.namespace, derivedSessionID), group.authID, false)
+		}
+	}
+}
+
+func (m *MerklePrefixMatcher) deleteFailedGroupOwnerLocked(namespace, sessionID string, prefixKeys []string, minPrefixLength int) {
+	if m == nil || m.failedOwners == nil {
+		return
+	}
+	if sessionID != "" {
+		m.failedOwners.delete(lcpHistoryKey(namespace, sessionID))
+	}
+	if len(prefixKeys) > 0 {
+		targetIndex := 0
+		if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
+			targetIndex = minPrefixLength - 1
+		}
+		derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+		if derivedSessionID != "" && derivedSessionID != sessionID {
+			m.failedOwners.delete(lcpHistoryKey(namespace, derivedSessionID))
+		}
+	}
+}
+
+// FailedOwner returns the previously bound authID for a failed, unbound, or invalidated LCP conversation sequence, if recorded. Manual session releases clear this entry.
+func (m *MerklePrefixMatcher) FailedOwner(namespace string, fingerprints []string, minPrefixLength int) (string, bool) {
+	if m == nil || strings.TrimSpace(namespace) == "" || len(fingerprints) == 0 {
+		return "", false
+	}
+	var ok bool
+	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
+		return "", false
+	}
+	prefixKeys := rollingPrefixKeys(fingerprints)
+	if len(prefixKeys) == 0 {
+		return "", false
+	}
+	targetIndex := 0
+	if minPrefixLength > 0 && minPrefixLength <= len(prefixKeys) {
+		targetIndex = minPrefixLength - 1
+	}
+	derivedSessionID := newLCPSessionID(namespace, prefixKeys[targetIndex])
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.failedOwners == nil {
+		return "", false
+	}
+	authID, _, found := m.failedOwners.get(lcpHistoryKey(namespace, derivedSessionID))
+	return authID, found && authID != ""
 }
 
 func (m *MerklePrefixMatcher) recordReleasedGroupHistoryLocked(group *lcpGroup) {
@@ -2143,6 +2214,9 @@ func (m *MerklePrefixMatcher) prepareLocked() {
 	if m.releasedHistory == nil {
 		m.releasedHistory = newLCPHistoryTracker(m.maxGroups)
 	}
+	if m.failedOwners == nil {
+		m.failedOwners = newLCPHistoryTracker(m.maxGroups)
+	}
 	m.operations++
 	if m.operations%128 == 0 {
 		m.cleanupLocked(m.now())
@@ -2189,6 +2263,7 @@ func (m *MerklePrefixMatcher) touchLockedWithSessionID(namespace string, fingerp
 				existing.unboundAccessNumber = 0
 				if authID != "" && authID != "home-pending" {
 					existing.lastBoundAuthID = authID
+					m.deleteFailedGroupOwnerLocked(existing.namespace, existing.sessionID, existing.prefixKeys, existing.minPrefixLength)
 				}
 			} else {
 				// Sequence was already rebound to a different auth (e.g. after failover).
@@ -2362,6 +2437,7 @@ func (m *MerklePrefixMatcher) bindLockedWithSessionID(namespace string, fingerpr
 			}
 		}
 	}
+	m.deleteFailedGroupOwnerLocked(namespace, sessionID, prefixKeys, minPrefixLength)
 	if crossAccount {
 		m.markSessionCrossAccountLocked(namespace, sessionID)
 	}

@@ -878,3 +878,132 @@ func TestClaudeAccountGroupingSiblingCooldownRefreshPreservesWatermark(t *testin
 		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
 	})
 }
+
+func TestClaudeAccountGroupingVerifyReleasesSiblingModelQuota(t *testing.T) {
+	model := "claude-account-group-model-release-" + uuid.NewString()
+	manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+	reg := registry.GetGlobalRegistry()
+
+	preVerifySeq := manager.NextExecutionSeq()
+	markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Hour)
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+
+	// Account B standby holds an independent per-login 401 failure on the model.
+	markAccountGroupFailure(manager, pool.bStandby, http.StatusUnauthorized, false, model)
+	_, _, authRetryAt := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, pool.bStandby), model, time.Now())
+	markAccountGroupQuota(manager, pool.bPrimary, false, model, time.Hour)
+
+	verify := func(authID string) {
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            authID,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+	}
+	verify(pool.aPrimary)
+	verify(pool.bPrimary)
+
+	for _, id := range []string{pool.aPrimary, pool.aStandby, pool.bPrimary} {
+		assertAccountGroupBlocked(t, manager, id, model, false)
+		if reg.IsModelQuotaExceededForClient(id, model) || reg.IsModelSuspendedForClient(id, model) {
+			t.Fatalf("registry still treats %q as cooled for %q after model verify", id, model)
+		}
+	}
+	if blocked, reason, next := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, pool.bStandby), model, time.Now()); !blocked || !next.Equal(authRetryAt) {
+		t.Fatalf("standby after model verify: blocked=%v reason=%v until %v, want blocked until auth retry %v", blocked, reason, next, authRetryAt)
+	}
+
+	// Late pre-verify model 429 on standby must be rejected as stale.
+	retryAfter := time.Hour
+	manager.MarkResult(context.Background(), Result{
+		AuthID:       pool.aStandby,
+		Provider:     "claude",
+		Model:        model,
+		ExecutionSeq: preVerifySeq,
+		Success:      false,
+		RetryAfter:   &retryAfter,
+		Error:        &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late pre-verify model 429"},
+	})
+	assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+
+	// If the verified login later gets a 401, its healthy standby can serve the model.
+	markAccountGroupFailure(manager, pool.aPrimary, http.StatusUnauthorized, true, model)
+	refreshAccountGroupScheduler(manager, pool)
+	assertPickedExactly(t, pickedSet(t, manager, accountGroupPickPaths[0], model, 6), pool.aStandby, pool.bPrimary, pool.single)
+}
+
+func TestClaudeAccountGroupingManualInvalidateSessionUsesNormalColdSelection(t *testing.T) {
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	defer affinity.Stop()
+	manager, pool := newAccountGroupManager(t, affinity)
+	newOpts := func() cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{Metadata: map[string]any{
+			cliproxyexecutor.DerivedSessionIDMetadataKey: "manual-release-session",
+		}}
+	}
+	first, _, errFirst := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+	if errFirst != nil || first.ID != pool.aPrimary {
+		t.Fatalf("initial pick = (%v, %v), want %q", first, errFirst, pool.aPrimary)
+	}
+
+	// Raise account B's priority while account A's primary remains healthy.
+	for _, id := range []string{pool.bPrimary, pool.bStandby} {
+		updated := mustAccountGroupAuth(t, manager, id)
+		updated.Attributes = map[string]string{"priority": "10"}
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+			t.Fatalf("Update(%s): %v", id, errUpdate)
+		}
+	}
+	refreshAccountGroupScheduler(manager, pool)
+
+	affinity.InvalidateSession("manual-release-session")
+	next, _, errNext := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newOpts(), nil)
+	if errNext != nil || next.ID != pool.bPrimary {
+		t.Fatalf("pick after manual InvalidateSession = (%v, %v), want priority winner %q", next, errNext, pool.bPrimary)
+	}
+}
+
+func TestClaudeAccountGroupingLCPFirstTurnFailoverPreservesOwner(t *testing.T) {
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	defer affinity.Stop()
+	manager, pool := newAccountGroupManager(t, affinity)
+	payload := []byte(`{"messages":[{"role":"system","content":"sys-lcp-group"},{"role":"user","content":"turn-1"}]}`)
+	newLCPOpts := func() cliproxyexecutor.Options {
+		return cliproxyexecutor.Options{
+			OriginalRequest: payload,
+			Metadata: map[string]any{
+				cliproxyexecutor.CallerScopeMetadataKey: "scope-lcp-group",
+			},
+		}
+	}
+
+	firstOpts := newLCPOpts()
+	first, _, errFirst := manager.pickNext(context.Background(), "claude", accountGroupTestModel, firstOpts, nil)
+	if errFirst != nil || first.ID != pool.aPrimary {
+		t.Fatalf("initial LCP pick = (%v, %v), want %q", first, errFirst, pool.aPrimary)
+	}
+	manager.MarkResult(context.Background(), Result{
+		AuthID:   pool.aPrimary,
+		Provider: "claude",
+		Model:    accountGroupTestModel,
+		Options:  firstOpts,
+		Success:  false,
+		Error:    &Error{HTTPStatus: http.StatusInternalServerError, Message: "synthetic LCP failure"},
+	})
+	retry, _, errRetry := manager.pickNext(context.Background(), "claude", accountGroupTestModel, newLCPOpts(), nil)
+	if errRetry != nil || retry.ID != pool.aStandby {
+		t.Fatalf("LCP retry after first-turn failure = (%v, %v), want sibling %q", retry, errRetry, pool.aStandby)
+	}
+}

@@ -241,6 +241,76 @@ func (m *Manager) releaseAccountGroupSiblingQuota(ctx context.Context, reporter 
 	})
 }
 
+// releaseAccountGroupSiblingModelQuota mirrors a model-scoped quota release on reporter, proven by a completed recovery for modelKey, to every other login of its account group. A sibling whose model quota was recorded after executionSeq keeps it, as does a sibling under an active forced quota cooldown. Independent per-login non-quota or force cooldowns on the model survive while only the shared quota timer is cleared.
+//
+// It must be called without the manager or any auth mutation lock held.
+func (m *Manager) releaseAccountGroupSiblingModelQuota(ctx context.Context, reporter *Auth, modelKey, routeModel string, executionSeq uint64) {
+	if m == nil || accountGroupKey(reporter) == "" || modelKey == "" {
+		return
+	}
+	now := time.Now()
+	targetModels := []string{modelKey}
+	if routeKey := canonicalModelKey(routeModel); routeKey != "" && !sameCanonicalModelKey(routeKey, modelKey) {
+		targetModels = append(targetModels, routeKey)
+	}
+	reporterState := existingModelState(reporter, modelKey)
+	m.updateAccountGroupSiblings(ctx, reporter, now, targetModels, false, func(sibling *Auth, seq uint64) bool {
+		state := existingModelState(sibling, modelKey)
+		if state == nil || state.Status == StatusDisabled || !state.Quota.Exceeded || state.Quota.Reason != "quota" || !state.Quota.NextRecoverAt.After(now) {
+			return false
+		}
+		if executionSeq > 0 && state.cooldownRecordedSeq > 0 && executionSeq <= state.cooldownRecordedSeq {
+			return false
+		}
+		if state.quotaForceCooldownUntil.After(now) {
+			return false
+		}
+		recoverySeq := executionSeq
+		if recoverySeq == 0 && reporterState != nil {
+			if reporterState.quotaResetSeq > 0 {
+				recoverySeq = reporterState.quotaResetSeq
+			} else if reporterState.availabilityRecoveredSeq > 0 {
+				recoverySeq = reporterState.availabilityRecoveredSeq
+			}
+		}
+		if recoverySeq == 0 {
+			recoverySeq = seq
+		}
+		nonQuotaUntil := state.nonQuotaCooldownUntil
+		forceUntil := state.forceCooldownUntil
+		if nonQuotaUntil.After(now) || forceUntil.After(now) {
+			applyCooldownFields(&state.Quota, QuotaState{})
+			retryUntil := nonQuotaUntil
+			if forceUntil.After(retryUntil) {
+				retryUntil = forceUntil
+			}
+			state.NextRetryAfter = retryUntil
+			state.Unavailable = true
+			state.Status = StatusError
+			state.UpdatedAt = now
+			if recoverySeq > state.quotaResetSeq {
+				state.quotaResetSeq = recoverySeq
+			}
+		} else {
+			resetModelState(state, now)
+			if recoverySeq > state.quotaResetSeq {
+				state.quotaResetSeq = recoverySeq
+			}
+			if recoverySeq > state.availabilityRecoveredSeq {
+				state.availabilityRecoveredSeq = recoverySeq
+			}
+		}
+		updateAggregatedAvailability(sibling, now)
+		if !sibling.Disabled && sibling.Status != StatusDisabled && !sibling.Unavailable && !hasUnauthorizedAuthFailure(sibling) &&
+			(!hasModelError(sibling, now) || recoveredModelSummary(sibling, now)) && !effectiveAuthForceUntil(sibling).After(now) {
+			sibling.LastError = nil
+			sibling.StatusMessage = ""
+			sibling.Status = StatusActive
+		}
+		return true
+	})
+}
+
 // updateAccountGroupSiblings applies apply to every other login of reporter's account group that
 // is not disabled, terminally unauthorised or exempt from cooling, holding that sibling's mutation
 // lock and the manager lock; seq is the current execution sequence. For each sibling apply
@@ -388,12 +458,21 @@ func (m *Manager) withAccountGroupLookup(ctx context.Context) context.Context {
 	})
 }
 
-// firstAvailableAccountSibling returns the first login, in login order, of boundAuthID's
-// account group that is in available, or nil when boundAuthID has no group or no available
-// sibling. The group is read from candidates, or from the manager's lookup in ctx when the
-// bound login is not among them; available holds the eligible logins across priority tiers.
+func authSliceContainsID(auths []*Auth, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, auth := range auths {
+		if auth != nil && auth.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// firstAvailableAccountSibling returns the first login, in login order, of boundAuthID's account group that is in available, or nil when boundAuthID has no group, is itself still available, or has no available sibling. The group is read from candidates, or from the manager's lookup in ctx when the bound login is not among them; available holds the eligible logins across priority tiers.
 func firstAvailableAccountSibling(ctx context.Context, candidates, available []*Auth, boundAuthID string) *Auth {
-	if boundAuthID == "" {
+	if boundAuthID == "" || authSliceContainsID(available, boundAuthID) {
 		return nil
 	}
 	group := ""

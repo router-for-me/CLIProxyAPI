@@ -2417,6 +2417,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	recheckRefresh := false
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
+	releasedModelQuota := false
 	appliedVerification := false
 	adoptedCredentials := false
 	wasTOSSkippedBefore := false
@@ -2486,7 +2487,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		scheduleUnauthorizedRefresh, terminalAntigravityGrant = effect.scheduleUnauthorizedRefresh, effect.terminalAntigravityGrant
-		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
+		releasedCredentialQuota, releasedModelQuota, appliedVerification = effect.releasedCredentialQuota, effect.releasedModelQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
 		result.CredentialScope = effect.credentialScope
 		if terminalAntigravityGrant {
@@ -2530,6 +2531,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if authSnapshot != nil && releasedCredentialQuota {
 		m.releaseAccountGroupSiblingQuota(ctx, authSnapshot, result.ExecutionSeq)
 	}
+	if authSnapshot != nil && releasedModelQuota && modelKey != "" {
+		m.releaseAccountGroupSiblingModelQuota(ctx, authSnapshot, modelKey, result.RouteModel, result.ExecutionSeq)
+	}
 	// A newly exhausted Devin credential must join the refresh schedule so
 	// quota revalidation can detect early restoration (issue #6690).
 	if authSnapshot != nil && (recheckRefresh || wasTOSSkippedBefore || m.shouldSkipAntigravityTOSRefresh(authSnapshot)) {
@@ -2565,6 +2569,7 @@ type credentialResultEffect struct {
 	scheduleUnauthorizedRefresh bool
 	terminalAntigravityGrant    bool
 	releasedCredentialQuota     bool
+	releasedModelQuota          bool
 	appliedVerification         bool
 	credentialScope             bool
 }
@@ -2963,7 +2968,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		} else if retainModelCooldown || retainAuthCooldown || retainCredentialRetry {
 			// Retain a cooldown recorded after this execution was dispatched.
 		} else if modelKey != "" {
-			modelWasActive := modelStateHasActiveImpairment(auth, existingModelState(auth, modelKey), now)
+			existingState := existingModelState(auth, modelKey)
+			modelWasActive := modelStateHasActiveImpairment(auth, existingState, now)
+			releasedModelQuota := !result.SkipQuotaObservation && existingState != nil &&
+				existingState.Quota.Exceeded && existingState.Quota.Reason == "quota" &&
+				existingState.Quota.NextRecoverAt.After(now)
 			hadActiveAuthRetry := auth.credentialRetryAfter.After(now) || auth.nonAuthCredentialRetryAfter.After(now)
 			hadExpiredAuthRetry := !hadActiveAuthRetry && (!auth.credentialRetryAfter.IsZero() || !auth.nonAuthCredentialRetryAfter.IsZero())
 			state := ensureModelState(auth, modelKey)
@@ -2972,6 +2981,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				promoteExpiredModelCooldownWatermarks(state, now)
 			}
 			resetModelState(state, now)
+			if releasedModelQuota {
+				effect.releasedModelQuota = true
+				if recoverySeq > state.quotaResetSeq {
+					state.quotaResetSeq = recoverySeq
+				}
+			}
 			if modelWasActive && recoverySeq > state.availabilityRecoveredSeq {
 				state.availabilityRecoveredSeq = recoverySeq
 			}

@@ -2357,6 +2357,36 @@ func (c *SessionCache) failedSessionOwner(providers []string, sessionIDs []strin
 	return ""
 }
 
+func (c *SessionCache) recordFailedGroupOwnerLocked(group sessionEntry) {
+	if c == nil || c.failedOwners == nil || group.authID == "" {
+		return
+	}
+	for _, sid := range bindingIdentitySessionIDs(group.binding) {
+		c.failedOwners.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false)
+	}
+	for _, sid := range group.binding.primaryKeySessionIDs {
+		c.failedOwners.record(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope), group.authID, false)
+	}
+	for _, alias := range group.aliases {
+		c.failedOwners.record(alias, group.authID, false)
+	}
+}
+
+func (c *SessionCache) deleteFailedGroupOwnerLocked(group sessionEntry) {
+	if c == nil || c.failedOwners == nil {
+		return
+	}
+	for _, sid := range bindingIdentitySessionIDs(group.binding) {
+		c.failedOwners.delete(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope))
+	}
+	for _, sid := range group.binding.primaryKeySessionIDs {
+		c.failedOwners.delete(sessionHistoryKey(group.binding.provider, sid, group.binding.callerScope))
+	}
+	for _, alias := range group.aliases {
+		c.failedOwners.delete(alias)
+	}
+}
+
 func (c *SessionCache) recordReleasedGroupHistoryLocked(group sessionEntry) {
 	if c == nil || c.releasedHistory == nil || group.authID == "" {
 		return
@@ -2421,6 +2451,7 @@ func (c *SessionCache) InvalidateAuthCount(authID string) int {
 	removed := 0
 	for _, group := range c.groups {
 		if group.authID == authID {
+			c.recordFailedGroupOwnerLocked(group)
 			c.recordReleasedGroupHistoryLocked(group)
 			c.removeAliasGroupLocked(group)
 			removed++
@@ -2487,6 +2518,7 @@ func (c *SessionCache) invalidateAuthUnprotectedLockedHelper(authID string, excl
 		if keep {
 			continue
 		}
+		c.recordFailedGroupOwnerLocked(group)
 		c.recordReleasedGroupHistoryLocked(group)
 		c.removeAliasGroupLocked(group)
 		removed++
@@ -2667,6 +2699,7 @@ func (c *SessionCache) invalidateSessionsWithVerified(sessionIDs []string) (int,
 					}
 				}
 			}
+			c.deleteFailedGroupOwnerLocked(group)
 			c.recordReleasedGroupHistoryLocked(group)
 			c.removeAliasGroupLocked(group)
 			removed++
@@ -2677,6 +2710,9 @@ func (c *SessionCache) invalidateSessionsWithVerified(sessionIDs []string) (int,
 			dropKeys := make(map[string]struct{}, len(matchedAffinityOnlyKeys))
 			for _, key := range matchedAffinityOnlyKeys {
 				dropKeys[key] = struct{}{}
+				if c.failedOwners != nil {
+					c.failedOwners.delete(key)
+				}
 			}
 			c.removeAliasGroupLocked(group)
 			surviving := make([]string, 0, len(group.aliases))

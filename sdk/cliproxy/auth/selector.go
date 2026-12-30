@@ -2772,11 +2772,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			historyCacheKeys = append(historyCacheKeys, fallbackKey)
 		}
 		historyCacheKeys = append(historyCacheKeys, aliasKeys...)
-		failoverFromAuthID = s.cache.failedSessionOwner(historyProviders, historySessionIDs, historyCacheKeys, callerScope)
-		if failoverFromAuthID == "" {
-			if prevAuthID, _, hasReleased := s.cache.releasedSessionHistory(historyProviders, historySessionIDs, callerScope); hasReleased && prevAuthID != "" {
-				failoverFromAuthID = prevAuthID
-			}
+		if prevAuthID := s.cache.failedSessionOwner(historyProviders, historySessionIDs, historyCacheKeys, callerScope); prevAuthID != "" && !authSliceContainsID(available, prevAuthID) {
+			failoverFromAuthID = prevAuthID
 		}
 	}
 	auth, advice, err := s.pickFailoverBinding(ctx, provider, model, opts, availabilityCandidates, available, fallbackAuths, failoverFromAuthID, &reservation, false)
@@ -3401,7 +3398,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			if targetNS == "" {
 				continue
 			}
-			if prevAuthID, _, hasReleased := s.matcher.ReleasedHistory(targetNS, fingerprints, minPrefixLength); hasReleased && prevAuthID != "" {
+			if prevAuthID, hasFailed := s.matcher.FailedOwner(targetNS, fingerprints, minPrefixLength); hasFailed && prevAuthID != "" && !authSliceContainsID(available, prevAuthID) {
 				failoverFromAuthID = prevAuthID
 				break
 			}
