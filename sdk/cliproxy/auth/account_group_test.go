@@ -1548,3 +1548,115 @@ func TestClaudeAccountGroupingRefreshesSchedulerViewWhenIdentityPopulated(t *tes
 		}
 	})
 }
+
+func TestClaudeAccountGroupingPropagatesExistingQuotaWhenIdentityPopulated(t *testing.T) {
+	for _, scope := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(scope.name, func(t *testing.T) {
+			model := "claude-account-group-outgoing-" + uuid.NewString()
+			otherModel := "claude-account-group-outgoing-other-" + uuid.NewString()
+			accountUUID := uuid.NewString()
+			orgUUID := uuid.NewString()
+			identifiedID := uuid.NewString() + "-identified"
+			legacyID := uuid.NewString() + "-legacy"
+			first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+			manager := NewManager(nil, nil, nil)
+			manager.SetSelector(&RoundRobinSelector{})
+			manager.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+			identified := claudeLoginAuth(identifiedID, accountUUID, first)
+			identified.Metadata["organization_uuid"] = orgUUID
+			legacy := claudeLoginAuth(legacyID, "", first.Add(time.Hour))
+			for _, auth := range []*Auth{identified, legacy} {
+				registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: model}, {ID: otherModel}})
+				authID := auth.ID
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+				if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+					t.Fatalf("Register(%s): %v", auth.ID, errRegister)
+				}
+			}
+
+			markAccountGroupQuota(manager, legacyID, scope.credentialScope, model, time.Hour)
+			assertAccountGroupBlocked(t, manager, identifiedID, model, false)
+
+			cur, ok := manager.GetByID(legacyID)
+			if !ok || cur == nil {
+				t.Fatalf("missing auth %s", legacyID)
+			}
+			updated := cur.Clone()
+			updated.Metadata["account_uuid"] = accountUUID
+			updated.Metadata["organization_uuid"] = orgUUID
+			if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+				t.Fatalf("Update(%s): %v", legacyID, errUpdate)
+			}
+
+			assertAccountGroupBlocked(t, manager, identifiedID, model, true)
+			assertAccountGroupBlocked(t, manager, identifiedID, otherModel, scope.credentialScope)
+			reg := registry.GetGlobalRegistry()
+			if !reg.IsModelQuotaExceededForClient(identifiedID, model) && !reg.IsModelSuspendedForClient(identifiedID, model) {
+				t.Fatalf("registry still treats sibling %q as available for %q after outgoing group join", identifiedID, model)
+			}
+		})
+	}
+
+	t.Run("storage-independent ReconcileAccountGroupQuotaCooldowns reconciles both directions", func(t *testing.T) {
+		now := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+		model := "claude-account-group-reconcile-model"
+		accountUUID := uuid.NewString()
+		member := &Auth{
+			ID:             "member",
+			Provider:       "claude",
+			Status:         StatusError,
+			Unavailable:    true,
+			NextRetryAfter: now.Add(2 * time.Hour),
+			Metadata:       map[string]any{"account_uuid": accountUUID},
+			ModelStates: map[string]*ModelState{
+				model: {
+					Status:              StatusError,
+					Unavailable:         true,
+					NextRetryAfter:      now.Add(2 * time.Hour),
+					cooldownRecordedSeq: 3,
+					Quota: QuotaState{
+						Exceeded:      true,
+						Reason:        "quota",
+						NextRecoverAt: now.Add(2 * time.Hour),
+					},
+				},
+			},
+		}
+		peer := &Auth{
+			ID:                  "peer",
+			Provider:            "claude",
+			Status:              StatusError,
+			Unavailable:         true,
+			NextRetryAfter:      now.Add(time.Hour),
+			cooldownRecordedSeq: 2,
+			Metadata:            map[string]any{"account_uuid": accountUUID},
+			Quota: QuotaState{
+				Exceeded:      true,
+				Reason:        "credential_quota",
+				NextRecoverAt: now.Add(time.Hour),
+			},
+		}
+
+		memberChanged, changedPeers := ReconcileAccountGroupQuotaCooldowns(member, []*Auth{peer}, now, CredentialResultPolicy{})
+		if !memberChanged {
+			t.Fatal("expected member to inherit peer credential_quota")
+		}
+		if len(changedPeers) != 1 || changedPeers[0] != peer {
+			t.Fatalf("changedPeers = %v, want [peer]", changedPeers)
+		}
+		if member.Quota.Reason != "credential_quota" || !member.Quota.NextRecoverAt.Equal(now.Add(time.Hour)) {
+			t.Fatalf("member.Quota = %+v, want inherited credential_quota", member.Quota)
+		}
+		peerState := existingModelState(peer, model)
+		if peerState == nil || peerState.credentialQuotaShadow == nil || !peerState.credentialQuotaShadow.Quota.NextRecoverAt.Equal(now.Add(2*time.Hour)) {
+			t.Fatalf("peer model state = %+v, want propagated model quota shadow until +2h", peerState)
+		}
+	})
+}

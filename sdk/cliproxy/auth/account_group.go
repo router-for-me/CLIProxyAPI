@@ -431,6 +431,69 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 	return InheritAccountGroupQuotaCooldowns(target, peers, now, CredentialResultPolicy{})
 }
 
+// ReconcileAccountGroupQuotaCooldowns reconciles active credential-wide and model-scoped quota cooldowns in both directions between member and same-group peers without requiring a Manager.
+func ReconcileAccountGroupQuotaCooldowns(member *Auth, peers []*Auth, now time.Time, policy CredentialResultPolicy) (memberChanged bool, changedPeers []*Auth) {
+	memberChanged = InheritAccountGroupQuotaCooldowns(member, peers, now, policy)
+	if member == nil || now.IsZero() || policy.DisableCooling || isAuthDisabled(member) ||
+		hasUnauthorizedAuthFailure(member) || AccountGroupKey(member) == "" {
+		return memberChanged, nil
+	}
+	seen := make(map[*Auth]struct{})
+	appendUnique := func(updated []*Auth) {
+		for _, peer := range updated {
+			if peer == nil {
+				continue
+			}
+			if _, ok := seen[peer]; ok {
+				continue
+			}
+			seen[peer] = struct{}{}
+			changedPeers = append(changedPeers, peer)
+		}
+	}
+	appendUnique(ApplyAccountGroupQuotaCooldown(member, peers, "", true, now, policy))
+	if len(member.ModelStates) > 0 {
+		modelKeys := make([]string, 0, len(member.ModelStates))
+		for modelKey := range member.ModelStates {
+			if modelKey != "" {
+				modelKeys = append(modelKeys, modelKey)
+			}
+		}
+		sort.Strings(modelKeys)
+		for _, modelKey := range modelKeys {
+			appendUnique(ApplyAccountGroupQuotaCooldown(member, peers, modelKey, false, now, policy))
+		}
+	}
+	return memberChanged, changedPeers
+}
+
+// propagateAccountGroupActiveQuotas mirrors any active credential-wide or model-scoped quota held by reporter onto same-group siblings. It must be called without the manager or any auth mutation lock held.
+func (m *Manager) propagateAccountGroupActiveQuotas(ctx context.Context, reporter *Auth) {
+	if m == nil || reporter == nil || accountGroupKey(reporter) == "" || isAuthDisabled(reporter) ||
+		hasUnauthorizedAuthFailure(reporter) || m.cooldownDisabledForAuth(reporter) {
+		return
+	}
+	now := time.Now()
+	if _, _, _, _, ok := extractReporterQuotaCooldown(reporter, "", true, now); ok {
+		m.coolAccountGroupSiblings(ctx, reporter, "", "", true)
+	}
+	if len(reporter.ModelStates) == 0 {
+		return
+	}
+	modelKeys := make([]string, 0, len(reporter.ModelStates))
+	for modelKey := range reporter.ModelStates {
+		if modelKey != "" {
+			modelKeys = append(modelKeys, modelKey)
+		}
+	}
+	sort.Strings(modelKeys)
+	for _, modelKey := range modelKeys {
+		if _, _, _, _, ok := extractReporterQuotaCooldown(reporter, modelKey, false, now); ok {
+			m.coolAccountGroupSiblings(ctx, reporter, modelKey, "", false)
+		}
+	}
+}
+
 // ApplyAccountGroupQuotaCooldown mirrors an active quota cooldown from reporter onto every eligible peer in the same account group without requiring a Manager. Disabled, terminally unauthorized, self, and other-group peers are skipped, and no peers change when policy.DisableCooling is true.
 func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string, credentialScope bool, now time.Time, policy CredentialResultPolicy) []*Auth {
 	group := AccountGroupKey(reporter)

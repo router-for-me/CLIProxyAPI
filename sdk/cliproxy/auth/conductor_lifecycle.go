@@ -361,6 +361,10 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	if inheritedGroupCooldown {
 		projectionSnapshot = authClone.Clone()
 	}
+	var groupSnapshot *Auth
+	if AccountGroupKey(authClone) != "" {
+		groupSnapshot = authClone.Clone()
+	}
 	m.mu.Unlock()
 	releaseMutation()
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
@@ -373,6 +377,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		if !m.applyAuthRegistryProjections(projectionSnapshot, now) {
 			m.scheduleAuthRegistryProjectionResync(projectionSnapshot)
 		}
+	}
+	if groupSnapshot != nil {
+		m.propagateAccountGroupActiveQuotas(ctx, groupSnapshot)
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)
@@ -505,6 +512,7 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(committed.ID)
 	m.hook.OnAuthUpdated(ctx, committed.Clone())
+	m.propagateAccountGroupActiveQuotas(ctx, committed)
 	if persistCooldown {
 		if AccountGroupKey(committed) != "" {
 			if !m.applyAuthRegistryProjections(committed, time.Now()) {
