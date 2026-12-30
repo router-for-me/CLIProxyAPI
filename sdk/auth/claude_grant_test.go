@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -231,5 +233,69 @@ func TestRefreshCredentialStandardClientPreSendErrorDoesNotRejectGrant(t *testin
 	cliproxyauth.ApplyCredentialRefreshFailure(auth, err, time.Now(), cliproxyauth.RefreshFailureOptions{})
 	if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
 		t.Fatalf("pre-send dial failure must not reject grant or require sign-in: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+	}
+}
+
+func TestRefreshCredentialReusesFileTokenStoreJournalResolver(t *testing.T) {
+	baseDir := t.TempDir()
+	subDir := filepath.Join(baseDir, "team")
+	if errMkdir := os.MkdirAll(subDir, 0o700); errMkdir != nil {
+		t.Fatal(errMkdir)
+	}
+	fs := NewFileTokenStore()
+	fs.SetBaseDir(baseDir)
+	prevStore := GetTokenStore()
+	RegisterTokenStore(fs)
+	t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+	const rt, at = "refresh-filestore-0", "access-filestore-0"
+	auth := &cliproxyauth.Auth{
+		ID:       "team/claude.json",
+		Provider: "claude",
+		Attributes: map[string]string{
+			cliproxyauth.AttributePath: filepath.Join(subDir, "claude.json"),
+		},
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  at,
+			"refresh_token": rt,
+			"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		},
+	}
+
+	journal, errJournal := fs.RefreshJournalFor(auth)
+	if errJournal != nil {
+		t.Fatal(errJournal)
+	}
+	var capturedKey string
+	capture := &capturingJournal{RefreshJournal: journal, onClaim: func(key string) { capturedKey = key }}
+	var captureCalls int
+	svc := NewClaudeGrantClient(nil, "", offlineClaudeClient(t, &captureCalls))
+	svc.SetRefreshJournal(capture)
+	if _, err := svc.RefreshTokensForCredential(codexauth.WithRefreshJournal(context.Background(), capture), rt, at, 1); err == nil {
+		t.Fatal("expected offline claim error")
+	}
+	if captureCalls != 1 || capturedKey == "" {
+		t.Fatalf("captureCalls=%d capturedKey=%q, want 1 claim with non-empty key", captureCalls, capturedKey)
+	}
+	newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	receipt := []byte(`{"value":{"access_token":"access-filestore-1","refresh_token":"refresh-filestore-1","expired":"` + newExpiry + `"}}`)
+	if errComplete := journal.RefreshComplete(context.Background(), capturedKey, receipt); errComplete != nil {
+		t.Fatalf("RefreshComplete: %v", errComplete)
+	}
+
+	var calls int
+	res, errAdopt := RefreshCredential(context.Background(), nil, auth, offlineClaudeClient(t, &calls))
+	if errAdopt != nil || !res.Acquired || res.Auth == nil {
+		t.Fatalf("RefreshCredential(filestore resolver) = (%+v, %v), want acquired receipt", res, errAdopt)
+	}
+	if got := res.Auth.Metadata["access_token"]; got != "access-filestore-1" {
+		t.Fatalf("adopted access_token = %v, want access-filestore-1", got)
+	}
+	if calls != 0 {
+		t.Fatalf("receipt adoption sent %d upstream OAuth requests", calls)
+	}
+	if _, errStat := os.Stat(filepath.Join(subDir, ".codex-refresh")); !os.IsNotExist(errStat) {
+		t.Fatalf("expected no subdirectory refresh journal at %s, stat err=%v", filepath.Join(subDir, ".codex-refresh"), errStat)
 	}
 }

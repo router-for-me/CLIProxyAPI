@@ -34,15 +34,27 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 			accessToken = strings.TrimSpace(claudeauth.ReadMetadataString(&auth.Metadata, "accessToken"))
 		}
 		svc := NewClaudeGrantClient(cfg, auth.ProxyURL, client)
-		if cfg == nil || strings.TrimSpace(cfg.AuthDir) == "" {
-			if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
-				svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
-			}
-		}
-		if store := GetTokenStore(); store != nil {
-			if _, isFileStore := store.(*FileTokenStore); !isFileStore {
-				if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
+		if codexauth.RefreshJournalFromContext(ctx) == nil {
+			journalSet := false
+			if store := GetTokenStore(); store != nil {
+				_, isFileStore := store.(*FileTokenStore)
+				if resolver, okResolver := store.(interface {
+					RefreshJournalFor(*cliproxyauth.Auth) (codexauth.RefreshJournal, error)
+				}); okResolver {
+					if !isFileStore || cfg == nil || strings.TrimSpace(cfg.AuthDir) == "" {
+						if journal, errJournal := resolver.RefreshJournalFor(auth); errJournal == nil && journal != nil {
+							svc.SetRefreshJournal(journal)
+							journalSet = true
+						}
+					}
+				} else if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
 					svc.SetRefreshJournal(journal)
+					journalSet = true
+				}
+			}
+			if !journalSet && (cfg == nil || strings.TrimSpace(cfg.AuthDir) == "") {
+				if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+					svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
 				}
 			}
 		}
