@@ -25,7 +25,7 @@ func (p accountGroupPool) all() []string {
 }
 
 func claudeLoginAuth(id, accountUUID string, loggedInAt time.Time) *Auth {
-	metadata := map[string]any{"email": "user@example.com"}
+	metadata := map[string]any{"email": "user@example.com", "refresh_token": "refresh-" + id}
 	if accountUUID != "" {
 		metadata["account_uuid"] = accountUUID
 	}
