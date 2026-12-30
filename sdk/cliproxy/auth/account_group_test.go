@@ -3774,3 +3774,154 @@ func TestCoolAccountGroupSiblingsRejectsTimestampSupersededSnapshot(t *testing.T
 		})
 	}
 }
+
+func TestAccountGroupModelQuotaPreservesAuthOnlyRetry(t *testing.T) {
+	t.Run("model quota copy preserves auth-only 403 across models", func(t *testing.T) {
+		modelA := "claude-account-group-authonly-403-a-" + uuid.NewString()
+		modelB := "claude-account-group-authonly-403-b-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelA, modelB)
+		now := time.Now()
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		initial := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if len(initial.ModelStates) != 0 || !initial.nonQuotaCooldownUntil.After(now.Add(20*time.Minute)) {
+			t.Fatalf("expected auth-only 403 without model states, got modelStates=%d nonQuotaUntil=%v", len(initial.ModelStates), initial.nonQuotaCooldownUntil)
+		}
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, modelA, 5*time.Minute)
+
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		minRetry := now.Add(20 * time.Minute)
+		if !standby.Unavailable || !standby.NextRetryAfter.After(minRetry) ||
+			!standby.credentialRetryAfter.After(minRetry) ||
+			!standby.nonAuthCredentialRetryAfter.After(minRetry) ||
+			standby.nonAuthCredentialLastError == nil ||
+			standby.nonAuthCredentialLastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("auth-only 403 lost during model quota copy: unavailable=%v next=%v credRetry=%v nonAuthRetry=%v nonAuthErr=%+v",
+				standby.Unavailable, standby.NextRetryAfter, standby.credentialRetryAfter, standby.nonAuthCredentialRetryAfter, standby.nonAuthCredentialLastError)
+		}
+		if blocked, _, next := isAuthBlockedForModel(standby, modelB, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelB blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+		if blocked, _, next := isAuthBlockedForModel(standby, modelA, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelA blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+		if blocked, _, _ := isAuthBlockedForModel(standby, modelA, now.Add(6*time.Minute)); !blocked {
+			t.Fatalf("modelA unblocked after 5m shared quota despite 30m auth-only 403")
+		}
+		refreshed := standby.Clone()
+		reconcileAuthGrantCooldownAfterRefresh(refreshed, refreshed.Clone(), true, now)
+		if !refreshed.credentialRetryAfter.After(minRetry) {
+			t.Fatalf("refresh reconciliation dropped auth-only 403: credRetry=%v", refreshed.credentialRetryAfter)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:   pool.aPrimary,
+			Provider: "claude",
+			Model:    modelA,
+			Success:  true,
+		})
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if blocked, _, next := isAuthBlockedForModel(afterRelease, modelA, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelA after release blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+		if blocked, _, next := isAuthBlockedForModel(afterRelease, modelB, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelB after release blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+	})
+
+	t.Run("model quota release fence preserves auth-only 403 across models", func(t *testing.T) {
+		modelA := "claude-account-group-authonly-fence-a-" + uuid.NewString()
+		modelB := "claude-account-group-authonly-fence-b-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelA, modelB)
+		now := time.Now()
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, modelA, 5*time.Minute)
+
+		manager.mu.Lock()
+		standby := manager.auths[pool.aStandby]
+		standby.ModelStates = nil
+		standby.Quota = QuotaState{}
+		standby.Unavailable = false
+		standby.Status = StatusActive
+		standby.NextRetryAfter = time.Time{}
+		standby.LastError = nil
+		standby.StatusMessage = ""
+		standby.credentialRetryAfter = time.Time{}
+		standby.nonQuotaCooldownUntil = time.Time{}
+		standby.nonAuthCredentialRetryAfter = time.Time{}
+		standby.nonAuthCredentialLastError = nil
+		standby.authCredentialRebindUntil = time.Time{}
+		standby.nonAuthCredentialRebindUntil = time.Time{}
+		manager.mu.Unlock()
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:     pool.aPrimary,
+			Provider:   "claude",
+			Model:      modelA,
+			Success:    true,
+			ObservedAt: time.Now().UTC(),
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		minRetry := now.Add(20 * time.Minute)
+		if blocked, _, next := isAuthBlockedForModel(afterRelease, modelA, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelA after fence blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+		if blocked, _, next := isAuthBlockedForModel(afterRelease, modelB, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelB after fence blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+	})
+
+	t.Run("model quota copy preserves refresh-clearable auth-only 401 provenance", func(t *testing.T) {
+		modelA := "claude-account-group-authonly-401-a-" + uuid.NewString()
+		modelB := "claude-account-group-authonly-401-b-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelA, modelB)
+		now := time.Now()
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			Error:           &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, modelA, 5*time.Minute)
+
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		minRetry := now.Add(20 * time.Minute)
+		if !standby.credentialRetryAfter.After(minRetry) ||
+			!standby.authCredentialRebindUntil.After(minRetry) ||
+			!standby.nonAuthCredentialRetryAfter.IsZero() {
+			t.Fatalf("auth-only 401 provenance lost: credRetry=%v authRebind=%v nonAuthRetry=%v",
+				standby.credentialRetryAfter, standby.authCredentialRebindUntil, standby.nonAuthCredentialRetryAfter)
+		}
+		if blocked, _, next := isAuthBlockedForModel(standby, modelB, now); !blocked || !next.After(minRetry) {
+			t.Fatalf("modelB blocked=%v next=%v, want blocked past %v", blocked, next, minRetry)
+		}
+		refreshed := standby.Clone()
+		reconcileAuthGrantCooldownAfterRefresh(refreshed, refreshed.Clone(), true, now)
+		if !refreshed.credentialRetryAfter.IsZero() {
+			t.Fatalf("refresh reconciliation did not clear auth-only 401 credRetry=%v", refreshed.credentialRetryAfter)
+		}
+		if st := existingModelState(refreshed, modelA); st == nil || !st.Quota.Exceeded || !st.Quota.NextRecoverAt.After(now) {
+			t.Fatalf("refresh reconciliation lost modelA quota: %+v", st)
+		}
+	})
+}

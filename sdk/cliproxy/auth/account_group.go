@@ -323,6 +323,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 	}
 	if state == nil {
 		if recoverySeq > 0 || !releaseObservedAt.IsZero() {
+			promoted := preserveAuthOnlyRetryBeforeModelState(sibling, now)
 			state = ensureModelState(sibling, modelKey)
 			state.Status = StatusActive
 			state.quotaResetSeq = recoverySeq
@@ -330,6 +331,7 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 				state.QuotaResetFenceAt = releaseObservedAt
 				return true
 			}
+			return promoted
 		}
 		return false
 	}
@@ -997,6 +999,49 @@ func restoreModelNonQuotaAfterQuotaRelease(state *ModelState, now time.Time) boo
 	return true
 }
 
+func preserveAuthOnlyRetryBeforeModelState(sibling *Auth, now time.Time) bool {
+	if sibling == nil || len(sibling.ModelStates) > 0 {
+		return false
+	}
+	retryUntil := sibling.nonQuotaCooldownUntil
+	if !retryUntil.After(now) && sibling.Unavailable && sibling.NextRetryAfter.After(now) &&
+		!(sibling.Quota.Exceeded && (sibling.Quota.Reason == "credential_quota" || sibling.Quota.Reason == "quota")) {
+		retryUntil = sibling.NextRetryAfter
+	}
+	if !retryUntil.After(now) {
+		return false
+	}
+	if retryUntil.After(sibling.credentialRetryAfter) {
+		sibling.credentialRetryAfter = retryUntil
+	}
+	priorErr := sibling.LastError
+	if priorErr == nil || isQuotaCooldownResultError(priorErr) {
+		priorErr = sibling.nonAuthCredentialLastError
+	}
+	if priorErr != nil && !isQuotaCooldownResultError(priorErr) {
+		if isRefreshClearableCredentialError(priorErr) {
+			if retryUntil.After(sibling.authCredentialRebindUntil) {
+				sibling.authCredentialRebindUntil = retryUntil
+			}
+		} else {
+			if retryUntil.After(sibling.nonAuthCredentialRetryAfter) {
+				sibling.nonAuthCredentialRetryAfter = retryUntil
+				sibling.nonAuthCredentialLastError = cloneError(priorErr)
+			} else if sibling.nonAuthCredentialLastError == nil {
+				sibling.nonAuthCredentialLastError = cloneError(priorErr)
+			}
+			if shouldRebindSessionAffinityOnError(priorErr) && retryUntil.After(sibling.nonAuthCredentialRebindUntil) {
+				sibling.nonAuthCredentialRebindUntil = retryUntil
+			}
+		}
+	} else if !sibling.authCredentialRebindUntil.After(now) {
+		if retryUntil.After(sibling.nonAuthCredentialRetryAfter) {
+			sibling.nonAuthCredentialRetryAfter = retryUntil
+		}
+	}
+	return true
+}
+
 // applySiblingModelQuota cools modelKey on sibling until cooldown.NextRecoverAt and reports whether anything changed. The caller holds the manager lock.
 func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState, lastErr *Error, statusMessage string, seq uint64, observedAt, now time.Time) bool {
 	if seq > 0 && sibling.quotaResetSeq > 0 && seq <= sibling.quotaResetSeq {
@@ -1022,6 +1067,7 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 			}
 		}
 	}
+	preserveAuthOnlyRetryBeforeModelState(sibling, now)
 	state := ensureModelState(sibling, modelKey)
 	if state.Status == StatusDisabled {
 		return false
