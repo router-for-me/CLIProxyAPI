@@ -1427,3 +1427,124 @@ func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T)
 		}
 	})
 }
+
+func TestClaudeAccountGroupingRefreshesSchedulerViewWhenIdentityPopulated(t *testing.T) {
+	t.Run("round-robin and fill-first collapse once account identity is populated", func(t *testing.T) {
+		model := "claude-account-group-identity-" + uuid.NewString()
+		prefix := uuid.NewString()
+		primaryID := prefix + "-a-2"
+		standbyID := prefix + "-a-1"
+		first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+		manager := NewManager(nil, nil, nil)
+		manager.SetSelector(&RoundRobinSelector{})
+		manager.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+		for _, auth := range []*Auth{
+			claudeLoginAuth(primaryID, "", first),
+			claudeLoginAuth(standbyID, "", first.Add(time.Hour)),
+		} {
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: model}})
+			authID := auth.ID
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errRegister)
+			}
+		}
+
+		viewGrouped := func() bool {
+			manager.scheduler.mu.Lock()
+			defer manager.scheduler.mu.Unlock()
+			ps := manager.scheduler.providers["claude"]
+			if ps == nil {
+				return false
+			}
+			shard := ps.modelShards[canonicalModelLookupKey(model)]
+			if shard == nil {
+				return false
+			}
+			for _, bucket := range shard.readyByPriority {
+				if bucket != nil && bucket.all.accountGrouped {
+					return true
+				}
+			}
+			return false
+		}
+
+		assertPickedExactly(t, pickedSet(t, manager, accountGroupPickPaths[0], model, 4), primaryID, standbyID)
+		if viewGrouped() {
+			t.Fatal("expected accountGrouped=false before account identity is populated")
+		}
+
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		for _, id := range []string{primaryID, standbyID} {
+			cur, ok := manager.GetByID(id)
+			if !ok || cur == nil {
+				t.Fatalf("missing auth %s", id)
+			}
+			updated := cur.Clone()
+			updated.Metadata["account_uuid"] = accountUUID
+			updated.Metadata["organization_uuid"] = orgUUID
+			if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+				t.Fatalf("Update(%s): %v", id, errUpdate)
+			}
+		}
+
+		if !viewGrouped() {
+			t.Fatal("expected accountGrouped=true after account identity is populated")
+		}
+		assertPickedExactly(t, pickedSet(t, manager, accountGroupPickPaths[0], model, 4), primaryID)
+
+		manager.scheduler.mu.Lock()
+		shard := manager.scheduler.providers["claude"].modelShards[canonicalModelLookupKey(model)]
+		ffPicked := shard.pickReadyLocked(false, schedulerStrategyFillFirst, nil)
+		manager.scheduler.mu.Unlock()
+		if ffPicked == nil || ffPicked.ID != primaryID {
+			t.Fatalf("fill-first pick after identity update = %v, want %s", ffPicked, primaryID)
+		}
+	})
+
+	t.Run("legacy login inherits active group cooldown when identity is populated", func(t *testing.T) {
+		model := "claude-account-group-rejoin-" + uuid.NewString()
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		identifiedID := uuid.NewString() + "-identified"
+		legacyID := uuid.NewString() + "-legacy"
+		first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+		manager := NewManager(nil, nil, nil)
+		manager.SetSelector(&RoundRobinSelector{})
+		manager.RegisterExecutor(schedulerTestExecutor{provider: "claude"})
+		identified := claudeLoginAuth(identifiedID, accountUUID, first)
+		identified.Metadata["organization_uuid"] = orgUUID
+		legacy := claudeLoginAuth(legacyID, "", first.Add(time.Hour))
+		for _, auth := range []*Auth{identified, legacy} {
+			registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: model}})
+			authID := auth.ID
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+			if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errRegister)
+			}
+		}
+
+		markAccountGroupQuota(manager, identifiedID, true, model, time.Hour)
+		assertAccountGroupBlocked(t, manager, legacyID, model, false)
+
+		cur, ok := manager.GetByID(legacyID)
+		if !ok || cur == nil {
+			t.Fatalf("missing auth %s", legacyID)
+		}
+		updated := cur.Clone()
+		updated.Metadata["account_uuid"] = accountUUID
+		updated.Metadata["organization_uuid"] = orgUUID
+		if _, errUpdate := manager.Update(WithSkipPersist(context.Background()), updated); errUpdate != nil {
+			t.Fatalf("Update(%s): %v", legacyID, errUpdate)
+		}
+
+		assertAccountGroupBlocked(t, manager, legacyID, model, true)
+		reg := registry.GetGlobalRegistry()
+		if !reg.IsModelQuotaExceededForClient(legacyID, model) && !reg.IsModelSuspendedForClient(legacyID, model) {
+			t.Fatalf("registry still treats rejoined login %q as available for %q", legacyID, model)
+		}
+	})
+}

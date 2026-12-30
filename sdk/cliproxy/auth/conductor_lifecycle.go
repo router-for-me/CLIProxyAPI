@@ -506,6 +506,11 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 	m.queueRefreshReschedule(committed.ID)
 	m.hook.OnAuthUpdated(ctx, committed.Clone())
 	if persistCooldown {
+		if AccountGroupKey(committed) != "" {
+			if !m.applyAuthRegistryProjections(committed, time.Now()) {
+				m.scheduleAuthRegistryProjectionResync(committed)
+			}
+		}
 		m.persistCooldownStates(context.Background())
 	}
 }
@@ -1071,6 +1076,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 	} else if isFileSnapshot && !auth.Disabled && auth.Status != StatusDisabled {
 		if reconcileOrphanedAuthUnavailable(auth, now) {
+			cooldownStateChanged = true
+		}
+	}
+	if !auth.Disabled && auth.Status != StatusDisabled && AccountGroupKey(auth) != "" &&
+		(AccountGroupKey(auth) != AccountGroupKey(existingBeforeSave) ||
+			existingBeforeSave.Disabled ||
+			existingBeforeSave.Status == StatusDisabled ||
+			hasUnauthorizedAuthFailure(existingBeforeSave)) {
+		if m.inheritAccountGroupCooldownsLocked(auth, now) {
 			cooldownStateChanged = true
 		}
 	}

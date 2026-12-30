@@ -1155,10 +1155,10 @@ func (s *authScheduler) upsertAuthResultLocked(auth *Auth, targetModels []string
 	}
 	isBlocked := isCredentialBlocked(auth, modelCount, now)
 	credentialAvailabilityChanged := wasBlocked != isBlocked
+	accountGroupChanged := existingMeta != nil && existingMeta.accountGroup != meta.accountGroup
 
-	if modelSetChanged || credentialScoped || credentialAvailabilityChanged || len(targetModels) == 0 {
-		// Synchronize all shards when model sets change, when failures are credential-scoped,
-		// or when credential-level availability transitioned.
+	if modelSetChanged || credentialScoped || credentialAvailabilityChanged || accountGroupChanged || len(targetModels) == 0 {
+		// Synchronize all shards when model sets change, when failures are credential-scoped, when account grouping changes, or when credential-level availability transitioned.
 		providerState.upsertAuthForModelsLocked(meta, nil, true, now)
 	} else {
 		providerState.upsertAuthForModelsLocked(meta, targetModels, credentialScoped, now)
@@ -1391,9 +1391,11 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 	previousNextRetryAt := entry.nextRetryAt
 	previousPriority := 0
 	previousWebsocketEnabled := false
+	previousAccountGroup := ""
 	if entry.meta != nil {
 		previousPriority = entry.meta.priority
 		previousWebsocketEnabled = entry.meta.websocketEnabled
+		previousAccountGroup = entry.meta.accountGroup
 	}
 
 	entry.meta = meta
@@ -1415,7 +1417,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry.nextRetryAt = next
 	}
 
-	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority && previousWebsocketEnabled == meta.websocketEnabled {
+	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority && previousWebsocketEnabled == meta.websocketEnabled && previousAccountGroup == meta.accountGroup {
 		return
 	}
 	m.rebuildIndexesLocked()
