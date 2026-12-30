@@ -241,7 +241,7 @@ func (h *Handler) requestAnthropicToken(c *gin.Context, alwaysTrackOutcome bool)
 		// Create token storage
 		tokenStorage := anthropicAuth.CreateTokenStorage(bundle)
 		// The login time is set here, so merging an earlier save of this credential keeps it.
-		metadata := claude.LoginMetadata(tokenStorage, time.Now())
+		metadata := sdkAuth.ClaudeLoginMetadataFromStorage(tokenStorage, time.Now())
 		fileName := claude.CredentialFileName(tokenStorage.Email, tokenStorage.OrganizationUUID, tokenStorage.AccountUUID)
 		record := &coreauth.Auth{
 			ID:       fileName,

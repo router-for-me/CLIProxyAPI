@@ -214,7 +214,7 @@ func buildClaudeLoginRecord(authSvc *claude.ClaudeAuth, authBundle *claude.Claud
 	}
 
 	fileName := claude.CredentialFileName(tokenStorage.Email, tokenStorage.OrganizationUUID, tokenStorage.AccountUUID)
-	metadata := claude.LoginMetadata(tokenStorage, time.Now())
+	metadata := ClaudeLoginMetadataFromStorage(tokenStorage, time.Now())
 
 	return &coreauth.Auth{
 		ID:       fileName,
