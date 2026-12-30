@@ -1028,7 +1028,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 	}
 
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func() {
 		defer close(out)
 		defer reporter.EnsurePublished(ctx)
@@ -1097,8 +1097,12 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				commitReplay()
 			}
 			for i := range lines {
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             lines[i],
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+				case out <- chunk:
 					if len(lines[i]) > 0 {
 						zeroOutputGuard.MarkEmitted()
 					}
@@ -1326,8 +1330,12 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		})
 		commitReplay()
 		for i := range lines {
+			chunk := cliproxyexecutor.StreamChunk{
+				Payload:             lines[i],
+				PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+			}
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+			case out <- chunk:
 			case <-ctx.Done():
 				return
 			}
@@ -1482,7 +1490,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 	}
 
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func() {
 		defer close(out)
 		defer reporter.EnsurePublished(ctx)
@@ -1551,8 +1559,12 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				commitReplay()
 			}
 			for i := range lines {
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             lines[i],
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+				case out <- chunk:
 					if len(lines[i]) > 0 {
 						zeroOutputGuard.MarkEmitted()
 					}
@@ -1780,8 +1792,12 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		})
 		commitReplay()
 		for i := range lines {
+			chunk := cliproxyexecutor.StreamChunk{
+				Payload:             lines[i],
+				PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+			}
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: lines[i]}:
+			case out <- chunk:
 			case <-ctx.Done():
 				return
 			}
