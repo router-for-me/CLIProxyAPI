@@ -5556,3 +5556,164 @@ func TestAccountGroupCredentialScopedQuotaRespectsModelRecoveryFence(t *testing.
 		t.Fatalf("expected credential_quota on both logins after fresh cred 429: b=%+v a=%+v", b.Quota, a.Quota)
 	}
 }
+
+func TestAccountGroupRetainsAuthOnlyFailureAfterModelQuotaCopy(t *testing.T) {
+	t.Run("auth-only 403 after model quota copy survives sibling recovery", func(t *testing.T) {
+		modelA := "claude-account-group-late-authonly-403-a-" + uuid.NewString()
+		modelB := "claude-account-group-late-authonly-403-b-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelA, modelB)
+		now := time.Now()
+		minRetry := now.Add(20 * time.Minute)
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, modelA, 5*time.Minute)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(mustAccountGroupAuth(t, manager, pool.aStandby), model, now); !blocked || !next.After(minRetry) {
+				t.Fatalf("before release %s blocked=%v next=%v, want blocked past %v", model, blocked, next, minRetry)
+			}
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        modelA,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !afterRelease.Unavailable || afterRelease.Status != StatusError ||
+			!afterRelease.NextRetryAfter.After(minRetry) ||
+			afterRelease.LastError == nil || afterRelease.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("auth-only 403 lost after sibling recovery: unavailable=%v status=%s next=%v lastErr=%+v",
+				afterRelease.Unavailable, afterRelease.Status, afterRelease.NextRetryAfter, afterRelease.LastError)
+		}
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(afterRelease, model, now); !blocked || !next.After(minRetry) {
+				t.Fatalf("after release %s blocked=%v next=%v, want blocked past %v", model, blocked, next, minRetry)
+			}
+		}
+
+		refreshed := afterRelease.Clone()
+		if reconcileAuthGrantCooldownAfterRefresh(refreshed, afterRelease, true, now) {
+			t.Fatalf("expected reconcileAuthGrantCooldownAfterRefresh to preserve auth-only 403")
+		}
+		if !refreshed.Unavailable || !refreshed.NextRetryAfter.After(minRetry) {
+			t.Fatalf("auth-only 403 cleared by refresh: unavailable=%v next=%v", refreshed.Unavailable, refreshed.NextRetryAfter)
+		}
+	})
+
+	t.Run("auth-only 401 after model quota copy survives sibling recovery and clears on refresh", func(t *testing.T) {
+		modelA := "claude-account-group-late-authonly-401-a-" + uuid.NewString()
+		modelB := "claude-account-group-late-authonly-401-b-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, modelA, modelB)
+		now := time.Now()
+		minRetry := now.Add(20 * time.Minute)
+
+		markAccountGroupQuota(manager, pool.aPrimary, false, modelA, 5*time.Minute)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			Error:           &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        modelA,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !afterRelease.Unavailable || afterRelease.Status != StatusError ||
+			!afterRelease.NextRetryAfter.After(minRetry) ||
+			!afterRelease.authCredentialRebindUntil.After(minRetry) ||
+			afterRelease.LastError == nil || afterRelease.LastError.HTTPStatus != http.StatusUnauthorized {
+			t.Fatalf("auth-only 401 lost after sibling recovery: unavailable=%v status=%s next=%v authRebind=%v lastErr=%+v",
+				afterRelease.Unavailable, afterRelease.Status, afterRelease.NextRetryAfter, afterRelease.authCredentialRebindUntil, afterRelease.LastError)
+		}
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(afterRelease, model, now); !blocked || !next.After(minRetry) {
+				t.Fatalf("after release %s blocked=%v next=%v, want blocked past %v", model, blocked, next, minRetry)
+			}
+		}
+
+		refreshed := afterRelease.Clone()
+		if !reconcileAuthGrantCooldownAfterRefresh(refreshed, afterRelease, true, now) {
+			t.Fatalf("expected reconcileAuthGrantCooldownAfterRefresh to clear auth-only 401")
+		}
+		if refreshed.Unavailable || !refreshed.NextRetryAfter.IsZero() ||
+			!refreshed.credentialRetryAfter.IsZero() || !refreshed.nonQuotaCooldownUntil.IsZero() ||
+			!refreshed.authCredentialRebindUntil.IsZero() {
+			t.Fatalf("auth-only 401 remained after refresh: unavailable=%v next=%v credRetry=%v nonQuota=%v authRebind=%v",
+				refreshed.Unavailable, refreshed.NextRetryAfter, refreshed.credentialRetryAfter, refreshed.nonQuotaCooldownUntil, refreshed.authCredentialRebindUntil)
+		}
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(refreshed, model, now); blocked {
+				t.Fatalf("after refresh %s remained blocked until %v", model, next)
+			}
+		}
+	})
+
+	t.Run("standalone model release preserves pre-existing nonQuotaCooldownUntil without credentialRetryAfter", func(t *testing.T) {
+		base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		t1 := base.Add(10 * time.Second)
+		t2 := base.Add(20 * time.Second)
+		retry5m := 5 * time.Minute
+		modelA := "claude-account-group-standalone-late-403-a"
+		modelB := "claude-account-group-standalone-late-403-b"
+		policy := CredentialResultPolicy{}
+
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth("standalone-late-403-a", accountUUID, base)
+		b := claudeLoginAuth("standalone-late-403-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+
+		ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           modelA,
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry5m,
+			ObservedAt:      t1,
+			Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+		}, t1, policy)
+
+		wantUntil := t1.Add(30 * time.Minute)
+		b.nonQuotaCooldownUntil = wantUntil
+		b.LastError = &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"}
+		b.StatusMessage = "payment_required"
+		b.credentialRetryAfter = time.Time{}
+
+		ApplyAccountGroupQuotaRelease(a, []*Auth{b}, modelA, false, 0, t2, t1.Add(time.Second), t2, policy)
+		if !b.Unavailable || b.Status != StatusError ||
+			!b.NextRetryAfter.Equal(wantUntil) ||
+			!b.credentialRetryAfter.Equal(wantUntil) ||
+			b.LastError == nil || b.LastError.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("standalone model release lost pre-existing nonQuotaCooldownUntil: unavailable=%v status=%s next=%v credRetry=%v lastErr=%+v",
+				b.Unavailable, b.Status, b.NextRetryAfter, b.credentialRetryAfter, b.LastError)
+		}
+		for _, model := range []string{modelA, modelB} {
+			if blocked, _, next := isAuthBlockedForModel(b, model, t2); !blocked || !next.Equal(wantUntil) {
+				t.Fatalf("after standalone release %s blocked=%v next=%v, want blocked until %v", model, blocked, next, wantUntil)
+			}
+		}
+	})
+}

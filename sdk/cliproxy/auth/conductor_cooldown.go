@@ -3726,7 +3726,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						}
 					}
 				} else {
-					if result.CredentialScope && !disableCooling && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
+					if (result.CredentialScope || (AccountGroupKey(auth) != "" && len(auth.ModelStates) > 0)) && !disableCooling && !shouldSkipCredentialCooldown(result.Error) && !ownAuthRetryDeadline.IsZero() && ownAuthRetryDeadline.After(now) {
 						if ownAuthRetryDeadline.After(auth.credentialRetryAfter) {
 							auth.credentialRetryAfter = ownAuthRetryDeadline
 						}
