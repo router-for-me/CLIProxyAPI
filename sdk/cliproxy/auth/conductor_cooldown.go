@@ -2925,6 +2925,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			if recoverySeq > auth.quotaResetSeq {
 				auth.quotaResetSeq = recoverySeq
 			}
+			if !result.ObservedAt.IsZero() {
+				auth.QuotaResetAt = laterTime(auth.QuotaResetAt, result.ObservedAt)
+			}
 		}
 		if result.CompletedResponse && !result.SkipQuotaObservation && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
 			auth.InferenceVerified = true
@@ -2987,6 +2990,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				effect.releasedModelQuota = true
 				if recoverySeq > state.quotaResetSeq {
 					state.quotaResetSeq = recoverySeq
+				}
+				if !result.ObservedAt.IsZero() {
+					state.QuotaResetFenceAt = laterTime(state.QuotaResetFenceAt, result.ObservedAt)
 				}
 			}
 			if modelWasActive && recoverySeq > state.availabilityRecoveredSeq {

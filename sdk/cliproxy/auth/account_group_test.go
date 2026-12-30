@@ -2122,3 +2122,145 @@ func TestClaudeAccountGroupingReleasesWrappedModelQuotaAfterCredentialQuotaExpir
 		}
 	})
 }
+
+func TestAccountGroupStandaloneReleaseFencesPreVerifySibling429(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	retryAfter := 5 * time.Minute
+	model := "claude-account-group-reset-fence"
+
+	newPair := func() (*Auth, *Auth) {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a := claudeLoginAuth("fence-a", accountUUID, base)
+		b := claudeLoginAuth("fence-b", accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+		return a, b
+	}
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+		clearSibling    bool
+	}{
+		{name: "credential scoped", credentialScope: true, clearSibling: false},
+		{name: "credential scoped uncooled sibling", credentialScope: true, clearSibling: true},
+		{name: "model scoped", credentialScope: false, clearSibling: false},
+		{name: "model scoped uncooled sibling", credentialScope: false, clearSibling: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := newPair()
+			_, cooled := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t0,
+				ObservedAt:      t1,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+			}, t1, CredentialResultPolicy{})
+			if len(cooled) != 1 || cooled[0] != b {
+				t.Fatalf("cooldown changed = %v, want [b]", cooled)
+			}
+			if tc.clearSibling {
+				a.Quota = QuotaState{}
+				a.ModelStates = nil
+				a.CredentialObservedAt = time.Time{}
+				a.Unavailable = false
+				a.Status = StatusActive
+				a.LastError = nil
+				a.StatusMessage = ""
+			}
+
+			_, released := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, Result{
+				AuthID:            b.ID,
+				Provider:          "claude",
+				Model:             model,
+				Success:           true,
+				OperatorVerify:    tc.credentialScope,
+				CompletedResponse: tc.credentialScope,
+				StartedAt:         t1.Add(5 * time.Second),
+				ObservedAt:        t2,
+			}, t2, CredentialResultPolicy{})
+			if len(released) != 1 || released[0] != a {
+				t.Fatalf("release changed = %v, want [a]", released)
+			}
+			if tc.credentialScope {
+				if !a.QuotaResetAt.Equal(t2) || !b.QuotaResetAt.Equal(t2) {
+					t.Fatalf("credential reset fences = (a:%v b:%v), want %v", a.QuotaResetAt, b.QuotaResetAt, t2)
+				}
+			} else {
+				stA := existingModelState(a, model)
+				stB := existingModelState(b, model)
+				if stA == nil || !stA.QuotaResetFenceAt.Equal(t2) || stB == nil || !stB.QuotaResetFenceAt.Equal(t2) {
+					t.Fatalf("model reset fences = (a:%+v b:%+v), want %v", stA, stB, t2)
+				}
+			}
+
+			preVerify := func(reporter, peer *Auth) {
+				_, staleChanged := ApplyCredentialResultToAccountGroup(reporter, []*Auth{peer}, Result{
+					AuthID:          reporter.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &retryAfter,
+					StartedAt:       t1.Add(2 * time.Second),
+					ObservedAt:      t3,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late pre-verify 429"},
+				}, t3, CredentialResultPolicy{})
+				if len(staleChanged) != 0 {
+					t.Fatalf("late pre-verify 429 on %s propagated: %v", reporter.ID, staleChanged)
+				}
+				if tc.credentialScope {
+					if reporter.Quota.Exceeded || peer.Quota.Exceeded {
+						t.Fatalf("late pre-verify 429 re-cooled credential quota: reporter=%+v peer=%+v", reporter.Quota, peer.Quota)
+					}
+				} else {
+					if st := existingModelState(reporter, model); st != nil && st.Quota.Exceeded {
+						t.Fatalf("late pre-verify 429 re-cooled reporter model quota: %+v", st.Quota)
+					}
+					if st := existingModelState(peer, model); st != nil && st.Quota.Exceeded {
+						t.Fatalf("late pre-verify 429 re-cooled peer model quota: %+v", st.Quota)
+					}
+				}
+			}
+			preVerify(a, b)
+			preVerify(b, a)
+
+			// A fresh post-verify 429 on the sibling must still cool both logins.
+			_, freshChanged := ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+				AuthID:          a.ID,
+				Provider:        "claude",
+				Model:           model,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				StartedAt:       t2.Add(time.Second),
+				ObservedAt:      t4,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "fresh post-verify 429"},
+			}, t4, CredentialResultPolicy{})
+			if len(freshChanged) != 1 || freshChanged[0] != b {
+				t.Fatalf("fresh post-verify 429 changed = %v, want [b]", freshChanged)
+			}
+			if tc.credentialScope {
+				if !a.Quota.Exceeded || !b.Quota.Exceeded {
+					t.Fatalf("fresh post-verify 429 did not cool both logins: a=%+v b=%+v", a.Quota, b.Quota)
+				}
+			} else {
+				stA := existingModelState(a, model)
+				stB := existingModelState(b, model)
+				if stA == nil || !stA.Quota.Exceeded || stB == nil || !stB.Quota.Exceeded {
+					t.Fatalf("fresh post-verify 429 did not cool model on both logins: a=%+v b=%+v", stA, stB)
+				}
+			}
+		})
+	}
+}
