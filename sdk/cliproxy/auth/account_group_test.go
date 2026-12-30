@@ -5717,3 +5717,76 @@ func TestAccountGroupRetainsAuthOnlyFailureAfterModelQuotaCopy(t *testing.T) {
 		}
 	})
 }
+
+func TestWeightedRoundRobinReserveCandidatesGroupsAccountLogins(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	accountA := uuid.NewString()
+	accountB := uuid.NewString()
+
+	newPool := func() (*Auth, *Auth, *Auth) {
+		aPrimary := claudeLoginAuth("wrr-reserve-a1", accountA, base)
+		aStandby := claudeLoginAuth("wrr-reserve-a2", accountA, base.Add(time.Minute))
+		b1 := claudeLoginAuth("wrr-reserve-b1", accountB, base.Add(2*time.Minute))
+		return aPrimary, aStandby, b1
+	}
+
+	t.Run("unbound reservations balance by account and skip standby", func(t *testing.T) {
+		aPrimary, aStandby, b1 := newPool()
+		candidates := []*Auth{aPrimary, aStandby, b1}
+		selector := &WeightedRoundRobinSelector{}
+		counts := make(map[string]int)
+		for range 6 {
+			id, finish := selector.ReserveCandidates("claude:test-model", candidates, "")
+			if id == "" || finish == nil {
+				t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+			}
+			finish(true)
+			counts[id]++
+		}
+		if counts[aPrimary.ID] != 3 || counts[b1.ID] != 3 || counts[aStandby.ID] != 0 {
+			t.Fatalf("reservation counts = %v, want {%s:3 %s:3 %s:0}", counts, aPrimary.ID, b1.ID, aStandby.ID)
+		}
+	})
+
+	t.Run("bound standby reservation returns standby and charges account leader", func(t *testing.T) {
+		aPrimary, aStandby, b1 := newPool()
+		candidates := []*Auth{aPrimary, aStandby, b1}
+		selector := &WeightedRoundRobinSelector{}
+
+		id, finish := selector.ReserveCandidates("claude:test-model", candidates, aStandby.ID)
+		if id != aStandby.ID || finish == nil {
+			t.Fatalf("bound ReserveCandidates = (%q, %v), want (%q, non-nil)", id, finish, aStandby.ID)
+		}
+		finish(true)
+
+		nextID, nextFinish := selector.ReserveCandidates("claude:test-model", candidates, "")
+		if nextID != b1.ID || nextFinish == nil {
+			t.Fatalf("next unbound ReserveCandidates = (%q, %v), want (%q, non-nil)", nextID, nextFinish, b1.ID)
+		}
+		nextFinish(true)
+	})
+
+	t.Run("zero-weight primary promotes standby and rejects zero-weight bound", func(t *testing.T) {
+		aPrimary, aStandby, b1 := newPool()
+		aPrimary.Attributes = map[string]string{AttributeWeight: "0"}
+		candidates := []*Auth{aPrimary, aStandby, b1}
+		selector := &WeightedRoundRobinSelector{}
+
+		if id, finish := selector.ReserveCandidates("claude:test-model", candidates, aPrimary.ID); id != "" || finish != nil {
+			t.Fatalf("zero-weight bound ReserveCandidates = (%q, %v), want (\"\", nil)", id, finish)
+		}
+
+		counts := make(map[string]int)
+		for range 4 {
+			id, finish := selector.ReserveCandidates("claude:test-model", candidates, "")
+			if id == "" || finish == nil {
+				t.Fatalf("ReserveCandidates returned empty (%q, %v)", id, finish)
+			}
+			finish(true)
+			counts[id]++
+		}
+		if counts[aStandby.ID] != 2 || counts[b1.ID] != 2 || counts[aPrimary.ID] != 0 {
+			t.Fatalf("reservation counts = %v, want {%s:2 %s:2 %s:0}", counts, aStandby.ID, b1.ID, aPrimary.ID)
+		}
+	})
+}

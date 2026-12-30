@@ -139,16 +139,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 		if !boundPresent {
 			return nil, nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
 		}
-		available = collapseAccountGroups(available)
-		authID = bound.ID
-		if boundGroup := accountGroupKey(bound); boundGroup != "" {
-			for _, candidate := range available {
-				if accountGroupKey(candidate) == boundGroup {
-					authID = candidate.ID
-					break
-				}
-			}
-		}
+		available, authID = collapseWeightedCandidates(available, bound)
 	}
 	priority := inferredWeightedPoolPriority(available)
 	key := provider + ":" + canonicalModelLookupKey(weightedSelectorStateModel(ctx, model))
@@ -942,13 +933,45 @@ func (s *weightedPoolState) boundCredits(totalWeight int64) {
 	}
 }
 
-// ReserveCandidates selects from the caller's authorized, available, same-priority
-// credentials. A host can defer charging the selected key until atomic admission.
-// Call finish exactly once with the outcome of admission.
+func collapseWeightedCandidates(candidates []*Auth, bound *Auth) ([]*Auth, string) {
+	collapsed := collapseAccountGroups(candidates)
+	if bound == nil {
+		return collapsed, ""
+	}
+	chargeID := bound.ID
+	if boundGroup := accountGroupKey(bound); boundGroup != "" {
+		for _, candidate := range collapsed {
+			if accountGroupKey(candidate) == boundGroup {
+				chargeID = candidate.ID
+				break
+			}
+		}
+	}
+	return collapsed, chargeID
+}
+
+// ReserveCandidates selects from the caller's authorized, available, same-priority credentials. A host can defer charging the selected key until atomic admission. Call finish exactly once with the outcome of admission.
 func (s *WeightedRoundRobinSelector) ReserveCandidates(route string, candidates []*Auth, boundID string) (string, func(bool)) {
-	picked, reservation := s.reserveScoped(route, inferredWeightedPoolPriority(candidates), "", candidates, boundID)
+	eligible := positiveWeightAuths(candidates)
+	var bound *Auth
+	if boundID != "" {
+		for _, auth := range eligible {
+			if auth != nil && auth.ID == boundID {
+				bound = auth
+				break
+			}
+		}
+		if bound == nil {
+			return "", nil
+		}
+	}
+	collapsed, chargeID := collapseWeightedCandidates(eligible, bound)
+	picked, reservation := s.reserveScoped(route, inferredWeightedPoolPriority(collapsed), "", collapsed, chargeID)
 	if picked == nil {
 		return "", nil
+	}
+	if bound != nil {
+		return bound.ID, reservation.finish
 	}
 	return picked.ID, reservation.finish
 }
