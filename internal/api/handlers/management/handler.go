@@ -44,6 +44,7 @@ type Handler struct {
 	reloadMu                sync.Mutex
 	reloadGeneration        uint64
 	appliedReloadGeneration uint64
+	configRevision          uint64 // Accepted runtime reloads since startup, independent of disk writes.
 	attemptsMu              sync.Mutex
 	failedAttempts          map[string]*attemptInfo // keyed by client IP
 	authManager             *coreauth.Manager
@@ -144,6 +145,7 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
 	}
 	h.cfg = cloned
+	h.configRevision++
 	nextSecretHash := ""
 	if cloned != nil {
 		nextSecretHash = cloned.RemoteManagement.SecretKey

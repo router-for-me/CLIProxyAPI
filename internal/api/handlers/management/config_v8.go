@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -17,6 +18,37 @@ import (
 
 // ConfigV8ContextKey marks operations registered by the v8 API that save configuration.
 const ConfigV8ContextKey = "management.config-v8"
+
+// GetStoredConfigV8 returns the exact file, including comments and additional
+// YAML documents. Even an invalid file can be backed up before it is repaired.
+func (h *Handler) GetStoredConfigV8(c *gin.Context) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	snapshot, err := config.ReadConfigFileSnapshot(h.configFilePath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "read_failed"})
+		return
+	}
+	hash := snapshot.SourceHash()
+	c.Header("Cache-Control", "no-store")
+	c.Header("ETag", configV8ETag(hash))
+	c.Header("X-CPA-Config-Revision", strconv.FormatUint(h.configRevision, 10))
+	if !ifMatchSatisfied(c.Request.Header.Values("If-Match"), hash) {
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": "precondition_failed"})
+		return
+	}
+	data := snapshot.Bytes()
+	layout := "unknown"
+	if doc, errDecode := config.DecodeFirstConfigDocument(data); errDecode == nil && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+		layout = "legacy"
+		if config.IsV8ConfigLayout(doc.Content[0]) {
+			layout = "v8"
+		}
+	}
+	c.Header("X-CPA-Config-Layout", layout)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, configYAMLContentType(data), data)
+}
 
 // ConfigV8 serves the persisted configuration using v8 names. GET is a view;
 // only a successful configuration mutation migrates the stored document.
@@ -70,6 +102,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		parts = strings.Split(path, "/")
 	}
 	if c.Request.Method == http.MethodGet {
+		c.Header("X-CPA-Config-Revision", strconv.FormatUint(h.configRevision, 10))
 		id, errID := config.ProjectConfigServerID(root, managementRequestIdentity(c).id)
 		if errID != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid_config", "message": errID.Error()})
