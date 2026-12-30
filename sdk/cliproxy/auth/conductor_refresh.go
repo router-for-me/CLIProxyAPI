@@ -1377,6 +1377,8 @@ func ApplyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 // includeLegacyUnwrappedQuota is true, unwrapped "quota" model states are also
 // cleared (used by legacy Devin quota restoration).
 func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUnwrappedQuota bool) {
+	prevLastError := auth.LastError
+	prevStatusMessage := auth.StatusMessage
 	applyCooldownFields(&auth.Quota, QuotaState{})
 	for _, state := range auth.ModelStates {
 		if state == nil {
@@ -1429,9 +1431,31 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 			auth.NextRetryAfter = retryUntil
 		}
 		auth.Status = StatusError
+		if auth.nonQuotaCooldownUntil.After(now) && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) &&
+			isRefreshClearableCredentialError(prevLastError) &&
+			(!auth.nonAuthCredentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(auth.nonAuthCredentialRetryAfter)) {
+			if auth.nonQuotaCooldownUntil.After(auth.authCredentialRebindUntil) {
+				auth.authCredentialRebindUntil = auth.nonQuotaCooldownUntil
+			}
+			if auth.LastError == nil {
+				auth.LastError = cloneError(prevLastError)
+				if prevStatusMessage != "" {
+					auth.StatusMessage = prevStatusMessage
+				} else {
+					auth.StatusMessage = prevLastError.Message
+				}
+			}
+		}
 		if auth.LastError == nil && auth.nonAuthCredentialLastError != nil && (auth.nonAuthCredentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(now)) {
 			auth.LastError = cloneError(auth.nonAuthCredentialLastError)
 			auth.StatusMessage = auth.nonAuthCredentialLastError.Message
+		} else if auth.LastError == nil && auth.nonQuotaCooldownUntil.After(now) && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+			auth.LastError = cloneError(prevLastError)
+			if prevStatusMessage != "" {
+				auth.StatusMessage = prevStatusMessage
+			} else {
+				auth.StatusMessage = prevLastError.Message
+			}
 		}
 	}
 }

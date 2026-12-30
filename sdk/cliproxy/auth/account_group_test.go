@@ -5332,3 +5332,109 @@ func TestAccountGroupPromotesLegacyAuthQuotaBeforeModelState(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupSiblingQuotaReleaseRetainsAuthOnly401Provenance(t *testing.T) {
+	t.Run("auth-only 401 after inherited credential quota clears on refresh", func(t *testing.T) {
+		model := "claude-account-group-quota-release-401-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		now := time.Now()
+		minRetry := now.Add(20 * time.Minute)
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			Error:           &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+
+		beforeRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if beforeRelease.Quota.Reason != "credential_quota" || !beforeRelease.nonQuotaCooldownUntil.After(minRetry) ||
+			beforeRelease.LastError == nil || beforeRelease.LastError.HTTPStatus != http.StatusUnauthorized {
+			t.Fatalf("unexpected standby state before quota release: quota=%+v nonQuota=%v lastErr=%+v",
+				beforeRelease.Quota, beforeRelease.nonQuotaCooldownUntil, beforeRelease.LastError)
+		}
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if afterRelease.Quota.Exceeded || !afterRelease.Unavailable ||
+			!afterRelease.NextRetryAfter.After(minRetry) ||
+			!afterRelease.nonQuotaCooldownUntil.After(minRetry) ||
+			afterRelease.LastError == nil || afterRelease.LastError.HTTPStatus != http.StatusUnauthorized ||
+			!afterRelease.authCredentialRebindUntil.After(minRetry) {
+			t.Fatalf("auth-only 401 provenance lost on sibling quota release: quota=%+v unavailable=%v next=%v nonQuota=%v authRebind=%v lastErr=%+v",
+				afterRelease.Quota, afterRelease.Unavailable, afterRelease.NextRetryAfter,
+				afterRelease.nonQuotaCooldownUntil, afterRelease.authCredentialRebindUntil, afterRelease.LastError)
+		}
+
+		refreshed := afterRelease.Clone()
+		if !reconcileAuthGrantCooldownAfterRefresh(refreshed, afterRelease, true, now) {
+			t.Fatalf("expected reconcileAuthGrantCooldownAfterRefresh to clear auth-only 401")
+		}
+		if refreshed.Unavailable || !refreshed.NextRetryAfter.IsZero() ||
+			!refreshed.nonQuotaCooldownUntil.IsZero() || !refreshed.authCredentialRebindUntil.IsZero() {
+			t.Fatalf("expected 30m auth-only 401 block cleared after refresh: unavailable=%v next=%v nonQuota=%v authRebind=%v",
+				refreshed.Unavailable, refreshed.NextRetryAfter, refreshed.nonQuotaCooldownUntil, refreshed.authCredentialRebindUntil)
+		}
+		if blocked, _, next := isAuthBlockedForModel(refreshed, model, now); blocked {
+			t.Fatalf("expected standby unblocked after refresh, got blocked until %v", next)
+		}
+	})
+
+	t.Run("auth-only 403 after inherited credential quota survives refresh", func(t *testing.T) {
+		model := "claude-account-group-quota-release-403-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		now := time.Now()
+		minRetry := now.Add(20 * time.Minute)
+
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:          pool.aStandby,
+			Provider:        "claude",
+			Model:           "",
+			CredentialScope: false,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "forbidden"},
+		})
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aPrimary,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		afterRelease := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if afterRelease.LastError == nil || afterRelease.LastError.HTTPStatus != http.StatusForbidden ||
+			!afterRelease.authCredentialRebindUntil.IsZero() ||
+			!afterRelease.nonQuotaCooldownUntil.After(minRetry) {
+			t.Fatalf("unexpected standby state after quota release for 403: nonQuota=%v authRebind=%v lastErr=%+v",
+				afterRelease.nonQuotaCooldownUntil, afterRelease.authCredentialRebindUntil, afterRelease.LastError)
+		}
+
+		refreshed := afterRelease.Clone()
+		if reconcileAuthGrantCooldownAfterRefresh(refreshed, afterRelease, true, now) {
+			t.Fatalf("expected reconcileAuthGrantCooldownAfterRefresh to preserve auth-only 403")
+		}
+		if !refreshed.Unavailable || !refreshed.NextRetryAfter.After(minRetry) {
+			t.Fatalf("expected auth-only 403 block to survive refresh: unavailable=%v next=%v",
+				refreshed.Unavailable, refreshed.NextRetryAfter)
+		}
+	})
+}
