@@ -442,7 +442,11 @@ func (m *Manager) Modify(ctx context.Context, id string, expectedEpoch uint64, e
 	if expectedEpoch != 0 {
 		current.RegistrationEpoch = expectedEpoch
 	}
-	committedAuth, didCommit, persistCooldown, errUpdate := m.updateInternalLocked(ctx, nil, current, updateModeReplace)
+	updateCtx := ctx
+	if !shouldSkipPersist(ctx) {
+		updateCtx = withRequirePersistCommit(ctx)
+	}
+	committedAuth, didCommit, persistCooldown, errUpdate := m.updateInternalLocked(updateCtx, nil, current, updateModeReplace)
 	releaseMutation()
 	if errUpdate == nil && didCommit && committedAuth != nil {
 		m.finishAuthUpdate(ctx, committedAuth, persistCooldown)
@@ -979,9 +983,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			m.mu.Unlock()
 			return nil, false, baseSuperseded, false, fmt.Errorf("persist meta auth: %w", errPersist)
 		}
-		// A disk auth_kind or transition baseline conflict must abort the commit so
-		// runtime state is not diverged from the newer credential on disk.
-		if errors.Is(errPersist, ErrCodexAuthKindConflict) {
+		// A disk auth_kind or transition baseline conflict, or a stale-token conflict on an explicit edit, must abort the commit so runtime state does not diverge from the store.
+		if errors.Is(errPersist, ErrCodexAuthKindConflict) || (requiresPersistCommit(ctx) && errors.Is(errPersist, ErrStaleCredentialWrite)) {
 			m.mu.Unlock()
 			return nil, false, baseSuperseded, false, errPersist
 		}
@@ -1614,6 +1617,9 @@ func (m *Manager) saveToStore(ctx context.Context, store Store, auth *Auth) (boo
 	defer releaseFg()
 	_, err := store.Save(m.persistExpectation(ctx, auth), auth)
 	if isStaleCredentialWriteOnly(err) {
+		if requiresPersistCommit(ctx) {
+			return true, err
+		}
 		log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider}).Debugf("skipped saving %s (%s): another instance rotated the stored credential", auth.Provider, auth.ID)
 		return false, nil
 	}

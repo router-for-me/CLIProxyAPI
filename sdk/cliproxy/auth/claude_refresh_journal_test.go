@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -130,5 +131,121 @@ func TestClaudePendingRefreshOutcomeStaysEligibleForRecovery(t *testing.T) {
 	}
 	if got := recovered.Metadata["access_token"]; got != "access-1" {
 		t.Fatalf("recovered access_token = %v, want access-1", got)
+	}
+}
+
+type staleTokenStore struct {
+	mu       sync.Mutex
+	reject   bool
+	saveHits int
+}
+
+func (s *staleTokenStore) List(context.Context) ([]*Auth, error) { return nil, nil }
+func (s *staleTokenStore) Delete(context.Context, string) error  { return nil }
+func (s *staleTokenStore) Save(ctx context.Context, _ *Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveHits++
+	if s.reject {
+		if _, hasExpected := PersistExpectedTokens(ctx); hasExpected {
+			return "", ErrStaleCredentialWrite
+		}
+	}
+	return "", nil
+}
+
+func TestManagerModifyReportsConflictOnStaleClaudeCredentialWrite(t *testing.T) {
+	ctx := context.Background()
+	store := &staleTokenStore{}
+	manager := NewManager(store, nil, nil)
+	auth := &Auth{
+		ID:       "claude-stale-modify",
+		Provider: "claude",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  "access-0",
+			"refresh_token": "refresh-0",
+		},
+	}
+	registered, errRegister := manager.Register(ctx, auth)
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	// Simulate another instance rotating the stored credential while this manager keeps tokens 0.
+	store.mu.Lock()
+	store.reject = true
+	store.mu.Unlock()
+
+	// Background write-backs remain quietly skipped.
+	manager.MarkResult(ctx, Result{
+		AuthID:   registered.ID,
+		Provider: "claude",
+		Model:    "claude-sonnet-4-5",
+		Success:  true,
+	})
+
+	// Explicit Modify edits must fail with ErrStaleCredentialWrite and leave runtime state intact.
+	_, committed, errModify := manager.Modify(ctx, registered.ID, registered.RegistrationEpoch, func(cur *Auth) error {
+		cur.Disabled = true
+		cur.Status = StatusDisabled
+		return nil
+	})
+	if committed || !errors.Is(errModify, ErrStaleCredentialWrite) {
+		t.Fatalf("Modify on stale credential = (committed=%v, err=%v), want (false, ErrStaleCredentialWrite)", committed, errModify)
+	}
+	current, _ := manager.GetByID(registered.ID)
+	if current == nil || current.Disabled || current.Status == StatusDisabled {
+		t.Fatalf("stale Modify mutated runtime auth despite conflict: %+v", current)
+	}
+}
+
+func TestClaudeReceiptReadRefreshOutcomeStaysEligibleForRecovery(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	executor := &unauthorizedRefreshExecutor{
+		id:         "claude",
+		refreshErr: &codex.RefreshOutcomeUnknownError{Stage: "receipt-read", Cause: errors.New("storage timeout")},
+	}
+	manager.RegisterExecutor(executor)
+	auth := &Auth{ID: "claude-receipt-read", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+		"access_token": "access-0", "refresh_token": "refresh-0", "expired": time.Now().Add(-time.Minute).Format(time.RFC3339),
+	}}
+	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	now := time.Now()
+	manager.refreshAuth(ctx, auth.ID)
+	current, _ := manager.GetByID(auth.ID)
+	if current == nil || !current.Unavailable || current.Status != StatusError {
+		t.Fatalf("receipt-read expired credential = %+v, want unavailable StatusError", current)
+	}
+	if current.LastError == nil || current.LastError.Code != "refresh_outcome_unknown" || current.LastError.HTTPStatus != 503 {
+		t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", current.LastError)
+	}
+	if hasUnauthorizedAuthFailure(current) || current.RequiresSignIn || current.RejectedRefreshToken != "" || current.AllRefreshGrantsRejected() {
+		t.Fatalf("receipt-read outcome must stay eligible for journal rechecks: unauthorized=%v requiresSignIn=%v rejected=%q", hasUnauthorizedAuthFailure(current), current.RequiresSignIn, current.RejectedRefreshToken)
+	}
+	if current.NextRefreshAfter.IsZero() || !current.NextRefreshAfter.After(now) {
+		t.Fatalf("NextRefreshAfter = %v, want future recheck after %v", current.NextRefreshAfter, now)
+	}
+
+	manager.refreshAuth(ctx, auth.ID)
+	if executor.RefreshCalls() != 2 {
+		t.Fatalf("RefreshCalls after receipt-read = %d, want 2 so the journal is rechecked", executor.RefreshCalls())
+	}
+
+	newExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	executor.mu.Lock()
+	executor.refreshErr = nil
+	executor.refreshTokens = map[string]string{auth.ID: "access-1"}
+	executor.refreshMeta = map[string]any{"refresh_token": "refresh-1", "expired": newExpiry}
+	executor.mu.Unlock()
+
+	manager.refreshAuth(ctx, auth.ID)
+	recovered, _ := manager.GetByID(auth.ID)
+	if recovered == nil || recovered.Unavailable || recovered.Status != StatusActive || recovered.LastError != nil || recovered.RefreshError != nil {
+		t.Fatalf("recovered credential = %+v, want active with cleared errors", recovered)
 	}
 }

@@ -278,3 +278,21 @@ func isStaleCredentialWriteOnly(err error) bool {
 		return isStaleCredentialWriteOnly(errors.Unwrap(err))
 	}
 }
+
+type requirePersistCommitContextKey struct{}
+
+// withRequirePersistCommit marks explicit caller edits (such as Manager.Modify) so a stale-token store refusal aborts and surfaces ErrStaleCredentialWrite instead of being silently skipped like a background write-back.
+func withRequirePersistCommit(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, requirePersistCommitContextKey{}, true)
+}
+
+func requiresPersistCommit(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	required, _ := ctx.Value(requirePersistCommitContextKey{}).(bool)
+	return required
+}

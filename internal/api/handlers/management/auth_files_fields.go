@@ -131,7 +131,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
-		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || errors.Is(errModify, coreauth.ErrStaleCredentialWrite) {
 			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 			return
 		}
@@ -341,7 +341,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
-		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || errors.Is(errModify, coreauth.ErrStaleCredentialWrite) {
 			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 			return
 		}

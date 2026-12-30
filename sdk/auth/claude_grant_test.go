@@ -299,3 +299,24 @@ func TestRefreshCredentialReusesFileTokenStoreJournalResolver(t *testing.T) {
 		t.Fatalf("expected no subdirectory refresh journal at %s, stat err=%v", filepath.Join(subDir, ".codex-refresh"), errStat)
 	}
 }
+
+func TestApplyCredentialRefreshFailureKeepsReceiptReadEligible(t *testing.T) {
+	auth := &cliproxyauth.Auth{
+		ID:       "claude-sdk-receipt-read",
+		Provider: "claude",
+		Metadata: map[string]any{
+			"type":          "claude",
+			"access_token":  "access-rr-0",
+			"refresh_token": "refresh-rr-0",
+			"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		},
+	}
+	errRead := &codexauth.RefreshOutcomeUnknownError{Stage: "receipt-read", Cause: errors.New("db timeout")}
+	cliproxyauth.ApplyCredentialRefreshFailure(auth, errRead, time.Now(), cliproxyauth.RefreshFailureOptions{})
+	if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+		t.Fatalf("receipt-read failure must stay eligible for rechecks: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+	}
+	if auth.LastError == nil || auth.LastError.Code != "refresh_outcome_unknown" || auth.LastError.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("LastError = %#v, want 503 refresh_outcome_unknown", auth.LastError)
+	}
+}
