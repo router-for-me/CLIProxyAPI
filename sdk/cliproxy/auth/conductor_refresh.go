@@ -1468,20 +1468,47 @@ func devinRemainingPercent(raw string) (int64, bool) {
 	return value, true
 }
 
+func isUnauthorizedModelError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	return err.StatusCode() == http.StatusUnauthorized ||
+		strings.EqualFold(err.Code, "unauthorized") ||
+		isUnauthorizedError(err) ||
+		isInvalidGrantResultError(err)
+}
+
 func isUnauthorizedModelState(state *ModelState) bool {
 	if state == nil {
 		return false
 	}
-	if state.LastError != nil {
-		if state.LastError.StatusCode() == http.StatusUnauthorized ||
-			strings.EqualFold(state.LastError.Code, "unauthorized") ||
-			isUnauthorizedError(state.LastError) ||
-			isInvalidGrantResultError(state.LastError) {
-			return true
-		}
+	if isUnauthorizedModelError(state.LastError) {
+		return true
+	}
+	if state.NonQuota != nil && isUnauthorizedModelError(state.NonQuota.Error) {
+		return true
 	}
 	return strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") ||
 		isInvalidGrantErrorMessage(state.StatusMessage)
+}
+
+func clearUnauthorizedModelErrorFields(state *ModelState, now time.Time, fallbackStatus string) {
+	if state == nil {
+		return
+	}
+	if isUnauthorizedModelError(state.LastError) {
+		state.LastError = nil
+	}
+	if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
+		state.StatusMessage = fallbackStatus
+	}
+	if state.NonQuota != nil && isUnauthorizedModelError(state.NonQuota.Error) {
+		if state.NonQuota.ForceUntil.After(now) || state.NonQuota.Challenge.Exceeded {
+			state.NonQuota.Error = nil
+		} else {
+			state.NonQuota = nil
+		}
+	}
 }
 
 func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
@@ -1521,16 +1548,13 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				shadowHasForce := shadow.forceCooldownUntil.After(now)
 				shadowHasNonAuth := shadow.nonAuthNonQuotaCooldownUntil.After(now)
 				if shadowHasQuota || shadowHasForce || shadowHasNonAuth {
-					shadow.LastError = nil
-					if strings.Contains(strings.ToLower(shadow.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(shadow.StatusMessage) {
-						if shadowHasQuota {
-							shadow.StatusMessage = shadow.Quota.Reason
-						} else if shadowHasForce {
-							shadow.StatusMessage = ErrorCodeForceCooldown
-						} else {
-							shadow.StatusMessage = ""
-						}
+					fallbackStatus := ""
+					if shadowHasQuota {
+						fallbackStatus = shadow.Quota.Reason
+					} else if shadowHasForce {
+						fallbackStatus = ErrorCodeForceCooldown
 					}
+					clearUnauthorizedModelErrorFields(shadow, now, fallbackStatus)
 					shadowNext := time.Time{}
 					if shadowHasQuota && shadow.Quota.NextRecoverAt.After(shadowNext) {
 						shadowNext = shadow.Quota.NextRecoverAt
@@ -1566,10 +1590,7 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 				}
 			}
 			if isUnauth {
-				state.LastError = nil
-				if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-					state.StatusMessage = state.Quota.Reason
-				}
+				clearUnauthorizedModelErrorFields(state, now, state.Quota.Reason)
 			}
 			if !state.Quota.NextRecoverAt.IsZero() {
 				effectiveNext := state.Quota.NextRecoverAt
@@ -1617,14 +1638,11 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 			continue
 		}
 		if state.forceCooldownUntil.After(now) || state.nonAuthNonQuotaCooldownUntil.After(now) {
-			state.LastError = nil
-			if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-				if state.forceCooldownUntil.After(now) {
-					state.StatusMessage = ErrorCodeForceCooldown
-				} else {
-					state.StatusMessage = ""
-				}
+			fallbackStatus := ""
+			if state.forceCooldownUntil.After(now) {
+				fallbackStatus = ErrorCodeForceCooldown
 			}
+			clearUnauthorizedModelErrorFields(state, now, fallbackStatus)
 			effectiveNext := time.Time{}
 			if state.forceCooldownUntil.After(now) {
 				effectiveNext = state.forceCooldownUntil

@@ -2412,3 +2412,108 @@ func TestClaudeAccountGroupingSiblingQuotaReleasePreservesNonQuotaFailures(t *te
 		}
 	})
 }
+
+func TestClaudeAccountGroupingModelQuotaPreservesRefreshClearableAuthError(t *testing.T) {
+	t.Run("refresh while shared quota active clears 401 timer then quota release unblocks", func(t *testing.T) {
+		model := "claude-account-group-401-overlay-refresh-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		// Record a 30-minute model-scoped 401 on standby first.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+		standbyBefore := mustAccountGroupAuth(t, manager, pool.aStandby)
+		stBefore := existingModelState(standbyBefore, model)
+		if stBefore == nil || !stBefore.nonQuotaCooldownUntil.After(time.Now().Add(20*time.Minute)) {
+			t.Fatalf("expected 30m non-quota 401 cooldown on standby, got %+v", stBefore)
+		}
+
+		// Overlay a shorter 10-minute shared model quota from primary.
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, 10*time.Minute)
+		standbyOverlaid := mustAccountGroupAuth(t, manager, pool.aStandby)
+		stOverlaid := existingModelState(standbyOverlaid, model)
+		if stOverlaid == nil || stOverlaid.LastError == nil || stOverlaid.LastError.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 quota error on standby, got %+v", stOverlaid)
+		}
+		if stOverlaid.NonQuota == nil || stOverlaid.NonQuota.Error == nil || stOverlaid.NonQuota.Error.StatusCode() != http.StatusUnauthorized {
+			t.Fatalf("expected preserved 401 NonQuota provenance on standby, got %+v", stOverlaid.NonQuota)
+		}
+		if !isUnauthorizedModelState(stOverlaid) {
+			t.Fatalf("expected isUnauthorizedModelState to recognise preserved 401 NonQuota: %+v", stOverlaid)
+		}
+		quotaRecoverAt := stOverlaid.Quota.NextRecoverAt
+
+		// Simulate successful token refresh while the shared quota is still active.
+		now := time.Now()
+		manager.mu.Lock()
+		liveStandby := manager.auths[pool.aStandby]
+		clearUnauthorizedModelStates(liveStandby, now)
+		stAfterRefresh := existingModelState(liveStandby, model).Clone()
+		manager.mu.Unlock()
+		if !stAfterRefresh.nonQuotaCooldownUntil.IsZero() {
+			t.Fatalf("expected nonQuotaCooldownUntil cleared after refresh, got %v", stAfterRefresh.nonQuotaCooldownUntil)
+		}
+		if !stAfterRefresh.NextRetryAfter.Equal(quotaRecoverAt) {
+			t.Fatalf("NextRetryAfter after refresh = %v, want quota deadline %v", stAfterRefresh.NextRetryAfter, quotaRecoverAt)
+		}
+		if stAfterRefresh.LastError == nil || stAfterRefresh.LastError.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("expected active 429 LastError preserved after refresh, got %+v", stAfterRefresh.LastError)
+		}
+		if isUnauthorizedModelState(stAfterRefresh) {
+			t.Fatalf("expected unauthorized provenance cleared after refresh, got %+v", stAfterRefresh)
+		}
+
+		// Releasing the shared quota must now unblock standby immediately.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+	})
+
+	t.Run("quota release before refresh restores 401 error and refresh clears it", func(t *testing.T) {
+		model := "claude-account-group-401-overlay-release-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+		})
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, 10*time.Minute)
+
+		// Release the shared quota before standby refreshes its token.
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, true)
+		stAfterRelease := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stAfterRelease == nil || stAfterRelease.LastError == nil || stAfterRelease.LastError.StatusCode() != http.StatusUnauthorized {
+			t.Fatalf("expected 401 LastError restored after quota release, got %+v", stAfterRelease)
+		}
+
+		manager.mu.Lock()
+		liveStandby := manager.auths[pool.aStandby]
+		clearUnauthorizedModelStates(liveStandby, time.Now())
+		stAfterRefresh := existingModelState(liveStandby, model).Clone()
+		manager.mu.Unlock()
+		if stAfterRefresh.Unavailable || stAfterRefresh.Status != StatusActive {
+			t.Fatalf("expected standby active after refresh, got %+v", stAfterRefresh)
+		}
+	})
+}

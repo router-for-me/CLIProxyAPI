@@ -299,6 +299,10 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 					shadow.Unavailable = true
 					shadow.Status = StatusError
 					shadow.UpdatedAt = now
+					if shadow.NonQuota != nil && shadow.NonQuota.Error != nil && (shadow.LastError == nil || isQuotaCooldownResultError(shadow.LastError)) {
+						shadow.LastError = cloneError(shadow.NonQuota.Error)
+						shadow.StatusMessage = shadow.NonQuota.Error.Message
+					}
 					if !releaseObservedAt.IsZero() {
 						shadow.QuotaResetFenceAt = laterTime(shadow.QuotaResetFenceAt, releaseObservedAt)
 					}
@@ -405,6 +409,10 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 		state.Unavailable = true
 		state.Status = StatusError
 		state.UpdatedAt = now
+		if state.NonQuota != nil && state.NonQuota.Error != nil && (state.LastError == nil || isQuotaCooldownResultError(state.LastError)) {
+			state.LastError = cloneError(state.NonQuota.Error)
+			state.StatusMessage = state.NonQuota.Error.Message
+		}
 		if recoverySeq > state.quotaResetSeq {
 			state.quotaResetSeq = recoverySeq
 		}
@@ -909,6 +917,13 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		shadow.Unavailable = true
 		shadow.Status = StatusError
 		shadow.UpdatedAt = now
+		if shadow.nonQuotaCooldownUntil.After(now) && shadow.LastError != nil && (shadow.NonQuota == nil || shadow.NonQuota.Error == nil) {
+			at := shadow.UpdatedAt
+			if at.IsZero() {
+				at = now
+			}
+			shadow.recordNonQuotaFailure(at, false, time.Time{})
+		}
 		shadow.LastError = cloneError(lastErr)
 		shadow.StatusMessage = statusMessage
 		if shadow.NextRetryAfter.Before(cooldown.NextRecoverAt) {
@@ -972,6 +987,13 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 	state.Unavailable = true
 	state.Status = StatusError
 	state.UpdatedAt = now
+	if state.nonQuotaCooldownUntil.After(now) && state.LastError != nil && (state.NonQuota == nil || state.NonQuota.Error == nil) {
+		at := state.UpdatedAt
+		if at.IsZero() {
+			at = now
+		}
+		state.recordNonQuotaFailure(at, false, time.Time{})
+	}
 	state.LastError = cloneError(lastErr)
 	state.StatusMessage = statusMessage
 	if state.NextRetryAfter.Before(cooldown.NextRecoverAt) {
