@@ -5438,3 +5438,121 @@ func TestAccountGroupSiblingQuotaReleaseRetainsAuthOnly401Provenance(t *testing.
 		}
 	})
 }
+
+func TestAccountGroupCredentialScopedQuotaRespectsModelRecoveryFence(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t1 := base.Add(10 * time.Second)
+	t2 := base.Add(20 * time.Second)
+	t3 := base.Add(30 * time.Second)
+	t4 := base.Add(40 * time.Second)
+	retry2h := 2 * time.Hour
+	modelA := "claude-account-group-cred-fence-a"
+	modelB := "claude-account-group-cred-fence-b"
+	policy := CredentialResultPolicy{}
+
+	accountUUID := uuid.NewString()
+	orgUUID := uuid.NewString()
+	a := claudeLoginAuth("cred-fence-a", accountUUID, base)
+	b := claudeLoginAuth("cred-fence-b", accountUUID, base.Add(time.Minute))
+	a.Metadata["organization_uuid"] = orgUUID
+	b.Metadata["organization_uuid"] = orgUUID
+
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+		AuthID:          a.ID,
+		Provider:        "claude",
+		Model:           modelA,
+		Success:         false,
+		CredentialScope: false,
+		RetryAfter:      &retry2h,
+		ObservedAt:      t1,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model limit"},
+	}, t1, policy)
+
+	ApplyCredentialResultToAccountGroup(a, []*Auth{b}, Result{
+		AuthID:     a.ID,
+		Provider:   "claude",
+		Model:      modelA,
+		Success:    true,
+		StartedAt:  t2,
+		ObservedAt: t3,
+	}, t3, policy)
+
+	stB := existingModelState(b, modelA)
+	if stB == nil || !stB.QuotaResetFenceAt.Equal(t2) {
+		t.Fatalf("expected QuotaResetFenceAt=%v on b/%s, got %+v", t2, modelA, stB)
+	}
+
+	lateCred429 := Result{
+		AuthID:          b.ID,
+		Provider:        "claude",
+		Model:           modelA,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retry2h,
+		StartedAt:       t1,
+		ObservedAt:      t4,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "late cred limit"},
+	}
+	if !policy.FeedbackStale(b, lateCred429, nil) {
+		t.Fatalf("expected late credential-scoped 429 for %s to be stale against QuotaResetFenceAt=%v", modelA, t2)
+	}
+	statelessB := b.Clone()
+	statelessB.ModelStates = nil
+	if !policy.FeedbackStale(statelessB, lateCred429, []CooldownStateRecord{{Model: modelA, QuotaResetFenceAt: t2}}) {
+		t.Fatalf("expected stateless late credential-scoped 429 for %s to be stale against record QuotaResetFenceAt=%v", modelA, t2)
+	}
+	if _, changed := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, lateCred429, t4, policy); len(changed) != 0 || b.Quota.Exceeded || a.Quota.Exceeded {
+		t.Fatalf("late credential-scoped 429 re-cooled recovered group: changed=%v b=%+v a=%+v", changed, b.Quota, a.Quota)
+	}
+
+	cred401 := Result{
+		AuthID:          b.ID,
+		Provider:        "claude",
+		Model:           modelA,
+		Success:         false,
+		CredentialScope: true,
+		StartedAt:       t1,
+		ObservedAt:      t4,
+		Error:           &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+	}
+	if policy.FeedbackStale(b, cred401, nil) {
+		t.Fatalf("non-quota credential-scoped 401 should not be blocked by model quota reset fence")
+	}
+
+	otherModelCred429 := Result{
+		AuthID:          b.ID,
+		Provider:        "claude",
+		Model:           modelB,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retry2h,
+		StartedAt:       t1,
+		ObservedAt:      t4,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "other model cred limit"},
+	}
+	if policy.FeedbackStale(b, otherModelCred429, nil) {
+		t.Fatalf("credential-scoped 429 for unrelated model %s should not be blocked by %s fence", modelB, modelA)
+	}
+
+	freshCred429 := Result{
+		AuthID:          b.ID,
+		Provider:        "claude",
+		Model:           modelA,
+		Success:         false,
+		CredentialScope: true,
+		RetryAfter:      &retry2h,
+		StartedAt:       t2.Add(time.Second),
+		ObservedAt:      t4,
+		Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "fresh cred limit"},
+	}
+	if policy.FeedbackStale(b, freshCred429, nil) {
+		t.Fatalf("fresh credential-scoped 429 dispatched after %v should not be rejected as stale", t2)
+	}
+	credScope, changed := ApplyCredentialResultToAccountGroup(b, []*Auth{a}, freshCred429, t4, policy)
+	if !credScope || len(changed) != 1 || changed[0] != a {
+		t.Fatalf("fresh credential-scoped 429 = (credScope=%v, changed=%v), want (true, [a])", credScope, changed)
+	}
+	if !b.Quota.Exceeded || b.Quota.Reason != "credential_quota" || !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" {
+		t.Fatalf("expected credential_quota on both logins after fresh cred 429: b=%+v a=%+v", b.Quota, a.Quota)
+	}
+}
