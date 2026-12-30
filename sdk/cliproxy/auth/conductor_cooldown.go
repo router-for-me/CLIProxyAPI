@@ -3169,7 +3169,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					}
 					ownModelNonQuotaDeadline = state.NextRetryAfter
 				} else if isCloudflareChallengeResultError(result.Error) {
-					next, backoffLevel := nextCloudflareCooldown(state.Quota.BackoffLevel, disableCooling, now)
+					cfBackoff := 0
+					if prevModelQuota.Reason == "cloudflare challenge" {
+						cfBackoff = prevModelQuota.BackoffLevel
+					} else if state.NonQuota != nil && state.NonQuota.Challenge.Reason == "cloudflare challenge" {
+						cfBackoff = state.NonQuota.Challenge.BackoffLevel
+					}
+					next, backoffLevel := nextCloudflareCooldown(cfBackoff, disableCooling, now)
 					state.NextRetryAfter = next
 					ownModelNonQuotaDeadline = next
 					state.StatusMessage = "cloudflare challenge"
@@ -3424,6 +3430,19 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				isNonAuthNonQuota := !isRefreshClearableCredentialError(result.Error)
 				if !result.CredentialScope && ownModelNonQuotaDeadline.After(now) {
 					state.recordNonQuotaFailure(now, isForceResult, ownModelNonQuotaDeadline)
+				}
+				if !result.CredentialScope && isCloudflareChallengeResultError(result.Error) &&
+					prevModelQuota.Exceeded && prevModelQuota.Reason == "quota" && prevModelQuota.NextRecoverAt.After(now) &&
+					(!disableCooling || state.quotaForceCooldownUntil.After(now)) {
+					restoredQuota := prevModelQuota
+					if disableCooling && restoredQuota.NextRecoverAt.After(state.quotaForceCooldownUntil) {
+						restoredQuota.NextRecoverAt = state.quotaForceCooldownUntil
+					}
+					restoredQuota.cooldownSignals = prevModelQuotaSignals
+					applyCooldownFields(&state.Quota, restoredQuota)
+					if restoredQuota.NextRecoverAt.After(state.NextRetryAfter) {
+						state.NextRetryAfter = restoredQuota.NextRecoverAt
+					}
 				}
 				if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
 					state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
@@ -6464,15 +6483,30 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		auth.Unavailable = !next.IsZero()
 	} else if isCloudflareChallengeResultError(resultErr) {
 		auth.StatusMessage = "cloudflare challenge"
-		next, backoffLevel := nextCloudflareCooldown(auth.Quota.BackoffLevel, disableCooling, now)
+		cfBackoff := 0
+		if prevAuthQuota.Reason == "cloudflare challenge" {
+			cfBackoff = prevAuthQuota.BackoffLevel
+		}
+		next, backoffLevel := nextCloudflareCooldown(cfBackoff, disableCooling, now)
 		ownAuthNonQuotaDeadline = next
-		applyCooldownFields(&auth.Quota, QuotaState{
-			Exceeded:      true,
-			Reason:        "cloudflare challenge",
-			NextRecoverAt: next,
-			BackoffLevel:  backoffLevel,
-		})
-		auth.NextRetryAfter = next
+		if prevAuthQuota.Exceeded && prevAuthQuota.Reason == "credential_quota" && prevAuthQuota.NextRecoverAt.After(now) &&
+			(!disableCooling || prevCredQuotaForceUntil.After(now)) {
+			restored := prevAuthQuota
+			if disableCooling && restored.NextRecoverAt.After(prevCredQuotaForceUntil) {
+				restored.NextRecoverAt = prevCredQuotaForceUntil
+			}
+			restored.cooldownSignals = prevAuthQuotaSignals
+			applyCooldownFields(&auth.Quota, restored)
+			auth.NextRetryAfter = laterTime(next, restored.NextRecoverAt)
+		} else {
+			applyCooldownFields(&auth.Quota, QuotaState{
+				Exceeded:      true,
+				Reason:        "cloudflare challenge",
+				NextRecoverAt: next,
+				BackoffLevel:  backoffLevel,
+			})
+			auth.NextRetryAfter = next
+		}
 	} else if isInvalidGrantResultError(resultErr) {
 		auth.StatusMessage = "invalid_grant"
 		if disableCooling {

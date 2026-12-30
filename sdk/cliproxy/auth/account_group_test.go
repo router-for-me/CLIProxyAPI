@@ -5141,3 +5141,98 @@ func TestAccountGroupMergeWrappedLocalFeedbackPreservesCopiedModelQuota(t *testi
 		t.Fatalf("sharedB did not reinstate local 403 after model quota release: %+v", dst)
 	}
 }
+
+func TestAccountGroupModelQuotaSurvivesLaterCloudflareChallenge(t *testing.T) {
+	setup := func(t *testing.T) (*Manager, accountGroupPool, string) {
+		t.Helper()
+		model := "claude-account-group-quota-then-cf-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		markAccountGroupQuota(manager, pool.aPrimary, false, model, time.Minute)
+		for range 3 {
+			manager.MarkResult(context.Background(), Result{
+				AuthID:       pool.aStandby,
+				Provider:     "claude",
+				Model:        model,
+				ExecutionSeq: manager.NextExecutionSeq(),
+				Success:      false,
+				Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+			})
+		}
+		stStandby := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stStandby == nil || !stStandby.Quota.Exceeded || stStandby.Quota.Reason != "quota" {
+			t.Fatalf("expected shared model quota retained after cloudflare challenge, got %+v", stStandby)
+		}
+		if stStandby.NonQuota == nil || stStandby.NonQuota.Challenge.Reason != "cloudflare challenge" {
+			t.Fatalf("expected cloudflare challenge preserved in NonQuota.Challenge, got %+v", stStandby.NonQuota)
+		}
+		if !stStandby.NextRetryAfter.After(time.Now().Add(3 * time.Minute)) {
+			t.Fatalf("expected >3m cloudflare challenge deadline retained in NextRetryAfter, got %v", stStandby.NextRetryAfter)
+		}
+		return manager, pool, model
+	}
+
+	t.Run("verify on sibling releases shared quota on primary", func(t *testing.T) {
+		manager, pool, model := setup(t)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+		if primary := mustAccountGroupAuth(t, manager, pool.aPrimary); primary.Quota.Exceeded {
+			t.Fatalf("primary model quota not released after sibling verify: %+v", primary.Quota)
+		}
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+		assertAccountGroupBlocked(t, manager, pool.aStandby, model, false)
+	})
+
+	t.Run("verify on primary preserves sibling cloudflare challenge", func(t *testing.T) {
+		manager, pool, model := setup(t)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aPrimary,
+			Provider:     "claude",
+			Model:        model,
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      true,
+		})
+		assertAccountGroupBlocked(t, manager, pool.aPrimary, model, false)
+		stStandby := existingModelState(mustAccountGroupAuth(t, manager, pool.aStandby), model)
+		if stStandby == nil || !stStandby.Quota.Exceeded || stStandby.Quota.Reason != "cloudflare challenge" || stStandby.StatusMessage != "cloudflare challenge" {
+			t.Fatalf("expected sibling cloudflare challenge restored after primary verify, got %+v", stStandby)
+		}
+		if !stStandby.NextRetryAfter.After(time.Now().Add(3 * time.Minute)) {
+			t.Fatalf("expected >3m cloudflare challenge deadline restored on standby, got %v", stStandby.NextRetryAfter)
+		}
+	})
+
+	t.Run("credential quota survives later auth-level cloudflare challenge", func(t *testing.T) {
+		model := "claude-account-group-cred-quota-then-cf-" + uuid.NewString()
+		manager, pool := newAccountGroupManager(t, &RoundRobinSelector{}, model)
+		markAccountGroupQuota(manager, pool.aPrimary, true, model, 2*time.Hour)
+		manager.MarkResult(context.Background(), Result{
+			AuthID:       pool.aStandby,
+			Provider:     "claude",
+			Model:        "",
+			ExecutionSeq: manager.NextExecutionSeq(),
+			Success:      false,
+			Error:        &Error{HTTPStatus: http.StatusForbidden, Message: "cf-mitigated: challenge"},
+		})
+		standby := mustAccountGroupAuth(t, manager, pool.aStandby)
+		if !standby.Quota.Exceeded || standby.Quota.Reason != "credential_quota" || !standby.nonQuotaCooldownUntil.After(time.Now()) {
+			t.Fatalf("expected credential_quota and active nonQuotaCooldownUntil on standby, got quota=%+v nonQuota=%v", standby.Quota, standby.nonQuotaCooldownUntil)
+		}
+		manager.MarkResult(context.Background(), Result{
+			AuthID:            pool.aStandby,
+			Provider:          "claude",
+			Model:             model,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+		if primary := mustAccountGroupAuth(t, manager, pool.aPrimary); primary.Quota.Exceeded {
+			t.Fatalf("primary credential_quota not released after OperatorVerify on standby: %+v", primary.Quota)
+		}
+	})
+}
