@@ -667,12 +667,8 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 	return changed
 }
 
-// ApplyAccountGroupQuotaRelease mirrors a verified quota release from reporter onto every eligible peer in the same account group without requiring a Manager. Independent per-login failures and newer cooldowns recorded after executionSeq are preserved.
-func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, credentialScope bool, executionSeq uint64, now time.Time, policy CredentialResultPolicy) []*Auth {
-	return applyAccountGroupQuotaRelease(reporter, peers, model, credentialScope, executionSeq, time.Time{}, time.Time{}, now, policy)
-}
-
-func applyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, credentialScope bool, executionSeq uint64, observedAt, startedAt, now time.Time, policy CredentialResultPolicy) []*Auth {
+// ApplyAccountGroupQuotaRelease mirrors a verified quota release from reporter onto every eligible peer in the same account group without requiring a Manager. Independent per-login failures and newer cooldowns fenced by executionSeq, observedAt, or startedAt are preserved.
+func ApplyAccountGroupQuotaRelease(reporter *Auth, peers []*Auth, model string, credentialScope bool, executionSeq uint64, observedAt, startedAt, now time.Time, policy CredentialResultPolicy) []*Auth {
 	group := AccountGroupKey(reporter)
 	if group == "" || now.IsZero() || policy.DisableCooling {
 		return nil
@@ -714,9 +710,9 @@ func ApplyCredentialResultToAccountGroup(reporter *Auth, peers []*Auth, result R
 	if !result.Success && isQuotaCooldownResultError(result.Error) {
 		changedPeers = ApplyAccountGroupQuotaCooldown(reporter, peers, modelKey, effect.credentialScope, now, policy)
 	} else if effect.releasedCredentialQuota {
-		changedPeers = applyAccountGroupQuotaRelease(reporter, peers, modelKey, true, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
+		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, true, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
 	} else if effect.releasedModelQuota && modelKey != "" {
-		changedPeers = applyAccountGroupQuotaRelease(reporter, peers, modelKey, false, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
+		changedPeers = ApplyAccountGroupQuotaRelease(reporter, peers, modelKey, false, result.ExecutionSeq, result.ObservedAt, result.StartedAt, now, policy)
 	}
 	return effect.credentialScope, changedPeers
 }

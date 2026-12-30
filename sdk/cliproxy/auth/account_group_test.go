@@ -1375,7 +1375,7 @@ func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T)
 	t.Run("expired credential wrap clears sibling completely", func(t *testing.T) {
 		now := base.Add(90 * time.Minute)
 		sibling := newWrappedSibling(base.Add(time.Hour), base.Add(2*time.Hour), time.Time{})
-		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, time.Time{}, time.Time{}, now, CredentialResultPolicy{})
 		if len(changed) != 1 || changed[0] != sibling {
 			t.Fatalf("changed = %v, want [sibling]", changed)
 		}
@@ -1395,7 +1395,7 @@ func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T)
 		now := base.Add(90 * time.Minute)
 		nonQuotaUntil := base.Add(3 * time.Hour)
 		sibling := newWrappedSibling(base.Add(time.Hour), base.Add(2*time.Hour), nonQuotaUntil)
-		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, time.Time{}, time.Time{}, now, CredentialResultPolicy{})
 		if len(changed) != 1 || changed[0] != sibling {
 			t.Fatalf("changed = %v, want [sibling]", changed)
 		}
@@ -1412,7 +1412,7 @@ func TestApplyAccountGroupQuotaReleaseRecomposesWrappedModelShadow(t *testing.T)
 		now := base.Add(30 * time.Minute)
 		credRecover := base.Add(time.Hour)
 		sibling := newWrappedSibling(credRecover, base.Add(2*time.Hour), time.Time{})
-		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, now, CredentialResultPolicy{})
+		changed := ApplyAccountGroupQuotaRelease(reporter, []*Auth{sibling}, model, false, 10, time.Time{}, time.Time{}, now, CredentialResultPolicy{})
 		if len(changed) != 1 || changed[0] != sibling {
 			t.Fatalf("changed = %v, want [sibling]", changed)
 		}
@@ -3924,4 +3924,137 @@ func TestAccountGroupModelQuotaPreservesAuthOnlyRetry(t *testing.T) {
 			t.Fatalf("refresh reconciliation lost modelA quota: %+v", st)
 		}
 	})
+}
+
+func TestApplyAccountGroupQuotaReleaseVerificationTimestamps(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	t1 := base
+	t2 := base.Add(10 * time.Second)
+	t3 := base.Add(20 * time.Second)
+	t4 := base.Add(30 * time.Second)
+	olderRetry := 2 * time.Hour
+	newerRetry := 3 * time.Hour
+
+	for _, tc := range []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scoped", credentialScope: true},
+		{name: "model scoped", credentialScope: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("preserves newer sibling 429 started before observation", func(t *testing.T) {
+				accountUUID := uuid.NewString()
+				orgUUID := uuid.NewString()
+				model := "claude-account-group-release-ts-keep"
+				a := claudeLoginAuth("rel-ts-keep-a", accountUUID, base)
+				b := claudeLoginAuth("rel-ts-keep-b", accountUUID, base.Add(time.Minute))
+				a.Metadata["organization_uuid"] = orgUUID
+				b.Metadata["organization_uuid"] = orgUUID
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &olderRetry,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t1, CredentialResultPolicy{})
+				ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, tc.credentialScope, t1, CredentialResultPolicy{})
+
+				ApplyCredentialFeedback(b, Result{
+					AuthID:          b.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &newerRetry,
+					ObservedAt:      t3,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t3, CredentialResultPolicy{})
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t2,
+					ObservedAt:        t4,
+				}, t4, CredentialResultPolicy{})
+
+				changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b}, model, tc.credentialScope, 0, t4, t2, t4, CredentialResultPolicy{})
+				if len(changed) != 0 {
+					t.Fatalf("changed = %v, want empty when verify started before sibling 429", changed)
+				}
+				if tc.credentialScope {
+					if !b.Quota.Exceeded || !b.Quota.NextRecoverAt.After(t3.Add(2*time.Hour+30*time.Minute)) {
+						t.Fatalf("b lost newer credential quota: %+v", b.Quota)
+					}
+					if !b.QuotaResetAt.IsZero() {
+						t.Fatalf("b.QuotaResetAt = %v, want zero", b.QuotaResetAt)
+					}
+				} else {
+					stB := existingModelState(b, model)
+					if stB == nil || !stB.Quota.Exceeded || !stB.Quota.NextRecoverAt.After(t3.Add(2*time.Hour+30*time.Minute)) {
+						t.Fatalf("b lost newer model quota: %+v", stB)
+					}
+					if !stB.QuotaResetFenceAt.IsZero() {
+						t.Fatalf("b QuotaResetFenceAt = %v, want zero", stB.QuotaResetFenceAt)
+					}
+				}
+			})
+
+			t.Run("releases older sibling 429 with reset fence", func(t *testing.T) {
+				accountUUID := uuid.NewString()
+				orgUUID := uuid.NewString()
+				model := "claude-account-group-release-ts-rel"
+				a := claudeLoginAuth("rel-ts-rel-a", accountUUID, base)
+				b := claudeLoginAuth("rel-ts-rel-b", accountUUID, base.Add(time.Minute))
+				a.Metadata["organization_uuid"] = orgUUID
+				b.Metadata["organization_uuid"] = orgUUID
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:          a.ID,
+					Provider:        "claude",
+					Model:           model,
+					Success:         false,
+					CredentialScope: tc.credentialScope,
+					RetryAfter:      &olderRetry,
+					ObservedAt:      t1,
+					Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit reached"},
+				}, t1, CredentialResultPolicy{})
+				ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, tc.credentialScope, t1, CredentialResultPolicy{})
+
+				ApplyCredentialFeedback(a, Result{
+					AuthID:            a.ID,
+					Provider:          "claude",
+					Model:             model,
+					Success:           true,
+					OperatorVerify:    tc.credentialScope,
+					CompletedResponse: tc.credentialScope,
+					StartedAt:         t2,
+					ObservedAt:        t4,
+				}, t4, CredentialResultPolicy{})
+
+				changed := ApplyAccountGroupQuotaRelease(a, []*Auth{b}, model, tc.credentialScope, 0, t4, t2, t4, CredentialResultPolicy{})
+				if len(changed) != 1 || changed[0] != b {
+					t.Fatalf("changed = %v, want [b]", changed)
+				}
+				if tc.credentialScope {
+					if b.Quota.Exceeded || !b.QuotaResetAt.Equal(t4) {
+						t.Fatalf("b quota=%+v QuotaResetAt=%v, want cleared with reset at %v", b.Quota, b.QuotaResetAt, t4)
+					}
+				} else {
+					stB := existingModelState(b, model)
+					if stB == nil || stB.Quota.Exceeded || !stB.QuotaResetFenceAt.Equal(t4) {
+						t.Fatalf("b model state = %+v, want cleared with QuotaResetFenceAt=%v", stB, t4)
+					}
+				}
+			})
+		})
+	}
 }
