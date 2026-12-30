@@ -27,6 +27,10 @@ import (
 
 // PatchAuthFileStatus toggles the disabled state of an auth file
 func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
+	h.patchAuthFileStatus(c, false)
+}
+
+func (h *Handler) patchAuthFileStatus(c *gin.Context, conflictOnStaleWrite bool) {
 	if h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
 		return
@@ -131,7 +135,7 @@ func (h *Handler) PatchAuthFileStatus(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
-		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || errors.Is(errModify, coreauth.ErrStaleCredentialWrite) {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || (conflictOnStaleWrite && errors.Is(errModify, coreauth.ErrStaleCredentialWrite)) {
 			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 			return
 		}
@@ -264,6 +268,10 @@ func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
 
 // PatchAuthFileFields updates arbitrary metadata fields of an auth file.
 func (h *Handler) PatchAuthFileFields(c *gin.Context) {
+	h.patchAuthFileFields(c, false)
+}
+
+func (h *Handler) patchAuthFileFields(c *gin.Context, conflictOnStaleWrite bool) {
 	if h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
 		return
@@ -341,7 +349,7 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return nil
 	})
 	if errModify != nil {
-		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || errors.Is(errModify, coreauth.ErrStaleCredentialWrite) {
+		if errors.Is(errModify, coreauth.ErrCodexAuthKindConflict) || (conflictOnStaleWrite && errors.Is(errModify, coreauth.ErrStaleCredentialWrite)) {
 			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("failed to update auth: %v", errModify)})
 			return
 		}

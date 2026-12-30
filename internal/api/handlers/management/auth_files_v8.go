@@ -651,3 +651,13 @@ func (h *Handler) VerifyAuthFileV8(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, resp)
 }
+
+// PatchAuthFileStatusV8 toggles the disabled state of a credential on v8 management routes and reports stale credential write conflicts as HTTP 409.
+func (h *Handler) PatchAuthFileStatusV8(c *gin.Context) {
+	h.patchAuthFileStatus(c, true)
+}
+
+// PatchAuthFileFieldsV8 updates credential metadata fields on v8 management routes and reports stale credential write conflicts as HTTP 409.
+func (h *Handler) PatchAuthFileFieldsV8(c *gin.Context) {
+	h.patchAuthFileFields(c, true)
+}
