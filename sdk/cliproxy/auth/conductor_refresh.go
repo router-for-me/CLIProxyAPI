@@ -2208,15 +2208,11 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		return nil, errors.New("auth or executor not found")
 	}
 	if provider := strings.TrimSpace(auth.Provider); plugin == nil && (strings.EqualFold(provider, "codex") || strings.EqualFold(provider, "claude")) {
-		if resolver, okResolver := store.(interface {
-			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
-		}); okResolver {
-			journal, errJournal := resolver.RefreshJournalFor(auth)
-			if errJournal != nil {
-				return nil, fmt.Errorf("resolve credential refresh journal: %w", errJournal)
-			}
-			ctx = codex.WithRefreshJournal(ctx, journal)
-		} else if journal, okJournal := store.(codex.RefreshJournal); okJournal {
+		journal, errJournal := ResolveStoreRefreshJournal(store, auth)
+		if errJournal != nil {
+			return nil, errJournal
+		}
+		if journal != nil {
 			ctx = codex.WithRefreshJournal(ctx, journal)
 		}
 	}

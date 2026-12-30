@@ -3,12 +3,33 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	codex "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 )
+
+// ResolveStoreRefreshJournal resolves the authoritative refresh journal for auth from store. When store implements RefreshJournalFor, resolver errors fail closed as a pre-send error so refreshes never fall back to an uncoordinated journal.
+func ResolveStoreRefreshJournal(store Store, auth *Auth) (codex.RefreshJournal, error) {
+	if store == nil {
+		return nil, nil
+	}
+	if resolver, okResolver := store.(interface {
+		RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
+	}); okResolver {
+		journal, errJournal := resolver.RefreshJournalFor(auth)
+		if errJournal != nil {
+			return nil, fmt.Errorf("resolve credential refresh journal: %w", &codex.RefreshPreSendError{Stage: "journal-resolve", Cause: errJournal})
+		}
+		return journal, nil
+	}
+	if journal, okJournal := store.(codex.RefreshJournal); okJournal {
+		return journal, nil
+	}
+	return nil, nil
+}
 
 // isPendingRefreshOutcomeError reports whether err comes from a refresh journal stage where no upstream OAuth exchange could have run on a claimed grant (a peer holds the claim with a pending or unreadable receipt, or claiming or releasing a pre-send claim failed transiently). Re-running the journal from these stages either acquires an unclaimed grant or reads an existing receipt without replaying a claimed grant, so the grant stays eligible for recovery instead of being rejected.
 func isPendingRefreshOutcomeError(err error) bool {

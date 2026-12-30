@@ -322,3 +322,39 @@ func TestClaudeClaimFailureStaysEligibleForRecovery(t *testing.T) {
 		})
 	}
 }
+
+type failingJournalResolverStore struct {
+	err error
+}
+
+func (s failingJournalResolverStore) List(context.Context) ([]*Auth, error)       { return nil, nil }
+func (s failingJournalResolverStore) Save(context.Context, *Auth) (string, error) { return "", nil }
+func (s failingJournalResolverStore) Delete(context.Context, string) error        { return nil }
+func (s failingJournalResolverStore) RefreshJournalFor(*Auth) (codex.RefreshJournal, error) {
+	return nil, s.err
+}
+
+func TestResolveStoreRefreshJournalFailsClosed(t *testing.T) {
+	errResolver := errors.New("journal resolution failed")
+	store := failingJournalResolverStore{err: errResolver}
+	auth := &Auth{ID: "claude-resolve-fail", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+		"access_token": "access-0", "refresh_token": "refresh-0", "expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}}
+
+	if _, err := ResolveStoreRefreshJournal(store, auth); !errors.Is(err, errResolver) || !codex.IsRefreshPreSendError(err) {
+		t.Fatalf("ResolveStoreRefreshJournal error = %v, want pre-send error wrapping %v", err, errResolver)
+	}
+
+	manager := NewManager(store, nil, nil)
+	executor := &unauthorizedRefreshExecutor{id: "claude"}
+	manager.RegisterExecutor(executor)
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if _, errForce := manager.ForceRefreshAuth(context.Background(), auth.ID); !errors.Is(errForce, errResolver) || !codex.IsRefreshPreSendError(errForce) {
+		t.Fatalf("ForceRefreshAuth error = %v, want pre-send error wrapping %v", errForce, errResolver)
+	}
+	if executor.RefreshCalls() != 0 {
+		t.Fatalf("RefreshCalls = %d, want 0 when journal resolution fails", executor.RefreshCalls())
+	}
+}

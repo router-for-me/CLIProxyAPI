@@ -35,26 +35,22 @@ func RefreshClaude(ctx context.Context, cfg *config.Config, auth *cliproxyauth.A
 		}
 		svc := NewClaudeGrantClient(cfg, auth.ProxyURL, client)
 		if codexauth.RefreshJournalFromContext(ctx) == nil {
-			journalSet := false
-			if store := GetTokenStore(); store != nil {
-				_, isFileStore := store.(*FileTokenStore)
-				if resolver, okResolver := store.(interface {
-					RefreshJournalFor(*cliproxyauth.Auth) (codexauth.RefreshJournal, error)
-				}); okResolver {
-					if !isFileStore || cfg == nil || strings.TrimSpace(cfg.AuthDir) == "" {
-						if journal, errJournal := resolver.RefreshJournalFor(auth); errJournal == nil && journal != nil {
-							svc.SetRefreshJournal(journal)
-							journalSet = true
-						}
-					}
-				} else if journal, okJournal := store.(codexauth.RefreshJournal); okJournal {
-					svc.SetRefreshJournal(journal)
-					journalSet = true
+			store := GetTokenStore()
+			useStore := store != nil
+			if fs, isFileStore := store.(*FileTokenStore); isFileStore {
+				if cfg != nil && strings.TrimSpace(cfg.AuthDir) != "" {
+					useStore = false
+				} else {
+					useStore = fileStoreHasLocationForAuth(fs, auth)
 				}
 			}
-			if !journalSet && (cfg == nil || strings.TrimSpace(cfg.AuthDir) == "") {
-				if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
-					svc.SetRefreshJournal(&codexauth.FileRefreshJournal{Dir: filepath.Dir(path)})
+			if useStore {
+				journal, errJournal := cliproxyauth.ResolveStoreRefreshJournal(store, auth)
+				if errJournal != nil {
+					return nil, errJournal
+				}
+				if journal != nil {
+					svc.SetRefreshJournal(journal)
 				}
 			}
 		}
@@ -168,6 +164,26 @@ func syncClaudeStoragePlanMetadata(auth *cliproxyauth.Auth, orgType, rateLimitTi
 		}
 	}
 	auth.Storage = &cloned
+}
+
+// fileStoreHasLocationForAuth mirrors FileTokenStore.resolveAuthPath so an unconfigured default FileTokenStore is only skipped for in-memory credentials that carry no file location.
+func fileStoreHasLocationForAuth(fs *FileTokenStore, auth *cliproxyauth.Auth) bool {
+	if fs == nil {
+		return false
+	}
+	if fs.baseDirSnapshot() != "" {
+		return true
+	}
+	if auth == nil {
+		return false
+	}
+	if strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != "" {
+		return true
+	}
+	if strings.TrimSpace(auth.FileName) != "" {
+		return true
+	}
+	return filepath.IsAbs(strings.TrimSpace(auth.ID))
 }
 
 // NewClaudeGrantClient preserves the provider's OAuth transport unless the caller supplies a client.

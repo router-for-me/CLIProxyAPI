@@ -15,6 +15,7 @@ import (
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -476,6 +477,142 @@ func TestRefreshCredentialClaimFailureRecoversWithoutReplayingClaim(t *testing.T
 		}
 		if got := res.Auth.Metadata["access_token"]; got != "access-claim-fresh" {
 			t.Fatalf("refreshed access_token = %v, want access-claim-fresh", got)
+		}
+		if tokenCalls != 1 {
+			t.Fatalf("tokenCalls = %d, want 1", tokenCalls)
+		}
+	})
+}
+
+type failingSDKJournalResolverStore struct {
+	err error
+}
+
+func (s failingSDKJournalResolverStore) List(context.Context) ([]*cliproxyauth.Auth, error) {
+	return nil, nil
+}
+func (s failingSDKJournalResolverStore) Save(context.Context, *cliproxyauth.Auth) (string, error) {
+	return "", nil
+}
+func (s failingSDKJournalResolverStore) Delete(context.Context, string) error { return nil }
+func (s failingSDKJournalResolverStore) RefreshJournalFor(*cliproxyauth.Auth) (codexauth.RefreshJournal, error) {
+	return nil, s.err
+}
+
+func TestRefreshCredentialFailsClosedOnAuthoritativeJournalResolutionError(t *testing.T) {
+	t.Run("custom resolver error aborts refresh even with AuthDir set", func(t *testing.T) {
+		errResolver := errors.New("authoritative journal unavailable")
+		prevStore := GetTokenStore()
+		RegisterTokenStore(failingSDKJournalResolverStore{err: errResolver})
+		t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-sdk-resolve-fail",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":          "claude",
+				"access_token":  "access-resolve-0",
+				"refresh_token": "refresh-resolve-0",
+				"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		}
+		var calls int
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		_, err := RefreshCredential(context.Background(), cfg, auth, offlineClaudeClient(t, &calls))
+		if !errors.Is(err, errResolver) || !codexauth.IsRefreshPreSendError(err) {
+			t.Fatalf("RefreshCredential error = %v, want pre-send error wrapping %v", err, errResolver)
+		}
+		if calls != 0 {
+			t.Fatalf("calls = %d, want 0", calls)
+		}
+		cliproxyauth.ApplyCredentialRefreshFailure(auth, err, time.Now(), cliproxyauth.RefreshFailureOptions{})
+		if auth.RequiresSignIn || auth.AllRefreshGrantsRejected() {
+			t.Fatalf("journal resolution error must not reject grant: requiresSignIn=%v rejected=%q", auth.RequiresSignIn, auth.RejectedRefreshToken)
+		}
+	})
+
+	t.Run("unconfigured file store fails closed on symlink cycle path", func(t *testing.T) {
+		fs := NewFileTokenStore()
+		prevStore := GetTokenStore()
+		RegisterTokenStore(fs)
+		t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+		dir := t.TempDir()
+		linkA := filepath.Join(dir, "linkA.json")
+		linkB := filepath.Join(dir, "linkB.json")
+		if err := os.Symlink(linkB, linkA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(linkA, linkB); err != nil {
+			t.Fatal(err)
+		}
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-sdk-symlink-cycle",
+			Provider: "claude",
+			Attributes: map[string]string{
+				cliproxyauth.AttributePath: linkA,
+			},
+			Metadata: map[string]any{
+				"type":          "claude",
+				"access_token":  "access-cycle-0",
+				"refresh_token": "refresh-cycle-0",
+				"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		}
+		var calls int
+		_, err := RefreshCredential(context.Background(), nil, auth, offlineClaudeClient(t, &calls))
+		if err == nil || !codexauth.IsRefreshPreSendError(err) {
+			t.Fatalf("RefreshCredential(symlink cycle) error = %v, want pre-send error", err)
+		}
+		if calls != 0 {
+			t.Fatalf("calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("unconfigured file store allows in-memory credential without file location", func(t *testing.T) {
+		fs := NewFileTokenStore()
+		prevStore := GetTokenStore()
+		RegisterTokenStore(fs)
+		t.Cleanup(func() { RegisterTokenStore(prevStore) })
+
+		auth := &cliproxyauth.Auth{
+			ID:       "claude-sdk-in-memory",
+			Provider: "claude",
+			Metadata: map[string]any{
+				"type":          "claude",
+				"access_token":  "access-mem-0",
+				"refresh_token": "refresh-mem-0",
+				"expired":       time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+			},
+		}
+		var tokenCalls int
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case claudeauth.RefreshTokenURL:
+				tokenCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"access-mem-1","refresh_token":"refresh-mem-1","expires_in":3600}`)),
+					Request:    req,
+				}, nil
+			case claudeauth.ProfileURL:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com"},"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Org"}}`)),
+					Request:    req,
+				}, nil
+			default:
+				return nil, errors.New("unexpected OAuth request URL " + req.URL.String())
+			}
+		})}
+		res, err := RefreshCredential(context.Background(), nil, auth, client)
+		if err != nil || !res.Acquired || res.Auth == nil {
+			t.Fatalf("RefreshCredential(in-memory) = (%+v, %v), want acquired token", res, err)
+		}
+		if got := res.Auth.Metadata["access_token"]; got != "access-mem-1" {
+			t.Fatalf("refreshed access_token = %v, want access-mem-1", got)
 		}
 		if tokenCalls != 1 {
 			t.Fatalf("tokenCalls = %d, want 1", tokenCalls)
