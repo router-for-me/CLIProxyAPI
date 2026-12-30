@@ -53,8 +53,9 @@ var (
 )
 
 type refreshHTTPError struct {
-	status  int
-	message string
+	status    int
+	message   string
+	errorCode string
 }
 
 func (e *refreshHTTPError) Error() string {
@@ -75,6 +76,9 @@ func (e *refreshHTTPError) StatusCode() int {
 func (e *refreshHTTPError) ErrorCode() string {
 	if e == nil {
 		return ""
+	}
+	if e.errorCode != "" {
+		return e.errorCode
 	}
 	if e.status == http.StatusBadRequest && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(e.message) {
 		return cliproxyauth.ClaudeAccountOnHoldErrorCode

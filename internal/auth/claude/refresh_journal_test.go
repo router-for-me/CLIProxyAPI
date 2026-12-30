@@ -286,6 +286,38 @@ func TestClaudeRefresh429ReleasesClaimAndBlocks(t *testing.T) {
 	}
 }
 
+func TestClaudeRefreshAccountOnHoldPreservedInRejectionReceipt(t *testing.T) {
+	resetClaudeRefreshState()
+	t.Cleanup(resetClaudeRefreshState)
+	ctx := context.Background()
+	journal := codex.NewMemoryRefreshJournal()
+	endpoint := &fakeClaudeTokenEndpoint{respond: func(_ int, req *http.Request) (*http.Response, error) {
+		return claudeTestResponse(req, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"account_on_hold","error_uri":"https://claude.ai/restricted?ref=TS-secret"}`), nil
+	}}
+	first := newJournalClaudeAuth(endpoint, journal)
+	_, errFirst := first.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 3)
+	var firstHTTPErr *refreshHTTPError
+	if !errors.As(errFirst, &firstHTTPErr) || firstHTTPErr.StatusCode() != http.StatusBadRequest || firstHTTPErr.ErrorCode() != "account_on_hold" {
+		t.Fatalf("first refresh error=%v, want status 400 account_on_hold", errFirst)
+	}
+	receipt := readClaudeReceipt(t, journal, "refresh-0", "access-0")
+	if got := receipt.Get("rejected").String(); got != "status 400 account_on_hold" {
+		t.Fatalf("receipt rejected=%q, want %q", got, "status 400 account_on_hold")
+	}
+	if strings.Contains(receipt.Raw, "TS-secret") || strings.Contains(receipt.Raw, "error_uri") {
+		t.Fatalf("receipt leaked response text: %s", receipt.Raw)
+	}
+	second := newJournalClaudeAuth(endpoint, journal)
+	_, errSecond := second.RefreshTokensForCredential(ctx, "refresh-0", "access-0", 3)
+	var secondHTTPErr *refreshHTTPError
+	if !errors.As(errSecond, &secondHTTPErr) || secondHTTPErr.StatusCode() != http.StatusBadRequest || secondHTTPErr.ErrorCode() != "account_on_hold" {
+		t.Fatalf("second refresh error=%v, want status 400 account_on_hold", errSecond)
+	}
+	if grants := endpoint.sentGrants(); len(grants) != 1 {
+		t.Fatalf("account_on_hold grant was sent %d times, want 1", len(grants))
+	}
+}
+
 func TestClaudeRefreshInvalidGrantRecordedAsRejection(t *testing.T) {
 	resetClaudeRefreshState()
 	t.Cleanup(resetClaudeRefreshState)

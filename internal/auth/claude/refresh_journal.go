@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // claudeRefreshAdoptRounds bounds how many expired receipts a caller follows before giving up. Each round either returns a usable token or claims the next unused grant, so more than a few rounds means the chain is not advancing.
@@ -83,6 +84,9 @@ func claudeRefreshRejectionCode(err error) string {
 		return "refresh_failed"
 	}
 	code := fmt.Sprintf("status %d", httpErr.status)
+	if httpErr.status == http.StatusBadRequest && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(httpErr.message) {
+		return code + " " + cliproxyauth.ClaudeAccountOnHoldErrorCode
+	}
 	lower := strings.ToLower(httpErr.message)
 	switch {
 	case strings.Contains(lower, "refresh token expired") || strings.Contains(lower, "refresh_token_expired"):
@@ -117,6 +121,13 @@ func (o *ClaudeAuth) refreshThroughJournal(ctx context.Context, journal codex.Re
 			AcceptExpired: true,
 		})
 		if errRefresh != nil {
+			if errRefresh.Error() == "token refresh rejected: status 400 "+cliproxyauth.ClaudeAccountOnHoldErrorCode {
+				return nil, &refreshHTTPError{
+					status:    http.StatusBadRequest,
+					errorCode: cliproxyauth.ClaudeAccountOnHoldErrorCode,
+					message:   cliproxyauth.ClaudeAccountOnHoldErrorCode,
+				}
+			}
 			return nil, errRefresh
 		}
 		if claudeTokenUnexpired(tokenData.Expire, time.Now()) {
