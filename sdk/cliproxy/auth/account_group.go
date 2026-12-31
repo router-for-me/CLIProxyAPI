@@ -706,8 +706,7 @@ func collectAccountGroupRecoveryFences(target *Auth, peers []*Auth, groupState *
 		}
 	}
 	for _, peer := range peers {
-		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group ||
-			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+		if peer == nil || peer == target || peer.ID == target.ID || AccountGroupKey(peer) != group {
 			continue
 		}
 		if peer.quotaResetSeq > credResetSeq {
@@ -715,7 +714,7 @@ func collectAccountGroupRecoveryFences(target *Auth, peers []*Auth, groupState *
 		}
 		credResetAt = laterTime(credResetAt, peer.QuotaResetAt)
 		for modelKey, state := range peer.ModelStates {
-			if modelKey == "" || state == nil || state.Status == StatusDisabled {
+			if modelKey == "" || state == nil {
 				continue
 			}
 			rSeq := state.quotaResetSeq
@@ -1010,11 +1009,15 @@ func (m *Manager) recordAccountGroupQuotaLocked(group, modelKey string, credenti
 }
 
 func (m *Manager) retainAuthAccountGroupQuotasLocked(auth *Auth, now time.Time) {
-	if m == nil || auth == nil || isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
+	if m == nil || auth == nil {
 		return
 	}
 	group := accountGroupKey(auth)
 	if group == "" {
+		return
+	}
+	m.foldAuthAccountGroupRecoveryFencesLocked(auth)
+	if isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
 		return
 	}
 	if cooldown, lastErr, statusMessage, recordedSeq, observedAt, ok := extractReporterQuotaCooldown(auth, "", true, now); ok {
@@ -1232,7 +1235,7 @@ func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, 
 	}
 }
 
-func (m *Manager) captureRemovedAuthAccountGroupQuotasLocked(auth *Auth, now time.Time) {
+func (m *Manager) foldAuthAccountGroupRecoveryFencesLocked(auth *Auth) {
 	if m == nil || auth == nil {
 		return
 	}
@@ -1244,41 +1247,53 @@ func (m *Manager) captureRemovedAuthAccountGroupQuotasLocked(auth *Auth, now tim
 		gs := m.ensureAccountGroupQuotaStateLocked(group)
 		foldAccountGroupQuotaFence(&gs.credential, auth.quotaResetSeq, auth.QuotaResetAt)
 	}
-	if len(auth.ModelStates) > 0 {
-		modelKeys := make([]string, 0, len(auth.ModelStates))
-		for modelKey := range auth.ModelStates {
-			if modelKey != "" {
-				modelKeys = append(modelKeys, modelKey)
-			}
-		}
-		sort.Strings(modelKeys)
-		for _, modelKey := range modelKeys {
-			state := auth.ModelStates[modelKey]
-			if state == nil {
-				continue
-			}
-			resetSeq := state.quotaResetSeq
-			resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
-			if shadow := state.credentialQuotaShadow; shadow != nil {
-				if shadow.quotaResetSeq > resetSeq {
-					resetSeq = shadow.quotaResetSeq
-				}
-				resetAt = laterTime(resetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
-			}
-			if resetSeq > 0 || !resetAt.IsZero() {
-				gs := m.ensureAccountGroupQuotaStateLocked(group)
-				if gs.models == nil {
-					gs.models = make(map[string]*accountGroupQuotaEntry)
-				}
-				entry := gs.models[modelKey]
-				if entry == nil {
-					entry = &accountGroupQuotaEntry{}
-					gs.models[modelKey] = entry
-				}
-				foldAccountGroupQuotaFence(entry, resetSeq, resetAt)
-			}
+	if len(auth.ModelStates) == 0 {
+		return
+	}
+	modelKeys := make([]string, 0, len(auth.ModelStates))
+	for modelKey := range auth.ModelStates {
+		if modelKey != "" {
+			modelKeys = append(modelKeys, modelKey)
 		}
 	}
+	sort.Strings(modelKeys)
+	for _, modelKey := range modelKeys {
+		state := auth.ModelStates[modelKey]
+		if state == nil {
+			continue
+		}
+		resetSeq := state.quotaResetSeq
+		resetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+		if shadow := state.credentialQuotaShadow; shadow != nil {
+			if shadow.quotaResetSeq > resetSeq {
+				resetSeq = shadow.quotaResetSeq
+			}
+			resetAt = laterTime(resetAt, laterTime(shadow.QuotaResetAt, shadow.QuotaResetFenceAt))
+		}
+		if resetSeq > 0 || !resetAt.IsZero() {
+			gs := m.ensureAccountGroupQuotaStateLocked(group)
+			if gs.models == nil {
+				gs.models = make(map[string]*accountGroupQuotaEntry)
+			}
+			entry := gs.models[modelKey]
+			if entry == nil {
+				entry = &accountGroupQuotaEntry{}
+				gs.models[modelKey] = entry
+			}
+			foldAccountGroupQuotaFence(entry, resetSeq, resetAt)
+		}
+	}
+}
+
+func (m *Manager) captureRemovedAuthAccountGroupQuotasLocked(auth *Auth, now time.Time) {
+	if m == nil || auth == nil {
+		return
+	}
+	group := accountGroupKey(auth)
+	if group == "" {
+		return
+	}
+	m.foldAuthAccountGroupRecoveryFencesLocked(auth)
 	if isAuthDisabled(auth) || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
 		return
 	}
@@ -1398,7 +1413,7 @@ func (m *Manager) inheritAccountGroupCooldownsLocked(target *Auth, now time.Time
 	group := AccountGroupKey(target)
 	var peers []*Auth
 	for id, peer := range m.auths {
-		if id == target.ID || peer == nil || AccountGroupKey(peer) != group || isAuthDisabled(peer) || m.cooldownDisabledForAuth(peer) {
+		if id == target.ID || peer == nil || AccountGroupKey(peer) != group || m.cooldownDisabledForAuth(peer) {
 			continue
 		}
 		peers = append(peers, peer)
@@ -1427,12 +1442,17 @@ func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalco
 		return nil
 	}
 	groups := make(map[string][]*Auth)
+	allPeersByGroup := make(map[string][]*Auth)
 	for _, auth := range m.auths {
-		if auth == nil || isAuthDisabled(auth) || quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
+		if auth == nil || quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			continue
 		}
 		group := AccountGroupKey(auth)
 		if group == "" {
+			continue
+		}
+		allPeersByGroup[group] = append(allPeersByGroup[group], auth)
+		if isAuthDisabled(auth) {
 			continue
 		}
 		groups[group] = append(groups[group], auth)
@@ -1442,7 +1462,7 @@ func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalco
 	}
 	groupKeys := make([]string, 0, len(groups))
 	for group, members := range groups {
-		if len(members) >= 2 || m.accountGroupQuotas[group] != nil {
+		if len(members) >= 2 || len(allPeersByGroup[group]) >= 2 || m.accountGroupQuotas[group] != nil {
 			groupKeys = append(groupKeys, group)
 		}
 	}
@@ -1450,10 +1470,11 @@ func (m *Manager) reconcileAccountGroupCooldownsWithConfigLocked(cfg *internalco
 	var changed []*Auth
 	for _, group := range groupKeys {
 		members := groups[group]
+		allPeers := allPeersByGroup[group]
 		gs := m.accountGroupQuotas[group]
 		sort.Slice(members, func(i, j int) bool { return members[i].ID < members[j].ID })
 		for _, target := range members {
-			updated := inheritAccountGroupQuotaCooldowns(target, members, gs, now, CredentialResultPolicy{})
+			updated := inheritAccountGroupQuotaCooldowns(target, allPeers, gs, now, CredentialResultPolicy{})
 			if m.applyRetainedAccountGroupQuotasWithConfigLocked(target, group, cfg, now) {
 				updated = true
 			}
@@ -1546,8 +1567,7 @@ func ApplyAccountGroupQuotaCooldown(reporter *Auth, peers []*Auth, model string,
 		return nil
 	}
 	for _, peer := range peers {
-		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
-			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group {
 			continue
 		}
 		if accountGroupQuotaValuesFencedByPeerForScope(peer, modelKey, credentialScope, recordedSeq, observedAt) {
@@ -1829,8 +1849,7 @@ func hasAccountGroupPeerQuotaResetFence(reporter *Auth, peers []*Auth, result Re
 		return false
 	}
 	for _, peer := range peers {
-		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group ||
-			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) {
+		if peer == nil || peer == reporter || peer.ID == reporter.ID || AccountGroupKey(peer) != group {
 			continue
 		}
 		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey) {
@@ -1861,7 +1880,7 @@ func (m *Manager) isAccountGroupQuotaFailureFencedLocked(auth *Auth, result Resu
 	}
 	for _, peer := range m.auths {
 		if peer == nil || peer == auth || peer.ID == auth.ID || accountGroupKey(peer) != group ||
-			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+			m.cooldownDisabledForAuth(peer) {
 			continue
 		}
 		if accountGroupQuotaResultFencedByPeer(peer, result, modelKey) {
@@ -1977,8 +1996,7 @@ func (m *Manager) syncAccountGroupQuotasForSuccessLocked(target *Auth, modelKey 
 	}
 	var peers []*Auth
 	for id, peer := range m.auths {
-		if id == target.ID || peer == nil || accountGroupKey(peer) != group ||
-			isAuthDisabled(peer) || hasUnauthorizedAuthFailure(peer) || m.cooldownDisabledForAuth(peer) {
+		if id == target.ID || peer == nil || accountGroupKey(peer) != group || m.cooldownDisabledForAuth(peer) {
 			continue
 		}
 		peers = append(peers, peer)
