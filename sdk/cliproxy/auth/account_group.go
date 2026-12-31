@@ -258,7 +258,7 @@ func authQuotaObservedAt(auth *Auth, now time.Time) time.Time {
 	}
 	// CredentialObservedAt belongs to the quota only when no independent failure was recorded after it, whether or not that failure has since expired.
 	if hasActiveAuthQuotaCooldown(auth, now) && auth.nonQuotaCooldownRecordedSeq <= auth.quotaRecordedSeq &&
-		!auth.nonQuotaCooldownUntil.After(now) && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
+		auth.nonQuotaCooldownUntil.IsZero() && !auth.credentialRetryAfter.After(now) && !auth.nonAuthCredentialRetryAfter.After(now) {
 		return auth.CredentialObservedAt
 	}
 	return time.Time{}
@@ -273,7 +273,7 @@ func modelStateQuotaObservedAt(state *ModelState, now time.Time) time.Time {
 	}
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
 		state.nonQuotaCooldownRecordedSeq <= state.quotaRecordedSeq &&
-		state.NonQuota == nil && !state.nonQuotaCooldownUntil.After(now) {
+		state.NonQuota == nil && state.nonQuotaCooldownUntil.IsZero() {
 		return state.LastObservedAt
 	}
 	return time.Time{}

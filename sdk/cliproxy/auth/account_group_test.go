@@ -17012,7 +17012,7 @@ func TestAccountGroupExpiredNonQuotaFailureKeepsQuotaProvenanceUnknown(t *testin
 				RetryAfter:      &retryAfter,
 				Error:           &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "temporary 503"},
 			}
-			success := Result{AuthID: a.ID, Provider: "claude", Model: model, Success: true, ExecutionSeq: 1}
+			success := Result{AuthID: a.ID, Provider: "claude", Model: model, Success: true, ExecutionSeq: 1, OperatorVerify: true, CompletedResponse: true}
 			if !tc.credentialScope {
 				failure.Model = model
 			}
