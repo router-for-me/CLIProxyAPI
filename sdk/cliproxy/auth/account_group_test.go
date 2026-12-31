@@ -9930,3 +9930,140 @@ func TestAccountGroupAuthOnlyCloudflareChallengeNotSharedAsQuotaDuration(t *test
 		}
 	})
 }
+
+func TestAccountGroupSequenceOnlyQuotaCopyReportsChangedPeers(t *testing.T) {
+	base := time.Date(2026, time.January, 17, 12, 0, 0, 0, time.UTC)
+	now := base.Add(10 * time.Minute)
+	policy := CredentialResultPolicy{}
+
+	newPair := func(prefix string) (a, b *Auth) {
+		accountUUID := uuid.NewString()
+		orgUUID := uuid.NewString()
+		a = claudeLoginAuth(prefix+"-a-"+uuid.NewString(), accountUUID, base)
+		b = claudeLoginAuth(prefix+"-b-"+uuid.NewString(), accountUUID, base.Add(time.Minute))
+		a.Metadata["organization_uuid"] = orgUUID
+		b.Metadata["organization_uuid"] = orgUUID
+		return a, b
+	}
+
+	t.Run("credential scope", func(t *testing.T) {
+		a, b := newPair("seq-copy-cred")
+		model := "claude-seq-copy-cred-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		recoverAt := now.Add(time.Hour)
+		a.Unavailable = true
+		a.Status = StatusError
+		a.NextRetryAfter = recoverAt
+		a.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: recoverAt}
+		a.cooldownRecordedSeq = 1
+		a.quotaRecordedSeq = 1
+		b.ModelStates = map[string]*ModelState{modelKey: {Status: StatusActive}}
+
+		if initial := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, true, now, policy); len(initial) != 1 || initial[0] != b {
+			t.Fatalf("initial copy = %v, want [b]", initial)
+		}
+		a.cooldownRecordedSeq = 3
+		a.quotaRecordedSeq = 3
+
+		changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, true, now, policy)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("sequence-only credential copy = %v, want [b]", changed)
+		}
+		if stB := existingModelState(b, modelKey); b.quotaRecordedSeq != 3 || stB == nil || stB.credentialQuotaWrapSeq != 3 {
+			t.Fatalf("peer missing advanced seq watermarks: authQuotaSeq=%d model=%+v", b.quotaRecordedSeq, stB)
+		}
+		if repeat := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, true, now, policy); len(repeat) != 0 {
+			t.Fatalf("repeated credential copy = %v, want empty", repeat)
+		}
+
+		committedB := b.Clone()
+		if released := ApplyAccountGroupQuotaRelease(a, []*Auth{committedB}, model, true, 2, time.Time{}, time.Time{}, now.Add(time.Second), policy); len(released) != 0 || !committedB.Quota.Exceeded {
+			t.Fatalf("stale seq2 release cleared committed peer quota: released=%v quota=%+v", released, committedB.Quota)
+		}
+	})
+
+	t.Run("model scope", func(t *testing.T) {
+		a, b := newPair("seq-copy-model")
+		model := "claude-seq-copy-model-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		recoverAt := now.Add(time.Hour)
+		stA := &ModelState{
+			Status:              StatusError,
+			Unavailable:         true,
+			NextRetryAfter:      recoverAt,
+			Quota:               QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: recoverAt},
+			cooldownRecordedSeq: 1,
+			quotaRecordedSeq:    1,
+		}
+		a.ModelStates = map[string]*ModelState{modelKey: stA}
+
+		if initial := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy); len(initial) != 1 || initial[0] != b {
+			t.Fatalf("initial copy = %v, want [b]", initial)
+		}
+		stA.cooldownRecordedSeq = 3
+		stA.quotaRecordedSeq = 3
+
+		changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("sequence-only model copy = %v, want [b]", changed)
+		}
+		if stB := existingModelState(b, modelKey); stB == nil || stB.quotaRecordedSeq != 3 {
+			t.Fatalf("peer missing advanced model seq watermark: %+v", stB)
+		}
+		if repeat := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy); len(repeat) != 0 {
+			t.Fatalf("repeated model copy = %v, want empty", repeat)
+		}
+
+		committedB := b.Clone()
+		if released := ApplyAccountGroupQuotaRelease(a, []*Auth{committedB}, model, false, 2, time.Time{}, time.Time{}, now.Add(time.Second), policy); len(released) != 0 || !existingModelState(committedB, modelKey).Quota.Exceeded {
+			t.Fatalf("stale seq2 model release cleared committed peer quota: released=%v model=%+v", released, existingModelState(committedB, modelKey))
+		}
+	})
+
+	t.Run("wrapped model shadow", func(t *testing.T) {
+		a, b := newPair("seq-copy-shadow")
+		model := "claude-seq-copy-shadow-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		credRecoverAt := now.Add(2 * time.Hour)
+		modelRecoverAt := now.Add(time.Hour)
+		b.Unavailable = true
+		b.Status = StatusError
+		b.NextRetryAfter = credRecoverAt
+		b.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: credRecoverAt}
+		b.cooldownRecordedSeq = 1
+		b.quotaRecordedSeq = 1
+
+		stA := &ModelState{
+			Status:              StatusError,
+			Unavailable:         true,
+			NextRetryAfter:      modelRecoverAt,
+			Quota:               QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: modelRecoverAt},
+			cooldownRecordedSeq: 1,
+			quotaRecordedSeq:    1,
+		}
+		a.ModelStates = map[string]*ModelState{modelKey: stA}
+
+		if initial := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy); len(initial) != 1 || initial[0] != b {
+			t.Fatalf("initial shadow copy = %v, want [b]", initial)
+		}
+		stA.cooldownRecordedSeq = 3
+		stA.quotaRecordedSeq = 3
+
+		changed := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy)
+		if len(changed) != 1 || changed[0] != b {
+			t.Fatalf("sequence-only wrapped shadow copy = %v, want [b]", changed)
+		}
+		stB := existingModelState(b, modelKey)
+		if stB == nil || stB.credentialQuotaShadow == nil || stB.credentialQuotaShadow.quotaRecordedSeq != 3 || stB.cooldownRecordedSeq != 3 {
+			t.Fatalf("peer missing advanced wrapped shadow seq watermarks: %+v", stB)
+		}
+		if repeat := ApplyAccountGroupQuotaCooldown(a, []*Auth{b}, model, false, now, policy); len(repeat) != 0 {
+			t.Fatalf("repeated wrapped shadow copy = %v, want empty", repeat)
+		}
+
+		committedB := b.Clone()
+		if released := ApplyAccountGroupQuotaRelease(a, []*Auth{committedB}, model, false, 2, time.Time{}, time.Time{}, now.Add(time.Second), policy); len(released) != 0 || !existingModelState(committedB, modelKey).credentialQuotaShadow.Quota.Exceeded {
+			t.Fatalf("stale seq2 model release cleared committed shadow quota: released=%v model=%+v", released, existingModelState(committedB, modelKey))
+		}
+	})
+}

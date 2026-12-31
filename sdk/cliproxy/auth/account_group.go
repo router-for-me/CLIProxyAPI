@@ -1984,27 +1984,32 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 		}
 	}
 	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) {
+		changed := false
 		if seq > sibling.cooldownRecordedSeq {
 			sibling.cooldownRecordedSeq = seq
+			changed = true
 		}
 		if seq > sibling.quotaRecordedSeq {
 			sibling.quotaRecordedSeq = seq
+			changed = true
 		}
 		for _, state := range sibling.ModelStates {
 			if state != nil && state.Status != StatusDisabled {
 				if seq > state.cooldownRecordedSeq {
 					state.cooldownRecordedSeq = seq
+					changed = true
 				}
 				if seq > state.credentialQuotaWrapSeq {
 					state.credentialQuotaWrapSeq = seq
+					changed = true
 				}
 			}
 		}
 		if !observedAt.IsZero() && observedAt.After(sibling.QuotaObservedAt) {
 			sibling.QuotaObservedAt = observedAt
-			return true
+			changed = true
 		}
-		return false
+		return changed
 	}
 	targetRecoverAt := cooldown.NextRecoverAt
 	if prevAuthQuotaActive && prevRecoverAt.After(targetRecoverAt) {
@@ -2228,20 +2233,24 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 			shadow = &ModelState{}
 		}
 		if shadow.Quota.Exceeded && shadow.Quota.Reason == "quota" && !cooldown.NextRecoverAt.After(shadow.Quota.NextRecoverAt) {
+			changed := false
 			if seq > shadow.cooldownRecordedSeq {
 				shadow.cooldownRecordedSeq = seq
+				changed = true
 			}
 			if seq > shadow.quotaRecordedSeq {
 				shadow.quotaRecordedSeq = seq
+				changed = true
 			}
 			if seq > state.cooldownRecordedSeq {
 				state.cooldownRecordedSeq = seq
+				changed = true
 			}
 			if !observedAt.IsZero() && observedAt.After(shadow.QuotaObservedAt) {
 				shadow.QuotaObservedAt = observedAt
-				return true
+				changed = true
 			}
-			return false
+			return changed
 		}
 		shadow.Unavailable = true
 		shadow.Status = StatusError
@@ -2298,17 +2307,20 @@ func applySiblingModelQuota(sibling *Auth, modelKey string, cooldown QuotaState,
 		return true
 	}
 	if state.Quota.Exceeded && state.Quota.Reason == "quota" && !cooldown.NextRecoverAt.After(state.Quota.NextRecoverAt) {
+		changed := false
 		if seq > state.cooldownRecordedSeq {
 			state.cooldownRecordedSeq = seq
+			changed = true
 		}
 		if seq > state.quotaRecordedSeq {
 			state.quotaRecordedSeq = seq
+			changed = true
 		}
 		if !observedAt.IsZero() && observedAt.After(state.QuotaObservedAt) {
 			state.QuotaObservedAt = observedAt
-			return true
+			changed = true
 		}
-		return false
+		return changed
 	}
 	state.Unavailable = true
 	state.Status = StatusError
