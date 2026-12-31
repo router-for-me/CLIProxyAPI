@@ -268,7 +268,8 @@ routing:
     # inherit this global value, and explicit 0 only admits round 0. New CPA nodes
     # send retry_round=0 for the initial round and increment it for additional rounds;
     # legacy dispatch methods omit the field and keep old semantics.
-    # Additional rounds apply to HTTP 403, 408, 429, 500, 502, 503, and 504 failures.
+    # Additional rounds apply to HTTP 403, 408, 429, 500, 502, 503, 504, and Cloudflare
+    # origin (520-526) failures.
     # Individual credential/provider overrides take precedence; 0 disables additional
     # rounds, while an omitted or negative override inherits this global setting.
     request-retry: 3
