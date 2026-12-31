@@ -723,6 +723,37 @@ func (m *Manager) releaseAccountGroupQuotaLocked(group, modelKey string, credent
 	}
 }
 
+func (m *Manager) resetAccountGroupQuotaLocked(group string, resetSeq uint64, now time.Time) {
+	if m == nil || group == "" {
+		return
+	}
+	gs := m.accountGroupQuotas[group]
+	if gs == nil && resetSeq == 0 && now.IsZero() {
+		return
+	}
+	gs = m.ensureAccountGroupQuotaStateLocked(group)
+	clearEntry := func(entry *accountGroupQuotaEntry) {
+		if entry == nil {
+			return
+		}
+		entry.cooldown = QuotaState{}
+		entry.lastErr = nil
+		entry.statusMessage = ""
+		entry.recordedSeq = 0
+		entry.observedAt = time.Time{}
+		if resetSeq > entry.resetSeq {
+			entry.resetSeq = resetSeq
+		}
+		if !now.IsZero() {
+			entry.resetAt = laterTime(entry.resetAt, now)
+		}
+	}
+	clearEntry(&gs.credential)
+	for _, entry := range gs.models {
+		clearEntry(entry)
+	}
+}
+
 func foldAccountGroupQuotaFence(entry *accountGroupQuotaEntry, resetSeq uint64, resetAt time.Time) {
 	if entry == nil {
 		return

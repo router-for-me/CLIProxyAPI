@@ -6546,3 +6546,119 @@ func TestAccountGroupPreservesQuotaAcrossReporterRemoval(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountGroupResetQuotaFencesRetainedGroupQuotaOnReloadAndJoin(t *testing.T) {
+	cases := []struct {
+		name            string
+		credentialScope bool
+	}{
+		{name: "credential scope", credentialScope: true},
+		{name: "model scope", credentialScope: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			model := "claude-reset-retained-" + uuid.NewString()
+			modelKey := canonicalModelKey(model)
+			accountID := uuid.NewString()
+			orgID := uuid.NewString()
+			base := time.Date(2026, time.January, 7, 12, 0, 0, 0, time.UTC)
+			retryAfter := 5 * time.Minute
+
+			login := claudeLoginAuth("reset-retained-"+uuid.NewString(), accountID, base)
+			login.Metadata["organization_uuid"] = orgID
+			reloadStore := &antigravityReloadTestStore{items: []*Auth{login.Clone()}}
+			manager := NewManager(reloadStore, &RoundRobinSelector{}, nil)
+			if errLoad := manager.Load(ctx); errLoad != nil {
+				t.Fatalf("initial Load: %v", errLoad)
+			}
+
+			quotaSeq := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          login.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    quotaSeq,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota limit"},
+			})
+			staleSnap := mustAccountGroupAuth(t, manager, login.ID)
+
+			if _, _, errReset := manager.ResetQuota(ctx, login.ID); errReset != nil {
+				t.Fatalf("ResetQuota: %v", errReset)
+			}
+			afterReset := mustAccountGroupAuth(t, manager, login.ID)
+			if afterReset.Unavailable || afterReset.Quota.Exceeded {
+				t.Fatalf("login remained unavailable after ResetQuota: unavail=%v quota=%+v", afterReset.Unavailable, afterReset.Quota)
+			}
+
+			// Reload from the clean backing store (no runtime cooldowns or reset fences).
+			if errReload := manager.Load(ctx); errReload != nil {
+				t.Fatalf("reload Load: %v", errReload)
+			}
+			reloaded := mustAccountGroupAuth(t, manager, login.ID)
+			if reloaded.Unavailable || reloaded.Quota.Exceeded {
+				t.Fatalf("reload resurrected reset quota: unavail=%v quota=%+v", reloaded.Unavailable, reloaded.Quota)
+			}
+			if !tc.credentialScope {
+				if st := existingModelState(reloaded, modelKey); st != nil && st.Quota.Exceeded {
+					t.Fatalf("reload resurrected reset model quota: %+v", st)
+				}
+			}
+
+			second := claudeLoginAuth(login.ID+"-second", accountID, base.Add(time.Minute))
+			second.Metadata["organization_uuid"] = orgID
+			if _, errReg := manager.Register(WithSkipPersist(ctx), second); errReg != nil {
+				t.Fatalf("Register(second): %v", errReg)
+			}
+			if joined := mustAccountGroupAuth(t, manager, second.ID); joined.Quota.Exceeded {
+				t.Fatalf("new sibling inherited reset quota: %+v", joined.Quota)
+			} else if !tc.credentialScope {
+				if st := existingModelState(joined, modelKey); st != nil && st.Quota.Exceeded {
+					t.Fatalf("new sibling inherited reset model quota: %+v", st)
+				}
+			}
+
+			// A delayed stale snapshot from before ResetQuota must remain fenced out.
+			manager.coolAccountGroupSiblings(ctx, staleSnap, modelKey, model, tc.credentialScope)
+			afterStale := mustAccountGroupAuth(t, manager, second.ID)
+			if afterStale.Quota.Exceeded {
+				t.Fatalf("stale pre-reset snapshot cooled sibling: %+v", afterStale.Quota)
+			}
+			if !tc.credentialScope {
+				if st := existingModelState(afterStale, modelKey); st != nil && st.Quota.Exceeded {
+					t.Fatalf("stale pre-reset model snapshot cooled sibling: %+v", st)
+				}
+			}
+
+			// A post-reset 429 must still cool both logins normally.
+			postResetSeq := manager.NextExecutionSeq()
+			manager.MarkResult(ctx, Result{
+				AuthID:          login.ID,
+				Provider:        "claude",
+				Model:           model,
+				ExecutionSeq:    postResetSeq,
+				Success:         false,
+				CredentialScope: tc.credentialScope,
+				RetryAfter:      &retryAfter,
+				Error:           &Error{HTTPStatus: http.StatusTooManyRequests, Message: "new quota limit"},
+			})
+			gotPrimary := mustAccountGroupAuth(t, manager, login.ID)
+			gotSecond := mustAccountGroupAuth(t, manager, second.ID)
+			if tc.credentialScope {
+				if !gotPrimary.Quota.Exceeded || !gotSecond.Quota.Exceeded {
+					t.Fatalf("post-reset credential 429 did not cool both logins: primary=%+v second=%+v", gotPrimary.Quota, gotSecond.Quota)
+				}
+			} else {
+				stPrimary := existingModelState(gotPrimary, modelKey)
+				stSecond := existingModelState(gotSecond, modelKey)
+				if stPrimary == nil || !stPrimary.Quota.Exceeded || stSecond == nil || !stSecond.Quota.Exceeded {
+					t.Fatalf("post-reset model 429 did not cool both logins: primary=%+v second=%+v", stPrimary, stSecond)
+				}
+			}
+		})
+	}
+}

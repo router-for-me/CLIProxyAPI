@@ -546,8 +546,12 @@ func (m *Manager) clearDisabledCooldownStates(cfg *internalconfig.Config) bool {
 		} else if quotaCooldownDisabledForAuthWithConfig(auth, cfg) {
 			cleared = clearDisabledCooldownStateForAuth(auth, now)
 			if cleared {
-				if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+				seq := m.currentExecutionSeq()
+				if seq > auth.availabilityRecoveredSeq {
 					auth.availabilityRecoveredSeq = seq
+				}
+				if group := accountGroupKey(auth); group != "" {
+					m.resetAccountGroupQuotaLocked(group, seq, now)
 				}
 			}
 		} else if cfg != nil && cfg.Devin.ModelLevelCooling {
@@ -684,8 +688,12 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		if auth := m.auths[authID]; auth != nil {
 			if m.cooldownDisabledForAuth(auth) {
 				if clearDisabledCooldownStateForAuth(auth, now) {
-					if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+					seq := m.currentExecutionSeq()
+					if seq > auth.availabilityRecoveredSeq {
 						auth.availabilityRecoveredSeq = seq
+					}
+					if group := accountGroupKey(auth); group != "" {
+						m.resetAccountGroupQuotaLocked(group, seq, now)
 					}
 					snapshotsByID[authID] = auth.Clone()
 				}
@@ -1899,7 +1907,8 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 
 	ResetCredentialQuota(auth, nil, now)
-	if resetSeq := m.currentExecutionSeq(); resetSeq > 0 {
+	resetSeq := m.currentExecutionSeq()
+	if resetSeq > 0 {
 		if resetSeq > auth.quotaResetSeq {
 			auth.quotaResetSeq = resetSeq
 		}
@@ -1908,6 +1917,9 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 				state.quotaResetSeq = resetSeq
 			}
 		}
+	}
+	if group := accountGroupKey(auth); group != "" {
+		m.resetAccountGroupQuotaLocked(group, resetSeq, now)
 	}
 	// The management callback lists the models reconciled by the account reset,
 	// including siblings that only carried the propagated account quota.
