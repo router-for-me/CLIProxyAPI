@@ -1458,11 +1458,26 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 			}
 		}
 	}
+	nonQuotaSeq := auth.nonQuotaCooldownRecordedSeq
+	if existing != nil && existing.nonQuotaCooldownRecordedSeq > nonQuotaSeq {
+		nonQuotaSeq = existing.nonQuotaCooldownRecordedSeq
+	}
 	auth.quotaRecordedSeq = 0
 	if independentForce.After(now) || retryUntil.After(now) {
-		auth.cooldownRecordedSeq = auth.nonQuotaCooldownRecordedSeq
+		auth.cooldownRecordedSeq = nonQuotaSeq
+		auth.nonQuotaCooldownRecordedSeq = nonQuotaSeq
 	} else {
+		if nonQuotaSeq > auth.cooldownExpiredSeq {
+			auth.cooldownExpiredSeq = nonQuotaSeq
+		}
 		auth.cooldownRecordedSeq = 0
+		auth.nonQuotaCooldownRecordedSeq = 0
+		if !auth.nonQuotaCooldownUntil.After(now) {
+			auth.nonQuotaCooldownUntil = time.Time{}
+		}
+		if !auth.credentialRetryAfter.After(now) {
+			auth.credentialRetryAfter = time.Time{}
+		}
 	}
 }
 

@@ -394,6 +394,9 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 						shadow.quotaResetSeq = recoverySeq
 					}
 				} else {
+					if shadow.nonQuotaCooldownRecordedSeq > shadow.cooldownExpiredSeq {
+						shadow.cooldownExpiredSeq = shadow.nonQuotaCooldownRecordedSeq
+					}
 					state.LastObservedAt = laterTime(state.LastObservedAt, shadow.LastObservedAt)
 					resetModelState(shadow, shadow.UpdatedAt)
 					if recoverySeq > shadow.quotaResetSeq {
@@ -498,6 +501,9 @@ func releaseSiblingModelQuota(sibling, reporter *Auth, modelKey string, executio
 			state.quotaResetSeq = recoverySeq
 		}
 	} else {
+		if state.nonQuotaCooldownRecordedSeq > state.cooldownExpiredSeq {
+			state.cooldownExpiredSeq = state.nonQuotaCooldownRecordedSeq
+		}
 		prevAccountEventAt := state.AccountEventAt
 		resetModelState(state, state.UpdatedAt)
 		state.AccountEventAt = laterTime(prevAccountEventAt, now)
@@ -1770,9 +1776,12 @@ func applySiblingCredentialQuota(sibling *Auth, cooldown QuotaState, lastErr *Er
 	if !observedAt.IsZero() && !sibling.QuotaResetAt.IsZero() && !observedAt.After(sibling.QuotaResetAt) {
 		return false
 	}
-	if sibling.nonQuotaCooldownRecordedSeq == 0 && sibling.cooldownRecordedSeq > 0 && sibling.quotaRecordedSeq == 0 &&
-		(sibling.nonQuotaCooldownUntil.After(now) || sibling.credentialRetryAfter.After(now) || effectiveAuthForceUntil(sibling).After(now)) {
-		sibling.nonQuotaCooldownRecordedSeq = sibling.cooldownRecordedSeq
+	if sibling.nonQuotaCooldownRecordedSeq == 0 && sibling.cooldownRecordedSeq > 0 && sibling.quotaRecordedSeq == 0 {
+		if sibling.nonQuotaCooldownUntil.After(now) || sibling.credentialRetryAfter.After(now) || effectiveAuthForceUntil(sibling).After(now) {
+			sibling.nonQuotaCooldownRecordedSeq = sibling.cooldownRecordedSeq
+		} else {
+			promoteExpiredAuthCooldownWatermarks(sibling, now)
+		}
 	}
 	if prevActive && !cooldown.NextRecoverAt.After(prevRecoverAt) {
 		if seq > sibling.cooldownRecordedSeq {
@@ -1843,6 +1852,8 @@ func preserveModelNonQuotaBeforeQuotaOverlay(state *ModelState, now time.Time) {
 		hasActiveChallenge
 	if hasIndependentNonQuota && state.nonQuotaCooldownRecordedSeq == 0 && state.cooldownRecordedSeq > 0 && state.quotaRecordedSeq == 0 {
 		state.nonQuotaCooldownRecordedSeq = state.cooldownRecordedSeq
+	} else if !hasIndependentNonQuota && state.quotaRecordedSeq == 0 && (state.cooldownRecordedSeq > 0 || state.nonQuotaCooldownRecordedSeq > 0) {
+		promoteExpiredModelCooldownWatermarks(state, now)
 	}
 	if hasActiveChallenge {
 		if state.Quota.NextRecoverAt.After(state.nonQuotaCooldownUntil) {

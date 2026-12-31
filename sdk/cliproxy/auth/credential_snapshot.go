@@ -67,6 +67,17 @@ func releaseModelWrap(s *ModelState, now time.Time) {
 	if shadow := s.credentialQuotaShadow; isModelStateActiveCooldown(shadow, now) {
 		*s = *shadow.cloneShallow()
 	} else {
+		if shadow != nil {
+			shadowCopy := shadow.cloneShallow()
+			promoteExpiredModelCooldownWatermarks(shadowCopy, now)
+			preserveModelStateRecoveryWatermarks(prevWatermarks, shadowCopy)
+			if shadow.nonQuotaCooldownRecordedSeq > prevWatermarks.cooldownExpiredSeq {
+				prevWatermarks.cooldownExpiredSeq = shadow.nonQuotaCooldownRecordedSeq
+			}
+		}
+		if s.nonQuotaCooldownRecordedSeq > prevWatermarks.cooldownExpiredSeq {
+			prevWatermarks.cooldownExpiredSeq = s.nonQuotaCooldownRecordedSeq
+		}
 		resetModelState(s, executed)
 		if wrapCooldownSeq > prevWatermarks.quotaResetSeq {
 			prevWatermarks.quotaResetSeq = wrapCooldownSeq

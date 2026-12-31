@@ -2903,8 +2903,9 @@ func hasExpiredAuthCooldown(auth *Auth, now time.Time) (expiredQuota bool, expir
 	}
 	hasNonCredQuotaDeadline := (!auth.NextRetryAfter.IsZero() && auth.Quota.Reason != "credential_quota") ||
 		(!auth.Quota.NextRecoverAt.IsZero() && auth.Quota.Reason != "credential_quota") ||
-		!auth.credentialRetryAfter.IsZero()
-	if hasNonCredQuotaDeadline && !isAuthActiveCooldown(auth, now) && !auth.credentialRetryAfter.After(now) {
+		!auth.credentialRetryAfter.IsZero() ||
+		!auth.nonQuotaCooldownUntil.IsZero()
+	if hasNonCredQuotaDeadline && !isAuthActiveCooldown(auth, now) && !auth.credentialRetryAfter.After(now) && !auth.nonQuotaCooldownUntil.After(now) {
 		expiredNonQuota = true
 	}
 	return expiredQuota, expiredNonQuota
@@ -4545,8 +4546,8 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		return
 	}
 	if !auth.credentialRetryAfter.IsZero() && !auth.credentialRetryAfter.After(now) {
-		if auth.cooldownRecordedSeq > auth.cooldownExpiredSeq {
-			auth.cooldownExpiredSeq = auth.cooldownRecordedSeq
+		if nonQuotaSeq := authNonQuotaRecordedSeq(auth); nonQuotaSeq > auth.cooldownExpiredSeq {
+			auth.cooldownExpiredSeq = nonQuotaSeq
 		}
 		auth.credentialRetryAfter = time.Time{}
 	}
