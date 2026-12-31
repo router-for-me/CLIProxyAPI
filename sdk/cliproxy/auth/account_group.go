@@ -100,6 +100,35 @@ func hasUnwrappedActiveCredentialModelState(auth *Auth, now time.Time) bool {
 	return false
 }
 
+func releaseStaleCredentialWrapsOnReenabledModels(beforeSave, beforeLive, after *Auth, now time.Time) bool {
+	if after == nil || len(after.ModelStates) == 0 {
+		return false
+	}
+	changed := false
+	for modelKey, state := range after.ModelStates {
+		if modelKey == "" || state == nil || state.Status == StatusDisabled {
+			continue
+		}
+		wasDisabled := false
+		if prev := existingModelState(beforeSave, modelKey); prev != nil && prev.Status == StatusDisabled {
+			wasDisabled = true
+		}
+		if !wasDisabled {
+			if prev := existingModelState(beforeLive, modelKey); prev != nil && prev.Status == StatusDisabled {
+				wasDisabled = true
+			}
+		}
+		if !wasDisabled {
+			continue
+		}
+		if state.credentialQuotaPropagated || strings.TrimSpace(state.Quota.Reason) == "credential_quota" {
+			releaseModelWrap(state, now)
+			changed = true
+		}
+	}
+	return changed
+}
+
 // AccountLoginBefore reports whether login a ranks before login b within an account group. Logins with a recorded login time rank first, earliest first; logins without one rank after them by auth ID, which is also the tie-break. The ID is used rather than CreatedAt because file-backed stores derive CreatedAt from the file modification time, which every token refresh rewrites, so it would reorder the group on each refresh.
 func AccountLoginBefore(a, b *Auth) bool {
 	aTime, aOK := AuthLoginTime(a)

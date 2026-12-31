@@ -1376,12 +1376,29 @@ func ApplyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 // auth-level force cooldown recorded on existing is preserved. When
 // includeLegacyUnwrappedQuota is true, unwrapped "quota" model states are also
 // cleared (used by legacy Devin quota restoration).
+func releaseDisabledModelWrap(state *ModelState, now time.Time) {
+	if state == nil || state.Status != StatusDisabled {
+		return
+	}
+	prevLastError := state.LastError
+	prevStatusMessage := state.StatusMessage
+	prevUnavailable := state.Unavailable
+	hadActiveShadow := isModelStateActiveCooldown(state.credentialQuotaShadow, now)
+	releaseModelWrap(state, now)
+	state.Status = StatusDisabled
+	if !hadActiveShadow && prevLastError != nil && !isQuotaCooldownResultError(prevLastError) {
+		state.LastError = cloneError(prevLastError)
+		state.StatusMessage = prevStatusMessage
+		state.Unavailable = prevUnavailable
+	}
+}
+
 func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUnwrappedQuota bool) {
 	prevLastError := auth.LastError
 	prevStatusMessage := auth.StatusMessage
 	applyCooldownFields(&auth.Quota, QuotaState{})
 	for _, state := range auth.ModelStates {
-		if state == nil || state.Status == StatusDisabled {
+		if state == nil {
 			continue
 		}
 		reason := strings.TrimSpace(state.Quota.Reason)
@@ -1389,10 +1406,11 @@ func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUn
 		if !state.Quota.Exceeded || (!wrapped && (!includeLegacyUnwrappedQuota || reason != "quota")) {
 			continue
 		}
-		// A wrapped sibling carries its independent layer in the shadow.
-		// Reinstate that exact block (if still live) instead of erasing it;
-		// pure propagation targets (no shadow) fully release. Deadline or
-		// status heuristics cannot recover this provenance reliably.
+		if state.Status == StatusDisabled {
+			releaseDisabledModelWrap(state, now)
+			continue
+		}
+		// A wrapped sibling carries its independent layer in the shadow. Reinstate that exact block (if still live) instead of erasing it; pure propagation targets (no shadow) fully release. Deadline or status heuristics cannot recover this provenance reliably.
 		releaseModelWrap(state, now)
 	}
 	independentForce := effectiveAuthForceUntil(existing)

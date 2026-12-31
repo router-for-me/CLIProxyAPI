@@ -11376,3 +11376,180 @@ func TestMergeCredentialModelFeedbackPreservesCopiedQuotaCooldownSeq(t *testing.
 		}
 	})
 }
+
+func TestAccountGroupCredentialReleaseUnwrapsDisabledModels(t *testing.T) {
+	base := time.Date(2026, time.January, 28, 12, 0, 0, 0, time.UTC)
+	retry2h := 2 * time.Hour
+	retry30m := 30 * time.Minute
+	quotaErr := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "usage limit reached"}
+
+	t.Run("pure credential wrapper stripped on verify", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-unwrap-pure-" + uuid.NewString()
+		otherModel := "claude-disabled-unwrap-pure-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("unwrap-pure-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("unwrap-pure-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+		b.ModelStates = map[string]*ModelState{modelKey: {Status: StatusActive}}
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		})
+
+		disabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		disabledB.ModelStates[modelKey].Status = StatusDisabled
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledB); errUpd != nil {
+			t.Fatalf("Update(disabledB): %v", errUpd)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             otherModel,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.Quota.Exceeded || !stB.NextRetryAfter.IsZero() || stB.credentialQuotaPropagated || stB.Unavailable {
+			t.Fatalf("disabled model kept released credential wrapper after verify: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB = existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusActive || stB.Unavailable || stB.Quota.Exceeded || !stB.NextRetryAfter.IsZero() {
+			t.Fatalf("re-enabled model remained blocked after released wrapper: %+v", stB)
+		}
+	})
+
+	t.Run("independent model shadow preserved under disabled status", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-unwrap-shadow-" + uuid.NewString()
+		otherModel := "claude-disabled-unwrap-shadow-other-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		a := claudeLoginAuth("unwrap-shadow-a-"+uuid.NewString(), accountA, base)
+		b := claudeLoginAuth("unwrap-shadow-b-"+uuid.NewString(), accountA, base.Add(time.Minute))
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		for _, auth := range []*Auth{a, b} {
+			if _, errReg := manager.Register(WithSkipPersist(ctx), auth); errReg != nil {
+				t.Fatalf("Register(%s): %v", auth.ID, errReg)
+			}
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           model,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: false,
+			RetryAfter:      &retry2h,
+			Error:           quotaErr,
+		})
+		manager.MarkResult(ctx, Result{
+			AuthID:          a.ID,
+			Provider:        "claude",
+			Model:           otherModel,
+			ExecutionSeq:    manager.NextExecutionSeq(),
+			Success:         false,
+			CredentialScope: true,
+			RetryAfter:      &retry30m,
+			Error:           quotaErr,
+		})
+
+		disabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		disabledB.ModelStates[modelKey].Status = StatusDisabled
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), disabledB); errUpd != nil {
+			t.Fatalf("Update(disabledB): %v", errUpd)
+		}
+
+		manager.MarkResult(ctx, Result{
+			AuthID:            a.ID,
+			Provider:          "claude",
+			Model:             otherModel,
+			ExecutionSeq:      manager.NextExecutionSeq(),
+			Success:           true,
+			OperatorVerify:    true,
+			CompletedResponse: true,
+		})
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusDisabled || stB.credentialQuotaPropagated || stB.credentialQuotaShadow != nil || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("disabled model did not preserve independent shadow after verify: %+v", stB)
+		}
+
+		reenabledB := mustAccountGroupAuth(t, manager, b.ID).Clone()
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB = existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || !stB.Unavailable || !stB.Quota.Exceeded || stB.Quota.Reason != "quota" {
+			t.Fatalf("re-enabled model lost independent model quota: %+v", stB)
+		}
+	})
+
+	t.Run("expired credential wrapper stripped on model re-enable", func(t *testing.T) {
+		ctx := context.Background()
+		model := "claude-disabled-unwrap-exp-" + uuid.NewString()
+		modelKey := canonicalModelKey(model)
+		accountA := uuid.NewString()
+		b := claudeLoginAuth("unwrap-exp-b-"+uuid.NewString(), accountA, base)
+
+		manager := NewManager(nil, &RoundRobinSelector{}, nil)
+		if _, errReg := manager.Register(WithSkipPersist(ctx), b); errReg != nil {
+			t.Fatalf("Register(b): %v", errReg)
+		}
+
+		now := time.Now()
+		manager.mu.Lock()
+		liveB := manager.auths[b.ID]
+		liveB.Quota = QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: now.Add(-time.Minute)}
+		liveB.ModelStates = map[string]*ModelState{
+			modelKey: {
+				Status:                    StatusDisabled,
+				Unavailable:               true,
+				NextRetryAfter:            now.Add(time.Hour),
+				credentialQuotaPropagated: true,
+				Quota:                     QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: now.Add(time.Hour)},
+			},
+		}
+		reenabledB := liveB.Clone()
+		manager.mu.Unlock()
+
+		reenabledB.ModelStates[modelKey].Status = StatusActive
+		if _, errUpd := manager.Update(WithSkipPersist(ctx), reenabledB); errUpd != nil {
+			t.Fatalf("Update(reenabledB): %v", errUpd)
+		}
+
+		stB := existingModelState(mustAccountGroupAuth(t, manager, b.ID), modelKey)
+		if stB == nil || stB.Status != StatusActive || stB.Unavailable || stB.Quota.Exceeded || stB.credentialQuotaPropagated || !stB.NextRetryAfter.IsZero() {
+			t.Fatalf("re-enabled model retained expired credential wrapper: %+v", stB)
+		}
+	})
+}
